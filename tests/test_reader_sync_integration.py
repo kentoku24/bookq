@@ -423,7 +423,7 @@ def test_passive_mirror_autoopen_emits_no_set_activity(devs):
     pf.wait_for_function(
         "() => !document.getElementById('sidebar').classList.contains('open')",
         timeout=5000)
-    sent_before = len(_intents(pf))
+    sent_before = len(_sent(pf))
 
     # leader emits a valid tagged post-commit casual mirror frame
     pl.evaluate(
@@ -435,12 +435,32 @@ def test_passive_mirror_autoopen_emits_no_set_activity(devs):
         "() => document.getElementById('sidebar').classList.contains('open')",
         timeout=10000)
     pf.wait_for_timeout(800)
-    # the passive open must NOT have produced any SET_ACTIVITY
-    new_frames = _intents(pf)[sent_before:]
+    # the passive open must NOT have produced any SET_ACTIVITY — the wire
+    # spy is the oracle: control-plane frames travel the websocket even
+    # when the data plane is WebRTC (the navigation-port intent log never
+    # records direct setActivity calls, so it cannot pin this).
+    new_frames = _sent(pf)[sent_before:]
     assert not any(
         f.get("type") == "SET_ACTIVITY" for f in new_frames), \
         f"passive mirror open must not enter the control plane: {new_frames}"
     assert pf.evaluate("() => window.PairController.state.browse") is False
+
+    # t-wada round-9 (b) killer: an explicit user close in this window —
+    # passively mirror-opened sidebar, no authoritative browse open — must
+    # still emit endBrowse. Gating emission on the locally observed browse
+    # bit drops the user's close authority exactly here.
+    close_baseline = len(_sent(pf))
+    pf.evaluate("() => window.closeSidebar({explicit: true})")
+    pf.wait_for_function(
+        "() => (window.__wsLog || []).some("
+        "f => f.type === 'SET_ACTIVITY' && f.payload && f.payload.endBrowse === true)",
+        timeout=5000)
+    close_frames = _sent(pf)[close_baseline:]
+    assert any(
+        f.get("type") == "SET_ACTIVITY"
+        and (f.get("payload") or {}).get("endBrowse") is True
+        for f in close_frames), \
+        f"explicit close of a passive mirror must emit endBrowse: {close_frames}"
 
     # positive control: the observer is not broken — a deliberate user open
     # via changeWork still enters explicit shared browse

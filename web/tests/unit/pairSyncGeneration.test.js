@@ -282,6 +282,45 @@ describe('pairSync browse generations', () => {
     }
   });
 
+  it('user-close suppression survives commit-only boundaries and lifts on browse:true', async () => {
+    // t-wada round-9 (c): _userClosed must persist across close/commit-only
+    // generation boundaries (otherwise casual mirror traffic reopens the
+    // sidebar the user just closed) and lift only when a new explicit
+    // shared-browse episode begins.
+    drive(state({
+      role: 'follower', memberId: 'm-follower', phase: 'reading',
+      browse: false, browseGeneration: 1,
+      browseOpener: null, browseOpenerRole: null,
+    }));
+    expect(hook.armed).toBe(true);
+    // Explicit user close: the intent marker is what distinguishes it from
+    // programmatic closes (work pick, wire close, reader restore).
+    window.__bookqSidebarCloseIntent = {explicit: true, at: Date.now()};
+    document.getElementById('sidebar').classList.remove('open');
+    await new Promise((r) => setTimeout(r, 0));
+    delete window.__bookqSidebarCloseIntent;
+    expect(hook.userClosed).toBe(true);
+    // Commit-only boundary: generation advances, browse stays false.
+    drive(state({
+      role: 'follower', memberId: 'm-follower', phase: 'reading',
+      browse: false, browseGeneration: 2,
+      browseOpener: null, browseOpenerRole: null,
+    }));
+    expect(hook.userClosed).toBe(true);
+    // A correctly tagged casual frame must not reopen the sidebar.
+    hook.applyRemote({view: 'browse', path: null, top: 0, mode: 'tile', browseGeneration: 2});
+    expect(document.getElementById('sidebar').classList.contains('open')).toBe(false);
+    // Positive control: a browse:true boundary is a new deliberate episode.
+    drive(state({
+      role: 'follower', memberId: 'm-follower', phase: 'selecting',
+      browse: true, browseGeneration: 3,
+      browseOpener: 'm-leader', browseOpenerRole: 'leader',
+    }));
+    expect(hook.userClosed).toBe(false);
+    hook.applyRemote({view: 'browse', path: null, top: 0, mode: 'tile', browseGeneration: 3});
+    expect(document.getElementById('sidebar').classList.contains('open')).toBe(true);
+  });
+
   it('point-of-effect: applyRemote itself refuses foreign-tagged frames', () => {
     // Mutation-killing coverage for the guard at the top of _applyRemote:
     // bypass the receipt-time check entirely by driving the apply seam
