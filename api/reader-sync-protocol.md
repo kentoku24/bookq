@@ -206,7 +206,8 @@ capability intersection 成立時:
   frame にも入る session-scoped な値で、初期値は 0、**真の遷移（closed→open と
   open→closed の双方）ごとに increment する** — close も因果 epoch 境界であり、
   explicit endBrowse・capability downgrade・legacy leader close の全てで進む。
-  さらに **OPEN_WORK commit は browse open の有無に関わらず常に epoch を 1 進める**:
+  さらに **manifest commit（OPEN_WORK・SET_OFFSET のいずれでも）は browse open の
+  有無に関わらず常に epoch を 1 進める**:
   casual picking（browse を一度も開かない初回作品選び）の mirror traffic は
   untagged で、commit 後の traffic と区別する手段が世代以外にないため。
   これにより commit 前に発生した in-flight frame が読書画面に sidebar を

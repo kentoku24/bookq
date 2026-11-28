@@ -960,7 +960,7 @@
             "type": "boolean"
           },
           "browseGeneration": {
-            "description": "session-scoped な additive generation。真の遷移（closed→open と open→closed の双方）ごとに increment し、さらに OPEN_WORK commit は browse open の有無に関わらず常に 1 進める — close/commit も因果境界。open では browse:true と共に、generation 成立後の closed では browse:false と共に送る。generation 0 の間は browse metadata を載せない。RESUME/reconnect を跨いでも session 終了まで保持する",
+            "description": "session-scoped な additive generation。真の遷移（closed→open と open→closed の双方）ごとに increment し、さらに manifest commit（OPEN_WORK・SET_OFFSET）は browse open の有無に関わらず常に 1 進める — close/commit も因果境界。open では browse:true と共に、generation 成立後の closed では browse:false と共に送る。generation 0 の間は browse metadata を載せない。RESUME/reconnect を跨いでも session 終了まで保持する",
             "minimum": 0,
             "type": "integer"
           },
