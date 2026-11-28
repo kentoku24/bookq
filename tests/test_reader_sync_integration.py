@@ -14,6 +14,7 @@ zero sockets in solo mode.
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -484,6 +485,22 @@ def test_leader_reload_during_reading_does_not_yank_peer_sidebar(devs):
             "() => window.PairController.state.phase === 'reading'",
             timeout=15000)
 
+    # Make the boot race deterministic instead of depending on a warm
+    # offline snapshot winning before RESUME. A cold boot has no tree snapshot
+    # to restore from, and the delayed tree fetch keeps the HTML-initial open
+    # sidebar unrestored long enough for the pair rejoin to arm pairSync.
+    # Without the boot gate this window is exactly where the arm-edge seed
+    # leaves the reloaded leader and yanks the peer back to the list.
+    pl.evaluate(
+        """() => Promise.all([
+             window.OfflineTree && window.OfflineTree.delTree
+               ? window.OfflineTree.delTree() : Promise.resolve(),
+             window.caches && caches.delete ? caches.delete('bookq-api-v2') : Promise.resolve()
+           ])""")
+    def slow_tree(route):
+        time.sleep(0.4)
+        route.continue_()
+    pl.route("**/api/v1/tree*", slow_tree)
     pl.reload()
     pl.wait_for_selector(".tile", timeout=15000)
     # leader rejoins the pair via stored credentials
