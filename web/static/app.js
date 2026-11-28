@@ -715,8 +715,7 @@
     pageSliderWrap.classList.remove("visible");
     imgContainer.classList.remove("loading");
     spinner.style.display = "none";
-    sidebar.classList.add("open"); viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+    openSidebar({explicit: false, source: "viewer-teardown"});
   }
 
   // resetToTop / restoreBrowse / returnToBrowse delegated to hash.js
@@ -1143,10 +1142,10 @@
   // the F-key handler) goes through syncSidebarA11y so inert/aria-hidden
   // can never drift from the class.
   function syncSidebarA11y(){
-    const open = sidebar.classList.contains("open");
-    setInert(sidebar, !open);
-    if (open) sidebar.removeAttribute("aria-hidden");
-    else sidebar.setAttribute("aria-hidden", "true");
+    // SidebarUI is a required shell module (watchdog composition marker);
+    // delegating directly keeps a missing/partial module loud instead of
+    // silently growing a second a11y implementation here.
+    window.SidebarUI.syncA11y();
   }
   // H4(b): the resume pill is only meaningful while visible; hiding it must
   // also remove it from the tab order.
@@ -1159,38 +1158,35 @@
   function hideResumeBtn(){ resumeBtn.classList.add("hidden"); setInert(resumeBtn, true); sidebar.classList.remove("has-resume"); }
   function showResumeBtn(){ resumeBtn.classList.remove("hidden"); setInert(resumeBtn, false); sidebar.classList.add("has-resume"); }
   function closeSidebar(opts){
-    // Pair sync distinguishes an explicit user close gesture from the many
-    // programmatic closes (work pick, navigation, mirror disarm). The marker
-    // survives into the MutationObserver microtask and is cleared at the next
-    // macrotask so a no-op close cannot leak intent into a later transition.
-    var token = {explicit: !!(opts && opts.explicit), at: Date.now()};
-    window.__bookqSidebarCloseIntent = token;
-    setTimeout(function(){
-      if (window.__bookqSidebarCloseIntent === token) delete window.__bookqSidebarCloseIntent;
-    }, 0);
-    sidebar.classList.remove("open"); viewer.classList.remove("sidebar-open"); hideResumeBtn(); closeHeaderMenu({focus:false}); syncSidebarA11y();
+    // Every close funnels through SidebarUI, whose synchronous transition
+    // event carries immutable {open,explicit,source} provenance. A partial
+    // shell missing sidebar.js is repaired by the watchdog; member-drive
+    // fails closed through the version marker in the meantime.
+    window.SidebarUI.close(opts || {});
+    hideResumeBtn();
+    closeHeaderMenu({focus:false});
   }
   try { window.closeSidebar = closeSidebar; window.setInert = setInert; window.syncSidebarA11y = syncSidebarA11y; } catch(e) { console.warn(e); }
-  // Versioned close-intent API: closeSidebar(opts) writes the
-  // __bookqSidebarCloseIntent marker distinguishing explicit user closes
-  // from programmatic ones. member-drive close semantics (endBrowse on
-  // explicit user close) cannot be implemented without it, so
-  // pairController requires this marker before advertising member-drive —
-  // a legacy SWR-cached app.js must fail the composition closed.
-  // index.html watchdog 必須 marker。
-  try { window.BOOKQ_SIDEBAR_CLOSE_API = 1; } catch(e) { console.warn(e); }
+  // Versioned sidebar-transition composition marker: this app.js funnels
+  // shell-owned sidebar mutation through SidebarUI and therefore emits
+  // synchronous provenance events. member-drive close/open semantics cannot
+  // be implemented without that guarantee — legacy SWR-cached app.js fails
+  // the composition closed. index.html watchdog 必須 marker。
+  try {
+    if (window.SidebarUI.apiVersion >= 1) {
+      window.BOOKQ_SIDEBAR_TRANSITION_API = 1;
+    }
+  } catch(e) { console.warn(e); }
   // The visual side of opening the drawer — shared with browse/pairSync.js
   // (paired scroll-mirror opens the follower's sidebar without a nav intent).
-  function openSidebar(){
-    sidebar.classList.add("open");
-    viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+  function openSidebar(opts){
+    window.SidebarUI.open(opts || {});
     updateResumeButton();
   }
   try { window.openSidebar = openSidebar; } catch(e) { console.warn(e); }
   function toggleSidebar(){
     if (sidebar.classList.contains("open")) { closeSidebar({explicit:true}); return; }
-    openSidebar();
+    openSidebar({explicit:true, source:"user-toggle"});
     if (currentFolder) {
       // Opening the sidebar over a reader is a "back to the folder list"
       // request — it goes through the navigation port (default handler
@@ -2354,8 +2350,7 @@
     currentFolder = null; chapterList = []; chapterBoundaries = [];
     currentBrowsePath = null; urlStackReplace(location.pathname + location.search);
     try { if (window.BrowseMatchSort) window.BrowseMatchSort.clear(); } catch(e) { console.warn(e); }
-    sidebar.classList.add("open"); viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+    openSidebar({explicit: false, source: "navigation-reset"});
     renderView();
   }
 
@@ -2385,8 +2380,8 @@
       urlStackReplace(_topUrl);
     } catch(e){}
     // 7) ペア解除がサイドバー状態を触る可能性があるため最終状態をここで確定
-    sidebar.classList.add("open"); viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+    openSidebar({explicit: false, source: "hidden-redirect"});
+    _settleViewerRestore();
   }
   try { window.redirectHiddenToTop = redirectHiddenToTop; } catch(e) { console.warn(e); }
 
@@ -3723,6 +3718,11 @@
     // a replaceState write — no hashchange event, and snapTo's debounced
     // re-write hits the same-URL early return.
     if (typeof window.replaceViewerState === "function") window.replaceViewerState();
+    // A paired commit can win the boot race before solo URL restoration:
+    // the committed reader is the terminal viewer-restoration classification,
+    // so the provisional-boot browse gate must not survive into later
+    // explicit shared browsing.
+    _settleViewerRestore();
   }
 
   // LEAVE-equivalent: restore the pre-pair solo layout verbatim and resume
@@ -4017,7 +4017,7 @@
   if (sidebar.classList.contains("open")) {
     closeSidebar({explicit:true});
   } else {
-    openSidebar();
+    openSidebar({explicit:true, source:"user-key"});
     if (viewMode === 'tile') window.BrowseRender.renderTiles();
     else if (viewMode === 'list') window.BrowseRender.renderList();
     else if (viewMode === 'card') window.BrowseRender.renderCards();
@@ -5359,21 +5359,29 @@
   // sidebar provisional: it reflects unrestored boot DOM, not browsing.
   // pairSync must not emit mirror frames from it — a reload during paired
   // reading would otherwise yank the peer's sidebar open over their reader.
-  // The flag is set here synchronously (pair traffic cannot exist yet) and
-  // cleared only when boot restoration reaches a terminal classification:
-  // the reader actually opens, restoration is abandoned into browse, or the
-  // user deliberately navigates. Queued restorations (pendingNav) keep it
-  // set. app.js is the single writer — partial-SWR shells either have a
-  // consistent app.js (flag correct) or none of this exists, so mixed
-  // deploys cannot wedge the gate in either direction.
+  // The state is armed synchronously during boot (pair traffic cannot
+  // exist yet) and cleared only when restoration reaches a terminal
+  // classification: the reader actually opens, restoration is abandoned
+  // into browse, or the user deliberately navigates. Queued restorations
+  // (pendingNav) keep it set. SidebarUI is the single owner — partial-SWR
+  // shells fail closed because pairSync cannot read boot state without it.
   function _settleViewerRestore(){
-    if (!window.__bookqPendingViewerRestore) return;
-    window.__bookqPendingViewerRestore = false;
-    try { window.dispatchEvent(new Event("bookq:viewer-restore-settled")); } catch(e) { console.warn(e); }
+    try {
+      if (window.SidebarUI && typeof window.SidebarUI.settleViewerRestore === "function") {
+        window.SidebarUI.settleViewerRestore();
+      }
+    } catch(e) { console.warn(e); }
   }
   try {
     var _bootSt = (typeof parseViewerHash === "function") ? parseViewerHash() : null;
-    if (_bootSt && _bootSt.folder) window.__bookqPendingViewerRestore = true;
+    // sidebar.js normally arms this state during its own initial evaluation;
+    // repeating the exact parsed classification here keeps the boot gate
+    // correct when a partial/test shell evaluates the module after the hash
+    // was already written. SidebarUI, not a mutable token, is the writer.
+    if (_bootSt && _bootSt.folder && window.SidebarUI &&
+        typeof window.SidebarUI.beginViewerRestore === "function") {
+      window.SidebarUI.beginViewerRestore();
+    }
   } catch(e) { console.warn(e); }
   if (window.Connectivity){
     restoreOfflineFirst().then(()=>{ applyUrlState(); });

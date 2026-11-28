@@ -182,6 +182,7 @@
 <script src="/static/offline/connectivity.js" defer></script>
 <script src="/static/browse/visibility.js" defer></script>
 <script src="/static/thumbs/resolveCover.js" defer></script>
+<script src="/static/browse/sidebar.js" defer></script>
 <script src="/static/browse/hash.js" defer></script>
 <script src="/static/browse/matchSort.js" defer></script>
 <script src="/static/browse/render.js" defer></script>
@@ -229,9 +230,9 @@
         typeof window.openSidebar === 'function' &&
         typeof window.padChapterSpacers === 'function' &&
         window.BOOKQ_BROWSE_SYNC === true &&
-        window.BOOKQ_BROWSE_SYNC_API >= 2 &&
+        window.BOOKQ_BROWSE_SYNC_API >= 3 &&
         window.BOOKQ_UI_SYNC_V2 === true &&
-        window.BOOKQ_SIDEBAR_CLOSE_API >= 1 &&
+        window.BOOKQ_SIDEBAR_TRANSITION_API >= 1 &&
         window.BOOKQ_PAIR_CLIENT_API >= 2 &&
         window.FolderVisibility && window.FolderVisibility.apiVersion === 1 &&
         window.Connectivity && window.Connectivity.apiVersion === 1 &&

@@ -536,6 +536,27 @@ describe('applyUrlState — dead links & guards (UX/risk)', () => {
     expect(window.currentBrowsePath).toBeNull();
   });
 
+  it('resetToTop fallback opens the sidebar through the semantic transition API', () => {
+    document.body.insertAdjacentHTML(
+      'beforeend', '<div id="sidebar"></div><div id="viewer"></div>');
+    const events = [];
+    const fn = (e) => events.push(e);
+    window.addEventListener('bookq:sidebar-transition', fn);
+    window.renderView = vi.fn();
+    window.updateBrowseHeader = vi.fn();
+
+    window.resetToTop();
+
+    expect(document.getElementById('sidebar').classList.contains('open')).toBe(true);
+    expect(events).toHaveLength(1);
+    expect(events[0].detail).toMatchObject({
+      open: true,
+      explicit: false,
+      source: 'viewer-teardown',
+    });
+    window.removeEventListener('bookq:sidebar-transition', fn);
+  });
+
   it('viewer hash loads the DECODED folder via loadImages', () => {
     window.treeLoaded = true;
     window.PairedView = undefined;

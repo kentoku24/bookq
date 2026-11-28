@@ -8,6 +8,7 @@ import '../../static/api/endpoints.js';
 import '../../static/guest.js';
 import '../../static/api/v1.js';
 import '../../static/thumbs/resolveCover.js';
+import '../../static/browse/sidebar.js';
 import '../../static/viewer/pairModel.js';
 import '../../static/viewer/spread.js';
 import '../../static/search/facets.js';
