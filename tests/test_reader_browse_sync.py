@@ -758,6 +758,12 @@ def test_shell_watchdog_marks_healthy_and_stale(browser, server):
             "        window.BOOKQ_BROWSE_SYNC_API = b; return r; }"
         ) is True
         assert pg.evaluate(
+            "() => { const b = window.BOOKQ_SIDEBAR_TRANSITION_API;"
+            "        window.BOOKQ_SIDEBAR_TRANSITION_API = undefined;"
+            "        const r = window.__shellStale();"
+            "        window.BOOKQ_SIDEBAR_TRANSITION_API = b; return r; }"
+        ) is True
+        assert pg.evaluate(
             "() => { const f = window.PairController.sendUiSync;"
             "        window.PairController.sendUiSync = undefined;"
             "        const r = window.__shellStale();"
@@ -1150,8 +1156,8 @@ def test_simultaneous_member_opens_use_server_serialized_opener(browser, server)
         _open(pl, "long", "p005.png")
         _pair_now(pl, pf)
 
-        pl.evaluate("() => { window.currentBrowsePath = 'group'; window.openSidebar(); }")
-        pf.evaluate("() => { window.currentBrowsePath = 'series'; window.openSidebar(); }")
+        pl.evaluate("() => { window.currentBrowsePath = 'group'; window.openSidebar({explicit: true, source: 'user'}); }")
+        pf.evaluate("() => { window.currentBrowsePath = 'series'; window.openSidebar({explicit: true, source: 'user'}); }")
         for p in (pl, pf):
             p.wait_for_function(
                 "() => window.PairController.state.phase === 'selecting'"

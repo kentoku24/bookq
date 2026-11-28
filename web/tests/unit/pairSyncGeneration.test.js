@@ -9,13 +9,13 @@ describe('pairSync browse generations', () => {
 
   function state(over) {
     return Object.assign({
-      sessionId: 's1', status: 'active', phase: 'selecting',
+      sessionId: 's1', status: 'connected', phase: 'selecting',
       // These scenarios are post-commit re-picking flows: a committed work
       // exists, so spreadId is set. (Pre-first-commit picking — selecting
       // without spreadId — is the casual picking mirror instead.)
       spreadId: 'c0:s0',
       role: 'follower', memberId: 'm-follower',
-      memberDrive: true, browse: true, browseGeneration: 1,
+      memberDrive: true, browse: true, browseGeneration: 2,
       browseOpener: 'm-follower', browseOpenerRole: 'follower',
       presence: {
         'm-leader': {role: 'leader', status: 'active'},
@@ -49,6 +49,7 @@ describe('pairSync browse generations', () => {
       '  <div id="sidebar-scroll"><div id="tile-grid"></div></div>' +
       '</div>';
     window.__BOOKQ_TEST_MODE__ = 'true';
+    window.BOOKQ_SIDEBAR_TRANSITION_API = 1;
     sendUiSync = vi.fn(() => true);
     window.PairController = {
       state: null,
@@ -73,15 +74,15 @@ describe('pairSync browse generations', () => {
 
   it('withholds sends after a generation boundary until the opener frame arrives', () => {
     drive(state());
-    expect(sendUiSync).toHaveBeenCalledTimes(1);   // gen-1 opener seed
+    expect(sendUiSync).toHaveBeenCalledTimes(1);   // gen-2 opener seed
 
     // The close→reopen happened while this client was offline, so both the
     // old and new observable states are open. The follower is not the gen-2
     // opener: even a real local scroll must not emit its stale seed.
     sendUiSync.mockClear();
-    // close consumes generation 2; the reopen is generation 3.
+    // close consumes generation 3; the reopen is generation 4.
     drive(state({
-      browseGeneration: 3,
+      browseGeneration: 4,
       browseOpener: 'm-leader', browseOpenerRole: 'leader',
     }));
     localScroll(30);
@@ -92,7 +93,7 @@ describe('pairSync browse generations', () => {
     // frames are always generation-tagged. A subsequent local scroll is the
     // behavior that proves sending resumed.
     hook.applyRemote({view: 'browse', path: null, top: 0, viewH: 100, mode: 'tile',
-                      browseGeneration: 3});
+                      browseGeneration: 4});
     localScroll(42);
     hook.flush();   // deterministic edge of the normal send throttle
     expect(sendUiSync).toHaveBeenCalledTimes(1);
@@ -103,7 +104,7 @@ describe('pairSync browse generations', () => {
 
   it('treats member-drive metadata loss on an open state as a generation boundary', () => {
     drive(state());
-    expect(sendUiSync).toHaveBeenCalledTimes(1);   // gen-1 opener seed
+    expect(sendUiSync).toHaveBeenCalledTimes(1);   // gen-2 opener seed
     sendUiSync.mockClear();
 
     // Offline close→legacy reopen: a legacy open STATE carries no browse or
@@ -111,10 +112,10 @@ describe('pairSync browse generations', () => {
     // opener, so the old gen-1 seed must not survive the fallback.
     drive(state({
       memberDrive: false,
-      browse: undefined,
-      browseGeneration: undefined,
-      browseOpener: undefined,
-      browseOpenerRole: undefined,
+      browse: false,
+      browseGeneration: 0,
+      browseOpener: null,
+      browseOpenerRole: null,
     }));
     localScroll(35);
     hook.flush();
@@ -128,23 +129,23 @@ describe('pairSync browse generations', () => {
   it('tags outgoing mirror traffic with the observed generation', () => {
     drive(state());
     expect(sendUiSync).toHaveBeenCalledTimes(1);
-    // The opener seed is causally bound to generation 1 — the tag is what
+    // The opener seed is causally bound to generation 2 — the tag is what
     // lets the server and the receiver drop it if a close→reopen boundary
     // lands while the frame is in flight.
-    expect(sentPayloads()[0].browseGeneration).toBe(1);
+    expect(sentPayloads()[0].browseGeneration).toBe(2);
 
     sendUiSync.mockClear();
-    // close consumes generation 2; the reopen is generation 3.
+    // close consumes generation 3; the reopen is generation 4.
     drive(state({
-      browseGeneration: 3,
+      browseGeneration: 4,
       browseOpener: 'm-leader', browseOpenerRole: 'leader',
     }));
     hook.applyRemote({view: 'browse', path: null, top: 0, viewH: 100, mode: 'tile',
-                      browseGeneration: 3});
+                      browseGeneration: 4});
     localScroll(42);
     hook.flush();
     expect(sendUiSync).toHaveBeenCalledTimes(1);
-    expect(sentPayloads()[0].browseGeneration).toBe(3);
+    expect(sentPayloads()[0].browseGeneration).toBe(4);
   });
 
   it('drops inbound frames tagged with a foreign generation before they apply or unlock', () => {
@@ -203,12 +204,12 @@ describe('pairSync browse generations', () => {
     hook.reset();
     sendUiSync.mockClear();
     drive(state({
-      memberDrive: false, browse: undefined, browseGeneration: undefined,
+      memberDrive: false, browse: false, browseGeneration: 0,
       browseOpener: undefined, browseOpenerRole: undefined,
       role: 'follower', spreadId: 'c0:s0',
     }));
     drive(state({
-      memberDrive: false, browse: undefined, browseGeneration: undefined,
+      memberDrive: false, browse: false, browseGeneration: 0,
       browseOpener: undefined, browseOpenerRole: undefined,
       role: 'follower', spreadId: 'c0:s0',
     }));
@@ -236,8 +237,9 @@ describe('pairSync browse generations', () => {
     expect(sendUiSync).not.toHaveBeenCalled();   // but never auto-seeds
     // initiation really is symmetric: the follower's own scroll emits.
     localScroll(30);
+    expect(sendUiSync).toHaveBeenCalledTimes(1);
     hook.flush();
-    expect(sendUiSync).toHaveBeenCalled();
+    expect(sendUiSync).toHaveBeenCalledTimes(1);
   });
 
   it('casual member-drive leader: unlocked and auto-seeds the tie-break', () => {
@@ -259,7 +261,7 @@ describe('pairSync browse generations', () => {
     // restoration flag is the send-path invariant: not only the arm-edge
     // seed but scroll- and mutation-driven sends must wait for the
     // terminal restoration classification.
-    window.__bookqPendingViewerRestore = true;
+    window.SidebarUI.beginViewerRestore();
     try {
       drive(state({
         role: 'leader', memberId: 'm-leader', phase: 'reading',
@@ -274,11 +276,10 @@ describe('pairSync browse generations', () => {
       expect(sendUiSync).not.toHaveBeenCalled();
       // The settle event flushes the position so convergence does not wait
       // for the next user input.
-      window.__bookqPendingViewerRestore = false;
-      window.dispatchEvent(new Event('bookq:viewer-restore-settled'));
+      window.SidebarUI.settleViewerRestore();
       expect(sendUiSync).toHaveBeenCalled();
     } finally {
-      delete window.__bookqPendingViewerRestore;
+      window.SidebarUI.settleViewerRestore();
     }
   });
 
@@ -293,12 +294,9 @@ describe('pairSync browse generations', () => {
       browseOpener: null, browseOpenerRole: null,
     }));
     expect(hook.armed).toBe(true);
-    // Explicit user close: the intent marker is what distinguishes it from
+    // Explicit user close: transition provenance is what distinguishes it from
     // programmatic closes (work pick, wire close, reader restore).
-    window.__bookqSidebarCloseIntent = {explicit: true, at: Date.now()};
-    document.getElementById('sidebar').classList.remove('open');
-    await new Promise((r) => setTimeout(r, 0));
-    delete window.__bookqSidebarCloseIntent;
+    window.SidebarUI.close({explicit: true, source: 'user'});
     expect(hook.userClosed).toBe(true);
     // Commit-only boundary: generation advances, browse stays false.
     drive(state({
@@ -319,6 +317,18 @@ describe('pairSync browse generations', () => {
     expect(hook.userClosed).toBe(false);
     hook.applyRemote({view: 'browse', path: null, top: 0, mode: 'tile', browseGeneration: 3});
     expect(document.getElementById('sidebar').classList.contains('open')).toBe(true);
+  });
+
+  it('reset clears user-close suppression so test seams are order-independent', () => {
+    drive(state({
+      role: 'follower', memberId: 'm-follower', phase: 'reading',
+      browse: false, browseGeneration: 1,
+      browseOpener: null, browseOpenerRole: null,
+    }));
+    window.SidebarUI.close({explicit: true, source: 'user'});
+    expect(hook.userClosed).toBe(true);
+    hook.reset();
+    expect(hook.userClosed).toBe(false);
   });
 
   it('point-of-effect: applyRemote itself refuses foreign-tagged frames', () => {
@@ -436,8 +446,12 @@ describe('pairSync browse generations', () => {
     drive(state({
       role: 'leader', memberId: 'm-leader',
       memberDrive: false,
-      browse: undefined, browseGeneration: undefined,
-      browseOpener: undefined, browseOpenerRole: undefined,
+      // PairController consumes the client's normalized state shape: absent
+      // legacy browse metadata is false/0 rather than undefined. Generation
+      // 0 remains the pre-emergence value, so the legacy-open scenario is
+      // still exercised.
+      browse: false, browseGeneration: 0,
+      browseOpener: null, browseOpenerRole: null,
     }));
     expect(sendUiSync).toHaveBeenCalledTimes(1);   // legacy opener seed
     sendUiSync.mockClear();

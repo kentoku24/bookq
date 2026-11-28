@@ -11,7 +11,7 @@ describe('pairController member-drive composition gate', () => {
     globalThis.PairClient.createClient = originalCreateClient;
     delete window.PairController;
     delete window.BOOKQ_BROWSE_SYNC_API;
-    delete window.BOOKQ_SIDEBAR_CLOSE_API;
+    delete window.BOOKQ_SIDEBAR_TRANSITION_API;
     window.sessionStorage.removeItem('bookq.readerSync.v1');
   });
 
@@ -20,10 +20,10 @@ describe('pairController member-drive composition gate', () => {
     delete window.PairController;
     if (marker === undefined) delete window.BOOKQ_BROWSE_SYNC_API;
     else window.BOOKQ_BROWSE_SYNC_API = marker;
-    // The close-intent API ships with app.js in production; tests opt out
+    // The sidebar-transition API ships with app.js in production; tests opt out
     // explicitly to pin the composition failing closed without it.
-    if (!(opts && opts.closeApi === false)) window.BOOKQ_SIDEBAR_CLOSE_API = 1;
-    else delete window.BOOKQ_SIDEBAR_CLOSE_API;
+    if (!(opts && opts.transitionApi === false)) window.BOOKQ_SIDEBAR_TRANSITION_API = 1;
+    else delete window.BOOKQ_SIDEBAR_TRANSITION_API;
     const client = {
       create: vi.fn(() => Promise.resolve({})),
       resume: vi.fn(() => Promise.resolve({})),
@@ -42,15 +42,15 @@ describe('pairController member-drive composition gate', () => {
     expect(await advertisedFeatures(1)).toEqual([]);
   });
 
-  it('advertises member-drive when pairSync exposes the generation-aware API', async () => {
-    expect(await advertisedFeatures(2)).toEqual(['member-drive-v1']);
+  it('advertises member-drive when pairSync exposes the transition-aware API', async () => {
+    expect(await advertisedFeatures(3)).toEqual(['member-drive-v1']);
   });
 
-  it('does not advertise member-drive when the close-intent API is absent', async () => {
-    // Partial-SWR hazard: legacy app.js has no close-intent marker, so an
+  it('does not advertise member-drive when the sidebar-transition API is absent', async () => {
+    // Partial-SWR hazard: legacy app.js has no sidebar-transition events, so an
     // explicit user close could never emit endBrowse — advertising
     // member-drive would wedge shared browse open server-side.
-    expect(await advertisedFeatures(2, {closeApi: false})).toEqual([]);
+    expect(await advertisedFeatures(3, {transitionApi: false})).toEqual([]);
   });
 
   it('does not advertise member-drive when the pairClient generation-forwarding marker is absent', async () => {
@@ -60,7 +60,7 @@ describe('pairController member-drive composition gate', () => {
     const saved = window.BOOKQ_PAIR_CLIENT_API;
     delete window.BOOKQ_PAIR_CLIENT_API;
     try {
-      expect(await advertisedFeatures(2)).toEqual([]);
+      expect(await advertisedFeatures(3)).toEqual([]);
     } finally {
       window.BOOKQ_PAIR_CLIENT_API = saved;
     }
@@ -74,7 +74,7 @@ describe('pairController member-drive composition gate', () => {
     vi.resetModules();
     delete window.PairController;
     delete window.BOOKQ_BROWSE_SYNC_API;
-    delete window.BOOKQ_SIDEBAR_CLOSE_API;
+    delete window.BOOKQ_SIDEBAR_TRANSITION_API;
     const client = {
       resume: vi.fn(() => Promise.resolve({})),
       subscribe() { return function () {}; },
@@ -85,8 +85,8 @@ describe('pairController member-drive composition gate', () => {
     await import('../../static/viewer/pairController.js');
     // pairSync.js is a later defer sibling in index.html. Its marker must be
     // visible before the controller's boot timer constructs the client.
-    window.BOOKQ_BROWSE_SYNC_API = 2;
-    window.BOOKQ_SIDEBAR_CLOSE_API = 1;
+    window.BOOKQ_BROWSE_SYNC_API = 3;
+    window.BOOKQ_SIDEBAR_TRANSITION_API = 1;
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(createClient).toHaveBeenCalledTimes(1);

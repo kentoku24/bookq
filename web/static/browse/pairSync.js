@@ -192,7 +192,7 @@
     _lastSentSig = null;
     _appliedHold = null;
     _pendingMsg = null;
-        _suppressUntil = 0;
+    _suppressUntil = 0;
     _lastRemoteMsg = null;
     _resetFollow();
     _releaseInput();
@@ -391,11 +391,15 @@
     // the HTML-initial open sidebar is unrestored boot DOM, not evidence of
     // browsing — every send path (seed, scroll, grid mutation, resize,
     // presence) must wait for the terminal restoration classification.
-    // app.js clears the flag and fires bookq:viewer-restore-settled when
-    // restoration resolves; the listener below flushes a fresh frame then.
-    // The flag is only ever true in a real app boot window; test/legacy
-    // environments leave it undefined and send normally.
-    if (window.__bookqPendingViewerRestore === true) return false;
+    // SidebarUI owns that boot state and fires bookq:viewer-restore-settled
+    // when it resolves; the listener below flushes a fresh frame then. A
+    // partial shell new enough to run this pairSync but missing sidebar.js
+    // cannot know the boot state, so sending fails closed until the shell
+    // watchdog repairs the composition.
+    var su = _w().SidebarUI;
+    if (!(su && su.apiVersion >= 1)) return false;
+    if (typeof su.viewerRestorePending === 'function' &&
+        su.viewerRestorePending()) return false;
     return _armed && _unlocked && _sidebarOpen() && !_queryActive() &&
       !!_scroller() && !!_pc();
   }
@@ -815,31 +819,24 @@
     var fixedRoles = !(st && st.memberDrive === true);
     if (_userClosed || (fixedRoles && _role() === 'leader') ||
         _sidebarOpen()) return;
-    // A mirror-initiated open is not a user open: mark it so pairController
-    // does not turn passive receipt into a control-plane SET_ACTIVITY open.
-    // Ephemeral frame receipt must never foreground the shared-selection
-    // activity by itself — the user joining the tiles is what does that.
-    var token = {programmatic: true, at: Date.now()};
-    window.__bookqSidebarOpenIntent = token;
-    setTimeout(function () {
-      if (window.__bookqSidebarOpenIntent === token) {
-        delete window.__bookqSidebarOpenIntent;
-      }
-    }, 0);
+    // A mirror-initiated open is passive programmatic provenance, never a
+    // user open. In the consistent shell openSidebar delegates to SidebarUI
+    // and the semantic transition event tells pairController not to leak the
+    // receipt into the control plane. In a partial-SWR legacy shell the old
+    // openSidebar ignores the options object; member-drive is already failed
+    // closed there, and the observer fallback below preserves only legacy
+    // behavior. Never mutate the classes directly here.
     try {
-      // 正規の open 経路（app.js toggleSidebar と同じ visual open）を共有 —
-      // 手書き class 付与だと tile-full 等のレイアウトが欠けて scrollHeight
-      // が peer と食い違う。
-      if (_w().openSidebar) { _w().openSidebar(); _mirrorOpened = true; return; }
+      if (_w().openSidebar) {
+        _w().openSidebar({explicit: false, source: 'mirror'});
+        _mirrorOpened = true;
+        return;
+      }
+      if (_w().SidebarUI && typeof _w().SidebarUI.open === 'function') {
+        _w().SidebarUI.open({explicit: false, source: 'mirror'});
+        _mirrorOpened = true;
+      }
     } catch (e) { console.warn(e); }
-    var s = _sidebar();
-    var v = document.getElementById('viewer');
-    if (!s) return;
-    s.classList.add('open');
-    if (v) v.classList.add('sidebar-open');
-    try { if (_w().syncSidebarA11y) _w().syncSidebarA11y(); }
-    catch (e2) { console.warn(e2); }
-    _mirrorOpened = true;
   }
 
   /* path がローカル tree で解決できるか。null=ルートは常に可。 */
@@ -988,6 +985,24 @@
                     mode: _w().viewMode || 'tile'};
   }
 
+  /* Sidebar transition accounting. In the consistent shell this consumes
+   * the synchronous semantic event directly; the observer below exists only
+   * for a partial-SWR shell whose app.js predates transition provenance. */
+  function _noteSidebarTransition(open, explicit) {
+    if (!_armed) return;
+    if (open) {
+      _userClosed = false;
+      return;
+    }
+    _userClosed = !!explicit;
+    // mirror が開いた sidebar が何らかの close で閉じられた時点で
+    // ownership は消費済み — 後でユーザーが手動で開き直しても
+    // disarm 時にモジュールが閉じてはいけない。
+    _mirrorOpened = false;
+    _resetFollow();
+    _releaseInput();
+  }
+
   /* ── init ── */
 
   function _init() {
@@ -1069,35 +1084,42 @@
         } catch (e) { console.warn(e); }
       }
       var sb = _sidebar();
-      if (sb) {
-        // armed 中にミラー sidebar が「ユーザー操作で」閉じられた場合のみ
-        // 開き直さない — closeSidebar の intent marker で区別する。
-        // プログラム close（work commit・wire browse close・reader 復帰）は
-        // ユーザー意思ではない: arm が pair lifetime になった今、それを
-        // user close と誤記憶すると以後の casual mirror frame が永遠に
-        // auto-open しなくなる。open 遷移は常に suppression を解く。
-        // marker は closeSidebar が microtask 前にセットし macrotask で
-        // 消すため、MutationObserver(microtask) では必ず読める。
+      // Consistent shell: consume the synchronous semantic event. There is
+      // no microtask window and no mutable token to invalidate.
+      window.addEventListener('bookq:sidebar-transition', function (e) {
+        var d = e && e.detail;
+        if (!d) return;
+        // Init can run before app.js publishes the composition marker in a
+        // defer-script shell. Once a real semantic event arrives in a shell
+        // that advertises the composition, the legacy approximation must not
+        // fire later in the same microtask and overwrite exact provenance.
+        try {
+          if (window.BOOKQ_SIDEBAR_TRANSITION_API >= 1 && fallbackObs) {
+            fallbackObs.disconnect();
+            fallbackObs = null;
+          }
+        } catch (e0) {}
+        _noteSidebarTransition(d.open === true, d.explicit === true);
+      });
+      // Partial-SWR fallback only: if app.js predates the transition API,
+      // closes carry no provenance. member-drive is composition-gated off in
+      // that shell, so preserving the legacy approximation (any close is a
+      // user close) is strictly safer than losing user-close suppression
+      // until the watchdog repairs the script set.
+      var transitionComposed = false;
+      try { transitionComposed = window.BOOKQ_SIDEBAR_TRANSITION_API >= 1; }
+      catch (e0) {}
+      var fallbackObs = null;
+      if (!transitionComposed && sb) {
         var wasOpen = sb.classList.contains('open');
         try {
-          new MutationObserver(function () {
+          fallbackObs = new MutationObserver(function () {
             var open = sb.classList.contains('open');
             if (open === wasOpen) return;
             wasOpen = open;
-            if (!_armed) return;
-            if (open) {
-              _userClosed = false;
-              return;
-            }
-            var intent = window.__bookqSidebarCloseIntent;
-            _userClosed = !!(intent && intent.explicit);
-            // mirror が開いた sidebar が何らかの close で閉じられた時点で
-            // ownership は消費済み — 後でユーザーが手動で開き直しても
-            // disarm 時にモジュールが閉じてはいけない。
-            _mirrorOpened = false;
-            _resetFollow();
-            _releaseInput();
-          }).observe(sb, {attributes: true, attributeFilter: ['class']});
+            _noteSidebarTransition(open, true);
+          });
+          fallbackObs.observe(sb, {attributes: true, attributeFilter: ['class']});
         } catch (e) { console.warn(e); }
       }
     }
@@ -1117,10 +1139,10 @@
       // _onCtlState より先に立てる — 中の例外でマーカー未設定誤診を防ぐ。
       try {
         window.BOOKQ_BROWSE_SYNC = true;
-        // Versioned composition marker: generation/member-drive aware
+        // Versioned composition marker: transition/generation/member-drive aware
         // browse sync. The capability advertiser and shell watchdog key on
         // this value; the boolean above remains the pre-generation marker.
-        window.BOOKQ_BROWSE_SYNC_API = 2;
+        window.BOOKQ_BROWSE_SYNC_API = 3;
       } catch (e) {}
     }
     // subscribe は即時通知しない — 起動時点の状態で arm 判定する
@@ -1186,6 +1208,7 @@
         _memberDriveActive = false;
         _prevPresenceSig = '';
         _mirrorOpened = false;
+        _userClosed = false;
         _lastSendTs = -1e9;
         _sndHist = [];
         if (_trace) _trace.length = 0;
