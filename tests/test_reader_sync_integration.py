@@ -398,6 +398,57 @@ def test_initial_shared_work_selection_syncs_list(devs):
         "the member opening shared browse must put mirror frames on the wire"
 
 
+def test_passive_mirror_autoopen_emits_no_set_activity(devs):
+    """t-wada round-8 mutation killer: a valid post-commit casual mirror
+    frame passively auto-opens the receiver sidebar. Without the
+    open-intent suppression, the controller's observer would treat that
+    programmatic open as a user open and emit SET_ACTIVITY selecting —
+    flipping the pair into explicit shared browse with the PASSIVE
+    receiver serialized as opener. Assert no such frame leaves the
+    receiver and the server browse stays closed; positive control: a real
+    user open afterwards still emits the explicit open."""
+    pl, pf = devs
+    _open(pl, "long", "p005.png")
+    _pair_now(pl, pf)
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.phase === 'reading'",
+            timeout=15000)
+    pf.wait_for_function(
+        "() => window.PairController.state.browse === false"
+        " && window.PairController.state.browseGeneration >= 1",
+        timeout=15000)
+    # follower's own sidebar is closed in the reader
+    pf.evaluate("() => window.closeSidebar()")
+    pf.wait_for_function(
+        "() => !document.getElementById('sidebar').classList.contains('open')",
+        timeout=5000)
+    sent_before = len(_intents(pf))
+
+    # leader emits a valid tagged post-commit casual mirror frame
+    pl.evaluate(
+        """() => window.PairController.sendUiSync({
+             view: 'browse', path: null, top: 0, viewH: 100, mode: 'tile',
+             browseGeneration: window.PairController.state.browseGeneration})""")
+    # it must relay and passively open the follower's sidebar
+    pf.wait_for_function(
+        "() => document.getElementById('sidebar').classList.contains('open')",
+        timeout=10000)
+    pf.wait_for_timeout(800)
+    # the passive open must NOT have produced any SET_ACTIVITY
+    new_frames = _intents(pf)[sent_before:]
+    assert not any(
+        f.get("type") == "SET_ACTIVITY" for f in new_frames), \
+        f"passive mirror open must not enter the control plane: {new_frames}"
+    assert pf.evaluate("() => window.PairController.state.browse") is False
+
+    # positive control: the observer is not broken — a deliberate user open
+    # via changeWork still enters explicit shared browse
+    assert pf.evaluate("() => window.PairController.changeWork()") is True
+    pf.wait_for_function(
+        "() => window.PairController.state.browse === true", timeout=15000)
+
+
 def test_leader_reload_during_reading_does_not_yank_peer_sidebar(devs):
     """Linus round-8 HIGH regression: the sidebar starts open in the HTML,
     and a RESUME state can arm pairSync before reader restoration runs.

@@ -79,8 +79,9 @@ describe('pairSync browse generations', () => {
     // old and new observable states are open. The follower is not the gen-2
     // opener: even a real local scroll must not emit its stale seed.
     sendUiSync.mockClear();
+    // close consumes generation 2; the reopen is generation 3.
     drive(state({
-      browseGeneration: 2,
+      browseGeneration: 3,
       browseOpener: 'm-leader', browseOpenerRole: 'leader',
     }));
     localScroll(30);
@@ -91,7 +92,7 @@ describe('pairSync browse generations', () => {
     // frames are always generation-tagged. A subsequent local scroll is the
     // behavior that proves sending resumed.
     hook.applyRemote({view: 'browse', path: null, top: 0, viewH: 100, mode: 'tile',
-                      browseGeneration: 2});
+                      browseGeneration: 3});
     localScroll(42);
     hook.flush();   // deterministic edge of the normal send throttle
     expect(sendUiSync).toHaveBeenCalledTimes(1);
@@ -133,16 +134,17 @@ describe('pairSync browse generations', () => {
     expect(sentPayloads()[0].browseGeneration).toBe(1);
 
     sendUiSync.mockClear();
+    // close consumes generation 2; the reopen is generation 3.
     drive(state({
-      browseGeneration: 2,
+      browseGeneration: 3,
       browseOpener: 'm-leader', browseOpenerRole: 'leader',
     }));
     hook.applyRemote({view: 'browse', path: null, top: 0, viewH: 100, mode: 'tile',
-                      browseGeneration: 2});
+                      browseGeneration: 3});
     localScroll(42);
     hook.flush();
     expect(sendUiSync).toHaveBeenCalledTimes(1);
-    expect(sentPayloads()[0].browseGeneration).toBe(2);
+    expect(sentPayloads()[0].browseGeneration).toBe(3);
   });
 
   it('drops inbound frames tagged with a foreign generation before they apply or unlock', () => {
@@ -222,19 +224,26 @@ describe('pairSync browse generations', () => {
     // other's folder before its own seed arrives and the lists never
     // converge. Initiation stays symmetric (either member's own browsing
     // shares) but the arm-edge seed is the deterministic leader tie-break.
+    // genuinely pre-commit: no committed work, generation 0, selecting.
     drive(state({
       role: 'follower', memberId: 'm-follower', phase: 'selecting',
+      spreadId: null,
       browse: false, browseGeneration: 0,
       browseOpener: null, browseOpenerRole: null,
     }));
     expect(hook.armed).toBe(true);
     expect(hook.unlocked).toBe(true);            // shares when IT browses
     expect(sendUiSync).not.toHaveBeenCalled();   // but never auto-seeds
+    // initiation really is symmetric: the follower's own scroll emits.
+    localScroll(30);
+    hook.flush();
+    expect(sendUiSync).toHaveBeenCalled();
   });
 
   it('casual member-drive leader: unlocked and auto-seeds the tie-break', () => {
     drive(state({
       role: 'leader', memberId: 'm-leader', phase: 'selecting',
+      spreadId: null,
       browse: false, browseGeneration: 0,
       browseOpener: null, browseOpenerRole: null,
     }));
@@ -347,14 +356,18 @@ describe('pairSync browse generations', () => {
     // initial picking — the casual mirror arms and the leader seeds by role.
     drive(state({
       role: 'leader', memberId: 'm-leader', phase: 'reading',
-      browse: false, browseGeneration: 0,
+      browse: false, browseGeneration: 1,
       browseOpener: null, browseOpenerRole: null,
     }));
     expect(sendUiSync).toHaveBeenCalled();   // casual seed on arm
+    // post-commit casual traffic is generation-tagged — untagged frames
+    // drop server-side once a generation exists
+    expect(sentPayloads()[0].browseGeneration).toBe(1);
     sendUiSync.mockClear();
     localScroll(30);
     hook.flush();
     expect(sendUiSync).toHaveBeenCalled();
+    expect(sentPayloads()[0].browseGeneration).toBe(1);
   });
 
   it('arms for the whole paired lifetime — reading phase, browse closed', () => {
@@ -362,16 +375,10 @@ describe('pairSync browse generations', () => {
     // because no other test drives a non-selecting phase.
     drive(state({
       role: 'leader', memberId: 'm-leader', phase: 'reading',
-      browse: false, browseGeneration: 0,
+      browse: false, browseGeneration: 1,
       browseOpener: null, browseOpenerRole: null,
     }));
     expect(hook.armed).toBe(true);
-    // follower side: a casual untagged frame applies and unlocks even in
-    // reading phase — the mirror does not wait for selecting.
-    hook.ctlEvent({type: 'ui-sync', payload: {
-      view: 'browse', path: null, top: 5, viewH: 100, mode: 'tile'}});
-    hook.flush();
-    expect(hook.unlocked).toBe(true);
   });
 
   it('treats generation emergence while continuously armed as a boundary', () => {

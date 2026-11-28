@@ -4435,6 +4435,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manifest_commits_advance_the_browse_epoch() {
+        // t-wada round-8: pin the commit-time epoch advance directly.
+        // Generation 0 casual traffic is untagged, so only the commit
+        // increment lets the untagged-straggler drop distinguish pre-commit
+        // mirror frames from post-commit ones.
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, _mid2) = paired_session(
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_MEMBER_DRIVE],
+            &[CAP_MEMBER_DRIVE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let gen = |inner: &Inner, sid: &str| {
+            inner.session(sid).unwrap().browse_generation
+        };
+        assert_eq!(gen(&inner, &sid), 0);
+
+        // First commit without any shared-browse open: 0 -> 1.
+        let page = protocol::frame(&[
+            ("folder", "work".into()),
+            ("name", "p001.png".into()),
+        ]);
+        let open_payload = protocol::frame(&[
+            ("folder", "work".into()),
+            ("page", page),
+        ]);
+        let open = req_named("OPEN_WORK", &sid, open_payload.clone(), "open-1");
+        inner.dispatch(&reg, &l1, &open);
+        let job1 = inner
+            .session(&sid)
+            .and_then(|s| s.pending_load.clone())
+            .expect("pending load");
+        inner.finish_load(&sid, &job1, Ok(test_manifest()));
+        assert_eq!(gen(&inner, &sid), 1, "first commit advances the epoch even with browse never opened");
+        assert!(!inner.session(&sid).unwrap().browse_open);
+
+        // A non-no-op SET_OFFSET commit also advances it: 1 -> 2.
+        let flip_payload = protocol::frame(&[("offset", Value::from(1))]);
+        let mut flip = req_named("SET_OFFSET", &sid, flip_payload, "flip-1");
+        {
+            let s = inner.session(&sid).unwrap();
+            flip.insert("workEpoch".into(), Value::from(s.work_epoch));
+            flip.insert("baseRevision".into(), Value::from(s.revision));
+        }
+        inner.dispatch(&reg, &l1, &flip);
+        let job2 = inner
+            .session(&sid)
+            .and_then(|s| s.pending_load.clone())
+            .expect("non-no-op flip starts a load");
+        inner.finish_load(&sid, &job2, Ok(test_manifest()));
+        assert_eq!(gen(&inner, &sid), 2, "SET_OFFSET commit is also a causal boundary");
+    }
+
     async fn set_offset_trigger_ack_carries_across_epoch_commit() {
         // SET_OFFSET is a load job too: a non-no-op flip starts a resolver
         // whose commit rolls the epoch. Its trigger ACK must carry across the
