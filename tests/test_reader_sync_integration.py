@@ -521,6 +521,22 @@ def test_leader_reload_during_reading_does_not_yank_peer_sidebar(devs):
         " && window.PairedView.state().active)") is True
 
 
+def test_sidebar_open_sends_exactly_one_browse_open(devs):
+    """☰ is one user input: the synchronous transition provenance and the
+    navigation-port browse intent must not both put SET_ACTIVITY selecting
+    on the wire."""
+    pl, pf = devs
+    _open(pl, "long", "p005.png")
+    _pair_now(pl, pf)
+
+    n0 = len(_sent(pl, {"SET_ACTIVITY"}))
+    pl.eval_on_selector("#menu-btn", "el => el.click()")
+    pl.wait_for_function(
+        "() => window.PairController.state.browse === true",
+        timeout=15000)
+    assert len(_sent(pl, {"SET_ACTIVITY"})) == n0 + 1
+
+
 def test_leader_browse_selecting_cancel_then_change_work(devs):
     pl, pf = devs
     _open(pl, "long", "p005.png")

@@ -43,6 +43,7 @@
   var _pendingCommit = null; // newest commit held while visibility is pending
   var _lastApply = null;     // newest committed args, for display re-arm
   var _appliedKey = null;    // display key of the newest APPLIED commit
+  var _applyDepth = 0;       // re-entrancy guard around committed display applies
   var _resolveGen = 0;       // generation guard for async page resolution
   var _sent = [];            // intent audit log (tests: 1 op = 1 request)
 
@@ -65,6 +66,20 @@
     var el = typeof document !== 'undefined' &&
              document.getElementById('sidebar');
     return !!(el && el.classList && el.classList.contains('open'));
+  }
+
+  /* Committed display applies are re-entrant in the synchronous-transition
+   * shell: enterPairStrip programmatically closes the sidebar, and that
+   * close event returns to this controller before the new manifest's apply
+   * has finished. The depth guard lets the close handler tell that internal
+   * close apart from a user cancel without reintroducing source inference. */
+  function _applyDisplay(snap, manifest, o) {
+    _applyDepth++;
+    try {
+      return _VN().applyCommittedState(snap, manifest, o);
+    } finally {
+      _applyDepth--;
+    }
   }
 
   /* ── FolderVisibility gates (hidden top-level roots) ──
@@ -192,7 +207,12 @@
       _heldCommit = _lastApply;
       return;
     }
-    var ret = _VN().applyCommittedState(snap, manifest, o);
+    // This commit is being applied rather than held. Any older held commit
+    // is causally superseded now; keeping it would let the programmatic
+    // close inside enterPairStrip replay the previous work into the middle
+    // of this apply.
+    _heldCommit = null;
+    var ret = _applyDisplay(snap, manifest, o);
     _appliedKey = _displayKey(snap);
     return ret;
   }
@@ -217,9 +237,7 @@
       // browse by itself.
       if (!explicit) return;
       var mayOpen = _driveAllowed(st);
-      var wireOpen = st.memberDrive === true
-        ? st.browse === true
-        : st.phase === 'selecting';
+      var wireOpen = _browseOpenOnWire(st);
       var precommit = st.phase === 'selecting' && !st.spreadId;
       if (mayOpen && !_selIssued && !wireOpen && !precommit) {
         // Only a real wire send counts as outstanding — a socket-drop
@@ -233,20 +251,23 @@
     }
     // Re-arm the shared display first, then resume the session — covers
     // cancel-after-browse on the leader and any member whose local browse
-    // tore the paired strip down without a commit landing.
+    // tore the paired strip down without a commit landing. A close emitted
+    // by enterPairStrip itself is internal to an in-progress commit apply,
+    // not a cancel; replaying there would nest the previous manifest inside
+    // the new one (the synchronous event has no microtask delay to hide it).
     var pv = _PV();
-    if (_heldCommit) {
+    if (_applyDepth === 0 && _heldCommit) {
       var c = _heldCommit;
       _heldCommit = null;
       try {
-        _VN().applyCommittedState(c.snap, c.manifest, c.o);
+        _applyDisplay(c.snap, c.manifest, c.o);
         _appliedKey = _displayKey(c.snap);
       } catch (e) { /* display replays are best-effort */ }
-    } else if (_lastApply && pv && typeof pv.isActive === 'function' &&
-               !pv.isActive()) {
+    } else if (_applyDepth === 0 && _lastApply && pv &&
+               typeof pv.isActive === 'function' && !pv.isActive()) {
       var d = _lastApply;
       try {
-        _VN().applyCommittedState(d.snap, d.manifest, d.o);
+        _applyDisplay(d.snap, d.manifest, d.o);
         _appliedKey = _displayKey(d.snap);
       } catch (e2) { /* idem */ }
     }
@@ -350,11 +371,27 @@
     return _VN().request(intent);   // re-enters the default (solo) handler
   }
 
+  function _browseOpenOnWire(st) {
+    return !!(st && (st.memberDrive === true
+      ? st.browse === true
+      : st.phase === 'selecting'));
+  }
+
   /* The one non-data drive intent: browsing the work list. */
   function _driveBrowse(via) {
-    var ok = _client ? _client.sendIntent({type: 'browse'}) : false;
-    _record({type: 'browse', via: via}, ok);
-    _selIssued = _selIssued || ok;
+    // A sidebar user-open reaches here immediately after its synchronous
+    // transition event already issued the same SET_ACTIVITY. The open is
+    // server-idempotent, but the input contract is exactly one wire request;
+    // only send when neither that issuance nor an already-open wire state
+    // covers this intent. changeWork remains a real send even in the
+    // pre-commit selecting phase, where local launcher DOM must not count as
+    // shared browse by itself.
+    var st = _client ? _client.state : null;
+    if (!_selIssued && !_browseOpenOnWire(st)) {
+      var ok = _client ? _client.sendIntent({type: 'browse'}) : false;
+      _record({type: 'browse', via: via}, ok);
+      _selIssued = _selIssued || ok;
+    }
     if (typeof window.returnToBrowse === 'function') {
       try { window.returnToBrowse(); } catch (e) { /* browse is local */ }
     }

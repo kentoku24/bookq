@@ -495,6 +495,44 @@ def test_follower_work_pick_commits_shared_work(browser, server):
         ctx_l.close(); ctx_f.close()
 
 
+def test_work_pick_never_replays_previous_manifest_during_first_apply(browser, server):
+    """The commit application's own programmatic close is not a browse-cancel:
+    it must not replay the held pre-pick manifest inside the first apply.
+    READY/reading traffic later converges back to the new work, which is why
+    this records the display channel itself instead of only the final state."""
+    ctx_l, pl, ctx_f, pf = _devs_diff_heights(browser, server)
+    try:
+        _open(pl, "long", "p005.png")
+        _pair_now(pl, pf)
+        _start_browse(pl, pf)
+        _wait_follower_offset(pl, pf)
+        pf.wait_for_timeout(300)  # drain open-echo traffic before recording
+
+        pf.evaluate(
+            """() => {
+              const vn = window.ViewerNavigation;
+              const orig = vn.applyCommittedState;
+              window.__applyLog = [];
+              vn.applyCommittedState = function (snap, manifest, o) {
+                window.__applyLog.push(manifest && manifest.folder);
+                return orig(snap, manifest, o);
+              };
+            }""")
+        pf.eval_on_selector(
+            "#tile-grid .tile[data-path='simple_manga']", "el => el.click()")
+        pf.wait_for_function(
+            "() => window.currentFolder === 'simple_manga'"
+            " && window.PairController.state.phase === 'reading'"
+            " && window.PairController.state.browse === false",
+            timeout=15000)
+        folders = pf.evaluate("() => window.__applyLog")
+        assert folders, "the picked commit must reach the display channel"
+        assert "long" not in folders,             f"first apply reverted to the previous manifest: {folders}"
+        assert folders[0] == "simple_manga"
+    finally:
+        ctx_l.close(); ctx_f.close()
+
+
 # ── Deterministic single-page drives (no real pair; fake controller state) ──
 
 
