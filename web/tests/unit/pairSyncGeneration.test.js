@@ -243,6 +243,26 @@ describe('pairSync browse generations', () => {
     expect(sendUiSync).toHaveBeenCalled();       // deterministic auto-seed
   });
 
+  it('suppresses the auto-seed while boot restoration is unsettled', () => {
+    // Linus round-8 HIGH: the sidebar starts open in the HTML, and a RESUME
+    // STATE can arm before reader restoration runs — seeding from that
+    // unrestored DOM yanks the peer out of reading. The boot-settled flag
+    // is the only thing distinguishing restored browsing from boot DOM.
+    window.__bookqBootSettled = false;
+    try {
+      drive(state({
+        role: 'leader', memberId: 'm-leader', phase: 'reading',
+        browse: false, browseGeneration: 1,
+        browseOpener: null, browseOpenerRole: null,
+      }));
+      expect(hook.armed).toBe(true);
+      expect(hook.unlocked).toBe(true);
+      expect(sendUiSync).not.toHaveBeenCalled();
+    } finally {
+      delete window.__bookqBootSettled;
+    }
+  });
+
   it('point-of-effect: applyRemote itself refuses foreign-tagged frames', () => {
     // Mutation-killing coverage for the guard at the top of _applyRemote:
     // bypass the receipt-time check entirely by driving the apply seam

@@ -1179,6 +1179,9 @@
   // a legacy SWR-cached app.js must fail the composition closed.
   // index.html watchdog 必須 marker。
   try { window.BOOKQ_SIDEBAR_CLOSE_API = 1; } catch(e) { console.warn(e); }
+  // See hash.js applyUrlState wrapper: starts false, becomes true once the
+  // first URL restoration decision has actually been applied.
+  try { window.__bookqBootSettled = false; } catch(e) { console.warn(e); }
   // The visual side of opening the drawer — shared with browse/pairSync.js
   // (paired scroll-mirror opens the follower's sidebar without a nav intent).
   function openSidebar(){

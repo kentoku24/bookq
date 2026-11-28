@@ -266,8 +266,13 @@
         // New close semantics: active/suspended alone never end shared
         // browse. Only an explicit local close gesture carries endBrowse;
         // programmatic closes (mirror disarm, work pick, navigation) do not.
-        if (explicitClose && _driveAllowed(st) &&
-            (_selIssued || st.browse === true)) {
+        // An explicit member close emits endBrowse unconditionally: the
+        // server close is idempotent, so conditioning on the locally
+        // observed browse/open-request state can only drop a real user
+        // intent — a mirror auto-open can precede the browse:true STATE,
+        // and a close in that window would otherwise leave the server-side
+        // open standing exactly when the user is rejecting it (Hickey).
+        if (explicitClose && _driveAllowed(st)) {
           _selIssued = false;
           _client.setActivity('active', {endBrowse: true});
         } else {

@@ -638,7 +638,19 @@
   window.replaceViewerState = replaceViewerState;
   window.scheduleUrlSync = scheduleUrlSync;
   window.clearViewerState = clearViewerState;
-  window.applyUrlState = applyUrlState;
+  window.applyUrlState = function () {
+    // Boot restoration is the only thing that legitimizes the initial
+    // DOM-open sidebar: until the first applyUrlState has run, an open
+    // sidebar is an unrestored default, not evidence the user is browsing.
+    // pairSync reads this flag to suppress arm-edge auto-seeds fired from
+    // the boot window — a reload during paired reading must not yank the
+    // peer's sidebar open before reader restoration even runs.
+    try {
+      return applyUrlState.apply(this, arguments);
+    } finally {
+      try { window.__bookqBootSettled = true; } catch (e) {}
+    }
+  };
   window.restoreBrowse = restoreBrowse;
   window.resetToTop = resetToTop;
   window.returnToBrowse = returnToBrowse;

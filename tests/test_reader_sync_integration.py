@@ -398,6 +398,41 @@ def test_initial_shared_work_selection_syncs_list(devs):
         "the member opening shared browse must put mirror frames on the wire"
 
 
+def test_leader_reload_during_reading_does_not_yank_peer_sidebar(devs):
+    """Linus round-8 HIGH regression: the sidebar starts open in the HTML,
+    and a RESUME state can arm pairSync before reader restoration runs.
+    The arm-edge auto-seed must not fire from that unrestored DOM — the
+    peer must stay in the reader and no mirror frame may leave the
+    reloaded leader before real browsing input."""
+    pl, pf = devs
+    _open(pl, "long", "p005.png")
+    _pair_now(pl, pf)
+    # both are reading the committed work
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.phase === 'reading'",
+            timeout=15000)
+
+    pl.reload()
+    pl.wait_for_selector(".tile", timeout=15000)
+    # leader rejoins the pair via stored credentials
+    pl.wait_for_function(
+        "() => window.PairController.state.status === 'connected'"
+        " || window.PairController.state.status === 'loading'",
+        timeout=20000)
+    # settle: boot restoration, RESUME processing, any stray timers
+    pf.wait_for_timeout(1500)
+    # no mirror frame may have left the reloaded leader
+    assert not any(f.get("type") == "UI_SYNC" for f in _sent(pl)), \
+        "a reload during reading must not emit mirror frames before real input"
+    # the follower must still be in the reader, sidebar closed
+    assert pf.evaluate(
+        "() => document.getElementById('sidebar').classList.contains('open')") is False
+    assert pf.evaluate(
+        "() => !!(window.PairedView && window.PairedView.state"
+        " && window.PairedView.state().active)") is True
+
+
 def test_leader_browse_selecting_cancel_then_change_work(devs):
     pl, pf = devs
     _open(pl, "long", "p005.png")

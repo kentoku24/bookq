@@ -53,6 +53,19 @@ describe('pairController member-drive composition gate', () => {
     expect(await advertisedFeatures(2, {closeApi: false})).toEqual([]);
   });
 
+  it('does not advertise member-drive when the pairClient generation-forwarding marker is absent', async () => {
+    // Partial-SWR hazard: a pre-round-7 pairClient strips browseGeneration
+    // in sendUiSync, so tagged frames could never reach the wire — the
+    // causal protection would be silently absent while advertised.
+    const saved = window.BOOKQ_PAIR_CLIENT_API;
+    delete window.BOOKQ_PAIR_CLIENT_API;
+    try {
+      expect(await advertisedFeatures(2)).toEqual([]);
+    } finally {
+      window.BOOKQ_PAIR_CLIENT_API = saved;
+    }
+  });
+
   it('boot credential resume evaluates the composition after later defer scripts', async () => {
     window.sessionStorage.setItem('bookq.readerSync.v1', JSON.stringify({
       sessionId: 's-boot', memberId: 'm-boot', role: 'leader',

@@ -189,8 +189,7 @@
     _lastSentSig = null;
     _appliedHold = null;
     _pendingMsg = null;
-    _userClosed = false;
-    _suppressUntil = 0;
+        _suppressUntil = 0;
     _lastRemoteMsg = null;
     _resetFollow();
     _releaseInput();
@@ -247,7 +246,17 @@
     if (initiator) {
       _unlocked = true;
       _lastSentSig = null;
-      if (autoSeed) _requestSend();
+      // The arm-edge seed must not fire from unrestored boot DOM: the
+      // sidebar starts open in the HTML, and a RESUME STATE can arrive
+      // while reader restoration is still pending — seeding then yanks the
+      // peer's sidebar open over their reading screen even though nobody
+      // is browsing. Skipping the seed loses nothing: post-restoration
+      // scroll/render mutations share any legitimate browse position, and
+      // the seed's convergence job only matters when both members were
+      // already browsing at pair time (long past boot). The flag is only
+      // ever false in a real app boot; test/legacy environments leave it
+      // undefined and keep the direct seed.
+      if (autoSeed && window.__bookqBootSettled !== false) _requestSend();
     }
   }
 
@@ -296,25 +305,26 @@
       // position inherited from the old generation before electing the seed
       // rule that applies to the current mode.
       _resetGenerationRuntime();
+      // A boundary that OPENS a new explicit shared-browse episode lifts the
+      // user's close suppression: the close was scoped to the previous
+      // episode, and a deliberate new joint selection is a fresh activity.
+      // Close/commit-only boundaries (browse stays false) must NOT lift it —
+      // the user often cannot even observe those, and a casual mirror frame
+      // re-opening the sidebar right after they closed it is exactly the
+      // harm the suppression exists for.
+      if (st.browse === true) _userClosed = false;
       _seedGeneration(st);
     }
     if (!armed && _armed) {
       _armed = false;
-      _unlocked = false;
-      _lastSentSig = null;
-      _appliedHold = null;
-      _pendingMsg = null;
+      // Disarm is the full pair-end reset: the generation runtime plus the
+      // generation identity itself and the close suppression (both of which
+      // deliberately survive intra-pair generation boundaries).
+      _resetGenerationRuntime();
       _userClosed = false;
-      _suppressUntil = 0;
-      _lastRemoteMsg = null;
-      _resetFollow();
-      _releaseInput();
-      _lastLocalMove = -1e9;
-      _lastLocalIntent = -1e9;
       _browseOpenerId = null;
       _browseGeneration = null;
       _memberDriveActive = false;
-      if (_trailT) { clearTimeout(_trailT); _trailT = null; }
       // 自分が開いたミラー用サイドバーだけ畳む — role を見ると 'ended' で
       // null 化した後に leader の手動 sidebar まで畳んでしまう。
       if (_mirrorOpened && _sidebarOpen()) {
