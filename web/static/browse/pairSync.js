@@ -48,11 +48,14 @@
  *   ずれるため scroll 位置の対応が取れない。順序は単一 WS link が保証するので
  *   seq は持たない。
  *
- *   follower のミラー sidebar は最初の有効 frame で自動的に開き、disarm
- *   （session 終了 / pair 切断）で自分が開いた分だけ畳む。armed 中に
- *   ユーザーが明示的に閉じた場合はその arm 期間中は開き直さない
+ *   受信側のミラー sidebar は最初の有効 frame で自動的に開き、disarm
+ *   （session 終了 / pair 切断）で自分が開いた分だけ畳む。member-drive
+ *   casual モードでは両者が送りうるため「受信側」は role ではなく frame
+ *   の到着側を指す。armed 中にユーザーが明示的に閉じた場合は開き直さない
  *   （_userClosed — closeSidebar の intent marker で区別し、
- *   プログラム close は suppression しない）。
+ *   プログラム close は suppression しない）。suppression は close/commit
+ *   だけの世代境界をまたいで保持され、明示的な共有 browse 開始
+ *   （browse:true の世代境界）でのみ解除される。
  *
  *   echo/逆変換の保護:
  *   - remote 適用直後 SUPPRESS_MS 間は scroll send を窓明けへ defer する
@@ -80,8 +83,8 @@
   var EST_MAX_MS = 200;
   var LOCAL_SETTLE_MS = 400;
 
-  var _armed = false;        // ミラー有効（live pair && browse 対象フェーズ）
-  var _unlocked = false;     // 送信解禁 — leader は arm 即時、follower は初適用後
+  var _armed = false;        // ミラー有効（live pair 全般 — 位相非依存）
+  var _unlocked = false;     // 送信解禁 — casual member-drive は両者即時、explicit open は opener のみ、legacy は leader 即時/follower 初適用後
   var _lastSendTs = -1e9;
   var _lastSentSig = null;
   var _appliedHold = null;   // 直近に適用した remote 由来 state {path,top,mode}
@@ -246,17 +249,7 @@
     if (initiator) {
       _unlocked = true;
       _lastSentSig = null;
-      // The arm-edge seed must not fire from unrestored boot DOM: the
-      // sidebar starts open in the HTML, and a RESUME STATE can arrive
-      // while reader restoration is still pending — seeding then yanks the
-      // peer's sidebar open over their reading screen even though nobody
-      // is browsing. Skipping the seed loses nothing: post-restoration
-      // scroll/render mutations share any legitimate browse position, and
-      // the seed's convergence job only matters when both members were
-      // already browsing at pair time (long past boot). The flag is only
-      // ever false in a real app boot; test/legacy environments leave it
-      // undefined and keep the direct seed.
-      if (autoSeed && window.__bookqBootSettled !== false) _requestSend();
+      if (autoSeed) _requestSend();
     }
   }
 
@@ -387,7 +380,22 @@
 
   /* ── 送信 ── */
 
+  try {
+    window.addEventListener('bookq:viewer-restore-settled', function () {
+      if (_sendGate()) _requestSend();
+    });
+  } catch (e) { /* non-browser test env */ }
+
   function _sendGate() {
+    // The boot-restoration gate: on a viewer-restoration boot (#/view/...)
+    // the HTML-initial open sidebar is unrestored boot DOM, not evidence of
+    // browsing — every send path (seed, scroll, grid mutation, resize,
+    // presence) must wait for the terminal restoration classification.
+    // app.js clears the flag and fires bookq:viewer-restore-settled when
+    // restoration resolves; the listener below flushes a fresh frame then.
+    // The flag is only ever true in a real app boot window; test/legacy
+    // environments leave it undefined and send normally.
+    if (window.__bookqPendingViewerRestore === true) return false;
     return _armed && _unlocked && _sidebarOpen() && !_queryActive() &&
       !!_scroller() && !!_pc();
   }

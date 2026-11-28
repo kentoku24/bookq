@@ -1179,9 +1179,6 @@
   // a legacy SWR-cached app.js must fail the composition closed.
   // index.html watchdog 必須 marker。
   try { window.BOOKQ_SIDEBAR_CLOSE_API = 1; } catch(e) { console.warn(e); }
-  // See hash.js applyUrlState wrapper: starts false, becomes true once the
-  // first URL restoration decision has actually been applied.
-  try { window.__bookqBootSettled = false; } catch(e) { console.warn(e); }
   // The visual side of opening the drawer — shared with browse/pairSync.js
   // (paired scroll-mirror opens the follower's sidebar without a nav intent).
   function openSidebar(){
@@ -1616,6 +1613,7 @@
   }
   try { window.fvGuardPath = _fvGuard; } catch(e) { console.warn(e); }
   function navigateToFolder(path){
+    _settleViewerRestore();
     // Folder navigation supersedes any in-flight URL restore/load — claim
     // a new restore generation so a pending guest-redeem .catch (hash.js)
     // can't restore the stale invite hash over the browsed URL. (pushState
@@ -2408,7 +2406,7 @@
         }
         return;
       }
-      if (_g === "hidden"){ redirectHiddenToTop(); return; }
+      if (_g === "hidden"){ _settleViewerRestore(); redirectHiddenToTop(); return; }
     }
     // spec §6: 接続中は open を結果待ちにキューし、オフライン確定で正式に
     // 拒否する (グレータイルと同じ理由をトーストで明示)。接続中に即座に
@@ -2420,6 +2418,7 @@
         return;
       }
       showErrorToast("オフラインのため読めません");
+      _settleViewerRestore();
       return;
     }
     if (_shallowMode){
@@ -2466,6 +2465,7 @@
     spinner.style.display = "block";
     pageSliderWrap.classList.remove("visible");
     closeSidebar();
+    _settleViewerRestore();
 
     try {
       const siblings = getSiblingLeafFolders(fullPath);
@@ -5355,6 +5355,26 @@
     // wiring 完了の結合マーカー（watchdog の混在検査対象）
     window.__BOOKQ_VISIBILITY = true;
   }
+  // A viewer-restoration boot (#/view/...) makes the HTML-initial open
+  // sidebar provisional: it reflects unrestored boot DOM, not browsing.
+  // pairSync must not emit mirror frames from it — a reload during paired
+  // reading would otherwise yank the peer's sidebar open over their reader.
+  // The flag is set here synchronously (pair traffic cannot exist yet) and
+  // cleared only when boot restoration reaches a terminal classification:
+  // the reader actually opens, restoration is abandoned into browse, or the
+  // user deliberately navigates. Queued restorations (pendingNav) keep it
+  // set. app.js is the single writer — partial-SWR shells either have a
+  // consistent app.js (flag correct) or none of this exists, so mixed
+  // deploys cannot wedge the gate in either direction.
+  function _settleViewerRestore(){
+    if (!window.__bookqPendingViewerRestore) return;
+    window.__bookqPendingViewerRestore = false;
+    try { window.dispatchEvent(new Event("bookq:viewer-restore-settled")); } catch(e) { console.warn(e); }
+  }
+  try {
+    var _bootSt = (typeof parseViewerHash === "function") ? parseViewerHash() : null;
+    if (_bootSt && _bootSt.folder) window.__bookqPendingViewerRestore = true;
+  } catch(e) { console.warn(e); }
   if (window.Connectivity){
     restoreOfflineFirst().then(()=>{ applyUrlState(); });
   } else {

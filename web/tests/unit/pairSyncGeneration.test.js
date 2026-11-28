@@ -252,12 +252,14 @@ describe('pairSync browse generations', () => {
     expect(sendUiSync).toHaveBeenCalled();       // deterministic auto-seed
   });
 
-  it('suppresses the auto-seed while boot restoration is unsettled', () => {
-    // Linus round-8 HIGH: the sidebar starts open in the HTML, and a RESUME
-    // STATE can arm before reader restoration runs — seeding from that
-    // unrestored DOM yanks the peer out of reading. The boot-settled flag
-    // is the only thing distinguishing restored browsing from boot DOM.
-    window.__bookqBootSettled = false;
+  it('suppresses all sends while boot viewer restoration is pending', () => {
+    // Linus round-8/9 HIGH: the sidebar starts open in the HTML, and a
+    // RESUME STATE can arm before reader restoration runs — sending from
+    // that unrestored DOM yanks the peer out of reading. The pending-
+    // restoration flag is the send-path invariant: not only the arm-edge
+    // seed but scroll- and mutation-driven sends must wait for the
+    // terminal restoration classification.
+    window.__bookqPendingViewerRestore = true;
     try {
       drive(state({
         role: 'leader', memberId: 'm-leader', phase: 'reading',
@@ -267,8 +269,16 @@ describe('pairSync browse generations', () => {
       expect(hook.armed).toBe(true);
       expect(hook.unlocked).toBe(true);
       expect(sendUiSync).not.toHaveBeenCalled();
+      // Incidental local input during the boot window must not emit either.
+      localScroll(30);
+      expect(sendUiSync).not.toHaveBeenCalled();
+      // The settle event flushes the position so convergence does not wait
+      // for the next user input.
+      window.__bookqPendingViewerRestore = false;
+      window.dispatchEvent(new Event('bookq:viewer-restore-settled'));
+      expect(sendUiSync).toHaveBeenCalled();
     } finally {
-      delete window.__bookqBootSettled;
+      delete window.__bookqPendingViewerRestore;
     }
   });
 
