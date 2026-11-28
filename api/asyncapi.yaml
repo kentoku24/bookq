@@ -468,8 +468,10 @@ components:
           description: >
             送信者が観測した browse generation（member-drive のみ・additive）。
             generation は真の遷移（closed→open と open→closed の双方）で進む
-            session-scoped epoch — close も因果境界。server 側 generation が
-            進んだ後に到着した旧 generation
+            session-scoped epoch — close も因果境界であり、さらに全ての
+            manifest commit（OPEN_WORK と非 no-op SET_OFFSET）も epoch を進める
+            （normative rule は api/reader-sync-protocol.md の member-drive 節）。
+            server 側 generation が進んだ後に到着した旧 generation
             の frame は server が relay せず drop し、relay を抜けたものも受信側が
             現行 generation と不一致なら drop する — 世代境界を跨いだ in-flight
             frame が新 generation の初期状態（opener の first seed / unlock 判定）

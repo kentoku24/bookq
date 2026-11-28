@@ -1,7 +1,7 @@
 # ADR 0004: ペア読書の権限を信頼軸に剥がし、招待 UX を統一 QR に一本化する
 
-- **ステータス:** 提案中（レッドチームレビュー 2 ラウンド + Devin Review 反映済み v8）
-- **日付:** 2026-11-26（v8 改訂: 2026-11-27）
+- **ステータス:** 実装中（レッドチームレビュー 2 ラウンド + Devin Review 反映済み v8。browse authority/member-drive と generation epoch は #662/#666 で実装済み。selecting-phase 依存の記述は本 ADR の当初案の歴史的記録であり、実装済みの直交 browse state・明示 endBrowse・close/open race rule は `api/reader-sync-protocol.md` の現行 normative contract を参照）
+- **日付:** 2026-11-26（v8 改訂: 2026-11-27 / 実装追従注記: 2026-11-28）
 - **決定者:** bookq-maintainers
 - **Baseline:** `6af0250`（#652 guest access link・#661 iOS flake hardened 着陸済みの main）
 - **関連:** #652 (guest access link) / 実装追跡: #662

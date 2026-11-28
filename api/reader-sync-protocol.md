@@ -193,6 +193,10 @@ capability intersection 成立時:
   state でも受理される。open/close とも member なら role に関係なく可。guest は両方 `forbidden`
 - 同時/重複 open は server の直列化順で deterministic に解決する。closed→open の先着だけが
   opener/generation を確定し、後着 open は冪等で opener を上書きしない（エラーにもしない）
+- close は server-serialized な one-shot command であり、durable veto ではない。同時/近接した
+  open/close race は server の受理順に従う last-writer-wins で収束する: close 後の open は
+  新しい episode として有効、open 後の close はその episode を終了する。client は一度の close
+  を後続 open への恒久禁止として扱ってはならない
 - opener が offline でも peer member は close できる
 - OPEN_WORK manifest commit は shared browse を必ず終了する（明示 close 不要）
 - `active`/`suspended` 単体は liveness 更新だけであり shared browse を終了しない。tab visibility
