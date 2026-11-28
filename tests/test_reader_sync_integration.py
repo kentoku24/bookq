@@ -398,7 +398,9 @@ def test_legacy_first_change_work_sends_browse_open(devs):
     # is the wire request itself: the first explicit changeWork must emit
     # exactly one selecting frame even though the derived phase is already
     # selecting in the no-work state.
-    assert len(_sent(pl, {"SET_ACTIVITY"})) == n0 + 1
+    frames = _sent(pl, {"SET_ACTIVITY"})
+    assert len(frames) == n0 + 1
+    assert (frames[-1].get("payload") or {}).get("state") == "selecting"
 
 
 def test_initial_shared_work_selection_syncs_list(devs):
