@@ -506,8 +506,18 @@ def test_work_pick_never_replays_previous_manifest_during_first_apply(browser, s
         _pair_now(pl, pf)
         _start_browse(pl, pf)
         _wait_follower_offset(pl, pf)
-        pf.wait_for_timeout(300)  # drain open-echo traffic before recording
+        for p in (pl, pf):
+            p.wait_for_function(
+                "() => window.PairController.state.browse === true",
+                timeout=15000)
 
+        # Prove the pre-pick display commit is really being held before the
+        # work selection. A duplicate open is idempotent server-side but still
+        # advances the committed STATE revision; pairClient invokes the
+        # controller apply for that revision before notifying. Because the
+        # sidebar is open, the controller must hold it rather than call the
+        # display channel. Without this oracle the regression below could pass
+        # vacuously on a run where no commit was held.
         pf.evaluate(
             """() => {
               const vn = window.ViewerNavigation;
@@ -518,6 +528,25 @@ def test_work_pick_never_replays_previous_manifest_during_first_apply(browser, s
                 return orig(snap, manifest, o);
               };
             }""")
+        rev0 = pf.evaluate("() => window.PairController.state.revision")
+        pl.evaluate(
+            """() => {
+              const st = window.PairController.state;
+              const ws = (window.__wsConns || [])
+                .find((w) => w.readyState === WebSocket.OPEN);
+              ws.send(JSON.stringify({
+                v: 1, requestId: 'dup-open-' + Math.random(),
+                sessionId: st.sessionId, workEpoch: st.workEpoch,
+                baseRevision: st.revision, type: 'SET_ACTIVITY',
+                payload: {state: 'selecting'},
+              }));
+            }""")
+        pf.wait_for_function(
+            "(r) => window.PairController.state.revision > r",
+            arg=rev0, timeout=15000)
+        assert pf.evaluate("() => window.__applyLog.length") == 0, \
+            "the duplicate-open echo must be held while shared browse is open"
+
         pf.eval_on_selector(
             "#tile-grid .tile[data-path='simple_manga']", "el => el.click()")
         pf.wait_for_function(

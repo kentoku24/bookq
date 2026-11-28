@@ -381,13 +381,12 @@
   function _driveBrowse(via) {
     // A sidebar user-open reaches here immediately after its synchronous
     // transition event already issued the same SET_ACTIVITY. The open is
-    // server-idempotent, but the input contract is exactly one wire request;
-    // only send when neither that issuance nor an already-open wire state
-    // covers this intent. changeWork remains a real send even in the
-    // pre-commit selecting phase, where local launcher DOM must not count as
-    // shared browse by itself.
-    var st = _client ? _client.state : null;
-    if (!_selIssued && !_browseOpenOnWire(st)) {
+    // server-idempotent, but one gesture must not put two opens on the wire;
+    // _selIssued is the same-gesture dedupe. Do not use the derived phase as
+    // proof of an already-open browse here: in compatibility mode the
+    // pre-commit no-work state is also selecting, and skipping on that basis
+    // would swallow the leader's first explicit changeWork.
+    if (!_selIssued) {
       var ok = _client ? _client.sendIntent({type: 'browse'}) : false;
       _record({type: 'browse', via: via}, ok);
       _selIssued = _selIssued || ok;

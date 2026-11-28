@@ -369,6 +369,38 @@ def test_follower_initiated_turn_converges(devs):
 
 # ── leader browse / work change ───────────────────────────────────────────
 
+def test_legacy_first_change_work_sends_browse_open(devs):
+    """Compatibility-mode regression: with member-drive capability absent,
+    the no-work phase is still derived as selecting, but that phase alone is
+    not proof that shared browse is open. The leader's first explicit
+    changeWork must still put SET_ACTIVITY selecting on the wire; otherwise
+    the server browse bit never opens (and guests cannot drive the list)."""
+    pl, pf = devs
+    for p in (pl, pf):
+        p.evaluate("() => { window.BOOKQ_BROWSE_SYNC_API = 0; }")
+    pl.evaluate("() => window.PairController.create()")
+    pl.wait_for_function("() => !!window.PairController.state.code",
+                         timeout=15000)
+    code = pl.evaluate("() => window.PairController.state.code")
+    pf.evaluate("(c) => window.PairController.join(c)", code)
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.phase === 'selecting'"
+            " && window.PairController.state.memberDrive === false"
+            " && window.PairController.state.spreadId === null"
+            " && Object.keys(window.PairController.state.presence || {}).length >= 2",
+            timeout=15000)
+
+    n0 = len(_sent(pl, {"SET_ACTIVITY"}))
+    assert pl.evaluate("() => window.PairController.changeWork()") is True
+    # Legacy STATE intentionally hides the browse boolean unless the
+    # member-drive intersection exists, so the client-side regression oracle
+    # is the wire request itself: the first explicit changeWork must emit
+    # exactly one selecting frame even though the derived phase is already
+    # selecting in the no-work state.
+    assert len(_sent(pl, {"SET_ACTIVITY"})) == n0 + 1
+
+
 def test_initial_shared_work_selection_syncs_list(devs):
     """member-drive regression: pair two devices before either has opened a
     work, close one side's local launcher list, then open shared browse from
