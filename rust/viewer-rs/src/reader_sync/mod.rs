@@ -3479,6 +3479,14 @@ mod tests {
     /// Small but fully valid resolver output — digest, spread table and the
     /// resolver-added initial ref all pass finish_load's validation.
     fn test_manifest() -> Value {
+        test_manifest_with_offset(0)
+    }
+
+    /// Same valid resolver output parameterized by spread offset — a
+    /// SET_OFFSET commit must finish with a manifest whose spread table and
+    /// offset actually describe the requested epoch, not a reused offset-0
+    /// fixture that only happens to pass weak validation.
+    fn test_manifest_with_offset(offset: i64) -> Value {
         let pages = vec![
             json!({"folder": "work", "name": "p001.png"}),
             json!({"folder": "work", "name": "p002.png"}),
@@ -3492,12 +3500,12 @@ mod tests {
             "folder": "work",
             "pages": ["p001.png", "p002.png"],
         }]);
-        let plan = model::build_spread_plan(plan_chapters.as_array().unwrap(), 0).unwrap();
+        let plan = model::build_spread_plan(plan_chapters.as_array().unwrap(), offset).unwrap();
         let spread_table: Vec<Value> = plan.iter().map(model::serialize_spread).collect();
         let mut manifest = json!({
             "v": protocol::PROTOCOL_VERSION,
             "folder": "work",
-            "offset": 0,
+            "offset": offset,
             "chapters": chapters,
             "pageRefs": pages,
             "spreadTable": spread_table,
@@ -4495,10 +4503,11 @@ mod tests {
             .session(&sid)
             .and_then(|s| s.pending_load.clone())
             .expect("non-no-op flip starts a load");
-        inner.finish_load(&sid, &job2, Ok(test_manifest()));
+        inner.finish_load(&sid, &job2, Ok(test_manifest_with_offset(1)));
         assert_eq!(gen(&inner, &sid), 2, "SET_OFFSET commit is also a causal boundary");
     }
 
+    #[tokio::test]
     async fn set_offset_trigger_ack_carries_across_epoch_commit() {
         // SET_OFFSET is a load job too: a non-no-op flip starts a resolver
         // whose commit rolls the epoch. Its trigger ACK must carry across the
@@ -4560,7 +4569,7 @@ mod tests {
             .and_then(|s| s.pending_load.clone())
             .expect("non-no-op SET_OFFSET starts a load job");
         assert_eq!(job2.kind, "set_offset");
-        inner.finish_load(&sid, &job2, Ok(test_manifest()));
+        inner.finish_load(&sid, &job2, Ok(test_manifest_with_offset(1)));
         {
             let s = inner.session(&sid).unwrap();
             assert_eq!(s.work_epoch, 2);
