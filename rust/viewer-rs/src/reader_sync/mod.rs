@@ -2586,7 +2586,7 @@ impl Inner {
                 s.invitation.state == "open",
             )
         }).unwrap_or((false, false, false));
-        if stored_role == "leader" && !lifecycle_capable && !paired && lifecycle_dependent {
+        if stored_role == "leader" && !lifecycle_capable && lifecycle_dependent {
             self.end_session(&sid, REASON_UNSUPPORTED);
             self.reject(
                 link_id,
@@ -7430,6 +7430,35 @@ mod tests {
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);
         resume_leader_once(&mut inner, &reg, &l3, &sid, &leader, &token, &[], "dep-resume");
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert!(inner.session(&sid).is_none());
+    }
+
+    #[tokio::test]
+    async fn paired_strict_epoch_resume_without_lifecycle_capability_fails_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, follower) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        let (leader, token) = {
+            let s = inner.session(&sid).unwrap();
+            let m = s.leader().unwrap();
+            (m.id.clone(), m.resume_token.clone())
+        };
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(follower))]), "strict-cap-kick"));
+        assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
+        inner.detach_link(&l1);
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader, &token, &[], "strict-cap-resume");
         let rej = next_json(&mut r3);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
