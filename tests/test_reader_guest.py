@@ -794,8 +794,12 @@ def test_match_session_mints_live_guest_token(guest_server):
         assert data["role"] == "leader"
         token = data.get("guestToken")
         assert token
+        assert re.fullmatch(r"\d{6}", data["code"])
         assert data["invite"]["state"] == "open"
         assert data["invite"]["guestToken"] == token
+        redeemed = _redeem(guest_server, token)
+        assert redeemed.status_code == 200, redeemed.text
+        assert _guest_cookie_value(redeemed) == token
         ws.send(_req("LEAVE", sid=data["sessionId"], rid="lv"))
     finally:
         ws.close()
