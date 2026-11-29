@@ -2264,6 +2264,12 @@ impl Inner {
             ]);
             self.send_obj(&lid, &frame);
         }
+        // Seat consumption is an authoritative invitation transition too:
+        // lifecycle leaders must clear the previously open bearer copy even
+        // though rotation only happens if the candidate disappears.
+        if self.session(sid).is_some_and(Self::lifecycle_capable) {
+            self.send_invite_to_leader(sid);
+        }
         tracing::info!("reader-sync link={} member={} pending join", link_id, mid);
     }
 
@@ -2434,6 +2440,11 @@ impl Inner {
             }
         }
         self.broadcast_state(sid);
+        // Approval closes the invitation. Distribute the null-secret invite
+        // object after the state commit so stale open QR material is cleared.
+        if self.session(sid).is_some_and(Self::lifecycle_capable) {
+            self.send_invite_to_leader(sid);
+        }
         tracing::info!("reader-sync member={} approved member={}", mid, pid);
     }
 
@@ -6236,7 +6247,13 @@ mod tests {
         );
         let join_ack = next_json(&mut r2);
         let candidate = join_ack["data"]["memberId"].as_str().unwrap().to_string();
-        let _ = next_json(&mut r1); // JOIN_REQUEST
+        let join_request = next_json(&mut r1);
+        assert_eq!(join_request["type"], "JOIN_REQUEST");
+        let pending_invite = next_json(&mut r1);
+        assert_eq!(pending_invite["type"], "INVITE");
+        assert_eq!(pending_invite["invite"]["state"], "pending");
+        assert!(pending_invite["invite"]["code"].is_null());
+        assert!(pending_invite["invite"]["guestToken"].is_null());
 
         inner.dispatch(
             &reg,

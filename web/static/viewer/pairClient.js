@@ -1724,6 +1724,10 @@
         _code = null;
         _guestToken = null;
       }
+      // The tab-scoped credential copy is a second bearer surface. Keep its
+      // flat code/token fields in step with every authoritative transition,
+      // not only admission/resume binding, while retaining resume credentials.
+      if (_member) _store();
     }
 
     function _onInvite(f) {
