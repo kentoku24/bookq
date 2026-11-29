@@ -670,6 +670,13 @@
   }
 
   function _onClientEvent(e) {
+    if (e && e.type === 'error' && e.reason === 'load_cancelled') {
+      // Follower removal invalidates an uncommitted leader load server-side.
+      // The session survives in lifecycle mode, so the bootstrap latch must
+      // re-arm; otherwise the replacement follower is approved into a
+      // selecting session that can never receive the initial OPEN_WORK.
+      _openWorkSent = false;
+    }
     if (e && e.type === 'ended') {
       _teardown();
       if (e.reason === 'incompatible' &&

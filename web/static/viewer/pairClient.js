@@ -101,7 +101,9 @@
     LEFT: 'left', REJECTED: 'rejected', CODE_EXPIRED: 'code_expired',
     RESUME_EXPIRED: 'resume_expired', SESSION_LOST: 'session_lost',
     RESUME_IN_USE: 'resume_in_use', CREDENTIALS_LOST: 'credentials_lost',
-    INCOMPATIBLE: 'incompatible', ERROR: 'error',
+    INCOMPATIBLE: 'incompatible', KICKED: 'kicked', OWNER_DISABLED: 'owner_disabled',
+    RESET: 'reset', UNSUPPORTED: 'unsupported', DEDUP_EXHAUSTED: 'dedup_exhausted',
+    ERROR: 'error',
   };
 
   // RESUME REJECT reasons: value === terminal endReason, null === keep retrying
@@ -120,6 +122,8 @@
   var END_REASON_MAP = {
     left: 'left', rejected: 'rejected', code_expired: 'code_expired',
     resume_expired: 'resume_expired', shutdown: 'session_lost',
+    kicked: 'kicked', owner_disabled: 'owner_disabled', reset: 'reset',
+    unsupported: 'unsupported', dedup_exhausted: 'dedup_exhausted', internal: 'error',
   };
   var LIFECYCLE_EVENTS = ['hidden', 'visible', 'pagehide', 'pageshow',
                         'online', 'offline'];
