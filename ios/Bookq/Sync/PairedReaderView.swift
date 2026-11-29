@@ -135,7 +135,8 @@ struct PairedReaderView: View {
     // MARK: - Chrome
 
     private func closeReader() {
-        if let folder = pair.projection?.chapterFolder
+        if PairReaderGate.closeRevealsWork(pair.phase),
+           let folder = pair.projection?.chapterFolder
             ?? pair.manifest?.spreadTable.first?.chapterFolder {
             model.showContainingFolder(forWork: folder)
         }
