@@ -715,8 +715,7 @@
     pageSliderWrap.classList.remove("visible");
     imgContainer.classList.remove("loading");
     spinner.style.display = "none";
-    sidebar.classList.add("open"); viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+    openSidebar({explicit: false, source: "viewer-teardown"});
   }
 
   // resetToTop / restoreBrowse / returnToBrowse delegated to hash.js
@@ -1143,10 +1142,10 @@
   // the F-key handler) goes through syncSidebarA11y so inert/aria-hidden
   // can never drift from the class.
   function syncSidebarA11y(){
-    const open = sidebar.classList.contains("open");
-    setInert(sidebar, !open);
-    if (open) sidebar.removeAttribute("aria-hidden");
-    else sidebar.setAttribute("aria-hidden", "true");
+    // SidebarUI is a required shell module (watchdog composition marker);
+    // delegating directly keeps a missing/partial module loud instead of
+    // silently growing a second a11y implementation here.
+    window.SidebarUI.syncA11y();
   }
   // H4(b): the resume pill is only meaningful while visible; hiding it must
   // also remove it from the tab order.
@@ -1158,20 +1157,36 @@
   }
   function hideResumeBtn(){ resumeBtn.classList.add("hidden"); setInert(resumeBtn, true); sidebar.classList.remove("has-resume"); }
   function showResumeBtn(){ resumeBtn.classList.remove("hidden"); setInert(resumeBtn, false); sidebar.classList.add("has-resume"); }
-  function closeSidebar(){ sidebar.classList.remove("open"); viewer.classList.remove("sidebar-open"); hideResumeBtn(); closeHeaderMenu({focus:false}); syncSidebarA11y(); }
+  function closeSidebar(opts){
+    // Every close funnels through SidebarUI, whose synchronous transition
+    // event carries immutable {open,explicit,source} provenance. A partial
+    // shell missing sidebar.js is repaired by the watchdog; member-drive
+    // fails closed through the version marker in the meantime.
+    window.SidebarUI.close(opts || {});
+    hideResumeBtn();
+    closeHeaderMenu({focus:false});
+  }
   try { window.closeSidebar = closeSidebar; window.setInert = setInert; window.syncSidebarA11y = syncSidebarA11y; } catch(e) { console.warn(e); }
+  // Versioned sidebar-transition composition marker: this app.js funnels
+  // shell-owned sidebar mutation through SidebarUI and therefore emits
+  // synchronous provenance events. member-drive close/open semantics cannot
+  // be implemented without that guarantee — legacy SWR-cached app.js fails
+  // the composition closed. index.html watchdog 必須 marker。
+  try {
+    if (window.SidebarUI.apiVersion >= 1) {
+      window.BOOKQ_SIDEBAR_TRANSITION_API = 1;
+    }
+  } catch(e) { console.warn(e); }
   // The visual side of opening the drawer — shared with browse/pairSync.js
   // (paired scroll-mirror opens the follower's sidebar without a nav intent).
-  function openSidebar(){
-    sidebar.classList.add("open");
-    viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+  function openSidebar(opts){
+    window.SidebarUI.open(opts || {});
     updateResumeButton();
   }
   try { window.openSidebar = openSidebar; } catch(e) { console.warn(e); }
   function toggleSidebar(){
-    if (sidebar.classList.contains("open")) { closeSidebar(); return; }
-    openSidebar();
+    if (sidebar.classList.contains("open")) { closeSidebar({explicit:true}); return; }
+    openSidebar({explicit:true, source:"user-toggle"});
     if (currentFolder) {
       // Opening the sidebar over a reader is a "back to the folder list"
       // request — it goes through the navigation port (default handler
@@ -1187,7 +1202,7 @@
   folderName.addEventListener("click", toggleSidebar);
   document.getElementById("sidebar-header").addEventListener("click", e => {
     if (e.target.tagName === "INPUT") return; // don't close when typing in search
-    closeSidebar();
+    closeSidebar({explicit:true});
   });
   document.addEventListener("keydown", e => {
     if (e.key !== "Escape") return;
@@ -1198,7 +1213,7 @@
     // now — Escape must dismiss IT first, not the sidebar behind it.
     if (bottomSheet.classList.contains("open")) { closeFilterSheet(); return; }
     if (document.querySelector(".ux-pop")) { closeAllPartialPops(); return; }
-    closeSidebar(); hideResumeBtn();
+    closeSidebar({explicit:true}); hideResumeBtn();
   });
 
   // ── load folders ──
@@ -1594,6 +1609,7 @@
   }
   try { window.fvGuardPath = _fvGuard; } catch(e) { console.warn(e); }
   function navigateToFolder(path){
+    _settleViewerRestore();
     // Folder navigation supersedes any in-flight URL restore/load — claim
     // a new restore generation so a pending guest-redeem .catch (hash.js)
     // can't restore the stale invite hash over the browsed URL. (pushState
@@ -2334,8 +2350,7 @@
     currentFolder = null; chapterList = []; chapterBoundaries = [];
     currentBrowsePath = null; urlStackReplace(location.pathname + location.search);
     try { if (window.BrowseMatchSort) window.BrowseMatchSort.clear(); } catch(e) { console.warn(e); }
-    sidebar.classList.add("open"); viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+    openSidebar({explicit: false, source: "navigation-reset"});
     renderView();
   }
 
@@ -2365,8 +2380,8 @@
       urlStackReplace(_topUrl);
     } catch(e){}
     // 7) ペア解除がサイドバー状態を触る可能性があるため最終状態をここで確定
-    sidebar.classList.add("open"); viewer.classList.add("sidebar-open");
-    syncSidebarA11y();
+    openSidebar({explicit: false, source: "hidden-redirect"});
+    _settleViewerRestore();
   }
   try { window.redirectHiddenToTop = redirectHiddenToTop; } catch(e) { console.warn(e); }
 
@@ -2386,7 +2401,7 @@
         }
         return;
       }
-      if (_g === "hidden"){ redirectHiddenToTop(); return; }
+      if (_g === "hidden"){ _settleViewerRestore(); redirectHiddenToTop(); return; }
     }
     // spec §6: 接続中は open を結果待ちにキューし、オフライン確定で正式に
     // 拒否する (グレータイルと同じ理由をトーストで明示)。接続中に即座に
@@ -2398,6 +2413,7 @@
         return;
       }
       showErrorToast("オフラインのため読めません");
+      _settleViewerRestore();
       return;
     }
     if (_shallowMode){
@@ -2444,6 +2460,7 @@
     spinner.style.display = "block";
     pageSliderWrap.classList.remove("visible");
     closeSidebar();
+    _settleViewerRestore();
 
     try {
       const siblings = getSiblingLeafFolders(fullPath);
@@ -3701,6 +3718,11 @@
     // a replaceState write — no hashchange event, and snapTo's debounced
     // re-write hits the same-URL early return.
     if (typeof window.replaceViewerState === "function") window.replaceViewerState();
+    // A paired commit can win the boot race before solo URL restoration:
+    // the committed reader is the terminal viewer-restoration classification,
+    // so the provisional-boot browse gate must not survive into later
+    // explicit shared browsing.
+    _settleViewerRestore();
   }
 
   // LEAVE-equivalent: restore the pre-pair solo layout verbatim and resume
@@ -3993,9 +4015,9 @@
       case "ArrowLeft": if (images.length) navTurn(1, false, "key"); break;
       case "f": case "F":
   if (sidebar.classList.contains("open")) {
-    closeSidebar();
+    closeSidebar({explicit:true});
   } else {
-    openSidebar();
+    openSidebar({explicit:true, source:"user-key"});
     if (viewMode === 'tile') window.BrowseRender.renderTiles();
     else if (viewMode === 'list') window.BrowseRender.renderList();
     else if (viewMode === 'card') window.BrowseRender.renderCards();
@@ -5333,6 +5355,34 @@
     // wiring 完了の結合マーカー（watchdog の混在検査対象）
     window.__BOOKQ_VISIBILITY = true;
   }
+  // A viewer-restoration boot (#/view/...) makes the HTML-initial open
+  // sidebar provisional: it reflects unrestored boot DOM, not browsing.
+  // pairSync must not emit mirror frames from it — a reload during paired
+  // reading would otherwise yank the peer's sidebar open over their reader.
+  // The state is armed synchronously during boot (pair traffic cannot
+  // exist yet) and cleared only when restoration reaches a terminal
+  // classification: the reader actually opens, restoration is abandoned
+  // into browse, or the user deliberately navigates. Queued restorations
+  // (pendingNav) keep it set. SidebarUI is the single owner — partial-SWR
+  // shells fail closed because pairSync cannot read boot state without it.
+  function _settleViewerRestore(){
+    try {
+      if (window.SidebarUI && typeof window.SidebarUI.settleViewerRestore === "function") {
+        window.SidebarUI.settleViewerRestore();
+      }
+    } catch(e) { console.warn(e); }
+  }
+  try {
+    var _bootSt = (typeof parseViewerHash === "function") ? parseViewerHash() : null;
+    // sidebar.js normally arms this state during its own initial evaluation;
+    // repeating the exact parsed classification here keeps the boot gate
+    // correct when a partial/test shell evaluates the module after the hash
+    // was already written. SidebarUI, not a mutable token, is the writer.
+    if (_bootSt && _bootSt.folder && window.SidebarUI &&
+        typeof window.SidebarUI.beginViewerRestore === "function") {
+      window.SidebarUI.beginViewerRestore();
+    }
+  } catch(e) { console.warn(e); }
   if (window.Connectivity){
     restoreOfflineFirst().then(()=>{ applyUrlState(); });
   } else {

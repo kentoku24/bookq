@@ -300,14 +300,23 @@
     if (pageSliderWrap) pageSliderWrap.classList.remove("visible");
     if (imgContainer) imgContainer.classList.remove("loading");
     if (spinner) spinner.style.display = "none";
-    var sidebar = document.getElementById("sidebar");
-    var viewer = document.getElementById("viewer");
-    if (sidebar) sidebar.classList.add("open");
-    if (viewer) viewer.classList.add("sidebar-open");
-    if (typeof window.syncSidebarA11y === 'function') try { window.syncSidebarA11y(); } catch(e) { console.warn(e); }
+    // Even the degraded fallback must not mutate sidebar state directly:
+    // provenance travels through SidebarUI's synchronous transition API.
+    // A partial-SWR shell without it may use the legacy app open API, but
+    // never re-opens the class mutation side door.
+    if (window.SidebarUI && typeof window.SidebarUI.open === 'function') {
+      try { window.SidebarUI.open({explicit: false, source: 'viewer-teardown'}); }
+      catch(e) { console.warn(e); }
+    } else if (typeof window.openSidebar === 'function') {
+      try { window.openSidebar({explicit: false, source: 'viewer-teardown'}); }
+      catch(e) { console.warn(e); }
+    } else if (typeof window.syncSidebarA11y === 'function') {
+      try { window.syncSidebarA11y(); } catch(e) { console.warn(e); }
+    }
   }
 
   function resetToTop() {
+    try { if (window.SidebarUI) window.SidebarUI.settleViewerRestore(); } catch(e) { console.warn(e); }
     // ルート（作品一覧）はアンカーを使わない: 常に上端。ビューア復帰の文脈も切る。
     try { if (window.BrowseScroll) window.BrowseScroll.clearViewerReturn(); } catch(e) { console.warn(e); }
     _teardownViewer();
@@ -320,6 +329,7 @@
   }
 
   function restoreBrowse(path) {
+    try { if (window.SidebarUI) window.SidebarUI.settleViewerRestore(); } catch(e) { console.warn(e); }
     // ビューア復帰の章は teardown 前の live 状態から確定する（URL の p= は 200ms
     // デバウンスで古いので使わない）。☰ 復帰はこの関数が 2 回走る
     // （returnToBrowse と、pushBrowseUrl の history.go(-1) 後の hashchange）ため、

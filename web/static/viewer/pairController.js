@@ -14,10 +14,11 @@
  *    request through client.sendIntent(); committed STATE frames return
  *    through ViewerNavigation.applyCommittedState() → PairedView — never
  *    through request(), so a remote apply can never echo as a user intent.
- *  - Leader browse semantics: opening the sidebar pauses the shared session
- *    at 'selecting' (SET_ACTIVITY), closing without a pick resumes it
- *    ('active') and replays the newest held commit; a follower picking a
- *    work releases the pair first, then runs the pick as a plain solo op.
+ *  - Sidebar transition semantics: in the member-drive composition an
+ *    explicit user open/close drives the orthogonal shared-browse control
+ *    plane through SidebarUI events. The older leader-only pause/resume
+ *    reading of sidebar close remains only as the legacy/mixed-pair
+ *    fallback; it is not the end-state authority model.
  *  - Session end (leave/END/reject/expiry) restores the solo handler,
  *    tears paired rendering down and drops every subscription/listener.
  */
@@ -31,15 +32,18 @@
   var _subs = [];            // PairUI subscribers (unsub via returned fn)
   var _eventSubs = [];       // client event subscribers (ui-sync relay etc.)
   var _navUnuse = null;      // installed ViewerNavigation handler's unuse()
-  var _sideObs = null;       // MutationObserver on #sidebar class
-  var _sideOpen = null;      // last observed .open state
+  var _sideObs = null;       // legacy MutationObserver fallback on #sidebar class
+  var _sideOpen = null;      // last observed .open state in that fallback
+  var _sideListener = null;  // semantic sidebar-transition listener
   var _openWorkSent = false; // leader bootstrap OPEN_WORK already dispatched
   var _selIssued = false;    // a SET_ACTIVITY selecting is outstanding
+  var _wireBrowse = null;    // last authoritative shared-browse bool (member-drive)
   var _sawJoinReq = false;   // joinRequest edge — auto-approve (#114)
-  var _heldCommit = null;    // newest suppressed commit while leader browses
+  var _heldCommit = null;    // newest suppressed commit while a member browses
   var _pendingCommit = null; // newest commit held while visibility is pending
   var _lastApply = null;     // newest committed args, for display re-arm
   var _appliedKey = null;    // display key of the newest APPLIED commit
+  var _applyDepth = 0;       // re-entrancy guard around committed display applies
   var _resolveGen = 0;       // generation guard for async page resolution
   var _sent = [];            // intent audit log (tests: 1 op = 1 request)
 
@@ -62,6 +66,20 @@
     var el = typeof document !== 'undefined' &&
              document.getElementById('sidebar');
     return !!(el && el.classList && el.classList.contains('open'));
+  }
+
+  /* Committed display applies are re-entrant in the synchronous-transition
+   * shell: enterPairStrip programmatically closes the sidebar, and that
+   * close event returns to this controller before the new manifest's apply
+   * has finished. The depth guard lets the close handler tell that internal
+   * close apart from a user cancel without reintroducing source inference. */
+  function _applyDisplay(snap, manifest, o) {
+    _applyDepth++;
+    try {
+      return _VN().applyCommittedState(snap, manifest, o);
+    } finally {
+      _applyDepth--;
+    }
   }
 
   /* ── FolderVisibility gates (hidden top-level roots) ──
@@ -104,6 +122,20 @@
 
   /* ── committed-state sink ── */
 
+  /* Drive authority for this client/mode. The new client surface exposes
+   * `canDrive` (trust-aware). Only a stale pre-trust pairClient shell has
+   * no such field — a rolled-back server still yields a boolean because the
+   * new pairClient infers legacy member trust when the server omits it —
+   * `undefined` there means the legacy surface, whose authority is purely
+   * role-based, so fall back to `role === 'leader'` rather than dead-ending
+   * every drive action or bailing picks to solo. An explicit boolean
+   * `false` is the new client genuinely denying drive and never falls back. */
+  function _driveAllowed(st) {
+    if (!st) return false;
+    if (typeof st.canDrive === 'boolean') return st.canDrive;
+    return st.role === 'leader';
+  }
+
   /* What the display actually shows for a commit — phase/presence flaps
    * (selecting/active/paused activity echoes) don't move it, but a work
    * pick or a remote turn does. */
@@ -111,6 +143,28 @@
     if (!snap) return '';
     return [snap.manifestVersion, snap.spreadId, snap.offset,
             snap.leaderSide].join('|');
+  }
+
+  /* May this client/mode be holding a shared-browse echo behind the open
+   * list? `localRole` is the role of THIS member (never the commit's
+   * origin): legacy mode lets only the leader drive that list. In
+   * member-drive mode the snapshot's explicit browse bit is the authority
+   * that the list is a shared surface — except during the open roundtrip:
+   * after we issue SET_ACTIVITY selecting and before the browse:true STATE
+   * lands, every snap still carries the bit false, so the bit alone would
+   * deny the hold exactly while the user is opening the list. `selIssued`
+   * covers that window; it clears on the wire close edge and on local
+   * close, so it cannot outlive the shared browse itself. Guests never
+   * hold that echo. */
+  function _mayHoldSharedBrowseEcho(localRole, memberDrive, trust, browseOpen, selIssued) {
+    // Only an explicit guest is denied. A pre-trust server never emits trust
+    // and an old pairClient never infers it, so absent trust is the legacy
+    // case where every member was full — treating it as guest denial would
+    // strip the legacy leader of echo-holding in the mixed-shell direction
+    // (new controller + old pairClient).
+    if (trust === 'guest') return false;
+    if (memberDrive === true) return browseOpen === true || selIssued === true;
+    return localRole === 'leader';
   }
 
   function _applyCommitted(snap, manifest, o) {
@@ -135,29 +189,149 @@
       return;
     }
     _lastApply = {snap: snap, manifest: manifest, o: o};
-    var leader = !!(o && o.role === 'leader');
-    if (leader && _sidebarOpen() && _displayKey(snap) === _appliedKey) {
-      // Leader is browsing the shared-work list: an echo that changes
+    var stNow = _client ? _client.state : null;
+    var memberDrive = !!(stNow && stNow.memberDrive === true);
+    var mayHoldSharedBrowseEcho = _mayHoldSharedBrowseEcho(
+      o && o.role, memberDrive, stNow && stNow.trust,
+      !!(snap && snap.browse === true), _selIssued);
+    if (mayHoldSharedBrowseEcho && _sidebarOpen() &&
+        _displayKey(snap) === _appliedKey) {
+      // A member is browsing the shared-work list: an echo that changes
       // nothing on screen must not rip the grid away — hold it; the
       // newest held commit replays on close. This has to key on display
       // state, not phase: a dead member pins the derived phase at
-      // 'paused' even while the leader selects, so a peer-away STATE
+      // 'paused' even while the member selects, so a peer-away STATE
       // would otherwise apply, re-enter the torn-down pair strip and
       // slam the sidebar shut. Real display moves (work pick, remote
       // turn) still apply immediately and close the list.
       _heldCommit = _lastApply;
       return;
     }
-    var ret = _VN().applyCommittedState(snap, manifest, o);
+    // This commit is being applied rather than held. Any older held commit
+    // is causally superseded now; keeping it would let the programmatic
+    // close inside enterPairStrip replay the previous work into the middle
+    // of this apply.
+    _heldCommit = null;
+    var ret = _applyDisplay(snap, manifest, o);
     _appliedKey = _displayKey(snap);
     return ret;
   }
 
-  /* ── sidebar observer: leader browse pauses/resumes the session ── */
+  /* ── sidebar transitions: user browse intent enters/leaves the control plane ── */
 
-  function _ensureSidebarObs() {
-    if (_sideObs || typeof document === 'undefined' ||
-        typeof MutationObserver !== 'function') return;
+  function _legacyLeaderCloseEndsBrowse(st, selectionIssued) {
+    return !!(st && st.role === 'leader' &&
+              (selectionIssued || st.phase === 'selecting'));
+  }
+
+  /* Consume one semantic transition. `explicit` is immutable provenance
+   * captured at the producer, so the display replay below cannot overwrite
+   * or race it the way the old mutable close token could. */
+  function _handleSidebarTransition(open, explicit) {
+    var st = _client ? _client.state : null;
+    if (!_memberBound(st) || !_paired(st)) return;
+    if (open) {
+      // Only a direct user open foregrounds shared selection. Mirror,
+      // restore, teardown and wire-driven opens are all programmatic — an
+      // ephemeral receipt must never flip the pair into explicit shared
+      // browse by itself.
+      if (!explicit) return;
+      var mayOpen = _driveAllowed(st);
+      var wireOpen = _browseOpenOnWire(st);
+      var precommit = st.phase === 'selecting' && !st.spreadId;
+      if (mayOpen && !_selIssued && !wireOpen && !precommit) {
+        // Only a real wire send counts as outstanding — a socket-drop
+        // local look must not make a later close emit endBrowse. The
+        // pre-pair launcher is not shared browse either: before the first
+        // committed work the derived phase is already selecting, and both
+        // tabs can still have their local folder list open.
+        _selIssued = _client.setActivity('selecting') === true;
+      }
+      return;
+    }
+    // Re-arm the shared display first, then resume the session — covers
+    // cancel-after-browse on the leader and any member whose local browse
+    // tore the paired strip down without a commit landing. A close emitted
+    // by enterPairStrip itself is internal to an in-progress commit apply,
+    // not a cancel; replaying there would nest the previous manifest inside
+    // the new one (the synchronous event has no microtask delay to hide it).
+    var pv = _PV();
+    if (_applyDepth === 0 && _heldCommit) {
+      var c = _heldCommit;
+      _heldCommit = null;
+      try {
+        _applyDisplay(c.snap, c.manifest, c.o);
+        _appliedKey = _displayKey(c.snap);
+      } catch (e) { /* display replays are best-effort */ }
+    } else if (_applyDepth === 0 && _lastApply && pv &&
+               typeof pv.isActive === 'function' && !pv.isActive()) {
+      var d = _lastApply;
+      try {
+        _applyDisplay(d.snap, d.manifest, d.o);
+        _appliedKey = _displayKey(d.snap);
+      } catch (e2) { /* idem */ }
+    }
+    if (st.memberDrive === true) {
+      // New close semantics: active/suspended alone never end shared
+      // browse. Only an explicit local close gesture carries endBrowse;
+      // programmatic closes (mirror disarm, work pick, navigation) do not.
+      // An explicit member close emits endBrowse unconditionally: the
+      // server close is idempotent, so conditioning on the locally
+      // observed browse/open-request state can only drop a real user
+      // intent — a mirror auto-open can precede the browse:true STATE,
+      // and a close in that window would otherwise leave the server-side
+      // open standing exactly when the user is rejecting it (Hickey).
+      if (explicit && _driveAllowed(st)) {
+        _selIssued = false;
+        _client.setActivity('active', {endBrowse: true});
+      } else {
+        _selIssued = false;
+      }
+    } else if (_legacyLeaderCloseEndsBrowse(st, _selIssued)) {
+      // Mixed-capability fallback: preserve the legacy leader-close
+      // meaning exactly, because the old peer has no endBrowse concept.
+      _selIssued = false;
+      _client.setActivity('active');
+    }
+  }
+
+  function _sidebarTransitionsComposed() {
+    try {
+      return window.BOOKQ_SIDEBAR_TRANSITION_API >= 1 &&
+        !!(window.SidebarUI && window.SidebarUI.apiVersion >= 1);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function _ensureSidebarBridge() {
+    if (typeof document === 'undefined') return;
+    if (_sidebarTransitionsComposed()) {
+      // Composition can only improve while deferred scripts finish loading:
+      // if an early state notification installed the partial-shell observer
+      // before app.js published its marker, retire that approximation as soon
+      // as the synchronous provenance channel is actually available.
+      if (_sideObs) {
+        try { _sideObs.disconnect(); } catch (e) { /* idempotent */ }
+        _sideObs = null;
+        _sideOpen = null;
+      }
+      if (!_sideListener) {
+        _sideListener = function (e) {
+          var d = e && e.detail;
+          if (!d) return;
+          _handleSidebarTransition(d.open === true, d.explicit === true);
+        };
+        window.addEventListener('bookq:sidebar-transition', _sideListener);
+      }
+      return;
+    }
+    if (_sideListener || _sideObs) return;
+    // Partial-SWR fallback only: an old app.js mutates classes without
+    // provenance. member-drive is composition-gated off there, so this
+    // observer preserves legacy role semantics until the watchdog repairs
+    // the script set. It is never installed in the consistent shell.
+    if (typeof MutationObserver !== 'function') return;
     var el = document.getElementById('sidebar');
     if (!el) return;
     _sideOpen = el.classList.contains('open');
@@ -165,40 +339,25 @@
       var open = el.classList.contains('open');
       if (open === _sideOpen) return;
       _sideOpen = open;
-      var st = _client ? _client.state : null;
-      if (!_memberBound(st) || !_paired(st)) return;
-      if (open) {
-        if (st.role === 'leader' && !_selIssued && st.phase !== 'selecting') {
-          _selIssued = true;
-          _client.setActivity('selecting');
-        }
-        return;
-      }
-      // Close: re-arm the shared display first, then resume the session —
-      // covers cancel-after-browse on the leader and any member whose local
-      // browse tore the paired strip down without a commit landing.
-      var pv = _PV();
-      if (_heldCommit) {
-        var c = _heldCommit;
-        _heldCommit = null;
-        try {
-          _VN().applyCommittedState(c.snap, c.manifest, c.o);
-          _appliedKey = _displayKey(c.snap);
-        } catch (e) { /* display replays are best-effort */ }
-      } else if (_lastApply && pv && typeof pv.isActive === 'function' &&
-                 !pv.isActive()) {
-        var d = _lastApply;
-        try {
-          _VN().applyCommittedState(d.snap, d.manifest, d.o);
-          _appliedKey = _displayKey(d.snap);
-        } catch (e2) { /* idem */ }
-      }
-      if (st.role === 'leader' && (_selIssued || st.phase === 'selecting')) {
-        _selIssued = false;
-        _client.setActivity('active');
-      }
+      // Legacy provenance approximation: opens are user-visible browse
+      // intent; closes are treated as programmatic for member-drive purposes
+      // (legacy close authority does not use the explicit bit).
+      _handleSidebarTransition(open, open);
     });
     _sideObs.observe(el, {attributes: true, attributeFilter: ['class']});
+  }
+
+  function _dropSidebarBridge() {
+    if (_sideListener) {
+      try { window.removeEventListener('bookq:sidebar-transition', _sideListener); }
+      catch (e) { /* idempotent */ }
+      _sideListener = null;
+    }
+    if (_sideObs) {
+      try { _sideObs.disconnect(); } catch (e) { /* idempotent */ }
+      _sideObs = null;
+    }
+    _sideOpen = null;
   }
 
   /* ── paired navigation handler ── */
@@ -212,11 +371,26 @@
     return _VN().request(intent);   // re-enters the default (solo) handler
   }
 
-  /* The one non-data intent for the leader: browsing the work list. */
-  function _leaderBrowse(via) {
-    var ok = _client ? _client.sendIntent({type: 'browse'}) : false;
-    _record({type: 'browse', via: via}, ok);
-    _selIssued = _selIssued || ok;
+  function _browseOpenOnWire(st) {
+    return !!(st && (st.memberDrive === true
+      ? st.browse === true
+      : st.phase === 'selecting'));
+  }
+
+  /* The one non-data drive intent: browsing the work list. */
+  function _driveBrowse(via) {
+    // A sidebar user-open reaches here immediately after its synchronous
+    // transition event already issued the same SET_ACTIVITY. The open is
+    // server-idempotent, but one gesture must not put two opens on the wire;
+    // _selIssued is the same-gesture dedupe. Do not use the derived phase as
+    // proof of an already-open browse here: in compatibility mode the
+    // pre-commit no-work state is also selecting, and skipping on that basis
+    // would swallow the leader's first explicit changeWork.
+    if (!_selIssued) {
+      var ok = _client ? _client.sendIntent({type: 'browse'}) : false;
+      _record({type: 'browse', via: via}, ok);
+      _selIssued = _selIssued || ok;
+    }
     if (typeof window.returnToBrowse === 'function') {
       try { window.returnToBrowse(); } catch (e) { /* browse is local */ }
     }
@@ -292,7 +466,7 @@
       .catch(function () { done(null); });
   }
 
-  function _leaderOpenWork(intent) {
+  function _driveOpenWork(intent) {
     var gen = ++_resolveGen;
     function emit(page) {
       // A leader pick of a hidden work (incl. one whose root was hidden
@@ -350,17 +524,21 @@
       }
       case 'openWork':
         // 通常モードでの禁止作品 pick — wire に出さず同期を解除してトップへ。
-        // (_leaderOpenWork re-checks at emit time for the async resolve.)
+        // (_driveOpenWork re-checks at emit time for the async resolve.)
         if (_visBlocksFolder(intent.folder)) {
           _denyHiddenWork();
           return true;
         }
-        return st.role === 'leader' ? _leaderOpenWork(intent)
-                                    : _bailToSolo(intent);
+        if (_driveAllowed(st)) {
+          return _driveOpenWork(intent);
+        }
+        return _bailToSolo(intent);
       case 'browse':
-        if (st.role === 'leader') return _leaderBrowse(intent.via);
-        // Follower browsing is a local look at the list — the pair stays
-        // (a work PICK is what releases it); the next commit pulls the
+        if (_driveAllowed(st)) {
+          return _driveBrowse(intent.via);
+        }
+        // Legacy follower browsing is a local look at the list — the pair
+        // stays (a work PICK is what releases it); the next commit pulls the
         // shared display back in front. Mirrors the solo browse case.
         _record({type: 'browse', via: intent.via, local: true}, true);
         if (typeof window.returnToBrowse === 'function') {
@@ -409,7 +587,8 @@
     // The open book is a hidden root in normal mode — never send it as the
     // shared work; deny like a solo open of the same folder.
     if (_visBlocksFolder(folder)) { _denyHiddenWork(); return; }
-    var ok = _client.sendIntent({type: 'openWork', folder: folder, page: page});
+    var ok = _client.sendIntent({type: 'openWork', folder: folder, page: page,
+                                 auto: true});
     _record({type: 'openWork', via: 'pair-bootstrap', folder: folder,
              page: page}, ok);
     // A dropped send (transient link loss) retries on the next state notify.
@@ -420,13 +599,13 @@
     _uninstallNav();
     _openWorkSent = false;
     _selIssued = false;
+    _wireBrowse = null;
     _heldCommit = null;
     _pendingCommit = null;
     _lastApply = null;
     _appliedKey = null;
     _resolveGen++;
-    if (_sideObs) { try { _sideObs.disconnect(); } catch (e) {} _sideObs = null; }
-    _sideOpen = null;
+    _dropSidebarBridge();
     try {
       var pv = _PV();
       if (pv && typeof pv.leave === 'function') pv.leave();
@@ -434,7 +613,29 @@
   }
 
   function _onClientState(st) {
-    if (st && st.phase !== 'selecting') _selIssued = false;
+    var browseExplicit = !!(st && (st.memberDrive === true ||
+        st.browse === true || (st.browseGeneration || 0) > 0));
+    if (browseExplicit) {
+      // Track the authoritative shared-browse boolean independently of the
+      // derived phase and independently of the current capability
+      // intersection. A RESUME downgrade closes browse and loses memberDrive
+      // in the same STATE; the additive browse:false+generation encoding is
+      // what lets that close reach this handler. The closeSidebar call is
+      // deliberately programmatic (no explicit marker), so it cannot echo
+      // endBrowse.
+      var browseNow = st.browse === true;
+      if (_wireBrowse === true && !browseNow) {
+        _selIssued = false;
+        if (_sidebarOpen() && typeof window.closeSidebar === 'function') {
+          try { window.closeSidebar(); } catch (e) { /* best-effort */ }
+        }
+      }
+      _wireBrowse = browseNow;
+    } else {
+      _wireBrowse = null;
+      // Legacy mixed-pair fallback keeps the old phase-derived meaning.
+      if (st && st.phase !== 'selecting') _selIssued = false;
+    }
     // Auto-approve (#114): a JOIN reaching the leader is answered at once —
     // there is no manual approve step in the UI. Edge-triggered so a pending
     // request yields exactly one APPROVE; client.approve() is idempotent for
@@ -447,17 +648,16 @@
     var bound = _memberBound(st) && _paired(st);
     if (bound && !_navUnuse) {
       _installNav();
-      _ensureSidebarObs();
+      _ensureSidebarBridge();
     } else if (!bound && _navUnuse) {
       _uninstallNav();
     }
-    if (!bound && _sideObs) {
-      try { _sideObs.disconnect(); } catch (e) { /* idempotent */ }
-      _sideObs = null;
-      _sideOpen = null;
+    if (!bound && (_sideObs || _sideListener)) {
+      _dropSidebarBridge();
       _heldCommit = null;
       _pendingCommit = null;
       _appliedKey = null;
+      _wireBrowse = null;
     }
     if (bound) _maybeBootstrapWork(st);
     _notify();
@@ -491,6 +691,25 @@
     _notify();
   }
 
+  function _pairSyncSupportsMemberDrive() {
+    try {
+      // member-drive is a composition property, not a pairSync property:
+      // - pairSync (API>=3) consumes transition provenance plus generation semantics;
+      // - app.js sidebar-transition API emits synchronous provenance — without it
+      //   an explicit user close is indistinguishable from a programmatic one,
+      //   endBrowse never emits, and shared browse wedges open server-side;
+      // - pairClient (API>=2) forwards browseGeneration — without it the
+      //   client's own frames drop server-side during explicit opens.
+      // Any SWR-stale component fails the whole composition closed into
+      // legacy leader-drive semantics.
+      return window.BOOKQ_BROWSE_SYNC_API >= 3 &&
+        window.BOOKQ_SIDEBAR_TRANSITION_API >= 1 &&
+        window.BOOKQ_PAIR_CLIENT_API >= 2;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function _ensureClient() {
     if (_client) return _client;
     if (!globalThis.PairClient ||
@@ -498,6 +717,15 @@
       throw new Error('pairClient unavailable');
     }
     _client = globalThis.PairClient.createClient({
+      // This controller implements explicit member-drive close/endBrowse,
+      // but that is only half of the composition: pairSync must also
+      // understand generation/open-close semantics. A stale SWR-cached
+      // pairSync cannot be detected by the old boolean marker, so opt in
+      // only when its versioned API marker is present. Mixed shells fail
+      // closed into legacy leader-drive semantics.
+      features: _pairSyncSupportsMemberDrive()
+        ? [globalThis.PairClient.CAP_MEMBER_DRIVE || 'member-drive-v1']
+        : [],
       webrtc: {},                 // enable the webrtc-dc upgrade path
       applyState: _applyCommitted,
       onEvent: _onClientEvent,
@@ -644,12 +872,14 @@
     swapSides: function () {
       return _client ? _client.swapSides() : false;
     },
-    /* Leader "作品変更": pause the session at 'selecting' and open the
-     * shared-work list locally; the next tile pick goes out as OPEN_WORK. */
+    /* Member "作品変更": legacy pairs keep this leader-only; when the
+     * member-drive capability intersects, either member may enter shared
+     * browse. Guests remain excluded through canDrive. */
     changeWork: function () {
       var st = _client ? _client.state : null;
-      if (!_memberBound(st) || st.role !== 'leader') return false;
-      return _leaderBrowse('change-work');
+      if (!_memberBound(st) ||
+          !(_driveAllowed(st))) return false;
+      return _driveBrowse('change-work');
     },
     sendIntent: function (intent) {
       return _client ? _client.sendIntent(intent) : false;
@@ -717,6 +947,8 @@
   if (window.__BOOKQ_TEST_MODE__ === 'true') {
     window.__pairCtlTest = {
       applyCommitted: _applyCommitted,
+      driveAllowed: _driveAllowed,
+      mayHoldSharedBrowseEcho: _mayHoldSharedBrowseEcho,
       get pendingCommit() { return _pendingCommit; },
       get heldCommit() { return _heldCommit; },
     };
@@ -727,7 +959,11 @@
         document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', _boot);
     } else if (typeof document !== 'undefined') {
-      _boot();
+      /* Defer-script execution is already after parsing, but pairSync is
+       * still a later sibling script. Boot-time credential resume must not
+       * compose the client before that script has had a chance to publish
+       * its versioned API marker. */
+      setTimeout(_boot, 0);
     }
   }
 })();

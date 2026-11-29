@@ -6,7 +6,7 @@ test server, no protocol fakes.
 Covers the #84 machine-checkable criteria: shared-spread establishment from
 the leader's current PageRef, exactly one wire request per user input on
 every input path, leader/follower convergence, leader browse→selecting→
-cancel→work-change phases, follower work change = LEAVE + solo, shared-anchor
+cancel→work-change phases, member-drive follower work changes, shared-anchor
 URL/progress writes (blank side never saves null), one hashchange listener,
 swipe/remote races converging on the latest commit, transport fallback, and
 zero sockets in solo mode.
@@ -14,6 +14,7 @@ zero sockets in solo mode.
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -117,6 +118,27 @@ def _pair_now(pl, pf, timeout=15000):
         # round-trip to settle the session into 'reading' before ops.
         p.wait_for_function(
             "() => window.PairController.state.phase === 'reading'",
+            timeout=timeout)
+
+
+def _pair_without_work(pl, pf, timeout=15000):
+    """Pair two top-screen devices with no current reader work.
+
+    The initial no-manifest state is intentionally phase='selecting' even
+    though shared browse is still closed (ADR 0004), so this is the state
+    machine edge that a plain phase-only mirror arm cannot distinguish.
+    """
+    pl.evaluate("() => window.PairController.create()")
+    pl.wait_for_function("() => !!window.PairController.state.code",
+                         timeout=timeout)
+    code = pl.evaluate("() => window.PairController.state.code")
+    pf.evaluate("(c) => window.PairController.join(c)", code)
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.phase === 'selecting'"
+            " && window.PairController.state.memberDrive === true"
+            " && window.PairController.state.spreadId === null"
+            " && Object.keys(window.PairController.state.presence || {}).length >= 2",
             timeout=timeout)
 
 
@@ -347,6 +369,208 @@ def test_follower_initiated_turn_converges(devs):
 
 # ── leader browse / work change ───────────────────────────────────────────
 
+def test_legacy_first_change_work_sends_browse_open(devs):
+    """Compatibility-mode regression: with member-drive capability absent,
+    the no-work phase is still derived as selecting, but that phase alone is
+    not proof that shared browse is open. The leader's first explicit
+    changeWork must still put SET_ACTIVITY selecting on the wire; otherwise
+    the server browse bit never opens (and guests cannot drive the list)."""
+    pl, pf = devs
+    for p in (pl, pf):
+        p.evaluate("() => { window.BOOKQ_BROWSE_SYNC_API = 0; }")
+    pl.evaluate("() => window.PairController.create()")
+    pl.wait_for_function("() => !!window.PairController.state.code",
+                         timeout=15000)
+    code = pl.evaluate("() => window.PairController.state.code")
+    pf.evaluate("(c) => window.PairController.join(c)", code)
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.phase === 'selecting'"
+            " && window.PairController.state.memberDrive === false"
+            " && window.PairController.state.spreadId === null"
+            " && Object.keys(window.PairController.state.presence || {}).length >= 2",
+            timeout=15000)
+
+    n0 = len(_sent(pl, {"SET_ACTIVITY"}))
+    assert pl.evaluate("() => window.PairController.changeWork()") is True
+    # Legacy STATE intentionally hides the browse boolean unless the
+    # member-drive intersection exists, so the client-side regression oracle
+    # is the wire request itself: the first explicit changeWork must emit
+    # exactly one selecting frame even though the derived phase is already
+    # selecting in the no-work state.
+    frames = _sent(pl, {"SET_ACTIVITY"})
+    assert len(frames) == n0 + 1
+    assert (frames[-1].get("payload") or {}).get("state") == "selecting"
+
+
+def test_initial_shared_work_selection_syncs_list(devs):
+    """member-drive regression: pair two devices before either has opened a
+    work, close one side's local launcher list, then open shared browse from
+    the other side. Because the no-work phase is already 'selecting', browse
+    opening does NOT produce a phase edge — the mirror must arm on the
+    orthogonal browse edge, send the first frame, auto-open the peer list,
+    and mirror the first folder navigation."""
+    pl, pf = devs
+    pl.evaluate("() => window.closeSidebar()")
+    _pair_without_work(pl, pf)
+
+    assert pf.evaluate("() => window.PairController.changeWork()") is True
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.browse === true"
+            " && window.PairController.state.phase === 'selecting'",
+            timeout=15000)
+        p.wait_for_function(
+            "() => document.getElementById('sidebar').classList.contains('open')",
+            timeout=10000)
+
+    pf.eval_on_selector(
+        "#tile-grid .tile[data-path='series']", "el => el.click()")
+    for p in (pl, pf):
+        p.wait_for_function("() => window.currentBrowsePath === 'series'",
+                            timeout=15000)
+    assert any(f.get("type") == "UI_SYNC" for f in _sent(pf)), \
+        "the member opening shared browse must put mirror frames on the wire"
+
+
+def test_passive_mirror_autoopen_emits_no_set_activity(devs):
+    """t-wada round-8 mutation killer: a valid post-commit casual mirror
+    frame passively auto-opens the receiver sidebar. Without the
+    open-intent suppression, the controller's observer would treat that
+    programmatic open as a user open and emit SET_ACTIVITY selecting —
+    flipping the pair into explicit shared browse with the PASSIVE
+    receiver serialized as opener. Assert no such frame leaves the
+    receiver and the server browse stays closed; positive control: a real
+    user open afterwards still emits the explicit open."""
+    pl, pf = devs
+    _open(pl, "long", "p005.png")
+    _pair_now(pl, pf)
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.phase === 'reading'",
+            timeout=15000)
+    pf.wait_for_function(
+        "() => window.PairController.state.browse === false"
+        " && window.PairController.state.browseGeneration >= 1",
+        timeout=15000)
+    # follower's own sidebar is closed in the reader
+    pf.evaluate("() => window.closeSidebar()")
+    pf.wait_for_function(
+        "() => !document.getElementById('sidebar').classList.contains('open')",
+        timeout=5000)
+    sent_before = len(_sent(pf))
+
+    # leader emits a valid tagged post-commit casual mirror frame
+    pl.evaluate(
+        """() => window.PairController.sendUiSync({
+             view: 'browse', path: null, top: 0, viewH: 100, mode: 'tile',
+             browseGeneration: window.PairController.state.browseGeneration})""")
+    # it must relay and passively open the follower's sidebar
+    pf.wait_for_function(
+        "() => document.getElementById('sidebar').classList.contains('open')",
+        timeout=10000)
+    pf.wait_for_timeout(800)
+    # the passive open must NOT have produced any SET_ACTIVITY — the wire
+    # spy is the oracle: control-plane frames travel the websocket even
+    # when the data plane is WebRTC (the navigation-port intent log never
+    # records direct setActivity calls, so it cannot pin this).
+    new_frames = _sent(pf)[sent_before:]
+    assert not any(
+        f.get("type") == "SET_ACTIVITY" for f in new_frames), \
+        f"passive mirror open must not enter the control plane: {new_frames}"
+    assert pf.evaluate("() => window.PairController.state.browse") is False
+
+    # t-wada round-9 (b) killer: an explicit user close in this window —
+    # passively mirror-opened sidebar, no authoritative browse open — must
+    # still emit endBrowse. Gating emission on the locally observed browse
+    # bit drops the user's close authority exactly here.
+    close_baseline = len(_sent(pf))
+    pf.evaluate("() => window.closeSidebar({explicit: true})")
+    pf.wait_for_function(
+        "() => (window.__wsLog || []).some("
+        "f => f.type === 'SET_ACTIVITY' && f.payload && f.payload.endBrowse === true)",
+        timeout=5000)
+    close_frames = _sent(pf)[close_baseline:]
+    assert any(
+        f.get("type") == "SET_ACTIVITY"
+        and (f.get("payload") or {}).get("endBrowse") is True
+        for f in close_frames), \
+        f"explicit close of a passive mirror must emit endBrowse: {close_frames}"
+
+    # positive control: the observer is not broken — a deliberate user open
+    # via changeWork still enters explicit shared browse
+    assert pf.evaluate("() => window.PairController.changeWork()") is True
+    pf.wait_for_function(
+        "() => window.PairController.state.browse === true", timeout=15000)
+
+
+def test_leader_reload_during_reading_does_not_yank_peer_sidebar(devs):
+    """Linus round-8 HIGH regression: the sidebar starts open in the HTML,
+    and a RESUME state can arm pairSync before reader restoration runs.
+    The arm-edge auto-seed must not fire from that unrestored DOM — the
+    peer must stay in the reader and no mirror frame may leave the
+    reloaded leader before real browsing input."""
+    pl, pf = devs
+    _open(pl, "long", "p005.png")
+    _pair_now(pl, pf)
+    # both are reading the committed work
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.phase === 'reading'",
+            timeout=15000)
+
+    # Make the boot race deterministic instead of depending on a warm
+    # offline snapshot winning before RESUME. A cold boot has no tree snapshot
+    # to restore from, and the delayed tree fetch keeps the HTML-initial open
+    # sidebar unrestored long enough for the pair rejoin to arm pairSync.
+    # Without the boot gate this window is exactly where the arm-edge seed
+    # leaves the reloaded leader and yanks the peer back to the list.
+    pl.evaluate(
+        """() => Promise.all([
+             window.OfflineTree && window.OfflineTree.delTree
+               ? window.OfflineTree.delTree() : Promise.resolve(),
+             window.caches && caches.delete ? caches.delete('bookq-api-v2') : Promise.resolve()
+           ])""")
+    def slow_tree(route):
+        time.sleep(0.4)
+        route.continue_()
+    pl.route("**/api/v1/tree*", slow_tree)
+    pl.reload()
+    pl.wait_for_selector(".tile", timeout=15000)
+    # leader rejoins the pair via stored credentials
+    pl.wait_for_function(
+        "() => window.PairController.state.status === 'connected'"
+        " || window.PairController.state.status === 'loading'",
+        timeout=20000)
+    # settle: boot restoration, RESUME processing, any stray timers
+    pf.wait_for_timeout(1500)
+    # no mirror frame may have left the reloaded leader
+    assert not any(f.get("type") == "UI_SYNC" for f in _sent(pl)), \
+        "a reload during reading must not emit mirror frames before real input"
+    # the follower must still be in the reader, sidebar closed
+    assert pf.evaluate(
+        "() => document.getElementById('sidebar').classList.contains('open')") is False
+    assert pf.evaluate(
+        "() => !!(window.PairedView && window.PairedView.state"
+        " && window.PairedView.state().active)") is True
+
+
+def test_sidebar_open_sends_exactly_one_browse_open(devs):
+    """☰ is one user input: the synchronous transition provenance and the
+    navigation-port browse intent must not both put SET_ACTIVITY selecting
+    on the wire."""
+    pl, pf = devs
+    _open(pl, "long", "p005.png")
+    _pair_now(pl, pf)
+
+    n0 = len(_sent(pl, {"SET_ACTIVITY"}))
+    pl.eval_on_selector("#menu-btn", "el => el.click()")
+    pl.wait_for_function(
+        "() => window.PairController.state.browse === true",
+        timeout=15000)
+    assert len(_sent(pl, {"SET_ACTIVITY"})) == n0 + 1
+
+
 def test_leader_browse_selecting_cancel_then_change_work(devs):
     pl, pf = devs
     _open(pl, "long", "p005.png")
@@ -363,7 +587,7 @@ def test_leader_browse_selecting_cancel_then_change_work(devs):
             timeout=15000)
 
     # Cancel: closing the sidebar returns the leader to the shared spread.
-    pl.evaluate("() => window.closeSidebar()")
+    pl.evaluate("() => window.closeSidebar({explicit: true})")
     for p in (pl, pf):
         p.wait_for_function(
             "() => window.PairController.state.phase === 'reading'",
@@ -388,31 +612,43 @@ def test_leader_browse_selecting_cancel_then_change_work(devs):
     assert _pv(pl)["spreadId"] == _pv(pf)["spreadId"]
 
 
-def test_follower_work_change_leaves_pair(devs):
-    """followerの作品変更はLEAVE後の単独操作: the session ends for both and
-    the leader's solo book/position are untouched by the work pick itself."""
+def test_follower_work_change_relays_over_real_datachannel(devs):
+    """member-drive: a follower OPEN_WORK stays in the pair and, once the
+    real browser WebRTC upgrade is up, rides the follower→leader DataChannel.
+    The follower's control WS must not carry the sequenced op; the leader's
+    relayed copy must carry payload.origin='follower'."""
     pl, pf = devs
     _open(pl, "long", "p005.png")
     _open(pf, "series/vol1")
     _pair_now(pl, pf)
     assert _pv(pl)["active"] is True
+    for p in (pl, pf):
+        p.wait_for_function(
+            "() => window.PairController.state.transport === 'webrtc-dc'",
+            timeout=15000)
 
+    f0 = len(_sent(pf, {"OPEN_WORK"}))
+    l0 = len(_sent(pl, {"OPEN_WORK"}))
     pf.evaluate(
         "() => window.ViewerNavigation.request("
         "{type:'openWork', folder:'simple_manga', via:'tile'})")
     for p in (pl, pf):
         p.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
+            "() => window.currentFolder === 'simple_manga'"
+            " && window.PairController.state.phase === 'reading'"
+            " && window.PairController.state.status === 'connected'",
             timeout=15000)
-        p.wait_for_function(
-            "() => !(window.PairedView && window.PairedView.state"
+        assert p.evaluate(
+            "() => !!(window.PairedView && window.PairedView.state"
             " && window.PairedView.state().active)")
-    # follower's pick became a solo open; leader fell back to its own book.
-    pf.wait_for_function("() => window.currentFolder === 'simple_manga'")
-    assert pf.evaluate("() => window.images.length") == 5
-    pl.wait_for_function("() => window.currentFolder === 'long'")
-    assert pl.evaluate("() => window.images.length") == 30
-    assert pl.evaluate("() => window.images[window.currentIdx].name") == "p005.png"
+
+    follower_wire = _sent(pf, {"OPEN_WORK"})[f0:]
+    leader_wire = _sent(pl, {"OPEN_WORK"})[l0:]
+    assert not follower_wire,         "follower sequenced ops must leave on the DataChannel, not its control WS"
+    relayed = [f for f in leader_wire
+               if (f.get("payload") or {}).get("origin") == "follower"]
+    assert relayed, "leader must relay the follower's DataChannel OPEN_WORK"
+    assert relayed[-1]["payload"]["folder"] == "simple_manga"
 
 
 def _kill_ws(pg):
@@ -487,8 +723,8 @@ def test_peer_away_leader_browse_stays_on_tile_list(devs):
 
 
 def test_peer_away_follower_browse_opens_tile_list(devs):
-    """相手不在 on the follower: ☰ opens the tile list locally (browse never
-    touches the wire for followers) and a pick LEAVEs into a solo open."""
+    """相手不在 on the follower: member-drive semantics survive the leader's
+    temporary absence — the shared tile list opens and a pick commits in-pair."""
     pl, pf = devs
     _open(pl, "long", "p005.png")
     _open(pf, "series/vol1")
@@ -509,11 +745,12 @@ def test_peer_away_follower_browse_opens_tile_list(devs):
     pf.eval_on_selector(
         ".tile[data-path='simple_manga']", "el => el.click()")
     pf.wait_for_function(
-        "() => window.PairController.state.status === 'ended'"
-        " || window.PairController.state.status === 'idle'",
+        "() => window.currentFolder === 'simple_manga'"
+        " && window.PairController.state.status === 'peer-away'",
         timeout=15000)
-    pf.wait_for_function(
-        "() => window.currentFolder === 'simple_manga'", timeout=15000)
+    assert pf.evaluate(
+        "() => !!(window.PairedView && window.PairedView.state"
+        " && window.PairedView.state().active)")
 
 
 def test_offline_leave_flushes_leave_and_frees_peer(devs):

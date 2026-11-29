@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SIDEBAR_JS = REPO_ROOT / "web" / "static" / "browse" / "sidebar.js"
 PAIR_SYNC_JS = REPO_ROOT / "web" / "static" / "browse" / "pairSync.js"
 
 _SC = "document.getElementById('sidebar-scroll')"
@@ -22,6 +23,7 @@ def pair_page(any_browser):
     pg = context.new_page()
     pg.goto("about:blank")
     pg.evaluate(SETUP_JS)
+    pg.add_script_tag(path=str(SIDEBAR_JS))
     pg.add_script_tag(path=str(PAIR_SYNC_JS))
     yield pg
     context.close()
@@ -116,11 +118,12 @@ SETUP_JS = r"""
   window.scrollPositions = {};
   window.getScrollKey = function (p) { return 'k|' + (p || ''); };
   window.getNodeAt = function () { return {type: 'folder'}; };
-  window.openSidebar = function () {
-    document.getElementById('sidebar').classList.add('open');
+  window.BOOKQ_SIDEBAR_TRANSITION_API = 1;
+  window.openSidebar = function (opts) {
+    window.SidebarUI.open(opts || {});
   };
-  window.closeSidebar = function () {
-    document.getElementById('sidebar').classList.remove('open');
+  window.closeSidebar = function (opts) {
+    window.SidebarUI.close(opts || {});
   };
   window.renderView = function () {};
   window.updateBrowseHeader = function () {};
