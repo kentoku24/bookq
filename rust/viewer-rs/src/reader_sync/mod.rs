@@ -6471,6 +6471,150 @@ mod tests {
     }
 
 
+
+    fn resume_leader_once(
+        inner: &mut Inner,
+        reg: &Arc<Registry>,
+        link_id: &str,
+        sid: &str,
+        member_id: &str,
+        token: &str,
+        features: &[&str],
+        rid: &str,
+    ) {
+        inner.dispatch(
+            reg,
+            link_id,
+            &req_named(
+                "RESUME",
+                sid,
+                protocol::frame(&[
+                    ("memberId", Value::String(member_id.into())),
+                    ("resumeToken", Value::String(token.into())),
+                    ("features", Value::Array(features.iter().map(|f| Value::String((*f).into())).collect())),
+                ]),
+                rid,
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_resume_repairs_lost_open_invite_grant() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "repair-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let mid = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let old_grant = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        inner.guest.revoke_token(&old_grant);
+        inner.detach_link(&l1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        resume_leader_once(&mut inner, &reg, &l2, &sid, &mid, &token, &[CAP_PAIR_LIFECYCLE], "repair-resume");
+        let ack2 = next_json(&mut r2);
+        assert_eq!(ack2["type"], "ACK");
+        assert_eq!(ack2["data"]["invite"]["state"], "open");
+        assert_eq!(ack2["data"]["invite"]["inviteEpoch"], 2);
+        let fresh = ack2["data"]["invite"]["guestToken"].as_str().unwrap().to_string();
+        assert_ne!(fresh, old_grant);
+        assert!(matches!(inner.guest.status(&fresh), GrantStatus::Valid(_)));
+    }
+
+    #[tokio::test]
+    async fn legacy_generation_one_resume_matrix() {
+        // Live generation-1 grant: legacy RESUME remains compatible.
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "legacy-live-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let mid = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        inner.detach_link(&l1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        resume_leader_once(&mut inner, &reg, &l2, &sid, &mid, &token, &[], "legacy-live-resume");
+        assert_eq!(next_json(&mut r2)["type"], "ACK");
+        assert!(inner.session(&sid).is_some());
+
+        // Lost generation-1 grant: legacy cannot repair and fails closed.
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("CREATE", "", protocol::frame(&[]), "legacy-lost-create"));
+        let ack = next_json(&mut r3);
+        let sid2 = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let mid2 = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token2 = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let grant2 = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        inner.guest.revoke_token(&grant2);
+        inner.detach_link(&l3);
+        let (l4, mut r4) = mk_link(&mut inner);
+        let _ = next_json(&mut r4);
+        resume_leader_once(&mut inner, &reg, &l4, &sid2, &mid2, &token2, &[], "legacy-lost-resume");
+        let rej = next_json(&mut r4);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert!(inner.session(&sid2).is_none());
+    }
+
+    #[tokio::test]
+    async fn rotated_lifecycle_dependent_resume_without_capability_fails_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "dep-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let leader = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "dep-join"));
+        let join_ack = next_json(&mut r2);
+        let candidate = join_ack["data"]["memberId"].as_str().unwrap().to_string();
+        inner.dispatch(&reg, &l1, &req_named("REJECT", &sid, protocol::frame(&[("memberId", Value::String(candidate))]), "dep-reject"));
+        assert_eq!(inner.session(&sid).unwrap().invitation.generation, 2);
+        inner.detach_link(&l1);
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader, &token, &[], "dep-resume");
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert!(inner.session(&sid).is_none());
+    }
+
+    #[tokio::test]
+    async fn follower_replacement_destroys_removed_member_dedup_namespace() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        {
+            let s = inner.session_mut(&sid).unwrap();
+            s.dedup.insert(format!("{}:collision", mid2), sequenced_ack("READY", "collision", &sid));
+            s.dedup_order.push_back(format!("{}:collision", mid2));
+        }
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2.clone()))]), "dedup-kick"));
+        let s = inner.session(&sid).unwrap();
+        assert!(!s.dedup.keys().any(|k| k.starts_with(&format!("{}:", mid2))));
+        assert!(!dedup_has_tombstone(s, &format!("{}:collision", mid2)));
+    }
+
     #[tokio::test]
     async fn untracked_test_mode_owner_is_not_reaped_as_disabled() {
         let directory = Arc::new(crate::users::UserDirectory::test_with(&[(
