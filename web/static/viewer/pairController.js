@@ -723,9 +723,19 @@
       // pairSync cannot be detected by the old boolean marker, so opt in
       // only when its versioned API marker is present. Mixed shells fail
       // closed into legacy leader-drive semantics.
-      features: _pairSyncSupportsMemberDrive()
-        ? [globalThis.PairClient.CAP_MEMBER_DRIVE || 'member-drive-v1']
-        : [],
+      features: (function () {
+        var out = [];
+        // Lifecycle is independent of member-drive, but only advertise it
+        // when the loaded pairClient itself exposes the new capability
+        // marker; an SWR-stale client cannot apply MEMBER_EPOCH/INVITE.
+        if (globalThis.PairClient.CAP_PAIR_LIFECYCLE) {
+          out.push(globalThis.PairClient.CAP_PAIR_LIFECYCLE);
+        }
+        if (_pairSyncSupportsMemberDrive()) {
+          out.push(globalThis.PairClient.CAP_MEMBER_DRIVE || 'member-drive-v1');
+        }
+        return out;
+      })(),
       webrtc: {},                 // enable the webrtc-dc upgrade path
       applyState: _applyCommitted,
       onEvent: _onClientEvent,

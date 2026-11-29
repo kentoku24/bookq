@@ -89,6 +89,53 @@ describe('pairClient wire composition', () => {
     }
   });
 
+
+  it('stamps sequenced ops with the current MEMBER_EPOCH relay fence', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.sent.length = 0;
+    client.sendIntent({type: 'openWork', folder: 'f', page: null});
+    const before = t.sent.find((f) => f.type === 'OPEN_WORK');
+    expect(before).toBeTruthy();
+    expect('relayEpoch' in before.payload).toBe(false);
+
+    t.emit({
+      v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+      memberEpoch: 1, relayEpoch: 'relay-1',
+    });
+    t.sent.length = 0;
+    client.sendIntent({type: 'openWork', folder: 'f', page: null});
+    const after = t.sent.filter((f) => f.type === 'OPEN_WORK').pop();
+    expect(after).toBeTruthy();
+    expect(after.payload.relayEpoch).toBe('relay-1');
+  });
+
+  it('adopts INVITE rotations as the distributable code and guest token', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    expect(client.state.code).toBe('123456');
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 2, state: 'open', code: '222222', guestToken: 'gt2',
+        expiresInSec: 300, offerStartedAt: null,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+    expect(client.state.guestToken).toBe('gt2');
+    expect(client.state.invite.state).toBe('open');
+    expect(client.state.invite.inviteEpoch).toBe(2);
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, state: 'pending', code: null, guestToken: null,
+        expiresInSec: 300, offerStartedAt: null,
+      },
+    });
+    expect(client.state.code).toBe(null);
+    expect(client.state.guestToken).toBe(null);
+    expect(client.state.invite.state).toBe('pending');
+  });
+
   it('infers legacy member trust when the server never emits trust', async () => {
     // Pre-trust server rollback: the ACK carries no trust field at all.
     // Guests cannot exist in such a deployment, so absence is unambiguous —

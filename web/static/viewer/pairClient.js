@@ -50,6 +50,7 @@
    * additive within wire v1; absence on either member means the server and
    * this client must both preserve the legacy leader-only browse model. */
   var CAP_MEMBER_DRIVE = 'member-drive-v1';
+  var CAP_PAIR_LIFECYCLE = 'pair-lifecycle-v1';
   var DEFAULT_PATH = '/ws/reader-sync';
   var STORAGE_KEY = 'bookq.readerSync.v1';
   /* Cross-tab persist record (localStorage): lets a member rejoin after its
@@ -372,6 +373,9 @@
     var _roleIntent = null;          // role shown while an entry op is in flight
     var _code = null;
     var _guestToken = null;          // CREATE ACK's guest-access token (leader only)
+    var _invite = null;              // latest authoritative invitation object
+    var _memberEpoch = 0;            // approved-follower removal generation
+    var _relayEpoch = null;          // current relay fence from MEMBER_EPOCH
     var _pendingMember = null;       // {memberId,name} awaiting leader approval
     var _approvedMemberId = null;    // memberId an APPROVE was already sent for
     var _link = null;                // {t, open, gone, gen}
@@ -535,6 +539,8 @@
         sessionId: _member ? _member.sessionId : null,
         code: _code,
         guestToken: _guestToken,
+        invite: _invite,
+        memberEpoch: _memberEpoch,
         joinRequest: !!_pendingMember,
         side: _side(),
         transport: _effPlane(),
@@ -1015,6 +1021,13 @@
         type: type,
         payload: payload || {},
       };
+      if (_relayEpoch && f.payload && typeof f.payload === 'object' &&
+          _RELAYABLE[type] === 1) {
+        var stamped = {};
+        for (var pk in f.payload) stamped[pk] = f.payload[pk];
+        stamped.relayEpoch = _relayEpoch;
+        f.payload = stamped;
+      }
       if (over) for (var k in over) f[k] = over[k];
       return f;
     }
@@ -1186,6 +1199,9 @@
       if (!keepRole) _roleIntent = null;
       _code = null;
       _guestToken = null;
+      _invite = null;
+      _memberEpoch = 0;
+      _relayEpoch = null;
       _pendingMember = null;
       _approvedMemberId = null;
     }
@@ -1634,6 +1650,8 @@
           _approvedMemberId = null;
           _notify(); return;
         case 'STATE': _onState(f); return;
+        case 'MEMBER_EPOCH': _onMemberEpoch(f); return;
+        case 'INVITE': _onInvite(f); return;
         case 'MANIFEST': _onManifest(f); return;
         case 'APPLIED':
           if (typeof f.revision === 'number' && f.requestId) {
@@ -1660,6 +1678,43 @@
       }
     }
 
+    function _adoptInvite(inv) {
+      if (!inv || typeof inv !== 'object') return;
+      _invite = inv;
+      if (typeof inv.inviteEpoch === 'number') {
+        // invitation generation is informational only; memberEpoch is the
+        // relay fence. Keeping both exposed lets the UI redraw exactly the
+        // invitation generation the server distributed.
+      }
+      if (inv.state === 'open') {
+        if (typeof inv.code === 'string') _code = inv.code;
+        if (typeof inv.guestToken === 'string') _guestToken = inv.guestToken;
+      } else {
+        _code = null;
+        _guestToken = null;
+      }
+    }
+
+    function _onInvite(f) {
+      if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      _adoptInvite(f.invite);
+      _event('invite', {invite: _invite});
+      _notify();
+    }
+
+    function _onMemberEpoch(f) {
+      if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      if (typeof f.memberEpoch === 'number' && f.memberEpoch >= _memberEpoch) {
+        _memberEpoch = f.memberEpoch;
+      }
+      if (typeof f.relayEpoch === 'string' && f.relayEpoch) {
+        _relayEpoch = f.relayEpoch;
+      }
+      _event('member-epoch', {memberEpoch: _memberEpoch,
+                              relayEpoch: _relayEpoch});
+      _notify();
+    }
+
     function _onHello() {
       _connecting = false;
       if (_entry && !_entry.sent) {
@@ -1682,6 +1737,7 @@
       _roleIntent = _member.role;
       if (d.code) _code = d.code;
       if (d.guestToken) _guestToken = d.guestToken;
+      if (d.invite && typeof d.invite === 'object') _adoptInvite(d.invite);
       _readyFor = null;                              // READY must re-arm
       _store();
       _retry = 0;
@@ -2215,6 +2271,9 @@
       _roleIntent = null;
       _code = null;
       _guestToken = null;
+      _invite = null;
+      _memberEpoch = 0;
+      _relayEpoch = null;
       _pendingMember = null;
       _clearCreds();
       if (_sig) { _sig = null; }
@@ -2303,8 +2362,9 @@
   // integer generation tags through to the wire instead of stripping them.
   // member-drive advertised without this property silently drops the
   // client's own frames server-side during explicit open sessions, so the
-  // composition gate requires it. index.html watchdog 必須 marker。
-  globalThis.BOOKQ_PAIR_CLIENT_API = 2;
+  // composition gate requires it. API>=3 also applies MEMBER_EPOCH/INVITE
+  // and stamps relayEpoch. index.html watchdog 必須 marker。
+  globalThis.BOOKQ_PAIR_CLIENT_API = 3;
 
   /* Cheap boot check (pairController): does a dead owner's persisted
    * resume record sit inside the resume window? Same staleness rule as
@@ -2380,6 +2440,7 @@
     STATUS: STATUS,
     END_REASON: END_REASON,
     CAP_MEMBER_DRIVE: CAP_MEMBER_DRIVE,
+    CAP_PAIR_LIFECYCLE: CAP_PAIR_LIFECYCLE,
     createClient: createClient,
     domEventTarget: domEventTarget,
     canonicalJson: canonicalJson,

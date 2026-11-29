@@ -38,19 +38,19 @@ describe('pairController member-drive composition gate', () => {
   }
 
   it('does not advertise member-drive with a legacy/unversioned pairSync', async () => {
-    expect(await advertisedFeatures(undefined)).toEqual([]);
-    expect(await advertisedFeatures(1)).toEqual([]);
+    expect(await advertisedFeatures(undefined)).toEqual(['pair-lifecycle-v1']);
+    expect(await advertisedFeatures(1)).toEqual(['pair-lifecycle-v1']);
   });
 
   it('advertises member-drive when pairSync exposes the transition-aware API', async () => {
-    expect(await advertisedFeatures(3)).toEqual(['member-drive-v1']);
+    expect(await advertisedFeatures(3)).toEqual(['pair-lifecycle-v1', 'member-drive-v1']);
   });
 
   it('does not advertise member-drive when the sidebar-transition API is absent', async () => {
     // Partial-SWR hazard: legacy app.js has no sidebar-transition events, so an
     // explicit user close could never emit endBrowse — advertising
     // member-drive would wedge shared browse open server-side.
-    expect(await advertisedFeatures(3, {transitionApi: false})).toEqual([]);
+    expect(await advertisedFeatures(3, {transitionApi: false})).toEqual(['pair-lifecycle-v1']);
   });
 
   it('does not advertise member-drive when the pairClient generation-forwarding marker is absent', async () => {
@@ -60,7 +60,7 @@ describe('pairController member-drive composition gate', () => {
     const saved = window.BOOKQ_PAIR_CLIENT_API;
     delete window.BOOKQ_PAIR_CLIENT_API;
     try {
-      expect(await advertisedFeatures(3)).toEqual([]);
+      expect(await advertisedFeatures(3)).toEqual(['pair-lifecycle-v1']);
     } finally {
       window.BOOKQ_PAIR_CLIENT_API = saved;
     }
@@ -90,7 +90,7 @@ describe('pairController member-drive composition gate', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(createClient).toHaveBeenCalledTimes(1);
-    expect(createClient.mock.calls[0][0].features).toEqual(['member-drive-v1']);
+    expect(createClient.mock.calls[0][0].features).toEqual(['pair-lifecycle-v1', 'member-drive-v1']);
     expect(client.resume).toHaveBeenCalledTimes(1);
   });
 });
