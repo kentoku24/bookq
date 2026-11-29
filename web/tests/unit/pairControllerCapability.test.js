@@ -93,4 +93,24 @@ describe('pairController member-drive composition gate', () => {
     expect(createClient.mock.calls[0][0].features).toEqual(['pair-lifecycle-v1', 'member-drive-v1']);
     expect(client.resume).toHaveBeenCalledTimes(1);
   });
+  it('legacy boolean-only clients auto-approve a repeated candidate once', async () => {
+    vi.resetModules();
+    delete window.PairController;
+    window.BOOKQ_BROWSE_SYNC_API = 3;
+    window.BOOKQ_SIDEBAR_TRANSITION_API = 1;
+    let notify;
+    const client = {
+      create: vi.fn(() => Promise.resolve({})),
+      approve: vi.fn(() => Promise.resolve({approved: true})),
+      subscribe(cb) { notify = cb; return function () {}; },
+      state: {role: 'leader', joinRequest: true},
+    };
+    globalThis.PairClient.createClient = vi.fn(() => client);
+    await import('../../static/viewer/pairController.js');
+    await window.PairController.create();
+    notify(client.state);
+    notify(client.state);
+    expect(client.approve).toHaveBeenCalledTimes(1);
+  });
+
 });

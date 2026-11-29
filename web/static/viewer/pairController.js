@@ -38,6 +38,8 @@
   var _openWorkSent = false; // leader bootstrap OPEN_WORK already dispatched
   var _selIssued = false;    // a SET_ACTIVITY selecting is outstanding
   var _wireBrowse = null;    // last authoritative shared-browse bool (member-drive)
+  var _sawJoinReq = false;   // boolean-only legacy client auto-approve edge
+  var _lastAutoJoinReq = null; // memberId auto-approval dedupe
   var _heldCommit = null;    // newest suppressed commit while a member browses
   var _pendingCommit = null; // newest commit held while visibility is pending
   var _lastApply = null;     // newest committed args, for display re-arm
@@ -641,11 +643,14 @@
     // explicit/programmatic callers.
     var hasReq = !!(st && st.joinRequest && st.role === 'leader');
     if (hasReq && _client) {
-      // pairClient dedupes per candidate memberId internally; calling on
-      // every notification also works when an older cached pairClient only
-      // exposes the boolean joinRequest state.
-      _client.approve().catch(function () { /* wire outcome lands via REJECT/STATE */ });
+      var joinReqId = st.joinRequestMemberId || null;
+      var fresh = joinReqId ? joinReqId !== _lastAutoJoinReq : !_sawJoinReq;
+      if (fresh) _client.approve().catch(function () { /* wire outcome lands via REJECT/STATE */ });
+      if (joinReqId) _lastAutoJoinReq = joinReqId;
+    } else {
+      _lastAutoJoinReq = null;
     }
+    _sawJoinReq = hasReq;
     var bound = _memberBound(st) && _paired(st);
     if (bound && !_navUnuse) {
       _installNav();
