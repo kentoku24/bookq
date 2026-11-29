@@ -285,8 +285,15 @@ final class LibraryStoreTests: XCTestCase {
     /// would render the folder title over an empty filtered grid.
     func testCloseTargetLevelsHiddenDestinationRedirectsToRoot() async throws {
         let s = await loadedOfflineStore(privateTreeJSON)
+        // Downloads in both subtrees — without records the offline
+        // download filter empties every level regardless of visibility,
+        // so the landing list could never be checked at all.
+        s.offline?.testPut(leafRec("Private/vol1"))
+        s.offline?.testPut(leafRec("Public/vol1"))
         s.visibility = try visibilityStore(hiddenRoots: ["Private"])
         XCTAssertEqual(s.closeTargetLevels(forWork: "Private/vol1"), [])
+        XCTAssertEqual(s.levelFolders(path: "").map(\.path), ["Public"],
+                       "the redirect destination renders the visible subset")
     }
 
     /// Visible destinations keep their full resolved chain.
