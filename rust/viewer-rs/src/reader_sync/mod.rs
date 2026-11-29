@@ -3142,6 +3142,7 @@ impl Inner {
         sid: &str,
         member_id: &str,
         reason: &'static str,
+        cache_outcome: bool,
     ) {
         let browse_visible = self
             .session(sid)
@@ -3165,7 +3166,9 @@ impl Inner {
             ("sessionId", Value::String(sid.into())),
             ("snapshot", snap),
         ]);
-        self.dedup_store(sid, &Self::dedup_key(req, member_id), resp.clone());
+        if cache_outcome {
+            self.dedup_store(sid, &Self::dedup_key(req, member_id), resp.clone());
+        }
         self.send_obj(link_id, &resp);
     }
 
@@ -3217,7 +3220,7 @@ impl Inner {
             member_role == "leader" && s.member_epoch > 0
         });
         if relay_bad {
-            self.reject_snapshot(link_id, req, sid, mid, REASON_BAD_RELAY_EPOCH);
+            self.reject_snapshot(link_id, req, sid, mid, REASON_BAD_RELAY_EPOCH, false);
             return;
         }
         // `origin is not None` — any non-null value is checked; a non-str
@@ -3226,7 +3229,7 @@ impl Inner {
         if let Some(o) = origin {
             let o = o.as_str();
             if !o.is_some_and(|s| protocol::ROLES.contains(&s)) || member_role != "leader" {
-                self.reject_snapshot(link_id, req, sid, mid, state::REASON_BAD_ORIGIN);
+                self.reject_snapshot(link_id, req, sid, mid, state::REASON_BAD_ORIGIN, false);
                 return;
             }
             role = o.unwrap().to_string();
@@ -3268,7 +3271,7 @@ impl Inner {
             .session(sid)
             .is_some_and(|s| dedup_has_tombstone(s, &dkey))
         {
-            self.reject_snapshot(&resp_link, req, sid, &eff_id, state::REASON_STALE_REQUEST);
+            self.reject_snapshot(&resp_link, req, sid, &eff_id, state::REASON_STALE_REQUEST, true);
             return;
         }
 
@@ -3284,7 +3287,7 @@ impl Inner {
             self.apply_op(reg, &resp_link, req, sid, mid, &eff_id, &role, &eff_trust)
         })();
         if let Err(r) = result {
-            self.reject_snapshot(&resp_link, req, sid, &eff_id, r.reason);
+            self.reject_snapshot(&resp_link, req, sid, &eff_id, r.reason, true);
         }
     }
 
@@ -6711,6 +6714,7 @@ mod tests {
         let frames = drain_texts(&mut r1);
         assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH));
         assert!(!inner.session(&sid).unwrap().ready.contains(&new_mid));
+        assert!(!inner.session(&sid).unwrap().dedup.keys().any(|k| k.ends_with(":stale-relay-ready")), "transport-authentication failure must not consume replay budget");
 
         // Direct follower server-WS fallback may omit relayEpoch even in a
         // strict epoch; its member binding is the authentication boundary.
