@@ -23,6 +23,7 @@ pub const REQUEST_TYPES: &[&str] = &[
     "JOIN",
     "APPROVE",
     "REJECT",
+    "KICK",
     "RESUME",
     "LEAVE",
     "MATCH",

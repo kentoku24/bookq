@@ -101,6 +101,31 @@ impl GuestStore {
         Some(token)
     }
 
+    pub fn rotate_session(&self, session_id: &str, owner_email: &str, ttl: Duration) -> Option<String> {
+        let token = new_token()?;
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        g.retain(|_, v| v.session_id != session_id && v.expires_at > now);
+        if g.len() >= MAX_GRANTS {
+            if let Some(k) = g
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&k);
+            }
+        }
+        g.insert(
+            token.clone(),
+            Grant {
+                owner_email: owner_email.to_string(),
+                session_id: session_id.to_string(),
+                expires_at: now + ttl,
+            },
+        );
+        Some(token)
+    }
+
     pub fn status(&self, token: &str) -> GrantStatus {
         let mut g = self.inner.lock().unwrap();
         match g.get(token) {
