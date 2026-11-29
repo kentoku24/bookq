@@ -185,6 +185,9 @@ def _await_reinviting_leader(pg, timeout=15000):
         "() => { var s = window.PairController.state;"
         " return s.sessionId && s.phase === 'waiting'"
         " && s.endReason === null"
+        " && s.invite && s.invite.state === 'open'"
+        " && typeof s.code === 'string' && !!s.code"
+        " && typeof s.guestToken === 'string' && !!s.guestToken"
         " && Object.keys(s.presence || {}).length === 1; }",
         timeout=timeout)
     assert pg.evaluate("() => window.PairController.state.status") != "ended"
@@ -952,7 +955,6 @@ def test_follower_leave_restores_follower_and_leader_reinvites(devs):
     _open(pl, "long", "p005.png")
     _open(pf, "series/vol1", "p2.png")
     _pair_now(pl, pf)
-
     pf.evaluate("() => window.PairController.leave()")
     pf.wait_for_function(
         "() => window.PairController.state.status === 'ended'",
