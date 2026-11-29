@@ -955,6 +955,18 @@ def test_follower_leave_restores_follower_and_leader_reinvites(devs):
     _open(pl, "long", "p005.png")
     _open(pf, "series/vol1", "p2.png")
     _pair_now(pl, pf)
+    # Move the shared episode off the leader's original solo page before the
+    # follower leaves; otherwise the assertion below could pass merely by
+    # falling back to the pre-pair solo snapshot.
+    rev0 = _cstate(pl)["revision"]
+    pl.keyboard.press("ArrowLeft")
+    pl.wait_for_function(
+        "(r) => window.PairController.state.revision > r",
+        arg=rev0, timeout=15000)
+    _synced(pl, pf)
+    shared_page = pl.evaluate("() => window.images[window.currentIdx].name")
+    assert shared_page != "p005.png"
+
     pf.evaluate("() => window.PairController.leave()")
     pf.wait_for_function(
         "() => window.PairController.state.status === 'ended'",
@@ -967,7 +979,7 @@ def test_follower_leave_restores_follower_and_leader_reinvites(devs):
     # follower; only the departing follower exits back to its solo snapshot.
     pl.wait_for_function("() => window.currentFolder === 'long'")
     assert pl.evaluate("() => window.images.length") == 30
-    assert pl.evaluate("() => window.images[window.currentIdx].name") == "p005.png"
+    assert pl.evaluate("() => window.images[window.currentIdx].name") == shared_page
     pf.wait_for_function("() => window.currentFolder === 'series/vol1'")
     assert pf.evaluate("() => window.images.length") == 2
     assert pf.evaluate("() => window.images[window.currentIdx].name") == "p2.png"
