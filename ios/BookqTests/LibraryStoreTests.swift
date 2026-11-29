@@ -233,6 +233,91 @@ final class LibraryStoreTests: XCTestCase {
                        ["group", "group/deep_series"])
     }
 
+    /// Duplicated composed paths: a real flattened `a/b` branch plus a
+    /// download record for the deleted `a/b/vol1` synthesizes a second
+    /// chain under a fresh `a` node (web `_ensureSynthPath` behaves the
+    /// same — segment matching never re-enters the flattened node). Close
+    /// resolution still walks every root candidate, so the chain resolves
+    /// consistently with what manual offline browsing renders. Note the
+    /// pre-existing limitation this documents: rendering level `a/b`
+    /// prefers the REAL flattened node, so the synthesized volume is
+    /// shadowed there exactly as it is when browsing manually.
+    func testBrowsePathToParentDuplicatedSynthChainResolvesConsistently() async {
+        let tree: [[String: Any]] = [
+            ["name": "a/b", "type": "folder", "children": [
+                ["name": "other", "type": "folder", "children":
+                    [["name": "p1.png", "type": "image"]]]]],
+        ]
+        let s = await loadedOfflineStore(tree)
+        s.offline?.testPut(leafRec("a/b/vol1", ["p1.png", "p2.png"]))
+        XCTAssertEqual(s.browsePathToParent(of: "a/b/vol1"), ["a", "a/b"])
+    }
+
+    // MARK: close target levels — visibility-trimmed landing chain
+
+    nonisolated private var privateTreeJSON: [[String: Any]] {
+        [["name": "Private", "type": "folder", "children": [
+            ["name": "vol1", "type": "folder", "children": [
+                ["name": "p1.png", "type": "image"]]]]],
+         ["name": "Public", "type": "folder", "children": [
+            ["name": "vol1", "type": "folder", "children": [
+                ["name": "p1.png", "type": "image"]]]]]]
+    }
+
+    /// Visibility snapshot cache with the given hidden roots — same
+    /// owner-file layout testOfflineSnapshotStillAppliesHiddenRoots uses.
+    private func visibilityStore(hiddenRoots: [String]) throws -> VisibilityStore {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "v": 1, "owner": "o", "revision": 1, "hiddenRoots": hiddenRoots,
+        ]).write(to: dir.appendingPathComponent("o.json"))
+        try "o".write(to: dir.appendingPathComponent("last-owner.txt"),
+                      atomically: true, encoding: .utf8)
+        return VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+    }
+
+    /// web restoreBrowse parity: a close destination inside a hidden root
+    /// redirects to the top level in normal mode — navigating into it
+    /// would render the folder title over an empty filtered grid.
+    func testCloseTargetLevelsHiddenDestinationRedirectsToRoot() async throws {
+        let s = await loadedOfflineStore(privateTreeJSON)
+        s.visibility = try visibilityStore(hiddenRoots: ["Private"])
+        XCTAssertEqual(s.closeTargetLevels(forWork: "Private/vol1"), [])
+    }
+
+    /// Visible destinations keep their full resolved chain.
+    func testCloseTargetLevelsVisibleDestinationUnchanged() async throws {
+        let s = await loadedOfflineStore(privateTreeJSON)
+        s.visibility = try visibilityStore(hiddenRoots: ["Private"])
+        XCTAssertEqual(s.closeTargetLevels(forWork: "Public/vol1"), ["Public"])
+    }
+
+    /// 全表示モード — hidden levels are legitimately browsable, so the
+    /// close navigation keeps the chain.
+    func testCloseTargetLevelsShowAllKeepsHiddenChain() async throws {
+        let s = await loadedOfflineStore(privateTreeJSON)
+        let vis = try visibilityStore(hiddenRoots: ["Private"])
+        vis.showAll = true
+        s.visibility = vis
+        XCTAssertEqual(s.closeTargetLevels(forWork: "Private/vol1"), ["Private"])
+    }
+
+    /// spec §9 fail-open: offline with NO snapshot the hidden judgment
+    /// cannot complete — the close navigation keeps the chain rather than
+    /// dropping the user at root for a hide that may not exist.
+    func testCloseTargetLevelsFailOpenWithoutSnapshot() async {
+        let s = await loadedOfflineStore(privateTreeJSON)
+        s.visibility = VisibilityStore(apiProvider: { nil }, cacheDir:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)",
+                                        isDirectory: true))
+        XCTAssertEqual(s.closeTargetLevels(forWork: "Private/vol1"), ["Private"])
+    }
+
     /// A record nested under an existing LEAF is not materialized —
     /// synthesizing inside a leaf would double-render the flattened node
     /// (web `_ensureSynthPath` leaf-ancestor guard parity).
