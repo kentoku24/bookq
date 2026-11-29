@@ -1920,6 +1920,7 @@
         browseOpener: snap.browseOpener || null,
         browseOpenerRole: snap.browseOpenerRole || null,
         browseGeneration: snap.browseGeneration || 0,
+        memberEpoch: snap.memberEpoch,
         // Protocol contract: a REJECT snapshot is complete STATE-shaped
         // data. If a malformed/older peer omits presence or features, fail
         // closed on the missing capability facts instead of synthesizing
@@ -1955,6 +1956,18 @@
         return;
       }
       if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      if (typeof f.memberEpoch === 'number') {
+        // MEMBER_EPOCH is the ordered unicast fast path, but STATE/reject
+        // snapshots carry the same fence. Adopt it here too: a missed or
+        // reordered epoch notification must not leave a stale peer channel
+        // or trust a relay fence from the removed-member generation.
+        _memberEpochSeen = true;
+        if (f.memberEpoch > _memberEpoch) {
+          _memberEpoch = f.memberEpoch;
+          _relayEpoch = null;
+          _resetPeerTransport();
+        }
+      }
       var newer = f.workEpoch > _seen.epoch ||
         (f.workEpoch === _seen.epoch && f.revision > _seen.rev);
       if (!newer) return;                            // dup / out-of-order

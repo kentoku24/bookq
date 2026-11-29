@@ -162,6 +162,23 @@ describe('pairClient wire composition', () => {
     expect(pt.createSignalingPeer).toHaveBeenCalledTimes(2);
   });
 
+  it('STATE memberEpoch advancement resets peer transport without a unicast epoch frame', async () => {
+    const pc = {close: vi.fn()};
+    const peer = {pc: pc, start: vi.fn(), applySignal: vi.fn()};
+    const pt = {createSignalingPeer: vi.fn(() => peer)};
+    client = makeClient(t, {PairTransport: pt});
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+            memberEpoch: 0, relayEpoch: 'relay-0'});
+    client.enableWebRTC({});
+    expect(pt.createSignalingPeer).toHaveBeenCalledTimes(1);
+    const presence = {m1: {role: 'leader', status: 'active', trust: 'member'}};
+    t.emit({v: 1, type: 'STATE', sessionId: 's1', revision: 2, memberEpoch: 1,
+            workEpoch: 0, manifestVersion: 0, phase: 'waiting', spreadId: null,
+            offset: 0, leaderSide: 'right', presence: presence});
+    expect(pc.close).toHaveBeenCalledTimes(1);
+  });
+
   it('sends member-scoped KICK as a control request', async () => {
     await pairUp(t, client, {trust: 'member'});
     t.sent.length = 0;
