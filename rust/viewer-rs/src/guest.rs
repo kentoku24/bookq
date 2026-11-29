@@ -21,9 +21,9 @@ use crate::reader_sync::new_token;
 /// long-lived sessions — 8h covers a full day of shared reading.
 pub const GUEST_TTL_SECONDS: u64 = 8 * 3600;
 
-/// Sanity cap on live grants — lazy-purged on every `issue`, oldest
-/// `expires_at` evicted first. 256 concurrent pair sessions is far beyond
-/// realistic use; the cap only stops a leak from growing unboundedly.
+/// Sanity cap on live grants — lazy-purged on every `issue`. 256 concurrent
+/// pair sessions is far beyond realistic use; at the cap new mints fail
+/// closed rather than evicting a live grant beneath another session.
 const MAX_GRANTS: usize = 256;
 
 /// Token shape shared with the clients (`pairClient.joinGuest`,
@@ -97,13 +97,11 @@ impl GuestStore {
         let now = Instant::now();
         g.retain(|_, v| v.expires_at > now);
         if g.len() >= MAX_GRANTS {
-            if let Some(k) = g
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                g.remove(&k);
-            }
+            // Never evict a live grant beneath an otherwise healthy session:
+            // the invitation/member credential owner cannot observe or repair
+            // that loss atomically. At the sanity cap, fail the new mint
+            // closed instead of breaking an unrelated pair.
+            return None;
         }
         g.insert(
             token.clone(),
@@ -129,13 +127,11 @@ impl GuestStore {
         let now = Instant::now();
         g.retain(|_, v| v.session_id != session_id && v.expires_at > now);
         if g.len() >= MAX_GRANTS {
-            if let Some(k) = g
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                g.remove(&k);
-            }
+            // Never evict a live grant beneath an otherwise healthy session:
+            // the invitation/member credential owner cannot observe or repair
+            // that loss atomically. At the sanity cap, fail the new mint
+            // closed instead of breaking an unrelated pair.
+            return None;
         }
         g.insert(
             token.clone(),
@@ -307,6 +303,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert!(matches!(store.status(&token), GrantStatus::Expired));
         assert!(store.resolve(&token).is_none());
+    }
+
+    #[test]
+    fn grant_cap_fails_new_mint_without_evicting_live_grants() {
+        let store = GuestStore::new();
+        let mut tokens = Vec::new();
+        for i in 0..MAX_GRANTS {
+            tokens.push(store.issue("a@example.com", &format!("s{i}"), Duration::from_secs(60)).unwrap());
+        }
+        assert!(store.issue("b@example.com", "overflow", Duration::from_secs(60)).is_none());
+        assert!(tokens.iter().all(|t| store.resolve(t).is_some()));
     }
 
     #[test]
