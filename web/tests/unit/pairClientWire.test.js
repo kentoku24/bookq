@@ -174,7 +174,7 @@ describe('pairClient wire composition', () => {
     t.emit({
       v: 1, type: 'INVITE', sessionId: 's1',
       invite: {
-        inviteEpoch: 2, state: 'open', code: '222222', guestToken: 'gt2',
+        inviteEpoch: 2, inviteVersion: 5, state: 'open', code: '222222', guestToken: 'gt2',
         expiresInSec: 300, offerStartedAt: null,
       },
     });
@@ -186,13 +186,55 @@ describe('pairClient wire composition', () => {
     t.emit({
       v: 1, type: 'INVITE', sessionId: 's1',
       invite: {
-        inviteEpoch: 3, state: 'pending', code: null, guestToken: null,
+        inviteEpoch: 3, inviteVersion: 6, state: 'pending', code: null, guestToken: null,
         expiresInSec: 300, offerStartedAt: null,
       },
     });
     expect(client.state.code).toBe(null);
     expect(client.state.guestToken).toBe(null);
     expect(client.state.invite.state).toBe('pending');
+  });
+
+
+  it('ignores stale or malformed invite distributions', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 2, inviteVersion: 5, state: 'open',
+        code: '222222', guestToken: 'gt2', expiresInSec: 300,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, inviteVersion: 4, state: 'open',
+        code: '333333', guestToken: 'gt3', expiresInSec: 300,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+    expect(client.state.invite.inviteVersion).toBe(5);
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, inviteVersion: 6, state: 'open',
+        code: '333333', guestToken: null, expiresInSec: 300,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+    expect(client.state.invite.inviteVersion).toBe(5);
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, inviteVersion: 6, state: 'closed',
+        code: null, guestToken: 'gt3', expiresInSec: 300,
+      },
+    });
+    expect(client.state.invite.state).toBe('open');
   });
 
   it('infers legacy member trust when the server never emits trust', async () => {

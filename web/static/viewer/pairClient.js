@@ -1688,17 +1688,35 @@
       }
     }
 
-    function _adoptInvite(inv) {
-      if (!inv || typeof inv !== 'object') return;
-      _invite = inv;
-      if (typeof inv.inviteEpoch === 'number') {
-        // invitation generation is informational only; memberEpoch is the
-        // relay fence. Keeping both exposed lets the UI redraw exactly the
-        // invitation generation the server distributed.
+    function _validInviteShape(inv) {
+      if (!inv || typeof inv !== 'object') return false;
+      if (!Number.isInteger(inv.inviteEpoch) || inv.inviteEpoch < 1 ||
+          !Number.isInteger(inv.inviteVersion) || inv.inviteVersion < 1) {
+        return false;
       }
       if (inv.state === 'open') {
-        if (typeof inv.code === 'string') _code = inv.code;
-        if (typeof inv.guestToken === 'string') _guestToken = inv.guestToken;
+        return typeof inv.code === 'string' && !!inv.code &&
+               typeof inv.guestToken === 'string' && !!inv.guestToken;
+      }
+      if (inv.state === 'pending' || inv.state === 'closed' || inv.state === 'none') {
+        return inv.code === null && inv.guestToken === null;
+      }
+      return false;
+    }
+
+    function _adoptInvite(inv) {
+      if (!_validInviteShape(inv)) return;
+      // inviteVersion is the distributed state fence. inviteEpoch is only
+      // secret generation; a higher generation in an older state version is
+      // still stale and must not rotate the client backwards.
+      if (_invite && typeof _invite.inviteVersion === 'number' &&
+          inv.inviteVersion <= _invite.inviteVersion) {
+        return;
+      }
+      _invite = Object.assign({}, inv);
+      if (inv.state === 'open') {
+        _code = inv.code;
+        _guestToken = inv.guestToken;
       } else {
         _code = null;
         _guestToken = null;
