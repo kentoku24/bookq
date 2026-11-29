@@ -1391,7 +1391,7 @@ async fn reader_sync_conn(
     let (outq_tx, outq_rx) = tokio::sync::mpsc::channel(st.registry.send_queue_max());
     let (close_tx, close_rx) = tokio::sync::watch::channel(None);
     let reg = st.registry.clone();
-    let link = reader_sync::Link::new(
+    let mut link = reader_sync::Link::new(
         outq_tx,
         close_tx,
         Some(user),
@@ -1399,6 +1399,7 @@ async fn reader_sync_conn(
         std::time::Instant::now(),
         reg.heartbeat_interval(),
     );
+    link.test_mode_auth = st.test_mode;
     let bulk = link.bulk.clone();
     let link_id = {
         let mut g = reg.inner.lock().await;

@@ -282,6 +282,10 @@ pub struct Link {
     pub next_ping_due: Instant,
     pub ping_seq: u64,
     pub user: Option<Value>,
+    /// True only when BOOKQ_TEST_MODE supplied the mock identity before
+    /// directory validation. Such dev/test identities are intentionally not
+    /// treated as directory-tracked members for ownership revocation.
+    pub test_mode_auth: bool,
     /// The `bookq_guest` bearer this link authenticated with — `Some` iff
     /// the link is a guest (read-only follower only: CREATE/MATCH are
     /// rejected in `dispatch` so a guest can never lead a session, since
@@ -331,6 +335,7 @@ impl Link {
             next_ping_due: now + heartbeat,
             ping_seq: 0,
             user,
+            test_mode_auth: false,
             guest_token,
             join_fails: 0,
             join_fails_since: now,
@@ -1922,10 +1927,20 @@ impl Inner {
             .and_then(Self::normalized_link_subject)
             .unwrap_or_else(|| "unknown@local".to_string());
         let capabilities = payload_features(&req["payload"]);
-        let owner_tracked = self
-            .directory
-            .as_ref()
-            .is_some_and(|d| d.is_member(&subject));
+        let test_mode_auth = self
+            .links
+            .get(link_id)
+            .is_some_and(|l| l.test_mode_auth);
+        // A production link whose membership was removed after the WS
+        // handshake must not mint a fresh ownership boundary. TEST_MODE's
+        // mock identity is the deliberate exception for dev/test shells.
+        if !test_mode_auth
+            && matches!(&self.directory, Some(d) if !d.is_member(&subject))
+        {
+            self.reject(link_id, req_id(req), Some("CREATE"), REASON_FORBIDDEN, None);
+            return;
+        }
+        let owner_tracked = !test_mode_auth;
         let Some(code) = self.mint_unique_code() else {
             self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
             return;
@@ -6633,6 +6648,7 @@ mod tests {
         ]);
         let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
         let _ = next_json(&mut r1);
+        inner.links.get_mut(&l1).unwrap().test_mode_auth = true;
         inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "dev-create"));
         let ack = next_json(&mut r1);
         assert_eq!(ack["type"], "ACK");
@@ -6642,6 +6658,29 @@ mod tests {
         inner.tick();
         assert!(inner.session(&sid).is_some(), "unknown dev/test identity must not look like a removed member");
         assert!(matches!(inner.guest.status(&grant), GrantStatus::Valid(_)));
+    }
+
+
+    #[tokio::test]
+    async fn removed_member_cannot_create_fresh_session_from_live_link() {
+        let directory = Arc::new(crate::users::UserDirectory::empty());
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory),
+        );
+        let mut inner = reg.inner.lock().await;
+        let user = protocol::frame(&[
+            ("email", "removed@example.com".into()),
+            ("name", "Removed".into()),
+        ]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "removed-create"));
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_FORBIDDEN);
+        assert!(inner.sessions.is_empty());
     }
 
     #[tokio::test]
