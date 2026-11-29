@@ -48,6 +48,8 @@ channels:
       transportState: {$ref: "#/components/messages/TransportState"}
       joinRequest: {$ref: "#/components/messages/JoinRequest"}
       joinCancel: {$ref: "#/components/messages/JoinCancel"}
+      invite: {$ref: "#/components/messages/Invite"}
+      memberEpoch: {$ref: "#/components/messages/MemberEpoch"}
       error: {$ref: "#/components/messages/Error"}
 
 operations:
@@ -73,6 +75,8 @@ operations:
       - {$ref: "#/channels/readerSync/messages/transportState"}
       - {$ref: "#/channels/readerSync/messages/joinRequest"}
       - {$ref: "#/channels/readerSync/messages/joinCancel"}
+      - {$ref: "#/channels/readerSync/messages/invite"}
+      - {$ref: "#/channels/readerSync/messages/memberEpoch"}
       - {$ref: "#/channels/readerSync/messages/error"}
 
 components:
@@ -92,7 +96,7 @@ components:
           features:
             type: array
             items: {type: string}
-            description: server-supported feature tokens（現行 member-drive-v1）
+            description: server-supported feature tokens（現行 pair-lifecycle-v1, member-drive-v1）
     Ack:
       payload:
         type: object
@@ -108,13 +112,15 @@ components:
             description: |
               リクエスト種別ごとの結果。CREATE は
               `{sessionId, code, memberId, role, trust, resumeToken,
-              expiresInSec, features, guestToken?}` — `trust` は admission
+              expiresInSec, features, guestToken?, invite?}` — `trust` は admission
               時に固定される member|guest、`features` は server-supported
               feature tokens。`guestToken` は owner email が解決できる
               ときのみ発行されるゲストアクセストークン
               （QR の `/#/join/<code>?gt=<token>` リンク /
               `JOIN{guestToken}` / `bookq_guest` cookie の bearer。
-              read-only・セッション連動失効）。
+              read-only・セッション連動失効）。leader 向け CREATE/MATCH/RESUME ACK
+              の `invite` は現在の invitation object（open では code/guestToken、
+              それ以外では両方 null）。
     Reject:
       payload:
         type: object
@@ -179,6 +185,8 @@ components:
           v: {type: integer, const: 1}
           type: {type: string, const: END}
           reason: {type: string}
+          scope: {type: string, enum: [session, member], description: member は lifecycle-capable session で対象 member のみ終了したことを示す additive field}
+          memberId: {type: string, description: member-scoped END の対象 member id}
     Ping:
       payload:
         type: object
@@ -228,18 +236,45 @@ components:
       title: ピアからの join 要求通知
       payload:
         type: object
-        required: [v, type]
+        required: [v, type, sessionId, memberId]
         properties:
           v: {type: integer, const: 1}
           type: {type: string, const: JOIN_REQUEST}
-          link: {type: string}
+          sessionId: {type: string}
+          memberId: {type: string}
+          trust: {type: string, enum: [member, guest]}
+          name: {type: string}
     JoinCancel:
       payload:
         type: object
-        required: [v, type]
+        required: [v, type, sessionId, memberId]
         properties:
           v: {type: integer, const: 1}
           type: {type: string, const: JOIN_CANCEL}
+          sessionId: {type: string}
+          memberId: {type: string}
+          reason: {type: string, description: pending candidate が消えた理由。省略は legacy/transport detach}
+    Invite:
+      title: leader 向け invitation rotation 通知
+      payload:
+        type: object
+        required: [v, type, sessionId, invite]
+        properties:
+          v: {type: integer, const: 1}
+          type: {type: string, const: INVITE}
+          sessionId: {type: string}
+          invite: {$ref: "#/components/schemas/Invitation"}
+    MemberEpoch:
+      title: member/relay epoch fence 通知
+      payload:
+        type: object
+        required: [v, type, sessionId, memberEpoch, relayEpoch]
+        properties:
+          v: {type: integer, const: 1}
+          type: {type: string, const: MEMBER_EPOCH}
+          sessionId: {type: string}
+          memberEpoch: {type: integer, minimum: 0}
+          relayEpoch: {type: [string, "null"]}
     Error:
       payload:
         type: object
@@ -256,8 +291,20 @@ components:
               frame-level の validation 失敗（ERR_*）は REJECT または close で返り、
               ERROR frame には乗らない。
           message: {type: string}
+          requestId: {type: string, description: load invalidation 等で correlate できる場合の optional request id}
 
   schemas:
+    Invitation:
+      type: object
+      required: [inviteEpoch, inviteVersion, state, code, expiresInSec, guestToken]
+      properties:
+        inviteEpoch: {type: integer, minimum: 1, description: invitation secret generation}
+        inviteVersion: {type: integer, minimum: 1, description: 同一 generation 内の state version}
+        state: {type: string, enum: [open, pending, paired, closed]}
+        code: {type: [string, "null"], description: open のとき 6桁 code、それ以外 null}
+        expiresInSec: {type: integer, minimum: 0}
+        guestToken: {type: [string, "null"], description: open のとき live grant bearer、それ以外 null}
+
     FeatureList:
       type: [array, "null"]
       maxItems: 32
@@ -280,6 +327,7 @@ components:
             - JOIN          # payload.code = 6桁数字
             - APPROVE       # join 承認
             - REJECT        # join 拒否
+            - KICK          # lifecycle-capable session の approved follower 除去
             - RESUME
             - LEAVE
             - MATCH         # payload.pick = 1..64 文字のトークン
@@ -297,7 +345,13 @@ components:
             - UI_SYNC
         payload:
           type: object
-          description: type ごとのペイロード（下記 oneOf 参照）
+          description: |
+            type ごとのペイロード（下記 oneOf 参照）。TURN/GOTO/SET_OFFSET/
+            SWAP_SIDES/OPEN_WORK/READY/APPLIED では、MEMBER_EPOCH で配布された
+            現在の `relayEpoch` を additive field として送る。memberEpoch>0 の
+            lifecycle-capable session では missing/stale relayEpoch は fail-closed
+            に reject される。leader は follower から DataChannel 経由で受けた
+            byte値を relay 時に保持する。
       discriminator: type
       oneOf:
         - type: object
@@ -423,6 +477,14 @@ components:
                   type: boolean
                   description: 明示 close gesture のみ true。member-drive capability intersection 下で shared browse を閉じる
         - type: object
+          properties:
+            type: {const: KICK}
+            payload:
+              type: object
+              required: [memberId]
+              properties:
+                memberId: {type: string}
+        - type: object
           # RESUME/SET_ACTIVITY keep their historical enum entries here for
           # wire-compatibility diffing, but the `not` below makes this
           # fallback disjoint from their precise payload variants so the
@@ -491,6 +553,7 @@ components:
         type: {type: string, const: STATE}
         sessionId: {type: string}
         revision: {type: integer, minimum: 0}
+        memberEpoch: {type: integer, minimum: 0, description: approved-follower removal generation。0 は初期 member set}
         workEpoch: {type: integer, minimum: 0}
         manifestVersion: {type: integer, minimum: 0}
         phase:

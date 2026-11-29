@@ -50,7 +50,10 @@ JOIN{code} ──► pending member                        有効性: code 一�
             LEAVE / END                                メンバー離脱 / セッション終了
 
 MATCH (別経路): origin='match' のオープン待ち受け。payload.pick の token で
-マッチング。コード共有ペアとは別系（drive-by join を防ぐため 'create' には join 不可）
+マッチング。候補は session initiator と同一アカウントの待機 session に限定される。
+一致が無ければ caller は新しい待機 leader になり、CREATE と同様に invitation
+（code/grant）を持つ。QR/code/guestToken 経路は別アカウント参加者を guest trust で
+受ける共有経路であり、same-account MATCH とは別の信任境界である。
 ```
 
 ### ゲストアクセス（guestToken JOIN）
@@ -72,8 +75,9 @@ CREATE ACK{…, guestToken}  →  クライアントが QR
 - `JOIN{guestToken}` は `JOIN{code}` と同じ pending→APPROVE 経路に合流する
   （`code_consumed` も共通 — ペアに入れるのは常に1台）。grant は発行時の
   sessionId に束縛されるため、code の `by_code` ルックアップを経由しない
-- guestToken は **origin='create' のセッションにのみ発行** — `match` の
-  ワンタップ自動ペアは QR を要求しないため、bearer grant を生やさない
+- CREATE と、MATCH が一致せず新しい待機 leader を作った create-fallback の双方で
+  invitation grant を発行する。これは RESUME 後も QR を再提示できるようにするためであり、
+  MATCH による same-account 自動ペア自体が bearer を必要とするわけではない
 - guest 認証済み link は `JOIN{code}` を `forbidden` で拒否 — code 経路は
   member 専用。link 単位の失敗 JOIN スロットルあり（60 秒で 8 回超 →
   transport close 1008）
@@ -112,6 +116,40 @@ CREATE ACK{…, guestToken}  →  クライアントが QR
   hidden roots でフィルタしないが、guest クライアント面に show-all trigger を
   bind しない invariant は regression test で固定する
 
+### invitation lifecycle（pair-lifecycle-v1）
+
+`pair-lifecycle-v1` は invitation object、member/relay epoch、member-scoped removal を表す
+additive capability である。leader の広告が lifecycle-capable な session では、follower を外しても
+session を殺さず、server は新しい invitation を mint して leader に `INVITE` で配布する。
+
+invitation は `{inviteEpoch, inviteVersion, state, code, expiresInSec, guestToken}` を持つ。
+`open` は live code と live grant の両方が存在する状態だけを意味し、wire でも両方が string になる。
+`pending/paired/closed` では code/guestToken は null である。REJECT/KICK/LEAVE による follower 除去、
+pending candidate の detach、expiry、grant 喪失の repair は invitation generation を進め、旧 code/grant/
+match token を atomic に失効させる。新旧 secret が同時に外部から有効な順序を作ってはならない。
+
+member-scoped END は `{scope:"member", memberId}` を持ち、対象だけを終了する。session END では
+scope を省略する。`LEAVE` は leader が行えば従来どおり session end、approved follower が行えば
+lifecycle-capable session では本人だけの member end になる。`REJECT` は pending candidate、
+`KICK` は approved follower に対する leader 操作で、KICK は legacy leader では unsupported とする。
+
+承認済み follower の除去は causal fence である。`memberEpoch` を 1 進め、新しい `relayEpoch` を採用し、
+data plane は server-ws へ戻り、uncommitted load は invalidate される。server は `MEMBER_EPOCH`
+を現在 member に unicast し、STATE にも additive `memberEpoch` を載せる。pending candidate rotation は
+approved-pair fence ではないので memberEpoch/relayEpoch を進めない。
+
+`memberEpoch>0` の lifecycle-capable session では、sequenced data-plane op
+（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/READY/APPLIED）の payload は現在の `relayEpoch`
+を持つ。missing/stale は `bad_relay_epoch` で fail-closed に拒否する。leader は follower から
+DataChannel で受けた relayEpoch を byte-for-byte で保持したまま server へ relay する。これにより、
+KICK 後も残り得る旧 WebRTC DataChannel からの frame が replacement follower の権限で再解釈されるのを防ぐ。
+
+deliberate REJECT/KICK は、session initiator と異なる認証 subject を `excludedSubjects` に記録する。
+initiator subject は自分の別端末を永久排除しないよう exempt とする。friendly LEAVE は exclusion ではない。
+guest bearer には安定 identity が無いため invite rotation が排除境界であり、別アカウント member が
+QR/code で参加した場合は effective trust は guest でも subject exclusion が効く。Phase 2A に
+unexclude UI はない。
+
 ### メンバー状態と trust
 
 `active | suspended | offline | pending`。`presence` は member id → member info の map。
@@ -121,13 +159,13 @@ CREATE ACK{…, guestToken}  →  クライアントが QR
 
 | trust | 固定条件 |
 |---|---|
-| `member` | member session/Bearer として認証された link で CREATE/JOIN/MATCH した端末 |
-| `guest` | 有効な `bookq_guest` bearer として認証された link で JOIN した端末 |
+| `member` | initiator と同一アカウントの認証 subject が CREATE/MATCH または QR/code JOIN した端末（自分の別端末） |
+| `guest` | 有効な `bookq_guest` bearer、または initiator と異なるアカウント subject が QR/code/guestToken JOIN した端末 |
 
 `trust` は presence の各 member entry と CREATE/JOIN/RESUME ACK の `data.trust` に現れる。
-role（leader/follower）とは独立で、admission 後に変更されない。ログイン済み member が
-`JOIN{guestToken}` を使っても link 認証 class は member のままなので trust は `member` になる。
-逆に guest bearer 上の表示名や grant owner email は trust を member に引き上げない。
+role（leader/follower）とは独立で、admission 後に変更されない。ログイン済みでも initiator と
+別アカウントなら QR/code/guestToken 参加は guest trust になる。同じアカウントの別端末だけが
+member trust を得る。逆に guest bearer 上の表示名や grant owner email は trust を member に引き上げない。
 
 RESUME は stored member trust と現在の link 認証 class の完全一致を要求する。不一致は
 `trust_mismatch` で拒否する。これは同じ link 上で retry しても成功し得ない terminal error であり、
@@ -151,6 +189,7 @@ RESUME 毎に現在値へ更新される。
 | feature | 意味 |
 |---|---|
 | `member-drive-v1` | member trust を持つ follower も OPEN_WORK と shared browse open/close を drive できる。明示 endBrowse close 意味論を理解する |
+| `pair-lifecycle-v1` | invitation rotation、member-scoped REJECT/KICK/LEAVE、MEMBER_EPOCH/relayEpoch fence を理解する |
 
 `member-drive-v1` の intersection が成立する条件は、server deployment flag
 `BOOKQ_PAIR_MEMBER_DRIVE`（既定 enabled。`0|false|off|no` で無効）が有効で、paired な
@@ -170,8 +209,7 @@ opener によっては leader close 経路も UI 上存在しないため、sele
 
 `payload.origin` は sequenced data-plane op（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/
 READY/APPLIED）にのみ存在できる。webrtc-dc 昇格中、follower の data-plane request は leader が
-verbatim に中継し、leader が `payload.origin:"follower"` を付ける。dedup namespace・APPLIED.by・
-レスポンス宛先は origin role に紐付く。
+verbatim に中継し、leader が `payload.origin:"follower"` を付ける。dedup namespace は origin memberId に、APPLIED.by・レスポンス宛先は origin role に紐付く。
 
 認可は常に **origin で解決した member の stored trust** に対して行う。relay した transport
 （leader link）の trust で判定してはならない。したがって guest follower の OPEN_WORK は direct でも
@@ -278,7 +316,7 @@ TURN/GOTO は `reading` でのみ受理:
 - `workEpoch` 不一致 → `stale_epoch`（work 切替時に epoch が進み、旧 work に向けた op を無効化）
 - `payload.manifestVersion` が指定され現行と不一致 → `stale_manifest`
 - **拒否されたリクエストはコミット済み snapshot を一切変更しない**（validate → mutate の順）
-- **冪等**: `dedup` が `role:requestId` → 応答を記録。再送の重複適用を防ぐ（dedup_seen tombstone 付き）。
+- **冪等**: `dedup` が `memberId:requestId` → 応答を記録。再送の重複適用を防ぐ（dedup_seen tombstone 付き）。
   work manifest commit で epoch が進む時、epoch-changing load を起こした request 本人の ACK は新しい
   dedup window へ carry forward され、post-commit resend は再実行ではなく同一 ACK replay になる。
   trigger ACK は pending load と共に保持され、dedup window eviction のタイミングに依存しない。
@@ -297,8 +335,9 @@ TURN/GOTO は `reading` でのみ受理:
 load を開始する op の ACK は「解決パイプラインへの受理」の意味であり、作品のロード成功を保証しない。
 解決は非同期で、失敗は session 全体に `ERROR` frame（`code` は `not_found`/`empty_work`/`broken_archive`/
 `page_not_found`/`no_initial_page`/`range`/`size`/`malformed`/`timeout`/`forbidden` の manifest 理由語彙）+
-最新 STATE として broadcast される。`ERROR` は session-scoped で requestId を持たない — client は直後の
-STATE から失敗を推測する。dedup replay は受理 ACK を再生するだけで outcome を証明しない: 同一 requestId の
+最新 STATE として broadcast される。`ERROR` は原則 session-scoped だが、member removal で
+uncommitted load を invalidate した場合の `load_cancelled` のように correlate できるものは optional
+`requestId` を持つ。client は直後の STATE も併せて観測する。dedup replay は受理 ACK を再生するだけで outcome を証明しない: 同一 requestId の
 再送は load が既に失敗していても受理 ACK を受け取る。success/failure/superseded の意味論は別物であり、
 outcome は STATE/ERROR でのみ観測できる。`ERROR` frame の schema 上の `code` はこの理由語彙であり、
 frame-level の `ERR_*` 語彙（validation 失敗）は ERROR ではなく REJECT/close で返る点に注意。
@@ -322,7 +361,9 @@ flap する）。`browse` additive metadata も open/closed の現行 encoding �
 
 ### READY ゲート
 manifest コミット後、全メンバーが READY するまで `loading`。
-全員 READY で `reading` へ。
+全員 READY で `reading` へ。lifecycle rotation で follower を失い inviting に戻っても committed manifest と
+member ready セットは保持される。したがって remaining leader は inviting gap 中でも現行 epoch/manifest/
+relayEpoch に一致する READY を受理でき、replacement follower の manifest/READY だけを待てばよい。
 
 ### MANIFEST
 `OPEN_WORK` 受理 → manifest 解決（非同期・load_seq generation guard）
@@ -353,6 +394,7 @@ REJECT フレームの `reason` は以下の enum。実装間で文字列一致�
 | `already_bound` | link が別セッションに既バインド |
 | `bad_code` | JOIN の code 不一致 |
 | `bad_origin` | relay origin が role として不正、または sequenced data-plane 以外の control frame に付与された |
+| `bad_relay_epoch` | memberEpoch>0 の sequenced op の relayEpoch missing/stale |
 | `bad_phase` | フェーズ不適合の op |
 | `bad_resume` | resume_token 不正 |
 | `broken_archive` | 書庫破損 |
@@ -367,6 +409,8 @@ REJECT フレームの `reason` は以下の enum。実装間で文字列一致�
 | `no_session` | sessionId 不整合 |
 | `not_found` | manifest 対象が無い |
 | `not_leader` | leader 限定 op を非 leader が送信 |
+| `removed` | deliberate REJECT/KICK によりこの session から除外された subject |
+| `unsupported` | 現在の lifecycle/capability mode ではサポートされない op |
 | `not_paired` | 未ペアで paired 必須 op |
 | `not_ready` | READY ゲート未通過 |
 | `no_work` | work 未コミットでページ op |
