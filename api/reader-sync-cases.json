@@ -45,6 +45,10 @@
        "features": [
         "pair-lifecycle-v1",
         "member-drive-v1"
+       ],
+       "serverFeatures": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
        ]
       }
      ]
@@ -78,7 +82,7 @@
         "memberId": "@L1.member",
         "role": "leader",
         "resumeToken": "@L1.token",
-        "expiresInSec": 300,
+        "expiresInSec": 299,
         "guestToken": "@L1.guestToken",
         "trust": "member",
         "features": [
@@ -92,7 +96,11 @@
          "guestToken": "@L1.guestToken",
          "expiresInSec": 299,
          "inviteVersion": 1
-        }
+        },
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ]
        }
       },
       {
@@ -145,6 +153,10 @@
        "features": [
         "pair-lifecycle-v1",
         "member-drive-v1"
+       ],
+       "serverFeatures": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
        ]
       }
      ]
@@ -182,6 +194,10 @@
         "leaderName": "Alice",
         "trust": "member",
         "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
          "pair-lifecycle-v1",
          "member-drive-v1"
         ]
@@ -1738,6 +1754,10 @@
        "features": [
         "pair-lifecycle-v1",
         "member-drive-v1"
+       ],
+       "serverFeatures": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
        ]
       }
      ]
@@ -1775,6 +1795,10 @@
         "resumeToken": "@L2.token",
         "trust": "member",
         "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
          "pair-lifecycle-v1",
          "member-drive-v1"
         ]
@@ -3794,6 +3818,10 @@
         "features": [
          "pair-lifecycle-v1",
          "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
         ]
        }
       },
@@ -4335,6 +4363,10 @@
         "trust": "guest",
         "resumeToken": "@G.token",
         "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
          "pair-lifecycle-v1",
          "member-drive-v1"
         ]

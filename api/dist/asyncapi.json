@@ -68,7 +68,7 @@
         "payload": {
           "properties": {
             "data": {
-              "description": "リクエスト種別ごとの結果。CREATE は\n`{sessionId, code, memberId, role, trust, resumeToken,\nexpiresInSec, features, guestToken?, invite?}` — `trust` は admission\n時に固定される member|guest、`features` は server-supported\nfeature tokens。`guestToken` は owner email が解決できる\nときのみ発行されるゲストアクセストークン\n（QR の `/#/join/<code>?gt=<token>` リンク /\n`JOIN{guestToken}` / `bookq_guest` cookie の bearer。\nread-only・セッション連動失効）。leader 向け CREATE/MATCH/RESUME ACK\nの `invite` は現在の invitation object（open では code/guestToken、\nそれ以外では両方 null）。\n",
+              "description": "リクエスト種別ごとの結果。CREATE は\n`{sessionId, code, memberId, role, trust, resumeToken,\nexpiresInSec, features, serverFeatures, guestToken?, invite?}` — `trust` は admission\n時に固定される member|guest、`serverFeatures` は canonical な\nserver-supported feature tokens（`features` は後方互換 alias）。\n`guestToken` は owner email が解決できる\nときのみ発行されるゲストアクセストークン\n（QR の `/#/join/<code>?gt=<token>` リンク /\n`JOIN{guestToken}` / `bookq_guest` cookie の bearer。\nread-only・セッション連動失効）。leader 向け CREATE/MATCH/RESUME ACK\nの `invite` は現在の invitation object（open では code/guestToken、\nそれ以外では両方 null）。\n",
               "type": "object"
             },
             "request": {
@@ -224,7 +224,7 @@
         "payload": {
           "properties": {
             "features": {
-              "description": "server-supported feature tokens（現行 pair-lifecycle-v1, member-drive-v1）",
+              "description": "server-supported feature tokens（現行 pair-lifecycle-v1, member-drive-v1、後方互換 alias）",
               "items": {
                 "type": "string"
               },
@@ -233,6 +233,13 @@
             "link": {
               "description": "link id",
               "type": "string"
+            },
+            "serverFeatures": {
+              "description": "canonical server-supported feature tokens（内容は features と同一）",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "type": {
               "const": "HELLO",

@@ -187,8 +187,9 @@ stale grant や別 session の live grant では resumeできない。認証 cla
 
 クライアントは CREATE/JOIN/MATCH/RESUME payload に任意で `features`（string array,
 最大32件・各64文字）を広告する。未知 token は保持されてよい。server は自身の feature set を
-HELLO・admission/resume ACK `data.features`・STATE `features` に載せ、各 member の最新広告を
-STATE `presence.<memberId>.features` に反射する。広告は trust ではなく runtime capability なので、
+HELLO・admission/resume ACK `data.serverFeatures` に載せる。`data.features` は後方互換 aliasで、
+STATE `features` は negotiated capability intersection、STATE `presence.<memberId>.features` は
+各 member の最新広告である。広告は trust ではなく runtime capability なので、
 RESUME 毎に現在値へ更新される。
 
 現行の意味を持つ feature:

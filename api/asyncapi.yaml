@@ -96,7 +96,11 @@ components:
           features:
             type: array
             items: {type: string}
-            description: server-supported feature tokens（現行 pair-lifecycle-v1, member-drive-v1）
+            description: server-supported feature tokens（現行 pair-lifecycle-v1, member-drive-v1、後方互換 alias）
+          serverFeatures:
+            type: array
+            items: {type: string}
+            description: canonical server-supported feature tokens（内容は features と同一）
     Ack:
       payload:
         type: object
@@ -112,9 +116,10 @@ components:
             description: |
               リクエスト種別ごとの結果。CREATE は
               `{sessionId, code, memberId, role, trust, resumeToken,
-              expiresInSec, features, guestToken?, invite?}` — `trust` は admission
-              時に固定される member|guest、`features` は server-supported
-              feature tokens。`guestToken` は owner email が解決できる
+              expiresInSec, features, serverFeatures, guestToken?, invite?}` — `trust` は admission
+              時に固定される member|guest、`serverFeatures` は canonical な
+              server-supported feature tokens（`features` は後方互換 alias）。
+              `guestToken` は owner email が解決できる
               ときのみ発行されるゲストアクセストークン
               （QR の `/#/join/<code>?gt=<token>` リンク /
               `JOIN{guestToken}` / `bookq_guest` cookie の bearer。

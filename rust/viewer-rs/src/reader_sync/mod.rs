@@ -1194,6 +1194,7 @@ impl Inner {
             ("type", Value::String("HELLO".into())),
             ("link", Value::String(id.clone())),
             ("features", self.server_features_json()),
+            ("serverFeatures", self.server_features_json()),
         ]);
         self.send_obj(&id, &hello);
         self.wake.notify_one();
@@ -2031,6 +2032,11 @@ impl Inner {
         if let Some(l) = self.links.get_mut(link_id) {
             l.member_id = Some(mid.clone());
         }
+        let invite_wire = invite.wire_object(Instant::now());
+        let expires_in_sec = invite_wire
+            .get("expiresInSec")
+            .cloned()
+            .unwrap_or_else(|| Value::from(reg.code_ttl.as_secs() as i64));
         let data = vec![
             ("sessionId", Value::String(sid.clone())),
             ("code", Value::String(code)),
@@ -2038,10 +2044,11 @@ impl Inner {
             ("role", Value::String("leader".into())),
             ("trust", Value::String(member_trust.clone())),
             ("resumeToken", Value::String(resume_token)),
-            ("expiresInSec", Value::from(reg.code_ttl.as_secs() as i64)),
+            ("expiresInSec", expires_in_sec),
             ("features", self.server_features_json()),
+            ("serverFeatures", self.server_features_json()),
             ("guestToken", Value::String(grant_token)),
-            ("invite", invite.wire_object(Instant::now())),
+            ("invite", invite_wire),
         ];
         self.ack(link_id, req, Some(protocol::frame(&data)), Some(&sid));
         self.broadcast_state(&sid);
@@ -2243,6 +2250,7 @@ impl Inner {
                 Value::String(leader.clone().map(|x| x.0).unwrap_or_default()),
             ),
             ("features", self.server_features_json()),
+            ("serverFeatures", self.server_features_json()),
         ]);
         self.ack(link_id, req, Some(join_data), Some(sid));
         if let Some((_, Some(lid))) = leader {
@@ -2639,6 +2647,7 @@ impl Inner {
             ("trust", Value::String(trust)),
             ("resumeToken", Value::String(tok)),
             ("features", self.server_features_json()),
+            ("serverFeatures", self.server_features_json()),
         ];
         if role == "leader" {
             if let Some(invite) = self.session(&sid).map(|s| s.invitation.wire_object(Instant::now())) {
