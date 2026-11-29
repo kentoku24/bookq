@@ -354,6 +354,38 @@ class PairDcTest {
             ?.jsonPrimitive?.content)
     }
 
+    @Test fun leaderDropsRelayFrameWhenForwardedEncodingExceedsCap() = runTest {
+        // #667 security review: the leader's server websocket is the control
+        // connection. A follower must not be able to close it by sending a
+        // frame whose relayed encoding crosses the server's 64KiB frame cap.
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        bindLeader(fake, store)
+        fake.emit(wire(state(rev = 1)))
+        waitForSent(fake, 2)
+        val dc = pc.channels[0]; dc.fireOpen()
+        waitForSent(fake, 3)
+
+        fun frame(blob: String) = buildJsonObject {
+            put("v", 1); put("requestId", "r-large"); put("type", "TURN")
+            put("sessionId", "s1"); put("workEpoch", 0)
+            put("baseRevision", 1)
+            put("payload", buildJsonObject {
+                put("delta", 1); put("blob", blob) })
+        }
+        val overhead = wire(frame("")).encodeToByteArray().size
+        val blobLen = PairProto.MAX_FRAME_BYTES - overhead - 1
+        val inbound = wire(frame("x".repeat(blobLen)))
+        assertTrue(inbound.encodeToByteArray().size < PairProto.MAX_FRAME_BYTES)
+
+        val before = fake.sent().size
+        dc.fireMessage(inbound)
+        delay(100)
+        assertEquals(before, fake.sent().size)
+    }
+
     @Test fun leaderDropsNonRelayableDcFrames() = runTest {
         // #667: server-authoritative/control frames must never be forwarded
         // with payload.origin, even when they have valid requestId/payload
@@ -388,6 +420,28 @@ class PairDcTest {
             }
         delay(100)
         assertEquals(before, fake.sent().size)
+    }
+
+    @Test fun leaderNeverAppliesInboundDcState() = runTest {
+        // #667: the leader's DC input is not an authoritative server frame
+        // either. STATE must arrive on its own authenticated websocket; an
+        // injected DC copy must neither be relayed nor change local revision.
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        bindLeader(fake, store)
+        fake.emit(wire(state(rev = 1)))
+        waitForSent(fake, 2)
+        val dc = pc.channels[0]; dc.fireOpen()
+        waitForSent(fake, 3)
+        val beforeState = store.lastState.value
+        val beforeSent = fake.sent().size
+        dc.fireMessage(wire(state(rev = 99, phase = "reading")))
+        delay(100)
+        assertEquals(beforeState, store.lastState.value)
+        assertEquals(1, store.lastState.value?.revision)
+        assertEquals(beforeSent, fake.sent().size)
     }
 
     @Test fun followerNeverDispatchesInboundDcFrames() = runTest {

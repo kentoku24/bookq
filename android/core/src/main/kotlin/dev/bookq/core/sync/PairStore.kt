@@ -1172,7 +1172,12 @@ class PairStore(
             val p = (f["payload"] as JsonObject).toMutableMap()
             p["origin"] = JsonPrimitive("follower")
             val fwd = f.toMutableMap(); fwd["payload"] = JsonObject(p)
-            ctlSendRaw(JsonObject(fwd))
+            val outbound = JsonObject(fwd)
+            // Relaying must never turn peer input into an oversized write on
+            // the leader's authenticated control websocket — the server closes
+            // that connection when a frame crosses the protocol cap.
+            if (outbound.toString().encodeToByteArray().size > PairProto.MAX_FRAME_BYTES) return
+            ctlSendRaw(outbound)
         }
     }
 
