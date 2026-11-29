@@ -868,9 +868,10 @@
         ctl.create();
       }
     });
-    /* 「ゲストを招待」 — explicit CREATE (never MATCH): only a CREATE ACK
-     * mints the guestToken the composite `/#/join/<code>?gt=` QR needs,
-     * so the invite action must not go through connect()'s match path. */
+    /* 「ゲストを招待」 — explicit CREATE (never MATCH): connect() may
+     * instead join somebody else's waiting session as follower, while the
+     * invite action must make this device the leader distributing the
+     * composite `/#/join/<code>?gt=` QR. */
     els.guestInvite.addEventListener('click', () => {
       awaitingAutoMatch = false;
       if (ctl && typeof ctl.create === 'function') ctl.create();
