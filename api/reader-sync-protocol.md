@@ -334,7 +334,7 @@ TURN/GOTO は `reading` でのみ受理:
 
 load を開始する op の ACK は「解決パイプラインへの受理」の意味であり、作品のロード成功を保証しない。
 解決は非同期で、失敗は session 全体に `ERROR` frame（`code` は `not_found`/`empty_work`/`broken_archive`/
-`page_not_found`/`no_initial_page`/`range`/`size`/`malformed`/`timeout`/`forbidden` の manifest 理由語彙）+
+`page_not_found`/`no_initial_page`/`range`/`size`/`malformed`/`timeout`/`forbidden`/`load_cancelled` の理由語彙）+
 最新 STATE として broadcast される。`ERROR` は原則 session-scoped だが、member removal で
 uncommitted load を invalidate した場合の `load_cancelled` のように correlate できるものは optional
 `requestId` を持つ。client は直後の STATE も併せて観測する。dedup replay は受理 ACK を再生するだけで outcome を証明しない: 同一 requestId の

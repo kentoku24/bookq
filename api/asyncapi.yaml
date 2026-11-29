@@ -285,14 +285,13 @@ components:
           type: {type: string, const: ERROR}
           code:
             type: string
-            enum: [not_found, empty_work, broken_archive, page_not_found, no_initial_page, range, size, malformed, timeout, forbidden]
+            enum: [not_found, empty_work, broken_archive, page_not_found, no_initial_page, range, size, malformed, timeout, forbidden, load_cancelled]
             description: |
-              session-scoped な load 失敗の理由語彙（manifest error 由来）。
-              ERROR は requestId を持たない uncorrelated な session event であり、
-              frame-level の validation 失敗（ERR_*）は REJECT または close で返り、
-              ERROR frame には乗らない。
+              session-scoped な load 失敗の理由語彙（manifest error 由来、または lifecycle
+              removal による未 commit load cancellation）。frame-level の validation 失敗
+              （ERR_*）は REJECT または close で返り、ERROR frame には乗らない。
           message: {type: string}
-          requestId: {type: string, description: load invalidation 等で correlate できる場合の optional request id}
+          requestId: {type: string, description: load_cancelled では cancellation 対象 load request の id。それ以外では省略する。}
 
   schemas:
     Invitation:

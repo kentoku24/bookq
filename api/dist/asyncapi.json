@@ -180,7 +180,7 @@
         "payload": {
           "properties": {
             "code": {
-              "description": "session-scoped な load 失敗の理由語彙（manifest error 由来）。\nERROR は requestId を持たない uncorrelated な session event であり、\nframe-level の validation 失敗（ERR_*）は REJECT または close で返り、\nERROR frame には乗らない。\n",
+              "description": "session-scoped な load 失敗の理由語彙（manifest error 由来、または lifecycle\nremoval による未 commit load cancellation）。frame-level の validation 失敗\n（ERR_*）は REJECT または close で返り、ERROR frame には乗らない。\n",
               "enum": [
                 "not_found",
                 "empty_work",
@@ -191,7 +191,8 @@
                 "size",
                 "malformed",
                 "timeout",
-                "forbidden"
+                "forbidden",
+                "load_cancelled"
               ],
               "type": "string"
             },
@@ -199,7 +200,7 @@
               "type": "string"
             },
             "requestId": {
-              "description": "load invalidation 等で correlate できる場合の optional request id",
+              "description": "load_cancelled では cancellation 対象 load request の id。それ以外では省略する。",
               "type": "string"
             },
             "type": {

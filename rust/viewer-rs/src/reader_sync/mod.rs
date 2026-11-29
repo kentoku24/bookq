@@ -1902,7 +1902,7 @@ impl Inner {
                 ("v", Value::from(protocol::PROTOCOL_VERSION)),
                 ("type", Value::String("ERROR".into())),
                 ("sessionId", Value::String(sid.into())),
-                ("reason", Value::String("load_cancelled".into())),
+                ("code", Value::String("load_cancelled".into())),
                 ("requestId", Value::String(job.request_id)),
             ]);
             self.send_obj(&lid, &frame);
@@ -5959,6 +5959,32 @@ mod tests {
     }
 
 
+
+    #[tokio::test]
+    async fn entropy_failure_during_rotation_ends_session_fail_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        with_entropy_failure(|| {
+            inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "entropy-kick"));
+        });
+        let end = next_json(&mut r2);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["reason"], END_KICKED);
+        let leader_end = next_json(&mut r1);
+        assert_eq!(leader_end["type"], "END");
+        assert!(inner.session(&sid).is_none(), "rotation mint failure must condemn the session rather than distribute a degraded invite");
+    }
+
     fn user_json(email: &str, name: &str) -> Value {
         protocol::frame(&[
             ("email", Value::String(email.into())),
@@ -6732,7 +6758,7 @@ mod tests {
         inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "cancel-kick"));
         assert!(inner.session(&sid).unwrap().pending_load.is_none());
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "ERROR" && f["reason"] == "load_cancelled" && f["requestId"] == "cancel-open"));
+        assert!(frames.iter().any(|f| f["type"] == "ERROR" && f["code"] == "load_cancelled" && f["requestId"] == "cancel-open"));
         inner.finish_load(&sid, &job, Ok(test_manifest()));
         assert_eq!(inner.session(&sid).unwrap().work_epoch, 0);
         assert!(inner.session(&sid).unwrap().manifest.is_none());
