@@ -3718,8 +3718,13 @@ mod tests {
             .unwrap();
         let reg2 = reg.clone();
         let job2 = job.clone();
-        let resolving = tokio::spawn(async move { reg2.resolve_work(sid, &job2).await });
-        missed.notified().await;
+        let mut resolving = tokio::spawn(async move { reg2.resolve_work(sid, &job2).await });
+        tokio::select! {
+            _ = missed.notified() => {}
+            result = &mut resolving => {
+                panic!("resolver exited before the initial cache miss: {:?}", result);
+            }
+        }
         {
             let mut mc = reg.manifest_cache.lock().await;
             mc.items
