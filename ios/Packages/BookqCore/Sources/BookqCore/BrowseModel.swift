@@ -57,6 +57,40 @@ public enum BrowseModel {
         return nil
     }
 
+    /// Level paths needed to show the browse parent of `path`. The target
+    /// lookup is tree-aware because flattened folder names may contain "/";
+    /// textual parent popping is only a fallback for paths that disappeared.
+    public static func browsePathToParent(of path: String, in roots: [TreeNode]) -> [String] {
+        guard !path.isEmpty else { return [] }
+        if let chain = pathChain(to: path, in: roots) {
+            return Array(chain.dropLast())
+        }
+        var candidate = path
+        while let idx = candidate.lastIndex(of: "/") {
+            candidate = String(candidate[..<idx])
+            if let chain = pathChain(to: candidate, in: roots) {
+                return chain
+            }
+        }
+        return []
+    }
+
+    private static func pathChain(to path: String, in roots: [TreeNode]) -> [String]? {
+        pathChain(to: path, in: roots, parent: "")
+    }
+
+    private static func pathChain(to path: String, in nodes: [TreeNode], parent: String) -> [String]? {
+        for node in nodes {
+            let full = fullPath(parent, node.name)
+            if full == path { return [full] }
+            if path.hasPrefix(full + "/"),
+               let tail = pathChain(to: path, in: node.children ?? [], parent: full) {
+                return [full] + tail
+            }
+        }
+        return nil
+    }
+
     /// Folder children of a level (drill targets, in tree order).
     public static func folders(at path: String, in roots: [TreeNode]) -> [(path: String, node: TreeNode)] {
         let children = path.isEmpty ? roots : (node(at: path, in: roots)?.children ?? [])

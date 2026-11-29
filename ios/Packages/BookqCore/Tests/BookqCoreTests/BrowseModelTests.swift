@@ -53,6 +53,50 @@ final class BrowseModelTests: XCTestCase {
         XCTAssertEqual(hit?.name, "wrap/x")
     }
 
+    // MARK: browse parent chain — tree-aware, never splits flattened names
+
+    func testBrowsePathToParentDeepNest() {
+        let tree = [folder("group", children: [
+            folder("deep_series", children: [
+                folder("vol1", children: [image("p1")]),
+            ]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "group/deep_series/vol1", in: tree),
+            ["group", "group/deep_series"]
+        )
+    }
+
+    func testBrowsePathToParentFlattenedChild() {
+        let tree = [folder("wrap", children: [
+            folder("inner/vol1", children: [image("p1")]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "wrap/inner/vol1", in: tree),
+            ["wrap"]
+        )
+    }
+
+    func testBrowsePathToParentRootFlattenedLeafIsRoot() {
+        let tree = [folder("Series/vol1", children: [image("p1")])]
+        XCTAssertEqual(BrowseModel.browsePathToParent(of: "Series/vol1", in: tree), [])
+    }
+
+    func testBrowsePathToParentMissingPathFallsBackToLiveAncestor() {
+        let tree = [folder("wrap", children: [
+            folder("inner/vol1", children: [image("p1")]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "wrap/inner/vol2", in: tree),
+            ["wrap"]
+        )
+    }
+
+    func testBrowsePathToParentEmptyPathIsRoot() {
+        let tree = [folder("Series", children: [folder("vol1", children: [image("p1")])])]
+        XCTAssertEqual(BrowseModel.browsePathToParent(of: "", in: tree), [])
+    }
+
     // MARK: level entries & self tiles
 
     func testSelfTilesMixedOnly() {
