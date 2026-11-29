@@ -326,6 +326,140 @@ class PairDcTest {
             ?.jsonPrimitive?.content)
     }
 
+    @Test fun leaderRelaysSequencedDcFrameIndependentOfPlaneBit() = runTest {
+        // #667: the attacker-influenceable plane bit is not an input-auth
+        // boundary. Even before/without webrtc-dc confirmation, every leader
+        // DC peer is unprivileged and may only contribute whitelisted
+        // follower requests.
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        bindLeader(fake, store)
+        fake.emit(wire(state(rev = 1)))
+        waitForSent(fake, 2)                 // CREATE + SIGNAL offer
+        assertEquals("server-ws", store.effPlane.value)
+        val dc = pc.channels[0]; dc.fireOpen()
+        waitForSent(fake, 3)                 // TRANSPORT_STATE{up}
+        dc.fireMessage(wire(buildJsonObject {
+            put("v", 1); put("requestId", "r-plane"); put("type", "TURN")
+            put("sessionId", "s1"); put("workEpoch", 0)
+            put("baseRevision", 1)
+            put("payload", buildJsonObject { put("delta", 1) })
+        }))
+        val sent = waitForSent(fake, 4)
+        val fwd = sent[3]
+        assertEquals("TURN", fwd["type"]?.jsonPrimitive?.content)
+        assertEquals("follower", (fwd["payload"] as JsonObject)["origin"]
+            ?.jsonPrimitive?.content)
+    }
+
+    @Test fun leaderDropsRelayFrameWhenForwardedEncodingExceedsCap() = runTest {
+        // #667 security review: the leader's server websocket is the control
+        // connection. A follower must not be able to close it by sending a
+        // frame whose relayed encoding crosses the server's 64KiB frame cap.
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        bindLeader(fake, store)
+        fake.emit(wire(state(rev = 1)))
+        waitForSent(fake, 2)
+        val dc = pc.channels[0]; dc.fireOpen()
+        waitForSent(fake, 3)
+
+        fun frame(blob: String) = buildJsonObject {
+            put("v", 1); put("requestId", "r-large"); put("type", "TURN")
+            put("sessionId", "s1"); put("workEpoch", 0)
+            put("baseRevision", 1)
+            put("payload", buildJsonObject {
+                put("delta", 1); put("blob", blob) })
+        }
+        val overhead = wire(frame("")).encodeToByteArray().size
+        val blobLen = PairProto.MAX_FRAME_BYTES - overhead - 1
+        val inbound = wire(frame("x".repeat(blobLen)))
+        assertTrue(inbound.encodeToByteArray().size < PairProto.MAX_FRAME_BYTES)
+
+        val before = fake.sent().size
+        dc.fireMessage(inbound)
+        delay(100)
+        assertEquals(before, fake.sent().size)
+    }
+
+    @Test fun leaderDropsNonRelayableDcFrames() = runTest {
+        // #667: server-authoritative/control frames must never be forwarded
+        // with payload.origin, even when they have valid requestId/payload
+        // shapes and the plane is currently advertised as webrtc-dc.
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        bindLeader(fake, store)
+        fake.emit(wire(state(rev = 1)))
+        waitForSent(fake, 2)
+        fake.emit(wire(state(rev = 2, dataPlane = "webrtc-dc")))
+        fake.emit(wire(buildJsonObject {
+            put("v", 1); put("type", "TRANSPORT_STATE")
+            put("sessionId", "s1"); put("dataPlane", "webrtc-dc")
+            put("revision", 2) }))
+        val dc = pc.channels[0]; dc.fireOpen()
+        waitForSent(fake, 3)
+        for (i in 0..<50) {
+            if (store.effPlane.value == "webrtc-dc") break
+            delay(10)
+        }
+        val before = fake.sent().size
+        listOf("STATE", "UI_SYNC", "SET_ACTIVITY", "TRANSPORT_STATE", "END")
+            .forEachIndexed { i, type ->
+                dc.fireMessage(wire(buildJsonObject {
+                    put("v", 1); put("requestId", "evil-$i"); put("type", type)
+                    put("sessionId", "s1"); put("workEpoch", 0)
+                    put("baseRevision", 2)
+                    put("payload", buildJsonObject { })
+                }))
+            }
+        delay(100)
+        assertEquals(before, fake.sent().size)
+    }
+
+    @Test fun leaderNeverAppliesInboundDcState() = runTest {
+        // #667: the leader's DC input is not an authoritative server frame
+        // either. STATE must arrive on its own authenticated websocket; an
+        // injected DC copy must neither be relayed nor change local revision.
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        bindLeader(fake, store)
+        fake.emit(wire(state(rev = 1)))
+        waitForSent(fake, 2)
+        val dc = pc.channels[0]; dc.fireOpen()
+        waitForSent(fake, 3)
+        val beforeState = store.lastState.value
+        val beforeSent = fake.sent().size
+        dc.fireMessage(wire(state(rev = 99, phase = "reading")))
+        delay(100)
+        assertEquals(beforeState, store.lastState.value)
+        assertEquals(1, store.lastState.value?.revision)
+        assertEquals(beforeSent, fake.sent().size)
+    }
+
+    @Test fun followerNeverDispatchesInboundDcFrames() = runTest {
+        // #667: a follower has no legitimate inbound DC traffic. Injected
+        // STATE must not advance the client-side revision/projection; the
+        // authoritative copy arrives on its authenticated server WS.
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        val dc = followerOnDc(fake, store, pc)
+        val before = store.lastState.value
+        dc.fireMessage(wire(state(rev = 99, phase = "selecting")))
+        delay(100)
+        assertEquals(before, store.lastState.value)
+        assertEquals(2, store.lastState.value?.revision)
+    }
+
     @Test fun dcDropReportsDownAndFallsBack() = runTest {
         val fake = FakeTransport(); val creds = MemCreds()
         val pc = FakePc()
