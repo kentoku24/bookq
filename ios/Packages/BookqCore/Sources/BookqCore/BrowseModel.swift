@@ -69,6 +69,12 @@ public enum BrowseModel {
         while let idx = candidate.lastIndex(of: "/") {
             candidate = String(candidate[..<idx])
             if let chain = pathChain(to: candidate, in: roots) {
+                // An image-only ancestor is itself a work — it never drills
+                // down, so landing there would render an empty level. Drop
+                // to the leaf's own parent chain instead.
+                if let node = node(at: candidate, in: roots), !drillsDown(node) {
+                    return Array(chain.dropLast())
+                }
                 return chain
             }
         }
