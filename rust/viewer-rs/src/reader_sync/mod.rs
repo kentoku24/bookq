@@ -663,6 +663,11 @@ pub struct Registry {
     /// replaces `resolve_work` wholesale, like py's `work_resolver` param.
     #[cfg(test)]
     test_resolver: std::sync::Mutex<Option<TestResolver>>,
+    /// Test-only observation point after the first cache lookup misses and
+    /// before the job queues for a bounded build slot. This lets concurrency
+    /// regressions exercise the post-permit cache recheck deterministically.
+    #[cfg(test)]
+    test_manifest_cache_miss_hook: std::sync::Mutex<Option<TestCacheMissHook>>,
     heartbeat_interval: Duration,
     code_ttl: Duration,
     match_window: Duration,
@@ -673,6 +678,9 @@ pub struct Registry {
 #[cfg(test)]
 pub type TestResolver =
     Arc<dyn Fn(&LoadJob) -> Result<Value, catalog::ManifestError> + Send + Sync>;
+
+#[cfg(test)]
+type TestCacheMissHook = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Inner {
     sessions: Vec<PairSession>, // insertion-ordered — presence/member order is wire-visible
@@ -731,6 +739,8 @@ impl Registry {
             manifest_build_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(test)]
             test_resolver: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_manifest_cache_miss_hook: std::sync::Mutex::new(None),
             heartbeat_interval: Duration::from_secs_f64(HEARTBEAT_INTERVAL),
             code_ttl: Duration::from_secs_f64(CODE_TTL_SECONDS),
             match_window: Duration::from_secs_f64(MATCH_WINDOW_SECONDS),
@@ -926,6 +936,17 @@ impl Registry {
             mc.reset_for(&cache);
             mc.items.get(&key).cloned()
         };
+        #[cfg(test)]
+        if cached.is_none() {
+            let hook = self
+                .test_manifest_cache_miss_hook
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let core = match cached {
             Some(c) => c,
             None => {
@@ -3637,6 +3658,82 @@ mod tests {
         drop(permit2);
         let hit = hit.expect("cache hit must not wait for build permits");
         hit.unwrap();
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[tokio::test]
+    async fn cache_recheck_after_permit_wait_uses_fresh_entry() {
+        // #668 review: the first lookup can miss, another resolver can fill
+        // the same key while this job waits for a build slot, and the winner
+        // of that slot must reuse the fresh entry instead of rebuilding.
+        let library = std::env::temp_dir().join(format!(
+            "bookq-reader-sync-cache-recheck-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&library).unwrap();
+        // macOS `/tmp` is a symlink; containment checks compare canonical
+        // paths, so the fixture root must be canonicalized before use.
+        let library = std::fs::canonicalize(&library).unwrap();
+        let index = Arc::new(IndexState::new());
+        assert!(crate::folders::force_rebuild(&index, &library).await.is_some());
+        let reg = Registry::new(index, library.clone(), None);
+        let sid = "cache-recheck-session";
+        let job = LoadJob {
+            seq: 1,
+            kind: "OPEN_WORK".into(),
+            folder: "work".into(),
+            page: json!({"folder": "work", "name": "p001.png"}),
+            offset: Value::from(0),
+            request_id: "open-cache-recheck".into(),
+            role: "leader".into(),
+            auto: false,
+            ack_frame: None,
+        };
+        let mut session = PairSession::new("create", Duration::from_secs(60)).unwrap();
+        session.id = sid.into();
+        session.load_seq = job.seq;
+        session.pending_load = Some(job.clone());
+        reg.inner.lock().await.sessions.push(session);
+
+        let missed = Arc::new(Notify::new());
+        let missed_hook = missed.clone();
+        *reg.test_manifest_cache_miss_hook.lock().unwrap() = Some(Arc::new(move || {
+            missed_hook.notify_one();
+        }));
+        let permit1 = reg
+            .manifest_build_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let permit2 = reg
+            .manifest_build_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let reg2 = reg.clone();
+        let job2 = job.clone();
+        let resolving = tokio::spawn(async move { reg2.resolve_work(sid, &job2).await });
+        missed.notified().await;
+        {
+            let mut mc = reg.manifest_cache.lock().await;
+            mc.items
+                .insert(("work".into(), 0), test_manifest_with_offset(0));
+        }
+        drop(permit1);
+        drop(permit2);
+
+        let resolved = tokio::time::timeout(Duration::from_secs(1), resolving)
+            .await
+            .expect("resolver must finish once a build permit is free")
+            .expect("resolver task must not panic")
+            .expect("post-permit cache recheck must reuse the concurrent fill");
+        assert_eq!(resolved["initial"]["page"]["name"], "p001.png");
         let _ = std::fs::remove_dir_all(&library);
     }
 
