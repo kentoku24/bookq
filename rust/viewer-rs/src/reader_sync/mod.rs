@@ -4081,6 +4081,19 @@ impl Inner {
                 self.close_link(&lid, "no_response", WS_CLOSE_POLICY);
                 continue;
             }
+            let (is_guest, test_mode_auth, member_subject) = {
+                let l = self.links.get(&lid).unwrap();
+                (l.is_guest(), l.test_mode_auth, Self::normalized_link_subject(l))
+            };
+            if !is_guest
+                && !test_mode_auth
+                && member_subject.is_some_and(|subject| {
+                    matches!(&self.directory, Some(d) if !d.is_member(&subject))
+                })
+            {
+                self.close_link(&lid, "member_revoked", WS_CLOSE_POLICY);
+                continue;
+            }
             if link.is_guest() && !self.guest_link_valid(&lid) {
                 self.close_link(&lid, "guest_revoked", WS_CLOSE_POLICY);
                 continue;
@@ -4809,6 +4822,42 @@ mod tests {
             reg.guest().status(&member),
             GrantStatus::Valid(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn tick_closes_member_link_when_subject_is_removed() {
+        let directory = Arc::new(crate::users::UserDirectory::test_with(&[(
+            "leader@example.com",
+            crate::users::Role::Member,
+        )]));
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory),
+        );
+        let mut inner = reg.inner.lock().await;
+        let leader = user_json("leader@example.com", "Leader");
+        let follower = user_json("removed@example.com", "Removed");
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(leader), None);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2, mut c2) = mk_link_full(&mut inner, Some(follower), None);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "revoked-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", join_payload, "revoked-join"));
+        let join = next_json(&mut r2);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "revoked-approve"));
+        inner.tick();
+        c2.changed().await.unwrap();
+        assert_eq!(c2.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
+        assert!(inner.links.get(&l1).is_some_and(|l| l.alive));
     }
 
     #[tokio::test]
