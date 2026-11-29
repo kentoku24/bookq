@@ -1157,19 +1157,23 @@ class PairStore(
         val f = runCatching {
             json.parseToJsonElement(text) as? JsonObject
         }.getOrNull() ?: return
-        // leader-sequenced plane (§3.4): follower-ordered requests
-        // arriving on the dc are relayed verbatim + payload.origin
-        // through the leader's control channel.
-        if (role == PairRole.leader && plane == "webrtc-dc" &&
-            f["requestId"] is JsonPrimitive && f["type"] is JsonPrimitive &&
+        // The DC is peer input, never a server-authenticated channel.
+        // Followers have no legitimate inbound DC traffic: authoritative
+        // STATE/END/UI_SYNC and ACK responses arrive on their own server WS.
+        // On the leader, relay exactly the sequenced data-plane whitelist,
+        // independent of the attacker-influenceable plane bit; control and
+        // server-authoritative frames must never gain payload.origin here.
+        if (role != PairRole.leader) return
+        val rid = f["requestId"] as? JsonPrimitive
+        val type = f["type"] as? JsonPrimitive
+        if (rid?.isString == true && type?.isString == true &&
+            type.content in DC_RELAYABLE_TYPES &&
             f["payload"] is JsonObject) {
             val p = (f["payload"] as JsonObject).toMutableMap()
             p["origin"] = JsonPrimitive("follower")
             val fwd = f.toMutableMap(); fwd["payload"] = JsonObject(p)
             ctlSendRaw(JsonObject(fwd))
-            return
         }
-        dispatchLocked(f)
     }
 
     private fun onDcDownLocked() {
@@ -1248,6 +1252,12 @@ class PairStore(
     }
 
     private companion object {
+        /* Exactly the sequenced data-plane ops a follower may ask its
+         * leader to forward (web pairClient._RELAYABLE parity). */
+        val DC_RELAYABLE_TYPES = setOf(
+            "TURN", "GOTO", "SET_OFFSET", "SWAP_SIDES",
+            "OPEN_WORK", "READY", "APPLIED")
+
         /* How long a non-initiator sig waits for an offer before the
          * follower escalates to initiating — the web leader never
          * re-offers while its (possibly stale) sig peer exists, so
