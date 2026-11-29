@@ -776,6 +776,9 @@ pub struct Inner {
     sessions: Vec<PairSession>, // insertion-ordered — presence/member order is wire-visible
     links: HashMap<String, Link>,
     by_code: HashMap<String, String>, // code -> session id
+    // Per-subject failed-JOIN budget. Link-local throttling alone is bypassed
+    // by reconnecting; authenticated manual-code guessing must survive reconnects.
+    join_fail_subjects: HashMap<String, (Instant, u32)>,
     guest: GuestStore,
     /// Membership snapshot for the tick's guest-grant revalidation — `None`
     /// in tests/harnesses that don't wire the user store.
@@ -814,6 +817,7 @@ impl Registry {
                 sessions: Vec::new(),
                 links: HashMap::new(),
                 by_code: HashMap::new(),
+                join_fail_subjects: HashMap::new(),
                 guest: guest.clone(),
                 directory,
                 bulk_max: SEND_BULK_MAX_BYTES,
@@ -2066,6 +2070,7 @@ impl Inner {
     fn reject_join(&mut self, link_id: &str, req: &Map<String, Value>, reason: &str, sid: Option<&str>) {
         self.reject(link_id, req_id(req), Some("JOIN"), reason, sid);
         let now = Instant::now();
+        let subject = self.links.get(link_id).and_then(Self::normalized_link_subject);
         let mut flood = false;
         if let Some(l) = self.links.get_mut(link_id) {
             if now.duration_since(l.join_fails_since)
@@ -2076,6 +2081,18 @@ impl Inner {
             }
             l.join_fails += 1;
             flood = l.join_fails > JOIN_FAIL_MAX;
+        }
+        if let Some(subject) = subject {
+            let window = Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC);
+            let entry = self
+                .join_fail_subjects
+                .entry(subject)
+                .or_insert((now, 0));
+            if now.duration_since(entry.0) >= window {
+                *entry = (now, 0);
+            }
+            entry.1 += 1;
+            flood = flood || entry.1 > JOIN_FAIL_MAX;
         }
         if flood {
             self.close_link(link_id, "join_flood", WS_CLOSE_POLICY);
@@ -2235,6 +2252,9 @@ impl Inner {
             // A successful bind forgives earlier fishing attempts — the
             // throttle only punishes links that never get in.
             l.join_fails = 0;
+            if let Some(subject) = Self::normalized_link_subject(l) {
+                self.join_fail_subjects.remove(&subject);
+            }
         }
         let leader = self
             .session(sid)
@@ -4773,6 +4793,28 @@ mod tests {
         close_rx.changed().await.unwrap();
         assert_eq!(close_rx.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
         assert!(!inner.links.get(&l1).is_some_and(|l| l.alive));
+    }
+
+    #[tokio::test]
+    async fn join_flood_budget_survives_reconnect_for_same_subject() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let user = user_json("guesser@example.com", "Guesser");
+        let (l1, mut r1, mut c1) = mk_link_full(&mut inner, Some(user.clone()), None);
+        let _ = next_json(&mut r1);
+        for _ in 0..=JOIN_FAIL_MAX {
+            inner.dispatch(&reg, &l1, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+            let _ = next_json(&mut r1);
+        }
+        c1.changed().await.unwrap();
+        assert!(!inner.links.get(&l1).is_some_and(|l| l.alive));
+
+        let (l2, mut r2, mut c2) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+        let _ = next_json(&mut r2);
+        c2.changed().await.unwrap();
+        assert_eq!(c2.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
     }
 
     #[tokio::test]
