@@ -6,7 +6,7 @@
 # (itsdangerous, tests/test_reader_ws.py), spec lint (pyyaml), and the
 # pre-existing selenium/websocket-client entries.
 pillow>=13.0.0
-httpx>=0.28.1
+httpx>=0.29.0
 itsdangerous>=2.2
 pytest-xdist>=3.8.0
 pytest-split>=0.11.0
