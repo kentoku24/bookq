@@ -90,6 +90,21 @@ describe('pairClient wire composition', () => {
   });
 
 
+
+  it('sends member-scoped KICK as a control request', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.sent.length = 0;
+    const promise = client.kick('m2');
+    const kick = t.sent.find((f) => f.type === 'KICK');
+    expect(kick).toBeTruthy();
+    expect(kick.payload.memberId).toBe('m2');
+    t.emit({
+      v: 1, type: 'ACK', request: 'KICK', requestId: kick.requestId,
+      sessionId: 's1', data: {},
+    });
+    await expect(promise).resolves.toEqual({});
+  });
+
   it('stamps sequenced ops with the current MEMBER_EPOCH relay fence', async () => {
     await pairUp(t, client, {trust: 'member'});
     t.sent.length = 0;

@@ -873,6 +873,11 @@
     reject: function () {
       return _client ? _client.reject() : Promise.resolve({rejected: false});
     },
+    kick: function (memberId) {
+      return _client && typeof _client.kick === 'function'
+        ? _client.kick(memberId)
+        : Promise.resolve({kicked: false});
+    },
     resume: function () {
       return _visReady().then(function () { return _ensureClient().resume(); });
     },

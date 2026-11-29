@@ -13,7 +13,7 @@
  * Controller surface (the #83 pairing UI consumes a subset; #84 wires the
  * rest into the viewer):
  *   create() / join(code)          — start a session (leader / follower)
- *   approve() / reject()           — leader answers a pending join
+ *   approve() / reject() / kick()  — leader answers/removes members
  *   resume()                       — reattach with stored member creds
  *   leave()                        — immediate local teardown (+LEAVE if up)
  *   sendIntent(intent)             — navigation-port intents -> wire frames
@@ -1361,6 +1361,16 @@
                     'REJECT');
     }
 
+    /* Lifecycle KICK is deliberately separate from reject(): reject answers
+     * the pending candidate, while kick removes an approved follower. The
+     * server authorizes the member id and capability mode. */
+    function kick(memberId) {
+      if (!_member || !_linkOpen() || typeof memberId !== 'string' || !memberId) {
+        return Promise.resolve({kicked: false});
+      }
+      return _track(_ctlSendTrack('KICK', {memberId: memberId}), 'KICK');
+    }
+
     /* _ctlSendTrack builds + sends a session-bound control request and
      * registers it for its ACK so the returned promise resolves on it. */
     function _ctlSendTrack(type, payload) {
@@ -2337,6 +2347,7 @@
       match: match,
       approve: approve,
       reject: reject,
+      kick: kick,
       resume: resume,
       leave: leave,
       sendIntent: sendIntent,
