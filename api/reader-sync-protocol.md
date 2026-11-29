@@ -124,7 +124,7 @@ session を殺さず、server は新しい invitation を mint して leader に
 
 invitation は `{inviteEpoch, inviteVersion, state, code, expiresInSec, guestToken}` を持つ。
 `open` は live code と live grant の両方が存在する状態だけを意味し、wire でも両方が string になる。
-`pending/paired/closed` では code/guestToken は null である。REJECT/KICK/LEAVE による follower 除去、
+`pending/closed/none` では code/guestToken は null である。`closed` は paired または配布不可の invitation、`none` は mint failure 等の terminal/degraded invitation を表す。REJECT/KICK/LEAVE による follower 除去、
 pending candidate の detach、expiry、grant 喪失の repair は invitation generation を進め、旧 code/grant/
 match token を atomic に失効させる。新旧 secret が同時に外部から有効な順序を作ってはならない。
 
