@@ -118,6 +118,23 @@ describe('pairClient wire composition', () => {
     expect(pt.createSignalingPeer).not.toHaveBeenCalled();
   });
 
+  it('duplicate JOIN_REQUEST notices do not reset member-scoped approval dedupe', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm2', name: 'B'});
+    const first = client.approve();
+    const approve = t.sent.find((f) => f.type === 'APPROVE');
+    // A duplicated notification racing the first ACK must not re-arm the
+    // member-scoped dedupe and emit a second APPROVE.
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm2', name: 'B'});
+    t.sent.length = 0;
+    const second = client.approve();
+    expect(t.sent.filter((f) => f.type === 'APPROVE')).toHaveLength(0);
+    t.emit({v: 1, type: 'ACK', request: 'APPROVE', requestId: approve.requestId,
+            sessionId: 's1', data: {}});
+    await first;
+    await second;
+  });
+
   it('member epoch advancement tears down signaling and permits a fresh peer channel', async () => {
     const pc = {close: vi.fn()};
     const peer = {pc: pc, start: vi.fn(), applySignal: vi.fn()};

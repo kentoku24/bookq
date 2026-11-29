@@ -1658,10 +1658,13 @@
         case 'PONG': return;
         case 'ACK': _onAck(f); return;
         case 'REJECT': _onReject(f); return;
-        case 'JOIN_REQUEST':
+        case 'JOIN_REQUEST': {
+          var duplicatePending = _pendingMember && f.memberId &&
+            _pendingMember.memberId === f.memberId;
           _pendingMember = {memberId: f.memberId, name: f.name};
-          _approvedMemberId = null;
+          if (!duplicatePending) _approvedMemberId = null;
           _notify(); return;
+        }
         case 'JOIN_CANCEL':
           _pendingMember = null;
           _approvedMemberId = null;
