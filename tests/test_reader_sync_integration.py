@@ -178,18 +178,19 @@ def _intents(pg, types=None):
     return [e for e in log if e.get("type") in types]
 
 
-def _await_reinviting_leader(pg, timeout=15000):
+def _await_reinviting_leader(pg, previous_invite_epoch=1, timeout=15000):
     """Follower removal keeps a lifecycle session alive: the leader is back
-    in the one-member waiting/inviting state rather than ended."""
+    in the one-member waiting/inviting state with a rotated invitation."""
     pg.wait_for_function(
-        "() => { var s = window.PairController.state;"
+        "(epoch) => { var s = window.PairController.state;"
         " return s.sessionId && s.phase === 'waiting'"
         " && s.endReason === null"
         " && s.invite && s.invite.state === 'open'"
+        " && s.invite.inviteEpoch > epoch"
         " && typeof s.code === 'string' && !!s.code"
         " && typeof s.guestToken === 'string' && !!s.guestToken"
         " && Object.keys(s.presence || {}).length === 1; }",
-        timeout=timeout)
+        arg=previous_invite_epoch, timeout=timeout)
     assert pg.evaluate("() => window.PairController.state.status") != "ended"
 
 
@@ -966,6 +967,7 @@ def test_follower_leave_restores_follower_and_leader_reinvites(devs):
     _synced(pl, pf)
     shared_page = pl.evaluate("() => window.images[window.currentIdx].name")
     assert shared_page != "p005.png"
+    invite_epoch = _cstate(pl)["invite"]["inviteEpoch"]
 
     pf.evaluate("() => window.PairController.leave()")
     pf.wait_for_function(
@@ -974,7 +976,7 @@ def test_follower_leave_restores_follower_and_leader_reinvites(devs):
     pf.wait_for_function(
         "() => !(window.PairedView && window.PairedView.state"
         " && window.PairedView.state().active)")
-    _await_reinviting_leader(pl)
+    _await_reinviting_leader(pl, invite_epoch)
     # The leader keeps the committed work available for a replacement
     # follower; only the departing follower exits back to its solo snapshot.
     pl.wait_for_function("() => window.currentFolder === 'long'")
