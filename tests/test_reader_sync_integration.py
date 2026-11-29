@@ -178,6 +178,18 @@ def _intents(pg, types=None):
     return [e for e in log if e.get("type") in types]
 
 
+def _await_reinviting_leader(pg, timeout=15000):
+    """Follower removal keeps a lifecycle session alive: the leader is back
+    in the one-member waiting/inviting state rather than ended."""
+    pg.wait_for_function(
+        "() => { var s = window.PairController.state;"
+        " return s.sessionId && s.phase === 'waiting'"
+        " && s.endReason === null"
+        " && Object.keys(s.presence || {}).length === 1; }",
+        timeout=timeout)
+    assert pg.evaluate("() => window.PairController.state.status") != "ended"
+
+
 # ── solo mode is untouched ────────────────────────────────────────────────
 
 def test_solo_opens_no_socket_and_pair_idle(browser, server):
@@ -753,10 +765,11 @@ def test_peer_away_follower_browse_opens_tile_list(devs):
         " && window.PairedView.state().active)")
 
 
-def test_offline_leave_flushes_leave_and_frees_peer(devs):
+def test_offline_leave_flushes_leave_and_reinvites_peer(devs):
     """#157: leave() while the link is dead still reaches the peer — the
-    tombstone flushes RESUME+LEAVE on the next 'online' instead of leaving
-    the survivor in peer-away until the resume window lapses."""
+    tombstone flushes RESUME+LEAVE on the next 'online' instead of pinning
+    the survivor in peer-away until the resume window lapses; after the
+    lifecycle removal the leader returns to the reinviting state."""
     pl, pf = devs
     _open(pl, "long", "p005.png")
     _pair_now(pl, pf)
@@ -772,10 +785,7 @@ def test_offline_leave_flushes_leave_and_frees_peer(devs):
         "() => !!localStorage.getItem('bookq.readerSync.leaveTombstone.v1')")
 
     _restore_ws(pf)                  # connectivity back → online flush
-    pl.wait_for_function(
-        "() => window.PairController.state.status === 'ended'",
-        timeout=15000)
-    assert pl.evaluate("() => window.PairController.state.endReason") == "left"
+    _await_reinviting_leader(pl)
     # delivered → the tombstone is retired
     pf.wait_for_function(
         "() => !localStorage.getItem('bookq.readerSync.leaveTombstone.v1')",
@@ -802,11 +812,7 @@ def test_offline_leave_flushes_on_fresh_boot(browser, server):
         pf.close()                   # tab dies before connectivity returns
         pf2 = ctx_f.new_page()       # fresh tab, same context storage
         pf2.goto(server)
-        pl.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
-            timeout=15000)
-        assert pl.evaluate(
-            "() => window.PairController.state.endReason") == "left"
+        _await_reinviting_leader(pl)
     finally:
         ctx_l.close()
         ctx_f.close()
@@ -843,15 +849,11 @@ def test_leave_flush_retries_resume_in_use(browser, server):
             "() => !!localStorage.getItem('bookq.readerSync.leaveTombstone.v1')")
 
         # the member's link finally drops → a later flush rebinds, sends
-        # LEAVE and retires the tombstone — the peer is freed.
+        # LEAVE and retires the tombstone — the leader can reinvite.
         pf.close()
         pf2 = ctx_f.new_page()
         pf2.goto(server)
-        pl.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
-            timeout=15000)
-        assert pl.evaluate(
-            "() => window.PairController.state.endReason") == "left"
+        _await_reinviting_leader(pl)
     finally:
         ctx_l.close()
         ctx_f.close()
@@ -945,21 +947,22 @@ def test_side_swap_keeps_anchor_and_projection(devs):
 
 # ── session lifecycle ─────────────────────────────────────────────────────
 
-def test_leave_restores_both_solo_books(devs):
+def test_follower_leave_restores_follower_and_leader_reinvites(devs):
     pl, pf = devs
     _open(pl, "long", "p005.png")
     _open(pf, "series/vol1", "p2.png")
     _pair_now(pl, pf)
 
     pf.evaluate("() => window.PairController.leave()")
-    for p in (pl, pf):
-        p.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
-            timeout=15000)
-        p.wait_for_function(
-            "() => !(window.PairedView && window.PairedView.state"
-            " && window.PairedView.state().active)")
-    # Solo snapshots are restored page-for-page.
+    pf.wait_for_function(
+        "() => window.PairController.state.status === 'ended'",
+        timeout=15000)
+    pf.wait_for_function(
+        "() => !(window.PairedView && window.PairedView.state"
+        " && window.PairedView.state().active)")
+    _await_reinviting_leader(pl)
+    # The leader keeps the committed work available for a replacement
+    # follower; only the departing follower exits back to its solo snapshot.
     pl.wait_for_function("() => window.currentFolder === 'long'")
     assert pl.evaluate("() => window.images.length") == 30
     assert pl.evaluate("() => window.images[window.currentIdx].name") == "p005.png"
