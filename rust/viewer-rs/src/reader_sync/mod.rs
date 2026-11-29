@@ -1286,11 +1286,11 @@ impl Inner {
             let Some((pending, rotated)) = self.commit_pending_removal(sid, false, ttl) else {
                 return;
             };
-            self.send_member_end(&pending, sid, END_LEFT, false);
             if !rotated {
                 self.end_session(sid, END_LEFT);
                 return;
             }
+            self.send_member_end(&pending, sid, END_LEFT, false);
             self.send_join_cancel(sid, member_id, END_LEFT);
             self.notify_rotation_to_leader(sid);
             return;
@@ -1856,6 +1856,14 @@ impl Inner {
     }
 
     fn commit_pending_removal(&mut self, sid: &str, exclude: bool, ttl: Duration) -> Option<(Member, bool)> {
+        let pending_snapshot = self.session(sid)?.pending.clone()?;
+        let rotated = self.rotate_invitation(sid, false, ttl);
+        if !rotated {
+            // Rotation is atomic with removal. On failure the pending member
+            // stays in the session so end_session can emit one coherent
+            // session-scoped termination after grant revocation.
+            return Some((pending_snapshot, false));
+        }
         let mut pending = self.session_mut(sid)?.pending.take()?;
         pending.session_id = None;
         if exclude {
@@ -1869,14 +1877,21 @@ impl Inner {
             }
         }
         self.unbind_member_link(&pending);
-        let rotated = self.rotate_invitation(sid, false, ttl);
-        Some((pending, rotated))
+        Some((pending, true))
     }
 
     fn commit_approved_follower_removal(&mut self, sid: &str, target_mid: &str, exclude: bool, ttl: Duration) -> Option<(Member, Option<LoadJob>, bool)> {
         let pos = self.session(sid)?.members.iter().position(|m| {
             m.id == target_mid && m.role == "follower"
         })?;
+        let target_snapshot = self.session(sid)?.members[pos].clone();
+        let rotated = self.rotate_invitation(sid, true, ttl);
+        if !rotated {
+            // Keep the membership intact on failure. end_session can then
+            // revoke grants before sending one session-scoped END to every
+            // still-connected member, rather than a premature success END.
+            return Some((target_snapshot, None, false));
+        }
         let mut target = self.session_mut(sid)?.members.remove(pos);
         target.session_id = None;
         if exclude {
@@ -1895,8 +1910,7 @@ impl Inner {
         }
         let cancelled = self.cancel_uncommitted_loads(sid);
         self.clean_follower_removal_state(sid, target_mid);
-        let rotated = self.rotate_invitation(sid, true, ttl);
-        Some((target, cancelled, rotated))
+        Some((target, cancelled, true))
     }
 
     fn notify_rotation_to_leader(&mut self, sid: &str) {
@@ -2669,11 +2683,11 @@ impl Inner {
             self.reject(link_id, req_id(req), Some("LEAVE"), REASON_NO_SESSION, Some(sid));
             return;
         };
-        self.send_member_end(&target, sid, END_LEFT, false);
         if !rotated {
             self.end_session(sid, END_LEFT);
             return;
         }
+        self.send_member_end(&target, sid, END_LEFT, false);
         self.notify_load_cancelled(sid, cancelled);
         self.send_member_epoch_to_members(sid);
         self.notify_rotation_to_leader(sid);
@@ -2711,11 +2725,11 @@ impl Inner {
             self.reject(link_id, req_id(req), Some("KICK"), REASON_NO_SESSION, Some(sid));
             return;
         };
-        self.send_member_end(&target, sid, END_KICKED, true);
         if !rotated {
             self.end_session(sid, END_KICKED);
             return;
         }
+        self.send_member_end(&target, sid, END_KICKED, true);
         self.ack(link_id, req, None, Some(sid));
         self.notify_load_cancelled(sid, cancelled);
         self.send_member_epoch_to_members(sid);
@@ -6060,6 +6074,7 @@ mod tests {
         let end = next_json(&mut r2);
         assert_eq!(end["type"], "END");
         assert_eq!(end["reason"], END_KICKED);
+        assert!(end.get("scope").is_none_or(|v| v.is_null()), "rotation failure must be session-scoped, not a premature successful member removal: {end:?}");
         let leader_end = next_json(&mut r1);
         assert_eq!(leader_end["type"], "END");
         assert!(inner.session(&sid).is_none(), "rotation mint failure must condemn the session rather than distribute a degraded invite");
