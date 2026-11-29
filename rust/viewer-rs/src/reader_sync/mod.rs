@@ -590,8 +590,6 @@ pub struct PairSession {
     /// set this, so duplicate opens never overwrite the winner.
     pub browse_opener_id: Option<String>,
     pub browse_generation: i64,
-    pub apply_seq: i64,
-    pub apply_log: Vec<Value>,
 }
 
 impl PairSession {
@@ -632,8 +630,6 @@ impl PairSession {
             browse_open: false,
             browse_opener_id: None,
             browse_generation: 0,
-            apply_seq: 0,
-            apply_log: Vec::new(),
         })
     }
 
@@ -648,6 +644,30 @@ impl PairSession {
 
 // ── registry ───────────────────────────────────────────────────────────────
 
+type BuildInflightMap = Arc<
+    std::sync::Mutex<HashMap<(String, i64), tokio::sync::watch::Sender<bool>>>,
+>;
+
+/// Cancellation-safe owner of one single-flight build slot. Resolver futures
+/// are wrapped in a timeout, so the map entry cannot rely on normal control
+/// flow reaching cleanup: dropping the future must drop this guard too. The
+/// watch sender makes completion visible even to a waiter that subscribes
+/// just before the notification is sent.
+struct BuildInflightGuard {
+    map: BuildInflightMap,
+    key: (String, i64),
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for BuildInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.map.lock() {
+            inflight.remove(&self.key);
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
 /// All pairing/session state. Single process owner.
 pub struct Registry {
     pub inner: Mutex<Inner>,
@@ -659,6 +679,12 @@ pub struct Registry {
     pub index: Arc<IndexState>,
     pub library: PathBuf,
     pub manifest_cache: Mutex<catalog::ManifestCache>,
+    /// In-flight manifest-core builds keyed by (folder, offset). This is the
+    /// single-flight map that keeps concurrent picks from cloning/rebuilding
+    /// the same large manifest while still letting different works build in
+    /// parallel. The lock is synchronous because critical sections never
+    /// await; cancellation-safe cleanup lives in BuildInflightGuard.
+    build_inflight: BuildInflightMap,
     /// Test-only work-resolver override (golden-frame harness, #210):
     /// replaces `resolve_work` wholesale, like py's `work_resolver` param.
     #[cfg(test)]
@@ -728,6 +754,7 @@ impl Registry {
             index,
             library,
             manifest_cache: Mutex::new(catalog::ManifestCache::new()),
+            build_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_resolver: std::sync::Mutex::new(None),
             heartbeat_interval: Duration::from_secs_f64(HEARTBEAT_INTERVAL),
@@ -863,12 +890,33 @@ impl Registry {
         }
     }
 
+    fn superseded_load_error() -> catalog::ManifestError {
+        catalog::ManifestError {
+            code: catalog::ERR_MALFORMED,
+            message: "load generation superseded".into(),
+        }
+    }
+
+    /// Latest-pick-wins check for resolver tasks. The finish-side generation
+    /// guard is still authoritative; this is the resource guard that prevents
+    /// already-dead jobs from entering the expensive resolver pipeline.
+    async fn load_job_current(&self, sid: &str, seq: i64) -> bool {
+        let inner = self.inner.lock().await;
+        inner.session(sid).is_some_and(|s| {
+            s.load_seq == seq && s.pending_load.as_ref().is_some_and(|j| j.seq == seq)
+        })
+    }
+
     /// The work resolver — catalog.resolve_work over the shared index.
     /// Always wired in the Rust build (py gates on work_resolver=None).
     async fn resolve_work(
         self: &Arc<Self>,
+        sid: &str,
         job: &LoadJob,
     ) -> Result<Value, catalog::ManifestError> {
+        if !self.load_job_current(sid, job.seq).await {
+            return Err(Self::superseded_load_error());
+        }
         #[cfg(test)]
         if let Some(f) = self.test_resolver.lock().unwrap().clone() {
             return f(job);
@@ -885,47 +933,91 @@ impl Registry {
                     })
                 }
             };
+        if !self.load_job_current(sid, job.seq).await {
+            return Err(Self::superseded_load_error());
+        }
         // validate_args already admitted this as 0|1 under py `==`
         // (bools never reach here); as_f64 keeps 1.0 on the 1-side — a
         // silent `as_i64().unwrap_or(0)` would flip the spread parity.
         let offset_i64 = job.offset.as_f64().unwrap_or(0.0) as i64;
         let key = (folder.clone(), offset_i64);
-        let hit = {
-            let mut mc = self.manifest_cache.lock().await;
-            mc.reset_for(&cache);
-            mc.items.get(&key).cloned()
-        };
-        let core = match hit {
-            Some(c) => c,
-            None => {
-                let library = self.library.clone();
-                // #322: move the Arc'd cache into the task — cloning
-                // `cache.tree` used to deep-copy the whole node DOM per
-                // manifest build.
-                let cache_c = cache.clone();
-                let folder_c = folder.clone();
-                let built = tokio::task::spawn_blocking(move || {
-                    catalog::build_manifest_core(&library, &cache_c.tree, &folder_c, offset_i64)
-                })
-                .await;
-                let built = match built {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        return Err(catalog::ManifestError {
-                            code: catalog::ERR_MALFORMED,
-                            message: "manifest build task failed".into(),
-                        })
-                    }
-                };
+        // Per-key single-flight cache population. Waiters sleep on a watch signal and
+        // then re-enter at the cache lookup, so identical concurrent picks do
+        // not each deep-clone or rebuild the same large core, while unrelated
+        // works can still build concurrently. A superseded job rechecks its
+        // generation before cloning the cached Value or becoming the builder.
+        let core = loop {
+            {
                 let mut mc = self.manifest_cache.lock().await;
-                // The index may have rotated while the build ran — keep
-                // the entry only when the tree identity is still current.
                 mc.reset_for(&cache);
-                mc.items.insert(key, built.clone());
-                built
+                if !self.load_job_current(sid, job.seq).await {
+                    return Err(Self::superseded_load_error());
+                }
+                if let Some(c) = mc.items.get(&key) {
+                    break c.clone();
+                }
             }
+
+            let (waiter_rx, builder_tx) = {
+                let mut inflight = self.build_inflight.lock().unwrap();
+                if let Some(tx) = inflight.get(&key) {
+                    (Some(tx.subscribe()), None)
+                } else {
+                    let (tx, _) = tokio::sync::watch::channel(false);
+                    inflight.insert(key.clone(), tx.clone());
+                    (None, Some(tx))
+                }
+            };
+            if let Some(mut rx) = waiter_rx {
+                // Either the builder signals completion or its guard drops
+                // the sender; both wake the waiter, which then re-reads the
+                // cache/single-flight map. watch versioning cannot miss the
+                // notification even if it fired before this await registered.
+                let _ = rx.changed().await;
+                continue;
+            }
+            let _guard = BuildInflightGuard {
+                map: self.build_inflight.clone(),
+                key: key.clone(),
+                tx: builder_tx.expect("builder single-flight slot exists"),
+            };
+
+            let library = self.library.clone();
+            // #322: move the Arc'd cache into the task — cloning
+            // `cache.tree` used to deep-copy the whole node DOM per
+            // manifest build.
+            let cache_c = cache.clone();
+            let folder_c = folder.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                catalog::build_manifest_core(&library, &cache_c.tree, &folder_c, offset_i64)
+            })
+            .await;
+
+            // Dropping the guard is deliberate even when the build failed or
+            // the outer timeout drops this future: waiters are released and
+            // may retry/become the next builder.
+            drop(_guard);
+
+            let built = match built {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(catalog::ManifestError {
+                        code: catalog::ERR_MALFORMED,
+                        message: "manifest build task failed".into(),
+                    })
+                }
+            };
+            let mut mc = self.manifest_cache.lock().await;
+            // The index may have rotated while the build ran — keep
+            // the entry only when the tree identity is still current.
+            mc.reset_for(&cache);
+            mc.items.insert(key.clone(), built.clone());
+            break built;
         };
+        if !self.load_job_current(sid, job.seq).await {
+            return Err(Self::superseded_load_error());
+        }
         catalog::finish_resolve(core, &pref)
     }
 }
@@ -2596,10 +2688,33 @@ impl Inner {
                         reason: state::REASON_NO_WORK,
                     });
                 }
-                if let Some(s) = self.session_mut(sid) {
-                    s.ready.insert(eff_id.to_string());
+                let already_ready = self
+                    .session(sid)
+                    .is_some_and(|s| s.ready.contains(eff_id));
+                if already_ready {
+                    // READY is idempotent membership metadata. A fresh
+                    // requestId still gets its own deduped ACK, but a no-op
+                    // must not amplify into a revision bump and pair-wide
+                    // APPLIED/STATE broadcast.
+                    let resp = protocol::frame(&[
+                        ("v", Value::from(protocol::PROTOCOL_VERSION)),
+                        ("type", Value::String("ACK".into())),
+                        (
+                            "requestId",
+                            req.get("requestId").cloned().unwrap_or(Value::Null),
+                        ),
+                        ("request", req.get("type").cloned().unwrap_or(Value::Null)),
+                        ("sessionId", Value::String(sid.into())),
+                        ("data", Value::Object(Map::new())),
+                    ]);
+                    self.dedup_store(sid, &Self::dedup_key(req, role), resp.clone());
+                    self.send_obj(resp_link, &resp);
+                } else {
+                    if let Some(s) = self.session_mut(sid) {
+                        s.ready.insert(eff_id.to_string());
+                    }
+                    self.commit_op(resp_link, req, sid, role);
                 }
-                self.commit_op(resp_link, req, sid, role);
                 Ok(())
             }
             "APPLIED" => {
@@ -2640,34 +2755,9 @@ impl Inner {
     /// Accepted sequenced op: one revision bump, apply-order log, ACK to
     /// the requester, then APPLIED + STATE commit broadcast to both members.
     fn commit_op(&mut self, resp_link: &str, req: &Map<String, Value>, sid: &str, role: &str) {
-        {
-            let Some(s) = self.session_mut(sid) else {
-                return;
-            };
-            s.apply_seq += 1;
-        }
         let Some(frame) = self.state_frame_for(sid) else {
             return;
         };
-        {
-            let Some(s) = self.session_mut(sid) else {
-                return;
-            };
-            let mut log_entry = Map::new();
-            log_entry.insert("seq".into(), Value::from(s.apply_seq));
-            log_entry.insert(
-                "type".into(),
-                req.get("type").cloned().unwrap_or(Value::Null),
-            );
-            log_entry.insert("role".into(), Value::String(role.into()));
-            log_entry.insert(
-                "requestId".into(),
-                req.get("requestId").cloned().unwrap_or(Value::Null),
-            );
-            log_entry.insert("revision".into(), frame["revision"].clone());
-            log_entry.insert("spreadId".into(), frame["spreadId"].clone());
-            s.apply_log.push(Value::Object(log_entry));
-        }
         tracing::info!(
             "reader-sync apply rev={} type={} role={} link={}",
             frame["revision"],
@@ -2757,7 +2847,7 @@ impl Inner {
         let sid2 = sid.to_string();
         let load_timeout = reg.load_timeout;
         tokio::spawn(async move {
-            let result = tokio::time::timeout(load_timeout, reg2.resolve_work(&job)).await;
+            let result = tokio::time::timeout(load_timeout, reg2.resolve_work(&sid2, &job)).await;
             let result = match result {
                 Ok(r) => r,
                 Err(_) => Err(catalog::ManifestError {
@@ -2940,24 +3030,10 @@ impl Inner {
             s.browse_open = false;
             s.browse_opener_id = None;
             s.committed_load_auto = Some(job.auto);
-            s.apply_seq += 1;
         }
         let Some(frame) = self.state_frame_for(sid) else {
             return;
         };
-        {
-            let Some(s) = self.session_mut(sid) else {
-                return;
-            };
-            let mut le = Map::new();
-            le.insert("seq".into(), Value::from(s.apply_seq));
-            le.insert("type".into(), Value::String("MANIFEST_COMMIT".into()));
-            le.insert("role".into(), Value::String("server".into()));
-            le.insert("requestId".into(), Value::String(job.request_id.clone()));
-            le.insert("revision".into(), frame["revision"].clone());
-            le.insert("spreadId".into(), frame["spreadId"].clone());
-            s.apply_log.push(Value::Object(le));
-        }
         self.send_manifest(None, sid, Some(chunks));
         tracing::info!(
             "reader-sync apply rev={} type=MANIFEST_COMMIT",
@@ -4599,6 +4675,115 @@ mod tests {
         assert_eq!(frames[0]["type"], "ACK");
         assert_eq!(frames[0]["requestId"], "flip-1");
         assert!(inner.session(&sid).unwrap().pending_load.is_none());
+    }
+
+    #[tokio::test]
+    async fn build_inflight_guard_drop_releases_slot_and_waiter() {
+        let map: BuildInflightMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let key = ("work".to_string(), 0);
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        map.lock().unwrap().insert(key.clone(), tx.clone());
+        {
+            let _guard = BuildInflightGuard {
+                map: map.clone(),
+                key: key.clone(),
+                tx,
+            };
+        }
+        assert!(!map.lock().unwrap().contains_key(&key));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), rx.changed())
+                .await
+                .is_ok(),
+            "guard drop must wake the waiter (signal or closed sender)"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_ready_is_ack_only_without_revision_or_broadcast() {
+        // #668: READY is idempotent membership metadata. A duplicate with a
+        // fresh requestId must not become a revision bump + APPLIED/STATE
+        // broadcast amplifier.
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, _mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_MEMBER_DRIVE], &[CAP_MEMBER_DRIVE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.session_mut(&sid).unwrap().manifest = Some(Value::Null);
+        let payload = || protocol::frame(&[("manifestVersion", Value::from(0))]);
+
+        inner.dispatch(&reg, &l1, &req_named("READY", &sid, payload(), "ready-1"));
+        let first = drain_texts(&mut r1);
+        assert!(first.iter().any(|f| f["type"] == "STATE"));
+        let rev_after_first = inner.session(&sid).unwrap().revision;
+
+        inner.dispatch(&reg, &l1, &req_named("READY", &sid, payload(), "ready-2"));
+        let second = drain_texts(&mut r1);
+        assert_eq!(second.len(), 1, "duplicate READY must be ACK-only: {second:?}");
+        assert_eq!(second[0]["type"], "ACK");
+        assert_eq!(second[0]["requestId"], "ready-2");
+        assert_eq!(inner.session(&sid).unwrap().revision, rev_after_first);
+    }
+
+    #[tokio::test]
+    async fn superseded_load_does_not_start_resolver() {
+        // #668: latest-pick-wins must be enforced before expensive resolution,
+        // not only after the resolver finishes. Both jobs are accepted while
+        // the test still owns the registry lock; when the tasks first run the
+        // older generation is already dead and must never invoke the resolver.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg = reg_for_test();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        reg.set_test_resolver(Arc::new(move |_| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Ok(test_manifest())
+        }));
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, _mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_MEMBER_DRIVE], &[CAP_MEMBER_DRIVE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let page = protocol::frame(&[
+            ("folder", "work".into()),
+            ("name", "p001.png".into()),
+        ]);
+        let payload = protocol::frame(&[
+            ("folder", "work".into()),
+            ("page", page),
+        ]);
+        inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, payload.clone(), "open-1"));
+        inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, payload, "open-2"));
+        assert_eq!(
+            inner.session(&sid).unwrap().pending_load.as_ref().map(|j| j.request_id.as_str()),
+            Some("open-2")
+        );
+        drop(inner);
+        for _ in 0..100 {
+            if calls.load(Ordering::SeqCst) > 0
+                && reg.inner.lock().await.session(&sid).unwrap().pending_load.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only the newest load generation may reach the resolver"
+        );
     }
 
     #[tokio::test]
