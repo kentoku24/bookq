@@ -43,6 +43,7 @@
        "type": "HELLO",
        "link": "@L1.link",
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ]
       }
@@ -81,8 +82,17 @@
         "guestToken": "@L1.guestToken",
         "trust": "member",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
-        ]
+        ],
+        "invite": {
+         "inviteEpoch": 1,
+         "state": "open",
+         "code": "@code",
+         "guestToken": "@L1.guestToken",
+         "expiresInSec": 299,
+         "inviteVersion": 1
+        }
        }
       },
       {
@@ -108,8 +118,10 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
-       ]
+       ],
+       "memberEpoch": 0
       }
      ]
     },
@@ -117,8 +129,8 @@
      "op": "link",
      "as": "L2",
      "user": {
-      "email": "bob@example.com",
-      "name": "Bob",
+      "email": "alice@example.com",
+      "name": "Alice iPad",
       "picture": ""
      }
     },
@@ -131,6 +143,7 @@
        "type": "HELLO",
        "link": "@L2.link",
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ]
       }
@@ -169,6 +182,7 @@
         "leaderName": "Alice",
         "trust": "member",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ]
        }
@@ -184,7 +198,8 @@
        "type": "JOIN_REQUEST",
        "sessionId": "@session",
        "memberId": "@L2.member",
-       "name": "Bob"
+       "name": "Alice iPad",
+       "trust": "member"
       }
      ]
     },
@@ -217,44 +232,11 @@
       },
       {
        "v": 1,
-       "type": "STATE",
+       "type": "MEMBER_EPOCH",
        "sessionId": "@session",
-       "revision": 2,
-       "workEpoch": 0,
-       "manifestVersion": 0,
-       "phase": "selecting",
-       "spreadId": null,
-       "offset": 0,
-       "leaderSide": "left",
-       "dataPlane": "server-ws",
-       "presence": {
-        "@L1.member": {
-         "role": "leader",
-         "status": "active",
-         "name": "Alice",
-         "ready": false,
-         "trust": "member",
-         "features": []
-        },
-        "@L2.member": {
-         "role": "follower",
-         "status": "active",
-         "name": "Bob",
-         "ready": false,
-         "trust": "member",
-         "features": []
-        }
-       },
-       "features": [
-        "member-drive-v1"
-       ]
-      }
-     ]
-    },
-    {
-     "op": "expect",
-     "link": "L2",
-     "frames": [
+       "memberEpoch": 0,
+       "relayEpoch": "@relayEpoch"
+      },
       {
        "v": 1,
        "type": "STATE",
@@ -279,15 +261,66 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": false,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
-       ]
+       ],
+       "memberEpoch": 0
+      }
+     ]
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 0,
+       "relayEpoch": "@relayEpoch"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 2,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "selecting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "name": "Alice",
+         "ready": false,
+         "trust": "member",
+         "features": []
+        },
+        "@L2.member": {
+         "role": "follower",
+         "status": "active",
+         "name": "Alice iPad",
+         "ready": false,
+         "trust": "member",
+         "features": []
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "memberEpoch": 0
       }
      ]
     }
@@ -332,8 +365,8 @@
      "op": "link",
      "as": "L2",
      "user": {
-      "email": "bob@example.com",
-      "name": "Bob",
+      "email": "alice@example.com",
+      "name": "Alice iPad",
       "picture": ""
      }
     },
@@ -451,15 +484,17 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": false,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
-       ]
+       ],
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -497,17 +532,19 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": false,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -562,15 +599,17 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": false,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
-       ]
+       ],
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -608,17 +647,19 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": false,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -652,17 +693,19 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": false,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -710,17 +753,19 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": false,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -783,17 +828,19 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": true,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -833,17 +880,19 @@
         "@L2.member": {
          "role": "follower",
          "status": "active",
-         "name": "Bob",
+         "name": "Alice iPad",
          "ready": true,
          "trust": "member",
          "features": []
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     }
@@ -922,10 +971,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -972,10 +1023,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -1048,10 +1101,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -1098,10 +1153,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     }
@@ -1212,6 +1269,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -1233,7 +1291,8 @@
          }
         },
         "browse": false,
-        "browseGeneration": 1
+        "browseGeneration": 1,
+        "memberEpoch": 0
        }
       }
      ]
@@ -1283,6 +1342,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -1304,7 +1364,8 @@
          }
         },
         "browse": false,
-        "browseGeneration": 1
+        "browseGeneration": 1,
+        "memberEpoch": 0
        }
       }
      ]
@@ -1409,10 +1470,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -1458,10 +1521,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -1530,10 +1595,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -1579,10 +1646,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -1640,10 +1709,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -1651,8 +1722,8 @@
      "op": "link",
      "as": "L3",
      "user": {
-      "email": "bob@example.com",
-      "name": "Bob",
+      "email": "alice@example.com",
+      "name": "Alice iPad",
       "picture": ""
      }
     },
@@ -1665,6 +1736,7 @@
        "type": "HELLO",
        "link": "@L3.link",
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ]
       }
@@ -1703,9 +1775,17 @@
         "resumeToken": "@L2.token",
         "trust": "member",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ]
        }
+      },
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 0,
+       "relayEpoch": "@relayEpoch"
       },
       {
        "v": 1,
@@ -1738,10 +1818,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -1792,10 +1874,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -1865,10 +1949,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -1915,10 +2001,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     }
@@ -2220,8 +2308,10 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
-       ]
+       ],
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -2270,10 +2360,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -2373,8 +2465,10 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
-       ]
+       ],
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -2423,10 +2517,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 1
+       "browseGeneration": 1,
+       "memberEpoch": 0
       }
      ]
     },
@@ -2580,6 +2676,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -2603,7 +2700,8 @@
            "member-drive-v1"
           ]
          }
-        }
+        },
+        "memberEpoch": 0
        }
       }
      ]
@@ -2655,6 +2753,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -2678,7 +2777,8 @@
            "member-drive-v1"
           ]
          }
-        }
+        },
+        "memberEpoch": 0
        }
       }
      ]
@@ -2844,11 +2944,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 2,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       }
      ]
     },
@@ -2919,10 +3021,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 3
+       "browseGeneration": 3,
+       "memberEpoch": 0
       }
      ]
     },
@@ -2993,11 +3097,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 4,
        "browseOpener": "@L1.member",
-       "browseOpenerRole": "leader"
+       "browseOpenerRole": "leader",
+       "memberEpoch": 0
       }
      ]
     },
@@ -3068,10 +3174,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 5
+       "browseGeneration": 5,
+       "memberEpoch": 0
       }
      ]
     },
@@ -3157,11 +3265,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 6,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -3199,11 +3309,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 6,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       }
      ]
     },
@@ -3247,11 +3359,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 6,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -3297,11 +3411,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 6,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       }
      ]
     },
@@ -3368,11 +3484,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 6,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       }
      ]
     },
@@ -3443,11 +3561,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 6,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       }
      ]
     },
@@ -3519,6 +3639,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -3544,7 +3665,8 @@
          }
         },
         "browse": false,
-        "browseGeneration": 7
+        "browseGeneration": 7,
+        "memberEpoch": 0
        }
       }
      ]
@@ -3625,8 +3747,8 @@
      "op": "link",
      "as": "L2b",
      "user": {
-      "email": "bob@example.com",
-      "name": "Bob",
+      "email": "alice@example.com",
+      "name": "Alice iPad",
       "picture": ""
      }
     },
@@ -3670,9 +3792,17 @@
         "trust": "member",
         "resumeToken": "@L2.token",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ]
        }
+      },
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 0,
+       "relayEpoch": "@relayEpoch"
       },
       {
        "v": 1,
@@ -3709,10 +3839,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 3
+       "browseGeneration": 3,
+       "memberEpoch": 0
       },
       {
        "v": 1,
@@ -3892,10 +4024,12 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browse": false,
-       "browseGeneration": 3
+       "browseGeneration": 3,
+       "memberEpoch": 0
       }
      ]
     },
@@ -3962,6 +4096,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -3987,7 +4122,8 @@
          }
         },
         "browse": false,
-        "browseGeneration": 1
+        "browseGeneration": 1,
+        "memberEpoch": 0
        }
       }
      ]
@@ -4199,9 +4335,17 @@
         "trust": "guest",
         "resumeToken": "@G.token",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ]
        }
+      },
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 0,
+       "relayEpoch": "@relayEpoch"
       },
       {
        "v": 1,
@@ -4238,8 +4382,10 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
-       ]
+       ],
+       "memberEpoch": 0
       }
      ]
     },
@@ -4341,6 +4487,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -4362,7 +4509,8 @@
          }
         },
         "browse": false,
-        "browseGeneration": 1
+        "browseGeneration": 1,
+        "memberEpoch": 0
        }
       }
      ]
@@ -4415,6 +4563,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -4436,7 +4585,8 @@
          }
         },
         "browse": false,
-        "browseGeneration": 1
+        "browseGeneration": 1,
+        "memberEpoch": 0
        }
       }
      ]
@@ -4544,6 +4694,7 @@
         "leaderSide": "left",
         "dataPlane": "server-ws",
         "features": [
+         "pair-lifecycle-v1",
          "member-drive-v1"
         ],
         "presence": {
@@ -4565,7 +4716,8 @@
          }
         },
         "browse": false,
-        "browseGeneration": 2
+        "browseGeneration": 2,
+        "memberEpoch": 0
        }
       }
      ]
@@ -4767,11 +4919,13 @@
         }
        },
        "features": [
+        "pair-lifecycle-v1",
         "member-drive-v1"
        ],
        "browseGeneration": 2,
        "browseOpener": "@L2.member",
-       "browseOpenerRole": "follower"
+       "browseOpenerRole": "follower",
+       "memberEpoch": 0
       }
      ]
     },

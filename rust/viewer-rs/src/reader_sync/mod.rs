@@ -2540,10 +2540,12 @@ impl Inner {
         }
         self.ack(link_id, req, Some(protocol::frame(&data)), Some(&sid));
         self.send_member_epoch_to_member(&sid, &mid);
+        self.broadcast_state(&sid);
+        // §3.3: the manifest is re-delivered after the resuming member has
+        // the committed STATE boundary it belongs to.
         if self.session(&sid).is_some_and(|s| s.manifest.is_some()) {
             self.send_manifest(Some(link_id), &sid, None);
         }
-        self.broadcast_state(&sid);
         if role == "leader" {
             let pending = self.session(&sid).and_then(|s| {
                 s.pending.as_ref().map(|p| (p.id.clone(), p.name.clone(), p.trust.clone()))
