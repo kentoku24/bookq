@@ -236,10 +236,11 @@ components:
       title: ピアからの join 要求通知
       payload:
         type: object
-        required: [v, type, sessionId, memberId]
+        required: [v, type]
         properties:
           v: {type: integer, const: 1}
           type: {type: string, const: JOIN_REQUEST}
+          link: {type: string, description: legacy pre-memberId field}
           sessionId: {type: string}
           memberId: {type: string}
           trust: {type: string, enum: [member, guest]}
@@ -247,7 +248,7 @@ components:
     JoinCancel:
       payload:
         type: object
-        required: [v, type, sessionId, memberId]
+        required: [v, type]
         properties:
           v: {type: integer, const: 1}
           type: {type: string, const: JOIN_CANCEL}

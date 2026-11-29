@@ -303,9 +303,7 @@
           },
           "required": [
             "v",
-            "type",
-            "sessionId",
-            "memberId"
+            "type"
           ],
           "type": "object"
         }
@@ -313,6 +311,10 @@
       "JoinRequest": {
         "payload": {
           "properties": {
+            "link": {
+              "description": "legacy pre-memberId field",
+              "type": "string"
+            },
             "memberId": {
               "type": "string"
             },
@@ -340,9 +342,7 @@
           },
           "required": [
             "v",
-            "type",
-            "sessionId",
-            "memberId"
+            "type"
           ],
           "type": "object"
         },
