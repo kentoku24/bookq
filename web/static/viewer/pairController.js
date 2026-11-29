@@ -38,7 +38,7 @@
   var _openWorkSent = false; // leader bootstrap OPEN_WORK already dispatched
   var _selIssued = false;    // a SET_ACTIVITY selecting is outstanding
   var _wireBrowse = null;    // last authoritative shared-browse bool (member-drive)
-  var _sawJoinReq = false;   // joinRequest edge — auto-approve (#114)
+  var _lastAutoJoinReq = null; // memberId auto-approval dedupe (#114)
   var _heldCommit = null;    // newest suppressed commit while a member browses
   var _pendingCommit = null; // newest commit held while visibility is pending
   var _lastApply = null;     // newest committed args, for display re-arm
@@ -641,10 +641,12 @@
     // request yields exactly one APPROVE; client.approve() is idempotent for
     // explicit/programmatic callers.
     var hasReq = !!(st && st.joinRequest && st.role === 'leader');
-    if (hasReq && !_sawJoinReq && _client) {
+    var joinReqId = hasReq ? st.joinRequestMemberId : null;
+    if (hasReq && joinReqId && joinReqId !== _lastAutoJoinReq && _client) {
+      _lastAutoJoinReq = joinReqId;
       _client.approve().catch(function () { /* wire outcome lands via REJECT/STATE */ });
     }
-    _sawJoinReq = hasReq;
+    if (!hasReq) _lastAutoJoinReq = null;
     var bound = _memberBound(st) && _paired(st);
     if (bound && !_navUnuse) {
       _installNav();

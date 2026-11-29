@@ -1933,7 +1933,7 @@ impl Inner {
         origin: &str,
     ) {
         let Some(mut session) = PairSession::new(origin, reg.code_ttl) else {
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
         let sid = session.id.clone();
@@ -1948,7 +1948,7 @@ impl Inner {
             .get(link_id)
             .and_then(Self::admission_subject)
         else {
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_FORBIDDEN, None);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_FORBIDDEN, None);
             return;
         };
         let capabilities = payload_features(&req["payload"]);
@@ -1962,19 +1962,19 @@ impl Inner {
         if !test_mode_auth
             && matches!(&self.directory, Some(d) if !d.is_member(&subject))
         {
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_FORBIDDEN, None);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_FORBIDDEN, None);
             return;
         }
         let owner_tracked = !test_mode_auth;
         let Some(code) = self.mint_unique_code() else {
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
         let Some(grant_token) = self
             .guest
             .issue_with_tracking(&subject, &sid, Duration::from_secs(GUEST_TTL_SECONDS), owner_tracked)
         else {
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
         let now = Instant::now();
@@ -2005,7 +2005,7 @@ impl Inner {
             capabilities,
         ) else {
             self.guest.revoke_token(&grant_token);
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
         let mid = member.id.clone();
@@ -6719,6 +6719,8 @@ mod tests {
         inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
             ("view", "browse".into()),
             ("browseGeneration", Value::from(0)),
+            ("top", Value::from(0)),
+            ("viewH", Value::from(600)),
         ]), "ui-stale"));
         assert!(drain_texts(&mut r3).is_empty());
 
@@ -6726,6 +6728,8 @@ mod tests {
         inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
             ("view", "browse".into()),
             ("browseGeneration", Value::from(1)),
+            ("top", Value::from(0)),
+            ("viewH", Value::from(600)),
         ]), "ui-current"));
         let frames = drain_texts(&mut r3);
         assert!(frames.iter().any(|f| f["type"] == "UI_SYNC" && f["payload"]["browseGeneration"] == 1));
@@ -7233,11 +7237,15 @@ mod tests {
             let s = inner.session_mut(&sid).unwrap();
             s.dedup.insert(format!("{}:collision", mid2), sequenced_ack("READY", "collision", &sid));
             s.dedup_order.push_back(format!("{}:collision", mid2));
+            s.dedup_seen.insert(format!("{}:collision", mid2));
+            s.dedup_seen_order.push_back(format!("{}:collision", mid2));
+            s.dedup_load_seen.insert(format!("{}:load-collision", mid2));
         }
         inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2.clone()))]), "dedup-kick"));
         let s = inner.session(&sid).unwrap();
         assert!(!s.dedup.keys().any(|k| k.starts_with(&format!("{}:", mid2))));
         assert!(!dedup_has_tombstone(s, &format!("{}:collision", mid2)));
+        assert!(!dedup_has_tombstone(s, &format!("{}:load-collision", mid2)));
     }
 
     #[tokio::test]

@@ -542,6 +542,7 @@
         invite: _invite,
         memberEpoch: _memberEpoch,
         joinRequest: !!_pendingMember,
+        joinRequestMemberId: _pendingMember ? _pendingMember.memberId : null,
         side: _side(),
         transport: _effPlane(),
         phase: _lastState ? _lastState.phase : null,
