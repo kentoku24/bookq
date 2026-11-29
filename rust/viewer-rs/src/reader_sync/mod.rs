@@ -644,30 +644,6 @@ impl PairSession {
 
 // ── registry ───────────────────────────────────────────────────────────────
 
-type BuildInflightMap = Arc<
-    std::sync::Mutex<HashMap<(String, i64), tokio::sync::watch::Sender<bool>>>,
->;
-
-/// Cancellation-safe owner of one single-flight build slot. Resolver futures
-/// are wrapped in a timeout, so the map entry cannot rely on normal control
-/// flow reaching cleanup: dropping the future must drop this guard too. The
-/// watch sender makes completion visible even to a waiter that subscribes
-/// just before the notification is sent.
-struct BuildInflightGuard {
-    map: BuildInflightMap,
-    key: (String, i64),
-    tx: tokio::sync::watch::Sender<bool>,
-}
-
-impl Drop for BuildInflightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut inflight) = self.map.lock() {
-            inflight.remove(&self.key);
-        }
-        let _ = self.tx.send(true);
-    }
-}
-
 /// All pairing/session state. Single process owner.
 pub struct Registry {
     pub inner: Mutex<Inner>,
@@ -679,12 +655,10 @@ pub struct Registry {
     pub index: Arc<IndexState>,
     pub library: PathBuf,
     pub manifest_cache: Mutex<catalog::ManifestCache>,
-    /// In-flight manifest-core builds keyed by (folder, offset). This is the
-    /// single-flight map that keeps concurrent picks from cloning/rebuilding
-    /// the same large manifest while still letting different works build in
-    /// parallel. The lock is synchronous because critical sections never
-    /// await; cancellation-safe cleanup lives in BuildInflightGuard.
-    build_inflight: BuildInflightMap,
+    /// Bounded concurrency for manifest-core builds. The permit is owned by
+    /// the blocking task itself, so a timed-out resolver future cannot free
+    /// the slot while the expensive build is still running.
+    manifest_build_permits: Arc<tokio::sync::Semaphore>,
     /// Test-only work-resolver override (golden-frame harness, #210):
     /// replaces `resolve_work` wholesale, like py's `work_resolver` param.
     #[cfg(test)]
@@ -754,7 +728,7 @@ impl Registry {
             index,
             library,
             manifest_cache: Mutex::new(catalog::ManifestCache::new()),
-            build_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            manifest_build_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(test)]
             test_resolver: std::sync::Mutex::new(None),
             heartbeat_interval: Duration::from_secs_f64(HEARTBEAT_INTERVAL),
@@ -941,79 +915,57 @@ impl Registry {
         // silent `as_i64().unwrap_or(0)` would flip the spread parity.
         let offset_i64 = job.offset.as_f64().unwrap_or(0.0) as i64;
         let key = (folder.clone(), offset_i64);
-        // Per-key single-flight cache population. Waiters sleep on a watch signal and
-        // then re-enter at the cache lookup, so identical concurrent picks do
-        // not each deep-clone or rebuild the same large core, while unrelated
-        // works can still build concurrently. A superseded job rechecks its
-        // generation before cloning the cached Value or becoming the builder.
-        let core = loop {
-            {
-                let mut mc = self.manifest_cache.lock().await;
-                mc.reset_for(&cache);
-                if !self.load_job_current(sid, job.seq).await {
-                    return Err(Self::superseded_load_error());
-                }
-                if let Some(c) = mc.items.get(&key) {
-                    break c.clone();
-                }
-            }
-
-            let (waiter_rx, builder_tx) = {
-                let mut inflight = self.build_inflight.lock().unwrap();
-                if let Some(tx) = inflight.get(&key) {
-                    (Some(tx.subscribe()), None)
-                } else {
-                    let (tx, _) = tokio::sync::watch::channel(false);
-                    inflight.insert(key.clone(), tx.clone());
-                    (None, Some(tx))
-                }
-            };
-            if let Some(mut rx) = waiter_rx {
-                // Either the builder signals completion or its guard drops
-                // the sender; both wake the waiter, which then re-reads the
-                // cache/single-flight map. watch versioning cannot miss the
-                // notification even if it fired before this await registered.
-                let _ = rx.changed().await;
-                continue;
-            }
-            let _guard = BuildInflightGuard {
-                map: self.build_inflight.clone(),
-                key: key.clone(),
-                tx: builder_tx.expect("builder single-flight slot exists"),
-            };
-
-            let library = self.library.clone();
-            // #322: move the Arc'd cache into the task — cloning
-            // `cache.tree` used to deep-copy the whole node DOM per
-            // manifest build.
-            let cache_c = cache.clone();
-            let folder_c = folder.clone();
-            let built = tokio::task::spawn_blocking(move || {
-                catalog::build_manifest_core(&library, &cache_c.tree, &folder_c, offset_i64)
-            })
-            .await;
-
-            // Dropping the guard is deliberate even when the build failed or
-            // the outer timeout drops this future: waiters are released and
-            // may retry/become the next builder.
-            drop(_guard);
-
-            let built = match built {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(catalog::ManifestError {
-                        code: catalog::ERR_MALFORMED,
-                        message: "manifest build task failed".into(),
-                    })
-                }
-            };
+        // Bound concurrent resolver builds. Generation is rechecked after
+        // acquiring a permit so rapid switching cannot queue dead jobs into
+        // the blocking pool. The permit moves into spawn_blocking and is held
+        // until the build really exits, even if the outer load times out.
+        let permit = self
+            .manifest_build_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| catalog::ManifestError {
+                code: catalog::ERR_MALFORMED,
+                message: "manifest build scheduler closed".into(),
+            })?;
+        if !self.load_job_current(sid, job.seq).await {
+            return Err(Self::superseded_load_error());
+        }
+        let core = {
             let mut mc = self.manifest_cache.lock().await;
-            // The index may have rotated while the build ran — keep
-            // the entry only when the tree identity is still current.
             mc.reset_for(&cache);
-            mc.items.insert(key.clone(), built.clone());
-            break built;
+            if let Some(c) = mc.items.get(&key) {
+                c.clone()
+            } else {
+                drop(mc);
+                let library = self.library.clone();
+                // #322: move the Arc'd cache into the task — cloning
+                // `cache.tree` used to deep-copy the whole node DOM per
+                // manifest build.
+                let cache_c = cache.clone();
+                let folder_c = folder.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    catalog::build_manifest_core(&library, &cache_c.tree, &folder_c, offset_i64)
+                })
+                .await;
+                let built = match built {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(catalog::ManifestError {
+                            code: catalog::ERR_MALFORMED,
+                            message: "manifest build task failed".into(),
+                        })
+                    }
+                };
+                let mut mc = self.manifest_cache.lock().await;
+                // The index may have rotated while the build ran — keep
+                // the entry only when the tree identity is still current.
+                mc.reset_for(&cache);
+                mc.items.insert(key, built.clone());
+                built
+            }
         };
         if !self.load_job_current(sid, job.seq).await {
             return Err(Self::superseded_load_error());
@@ -4675,28 +4627,6 @@ mod tests {
         assert_eq!(frames[0]["type"], "ACK");
         assert_eq!(frames[0]["requestId"], "flip-1");
         assert!(inner.session(&sid).unwrap().pending_load.is_none());
-    }
-
-    #[tokio::test]
-    async fn build_inflight_guard_drop_releases_slot_and_waiter() {
-        let map: BuildInflightMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let key = ("work".to_string(), 0);
-        let (tx, mut rx) = tokio::sync::watch::channel(false);
-        map.lock().unwrap().insert(key.clone(), tx.clone());
-        {
-            let _guard = BuildInflightGuard {
-                map: map.clone(),
-                key: key.clone(),
-                tx,
-            };
-        }
-        assert!(!map.lock().unwrap().contains_key(&key));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), rx.changed())
-                .await
-                .is_ok(),
-            "guard drop must wake the waiter (signal or closed sender)"
-        );
     }
 
     #[tokio::test]
