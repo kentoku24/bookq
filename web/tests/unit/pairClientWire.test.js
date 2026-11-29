@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // Wire-level composition tests through the REAL PairClient serialization
 // path — a mocked sendUiSync cannot catch the client whitelist dropping
@@ -90,6 +90,50 @@ describe('pairClient wire composition', () => {
   });
 
 
+
+
+  it('clears the answered join request so a rotated join can be auto-approved again', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    // Simulate a fresh pending candidate and answer it through the real API.
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm2', name: 'B'});
+    expect(client.state.joinRequest).toBe(true);
+    const approvePromise = client.approve();
+    const approve = t.sent.find((f) => f.type === 'APPROVE');
+    t.emit({v: 1, type: 'ACK', request: 'APPROVE', requestId: approve.requestId,
+            sessionId: 's1', data: {}});
+    await approvePromise;
+    expect(client.state.joinRequest).toBe(false);
+
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm3', name: 'C'});
+    expect(client.state.joinRequest).toBe(true);
+  });
+
+  it('member epoch advancement tears down signaling and permits a fresh peer channel', async () => {
+    const pc = {close: vi.fn()};
+    const peer = {pc: pc, start: vi.fn(), applySignal: vi.fn()};
+    const pt = {createSignalingPeer: vi.fn(() => peer)};
+    client = makeClient(t, {PairTransport: pt});
+    await pairUp(t, client, {trust: 'member'});
+    client.enableWebRTC({});
+    expect(pt.createSignalingPeer).toHaveBeenCalledTimes(1);
+
+    t.emit({v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+            memberEpoch: 1, relayEpoch: 'relay-1'});
+    expect(pc.close).toHaveBeenCalledTimes(1);
+
+    const presence1 = {m1: {role: 'leader', status: 'active', trust: 'member'}};
+    t.emit({v: 1, type: 'STATE', sessionId: 's1', revision: 2, memberEpoch: 1,
+            workEpoch: 0, manifestVersion: 0, phase: 'waiting', spreadId: null,
+            offset: 0, leaderSide: 'right', presence: presence1});
+    const presence2 = {
+      m1: {role: 'leader', status: 'active', trust: 'member'},
+      m3: {role: 'follower', status: 'active', trust: 'member'},
+    };
+    t.emit({v: 1, type: 'STATE', sessionId: 's1', revision: 3, memberEpoch: 1,
+            workEpoch: 0, manifestVersion: 0, phase: 'selecting', spreadId: null,
+            offset: 0, leaderSide: 'right', presence: presence2});
+    expect(pt.createSignalingPeer).toHaveBeenCalledTimes(2);
+  });
 
   it('sends member-scoped KICK as a control request', async () => {
     await pairUp(t, client, {trust: 'member'});

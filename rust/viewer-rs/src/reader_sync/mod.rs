@@ -617,6 +617,10 @@ pub struct PairSession {
     pub invitation: Invitation,
     pub created_at: Instant,
     pub initiator_subject: String,
+    /// Whether the initiator was a directory member at admission. Only
+    /// tracked initiators are subject to membership-loss revocation; dev
+    /// test identities can deliberately exist outside the directory.
+    pub initiator_directory_member: bool,
     pub excluded_subjects: HashSet<String>,
     pub member_epoch: i64,
     pub relay_epoch: Option<String>,
@@ -675,6 +679,7 @@ impl PairSession {
             invitation: Invitation::placeholder(code_ttl)?,
             created_at: now,
             initiator_subject: String::new(),
+            initiator_directory_member: false,
             excluded_subjects: HashSet::new(),
             member_epoch: 0,
             relay_epoch: None,
@@ -1672,7 +1677,7 @@ impl Inner {
     }
 
     fn rotate_invitation(&mut self, sid: &str, approved_removal: bool, ttl: Duration) -> bool {
-        let Some((old_code, owner, generation, version, leader_active)) = self.session(sid).map(|s| {
+        let Some((old_code, owner, generation, version, leader_active, owner_tracked)) = self.session(sid).map(|s| {
             (
                 s.invitation.code.clone(),
                 s.initiator_subject.clone(),
@@ -1681,6 +1686,7 @@ impl Inner {
                 s.leader().and_then(|m| m.link_id.as_ref()).is_some_and(|lid| {
                     self.links.get(lid).is_some_and(|l| l.alive)
                 }),
+                s.initiator_directory_member,
             )
         }) else {
             return false;
@@ -1703,6 +1709,7 @@ impl Inner {
             sid,
             &owner,
             Duration::from_secs(GUEST_TTL_SECONDS),
+            owner_tracked,
         ) else {
             return false;
         };
@@ -1915,19 +1922,24 @@ impl Inner {
             .and_then(Self::normalized_link_subject)
             .unwrap_or_else(|| "unknown@local".to_string());
         let capabilities = payload_features(&req["payload"]);
+        let owner_tracked = self
+            .directory
+            .as_ref()
+            .is_some_and(|d| d.is_member(&subject));
         let Some(code) = self.mint_unique_code() else {
             self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
             return;
         };
         let Some(grant_token) = self
             .guest
-            .issue(&subject, &sid, Duration::from_secs(GUEST_TTL_SECONDS))
+            .issue_with_tracking(&subject, &sid, Duration::from_secs(GUEST_TTL_SECONDS), owner_tracked)
         else {
             self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
             return;
         };
         let now = Instant::now();
         session.initiator_subject = subject.clone();
+        session.initiator_directory_member = owner_tracked;
         session.invitation = Invitation {
             generation: 1,
             state_version: 1,
@@ -3921,7 +3933,9 @@ impl Inner {
         let GrantStatus::Valid(g) = self.guest.status(token) else {
             return false;
         };
-        if matches!(&self.directory, Some(d) if !d.is_member(&g.owner_email)) {
+        if g.owner_tracked
+            && matches!(&self.directory, Some(d) if !d.is_member(&g.owner_email))
+        {
             self.guest.revoke_owner(&g.owner_email);
             return false;
         }
@@ -3996,7 +4010,9 @@ impl Inner {
             let Some(s) = self.session(&sid) else {
                 continue;
             };
-            if matches!(&self.directory, Some(d) if !d.is_member(&s.initiator_subject)) {
+            if s.initiator_directory_member
+                && matches!(&self.directory, Some(d) if !d.is_member(&s.initiator_subject))
+            {
                 self.end_session(&sid, END_OWNER_DISABLED);
                 continue;
             }
@@ -6452,6 +6468,63 @@ mod tests {
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
         assert_eq!(inner.session(&sid).unwrap().members.len(), 2);
+    }
+
+
+    #[tokio::test]
+    async fn untracked_test_mode_owner_is_not_reaped_as_disabled() {
+        let directory = Arc::new(crate::users::UserDirectory::test_with(&[(
+            "member@example.com",
+            crate::users::Role::Member,
+        )]));
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory),
+        );
+        let mut inner = reg.inner.lock().await;
+        let user = protocol::frame(&[
+            ("email", "test@example.com".into()),
+            ("name", "Test User".into()),
+        ]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "dev-create"));
+        let ack = next_json(&mut r1);
+        assert_eq!(ack["type"], "ACK");
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let grant = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        assert!(!inner.session(&sid).unwrap().initiator_directory_member);
+        inner.tick();
+        assert!(inner.session(&sid).is_some(), "unknown dev/test identity must not look like a removed member");
+        assert!(matches!(inner.guest.status(&grant), GrantStatus::Valid(_)));
+    }
+
+    #[tokio::test]
+    async fn tracked_initiator_membership_loss_ends_session() {
+        let directory = Arc::new(crate::users::UserDirectory::test_with(&[(
+            "owner@example.com",
+            crate::users::Role::Member,
+        )]));
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory.clone()),
+        );
+        let mut inner = reg.inner.lock().await;
+        let user = protocol::frame(&[
+            ("email", "owner@example.com".into()),
+            ("name", "Owner".into()),
+        ]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "tracked-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        assert!(inner.session(&sid).unwrap().initiator_directory_member);
+        directory.remove_for_test("owner@example.com");
+        inner.tick();
+        assert!(inner.session(&sid).is_none());
     }
 
     #[tokio::test]

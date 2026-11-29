@@ -1714,6 +1714,8 @@
 
     function _onMemberEpoch(f) {
       if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      var advanced = typeof f.memberEpoch === 'number' && f.memberEpoch > _memberEpoch;
+      if (advanced) _resetPeerTransport();
       if (typeof f.memberEpoch === 'number' && f.memberEpoch >= _memberEpoch) {
         _memberEpoch = f.memberEpoch;
       }
@@ -1782,6 +1784,10 @@
         }
         p.res(d);
       } else {
+        if ((p.type === 'APPROVE' || p.type === 'REJECT') && _pendingMember) {
+          _pendingMember = null;
+          _approvedMemberId = null;
+        }
         p.res(f.data || {});
       }
       _notify();
@@ -2053,6 +2059,25 @@
     }
 
     /* ── data-channel upgrade + transport switching ── */
+
+    /* Approved-follower replacement is a new peer, not a resume of the old
+     * one. The server atomically resets the data plane to server-ws; tear
+     * down the old signaling peer/DC locally so the next paired STATE can
+     * establish a fresh channel instead of reusing a frame path to the
+     * removed member. */
+    function _resetPeerTransport() {
+      if (_sig && _sig.pc) { try { _sig.pc.close(); } catch (e) {} }
+      _sig = null;
+      if (_dc.t) {
+        var d = _dc.t;
+        d.onframe = null; d.onclose = null;
+        try { d.close(); } catch (e) {}
+      }
+      _dc = {t: null, up: false};
+      if (_plane !== 'server-ws') _plane = 'server-ws';
+      _syncDataT();
+      _emitPlaneIfChanged();
+    }
 
     function _maybeStartDc() {
       if (!_webrtc || !_member || !_paired() || _sig) return;

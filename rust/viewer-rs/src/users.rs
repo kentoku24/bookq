@@ -561,6 +561,13 @@ impl UserDirectory {
         Self::test_with(&[])
     }
 
+    #[cfg(test)]
+    pub(crate) fn remove_for_test(&self, email: &str) {
+        if let Some(email) = normalize_email(email) {
+            self.users.write().unwrap().remove(&email);
+        }
+    }
+
     pub(crate) fn refresh(&self) -> Result<(), UserError> {
         let Some(store) = &self.store else {
             return Ok(());

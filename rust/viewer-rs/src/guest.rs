@@ -40,6 +40,10 @@ pub struct Grant {
     pub owner_email: String,
     pub session_id: String,
     pub expires_at: Instant,
+    /// Whether the owner was a directory member when this grant was minted.
+    /// Test-mode/dev identities may be intentionally outside the directory;
+    /// only tracked owners are subject to membership-loss revocation.
+    pub owner_tracked: bool,
 }
 
 impl Grant {
@@ -76,7 +80,18 @@ impl GuestStore {
     /// bearer token (also the `bookq_guest` cookie value and the
     /// `JOIN{guestToken}` payload). `None` when the entropy source is
     /// unavailable — a grant must never mint from degraded randomness.
+    #[allow(dead_code)] // production minting goes through issue_with_tracking
     pub fn issue(&self, owner_email: &str, session_id: &str, ttl: Duration) -> Option<String> {
+        self.issue_with_tracking(owner_email, session_id, ttl, true)
+    }
+
+    pub fn issue_with_tracking(
+        &self,
+        owner_email: &str,
+        session_id: &str,
+        ttl: Duration,
+        owner_tracked: bool,
+    ) -> Option<String> {
         let token = new_token()?;
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
@@ -96,12 +111,19 @@ impl GuestStore {
                 owner_email: owner_email.to_string(),
                 session_id: session_id.to_string(),
                 expires_at: now + ttl,
+                owner_tracked,
             },
         );
         Some(token)
     }
 
-    pub fn rotate_session(&self, session_id: &str, owner_email: &str, ttl: Duration) -> Option<String> {
+    pub fn rotate_session(
+        &self,
+        session_id: &str,
+        owner_email: &str,
+        ttl: Duration,
+        owner_tracked: bool,
+    ) -> Option<String> {
         let token = new_token()?;
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
@@ -121,6 +143,7 @@ impl GuestStore {
                 owner_email: owner_email.to_string(),
                 session_id: session_id.to_string(),
                 expires_at: now + ttl,
+                owner_tracked,
             },
         );
         Some(token)
