@@ -376,6 +376,7 @@
     var _invite = null;              // latest authoritative invitation object
     var _memberEpoch = 0;            // approved-follower removal generation
     var _relayEpoch = null;          // current relay fence from MEMBER_EPOCH
+    var _memberEpochSeen = false;    // lifecycle server distributed MEMBER_EPOCH
     var _pendingMember = null;       // {memberId,name} awaiting leader approval
     var _approvedMemberId = null;    // memberId an APPROVE was already sent for
     var _link = null;                // {t, open, gone, gen}
@@ -1203,6 +1204,7 @@
       _invite = null;
       _memberEpoch = 0;
       _relayEpoch = null;
+      _memberEpochSeen = false;
       _pendingMember = null;
       _approvedMemberId = null;
     }
@@ -1733,6 +1735,7 @@
 
     function _onMemberEpoch(f) {
       if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      _memberEpochSeen = true;
       var advanced = typeof f.memberEpoch === 'number' && f.memberEpoch > _memberEpoch;
       if (advanced) _resetPeerTransport();
       if (typeof f.memberEpoch === 'number' && f.memberEpoch >= _memberEpoch) {
@@ -1740,6 +1743,8 @@
       }
       if (typeof f.relayEpoch === 'string' && f.relayEpoch) {
         _relayEpoch = f.relayEpoch;
+      } else if (f.relayEpoch === null) {
+        _relayEpoch = null;
       }
       _event('member-epoch', {memberEpoch: _memberEpoch,
                               relayEpoch: _relayEpoch});
@@ -2100,6 +2105,10 @@
 
     function _maybeStartDc() {
       if (!_webrtc || !_member || !_paired() || _sig) return;
+      // In the lifecycle dialect MEMBER_EPOCH is the transport-capability
+      // signal. relayEpoch:null is the degraded server-ws-only incarnation;
+      // legacy servers that never send the frame keep the old DC behavior.
+      if (_memberEpochSeen && !_relayEpoch) return;
       if (!PT || typeof PT.createSignalingPeer !== 'function') return;
       _sig = PT.createSignalingPeer({
         initiator: _member.role === 'leader',
@@ -2328,6 +2337,7 @@
       _invite = null;
       _memberEpoch = 0;
       _relayEpoch = null;
+      _memberEpochSeen = false;
       _pendingMember = null;
       _clearCreds();
       if (_sig) { _sig = null; }

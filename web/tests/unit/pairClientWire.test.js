@@ -108,6 +108,16 @@ describe('pairClient wire composition', () => {
     expect(client.state.joinRequest).toBe(true);
   });
 
+  it('null relayEpoch keeps the lifecycle client off WebRTC signaling', async () => {
+    const pt = {createSignalingPeer: vi.fn(() => ({pc: {close: vi.fn()}, start: vi.fn()}))};
+    client = makeClient(t, {PairTransport: pt});
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+            memberEpoch: 0, relayEpoch: null});
+    client.enableWebRTC({});
+    expect(pt.createSignalingPeer).not.toHaveBeenCalled();
+  });
+
   it('member epoch advancement tears down signaling and permits a fresh peer channel', async () => {
     const pc = {close: vi.fn()};
     const peer = {pc: pc, start: vi.fn(), applySignal: vi.fn()};

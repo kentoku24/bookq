@@ -3044,7 +3044,10 @@ impl Inner {
         let Some(s) = self.session_mut(sid) else {
             return false;
         };
-        let new_plane = if s.paired() && s.members.iter().all(|m| m.dc_state == "up") {
+        let new_plane = if s.paired()
+            && s.relay_epoch.is_some()
+            && s.members.iter().all(|m| m.dc_state == "up")
+        {
             "webrtc-dc"
         } else {
             "server-ws"
@@ -3185,6 +3188,14 @@ impl Inner {
             }
             if let Some(text) = supplied_str {
                 return s.relay_epoch.as_deref() != Some(text);
+            }
+            // A null relay epoch is the degraded server-ws-only incarnation.
+            // Relayed/origin-tagged input must not become a real operation in
+            // that epoch, even though direct server-WS input remains valid.
+            if s.relay_epoch.is_none()
+                && payload.get("origin").is_some_and(|v| !v.is_null())
+            {
+                return true;
             }
             member_role == "leader" && s.member_epoch > 0
         });
@@ -6052,6 +6063,51 @@ mod tests {
         let leader_end = next_json(&mut r1);
         assert_eq!(leader_end["type"], "END");
         assert!(inner.session(&sid).is_none(), "rotation mint failure must condemn the session rather than distribute a degraded invite");
+    }
+
+    #[tokio::test]
+    async fn null_relay_epoch_disables_dc_and_rejects_relayed_ops() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "null-relay-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", join_payload, "null-relay-join"));
+        let join = next_json(&mut r2);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        with_entropy_failure(|| {
+            inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "null-relay-approve"));
+        });
+        assert_eq!(next_json(&mut r1)["type"], "ACK");
+        assert!(inner.session(&sid).unwrap().relay_epoch.is_none());
+        for lid in [l1.clone(), l2.clone()] {
+            let rid = if lid == l1 { "null-up-leader" } else { "null-up-follower" };
+            inner.dispatch(&reg, &lid, &req_named("TRANSPORT_STATE", &sid, protocol::frame(&[("state", "up".into())]), rid));
+        }
+        assert!(drain_texts(&mut r1).iter().any(|f| f["type"] == "ACK"));
+        assert!(drain_texts(&mut r2).iter().any(|f| f["type"] == "ACK"));
+        assert_eq!(inner.session(&sid).unwrap().data_plane, "server-ws");
+
+        let payload = protocol::frame(&[
+            ("manifestVersion", Value::from(1)),
+            ("origin", "follower".into()),
+        ]);
+        let mut relayed = req_named("READY", &sid, payload, "null-relay-ready");
+        relayed.insert("workEpoch".into(), Value::from(1));
+        relayed.insert("baseRevision".into(), Value::from(0));
+        inner.dispatch(&reg, &l1, &relayed);
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH), "relay accepted without a relay epoch: {frames:?}");
     }
 
     fn user_json(email: &str, name: &str) -> Value {
