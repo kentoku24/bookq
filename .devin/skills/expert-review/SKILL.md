@@ -28,6 +28,7 @@ description: Use when red-teaming a design document, ADR, protocol redesign, mig
 6. **出力形式を固定する。** verdict first（`ship` / `fix-first` / `no-go`）、severity 順の concrete findings、短い what's-right。「何が壊れるか・なぜ・代わりに何をすべきか」のない批評は禁止。
 7. **personas は implementation quality ではなく DESIGN を攻撃させる。** 修辞や文章の粗探しではなく、document の claim を actual code / invariant / operational reality と突き合わせる。
 8. **round structure を使う。** Round 1 は broad personas → 設計修正 → Round 2 は revision に対し complementary/deeper personas または同じ sequence を使う。synthesis 後に product owner が決めるべき論点を隠して勝手に解決しない。
+9. **subagent 同時並列は最大2。** 7 personas を一括起動しない。2件ずつ起動し、完了した分から次を起動する。独立性は prompt 分離で維持し、互いの出力は見せない。
 
 ## Canonical Personas
 
@@ -75,9 +76,10 @@ shasum -a 256 "$TARGET_FIXED_PATH"
 - `VERIFY_REF` は moving ref 名だけでなく SHA を記録する。prompt には `origin/main = <sha>` のように両方書く。
 - 必要な context path（関連 module、API spec、既存 migration doc）を列挙してよいが、target の取得先を repo にしてはいけない。
 
-### 2. 7 personas を並列 read-only subagent で起動する
+### 2. 7 personas を read-only subagent で起動する（同時並列最大2）
 
-- 7人を**同時に**起動し、互いの出力を見せない。独立した収斂を測るため。
+- 7人を2件ずつの waves に分けて起動し、同時実行は常に最大2までに抑える。1件完了したら次の1件を起動してよい。
+- 互いの出力を見せない。独立した収斂を測るため。
 - すべて read-only。file edit、branch checkout/switch、commit、network mutation、server 起動を禁止する。
 - prompt には同じ target と verification instructions を渡し、persona lens だけ変える。
 - Round 2 では revision を再 freeze し、Round 1 findings の status と設計差分を添える。未修正のまま引き継がない。
