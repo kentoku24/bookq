@@ -5985,6 +5985,50 @@ mod tests {
 
 
 
+
+    #[tokio::test]
+    async fn invitation_expiry_ends_only_unpaired_sessions() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+
+        // Open invitation expiry ends the waiting session.
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "exp-open"));
+        let ack = next_json(&mut r1);
+        let open_sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        inner.session_mut(&open_sid).unwrap().invitation.expires_at = past;
+        inner.tick();
+        assert!(inner.session(&open_sid).is_none());
+
+        // Candidate-pending expiry also ends the session.
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("CREATE", "", protocol::frame(&[]), "exp-pending-create"));
+        let ack = next_json(&mut r2);
+        let pending_sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "exp-pending-join"));
+        assert_eq!(next_json(&mut r3)["type"], "ACK");
+        inner.session_mut(&pending_sid).unwrap().invitation.expires_at = past;
+        inner.tick();
+        assert!(inner.session(&pending_sid).is_none());
+
+        // Once paired, invite expiry is only invitation metadata and does not
+        // kill the established membership.
+        let (l4, mut r4) = mk_link(&mut inner);
+        let _ = next_json(&mut r4);
+        let (l5, mut r5) = mk_link(&mut inner);
+        let _ = next_json(&mut r5);
+        let (paired_sid, _) = paired_session(&mut inner, &reg, &l4, &mut r4, &l5, &mut r5, &[], &[]);
+        inner.session_mut(&paired_sid).unwrap().invitation.expires_at = past;
+        inner.tick();
+        assert!(inner.session(&paired_sid).is_some());
+    }
+
     #[tokio::test]
     async fn entropy_failure_during_rotation_ends_session_fail_closed() {
         let reg = reg_for_test();
@@ -6583,6 +6627,108 @@ mod tests {
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
         assert_eq!(inner.session(&sid).unwrap().data_plane, "server-ws");
+    }
+
+
+    #[tokio::test]
+    async fn replacement_receives_manifest_before_first_paired_state() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, old_mid) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        commit_test_work(&mut inner, &reg, &l1, &sid, "late-open");
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "late-kick"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "late-join"));
+        let join = next_json(&mut r3);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "late-approve"));
+
+        let mut sequence = Vec::new();
+        while let Ok(item) = r3.try_recv() {
+            match item {
+                OutItem::Text(text) => {
+                    let f: Value = serde_json::from_str(&text).unwrap();
+                    sequence.push(f["type"].as_str().unwrap_or("?").to_string());
+                }
+                OutItem::Bulk => sequence.push("BULK".to_string()),
+                OutItem::Close(_, _) => sequence.push("CLOSE".to_string()),
+            }
+        }
+        let bulk_at = sequence.iter().position(|x| x == "BULK").expect("replacement manifest bulk marker");
+        let state_at = sequence.iter().position(|x| x == "STATE").expect("first paired STATE");
+        assert!(bulk_at < state_at, "manifest must precede paired STATE: {sequence:?}");
+        let bulk = inner.links.get(&l3).unwrap().bulk.lock().unwrap();
+        let first: Value = serde_json::from_str(bulk.q.front().unwrap()).unwrap();
+        assert_eq!(first["type"], "MANIFEST");
+        assert_eq!(first["workEpoch"], 1);
+        assert_eq!(first["manifestVersion"], 1);
+    }
+
+    #[tokio::test]
+    async fn removal_generation_fences_stale_ui_sync_from_replacement_episode() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, old_mid) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE], &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.session_mut(&sid).unwrap().browse_open = true;
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "ui-kick"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        assert_eq!(inner.session(&sid).unwrap().browse_generation, 1);
+        assert!(!inner.session(&sid).unwrap().browse_open);
+
+        let code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", join_payload, "ui-rejoin"));
+        let join = next_json(&mut r3);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "ui-approve"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r3);
+
+        // A frame honestly tagged with the pre-removal generation is dropped
+        // instead of crossing into the replacement episode.
+        inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
+            ("view", "browse".into()),
+            ("browseGeneration", Value::from(0)),
+        ]), "ui-stale"));
+        assert!(drain_texts(&mut r3).is_empty());
+
+        // The current generation still relays normally.
+        inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
+            ("view", "browse".into()),
+            ("browseGeneration", Value::from(1)),
+        ]), "ui-current"));
+        let frames = drain_texts(&mut r3);
+        assert!(frames.iter().any(|f| f["type"] == "UI_SYNC" && f["payload"]["browseGeneration"] == 1));
     }
 
     #[tokio::test]
