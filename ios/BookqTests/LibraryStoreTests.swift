@@ -211,6 +211,28 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(s.leafPaths(under: "dl-only"), ["dl-only/ch-1"])
     }
 
+    /// Reader-close navigation resolves against the browse display tree:
+    /// synthesized offline nodes count as real ancestors even when the
+    /// snapshot tree never contained them.
+    func testBrowsePathToParentUsesSynthesizedOfflineTree() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec("dl-only/ch-1", ["p1.png", "p2.png"]))
+        XCTAssertEqual(s.browsePathToParent(of: "dl-only/ch-1"), ["dl-only"])
+    }
+
+    /// Online/snapshot nodes resolve to their complete ancestor chain.
+    func testBrowsePathToParentUsesSnapshotTree() async {
+        let tree: [[String: Any]] = [
+            ["name": "group", "type": "folder", "children": [
+                ["name": "deep_series", "type": "folder", "children": [
+                    ["name": "vol1", "type": "folder", "children":
+                        [["name": "p1.png", "type": "image"]]]]]]],
+        ]
+        let s = await loadedOfflineStore(tree)
+        XCTAssertEqual(s.browsePathToParent(of: "group/deep_series/vol1"),
+                       ["group", "group/deep_series"])
+    }
+
     /// A record nested under an existing LEAF is not materialized —
     /// synthesizing inside a leaf would double-render the flattened node
     /// (web `_ensureSynthPath` leaf-ancestor guard parity).
