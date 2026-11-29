@@ -138,10 +138,13 @@ data plane は server-ws へ戻り、uncommitted load は invalidate される�
 を現在 member に unicast し、STATE にも additive `memberEpoch` を載せる。pending candidate rotation は
 approved-pair fence ではないので memberEpoch/relayEpoch を進めない。
 
-`memberEpoch>0` の lifecycle-capable session では、sequenced data-plane op
-（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/READY/APPLIED）の payload は現在の `relayEpoch`
-を持つ。missing/stale は `bad_relay_epoch` で fail-closed に拒否する。leader は follower から
-DataChannel で受けた relayEpoch を byte-for-byte で保持したまま server へ relay する。これにより、
+`memberEpoch>0` の lifecycle-capable session では、leader link から受け取る sequenced
+data-plane op（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/READY/APPLIED）の payload は現在の
+`relayEpoch` を持つ。これは leader 自身の direct op と、leader 経由で中継される follower op の
+両方に適用され、missing/stale は `bad_relay_epoch` で fail-closed に拒否する。leader は follower
+から DataChannel で受けた relayEpoch を byte-for-byte で保持したまま server へ relay する。
+一方、follower 自身の authenticated server WebSocket から direct に受け取る op は member binding
+で認証されるため `relayEpoch` 省略を許し、値がある場合だけ現在値と照合する。これにより、
 KICK 後も残り得る旧 WebRTC DataChannel からの frame が replacement follower の権限で再解釈されるのを防ぐ。
 
 deliberate REJECT/KICK は、session initiator と異なる認証 subject を `excludedSubjects` に記録する。
@@ -167,7 +170,11 @@ role（leader/follower）とは独立で、admission 後に変更されない。
 別アカウントなら QR/code/guestToken 参加は guest trust になる。同じアカウントの別端末だけが
 member trust を得る。逆に guest bearer 上の表示名や grant owner email は trust を member に引き上げない。
 
-RESUME は stored member trust と現在の link 認証 class の完全一致を要求する。不一致は
+RESUME の credential binding は effective trust ではなく admission 時の credential identity に対して
+行う。member credential で admission した参加者は、effective trust が guest（initiator とは別アカウント）
+でも、同じ normalized subject の member credential でのみ RESUME できる。guest bearer で admission
+した参加者は、同じ session-bound live grant bearer を提示した場合だけ RESUMEできる。rotation後の
+stale grant や別 session の live grant では resumeできない。認証 class または identity の不一致は
 `trust_mismatch` で拒否する。これは同じ link 上で retry しても成功し得ない terminal error であり、
 クライアントは resume_in_use のような transient retry をせず、当該 link では session_lost 相当に
 扱う（LEAVE tombstone flush でも無限再試行しない）。
@@ -334,12 +341,13 @@ TURN/GOTO は `reading` でのみ受理:
 
 load を開始する op の ACK は「解決パイプラインへの受理」の意味であり、作品のロード成功を保証しない。
 解決は非同期で、失敗は session 全体に `ERROR` frame（`code` は `not_found`/`empty_work`/`broken_archive`/
-`page_not_found`/`no_initial_page`/`range`/`size`/`malformed`/`timeout`/`forbidden`/`load_cancelled` の理由語彙）+
-最新 STATE として broadcast される。`ERROR` は原則 session-scoped だが、member removal で
-uncommitted load を invalidate した場合の `load_cancelled` のように correlate できるものは optional
-`requestId` を持つ。client は直後の STATE も併せて観測する。dedup replay は受理 ACK を再生するだけで outcome を証明しない: 同一 requestId の
+`page_not_found`/`no_initial_page`/`range`/`size`/`malformed`/`timeout`/`forbidden` の manifest 理由語彙）+
+最新 STATE として broadcast される。member removal で uncommitted load を invalidate した場合の
+`load_cancelled` は例外的に、まだ接続している load initiator へだけ optional `requestId` 付きで送る
+targeted cancellation notice であり、broadcast failure outcome ではない。client は直後の STATE も併せて
+観測する。dedup replay は受理 ACK を再生するだけで outcome を証明しない: 同一 requestId の
 再送は load が既に失敗していても受理 ACK を受け取る。success/failure/superseded の意味論は別物であり、
-outcome は STATE/ERROR でのみ観測できる。`ERROR` frame の schema 上の `code` はこの理由語彙であり、
+outcome は STATE/ERROR でのみ観測できる。`ERROR` frame の schema 上の `code` はこれらの理由語彙（manifest failure または `load_cancelled`）であり、
 frame-level の `ERR_*` 語彙（validation 失敗）は ERROR ではなく REJECT/close で返る点に注意。
   なお通常 tombstone（`DEDUP_TOMBSTONE_MAX`）は FIFO で有限であるため、TURN のような relative op は
   attacker による大量の無関係 outcome で victim entry が押し出された後では再送が再実行され得る。

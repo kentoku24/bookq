@@ -299,8 +299,8 @@ components:
       required: [inviteEpoch, inviteVersion, state, code, expiresInSec, guestToken]
       properties:
         inviteEpoch: {type: integer, minimum: 1, description: invitation secret generation}
-        inviteVersion: {type: integer, minimum: 1, description: 同一 generation 内の state version}
-        state: {type: string, enum: [open, pending, paired, closed]}
+        inviteVersion: {type: integer, minimum: 1, description: session 内で generation をまたいで単調増加する distributed state version}
+        state: {type: string, enum: [open, pending, closed, none]}
         code: {type: [string, "null"], description: open のとき 6桁 code、それ以外 null}
         expiresInSec: {type: integer, minimum: 0}
         guestToken: {type: [string, "null"], description: open のとき live grant bearer、それ以外 null}

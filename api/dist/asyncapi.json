@@ -670,7 +670,7 @@
             "type": "integer"
           },
           "inviteVersion": {
-            "description": "同一 generation 内の state version",
+            "description": "session 内で generation をまたいで単調増加する distributed state version",
             "minimum": 1,
             "type": "integer"
           },
@@ -678,8 +678,8 @@
             "enum": [
               "open",
               "pending",
-              "paired",
-              "closed"
+              "closed",
+              "none"
             ],
             "type": "string"
           }
