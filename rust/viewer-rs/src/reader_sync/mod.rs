@@ -2128,14 +2128,17 @@ impl Inner {
             }
         };
         let sid = grant.session_id;
-        match self.session(&sid).map(|s| s.invitation.state != "open") {
+        match self.session(&sid) {
             None => {
                 self.reject_join(link_id, req, REASON_NO_SESSION, Some(&sid));
             }
-            Some(true) => {
+            Some(s) if s.invitation.state != "open" => {
                 self.reject_join(link_id, req, REASON_CODE_CONSUMED, Some(&sid));
             }
-            Some(false) => self.bind_follower(link_id, req, &sid),
+            Some(s) if Instant::now() >= s.invitation.expires_at => {
+                self.reject_join(link_id, req, REASON_CODE_EXPIRED, Some(&sid));
+            }
+            Some(_) => self.bind_follower(link_id, req, &sid),
         }
     }
 
@@ -6052,6 +6055,26 @@ mod tests {
         inner.session_mut(&paired_sid).unwrap().invitation.expires_at = past;
         inner.tick();
         assert!(inner.session(&paired_sid).is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_guest_invite_is_rejected_before_tick() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "expired-guest-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let token = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        inner.session_mut(&sid).unwrap().invitation.expires_at = Instant::now() - Duration::from_secs(1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("guestToken", Value::String(token))]), "expired-guest-join"));
+        let rej = next_json(&mut r2);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_CODE_EXPIRED);
+        assert!(inner.session(&sid).unwrap().pending.is_none());
     }
 
     #[tokio::test]
