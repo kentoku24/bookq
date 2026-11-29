@@ -216,6 +216,12 @@ final class LibraryStore: ObservableObject {
         BrowseModel.node(at: path, in: displayTree)
     }
 
+    /// Ancestor browse levels for a work path, resolved against the same
+    /// display tree the browse surface uses (including offline synthesis).
+    func browsePathToParent(of path: String) -> [String] {
+        BrowseModel.browsePathToParent(of: path, in: displayTree)
+    }
+
     // MARK: - Offline predicates (spec §6 — web app.js parity)
 
     /// Any usable download record at all.

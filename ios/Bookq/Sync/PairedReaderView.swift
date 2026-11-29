@@ -134,10 +134,18 @@ struct PairedReaderView: View {
 
     // MARK: - Chrome
 
+    private func closeReader() {
+        if let folder = pair.projection?.chapterFolder
+            ?? pair.manifest?.spreadTable.first?.chapterFolder {
+            model.showContainingFolder(forWork: folder)
+        }
+        dismiss()
+    }
+
     private var chrome: some View {
         VStack {
             HStack {
-                Button { dismiss() } label: {
+                Button { closeReader() } label: {
                     Image(systemName: "xmark")
                         .padding(10)
                         .background(.black.opacity(0.5), in: Circle())
