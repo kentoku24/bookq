@@ -75,7 +75,7 @@ RUN find rust api -type f -not -path '*/target/*' -exec touch {} + \
 # bblanchon/pdfium-binaries, pinned to a chromium/<N> release (8165) with
 # per-arch sha256 verification (#581 — pdfium-update.yml keeps it fresh).
 # Size: tarball ~3.8MB, installed libpdfium.so ~7.7MB.
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS rsprep
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS rsprep
 ARG PDFIUM_VERSION=8165
 # TARGETARCH: buildx のビルドプラットフォーム（prod ホストは ARM64 — x64
 # 固定だと bind 不能で render が proxy 落ちする latent bug だった #456）。
