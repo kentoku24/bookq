@@ -915,56 +915,66 @@ impl Registry {
         // silent `as_i64().unwrap_or(0)` would flip the spread parity.
         let offset_i64 = job.offset.as_f64().unwrap_or(0.0) as i64;
         let key = (folder.clone(), offset_i64);
-        // Bound concurrent resolver builds. Generation is rechecked after
-        // acquiring a permit so rapid switching cannot queue dead jobs into
-        // the blocking pool. The permit moves into spawn_blocking and is held
-        // until the build really exits, even if the outer load times out.
-        let permit = self
-            .manifest_build_permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| catalog::ManifestError {
-                code: catalog::ERR_MALFORMED,
-                message: "manifest build scheduler closed".into(),
-            })?;
-        if !self.load_job_current(sid, job.seq).await {
-            return Err(Self::superseded_load_error());
-        }
-        let core = {
+        // Cache hits are not builds and never wait on the bounded builder
+        // slots. On a miss, generation is rechecked after acquiring a permit
+        // so rapid switching cannot queue dead jobs into the blocking pool;
+        // the cache is also rechecked because another build may have filled it
+        // while this job waited. The permit moves into spawn_blocking and is
+        // held until the build really exits, even if the outer load times out.
+        let cached = {
             let mut mc = self.manifest_cache.lock().await;
             mc.reset_for(&cache);
-            if let Some(c) = mc.items.get(&key) {
-                c.clone()
-            } else {
-                drop(mc);
-                let library = self.library.clone();
-                // #322: move the Arc'd cache into the task — cloning
-                // `cache.tree` used to deep-copy the whole node DOM per
-                // manifest build.
-                let cache_c = cache.clone();
-                let folder_c = folder.clone();
-                let built = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    catalog::build_manifest_core(&library, &cache_c.tree, &folder_c, offset_i64)
-                })
-                .await;
-                let built = match built {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        return Err(catalog::ManifestError {
-                            code: catalog::ERR_MALFORMED,
-                            message: "manifest build task failed".into(),
-                        })
-                    }
-                };
+            mc.items.get(&key).cloned()
+        };
+        let core = match cached {
+            Some(c) => c,
+            None => {
+                let permit = self
+                    .manifest_build_permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| catalog::ManifestError {
+                        code: catalog::ERR_MALFORMED,
+                        message: "manifest build scheduler closed".into(),
+                    })?;
+                if !self.load_job_current(sid, job.seq).await {
+                    return Err(Self::superseded_load_error());
+                }
                 let mut mc = self.manifest_cache.lock().await;
-                // The index may have rotated while the build ran — keep
-                // the entry only when the tree identity is still current.
                 mc.reset_for(&cache);
-                mc.items.insert(key, built.clone());
-                built
+                if let Some(c) = mc.items.get(&key) {
+                    c.clone()
+                } else {
+                    drop(mc);
+                    let library = self.library.clone();
+                    // #322: move the Arc'd cache into the task — cloning
+                    // `cache.tree` used to deep-copy the whole node DOM per
+                    // manifest build.
+                    let cache_c = cache.clone();
+                    let folder_c = folder.clone();
+                    let built = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        catalog::build_manifest_core(&library, &cache_c.tree, &folder_c, offset_i64)
+                    })
+                    .await;
+                    let built = match built {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            return Err(catalog::ManifestError {
+                                code: catalog::ERR_MALFORMED,
+                                message: "manifest build task failed".into(),
+                            })
+                        }
+                    };
+                    let mut mc = self.manifest_cache.lock().await;
+                    // The index may have rotated while the build ran — keep
+                    // the entry only when the tree identity is still current.
+                    mc.reset_for(&cache);
+                    mc.items.insert(key, built.clone());
+                    built
+                }
             }
         };
         if !self.load_job_current(sid, job.seq).await {
@@ -3562,6 +3572,72 @@ mod tests {
             ("sessionId", Value::String(sid.into())),
             ("data", Value::Object(Map::new())),
         ])
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_hit_does_not_wait_for_build_permit() {
+        // #668 review: a manifest already memoized for the current tree is
+        // not a build at all, so it must never queue behind the bounded
+        // builder slots — otherwise two uncached builds can time out every
+        // cache-hit pick behind them.
+        let library = std::env::temp_dir().join(format!(
+            "bookq-reader-sync-cache-hit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(library.join("work")).unwrap();
+        // macOS `/tmp` is a symlink; containment checks compare canonical
+        // paths, so the fixture root must be canonicalized before use.
+        let library = std::fs::canonicalize(&library).unwrap();
+        std::fs::write(library.join("work/p001.png"), b"x").unwrap();
+        std::fs::write(library.join("work/p002.png"), b"x").unwrap();
+        let index = Arc::new(IndexState::new());
+        assert!(crate::folders::force_rebuild(&index, &library).await.is_some());
+        let reg = Registry::new(index, library.clone(), None);
+        let sid = "cache-hit-session";
+        let job = LoadJob {
+            seq: 1,
+            kind: "OPEN_WORK".into(),
+            folder: "work".into(),
+            page: json!({"folder": "work", "name": "p001.png"}),
+            offset: Value::from(0),
+            request_id: "open-cache-hit".into(),
+            role: "leader".into(),
+            auto: false,
+            ack_frame: None,
+        };
+        let mut session = PairSession::new("create", Duration::from_secs(60)).unwrap();
+        session.id = sid.into();
+        session.load_seq = job.seq;
+        session.pending_load = Some(job.clone());
+        reg.inner.lock().await.sessions.push(session);
+
+        reg.resolve_work(sid, &job).await.unwrap();
+        let permit1 = reg
+            .manifest_build_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let permit2 = reg
+            .manifest_build_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let hit = tokio::time::timeout(
+            Duration::from_millis(200),
+            reg.resolve_work(sid, &job),
+        )
+        .await;
+        drop(permit1);
+        drop(permit2);
+        let hit = hit.expect("cache hit must not wait for build permits");
+        hit.unwrap();
+        let _ = std::fs::remove_dir_all(&library);
     }
 
     /// Paired two-member session whose admission-time capability lists are
