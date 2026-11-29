@@ -1592,6 +1592,22 @@ impl Inner {
             .filter(|e| !e.is_empty())
     }
 
+    /// Subject used for same-account/exclusion decisions. Authenticated
+    /// production links always carry a user object; if that object has no
+    /// usable normalized email, admission must fail closed rather than
+    /// collapsing distinct people into the synthetic unknown identity.
+    /// `user=None` exists only in the in-process protocol harness.
+    fn admission_subject(link: &Link) -> Option<String> {
+        if let Some(subject) = Self::normalized_link_subject(link) {
+            return Some(subject);
+        }
+        if link.user.as_ref().is_some_and(|u| !u.is_null()) {
+            None
+        } else {
+            Some("unknown@local".to_string())
+        }
+    }
+
     fn link_credential_class(link: &Link) -> &'static str {
         if link.is_guest() { "guest-bearer" } else { "member" }
     }
@@ -1927,11 +1943,14 @@ impl Inner {
             .and_then(|l| l.user_str("name"))
             .unwrap_or("")
             .to_string();
-        let subject = self
+        let Some(subject) = self
             .links
             .get(link_id)
-            .and_then(Self::normalized_link_subject)
-            .unwrap_or_else(|| "unknown@local".to_string());
+            .and_then(Self::admission_subject)
+        else {
+            self.reject(link_id, req_id(req), Some("CREATE"), REASON_FORBIDDEN, None);
+            return;
+        };
         let capabilities = payload_features(&req["payload"]);
         let test_mode_auth = self
             .links
@@ -2119,10 +2138,16 @@ impl Inner {
             .map(Self::link_credential_class)
             .unwrap_or("member");
         let subject = if credential_class == "member" {
-            self.links
+            let Some(subject) = self
+                .links
                 .get(link_id)
-                .and_then(Self::normalized_link_subject)
-                .or_else(|| Some("unknown@local".to_string()))
+                .and_then(Self::admission_subject)
+            else {
+                let rtype = req["type"].as_str().unwrap_or("JOIN").to_string();
+                self.reject(link_id, req_id(req), Some(&rtype), REASON_FORBIDDEN, Some(sid));
+                return;
+            };
+            Some(subject)
         } else {
             None
         };
@@ -6279,6 +6304,37 @@ mod tests {
         inner.finish_load(sid, &job, Ok(test_manifest()));
     }
 
+
+
+    #[tokio::test]
+    async fn authenticated_member_without_usable_subject_fails_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let no_email = protocol::frame(&[("name", "No Email".into())]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(no_email.clone()), None);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "no-subject-create"));
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_FORBIDDEN);
+        assert!(inner.sessions.is_empty());
+
+        // The same failure applies to follower admission: an authenticated
+        // member must not collapse into the synthetic unknown subject.
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("CREATE", "", protocol::frame(&[]), "host-create"));
+        let ack = next_json(&mut r2);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let (l3, mut r3, _c3) = mk_link_full(&mut inner, Some(no_email), None);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "no-subject-join"));
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_FORBIDDEN);
+        assert!(inner.session(&sid).unwrap().pending.is_none());
+    }
 
     #[tokio::test]
     async fn reject_excludes_foreign_subject_but_friendly_leave_does_not() {
