@@ -9,7 +9,7 @@
 # Base images are digest-pinned (#581): Dependabot's docker ecosystem
 # proposes digest updates weekly — tag-only references to moving tags
 # are invisible to it.
-FROM rust:1-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS rsbuilder
+FROM rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS rsbuilder
 # g++ compiles the bundled RARLAB unrar C++ (bookq-core `unrar` dep).
 # dav1d-sys (image `avif-native`, #563) requires dav1d >=1.3 at
 # build time via pkg-config; bookworm ships only 1.0 (backports has
