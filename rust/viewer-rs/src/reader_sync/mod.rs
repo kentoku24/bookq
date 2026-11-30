@@ -2070,7 +2070,9 @@ impl Inner {
     fn reject_join(&mut self, link_id: &str, req: &Map<String, Value>, reason: &str, sid: Option<&str>) {
         self.reject(link_id, req_id(req), Some("JOIN"), reason, sid);
         let now = Instant::now();
-        let subject = self.links.get(link_id).and_then(Self::normalized_link_subject);
+        let subject = self.links.get(link_id).and_then(|l| {
+            if l.is_guest() { None } else { Self::normalized_link_subject(l) }
+        });
         let mut flood = false;
         if let Some(l) = self.links.get_mut(link_id) {
             if now.duration_since(l.join_fails_since)
@@ -2111,6 +2113,16 @@ impl Inner {
         // (leader auto-approvals land the hit instantly).
         if self.links.get(link_id).is_some_and(|l| l.is_guest()) {
             self.reject_join(link_id, req, REASON_FORBIDDEN, None);
+            return;
+        }
+        if self.links.get(link_id).and_then(Self::normalized_link_subject).is_some_and(|subject| {
+            self.join_fail_subjects.get(&subject).is_some_and(|(since, count)| {
+                *count > JOIN_FAIL_MAX
+                    && Instant::now().duration_since(*since)
+                        < Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC)
+            })
+        }) {
+            self.reject_join(link_id, req, REASON_BAD_CODE, None);
             return;
         }
         let code = req["payload"]["code"].as_str().unwrap_or("").to_string();
@@ -4083,6 +4095,7 @@ impl Inner {
     pub fn tick(&mut self) {
         let now = Instant::now();
         let link_ids: Vec<String> = self.links.keys().cloned().collect();
+        let mut revoked_member_links: Vec<String> = Vec::new();
         for lid in link_ids {
             let Some(link) = self.links.get(&lid) else {
                 continue;
@@ -4134,7 +4147,7 @@ impl Inner {
                     matches!(&self.directory, Some(d) if !d.is_member(&subject))
                 })
             {
-                self.close_link(&lid, "member_revoked", WS_CLOSE_POLICY);
+                revoked_member_links.push(lid.clone());
                 continue;
             }
             if link.is_guest() && !self.guest_link_valid(&lid) {
@@ -4178,6 +4191,9 @@ impl Inner {
             }) {
                 self.end_session(&sid, END_RESUME_EXPIRED);
             }
+        }
+        for lid in revoked_member_links {
+            self.close_link(&lid, "member_revoked", WS_CLOSE_POLICY);
         }
     }
 
@@ -4815,6 +4831,43 @@ mod tests {
         let _ = next_json(&mut r2);
         c2.changed().await.unwrap();
         assert_eq!(c2.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
+    }
+
+    #[tokio::test]
+    async fn throttled_subject_cannot_join_with_correct_code_after_reconnect() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (owner_link, mut owner_rx) = mk_link(&mut inner);
+        let _ = next_json(&mut owner_rx);
+        inner.dispatch(&reg, &owner_link, &req_named("CREATE", "", protocol::frame(&[]), "flood-owner-create"));
+        let owner_ack = next_json(&mut owner_rx);
+        let sid = owner_ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let good_code = owner_ack["data"]["code"].as_str().unwrap().to_string();
+        let user = user_json("guesser@example.com", "Guesser");
+        let (bad1, mut br1, _bc1) = mk_link_full(&mut inner, Some(user.clone()), None);
+        let _ = next_json(&mut br1);
+        for _ in 0..=JOIN_FAIL_MAX {
+            inner.dispatch(&reg, &bad1, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+            let _ = next_json(&mut br1);
+        }
+        let (bad2, mut br2, _bc2) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut br2);
+        inner.dispatch(&reg, &bad2, &req("JOIN", "", protocol::frame(&[("code", Value::String(good_code))])));
+        let rej = next_json(&mut br2);
+        assert_eq!(rej["type"], "REJECT");
+        assert!(inner.session(&sid).unwrap().pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn guest_join_failures_do_not_charge_issuer_subject_budget() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let owner = user_json("owner@example.com", "Owner");
+        let (lg, mut rg, _cg) = mk_link_full(&mut inner, Some(owner), Some("foreign".into()));
+        let _ = next_json(&mut rg);
+        inner.dispatch(&reg, &lg, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+        let _ = next_json(&mut rg);
+        assert!(!inner.join_fail_subjects.contains_key("owner@example.com"));
     }
 
     #[tokio::test]
@@ -6907,11 +6960,11 @@ mod tests {
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        inner.session_mut(&sid).unwrap().browse_open = true;
+        { let s = inner.session_mut(&sid).unwrap(); s.browse_open = true; s.browse_generation = 1; }
         inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "ui-kick"));
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        assert_eq!(inner.session(&sid).unwrap().browse_generation, 1);
+        assert_eq!(inner.session(&sid).unwrap().browse_generation, 2);
         assert!(!inner.session(&sid).unwrap().browse_open);
 
         let code = inner.session(&sid).unwrap().invitation.code.clone();
@@ -6933,7 +6986,7 @@ mod tests {
         // instead of crossing into the replacement episode.
         inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
             ("view", "browse".into()),
-            ("browseGeneration", Value::from(0)),
+            ("browseGeneration", Value::from(1)),
             ("top", Value::from(0)),
             ("viewH", Value::from(600)),
         ]), "ui-stale"));
@@ -6942,12 +6995,12 @@ mod tests {
         // The current generation still relays normally.
         inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
             ("view", "browse".into()),
-            ("browseGeneration", Value::from(1)),
+            ("browseGeneration", Value::from(2)),
             ("top", Value::from(0)),
             ("viewH", Value::from(600)),
         ]), "ui-current"));
         let frames = drain_texts(&mut r3);
-        assert!(frames.iter().any(|f| f["type"] == "UI_SYNC" && f["payload"]["browseGeneration"] == 1));
+        assert!(frames.iter().any(|f| f["type"] == "UI_SYNC" && f["payload"]["browseGeneration"] == 2));
     }
 
     #[tokio::test]
@@ -7455,6 +7508,18 @@ mod tests {
         };
         inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(follower))]), "strict-cap-kick"));
         assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
+        let fresh_code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l4, mut r4) = mk_link(&mut inner);
+        let _ = next_json(&mut r4);
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(fresh_code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l4, &req_named("JOIN", "", join_payload, "strict-cap-rejoin"));
+        let replacement = next_json(&mut r4)["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(replacement))]), "strict-cap-approve"));
+        assert!(inner.session(&sid).unwrap().paired());
         inner.detach_link(&l1);
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);

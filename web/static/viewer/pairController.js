@@ -644,7 +644,7 @@
     var hasReq = !!(st && st.joinRequest && st.role === 'leader');
     if (hasReq && _client) {
       var joinReqId = st.joinRequestMemberId || null;
-      var fresh = joinReqId ? joinReqId !== _lastAutoJoinReq : !_sawJoinReq;
+      var fresh = joinReqId ? true : !_sawJoinReq;
       if (fresh) _client.approve().catch(function () { /* wire outcome lands via REJECT/STATE */ });
       if (joinReqId) _lastAutoJoinReq = joinReqId;
     } else {
