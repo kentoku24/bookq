@@ -139,6 +139,11 @@ fn harvest(b: &mut HashMap<String, Value>, linkname: &str, frame: &Value,
             b.insert("digest".into(), d.into());
         }
     }
+    if frame["type"] == "MEMBER_EPOCH" {
+        if let Some(r) = frame["relayEpoch"].as_str() {
+            b.insert("relayEpoch".into(), r.into());
+        }
+    }
 }
 
 /// Frame equality — golden-case semantics: objects compare by key/value,
@@ -356,7 +361,7 @@ async fn run_case(doc: &Value, case: &Value) {
                  "payload":{"features": l1_features}})).await;
         drain_harvest(&mut drv, "L1").await;
         drv.attach("L2", user_json(&users["L2"]).or_else(|| {
-            Some(json!({"email": "bob@example.com", "name": "Bob",
+            Some(json!({"email": "alice@example.com", "name": "Bob",
                         "picture": ""}))
         }), None)
         .await;

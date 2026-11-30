@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // Wire-level composition tests through the REAL PairClient serialization
 // path — a mocked sendUiSync cannot catch the client whitelist dropping
@@ -87,6 +87,198 @@ describe('pairClient wire composition', () => {
       expect(ui, `tag ${bad} must not reach the wire`).toBeTruthy();
       expect('browseGeneration' in ui.payload).toBe(false);
     }
+  });
+
+
+
+
+  it('clears the answered join request so a rotated join can be auto-approved again', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    // Simulate a fresh pending candidate and answer it through the real API.
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm2', name: 'B'});
+    expect(client.state.joinRequest).toBe(true);
+    const approvePromise = client.approve();
+    const approve = t.sent.find((f) => f.type === 'APPROVE');
+    t.emit({v: 1, type: 'ACK', request: 'APPROVE', requestId: approve.requestId,
+            sessionId: 's1', data: {}});
+    await approvePromise;
+    expect(client.state.joinRequest).toBe(false);
+
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm3', name: 'C'});
+    expect(client.state.joinRequest).toBe(true);
+  });
+
+  it('null relayEpoch keeps the lifecycle client off WebRTC signaling', async () => {
+    const pt = {createSignalingPeer: vi.fn(() => ({pc: {close: vi.fn()}, start: vi.fn()}))};
+    client = makeClient(t, {PairTransport: pt});
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+            memberEpoch: 0, relayEpoch: null});
+    client.enableWebRTC({});
+    expect(pt.createSignalingPeer).not.toHaveBeenCalled();
+  });
+
+  it('duplicate JOIN_REQUEST notices do not reset member-scoped approval dedupe', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm2', name: 'B'});
+    const first = client.approve();
+    const approve = t.sent.find((f) => f.type === 'APPROVE');
+    // A duplicated notification racing the first ACK must not re-arm the
+    // member-scoped dedupe and emit a second APPROVE.
+    t.emit({v: 1, type: 'JOIN_REQUEST', sessionId: 's1', memberId: 'm2', name: 'B'});
+    t.sent.length = 0;
+    const second = client.approve();
+    expect(t.sent.filter((f) => f.type === 'APPROVE')).toHaveLength(0);
+    t.emit({v: 1, type: 'ACK', request: 'APPROVE', requestId: approve.requestId,
+            sessionId: 's1', data: {}});
+    await first;
+    await second;
+  });
+
+  it('member epoch advancement tears down signaling and permits a fresh peer channel', async () => {
+    const pc = {close: vi.fn()};
+    const peer = {pc: pc, start: vi.fn(), applySignal: vi.fn()};
+    const pt = {createSignalingPeer: vi.fn(() => peer)};
+    client = makeClient(t, {PairTransport: pt});
+    await pairUp(t, client, {trust: 'member'});
+    client.enableWebRTC({});
+    expect(pt.createSignalingPeer).toHaveBeenCalledTimes(1);
+
+    t.emit({v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+            memberEpoch: 1, relayEpoch: 'relay-1'});
+    expect(pc.close).toHaveBeenCalledTimes(1);
+
+    const presence1 = {m1: {role: 'leader', status: 'active', trust: 'member'}};
+    t.emit({v: 1, type: 'STATE', sessionId: 's1', revision: 2, memberEpoch: 1,
+            workEpoch: 0, manifestVersion: 0, phase: 'waiting', spreadId: null,
+            offset: 0, leaderSide: 'right', presence: presence1});
+    const presence2 = {
+      m1: {role: 'leader', status: 'active', trust: 'member'},
+      m3: {role: 'follower', status: 'active', trust: 'member'},
+    };
+    t.emit({v: 1, type: 'STATE', sessionId: 's1', revision: 3, memberEpoch: 1,
+            workEpoch: 0, manifestVersion: 0, phase: 'selecting', spreadId: null,
+            offset: 0, leaderSide: 'right', presence: presence2});
+    expect(pt.createSignalingPeer).toHaveBeenCalledTimes(2);
+  });
+
+  it('STATE memberEpoch advancement resets peer transport without a unicast epoch frame', async () => {
+    const pc = {close: vi.fn()};
+    const peer = {pc: pc, start: vi.fn(), applySignal: vi.fn()};
+    const pt = {createSignalingPeer: vi.fn(() => peer)};
+    client = makeClient(t, {PairTransport: pt});
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+            memberEpoch: 0, relayEpoch: 'relay-0'});
+    client.enableWebRTC({});
+    expect(pt.createSignalingPeer).toHaveBeenCalledTimes(1);
+    const presence = {m1: {role: 'leader', status: 'active', trust: 'member'}};
+    t.emit({v: 1, type: 'STATE', sessionId: 's1', revision: 2, memberEpoch: 1,
+            workEpoch: 0, manifestVersion: 0, phase: 'waiting', spreadId: null,
+            offset: 0, leaderSide: 'right', presence: presence});
+    expect(pc.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends member-scoped KICK as a control request', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.sent.length = 0;
+    const promise = client.kick('m2');
+    const kick = t.sent.find((f) => f.type === 'KICK');
+    expect(kick).toBeTruthy();
+    expect(kick.payload.memberId).toBe('m2');
+    t.emit({
+      v: 1, type: 'ACK', request: 'KICK', requestId: kick.requestId,
+      sessionId: 's1', data: {},
+    });
+    await expect(promise).resolves.toEqual({});
+  });
+
+  it('stamps sequenced ops with the current MEMBER_EPOCH relay fence', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.sent.length = 0;
+    client.sendIntent({type: 'openWork', folder: 'f', page: null});
+    const before = t.sent.find((f) => f.type === 'OPEN_WORK');
+    expect(before).toBeTruthy();
+    expect('relayEpoch' in before.payload).toBe(false);
+
+    t.emit({
+      v: 1, type: 'MEMBER_EPOCH', sessionId: 's1',
+      memberEpoch: 1, relayEpoch: 'relay-1',
+    });
+    t.sent.length = 0;
+    client.sendIntent({type: 'openWork', folder: 'f', page: null});
+    const after = t.sent.filter((f) => f.type === 'OPEN_WORK').pop();
+    expect(after).toBeTruthy();
+    expect(after.payload.relayEpoch).toBe('relay-1');
+  });
+
+  it('adopts INVITE rotations as the distributable code and guest token', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    expect(client.state.code).toBe('123456');
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 2, inviteVersion: 5, state: 'open', code: '222222', guestToken: 'gt2',
+        expiresInSec: 300, offerStartedAt: null,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+    expect(client.state.guestToken).toBe('gt2');
+    expect(client.state.invite.state).toBe('open');
+    expect(client.state.invite.inviteEpoch).toBe(2);
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, inviteVersion: 6, state: 'pending', code: null, guestToken: null,
+        expiresInSec: 300, offerStartedAt: null,
+      },
+    });
+    expect(client.state.code).toBe(null);
+    expect(client.state.guestToken).toBe(null);
+    expect(client.state.invite.state).toBe('pending');
+  });
+
+
+  it('ignores stale or malformed invite distributions', async () => {
+    await pairUp(t, client, {trust: 'member'});
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 2, inviteVersion: 5, state: 'open',
+        code: '222222', guestToken: 'gt2', expiresInSec: 300,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, inviteVersion: 4, state: 'open',
+        code: '333333', guestToken: 'gt3', expiresInSec: 300,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+    expect(client.state.invite.inviteVersion).toBe(5);
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, inviteVersion: 6, state: 'open',
+        code: '333333', guestToken: null, expiresInSec: 300,
+      },
+    });
+    expect(client.state.code).toBe('222222');
+    expect(client.state.invite.inviteVersion).toBe(5);
+
+    t.emit({
+      v: 1, type: 'INVITE', sessionId: 's1',
+      invite: {
+        inviteEpoch: 3, inviteVersion: 6, state: 'closed',
+        code: null, guestToken: 'gt3', expiresInSec: 300,
+      },
+    });
+    expect(client.state.invite.state).toBe('open');
   });
 
   it('infers legacy member trust when the server never emits trust', async () => {

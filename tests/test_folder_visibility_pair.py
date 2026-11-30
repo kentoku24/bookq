@@ -42,6 +42,7 @@ from test_reader_sync_integration import (  # noqa: E402
     _dev_page,
     _intents,
     _open,
+    _await_reinviting_leader,
     _pair_now,
     _pv,
     _sent,
@@ -436,9 +437,7 @@ def test_exit_paired_to_solo_rechecks_hidden_solo_work(vis_env, request):
             ".some(i => (i.src || '').includes('keep_a'))") is False
         assert pf.evaluate(
             "() => window.PairedView.state().active") is False
-        pl.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
-            timeout=15000)
+        _await_reinviting_leader(pl)
     finally:
         ctx_l.close()
         ctx_f.close()
@@ -499,10 +498,8 @@ def test_pair_commit_for_hidden_work_denied_on_follower(vis_env, request):
             ".some(i => (i.src || '').includes('hide_me'))") is False
         assert "hide_me" not in pf.evaluate(
             "() => document.getElementById('folder-name').textContent")
-        # leader side: peer left → session ends too
-        pl.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
-            timeout=15000)
+        # leader side: peer left → lifecycle session returns to reinviting
+        _await_reinviting_leader(pl)
     finally:
         ctx_l.close()
         ctx_f.close()
@@ -574,10 +571,8 @@ def test_ui_sync_hidden_browse_path_redirects_over_wire(vis_env, request):
         pf.wait_for_timeout(400)
         assert pf.evaluate(
             "() => window.PairedView.state().active") is False
-        # peer's leave ends the leader's session as well
-        pl.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
-            timeout=15000)
+        # peer's leave returns the leader to reinviting, not session end
+        _await_reinviting_leader(pl)
     finally:
         ctx_l.close()
         ctx_f.close()
@@ -594,6 +589,10 @@ def test_reload_pair_creds_hidden_work_denied(vis_env, request):
     try:
         _open(pl, "keep_a")
         _pair_now(pl, pf)
+        # Keep the leader in 全表示 so this test's authority is only the
+        # follower's normal-mode judgment; otherwise whether the leader also
+        # leaves depends on incidental visibility refresh timing.
+        pl.evaluate("() => window.FolderVisibility.setShowAll(true)")
         # 「別端末」が共有作品を非表示化 — follower の次回起動判断に入る
         vis_put(vis_env, "keep_a", True)
         pf.reload()
@@ -610,12 +609,12 @@ def test_reload_pair_creds_hidden_work_denied(vis_env, request):
         assert pf.evaluate(
             "() => Array.from(document.querySelectorAll('#img-track img'))"
             ".some(i => (i.src || '').includes('keep_a'))") is False
-        # leave cleared the creds — no second rejoin attempt resurrects it
+        # leave cleared the creds — no second rejoin attempt resurrects it.
+        # The show-all leader does not deny the work; the follower's lifecycle
+        # removal returns that leader to a rotated reinviting state.
         assert pf.evaluate(
             "() => sessionStorage.getItem('bookq.readerSync.v1')") is None
-        pl.wait_for_function(
-            "() => window.PairController.state.status === 'ended'",
-            timeout=15000)
+        _await_reinviting_leader(pl)
     finally:
         ctx_l.close()
         ctx_f.close()

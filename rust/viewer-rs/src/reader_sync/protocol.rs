@@ -23,6 +23,7 @@ pub const REQUEST_TYPES: &[&str] = &[
     "JOIN",
     "APPROVE",
     "REJECT",
+    "KICK",
     "RESUME",
     "LEAVE",
     "MATCH",
@@ -218,7 +219,29 @@ fn validate_payload(t: &str, p: &Map<String, Value>) -> Result<(), ProtocolError
     if matches!(t, "CREATE" | "JOIN" | "MATCH" | "RESUME") {
         validate_features(p)?;
     }
+    if matches!(
+        t,
+        "TURN" | "GOTO" | "SET_OFFSET" | "SWAP_SIDES" | "OPEN_WORK" | "READY" | "APPLIED"
+    ) {
+        if let Some(relay_epoch) = p.get("relayEpoch") {
+            let ok = relay_epoch
+                .as_str()
+                .is_some_and(|v| !v.is_empty() && v.chars().count() <= 128);
+            if !ok {
+                return fail(ERR_MALFORMED, "relayEpoch must be a token str");
+            }
+        }
+    }
     match t {
+        "KICK" => {
+            let ok = p
+                .get("memberId")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| !v.is_empty() && v.chars().count() <= 64);
+            if !ok {
+                return fail(ERR_MALFORMED, "KICK.memberId must be a member id str");
+            }
+        }
         "TURN" => {
             // `delta not in (1,-1)` — Python `True == 1` lets `true` and
             // 1.0 through; `False == 0` fails and `1.5`/`2` miss.

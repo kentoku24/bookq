@@ -38,7 +38,8 @@
   var _openWorkSent = false; // leader bootstrap OPEN_WORK already dispatched
   var _selIssued = false;    // a SET_ACTIVITY selecting is outstanding
   var _wireBrowse = null;    // last authoritative shared-browse bool (member-drive)
-  var _sawJoinReq = false;   // joinRequest edge — auto-approve (#114)
+  var _sawJoinReq = false;   // boolean-only legacy client auto-approve edge
+  var _lastAutoJoinReq = null; // memberId auto-approval dedupe
   var _heldCommit = null;    // newest suppressed commit while a member browses
   var _pendingCommit = null; // newest commit held while visibility is pending
   var _lastApply = null;     // newest committed args, for display re-arm
@@ -641,8 +642,13 @@
     // request yields exactly one APPROVE; client.approve() is idempotent for
     // explicit/programmatic callers.
     var hasReq = !!(st && st.joinRequest && st.role === 'leader');
-    if (hasReq && !_sawJoinReq && _client) {
-      _client.approve().catch(function () { /* wire outcome lands via REJECT/STATE */ });
+    if (hasReq && _client) {
+      var joinReqId = st.joinRequestMemberId || null;
+      var fresh = joinReqId ? true : !_sawJoinReq;
+      if (fresh) _client.approve().catch(function () { /* wire outcome lands via REJECT/STATE */ });
+      if (joinReqId) _lastAutoJoinReq = joinReqId;
+    } else {
+      _lastAutoJoinReq = null;
     }
     _sawJoinReq = hasReq;
     var bound = _memberBound(st) && _paired(st);
@@ -664,6 +670,13 @@
   }
 
   function _onClientEvent(e) {
+    if (e && e.type === 'error' && e.reason === 'load_cancelled') {
+      // Follower removal invalidates an uncommitted leader load server-side.
+      // The session survives in lifecycle mode, so the bootstrap latch must
+      // re-arm; otherwise the replacement follower is approved into a
+      // selecting session that can never receive the initial OPEN_WORK.
+      _openWorkSent = false;
+    }
     if (e && e.type === 'ended') {
       _teardown();
       if (e.reason === 'incompatible' &&
@@ -723,9 +736,19 @@
       // pairSync cannot be detected by the old boolean marker, so opt in
       // only when its versioned API marker is present. Mixed shells fail
       // closed into legacy leader-drive semantics.
-      features: _pairSyncSupportsMemberDrive()
-        ? [globalThis.PairClient.CAP_MEMBER_DRIVE || 'member-drive-v1']
-        : [],
+      features: (function () {
+        var out = [];
+        // Lifecycle is independent of member-drive, but only advertise it
+        // when the loaded pairClient itself exposes the new capability
+        // marker; an SWR-stale client cannot apply MEMBER_EPOCH/INVITE.
+        if (globalThis.PairClient.CAP_PAIR_LIFECYCLE) {
+          out.push(globalThis.PairClient.CAP_PAIR_LIFECYCLE);
+        }
+        if (_pairSyncSupportsMemberDrive()) {
+          out.push(globalThis.PairClient.CAP_MEMBER_DRIVE || 'member-drive-v1');
+        }
+        return out;
+      })(),
       webrtc: {},                 // enable the webrtc-dc upgrade path
       applyState: _applyCommitted,
       onEvent: _onClientEvent,
@@ -862,6 +885,11 @@
     },
     reject: function () {
       return _client ? _client.reject() : Promise.resolve({rejected: false});
+    },
+    kick: function (memberId) {
+      return _client && typeof _client.kick === 'function'
+        ? _client.kick(memberId)
+        : Promise.resolve({kicked: false});
     },
     resume: function () {
       return _visReady().then(function () { return _ensureClient().resume(); });

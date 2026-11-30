@@ -77,6 +77,9 @@ pub const REASON_TRUST_MISMATCH: &str = "trust_mismatch";
 /// `payload.origin` appeared on a frame outside the sequenced data-plane
 /// relay whitelist, or did not resolve to a session member role.
 pub const REASON_BAD_ORIGIN: &str = "bad_origin";
+pub const REASON_BAD_RELAY_EPOCH: &str = "bad_relay_epoch";
+pub const REASON_REMOVED: &str = "removed";
+pub const REASON_UNSUPPORTED: &str = "unsupported";
 
 // ── member trust / capabilities ────────────────────────────────────────────
 
@@ -86,10 +89,12 @@ pub const TRUST_GUEST: &str = "guest";
 /// deliberately versioned independently of the transport PROTOCOL_VERSION
 /// (which remains v1 because unknown fields are additive).
 pub const CAP_MEMBER_DRIVE: &str = "member-drive-v1";
+pub const CAP_PAIR_LIFECYCLE: &str = "pair-lifecycle-v1";
 
 // ── END reasons ────────────────────────────────────────────────────────────
 
 pub const END_REJECTED: &str = "rejected";
+pub const END_KICKED: &str = "kicked";
 pub const END_LEFT: &str = "left";
 pub const END_CODE_EXPIRED: &str = "code_expired";
 pub const END_RESUME_EXPIRED: &str = "resume_expired";
@@ -277,6 +282,10 @@ pub struct Link {
     pub next_ping_due: Instant,
     pub ping_seq: u64,
     pub user: Option<Value>,
+    /// True only when BOOKQ_TEST_MODE supplied the mock identity before
+    /// directory validation. Such dev/test identities are intentionally not
+    /// treated as directory-tracked members for ownership revocation.
+    pub test_mode_auth: bool,
     /// The `bookq_guest` bearer this link authenticated with — `Some` iff
     /// the link is a guest (read-only follower only: CREATE/MATCH are
     /// rejected in `dispatch` so a guest can never lead a session, since
@@ -326,6 +335,7 @@ impl Link {
             next_ping_due: now + heartbeat,
             ping_seq: 0,
             user,
+            test_mode_auth: false,
             guest_token,
             join_fails: 0,
             join_fails_since: now,
@@ -460,7 +470,7 @@ impl Link {
 
 // ── members / sessions ─────────────────────────────────────────────────────
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Member {
     pub id: String,
     pub role: String, // "leader" | "follower"
@@ -473,6 +483,12 @@ pub struct Member {
     /// the lifetime of the member credential; RESUME re-checks the link's
     /// authentication class against it instead of re-deriving it.
     pub trust: String, // member | guest
+    pub credential_class: String, // member | guest-bearer
+    /// Session-bound bearer used at guest admission. RESUME requires the
+    /// same live grant, so a rotated/stale/foreign QR credential cannot
+    /// resurrect the member even if memberId+resumeToken were copied.
+    pub admission_guest_token: Option<String>,
+    pub authenticated_subject: Option<String>,
     /// Feature tokens advertised by the client runtime that most recently
     /// admitted/resumed this member. Capabilities are runtime state (not
     /// part of trust) and may change across RESUME.
@@ -494,6 +510,9 @@ impl Member {
         link_id: &str,
         status: &str,
         trust: &str,
+        credential_class: &str,
+        admission_guest_token: Option<String>,
+        authenticated_subject: Option<String>,
         capabilities: Vec<String>,
     ) -> Option<Self> {
         Some(Self {
@@ -505,6 +524,9 @@ impl Member {
             link_id: Some(link_id.to_string()),
             status: status.to_string(),
             trust: trust.to_string(),
+            credential_class: credential_class.to_string(),
+            admission_guest_token,
+            authenticated_subject,
             capabilities,
             offline_since: None,
             dc_state: "down".into(),
@@ -528,6 +550,7 @@ pub struct LoadJob {
     pub page: Value,
     pub offset: Value,
     pub request_id: String,
+    pub member_id: String,
     #[allow(dead_code)]
     pub role: String,
     /// Bootstrap-generated load. An automatic load is best-effort only and
@@ -539,17 +562,82 @@ pub struct LoadJob {
     pub ack_frame: Option<Value>,
 }
 
+#[derive(Debug, Clone)]
+pub struct Invitation {
+    pub generation: i64,
+    pub state_version: i64,
+    pub state: String, // open | pending | closed | none
+    #[allow(dead_code)]
+    pub issued_at: Instant,
+    pub offer_started_at: Option<Instant>,
+    pub expires_at: Instant,
+    pub code: String,
+    pub match_token: String,
+    pub grant_token: Option<String>,
+}
+
+impl Invitation {
+    fn placeholder(ttl: Duration) -> Option<Self> {
+        let now = Instant::now();
+        Some(Self {
+            generation: 1,
+            state_version: 1,
+            state: "none".into(),
+            issued_at: now,
+            offer_started_at: None,
+            expires_at: now + ttl,
+            code: String::new(),
+            match_token: new_token()?,
+            grant_token: None,
+        })
+    }
+
+    pub fn wire_object(&self, now: Instant) -> Value {
+        let open = self.state == "open";
+        protocol::frame(&[
+            ("inviteEpoch", Value::from(self.generation)),
+            ("inviteVersion", Value::from(self.state_version)),
+            ("state", Value::String(self.state.clone())),
+            (
+                "code",
+                if open && !self.code.is_empty() {
+                    Value::String(self.code.clone())
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "expiresInSec",
+                Value::from(self.expires_at.saturating_duration_since(now).as_secs() as i64),
+            ),
+            (
+                "guestToken",
+                if open {
+                    self.grant_token.clone().map(Value::String).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                },
+            ),
+        ])
+    }
+}
+
 #[derive(Debug)]
 pub struct PairSession {
     pub id: String,
-    pub code: String,
-    pub code_expires_at: Instant,
+    pub invitation: Invitation,
     pub created_at: Instant,
+    pub initiator_subject: String,
+    /// Whether the initiator was a directory member at admission. Only
+    /// tracked initiators are subject to membership-loss revocation; dev
+    /// test identities can deliberately exist outside the directory.
+    pub initiator_directory_member: bool,
+    pub excluded_subjects: HashSet<String>,
+    pub member_epoch: i64,
+    pub relay_epoch: Option<String>,
     /// 'create' sessions are reserved for the code holder; 'match' sessions
     /// are open one-tap waiters and the only MATCH candidates.
     pub origin: String,
-    pub match_token: String,
-    pub code_consumed: bool,
     pub members: Vec<Member>,
     pub pending: Option<Member>,
     pub revision: i64,
@@ -599,12 +687,14 @@ impl PairSession {
         let now = Instant::now();
         Some(Self {
             id: new_id(),
-            code: String::new(),
-            code_expires_at: now + code_ttl,
+            invitation: Invitation::placeholder(code_ttl)?,
             created_at: now,
+            initiator_subject: String::new(),
+            initiator_directory_member: false,
+            excluded_subjects: HashSet::new(),
+            member_epoch: 0,
+            relay_epoch: None,
             origin: origin.to_string(),
-            match_token: new_token()?,
-            code_consumed: false,
             members: Vec::new(),
             pending: None,
             revision: 0,
@@ -686,6 +776,9 @@ pub struct Inner {
     sessions: Vec<PairSession>, // insertion-ordered — presence/member order is wire-visible
     links: HashMap<String, Link>,
     by_code: HashMap<String, String>, // code -> session id
+    // Per-subject failed-JOIN budget. Link-local throttling alone is bypassed
+    // by reconnecting; authenticated manual-code guessing must survive reconnects.
+    join_fail_subjects: HashMap<String, (Instant, u32)>,
     guest: GuestStore,
     /// Membership snapshot for the tick's guest-grant revalidation — `None`
     /// in tests/harnesses that don't wire the user store.
@@ -693,6 +786,7 @@ pub struct Inner {
     bulk_max: usize,
     no_response_timeout: Duration,
     resume_window: Duration,
+    code_ttl: Duration,
     /// Operator kill switch for Phase-1 member-drive semantics. Capability
     /// intersection is still reflected, but the server never treats it as
     /// enabled when this is false.
@@ -723,11 +817,13 @@ impl Registry {
                 sessions: Vec::new(),
                 links: HashMap::new(),
                 by_code: HashMap::new(),
+                join_fail_subjects: HashMap::new(),
                 guest: guest.clone(),
                 directory,
                 bulk_max: SEND_BULK_MAX_BYTES,
                 no_response_timeout: Duration::from_secs_f64(NO_RESPONSE_TIMEOUT),
                 resume_window: Duration::from_secs_f64(RESUME_WINDOW_SECONDS),
+                code_ttl: Duration::from_secs_f64(CODE_TTL_SECONDS),
                 member_drive_enabled: member_drive_enabled_from_env(),
                 wake: wake.clone(),
             }),
@@ -790,15 +886,7 @@ impl Registry {
         let sids: Vec<String> = g
             .sessions
             .iter()
-            .filter(|s| {
-                s.members
-                    .iter()
-                    .find(|m| m.role == "leader")
-                    .and_then(|m| m.link_id.as_ref())
-                    .and_then(|lid| g.links.get(lid))
-                    .and_then(|l| l.user_str("email"))
-                    .is_some_and(|e| e.eq_ignore_ascii_case(owner_email))
-            })
+            .filter(|s| s.initiator_subject.eq_ignore_ascii_case(owner_email))
             .map(|s| s.id.clone())
             .collect();
         let n = sids.len();
@@ -1026,21 +1114,13 @@ fn payload_features(payload: &Value) -> Vec<String> {
     out
 }
 
-fn link_trust(link: &Link) -> &'static str {
-    if link.is_guest() {
-        TRUST_GUEST
-    } else {
-        TRUST_MEMBER
-    }
-}
-
 impl Inner {
     fn server_features(&self) -> Vec<String> {
+        let mut out = vec![CAP_PAIR_LIFECYCLE.to_string()];
         if self.member_drive_enabled {
-            vec![CAP_MEMBER_DRIVE.to_string()]
-        } else {
-            Vec::new()
+            out.push(CAP_MEMBER_DRIVE.to_string());
         }
+        out
     }
 
     fn server_features_json(&self) -> Value {
@@ -1118,6 +1198,7 @@ impl Inner {
             ("type", Value::String("HELLO".into())),
             ("link", Value::String(id.clone())),
             ("features", self.server_features_json()),
+            ("serverFeatures", self.server_features_json()),
         ]);
         self.send_obj(&id, &hello);
         self.wake.notify_one();
@@ -1202,6 +1283,23 @@ impl Inner {
     /// Remove an unapproved join candidate: leader notified, claim dropped,
     /// and `code_consumed` reset so the pairing code works for a retry.
     fn drop_pending(&mut self, sid: &str, member_id: &str) {
+        if self.session(sid).is_some_and(Self::lifecycle_capable) {
+            if self.session(sid).and_then(|s| s.pending.as_ref()).is_none_or(|p| p.id != member_id) {
+                return;
+            }
+            let ttl = self.code_ttl;
+            let Some((pending, rotated)) = self.commit_pending_removal(sid, false, ttl) else {
+                return;
+            };
+            if !rotated {
+                self.end_session(sid, END_LEFT);
+                return;
+            }
+            self.send_member_end(&pending, sid, END_LEFT, false);
+            self.send_join_cancel(sid, member_id, END_LEFT);
+            self.notify_rotation_to_leader(sid);
+            return;
+        }
         let Some(s) = self.session_mut(sid) else {
             return;
         };
@@ -1212,7 +1310,10 @@ impl Inner {
             p.session_id = None;
         }
         s.pending = None;
-        s.code_consumed = false;
+        if s.invitation.state == "pending" {
+            s.invitation.state = "open".into();
+            s.invitation.state_version += 1;
+        }
         let leader_link = s.leader().and_then(|m| m.link_id.clone());
         if let Some(lid) = leader_link {
             let frame = protocol::frame(&[
@@ -1401,16 +1502,17 @@ impl Inner {
         }
 
         match t.as_str() {
-            "LEAVE" => self.end_session(&sid, END_LEFT),
+            "LEAVE" => self.leave_approved(link_id, req, &sid, &mid),
+            "KICK" => self.kick_member(link_id, req, &sid, &mid),
             "APPROVE" | "REJECT" => {
-                self.approve_or_reject(link_id, req, &sid, &mid, t == "APPROVE")
+                self.approve_or_reject(reg, link_id, req, &sid, &mid, t == "APPROVE")
             }
             "SET_ACTIVITY" => self.set_activity(link_id, req, &sid, &mid),
             "SIGNAL" => self.signal(link_id, req, &sid, &mid),
             "UI_SYNC" => self.ui_sync(link_id, req, &sid, &mid),
             "TRANSPORT_STATE" => self.transport_state(link_id, req, &sid, &mid),
             _ if state::SEQUENCED_TYPES.contains(&t.as_str()) => {
-                if !self.session(&sid).is_some_and(|s| s.paired()) {
+                if !self.session(&sid).is_some_and(|s| s.paired()) && t != "READY" {
                     self.reject(link_id, req_id(req), Some(&t), REASON_NOT_PAIRED, None);
                 } else {
                     self.sequenced_op(reg, link_id, req, &sid, &mid);
@@ -1489,6 +1591,359 @@ impl Inner {
         self.send_obj(link_id, &frame);
     }
 
+    fn normalized_link_subject(link: &Link) -> Option<String> {
+        link.user_str("email")
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+    }
+
+    /// Subject used for same-account/exclusion decisions. Authenticated
+    /// production links always carry a user object; if that object has no
+    /// usable normalized email, admission must fail closed rather than
+    /// collapsing distinct people into the synthetic unknown identity.
+    /// `user=None` exists only in the in-process protocol harness.
+    fn admission_subject(link: &Link) -> Option<String> {
+        if let Some(subject) = Self::normalized_link_subject(link) {
+            return Some(subject);
+        }
+        if link.user.as_ref().is_some_and(|u| !u.is_null()) {
+            None
+        } else {
+            Some("unknown@local".to_string())
+        }
+    }
+
+    fn link_credential_class(link: &Link) -> &'static str {
+        if link.is_guest() { "guest-bearer" } else { "member" }
+    }
+
+    fn valid_relay_epoch_shape(value: &str) -> bool {
+        (22..=64).contains(&value.len())
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    fn lifecycle_capable(s: &PairSession) -> bool {
+        s.leader()
+            .is_some_and(|m| m.capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE))
+    }
+
+    fn mint_unique_code(&self) -> Option<String> {
+        for _ in 0..64 {
+            let code = new_code()?;
+            if !self.by_code.contains_key(&code) {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    fn invite_frame(&self, sid: &str, invite: &Invitation) -> Value {
+        protocol::frame(&[
+            ("v", Value::from(protocol::PROTOCOL_VERSION)),
+            ("type", Value::String("INVITE".into())),
+            ("sessionId", Value::String(sid.into())),
+            ("invite", invite.wire_object(Instant::now())),
+        ])
+    }
+
+    fn send_invite_to_leader(&mut self, sid: &str) {
+        let target = self
+            .session(sid)
+            .and_then(|s| s.leader())
+            .and_then(|m| m.link_id.clone());
+        let invite = self.session(sid).map(|s| s.invitation.clone());
+        if let (Some(lid), Some(invite)) = (target, invite) {
+            let frame = self.invite_frame(sid, &invite);
+            self.send_obj(&lid, &frame);
+        }
+    }
+
+    fn member_epoch_frame(sid: &str, member_epoch: i64, relay_epoch: Option<&str>) -> Value {
+        protocol::frame(&[
+            ("v", Value::from(protocol::PROTOCOL_VERSION)),
+            ("type", Value::String("MEMBER_EPOCH".into())),
+            ("sessionId", Value::String(sid.into())),
+            ("memberEpoch", Value::from(member_epoch)),
+            (
+                "relayEpoch",
+                relay_epoch.map(|r| Value::String(r.into())).unwrap_or(Value::Null),
+            ),
+        ])
+    }
+
+    fn send_member_epoch_to_member(&mut self, sid: &str, mid: &str) {
+        let data = self.session(sid).and_then(|s| {
+            s.members.iter().find(|m| m.id == mid).and_then(|m| {
+                m.link_id.clone().map(|lid| (lid, s.member_epoch, s.relay_epoch.clone()))
+            })
+        });
+        if let Some((lid, epoch, relay)) = data {
+            let frame = Self::member_epoch_frame(sid, epoch, relay.as_deref());
+            self.send_obj(&lid, &frame);
+        }
+    }
+
+    fn send_member_epoch_to_members(&mut self, sid: &str) {
+        let ids = self
+            .session(sid)
+            .map(|s| s.members.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for mid in ids {
+            self.send_member_epoch_to_member(sid, &mid);
+        }
+    }
+
+    fn invitation_grant_live(&mut self, sid: &str) -> bool {
+        let Some((token, expected_sid)) = self.session(sid).and_then(|s| {
+            s.invitation
+                .grant_token
+                .clone()
+                .map(|t| (t, s.id.clone()))
+        }) else {
+            return false;
+        };
+        match self.guest.status(&token) {
+            GrantStatus::Valid(g) => g.session_id == expected_sid,
+            _ => false,
+        }
+    }
+
+    fn rotate_invitation(&mut self, sid: &str, approved_removal: bool, ttl: Duration) -> bool {
+        let Some((old_code, owner, generation, version, leader_active, owner_tracked)) = self.session(sid).map(|s| {
+            (
+                s.invitation.code.clone(),
+                s.initiator_subject.clone(),
+                s.invitation.generation,
+                s.invitation.state_version,
+                s.leader().and_then(|m| m.link_id.as_ref()).is_some_and(|lid| {
+                    self.links.get(lid).is_some_and(|l| l.alive)
+                }),
+                s.initiator_directory_member,
+            )
+        }) else {
+            return false;
+        };
+        let Some(code) = self.mint_unique_code() else {
+            return false;
+        };
+        let Some(match_token) = new_token() else {
+            return false;
+        };
+        let relay_epoch = if approved_removal {
+            match new_token() {
+                Some(t) => Some(t),
+                None => return false,
+            }
+        } else {
+            self.session(sid).and_then(|s| s.relay_epoch.clone())
+        };
+        let Some(grant_token) = self.guest.rotate_session(
+            sid,
+            &owner,
+            Duration::from_secs(GUEST_TTL_SECONDS),
+            owner_tracked,
+        ) else {
+            return false;
+        };
+        if self.by_code.get(&old_code).is_some_and(|v| v == sid) {
+            self.by_code.remove(&old_code);
+        }
+        self.by_code.insert(code.clone(), sid.to_string());
+        let now = Instant::now();
+        let Some(s) = self.session_mut(sid) else {
+            return false;
+        };
+        s.invitation = Invitation {
+            generation: generation + 1,
+            state_version: version + 1,
+            state: "open".into(),
+            issued_at: now,
+            offer_started_at: if leader_active { Some(now) } else { None },
+            expires_at: now + ttl,
+            code,
+            match_token,
+            grant_token: Some(grant_token),
+        };
+        if approved_removal {
+            s.relay_epoch = relay_epoch;
+        }
+        true
+    }
+
+    fn send_join_cancel(&mut self, sid: &str, member_id: &str, reason: &str) {
+        let target = self
+            .session(sid)
+            .and_then(|s| s.leader())
+            .and_then(|m| m.link_id.clone());
+        if let Some(lid) = target {
+            let frame = protocol::frame(&[
+                ("v", Value::from(protocol::PROTOCOL_VERSION)),
+                ("type", Value::String("JOIN_CANCEL".into())),
+                ("sessionId", Value::String(sid.into())),
+                ("memberId", Value::String(member_id.into())),
+                ("reason", Value::String(reason.into())),
+            ]);
+            self.send_obj(&lid, &frame);
+        }
+    }
+
+    fn member_end_frame(sid: &str, mid: &str, reason: &str) -> Value {
+        protocol::frame(&[
+            ("v", Value::from(protocol::PROTOCOL_VERSION)),
+            ("type", Value::String("END".into())),
+            ("sessionId", Value::String(sid.into())),
+            ("scope", Value::String("member".into())),
+            ("memberId", Value::String(mid.into())),
+            ("reason", Value::String(reason.into())),
+        ])
+    }
+
+    fn unbind_member_link(&mut self, member: &Member) {
+        if let Some(lid) = &member.link_id {
+            if let Some(l) = self.links.get_mut(lid) {
+                if l.member_id.as_deref() == Some(member.id.as_str()) {
+                    l.member_id = None;
+                }
+            }
+        }
+    }
+
+    fn send_member_end(&mut self, member: &Member, sid: &str, reason: &str, close_transport: bool) {
+        let Some(lid) = &member.link_id else {
+            return;
+        };
+        let frame = Self::member_end_frame(sid, &member.id, reason);
+        self.send_obj(lid, &frame);
+        let guest = member.credential_class == "guest-bearer";
+        if close_transport || guest {
+            if let Some(l) = self.links.get_mut(lid) {
+                l.queue_transport_close(WS_CLOSE_NORMAL, reason);
+            }
+        }
+    }
+
+    fn cancel_uncommitted_loads(&mut self, sid: &str) -> Option<LoadJob> {
+        let s = self.session_mut(sid)?;
+        let job = s.pending_load.take();
+        if job.is_some() {
+            s.load_seq += 1;
+        }
+        job
+    }
+
+    fn clean_follower_removal_state(&mut self, sid: &str, removed_mid: &str) {
+        if let Some(s) = self.session_mut(sid) {
+            s.ready.remove(removed_mid);
+            s.data_plane = "server-ws".into();
+            for m in &mut s.members {
+                m.dc_state = "down".into();
+            }
+            if s.browse_open {
+                close_browse_epoch(s);
+            } else {
+                s.browse_generation += 1;
+            }
+            let prefix = format!("{}:", removed_mid);
+            let doomed: Vec<String> = s
+                .dedup
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for key in doomed {
+                s.dedup.remove(&key);
+            }
+            s.dedup_order.retain(|k| !k.starts_with(&prefix));
+            s.dedup_seen.retain(|k| !k.starts_with(&prefix));
+            s.dedup_seen_order.retain(|k| !k.starts_with(&prefix));
+            s.dedup_load_seen.retain(|k| !k.starts_with(&prefix));
+        }
+    }
+
+    fn commit_pending_removal(&mut self, sid: &str, exclude: bool, ttl: Duration) -> Option<(Member, bool)> {
+        let pending_snapshot = self.session(sid)?.pending.clone()?;
+        let rotated = self.rotate_invitation(sid, false, ttl);
+        if !rotated {
+            // Rotation is atomic with removal. On failure the pending member
+            // stays in the session so end_session can emit one coherent
+            // session-scoped termination after grant revocation.
+            return Some((pending_snapshot, false));
+        }
+        let mut pending = self.session_mut(sid)?.pending.take()?;
+        pending.session_id = None;
+        if exclude {
+            if let Some(subject) = &pending.authenticated_subject {
+                let initiator = self.session(sid)?.initiator_subject.clone();
+                if subject != &initiator {
+                    if let Some(s) = self.session_mut(sid) {
+                        s.excluded_subjects.insert(subject.clone());
+                    }
+                }
+            }
+        }
+        self.unbind_member_link(&pending);
+        Some((pending, true))
+    }
+
+    fn commit_approved_follower_removal(&mut self, sid: &str, target_mid: &str, exclude: bool, ttl: Duration) -> Option<(Member, Option<LoadJob>, bool)> {
+        let pos = self.session(sid)?.members.iter().position(|m| {
+            m.id == target_mid && m.role == "follower"
+        })?;
+        let target_snapshot = self.session(sid)?.members[pos].clone();
+        let rotated = self.rotate_invitation(sid, true, ttl);
+        if !rotated {
+            // Keep the membership intact on failure. end_session can then
+            // revoke grants before sending one session-scoped END to every
+            // still-connected member, rather than a premature success END.
+            return Some((target_snapshot, None, false));
+        }
+        let mut target = self.session_mut(sid)?.members.remove(pos);
+        target.session_id = None;
+        if exclude {
+            if let Some(subject) = &target.authenticated_subject {
+                let initiator = self.session(sid)?.initiator_subject.clone();
+                if subject != &initiator {
+                    if let Some(s) = self.session_mut(sid) {
+                        s.excluded_subjects.insert(subject.clone());
+                    }
+                }
+            }
+        }
+        self.unbind_member_link(&target);
+        if let Some(s) = self.session_mut(sid) {
+            s.member_epoch += 1;
+        }
+        let cancelled = self.cancel_uncommitted_loads(sid);
+        self.clean_follower_removal_state(sid, target_mid);
+        Some((target, cancelled, true))
+    }
+
+    fn notify_rotation_to_leader(&mut self, sid: &str) {
+        self.broadcast_state(sid);
+        self.send_invite_to_leader(sid);
+    }
+
+    fn notify_load_cancelled(&mut self, sid: &str, job: Option<LoadJob>) {
+        let Some(job) = job else {
+            return;
+        };
+        let target = self.session(sid).and_then(|s| {
+            s.leader().and_then(|m| {
+                if m.id == job.member_id { m.link_id.clone() } else { None }
+            })
+        });
+        if let Some(lid) = target {
+            let frame = protocol::frame(&[
+                ("v", Value::from(protocol::PROTOCOL_VERSION)),
+                ("type", Value::String("ERROR".into())),
+                ("sessionId", Value::String(sid.into())),
+                ("code", Value::String("load_cancelled".into())),
+                ("requestId", Value::String(job.request_id)),
+            ]);
+            self.send_obj(&lid, &frame);
+        }
+    }
+
     fn create(
         &mut self,
         reg: &Arc<Registry>,
@@ -1496,29 +1951,10 @@ impl Inner {
         req: &Map<String, Value>,
         origin: &str,
     ) {
-        // Every mint below is bearer material — entropy failure rejects the
-        // request instead of landing a weak secret on the wire.
-        let mut code = match new_code() {
-            Some(c) => c,
-            None => {
-                self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
-                return;
-            }
-        };
-        while self.by_code.contains_key(&code) {
-            code = match new_code() {
-                Some(c) => c,
-                None => {
-                    self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
-                    return;
-                }
-            };
-        }
         let Some(mut session) = PairSession::new(origin, reg.code_ttl) else {
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
-        session.code = code.clone();
         let sid = session.id.clone();
         let name = self
             .links
@@ -1526,70 +1962,98 @@ impl Inner {
             .and_then(|l| l.user_str("name"))
             .unwrap_or("")
             .to_string();
-        let owner_email = self
+        let Some(subject) = self
             .links
             .get(link_id)
-            .and_then(|l| l.user_str("email"))
-            .map(|e| e.trim().to_lowercase())
-            .filter(|e| !e.is_empty());
-        let trust = self
-            .links
-            .get(link_id)
-            .map(link_trust)
-            .unwrap_or(TRUST_MEMBER);
+            .and_then(Self::admission_subject)
+        else {
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_FORBIDDEN, None);
+            return;
+        };
         let capabilities = payload_features(&req["payload"]);
+        let test_mode_auth = self
+            .links
+            .get(link_id)
+            .is_some_and(|l| l.test_mode_auth);
+        // A production link whose membership was removed after the WS
+        // handshake must not mint a fresh ownership boundary. TEST_MODE's
+        // mock identity is the deliberate exception for dev/test shells.
+        if !test_mode_auth
+            && matches!(&self.directory, Some(d) if !d.is_member(&subject))
+        {
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_FORBIDDEN, None);
+            return;
+        }
+        let owner_tracked = !test_mode_auth;
+        let Some(code) = self.mint_unique_code() else {
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
+            return;
+        };
+        let Some(grant_token) = self
+            .guest
+            .issue_with_tracking(&subject, &sid, Duration::from_secs(GUEST_TTL_SECONDS), owner_tracked)
+        else {
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
+            return;
+        };
+        let now = Instant::now();
+        session.initiator_subject = subject.clone();
+        session.initiator_directory_member = owner_tracked;
+        session.invitation = Invitation {
+            generation: 1,
+            state_version: 1,
+            state: "open".into(),
+            issued_at: now,
+            offer_started_at: Some(now),
+            expires_at: now + reg.code_ttl,
+            code: code.clone(),
+            match_token: session.invitation.match_token.clone(),
+            grant_token: Some(grant_token.clone()),
+        };
+        let invite = session.invitation.clone();
         let Some(member) = Member::new(
             "leader",
             name,
             &sid,
             link_id,
             "active",
-            trust,
+            TRUST_MEMBER,
+            "member",
+            None,
+            Some(subject),
             capabilities,
         ) else {
-            self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
+            self.guest.revoke_token(&grant_token);
+            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
         let mid = member.id.clone();
         let resume_token = member.resume_token.clone();
         let member_trust = member.trust.clone();
         session.members.push(member);
-        // Guest-access grant for the QR link — bound to this session so
-        // `end_session` revokes it no matter which teardown path fires.
-        // `match`-origin sessions never asked for a QR (one-tap auto-pair
-        // is their whole point), so minting a live bearer grant for them
-        // would only widen the attack surface — `create` sessions only.
-        let guest_token = match (origin, owner_email) {
-            ("create", Some(email)) => match self
-                .guest
-                .issue(&email, &sid, Duration::from_secs(GUEST_TTL_SECONDS))
-            {
-                Some(t) => Some(t),
-                None => {
-                    self.reject(link_id, req_id(req), Some("CREATE"), REASON_INTERNAL, None);
-                    return;
-                }
-            },
-            _ => None,
-        };
         self.sessions.push(session);
         self.by_code.insert(code.clone(), sid.clone());
         if let Some(l) = self.links.get_mut(link_id) {
             l.member_id = Some(mid.clone());
         }
-        let mut data = vec![
+        let invite_wire = invite.wire_object(Instant::now());
+        let expires_in_sec = invite_wire
+            .get("expiresInSec")
+            .cloned()
+            .unwrap_or_else(|| Value::from(reg.code_ttl.as_secs() as i64));
+        let data = vec![
             ("sessionId", Value::String(sid.clone())),
             ("code", Value::String(code)),
             ("memberId", Value::String(mid.clone())),
             ("role", Value::String("leader".into())),
-            ("trust", Value::String(member_trust)),
+            ("trust", Value::String(member_trust.clone())),
             ("resumeToken", Value::String(resume_token)),
-            ("expiresInSec", Value::from(reg.code_ttl.as_secs() as i64)),
+            ("expiresInSec", expires_in_sec),
             ("features", self.server_features_json()),
+            ("serverFeatures", self.server_features_json()),
+            ("guestToken", Value::String(grant_token)),
+            ("invite", invite_wire),
         ];
-        if let Some(gt) = guest_token {
-            data.push(("guestToken", Value::String(gt)));
-        }
         self.ack(link_id, req, Some(protocol::frame(&data)), Some(&sid));
         self.broadcast_state(&sid);
         tracing::info!(
@@ -1597,8 +2061,6 @@ impl Inner {
             link_id,
             mid
         );
-        // Notify keeps one permit — a wake fired while the ticker is between
-        // lock and select still shortens its next sleep, like Event.set().
         self.wake.notify_one();
     }
 
@@ -1608,6 +2070,9 @@ impl Inner {
     fn reject_join(&mut self, link_id: &str, req: &Map<String, Value>, reason: &str, sid: Option<&str>) {
         self.reject(link_id, req_id(req), Some("JOIN"), reason, sid);
         let now = Instant::now();
+        let subject = self.links.get(link_id).and_then(|l| {
+            if l.is_guest() { None } else { Self::normalized_link_subject(l) }
+        });
         let mut flood = false;
         if let Some(l) = self.links.get_mut(link_id) {
             if now.duration_since(l.join_fails_since)
@@ -1618,6 +2083,18 @@ impl Inner {
             }
             l.join_fails += 1;
             flood = l.join_fails > JOIN_FAIL_MAX;
+        }
+        if let Some(subject) = subject {
+            let window = Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC);
+            let entry = self
+                .join_fail_subjects
+                .entry(subject)
+                .or_insert((now, 0));
+            if now.duration_since(entry.0) >= window {
+                *entry = (now, 0);
+            }
+            entry.1 += 1;
+            flood = flood || entry.1 > JOIN_FAIL_MAX;
         }
         if flood {
             self.close_link(link_id, "join_flood", WS_CLOSE_POLICY);
@@ -1638,17 +2115,27 @@ impl Inner {
             self.reject_join(link_id, req, REASON_FORBIDDEN, None);
             return;
         }
+        if self.links.get(link_id).and_then(Self::normalized_link_subject).is_some_and(|subject| {
+            self.join_fail_subjects.get(&subject).is_some_and(|(since, count)| {
+                *count > JOIN_FAIL_MAX
+                    && Instant::now().duration_since(*since)
+                        < Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC)
+            })
+        }) {
+            self.reject_join(link_id, req, REASON_BAD_CODE, None);
+            return;
+        }
         let code = req["payload"]["code"].as_str().unwrap_or("").to_string();
         let Some(sid) = self.by_code.get(&code).cloned() else {
             self.reject_join(link_id, req, REASON_BAD_CODE, None);
             return;
         };
         let s = self.session(&sid).unwrap();
-        if s.code_consumed {
+        if s.invitation.state != "open" {
             self.reject_join(link_id, req, REASON_CODE_CONSUMED, Some(&sid));
             return;
         }
-        if Instant::now() >= s.code_expires_at {
+        if Instant::now() >= s.invitation.expires_at {
             self.reject_join(link_id, req, REASON_CODE_EXPIRED, Some(&sid));
             return;
         }
@@ -1677,14 +2164,17 @@ impl Inner {
             }
         };
         let sid = grant.session_id;
-        match self.session(&sid).map(|s| s.code_consumed) {
+        match self.session(&sid) {
             None => {
                 self.reject_join(link_id, req, REASON_NO_SESSION, Some(&sid));
             }
-            Some(true) => {
+            Some(s) if s.invitation.state != "open" => {
                 self.reject_join(link_id, req, REASON_CODE_CONSUMED, Some(&sid));
             }
-            Some(false) => self.bind_follower(link_id, req, &sid),
+            Some(s) if Instant::now() >= s.invitation.expires_at => {
+                self.reject_join(link_id, req, REASON_CODE_EXPIRED, Some(&sid));
+            }
+            Some(_) => self.bind_follower(link_id, req, &sid),
         }
     }
 
@@ -1695,11 +2185,45 @@ impl Inner {
             .and_then(|l| l.user_str("name"))
             .unwrap_or("")
             .to_string();
-        let trust = self
+        let credential_class = self
             .links
             .get(link_id)
-            .map(link_trust)
-            .unwrap_or(TRUST_MEMBER);
+            .map(Self::link_credential_class)
+            .unwrap_or("member");
+        let subject = if credential_class == "member" {
+            let Some(subject) = self
+                .links
+                .get(link_id)
+                .and_then(Self::admission_subject)
+            else {
+                let rtype = req["type"].as_str().unwrap_or("JOIN").to_string();
+                self.reject(link_id, req_id(req), Some(&rtype), REASON_FORBIDDEN, Some(sid));
+                return;
+            };
+            Some(subject)
+        } else {
+            None
+        };
+        let initiator_subject = self
+            .session(sid)
+            .map(|s| s.initiator_subject.clone())
+            .unwrap_or_default();
+        let excluded = subject.as_ref().is_some_and(|sub| {
+            sub != &initiator_subject
+                && self
+                    .session(sid)
+                    .is_some_and(|s| s.excluded_subjects.contains(sub))
+        });
+        if excluded {
+            let rtype = req["type"].as_str().unwrap_or("JOIN").to_string();
+            self.reject(link_id, req_id(req), Some(&rtype), REASON_REMOVED, Some(sid));
+            return;
+        }
+        let trust = if credential_class == "member" && subject.as_deref() == Some(initiator_subject.as_str()) {
+            TRUST_MEMBER
+        } else {
+            TRUST_GUEST
+        };
         let capabilities = payload_features(&req["payload"]);
         let Some(member) = Member::new(
             "follower",
@@ -1708,6 +2232,13 @@ impl Inner {
             link_id,
             "pending",
             trust,
+            credential_class,
+            if credential_class == "guest-bearer" {
+                self.links.get(link_id).and_then(|l| l.guest_token.clone())
+            } else {
+                None
+            },
+            subject,
             capabilities,
         ) else {
             self.reject(
@@ -1726,12 +2257,16 @@ impl Inner {
             return;
         };
         s.pending = Some(member);
-        s.code_consumed = true; // single-use while a join is live
+        s.invitation.state = "pending".into();
+        s.invitation.state_version += 1;
         if let Some(l) = self.links.get_mut(link_id) {
             l.member_id = Some(mid.clone());
             // A successful bind forgives earlier fishing attempts — the
             // throttle only punishes links that never get in.
             l.join_fails = 0;
+            if let Some(subject) = Self::normalized_link_subject(l) {
+                self.join_fail_subjects.remove(&subject);
+            }
         }
         let leader = self
             .session(sid)
@@ -1740,13 +2275,14 @@ impl Inner {
             ("sessionId", Value::String(sid.into())),
             ("memberId", Value::String(mid.clone())),
             ("role", Value::String("follower".into())),
-            ("trust", Value::String(member_trust)),
+            ("trust", Value::String(member_trust.clone())),
             ("resumeToken", Value::String(resume_token)),
             (
                 "leaderName",
                 Value::String(leader.clone().map(|x| x.0).unwrap_or_default()),
             ),
             ("features", self.server_features_json()),
+            ("serverFeatures", self.server_features_json()),
         ]);
         self.ack(link_id, req, Some(join_data), Some(sid));
         if let Some((_, Some(lid))) = leader {
@@ -1755,6 +2291,7 @@ impl Inner {
                 ("type", Value::String("JOIN_REQUEST".into())),
                 ("sessionId", Value::String(sid.into())),
                 ("memberId", Value::String(mid.clone())),
+                ("trust", Value::String(member_trust.clone())),
                 (
                     "name",
                     Value::String(
@@ -1767,12 +2304,23 @@ impl Inner {
             ]);
             self.send_obj(&lid, &frame);
         }
+        // Seat consumption is an authoritative invitation transition too:
+        // lifecycle leaders must clear the previously open bearer copy even
+        // though rotation only happens if the candidate disappears.
+        if self.session(sid).is_some_and(Self::lifecycle_capable) {
+            self.send_invite_to_leader(sid);
+        }
         tracing::info!("reader-sync link={} member={} pending join", link_id, mid);
     }
 
     /// One-tap pairing: join a fresh waiting session if exactly one is
     /// eligible, else become a waiting leader.
     fn match_(&mut self, reg: &Arc<Registry>, link_id: &str, req: &Map<String, Value>) {
+        let requester_subject = self
+            .links
+            .get(link_id)
+            .and_then(Self::normalized_link_subject)
+            .unwrap_or_else(|| "unknown@local".to_string());
         let pick = req["payload"]
             .get("pick")
             .and_then(|v| v.as_str())
@@ -1781,11 +2329,11 @@ impl Inner {
             let target = self
                 .sessions
                 .iter()
-                .find(|s| !s.match_token.is_empty() && s.match_token == pick)
+                .find(|s| !s.invitation.match_token.is_empty() && s.invitation.match_token == pick)
                 .map(|s| s.id.clone());
             let ok = target
                 .as_ref()
-                .is_some_and(|sid| self.matchable(self.session(sid).unwrap(), Instant::now(), reg));
+                .is_some_and(|sid| self.matchable(self.session(sid).unwrap(), Instant::now(), reg, &requester_subject));
             match (target, ok) {
                 (Some(sid), true) => self.bind_follower(link_id, req, &sid),
                 _ => self.reject(link_id, req_id(req), Some("MATCH"), REASON_BAD_CODE, None),
@@ -1796,7 +2344,7 @@ impl Inner {
         let mut candidates: Vec<&PairSession> = self
             .sessions
             .iter()
-            .filter(|s| self.matchable(s, now, reg))
+            .filter(|s| self.matchable(s, now, reg, &requester_subject))
             .collect();
         if candidates.is_empty() {
             self.create(reg, link_id, req, "match");
@@ -1809,14 +2357,14 @@ impl Inner {
                 .take(8)
                 .map(|s| {
                     protocol::frame(&[
-                        ("id", Value::String(s.match_token.clone())),
+                        ("id", Value::String(s.invitation.match_token.clone())),
                         (
                             "leaderName",
                             Value::String(s.leader().map(|m| m.name.clone()).unwrap_or_default()),
                         ),
                         (
                             "ageSec",
-                            Value::from(now.duration_since(s.created_at).as_secs() as i64),
+                            Value::from(s.invitation.offer_started_at.map(|o| now.duration_since(o).as_secs() as i64).unwrap_or(0)),
                         ),
                     ])
                 })
@@ -1836,11 +2384,14 @@ impl Inner {
         self.bind_follower(link_id, req, &sid);
     }
 
-    fn matchable(&self, s: &PairSession, now: Instant, reg: &Arc<Registry>) -> bool {
-        if s.origin != "match" || s.pending.is_some() || s.members.len() != 1 || s.code_consumed {
+    fn matchable(&self, s: &PairSession, now: Instant, reg: &Arc<Registry>, requester_subject: &str) -> bool {
+        if s.origin != "match" || s.pending.is_some() || s.members.len() != 1 || s.invitation.state != "open" {
             return false;
         }
-        if now >= s.code_expires_at || now.duration_since(s.created_at) > reg.match_window {
+        if s.initiator_subject != requester_subject {
+            return false;
+        }
+        if now >= s.invitation.expires_at || s.invitation.offer_started_at.is_none_or(|o| now.duration_since(o) > reg.match_window) {
             return false;
         }
         match s.leader().and_then(|m| m.link_id.as_ref()) {
@@ -1851,6 +2402,7 @@ impl Inner {
 
     fn approve_or_reject(
         &mut self,
+        reg: &Arc<Registry>,
         link_id: &str,
         req: &Map<String, Value>,
         sid: &str,
@@ -1875,22 +2427,64 @@ impl Inner {
         };
         let want = req["payload"].get("memberId");
         if want.is_some_and(|w| !w.is_null() && w.as_str() != Some(pid.as_str())) {
-            // A stale verdict for a gone candidate must not approve the current one.
             self.reject(link_id, req_id(req), Some(&t), REASON_NO_PENDING, Some(sid));
             return;
         }
         if !approve {
-            self.end_session(sid, END_REJECTED);
+            if !self.session(sid).is_some_and(Self::lifecycle_capable) {
+                self.end_session(sid, END_REJECTED);
+                return;
+            }
+            let Some((pending, rotated)) = self.commit_pending_removal(sid, true, reg.code_ttl) else {
+                self.reject(link_id, req_id(req), Some(&t), REASON_NO_PENDING, Some(sid));
+                return;
+            };
+            if !rotated {
+                self.end_session(sid, END_REJECTED);
+                return;
+            }
+            self.send_member_end(&pending, sid, END_REJECTED, false);
+            self.ack(link_id, req, None, Some(sid));
+            let cancel = protocol::frame(&[
+                ("v", Value::from(protocol::PROTOCOL_VERSION)),
+                ("type", Value::String("JOIN_CANCEL".into())),
+                ("sessionId", Value::String(sid.into())),
+                ("memberId", Value::String(pending.id.clone())),
+                ("reason", Value::String(END_REJECTED.into())),
+            ]);
+            if let Some(lid) = self.session(sid).and_then(|s| s.leader()).and_then(|m| m.link_id.clone()) {
+                self.send_obj(&lid, &cancel);
+            }
+            self.notify_rotation_to_leader(sid);
             return;
         }
+        let follower_link = self.session(sid).and_then(|s| {
+            s.pending.as_ref().and_then(|p| p.link_id.clone())
+        });
         if let Some(s) = self.session_mut(sid) {
             if let Some(mut p) = s.pending.take() {
                 p.status = "active".into();
                 s.members.push(p);
+                s.invitation.state = "closed".into();
+                s.invitation.state_version += 1;
+                if s.member_epoch == 0 && s.relay_epoch.is_none() {
+                    s.relay_epoch = new_token();
+                }
             }
         }
         self.ack(link_id, req, None, Some(sid));
+        self.send_member_epoch_to_members(sid);
+        if self.session(sid).is_some_and(|s| s.manifest.is_some()) {
+            if let Some(fl) = follower_link.as_deref() {
+                self.send_manifest(Some(fl), sid, None);
+            }
+        }
         self.broadcast_state(sid);
+        // Approval closes the invitation. Distribute the null-secret invite
+        // object after the state commit so stale open QR material is cleared.
+        if self.session(sid).is_some_and(Self::lifecycle_capable) {
+            self.send_invite_to_leader(sid);
+        }
         tracing::info!("reader-sync member={} approved member={}", mid, pid);
     }
 
@@ -1911,11 +2505,15 @@ impl Inner {
                     m.link_id.clone(),
                     m.offline_since,
                     m.trust.clone(),
+                    m.role.clone(),
+                    m.credential_class.clone(),
+                    m.authenticated_subject.clone(),
+                    m.admission_guest_token.clone(),
                 )
             });
         let bad = match &member_exists {
             None => true,
-            Some((tok, _, _, _)) => !matches!(token, Some(t) if t == tok),
+            Some((tok, _, _, _, _, _, _, _)) => !matches!(token, Some(t) if t == tok),
         };
         if bad {
             self.reject(
@@ -1927,18 +2525,35 @@ impl Inner {
             );
             return;
         }
-        let (_, mlink, offline_since, stored_trust) = member_exists.unwrap();
-        // Trust is fixed at admission and is not re-negotiated. The link's
-        // current authentication class must match it exactly: a member
-        // session/bearer resumes member trust; a valid `bookq_guest` bearer
-        // resumes guest trust. A mismatch is terminal for this credential on
-        // this link (the same RESUME can never become valid by retrying).
-        let current_trust = self
+        let (_, mlink, offline_since, _stored_trust, stored_role, stored_class, stored_subject, stored_guest_token) = member_exists.unwrap();
+        let current_class = self
             .links
             .get(link_id)
-            .map(link_trust)
-            .unwrap_or(TRUST_MEMBER);
-        if current_trust != stored_trust {
+            .map(Self::link_credential_class)
+            .unwrap_or("member");
+        let current_subject = if current_class == "member" {
+            self.links
+                .get(link_id)
+                .and_then(Self::normalized_link_subject)
+                .or_else(|| Some("unknown@local".to_string()))
+        } else {
+            None
+        };
+        let credential_matches = if stored_class == "guest-bearer" {
+            let current_guest_token = self
+                .links
+                .get(link_id)
+                .and_then(|l| l.guest_token.clone());
+            match (stored_guest_token.as_deref(), current_guest_token.as_deref()) {
+                (Some(stored), Some(current)) if stored == current => {
+                    matches!(self.guest.status(current), GrantStatus::Valid(g) if g.session_id == sid)
+                }
+                _ => false,
+            }
+        } else {
+            current_class == stored_class && current_subject == stored_subject
+        };
+        if !credential_matches {
             self.reject(
                 link_id,
                 req_id(req),
@@ -1975,6 +2590,50 @@ impl Inner {
         }
         let mid = member_id.unwrap();
         let capabilities = payload_features(payload);
+        let lifecycle_capable = capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE);
+        let (paired, lifecycle_dependent, invitation_open) = self.session(&sid).map(|s| {
+            (
+                s.paired(),
+                s.member_epoch > 0 || s.invitation.generation > 1,
+                s.invitation.state == "open",
+            )
+        }).unwrap_or((false, false, false));
+        if stored_role == "leader" && !lifecycle_capable && lifecycle_dependent {
+            self.end_session(&sid, REASON_UNSUPPORTED);
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("RESUME"),
+                REASON_UNSUPPORTED,
+                Some(&sid),
+            );
+            return;
+        }
+        if stored_role == "leader" && invitation_open && !self.invitation_grant_live(&sid) {
+            if !lifecycle_capable {
+                self.end_session(&sid, REASON_UNSUPPORTED);
+                self.reject(
+                    link_id,
+                    req_id(req),
+                    Some("RESUME"),
+                    REASON_UNSUPPORTED,
+                    Some(&sid),
+                );
+                return;
+            }
+            if !self.rotate_invitation(&sid, false, self.code_ttl) {
+                self.end_session(&sid, REASON_INTERNAL);
+                self.reject(
+                    link_id,
+                    req_id(req),
+                    Some("RESUME"),
+                    REASON_INTERNAL,
+                    Some(&sid),
+                );
+                return;
+            }
+        }
+        let was_offline = offline_since.is_some();
         let intersected_before = self
             .session(&sid)
             .is_some_and(|s| self.member_drive_intersection(s));
@@ -1985,16 +2644,17 @@ impl Inner {
             m.link_id = Some(link_id.to_string());
             m.status = "active".into();
             m.offline_since = None;
-            // Trust itself is immutable; capabilities describe the current
-            // runtime and are refreshed by every successful RESUME.
             m.capabilities = capabilities;
             (m.role.clone(), m.resume_token.clone(), m.trust.clone())
         };
-        // Capabilities are current runtime facts. If this RESUME downgrades
-        // the pair out of member-drive while a shared browse is open, the
-        // server must close that browse explicitly: in legacy semantics a
-        // follower close is a no-op, so otherwise neither side may have an
-        // effective close path and the pre-commit selecting phase wedges.
+        if was_offline && role == "leader" {
+            if let Some(s) = self.session_mut(&sid) {
+                if s.origin == "match" && s.invitation.state == "open" {
+                    s.invitation.offer_started_at = Some(Instant::now());
+                    s.invitation.state_version += 1;
+                }
+            }
+        }
         let intersected_after = self
             .session(&sid)
             .is_some_and(|s| self.member_drive_intersection(s));
@@ -2012,22 +2672,123 @@ impl Inner {
         if let Some(l) = self.links.get_mut(link_id) {
             l.member_id = Some(mid.clone());
         }
-        let resume_data = protocol::frame(&[
+        let mut data = vec![
             ("sessionId", Value::String(sid.clone())),
             ("memberId", Value::String(mid.clone())),
-            ("role", Value::String(role)),
+            ("role", Value::String(role.clone())),
             ("trust", Value::String(trust)),
             ("resumeToken", Value::String(tok)),
             ("features", self.server_features_json()),
-        ]);
-        self.ack(link_id, req, Some(resume_data), Some(&sid));
+            ("serverFeatures", self.server_features_json()),
+        ];
+        if role == "leader" {
+            if let Some(invite) = self.session(&sid).map(|s| s.invitation.wire_object(Instant::now())) {
+                data.push(("invite", invite));
+            }
+        }
+        self.ack(link_id, req, Some(protocol::frame(&data)), Some(&sid));
+        self.send_member_epoch_to_member(&sid, &mid);
         self.broadcast_state(&sid);
-        // §3.3: the manifest is re-delivered on resume.
+        // §3.3: the manifest is re-delivered after the resuming member has
+        // the committed STATE boundary it belongs to.
         if self.session(&sid).is_some_and(|s| s.manifest.is_some()) {
             self.send_manifest(Some(link_id), &sid, None);
         }
+        if role == "leader" {
+            let pending = self.session(&sid).and_then(|s| {
+                s.pending.as_ref().map(|p| (p.id.clone(), p.name.clone(), p.trust.clone()))
+            });
+            if let Some((pid, pname, ptrust)) = pending {
+                let frame = protocol::frame(&[
+                    ("v", Value::from(protocol::PROTOCOL_VERSION)),
+                    ("type", Value::String("JOIN_REQUEST".into())),
+                    ("sessionId", Value::String(sid.clone())),
+                    ("memberId", Value::String(pid)),
+                    ("trust", Value::String(ptrust)),
+                    ("name", Value::String(pname)),
+                ]);
+                self.send_obj(link_id, &frame);
+            }
+        }
         tracing::info!("reader-sync link={} member={} resumed", link_id, mid);
         self.wake.notify_one();
+    }
+
+    fn leave_approved(&mut self, link_id: &str, req: &Map<String, Value>, sid: &str, mid: &str) {
+        let role = self
+            .session(sid)
+            .and_then(|s| s.members.iter().find(|m| m.id == mid))
+            .map(|m| m.role.clone());
+        if role.as_deref() == Some("leader") {
+            self.end_session(sid, END_LEFT);
+            return;
+        }
+        if role.as_deref() != Some("follower") {
+            self.reject(link_id, req_id(req), Some("LEAVE"), REASON_NO_SESSION, Some(sid));
+            return;
+        }
+        if !self.session(sid).is_some_and(Self::lifecycle_capable) {
+            self.end_session(sid, END_LEFT);
+            return;
+        }
+        let ttl = self.code_ttl;
+        let Some((target, cancelled, rotated)) =
+            self.commit_approved_follower_removal(sid, mid, false, ttl)
+        else {
+            self.reject(link_id, req_id(req), Some("LEAVE"), REASON_NO_SESSION, Some(sid));
+            return;
+        };
+        if !rotated {
+            self.end_session(sid, END_LEFT);
+            return;
+        }
+        self.send_member_end(&target, sid, END_LEFT, false);
+        self.notify_load_cancelled(sid, cancelled);
+        self.send_member_epoch_to_members(sid);
+        self.notify_rotation_to_leader(sid);
+    }
+
+    fn kick_member(&mut self, link_id: &str, req: &Map<String, Value>, sid: &str, mid: &str) {
+        let role = self
+            .session(sid)
+            .and_then(|s| s.members.iter().find(|m| m.id == mid))
+            .map(|m| m.role.clone());
+        if role.as_deref() != Some("leader") {
+            self.reject(link_id, req_id(req), Some("KICK"), REASON_NOT_LEADER, Some(sid));
+            return;
+        }
+        if !self.session(sid).is_some_and(Self::lifecycle_capable) {
+            self.reject(link_id, req_id(req), Some("KICK"), REASON_UNSUPPORTED, Some(sid));
+            return;
+        }
+        let target_id = req["payload"].get("memberId").and_then(|v| v.as_str()).map(str::to_string);
+        let Some(target_id) = target_id else {
+            self.reject(link_id, req_id(req), Some("KICK"), REASON_MALFORMED, Some(sid));
+            return;
+        };
+        let is_follower = self.session(sid).is_some_and(|s| {
+            s.members.iter().any(|m| m.id == target_id && m.role == "follower")
+        });
+        if !is_follower {
+            self.reject(link_id, req_id(req), Some("KICK"), REASON_NO_SESSION, Some(sid));
+            return;
+        }
+        let ttl = self.code_ttl;
+        let Some((target, cancelled, rotated)) =
+            self.commit_approved_follower_removal(sid, &target_id, true, ttl)
+        else {
+            self.reject(link_id, req_id(req), Some("KICK"), REASON_NO_SESSION, Some(sid));
+            return;
+        };
+        if !rotated {
+            self.end_session(sid, END_KICKED);
+            return;
+        }
+        self.send_member_end(&target, sid, END_KICKED, true);
+        self.ack(link_id, req, None, Some(sid));
+        self.notify_load_cancelled(sid, cancelled);
+        self.send_member_epoch_to_members(sid);
+        self.notify_rotation_to_leader(sid);
     }
 
     fn member_mut(&mut self, sid: &str, mid: &str) -> Option<&mut Member> {
@@ -2323,6 +3084,23 @@ impl Inner {
             );
             return;
         }
+        let strict_incapable_follower = st.as_deref() == Some("up") && self.session(sid).is_some_and(|s| {
+            s.member_epoch > 0 && s.members.iter().any(|m| {
+                m.id == mid
+                    && m.role == "follower"
+                    && !m.capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE)
+            })
+        });
+        if strict_incapable_follower {
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("TRANSPORT_STATE"),
+                REASON_UNSUPPORTED,
+                Some(sid),
+            );
+            return;
+        }
         if let Some(m) = self.member_mut(sid, mid) {
             m.dc_state = st.unwrap();
         }
@@ -2335,7 +3113,10 @@ impl Inner {
         let Some(s) = self.session_mut(sid) else {
             return false;
         };
-        let new_plane = if s.paired() && s.members.iter().all(|m| m.dc_state == "up") {
+        let new_plane = if s.paired()
+            && s.relay_epoch.is_some()
+            && s.members.iter().all(|m| m.dc_state == "up")
+        {
             "webrtc-dc"
         } else {
             "server-ws"
@@ -2375,8 +3156,8 @@ impl Inner {
 
     // ── sequenced ops (S05): validate -> apply -> commit ────────────
 
-    fn dedup_key(req: &Map<String, Value>, role: &str) -> String {
-        format!("{}:{}", role, req["requestId"].as_str().unwrap_or(""))
+    fn dedup_key(req: &Map<String, Value>, member_id: &str) -> String {
+        format!("{}:{}", member_id, req["requestId"].as_str().unwrap_or(""))
     }
 
     fn dedup_store(&mut self, sid: &str, key: &str, frame: Value) {
@@ -2411,8 +3192,9 @@ impl Inner {
         link_id: &str,
         req: &Map<String, Value>,
         sid: &str,
-        role: &str,
+        member_id: &str,
         reason: &'static str,
+        cache_outcome: bool,
     ) {
         let browse_visible = self
             .session(sid)
@@ -2436,7 +3218,9 @@ impl Inner {
             ("sessionId", Value::String(sid.into())),
             ("snapshot", snap),
         ]);
-        self.dedup_store(sid, &Self::dedup_key(req, role), resp.clone());
+        if cache_outcome {
+            self.dedup_store(sid, &Self::dedup_key(req, member_id), resp.clone());
+        }
         self.send_obj(link_id, &resp);
     }
 
@@ -2465,13 +3249,39 @@ impl Inner {
         let mut role = member_role.clone();
         let mut eff_id = mid.to_string();
         let mut eff_trust = sender_trust;
+        let relay_bad = self.session(sid).is_some_and(|s| {
+            let supplied = payload.get("relayEpoch");
+            let supplied_str = supplied.and_then(|v| v.as_str());
+            let malformed = supplied.is_some_and(|v| {
+                v.is_null() || v.as_str().is_none_or(|text| !Self::valid_relay_epoch_shape(text))
+            });
+            if malformed {
+                return true;
+            }
+            if let Some(text) = supplied_str {
+                return s.relay_epoch.as_deref() != Some(text);
+            }
+            // A null relay epoch is the degraded server-ws-only incarnation.
+            // Relayed/origin-tagged input must not become a real operation in
+            // that epoch, even though direct server-WS input remains valid.
+            if s.relay_epoch.is_none()
+                && payload.get("origin").is_some_and(|v| !v.is_null())
+            {
+                return true;
+            }
+            member_role == "leader" && s.member_epoch > 0
+        });
+        if relay_bad {
+            self.reject_snapshot(link_id, req, sid, mid, REASON_BAD_RELAY_EPOCH, false);
+            return;
+        }
         // `origin is not None` — any non-null value is checked; a non-str
         // or non-role value is bad_origin even for a leader (py `in ROLES`).
         let origin = payload.get("origin").filter(|v| !v.is_null());
         if let Some(o) = origin {
             let o = o.as_str();
             if !o.is_some_and(|s| protocol::ROLES.contains(&s)) || member_role != "leader" {
-                self.reject_snapshot(link_id, req, sid, &member_role, state::REASON_BAD_ORIGIN);
+                self.reject_snapshot(link_id, req, sid, mid, state::REASON_BAD_ORIGIN, false);
                 return;
             }
             role = o.unwrap().to_string();
@@ -2504,7 +3314,7 @@ impl Inner {
             }
         };
 
-        let dkey = Self::dedup_key(req, &role);
+        let dkey = Self::dedup_key(req, &eff_id);
         if let Some(cached) = self.session(sid).and_then(|s| s.dedup.get(&dkey)).cloned() {
             self.send_obj(&resp_link, &cached); // identical replay
             return;
@@ -2513,7 +3323,7 @@ impl Inner {
             .session(sid)
             .is_some_and(|s| dedup_has_tombstone(s, &dkey))
         {
-            self.reject_snapshot(&resp_link, req, sid, &role, state::REASON_STALE_REQUEST);
+            self.reject_snapshot(&resp_link, req, sid, &eff_id, state::REASON_STALE_REQUEST, true);
             return;
         }
 
@@ -2529,7 +3339,7 @@ impl Inner {
             self.apply_op(reg, &resp_link, req, sid, mid, &eff_id, &role, &eff_trust)
         })();
         if let Err(r) = result {
-            self.reject_snapshot(&resp_link, req, sid, &role, r.reason);
+            self.reject_snapshot(&resp_link, req, sid, &eff_id, r.reason, true);
         }
     }
 
@@ -2611,7 +3421,7 @@ impl Inner {
                     });
                 }
                 let folder = payload["folder"].as_str().unwrap_or("").to_string();
-                self.begin_load(reg, resp_link, req, sid, role, folder, page, offset, auto);
+                self.begin_load(reg, resp_link, req, sid, role, eff_id, folder, page, offset, auto);
                 Ok(())
             }
             "TURN" | "GOTO" => {
@@ -2626,7 +3436,7 @@ impl Inner {
                         state::apply_goto(s, &payload)?;
                     }
                 }
-                self.commit_op(resp_link, req, sid, role);
+                self.commit_op(resp_link, req, sid, role, eff_id);
                 Ok(())
             }
             "SET_OFFSET" => {
@@ -2637,7 +3447,7 @@ impl Inner {
                 }
                 let offset = payload["offset"].clone(); // int 0|1 or bool
                 if state::py_num_eq(&offset, self.session(sid).map(|s| s.offset).unwrap_or(-1)) {
-                    self.commit_op(resp_link, req, sid, role); // accepted no-op
+                    self.commit_op(resp_link, req, sid, role, eff_id); // accepted no-op
                     return Ok(());
                 }
                 let idx = state::current_index(self.session(sid).unwrap());
@@ -2654,7 +3464,7 @@ impl Inner {
                     .to_string();
                 let page = model::ref_json(&anchor);
                 // raw offset (may be bool — resolve_work rejects it like py)
-                self.begin_load(reg, resp_link, req, sid, role, folder, page, offset, false);
+                self.begin_load(reg, resp_link, req, sid, role, eff_id, folder, page, offset, false);
                 Ok(())
             }
             "SWAP_SIDES" => {
@@ -2662,7 +3472,7 @@ impl Inner {
                     let s = self.session_mut(sid).unwrap();
                     state::apply_swap_sides(s, &payload)?;
                 }
-                self.commit_op(resp_link, req, sid, role);
+                self.commit_op(resp_link, req, sid, role, eff_id);
                 Ok(())
             }
             "READY" => {
@@ -2690,13 +3500,13 @@ impl Inner {
                         ("sessionId", Value::String(sid.into())),
                         ("data", Value::Object(Map::new())),
                     ]);
-                    self.dedup_store(sid, &Self::dedup_key(req, role), resp.clone());
+                    self.dedup_store(sid, &Self::dedup_key(req, eff_id), resp.clone());
                     self.send_obj(resp_link, &resp);
                 } else {
                     if let Some(s) = self.session_mut(sid) {
                         s.ready.insert(eff_id.to_string());
                     }
-                    self.commit_op(resp_link, req, sid, role);
+                    self.commit_op(resp_link, req, sid, role, eff_id);
                 }
                 Ok(())
             }
@@ -2725,7 +3535,7 @@ impl Inner {
                     ("sessionId", Value::String(sid.into())),
                     ("data", Value::Object(Map::new())),
                 ]);
-                self.dedup_store(sid, &Self::dedup_key(req, role), resp.clone());
+                self.dedup_store(sid, &Self::dedup_key(req, eff_id), resp.clone());
                 self.send_obj(resp_link, &resp);
                 Ok(())
             }
@@ -2737,7 +3547,7 @@ impl Inner {
 
     /// Accepted sequenced op: one revision bump, apply-order log, ACK to
     /// the requester, then APPLIED + STATE commit broadcast to both members.
-    fn commit_op(&mut self, resp_link: &str, req: &Map<String, Value>, sid: &str, role: &str) {
+    fn commit_op(&mut self, resp_link: &str, req: &Map<String, Value>, sid: &str, role: &str, member_id: &str) {
         let Some(frame) = self.state_frame_for(sid) else {
             return;
         };
@@ -2759,7 +3569,7 @@ impl Inner {
             ("sessionId", Value::String(sid.into())),
             ("data", Value::Object(Map::new())),
         ]);
-        self.dedup_store(sid, &Self::dedup_key(req, role), resp.clone());
+        self.dedup_store(sid, &Self::dedup_key(req, member_id), resp.clone());
         self.send_obj(resp_link, &resp);
         let applied = protocol::frame(&[
             ("v", Value::from(protocol::PROTOCOL_VERSION)),
@@ -2787,6 +3597,7 @@ impl Inner {
         req: &Map<String, Value>,
         sid: &str,
         role: &str,
+        member_id: &str,
         folder: String,
         page: Value,
         offset: Value,
@@ -2804,6 +3615,7 @@ impl Inner {
                 page,
                 offset: offset.clone(),
                 request_id: req["requestId"].as_str().unwrap_or("").to_string(),
+                member_id: member_id.to_string(),
                 role: role.to_string(),
                 auto,
                 ack_frame: None,
@@ -2811,13 +3623,13 @@ impl Inner {
             s.pending_load = Some(job.clone());
             job
         };
-        self.commit_op(resp_link, req, sid, role);
+        self.commit_op(resp_link, req, sid, role, member_id);
         // The resolver may outlive the trigger ACK's occupancy in the fixed
         // dedup window. Retain the exact accepted outcome on the pending job
         // so the eventual epoch commit can carry it independent of eviction
         // timing. This is not a second response path — it is the same frame
         // commit_op just stored and sent.
-        let dkey = Self::dedup_key(req, role);
+        let dkey = Self::dedup_key(req, member_id);
         if let Some(s) = self.session_mut(sid) {
             if s.pending_load.as_ref().is_some_and(|j| j.seq == job.seq) {
                 let frame = s.dedup.get(&dkey).cloned();
@@ -2937,7 +3749,7 @@ impl Inner {
             // entirely would make its resend execute again. Tombstone those
             // keys instead. Ordinary epoch-gated op entries still reset with
             // the epoch; pre-existing tombstones never do.
-            let carry_key = format!("{}:{}", job.role, job.request_id);
+            let carry_key = format!("{}:{}", job.member_id, job.request_id);
             // The job-retained ACK is authoritative: unlike the fixed dedup
             // window, it cannot be evicted by unrelated traffic while the
             // resolver is in flight. Keep a cache scan only as a defensive
@@ -3129,6 +3941,7 @@ impl Inner {
             ("type", Value::String("STATE".into())),
             ("sessionId", Value::String(s.id.clone())),
             ("revision", Value::from(s.revision)),
+            ("memberEpoch", Value::from(s.member_epoch)),
             ("workEpoch", Value::from(s.work_epoch)),
             ("manifestVersion", Value::from(s.manifest_version)),
             ("phase", Value::String(s.phase.clone())),
@@ -3214,8 +4027,8 @@ impl Inner {
         // (LEAVE/REJECT/expiry/end_all/shutdown) funnels through here.
         self.guest.revoke_session(sid);
         let mut session = self.sessions.remove(pos);
-        if self.by_code.get(&session.code).is_some_and(|v| *v == sid) {
-            self.by_code.remove(&session.code);
+        if self.by_code.get(&session.invitation.code).is_some_and(|v| *v == sid) {
+            self.by_code.remove(&session.invitation.code);
         }
         let frame = protocol::frame(&[
             ("v", Value::from(protocol::PROTOCOL_VERSION)),
@@ -3270,7 +4083,9 @@ impl Inner {
         let GrantStatus::Valid(g) = self.guest.status(token) else {
             return false;
         };
-        if matches!(&self.directory, Some(d) if !d.is_member(&g.owner_email)) {
+        if g.owner_tracked
+            && matches!(&self.directory, Some(d) if !d.is_member(&g.owner_email))
+        {
             self.guest.revoke_owner(&g.owner_email);
             return false;
         }
@@ -3280,6 +4095,7 @@ impl Inner {
     pub fn tick(&mut self) {
         let now = Instant::now();
         let link_ids: Vec<String> = self.links.keys().cloned().collect();
+        let mut revoked_member_links: Vec<String> = Vec::new();
         for lid in link_ids {
             let Some(link) = self.links.get(&lid) else {
                 continue;
@@ -3321,6 +4137,19 @@ impl Inner {
                 self.close_link(&lid, "no_response", WS_CLOSE_POLICY);
                 continue;
             }
+            let (is_guest, test_mode_auth, member_subject) = {
+                let l = self.links.get(&lid).unwrap();
+                (l.is_guest(), l.test_mode_auth, Self::normalized_link_subject(l))
+            };
+            if !is_guest
+                && !test_mode_auth
+                && member_subject.is_some_and(|subject| {
+                    matches!(&self.directory, Some(d) if !d.is_member(&subject))
+                })
+            {
+                revoked_member_links.push(lid.clone());
+                continue;
+            }
             if link.is_guest() && !self.guest_link_valid(&lid) {
                 self.close_link(&lid, "guest_revoked", WS_CLOSE_POLICY);
                 continue;
@@ -3345,7 +4174,13 @@ impl Inner {
             let Some(s) = self.session(&sid) else {
                 continue;
             };
-            if !s.paired() && now >= s.code_expires_at {
+            if s.initiator_directory_member
+                && matches!(&self.directory, Some(d) if !d.is_member(&s.initiator_subject))
+            {
+                self.end_session(&sid, END_OWNER_DISABLED);
+                continue;
+            }
+            if !s.paired() && now >= s.invitation.expires_at {
                 self.end_session(&sid, END_CODE_EXPIRED);
                 continue;
             }
@@ -3356,6 +4191,9 @@ impl Inner {
             }) {
                 self.end_session(&sid, END_RESUME_EXPIRED);
             }
+        }
+        for lid in revoked_member_links {
+            self.close_link(&lid, "member_revoked", WS_CLOSE_POLICY);
         }
     }
 
@@ -3372,7 +4210,7 @@ impl Inner {
         }
         for s in &self.sessions {
             if !s.paired() {
-                dues.push(s.code_expires_at);
+                dues.push(s.invitation.expires_at);
             }
             for m in &s.members {
                 if m.status == "offline" {
@@ -3508,8 +4346,12 @@ mod tests {
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
         inner.member_drive_enabled = false;
-        assert!(inner.server_features().is_empty());
-        assert_eq!(inner.server_features_json(), Value::Array(Vec::new()));
+        assert_eq!(inner.server_features(), vec![CAP_PAIR_LIFECYCLE.to_string()]);
+        assert_eq!(
+            inner.server_features_json(),
+            Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())])
+        );
+        assert!(!inner.server_features().iter().any(|f| f == CAP_MEMBER_DRIVE));
     }
 
     fn feature_payload(caps: &[&str]) -> Value {
@@ -3626,6 +4468,7 @@ mod tests {
             page: json!({"folder": "work", "name": "p001.png"}),
             offset: Value::from(0),
             request_id: "open-cache-hit".into(),
+            member_id: "leader-member".into(),
             role: "leader".into(),
             auto: false,
             ack_frame: None,
@@ -3689,6 +4532,7 @@ mod tests {
             page: json!({"folder": "work", "name": "p001.png"}),
             offset: Value::from(0),
             request_id: "open-cache-recheck".into(),
+            member_id: "leader-member".into(),
             role: "leader".into(),
             auto: false,
             ack_frame: None,
@@ -3812,9 +4656,11 @@ mod tests {
         // leader APPROVEs → paired
         inner.dispatch(&reg, &l1, &req("APPROVE", &sid, Value::Object(Map::new())));
         let _ack = next_json(&mut r1);
-        let st = next_json(&mut r1);
+        let frames1 = std::iter::once(next_json(&mut r1)).chain(std::iter::once(next_json(&mut r1))).collect::<Vec<_>>();
+        let st = frames1.iter().find(|f| f["type"] == "STATE").cloned().unwrap_or_else(|| frames1[0].clone());
         assert_eq!(st["phase"], "selecting");
-        let st2 = next_json(&mut r2);
+        let frames2 = std::iter::once(next_json(&mut r2)).chain(std::iter::once(next_json(&mut r2))).collect::<Vec<_>>();
+        let st2 = frames2.iter().find(|f| f["type"] == "STATE").cloned().unwrap_or_else(|| frames2[0].clone());
         assert_eq!(st2["phase"], "selecting");
 
         // sequenced op on unpaired request while paired is fine — but a
@@ -3966,6 +4812,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_flood_budget_survives_reconnect_for_same_subject() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let user = user_json("guesser@example.com", "Guesser");
+        let (l1, mut r1, mut c1) = mk_link_full(&mut inner, Some(user.clone()), None);
+        let _ = next_json(&mut r1);
+        for _ in 0..=JOIN_FAIL_MAX {
+            inner.dispatch(&reg, &l1, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+            let _ = next_json(&mut r1);
+        }
+        c1.changed().await.unwrap();
+        assert!(!inner.links.get(&l1).is_some_and(|l| l.alive));
+
+        let (l2, mut r2, mut c2) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+        let _ = next_json(&mut r2);
+        c2.changed().await.unwrap();
+        assert_eq!(c2.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
+    }
+
+    #[tokio::test]
+    async fn throttled_subject_cannot_join_with_correct_code_after_reconnect() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (owner_link, mut owner_rx) = mk_link(&mut inner);
+        let _ = next_json(&mut owner_rx);
+        inner.dispatch(&reg, &owner_link, &req_named("CREATE", "", protocol::frame(&[]), "flood-owner-create"));
+        let owner_ack = next_json(&mut owner_rx);
+        let sid = owner_ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let good_code = owner_ack["data"]["code"].as_str().unwrap().to_string();
+        let user = user_json("guesser@example.com", "Guesser");
+        let (bad1, mut br1, _bc1) = mk_link_full(&mut inner, Some(user.clone()), None);
+        let _ = next_json(&mut br1);
+        for _ in 0..=JOIN_FAIL_MAX {
+            inner.dispatch(&reg, &bad1, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+            let _ = next_json(&mut br1);
+        }
+        let (bad2, mut br2, _bc2) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut br2);
+        inner.dispatch(&reg, &bad2, &req("JOIN", "", protocol::frame(&[("code", Value::String(good_code))])));
+        let rej = next_json(&mut br2);
+        assert_eq!(rej["type"], "REJECT");
+        assert!(inner.session(&sid).unwrap().pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn guest_join_failures_do_not_charge_issuer_subject_budget() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let owner = user_json("owner@example.com", "Owner");
+        let (lg, mut rg, _cg) = mk_link_full(&mut inner, Some(owner), Some("foreign".into()));
+        let _ = next_json(&mut rg);
+        inner.dispatch(&reg, &lg, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+        let _ = next_json(&mut rg);
+        assert!(!inner.join_fail_subjects.contains_key("owner@example.com"));
+    }
+
+    #[tokio::test]
     async fn tick_closes_link_when_guest_grant_dies() {
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
@@ -4035,6 +4940,42 @@ mod tests {
             reg.guest().status(&member),
             GrantStatus::Valid(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn tick_closes_member_link_when_subject_is_removed() {
+        let directory = Arc::new(crate::users::UserDirectory::test_with(&[(
+            "leader@example.com",
+            crate::users::Role::Member,
+        )]));
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory),
+        );
+        let mut inner = reg.inner.lock().await;
+        let leader = user_json("leader@example.com", "Leader");
+        let follower = user_json("removed@example.com", "Removed");
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(leader), None);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2, mut c2) = mk_link_full(&mut inner, Some(follower), None);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "revoked-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", join_payload, "revoked-join"));
+        let join = next_json(&mut r2);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "revoked-approve"));
+        inner.tick();
+        c2.changed().await.unwrap();
+        assert_eq!(c2.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
+        assert!(inner.links.get(&l1).is_some_and(|l| l.alive));
     }
 
     #[tokio::test]
@@ -4183,7 +5124,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn match_origin_session_mints_no_guest_token() {
+    async fn match_origin_session_mints_guest_token() {
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
         // Email-bearing user — a Null-user link could never mint a token,
@@ -4196,7 +5137,7 @@ mod tests {
         inner.dispatch(&reg, &l1, &req("MATCH", "", Value::Object(Map::new())));
         let ack = next_json(&mut r1);
         assert_eq!(ack["type"], "ACK");
-        assert!(ack["data"]["guestToken"].is_null());
+        assert!(ack["data"]["guestToken"].is_string());
         assert_eq!(ack["data"]["role"], "leader");
     }
 
@@ -4556,7 +5497,10 @@ mod tests {
         );
         let ack = next_json(&mut r3);
         assert_eq!(ack["type"], "ACK");
-        let state = next_json(&mut r3);
+        let mut state = next_json(&mut r3);
+        if state["type"] == "MEMBER_EPOCH" {
+            state = next_json(&mut r3);
+        }
         assert_eq!(state["type"], "STATE");
         assert!(!inner.session(&sid).unwrap().browse_open);
         assert_eq!(state.get("browse"), Some(&Value::Bool(false)),
@@ -4586,6 +5530,7 @@ mod tests {
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
+        let leader_mid = inner.session(&sid).unwrap().leader().unwrap().id.clone();
 
         let page = protocol::frame(&[
             ("folder", "work".into()),
@@ -4615,11 +5560,11 @@ mod tests {
             let key = format!("leader:{rid}");
             inner.dedup_store(&sid, &key, frame);
         }
-        let trigger_key = "leader:trigger-open";
+        let trigger_key = format!("{}:trigger-open", leader_mid);
         {
             let s = inner.session(&sid).unwrap();
-            assert!(!s.dedup.contains_key(trigger_key));
-            assert!(dedup_has_tombstone(s, trigger_key));
+            assert!(!s.dedup.contains_key(&trigger_key));
+            assert!(dedup_has_tombstone(s, &trigger_key));
         }
 
         inner.finish_load(&sid, &job, Ok(test_manifest()));
@@ -4628,7 +5573,7 @@ mod tests {
             assert_eq!(s.work_epoch, 1);
             let carried = s
                 .dedup
-                .get(trigger_key)
+                .get(&trigger_key)
                 .expect("trigger ACK must carry across the epoch commit");
             assert_eq!(carried["type"], "ACK");
             assert_eq!(carried["requestId"], "trigger-open");
@@ -4749,6 +5694,7 @@ mod tests {
             ("folder", "work".into()),
             ("page", page),
         ]);
+        let leader_mid = inner.session(&sid).unwrap().leader().unwrap().id.clone();
         let open = req_named("OPEN_WORK", &sid, open_payload, "open-1");
         inner.dispatch(&reg, &l1, &open);
         let job1 = inner
@@ -4781,12 +5727,12 @@ mod tests {
             assert_eq!(s.work_epoch, 2);
             let carried = s
                 .dedup
-                .get("leader:flip-1")
+                .get(&format!("{}:flip-1", leader_mid))
                 .expect("SET_OFFSET trigger ACK must carry across its epoch commit");
             assert_eq!(carried["type"], "ACK");
             assert_eq!(carried["request"], "SET_OFFSET");
             assert!(
-                !s.dedup_load_seen.contains("leader:flip-1"),
+                !s.dedup_load_seen.contains(&format!("{}:flip-1", leader_mid)),
                 "an epoch-gated trigger must not consume OPEN_WORK tombstone budget"
             );
         }
@@ -4915,10 +5861,11 @@ mod tests {
         drain_texts(&mut r1);
         drain_texts(&mut r2);
 
-        let load_key = "leader:evicted-load";
+        let leader_mid = inner.session(&sid).unwrap().leader().unwrap().id.clone();
+        let load_key = format!("{}:evicted-load", leader_mid);
         inner.dedup_store(
             &sid,
-            load_key,
+            &load_key,
             sequenced_ack("OPEN_WORK", "evicted-load", &sid),
         );
         // Evict the full load outcome through the real fixed-window path.
@@ -4931,15 +5878,15 @@ mod tests {
         }
         {
             let s = inner.session_mut(&sid).unwrap();
-            assert!(!s.dedup.contains_key(load_key));
-            assert!(s.dedup_load_seen.contains(load_key));
+            assert!(!s.dedup.contains_key(&load_key));
+            assert!(s.dedup_load_seen.contains(&load_key));
             s.dedup_seen.clear();
             s.dedup_seen_order.clear();
             for i in 0..=DEDUP_TOMBSTONE_MAX {
                 dedup_tombstone(s, format!("leader:filler-{i}"), false);
             }
             assert!(
-                dedup_has_tombstone(s, load_key),
+                dedup_has_tombstone(s, &load_key),
                 "ordinary tombstone FIFO overflow must not erase a load key"
             );
             assert!(
@@ -5229,6 +6176,1465 @@ mod tests {
         assert_eq!(rej["reason"], REASON_INTERNAL);
         assert!(inner.sessions.is_empty());
         assert!(inner.by_code.is_empty());
+    }
+
+
+
+
+    #[tokio::test]
+    async fn invitation_expiry_ends_only_unpaired_sessions() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+
+        // Open invitation expiry ends the waiting session.
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "exp-open"));
+        let ack = next_json(&mut r1);
+        let open_sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        inner.session_mut(&open_sid).unwrap().invitation.expires_at = past;
+        inner.tick();
+        assert!(inner.session(&open_sid).is_none());
+
+        // Candidate-pending expiry also ends the session.
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("CREATE", "", protocol::frame(&[]), "exp-pending-create"));
+        let ack = next_json(&mut r2);
+        let pending_sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "exp-pending-join"));
+        assert_eq!(next_json(&mut r3)["type"], "ACK");
+        inner.session_mut(&pending_sid).unwrap().invitation.expires_at = past;
+        inner.tick();
+        assert!(inner.session(&pending_sid).is_none());
+
+        // Once paired, invite expiry is only invitation metadata and does not
+        // kill the established membership.
+        let (l4, mut r4) = mk_link(&mut inner);
+        let _ = next_json(&mut r4);
+        let (l5, mut r5) = mk_link(&mut inner);
+        let _ = next_json(&mut r5);
+        let (paired_sid, _) = paired_session(&mut inner, &reg, &l4, &mut r4, &l5, &mut r5, &[], &[]);
+        inner.session_mut(&paired_sid).unwrap().invitation.expires_at = past;
+        inner.tick();
+        assert!(inner.session(&paired_sid).is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_guest_invite_is_rejected_before_tick() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "expired-guest-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let token = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        inner.session_mut(&sid).unwrap().invitation.expires_at = Instant::now() - Duration::from_secs(1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("guestToken", Value::String(token))]), "expired-guest-join"));
+        let rej = next_json(&mut r2);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_CODE_EXPIRED);
+        assert!(inner.session(&sid).unwrap().pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn entropy_failure_during_rotation_ends_session_fail_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        with_entropy_failure(|| {
+            inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "entropy-kick"));
+        });
+        let end = next_json(&mut r2);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["reason"], END_KICKED);
+        assert!(end.get("scope").is_none_or(|v| v.is_null()), "rotation failure must be session-scoped, not a premature successful member removal: {end:?}");
+        let leader_end = next_json(&mut r1);
+        assert_eq!(leader_end["type"], "END");
+        assert!(inner.session(&sid).is_none(), "rotation mint failure must condemn the session rather than distribute a degraded invite");
+    }
+
+    #[tokio::test]
+    async fn null_relay_epoch_disables_dc_and_rejects_relayed_ops() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "null-relay-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", join_payload, "null-relay-join"));
+        let join = next_json(&mut r2);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        with_entropy_failure(|| {
+            inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "null-relay-approve"));
+        });
+        assert_eq!(next_json(&mut r1)["type"], "ACK");
+        assert!(inner.session(&sid).unwrap().relay_epoch.is_none());
+        for lid in [l1.clone(), l2.clone()] {
+            let rid = if lid == l1 { "null-up-leader" } else { "null-up-follower" };
+            inner.dispatch(&reg, &lid, &req_named("TRANSPORT_STATE", &sid, protocol::frame(&[("state", "up".into())]), rid));
+        }
+        assert!(drain_texts(&mut r1).iter().any(|f| f["type"] == "ACK"));
+        assert!(drain_texts(&mut r2).iter().any(|f| f["type"] == "ACK"));
+        assert_eq!(inner.session(&sid).unwrap().data_plane, "server-ws");
+
+        let payload = protocol::frame(&[
+            ("manifestVersion", Value::from(1)),
+            ("origin", "follower".into()),
+        ]);
+        let mut relayed = req_named("READY", &sid, payload, "null-relay-ready");
+        relayed.insert("workEpoch".into(), Value::from(1));
+        relayed.insert("baseRevision".into(), Value::from(0));
+        inner.dispatch(&reg, &l1, &relayed);
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH), "relay accepted without a relay epoch: {frames:?}");
+    }
+
+    fn user_json(email: &str, name: &str) -> Value {
+        protocol::frame(&[
+            ("email", Value::String(email.into())),
+            ("name", Value::String(name.into())),
+        ])
+    }
+
+    #[tokio::test]
+    async fn lifecycle_reject_rotates_invite_and_session_survives() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "life-create"),
+        );
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let old_code = ack["data"]["code"].as_str().unwrap().to_string();
+        let _ = next_json(&mut r1); // STATE
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(old_code.clone()))]),
+                "life-join",
+            ),
+        );
+        let join_ack = next_json(&mut r2);
+        let candidate = join_ack["data"]["memberId"].as_str().unwrap().to_string();
+        let join_request = next_json(&mut r1);
+        assert_eq!(join_request["type"], "JOIN_REQUEST");
+        let pending_invite = next_json(&mut r1);
+        assert_eq!(pending_invite["type"], "INVITE");
+        assert_eq!(pending_invite["invite"]["state"], "pending");
+        assert!(pending_invite["invite"]["code"].is_null());
+        assert!(pending_invite["invite"]["guestToken"].is_null());
+
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "REJECT",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(candidate.clone()))]),
+                "life-reject",
+            ),
+        );
+        let end = next_json(&mut r2);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["scope"], "member");
+        assert_eq!(end["reason"], END_REJECTED);
+        let ack = next_json(&mut r1);
+        assert_eq!(ack["type"], "ACK");
+        assert_eq!(ack["request"], "REJECT");
+        let cancel = next_json(&mut r1);
+        assert_eq!(cancel["type"], "JOIN_CANCEL");
+        assert_eq!(cancel["reason"], END_REJECTED);
+        let state = next_json(&mut r1);
+        assert_eq!(state["type"], "STATE");
+        assert_eq!(state["phase"], "waiting");
+        let invite = next_json(&mut r1);
+        assert_eq!(invite["type"], "INVITE");
+        assert_eq!(invite["invite"]["state"], "open");
+        assert_eq!(invite["invite"]["inviteEpoch"], 2);
+        let fresh_code = invite["invite"]["code"].as_str().unwrap().to_string();
+        assert_ne!(fresh_code, old_code);
+        assert!(invite["invite"]["guestToken"].is_string());
+        {
+            let s = inner.session(&sid).unwrap();
+            assert!(s.pending.is_none());
+            assert_eq!(s.invitation.state, "open");
+            assert_eq!(s.invitation.generation, 2);
+        }
+
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(fresh_code))]),
+                "life-rejoin",
+            ),
+        );
+        let ack3 = next_json(&mut r3);
+        assert_eq!(ack3["type"], "ACK");
+        assert!(inner.session(&sid).unwrap().pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_kick_fences_epoch_and_rotates_invite() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2, c2) = mk_link_full(&mut inner, Some(Value::Null), None);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let old_relay = inner.session(&sid).unwrap().relay_epoch.clone();
+        let old_code = inner.session(&sid).unwrap().invitation.code.clone();
+
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid2.clone()))]),
+                "life-kick",
+            ),
+        );
+        let end = next_json(&mut r2);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["reason"], END_KICKED);
+        assert_eq!(end["scope"], "member");
+        let ack = next_json(&mut r1);
+        assert_eq!(ack["type"], "ACK");
+        assert_eq!(ack["request"], "KICK");
+        let epoch_frame = next_json(&mut r1);
+        assert_eq!(epoch_frame["type"], "MEMBER_EPOCH");
+        assert_eq!(epoch_frame["memberEpoch"], 1);
+        assert!(epoch_frame["relayEpoch"].is_string());
+        let state = next_json(&mut r1);
+        assert_eq!(state["type"], "STATE");
+        assert_eq!(state["memberEpoch"], 1);
+        assert_eq!(state["phase"], "waiting");
+        let invite = next_json(&mut r1);
+        assert_eq!(invite["type"], "INVITE");
+        assert_ne!(invite["invite"]["code"].as_str().unwrap(), old_code);
+        {
+            let s = inner.session(&sid).unwrap();
+            assert_eq!(s.members.len(), 1);
+            assert_eq!(s.member_epoch, 1);
+            assert_ne!(s.relay_epoch, old_relay);
+        }
+        assert!(c2.borrow().is_none(), "ordered close is queued, not the bypassing watch close");
+    }
+
+    #[tokio::test]
+    async fn strict_epoch_requires_relay_epoch_on_leader_link() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid2))]),
+                "strict-kick",
+            ),
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let relay = inner.session(&sid).unwrap().relay_epoch.clone().unwrap();
+        assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
+
+        let payload = protocol::frame(&[]);
+        inner.dispatch(&reg, &l1, &req_named("READY", &sid, payload.clone(), "strict-missing"));
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH));
+
+        let mut with_epoch = payload.as_object().unwrap().clone();
+        with_epoch.insert("relayEpoch".into(), Value::String(relay));
+        inner.dispatch(&reg, &l1, &req_named("READY", &sid, Value::Object(with_epoch), "strict-present"));
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "REJECT"));
+        assert!(!frames.iter().any(|f| f["reason"] == REASON_BAD_RELAY_EPOCH));
+    }
+
+    #[tokio::test]
+    async fn foreign_member_guest_kick_exclusion_blocks_fresh_invite_rejoin() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1, _c1) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice")),
+            None,
+        );
+        let _ = next_json(&mut r1);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "fx-create"),
+        );
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        let (l2, mut r2, _c2) = mk_link_full(
+            &mut inner,
+            Some(user_json("bob@example.com", "Bob")),
+            None,
+        );
+        let _ = next_json(&mut r2);
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "fx-join",
+            ),
+        );
+        let join_ack = next_json(&mut r2);
+        assert_eq!(join_ack["data"]["trust"], TRUST_GUEST);
+        let bob_member = join_ack["data"]["memberId"].as_str().unwrap().to_string();
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(bob_member.clone()))]),
+                "fx-approve",
+            ),
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(bob_member))]),
+                "fx-kick",
+            ),
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let fresh_code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3, _c3) = mk_link_full(
+            &mut inner,
+            Some(user_json("bob@example.com", "Bob")),
+            None,
+        );
+        let _ = next_json(&mut r3);
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(fresh_code))]),
+                "fx-rejoin",
+            ),
+        );
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_REMOVED);
+    }
+
+
+
+    fn commit_test_work(inner: &mut Inner, reg: &Arc<Registry>, leader_link: &str, sid: &str, rid: &str) {
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let open = protocol::frame(&[("folder", "work".into()), ("page", page)]);
+        inner.dispatch(reg, leader_link, &req_named("OPEN_WORK", sid, open, rid));
+        let job = inner.session(sid).unwrap().pending_load.clone().unwrap();
+        inner.finish_load(sid, &job, Ok(test_manifest()));
+    }
+
+
+
+    #[tokio::test]
+    async fn authenticated_member_without_usable_subject_fails_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let no_email = protocol::frame(&[("name", "No Email".into())]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(no_email.clone()), None);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "no-subject-create"));
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_FORBIDDEN);
+        assert!(inner.sessions.is_empty());
+
+        // The same failure applies to follower admission: an authenticated
+        // member must not collapse into the synthetic unknown subject.
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("CREATE", "", protocol::frame(&[]), "host-create"));
+        let ack = next_json(&mut r2);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let (l3, mut r3, _c3) = mk_link_full(&mut inner, Some(no_email), None);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "no-subject-join"));
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_FORBIDDEN);
+        assert!(inner.session(&sid).unwrap().pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn reject_excludes_foreign_subject_but_friendly_leave_does_not() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1, _c1) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice")),
+            None,
+        );
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "excl-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+
+        // REJECT of an authenticated foreign candidate excludes that subject
+        // even when the leader distributes a fresh invite.
+        let (l2, mut r2, _c2) = mk_link_full(
+            &mut inner,
+            Some(user_json("BoB@example.com", "Bob")),
+            None,
+        );
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "excl-join"));
+        let join = next_json(&mut r2);
+        let bob_pending = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("REJECT", &sid, protocol::frame(&[("memberId", Value::String(bob_pending))]), "excl-reject"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let fresh = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3, _c3) = mk_link_full(
+            &mut inner,
+            Some(user_json("bob@example.com", "Bob")),
+            None,
+        );
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(fresh))]), "excl-rejoin"));
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_REMOVED);
+
+        // Friendly LEAVE is deliberately not an exclusion: the same foreign
+        // subject may use the next fresh invite.
+        let (l4, mut r4, _c4) = mk_link_full(
+            &mut inner,
+            Some(user_json("carol@example.com", "Carol")),
+            None,
+        );
+        let _ = next_json(&mut r4);
+        let fresh2 = inner.session(&sid).unwrap().invitation.code.clone();
+        inner.dispatch(&reg, &l4, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(fresh2))]), "friendly-join"));
+        let join = next_json(&mut r4);
+        let carol = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(carol))]), "friendly-approve"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r4);
+        inner.dispatch(&reg, &l4, &req_named("LEAVE", &sid, protocol::frame(&[]), "friendly-leave"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r4);
+        let fresh3 = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l5, mut r5, _c5) = mk_link_full(
+            &mut inner,
+            Some(user_json("carol@example.com", "Carol")),
+            None,
+        );
+        let _ = next_json(&mut r5);
+        inner.dispatch(&reg, &l5, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(fresh3))]), "friendly-rejoin"));
+        assert_eq!(next_json(&mut r5)["type"], "ACK");
+    }
+
+    #[tokio::test]
+    async fn offline_rotation_does_not_consume_match_window_and_resume_refreshes_anchor() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1, _c1) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice")),
+            None,
+        );
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "anchor-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+
+        // Same-account second device joins through MATCH and is approved.
+        let (l2, mut r2, _c2) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice iPad")),
+            None,
+        );
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "anchor-join"));
+        let join = next_json(&mut r2);
+        assert_eq!(join["data"]["role"], "follower");
+        let follower = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(follower))]), "anchor-approve"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+
+        // The follower leaves while the leader is offline: rotation happens,
+        // but must not start/consume the MATCH offer window.
+        let (leader_id, leader_token) = {
+            let s = inner.session(&sid).unwrap();
+            let leader = s.leader().unwrap();
+            (leader.id.clone(), leader.resume_token.clone())
+        };
+        inner.detach_link(&l1);
+        inner.dispatch(&reg, &l2, &req_named("LEAVE", &sid, protocol::frame(&[]), "anchor-leave"));
+        drain_texts(&mut r2);
+        {
+            let s = inner.session(&sid).unwrap();
+            assert_eq!(s.invitation.state, "open");
+            assert_eq!(s.invitation.generation, 2);
+            assert!(s.invitation.offer_started_at.is_none());
+        }
+
+        let (l3, mut r3, _c3) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice")),
+            None,
+        );
+        let _ = next_json(&mut r3);
+        let before_version = inner.session(&sid).unwrap().invitation.state_version;
+        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader_id, &leader_token, &[CAP_PAIR_LIFECYCLE], "anchor-resume");
+        assert_eq!(next_json(&mut r3)["type"], "ACK");
+        let s = inner.session(&sid).unwrap();
+        assert!(s.invitation.offer_started_at.is_some());
+        assert_eq!(s.invitation.state_version, before_version + 1);
+    }
+
+    #[tokio::test]
+    async fn strict_epoch_fences_stale_relayed_ready_but_accepts_current_generation() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, old_mid) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        commit_test_work(&mut inner, &reg, &l1, &sid, "strict-open");
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let old_relay = inner.session(&sid).unwrap().relay_epoch.clone().unwrap();
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "strict-relay-kick"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let fresh_code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(fresh_code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", join_payload, "strict-rejoin"));
+        let join_ack = next_json(&mut r3);
+        let new_mid = join_ack["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(new_mid.clone()))]), "strict-reapprove"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r3);
+        let (revision, current_relay) = {
+            let s = inner.session(&sid).unwrap();
+            (s.revision, s.relay_epoch.clone().unwrap())
+        };
+        assert_ne!(old_relay, current_relay);
+
+        // A frame captured from the removed follower's generation cannot be
+        // replayed through the leader and credited to the replacement.
+        let stale_payload = protocol::frame(&[
+            ("manifestVersion", Value::from(1)),
+            ("origin", "follower".into()),
+            ("relayEpoch", Value::String(old_relay)),
+        ]);
+        let mut stale = req_named("READY", &sid, stale_payload, "stale-relay-ready");
+        stale.insert("workEpoch".into(), Value::from(1));
+        stale.insert("baseRevision".into(), Value::from(revision));
+        inner.dispatch(&reg, &l1, &stale);
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH));
+        assert!(!inner.session(&sid).unwrap().ready.contains(&new_mid));
+        assert!(!inner.session(&sid).unwrap().dedup.keys().any(|k| k.ends_with(":stale-relay-ready")), "transport-authentication failure must not consume replay budget");
+
+        // Direct follower server-WS fallback may omit relayEpoch even in a
+        // strict epoch; its member binding is the authentication boundary.
+        let direct_payload = protocol::frame(&[("manifestVersion", Value::from(1))]);
+        let mut direct = req_named("READY", &sid, direct_payload, "direct-ready");
+        direct.insert("workEpoch".into(), Value::from(1));
+        direct.insert("baseRevision".into(), Value::from(revision));
+        inner.dispatch(&reg, &l3, &direct);
+        let frames = drain_texts(&mut r3);
+        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["request"] == "READY"), "direct fallback rejected: {frames:?}");
+        assert!(inner.session(&sid).unwrap().ready.contains(&new_mid));
+
+        // The current-generation relayEpoch is forwarded byte-for-byte by the
+        // leader and is accepted for the replacement follower.
+        let relay_payload = protocol::frame(&[
+            ("manifestVersion", Value::from(1)),
+            ("origin", "follower".into()),
+            ("relayEpoch", Value::String(current_relay)),
+        ]);
+        let mut relayed = req_named("READY", &sid, relay_payload, "current-relay-ready");
+        relayed.insert("workEpoch".into(), Value::from(1));
+        relayed.insert("baseRevision".into(), Value::from(revision));
+        inner.dispatch(&reg, &l1, &relayed);
+        let frames = drain_texts(&mut r3);
+        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["request"] == "READY"), "current relay rejected: {frames:?}");
+    }
+
+    #[tokio::test]
+    async fn strict_epoch_incapable_follower_cannot_upgrade_to_webrtc_dc() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, old_mid) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "incap-kick"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "incap-join"));
+        let join = next_json(&mut r3);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "incap-approve"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("TRANSPORT_STATE", &sid, protocol::frame(&[("state", "up".into())]), "incap-dc-up"));
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert_eq!(inner.session(&sid).unwrap().data_plane, "server-ws");
+    }
+
+
+    #[tokio::test]
+    async fn replacement_receives_manifest_before_first_paired_state() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, old_mid) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        commit_test_work(&mut inner, &reg, &l1, &sid, "late-open");
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "late-kick"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "late-join"));
+        let join = next_json(&mut r3);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "late-approve"));
+
+        let mut sequence = Vec::new();
+        while let Ok(item) = r3.try_recv() {
+            match item {
+                OutItem::Text(text) => {
+                    let f: Value = serde_json::from_str(&text).unwrap();
+                    sequence.push(f["type"].as_str().unwrap_or("?").to_string());
+                }
+                OutItem::Bulk => sequence.push("BULK".to_string()),
+                OutItem::Close(_, _) => sequence.push("CLOSE".to_string()),
+            }
+        }
+        let bulk_at = sequence.iter().position(|x| x == "BULK").expect("replacement manifest bulk marker");
+        let state_at = sequence.iter().position(|x| x == "STATE").expect("first paired STATE");
+        assert!(bulk_at < state_at, "manifest must precede paired STATE: {sequence:?}");
+        let bulk = inner.links.get(&l3).unwrap().bulk.lock().unwrap();
+        let first: Value = serde_json::from_str(bulk.q.front().unwrap()).unwrap();
+        assert_eq!(first["type"], "MANIFEST");
+        assert_eq!(first["workEpoch"], 1);
+        assert_eq!(first["manifestVersion"], 1);
+    }
+
+    #[tokio::test]
+    async fn removal_generation_fences_stale_ui_sync_from_replacement_episode() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, old_mid) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE], &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        { let s = inner.session_mut(&sid).unwrap(); s.browse_open = true; s.browse_generation = 1; }
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "ui-kick"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        assert_eq!(inner.session(&sid).unwrap().browse_generation, 2);
+        assert!(!inner.session(&sid).unwrap().browse_open);
+
+        let code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l3, &req_named("JOIN", "", join_payload, "ui-rejoin"));
+        let join = next_json(&mut r3);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "ui-approve"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r3);
+
+        // A frame honestly tagged with the pre-removal generation is dropped
+        // instead of crossing into the replacement episode.
+        inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
+            ("view", "browse".into()),
+            ("browseGeneration", Value::from(1)),
+            ("top", Value::from(0)),
+            ("viewH", Value::from(600)),
+        ]), "ui-stale"));
+        assert!(drain_texts(&mut r3).is_empty());
+
+        // The current generation still relays normally.
+        inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
+            ("view", "browse".into()),
+            ("browseGeneration", Value::from(2)),
+            ("top", Value::from(0)),
+            ("viewH", Value::from(600)),
+        ]), "ui-current"));
+        let frames = drain_texts(&mut r3);
+        assert!(frames.iter().any(|f| f["type"] == "UI_SYNC" && f["payload"]["browseGeneration"] == 2));
+    }
+
+    #[tokio::test]
+    async fn foreign_member_guest_can_resume_with_member_credential() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1, _c1) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice")),
+            None,
+        );
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "fm-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        let (l2, mut r2, _c2) = mk_link_full(
+            &mut inner,
+            Some(user_json("bob@example.com", "Bob")),
+            None,
+        );
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "fm-join"));
+        let join = next_json(&mut r2);
+        assert_eq!(join["data"]["trust"], TRUST_GUEST);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        let token = join["data"]["resumeToken"].as_str().unwrap().to_string();
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid.clone()))]), "fm-approve"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.detach_link(&l2);
+        let (l3, mut r3, _c3) = mk_link_full(
+            &mut inner,
+            Some(user_json("bob@example.com", "Bob")),
+            None,
+        );
+        let _ = next_json(&mut r3);
+        resume_leader_once(&mut inner, &reg, &l3, &sid, &mid, &token, &[CAP_PAIR_LIFECYCLE], "fm-resume");
+        assert_eq!(next_json(&mut r3)["type"], "ACK");
+    }
+
+    #[tokio::test]
+    async fn guest_bearer_resume_requires_same_live_grant() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "gb-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let grant = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        let (l2, mut r2, _c2) = mk_link_full(&mut inner, None, Some(grant.clone()));
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("guestToken", Value::String(grant.clone()))]), "gb-join"));
+        let join = next_json(&mut r2);
+        assert_eq!(join["data"]["trust"], TRUST_GUEST);
+        let mid = join["data"]["memberId"].as_str().unwrap().to_string();
+        let resume = join["data"]["resumeToken"].as_str().unwrap().to_string();
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid.clone()))]), "gb-approve"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.detach_link(&l2);
+
+        // Same still-live bearer can resume the guest member.
+        let (l3, mut r3, _c3) = mk_link_full(&mut inner, None, Some(grant.clone()));
+        let _ = next_json(&mut r3);
+        resume_leader_once(&mut inner, &reg, &l3, &sid, &mid, &resume, &[], "gb-resume-same");
+        assert_eq!(next_json(&mut r3)["type"], "ACK");
+        inner.detach_link(&l3);
+
+        // A different live bearer, even though it is also guest-class, cannot
+        // impersonate the admission credential.
+        let (lx, mut rx) = mk_link(&mut inner);
+        let _ = next_json(&mut rx);
+        inner.dispatch(&reg, &lx, &req_named("CREATE", "", protocol::frame(&[]), "other-create"));
+        let other_ack = next_json(&mut rx);
+        let other_grant = other_ack["data"]["guestToken"].as_str().unwrap().to_string();
+        let (l4, mut r4, _c4) = mk_link_full(&mut inner, None, Some(other_grant));
+        let _ = next_json(&mut r4);
+        resume_leader_once(&mut inner, &reg, &l4, &sid, &mid, &resume, &[], "gb-resume-foreign");
+        let rej = next_json(&mut r4);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_TRUST_MISMATCH);
+
+        // Once the admission grant is dead, the same bearer string is stale
+        // and cannot resume either.
+        inner.guest.revoke_token(&grant);
+        let (l5, mut r5, _c5) = mk_link_full(&mut inner, None, Some(grant));
+        let _ = next_json(&mut r5);
+        resume_leader_once(&mut inner, &reg, &l5, &sid, &mid, &resume, &[], "gb-resume-stale");
+        let rej = next_json(&mut r5);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_TRUST_MISMATCH);
+    }
+
+    #[tokio::test]
+    async fn match_candidates_are_same_account_only() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1, _c1) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice")),
+            None,
+        );
+        let _ = next_json(&mut r1);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "match-create"),
+        );
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+
+        let (l2, mut r2, _c2) = mk_link_full(
+            &mut inner,
+            Some(user_json("bob@example.com", "Bob")),
+            None,
+        );
+        let _ = next_json(&mut r2);
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "match-foreign"),
+        );
+        let foreign_ack = next_json(&mut r2);
+        assert_eq!(foreign_ack["data"]["role"], "leader");
+        assert_ne!(foreign_ack["data"]["sessionId"], sid);
+        assert!(inner.session(&sid).unwrap().pending.is_none());
+
+        let (l3, mut r3, _c3) = mk_link_full(
+            &mut inner,
+            Some(user_json("alice@example.com", "Alice iPad")),
+            None,
+        );
+        let _ = next_json(&mut r3);
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "match-same"),
+        );
+        let same_ack = next_json(&mut r3);
+        assert_eq!(same_ack["data"]["role"], "follower");
+        assert_eq!(same_ack["data"]["sessionId"], sid);
+        assert!(inner.session(&sid).unwrap().pending.is_some());
+    }
+
+
+    #[tokio::test]
+    async fn lifecycle_follower_leave_rotates_and_leader_leave_still_ends() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, _mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("LEAVE", &sid, protocol::frame(&[]), "life-leave"));
+        let end = next_json(&mut r2);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["reason"], END_LEFT);
+        assert_eq!(end["scope"], "member");
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "MEMBER_EPOCH" && f["memberEpoch"] == 1));
+        assert!(frames.iter().any(|f| f["type"] == "INVITE" && f["invite"]["state"] == "open"));
+        assert_eq!(inner.session(&sid).unwrap().members.len(), 1);
+        assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
+
+        inner.dispatch(&reg, &l1, &req_named("LEAVE", &sid, protocol::frame(&[]), "leader-leave"));
+        let end = next_json(&mut r1);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["reason"], END_LEFT);
+        assert!(inner.session(&sid).is_none());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_pending_detach_rotates_invite() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "pd-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "pd-join"));
+        let _ = next_json(&mut r2);
+        drain_texts(&mut r1);
+        inner.detach_link(&l2);
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "JOIN_CANCEL" && f["reason"] == END_LEFT));
+        assert!(frames.iter().any(|f| f["type"] == "INVITE" && f["invite"]["inviteEpoch"] == 2));
+        let s = inner.session(&sid).unwrap();
+        assert!(s.pending.is_none());
+        assert_eq!(s.invitation.state, "open");
+        assert_eq!(s.invitation.generation, 2);
+    }
+
+    #[tokio::test]
+    async fn approved_removal_invalidates_uncommitted_load() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let open = protocol::frame(&[("folder", "work".into()), ("page", page)]);
+        inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, open, "cancel-open"));
+        let job = inner.session(&sid).unwrap().pending_load.clone().unwrap();
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "cancel-kick"));
+        assert!(inner.session(&sid).unwrap().pending_load.is_none());
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "ERROR" && f["code"] == "load_cancelled" && f["requestId"] == "cancel-open"));
+        inner.finish_load(&sid, &job, Ok(test_manifest()));
+        assert_eq!(inner.session(&sid).unwrap().work_epoch, 0);
+        assert!(inner.session(&sid).unwrap().manifest.is_none());
+    }
+
+
+    #[tokio::test]
+    async fn ready_survives_inviting_gap_and_repairs_on_repair() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let open = protocol::frame(&[("folder", "work".into()), ("page", page)]);
+        inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, open, "ready-open"));
+        let job = inner.session(&sid).unwrap().pending_load.clone().unwrap();
+        inner.finish_load(&sid, &job, Ok(test_manifest()));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "ready-kick"));
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        let (revision, relay) = {
+            let s = inner.session(&sid).unwrap();
+            (s.revision, s.relay_epoch.clone().unwrap())
+        };
+        let payload = protocol::frame(&[
+            ("manifestVersion", Value::from(1)),
+            ("relayEpoch", Value::String(relay)),
+        ]);
+        let mut ready = req_named("READY", &sid, payload, "ready-gap");
+        ready.insert("workEpoch".into(), Value::from(1));
+        ready.insert("baseRevision".into(), Value::from(revision));
+        inner.dispatch(&reg, &l1, &ready);
+        let frames = drain_texts(&mut r1);
+        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["request"] == "READY"), "READY must be accepted while inviting: {frames:?}");
+        let leader_mid = inner.session(&sid).unwrap().leader().unwrap().id.clone();
+        assert!(inner.session(&sid).unwrap().ready.contains(&leader_mid));
+    }
+
+    #[tokio::test]
+    async fn resume_returns_open_invite_and_reemits_pending_join_request() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "rs-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let leader_id = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let invite_code = ack["data"]["code"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.detach_link(&l1);
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "RESUME",
+                &sid,
+                protocol::frame(&[
+                    ("memberId", Value::String(leader_id.clone())),
+                    ("resumeToken", Value::String(token.clone())),
+                    ("features", Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())])),
+                ]),
+                "rs-resume-open",
+            ),
+        );
+        let ack = next_json(&mut r3);
+        assert_eq!(ack["type"], "ACK");
+        assert_eq!(ack["data"]["invite"]["state"], "open");
+        assert_eq!(ack["data"]["invite"]["code"], invite_code);
+        assert!(ack["data"]["invite"]["guestToken"].is_string());
+        drain_texts(&mut r3);
+
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(invite_code))]), "rs-join"));
+        let join_ack = next_json(&mut r2);
+        let candidate = join_ack["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r3);
+        inner.detach_link(&l3);
+        let (l4, mut r4) = mk_link(&mut inner);
+        let _ = next_json(&mut r4);
+        inner.dispatch(
+            &reg,
+            &l4,
+            &req_named(
+                "RESUME",
+                &sid,
+                protocol::frame(&[
+                    ("memberId", Value::String(leader_id)),
+                    ("resumeToken", Value::String(token)),
+                    ("features", Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())])),
+                ]),
+                "rs-resume-pending",
+            ),
+        );
+        let frames = drain_texts(&mut r4);
+        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["data"]["invite"]["state"] == "pending" && f["data"]["invite"]["code"].is_null()));
+        let jr = frames.iter().find(|f| f["type"] == "JOIN_REQUEST").expect("pending JOIN_REQUEST is re-emitted");
+        assert_eq!(jr["memberId"], candidate);
+    }
+
+    #[tokio::test]
+    async fn legacy_kick_is_unsupported() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[], &[],
+        );
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "legacy-kick"));
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert_eq!(inner.session(&sid).unwrap().members.len(), 2);
+    }
+
+
+
+    fn resume_leader_once(
+        inner: &mut Inner,
+        reg: &Arc<Registry>,
+        link_id: &str,
+        sid: &str,
+        member_id: &str,
+        token: &str,
+        features: &[&str],
+        rid: &str,
+    ) {
+        inner.dispatch(
+            reg,
+            link_id,
+            &req_named(
+                "RESUME",
+                sid,
+                protocol::frame(&[
+                    ("memberId", Value::String(member_id.into())),
+                    ("resumeToken", Value::String(token.into())),
+                    ("features", Value::Array(features.iter().map(|f| Value::String((*f).into())).collect())),
+                ]),
+                rid,
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_resume_repairs_lost_open_invite_grant() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "repair-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let mid = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let old_grant = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        inner.guest.revoke_token(&old_grant);
+        inner.detach_link(&l1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        resume_leader_once(&mut inner, &reg, &l2, &sid, &mid, &token, &[CAP_PAIR_LIFECYCLE], "repair-resume");
+        let ack2 = next_json(&mut r2);
+        assert_eq!(ack2["type"], "ACK");
+        assert_eq!(ack2["data"]["invite"]["state"], "open");
+        assert_eq!(ack2["data"]["invite"]["inviteEpoch"], 2);
+        let fresh = ack2["data"]["invite"]["guestToken"].as_str().unwrap().to_string();
+        assert_ne!(fresh, old_grant);
+        assert!(matches!(inner.guest.status(&fresh), GrantStatus::Valid(_)));
+    }
+
+    #[tokio::test]
+    async fn legacy_generation_one_resume_matrix() {
+        // Live generation-1 grant: legacy RESUME remains compatible.
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "legacy-live-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let mid = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        inner.detach_link(&l1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        resume_leader_once(&mut inner, &reg, &l2, &sid, &mid, &token, &[], "legacy-live-resume");
+        assert_eq!(next_json(&mut r2)["type"], "ACK");
+        assert!(inner.session(&sid).is_some());
+
+        // Lost generation-1 grant: legacy cannot repair and fails closed.
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        inner.dispatch(&reg, &l3, &req_named("CREATE", "", protocol::frame(&[]), "legacy-lost-create"));
+        let ack = next_json(&mut r3);
+        let sid2 = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let mid2 = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token2 = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let grant2 = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        inner.guest.revoke_token(&grant2);
+        inner.detach_link(&l3);
+        let (l4, mut r4) = mk_link(&mut inner);
+        let _ = next_json(&mut r4);
+        resume_leader_once(&mut inner, &reg, &l4, &sid2, &mid2, &token2, &[], "legacy-lost-resume");
+        let rej = next_json(&mut r4);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert!(inner.session(&sid2).is_none());
+    }
+
+    #[tokio::test]
+    async fn rotated_lifecycle_dependent_resume_without_capability_fails_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "dep-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let leader = ack["data"]["memberId"].as_str().unwrap().to_string();
+        let token = ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "dep-join"));
+        let join_ack = next_json(&mut r2);
+        let candidate = join_ack["data"]["memberId"].as_str().unwrap().to_string();
+        inner.dispatch(&reg, &l1, &req_named("REJECT", &sid, protocol::frame(&[("memberId", Value::String(candidate))]), "dep-reject"));
+        assert_eq!(inner.session(&sid).unwrap().invitation.generation, 2);
+        inner.detach_link(&l1);
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader, &token, &[], "dep-resume");
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert!(inner.session(&sid).is_none());
+    }
+
+    #[tokio::test]
+    async fn paired_strict_epoch_resume_without_lifecycle_capability_fails_closed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, follower) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        let (leader, token) = {
+            let s = inner.session(&sid).unwrap();
+            let m = s.leader().unwrap();
+            (m.id.clone(), m.resume_token.clone())
+        };
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(follower))]), "strict-cap-kick"));
+        assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
+        let fresh_code = inner.session(&sid).unwrap().invitation.code.clone();
+        let (l4, mut r4) = mk_link(&mut inner);
+        let _ = next_json(&mut r4);
+        let join_payload = protocol::frame(&[
+            ("code", Value::String(fresh_code)),
+            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+        ]);
+        inner.dispatch(&reg, &l4, &req_named("JOIN", "", join_payload, "strict-cap-rejoin"));
+        let replacement = next_json(&mut r4)["data"]["memberId"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(replacement))]), "strict-cap-approve"));
+        assert!(inner.session(&sid).unwrap().paired());
+        inner.detach_link(&l1);
+        let (l3, mut r3) = mk_link(&mut inner);
+        let _ = next_json(&mut r3);
+        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader, &token, &[], "strict-cap-resume");
+        let rej = next_json(&mut r3);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_UNSUPPORTED);
+        assert!(inner.session(&sid).is_none());
+    }
+
+    #[tokio::test]
+    async fn follower_replacement_destroys_removed_member_dedup_namespace() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, mid2) = paired_session(
+            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
+            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+        );
+        {
+            let s = inner.session_mut(&sid).unwrap();
+            s.dedup.insert(format!("{}:collision", mid2), sequenced_ack("READY", "collision", &sid));
+            s.dedup_order.push_back(format!("{}:collision", mid2));
+            s.dedup_seen.insert(format!("{}:collision", mid2));
+            s.dedup_seen_order.push_back(format!("{}:collision", mid2));
+            s.dedup_load_seen.insert(format!("{}:load-collision", mid2));
+        }
+        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2.clone()))]), "dedup-kick"));
+        let s = inner.session(&sid).unwrap();
+        assert!(!s.dedup.keys().any(|k| k.starts_with(&format!("{}:", mid2))));
+        assert!(!dedup_has_tombstone(s, &format!("{}:collision", mid2)));
+        assert!(!dedup_has_tombstone(s, &format!("{}:load-collision", mid2)));
+    }
+
+    #[tokio::test]
+    async fn untracked_test_mode_owner_is_not_reaped_as_disabled() {
+        let directory = Arc::new(crate::users::UserDirectory::test_with(&[(
+            "member@example.com",
+            crate::users::Role::Member,
+        )]));
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory),
+        );
+        let mut inner = reg.inner.lock().await;
+        let user = protocol::frame(&[
+            ("email", "test@example.com".into()),
+            ("name", "Test User".into()),
+        ]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r1);
+        inner.links.get_mut(&l1).unwrap().test_mode_auth = true;
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "dev-create"));
+        let ack = next_json(&mut r1);
+        assert_eq!(ack["type"], "ACK");
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let grant = ack["data"]["guestToken"].as_str().unwrap().to_string();
+        assert!(!inner.session(&sid).unwrap().initiator_directory_member);
+        inner.tick();
+        assert!(inner.session(&sid).is_some(), "unknown dev/test identity must not look like a removed member");
+        assert!(matches!(inner.guest.status(&grant), GrantStatus::Valid(_)));
+    }
+
+
+    #[tokio::test]
+    async fn removed_member_cannot_create_fresh_session_from_live_link() {
+        let directory = Arc::new(crate::users::UserDirectory::empty());
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory),
+        );
+        let mut inner = reg.inner.lock().await;
+        let user = protocol::frame(&[
+            ("email", "removed@example.com".into()),
+            ("name", "Removed".into()),
+        ]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "removed-create"));
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["reason"], REASON_FORBIDDEN);
+        assert!(inner.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tracked_initiator_membership_loss_ends_session() {
+        let directory = Arc::new(crate::users::UserDirectory::test_with(&[(
+            "owner@example.com",
+            crate::users::Role::Member,
+        )]));
+        let reg = Registry::new(
+            Arc::new(IndexState::new()),
+            PathBuf::from("/nonexistent"),
+            Some(directory.clone()),
+        );
+        let mut inner = reg.inner.lock().await;
+        let user = protocol::frame(&[
+            ("email", "owner@example.com".into()),
+            ("name", "Owner".into()),
+        ]);
+        let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "tracked-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        assert!(inner.session(&sid).unwrap().initiator_directory_member);
+        directory.remove_for_test("owner@example.com");
+        inner.tick();
+        assert!(inner.session(&sid).is_none());
     }
 
     #[tokio::test]

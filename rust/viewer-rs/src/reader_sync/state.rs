@@ -137,6 +137,7 @@ pub fn snapshot(
     let mut m = Map::new();
     m.insert("sessionId".into(), Value::String(session.id.clone()));
     m.insert("revision".into(), Value::from(session.revision));
+    m.insert("memberEpoch".into(), Value::from(session.member_epoch));
     m.insert("workEpoch".into(), Value::from(session.work_epoch));
     m.insert(
         "manifestVersion".into(),

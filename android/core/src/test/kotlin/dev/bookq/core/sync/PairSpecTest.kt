@@ -74,11 +74,16 @@ class PairSpecTest {
 
     // MARK: - assertions
 
-    /** Every spec `type` value is a frame this client sends, routes or
-     *  tolerates. */
+    /** Every spec `type` value is a frame this client sends, routes,
+     *  tolerates, or explicitly does not implement yet. */
     @Test fun typesAreKnown() {
         val types = collect()["type"] ?: error("no `type` enum in spec")
-        val unknown = types - known()
+        // Phase 2A additive lifecycle frames are server/protocol contract,
+        // but native lifecycle support is Phase 2C. Unknown inbound frames
+        // are already ignored by dispatchLocked; KICK is never emitted by
+        // this legacy client.
+        val phase2aSpecOnly = setOf("KICK", "INVITE", "MEMBER_EPOCH")
+        val unknown = types - known() - phase2aSpecOnly
         assertTrue("spec types not handled by PairProto: $unknown",
             unknown.isEmpty())
     }

@@ -19,6 +19,9 @@
         "hello": {
           "$ref": "#/components/messages/Hello"
         },
+        "invite": {
+          "$ref": "#/components/messages/Invite"
+        },
         "joinCancel": {
           "$ref": "#/components/messages/JoinCancel"
         },
@@ -27,6 +30,9 @@
         },
         "manifest": {
           "$ref": "#/components/messages/Manifest"
+        },
+        "memberEpoch": {
+          "$ref": "#/components/messages/MemberEpoch"
         },
         "ping": {
           "$ref": "#/components/messages/Ping"
@@ -62,7 +68,7 @@
         "payload": {
           "properties": {
             "data": {
-              "description": "リクエスト種別ごとの結果。CREATE は\n`{sessionId, code, memberId, role, trust, resumeToken,\nexpiresInSec, features, guestToken?}` — `trust` は admission\n時に固定される member|guest、`features` は server-supported\nfeature tokens。`guestToken` は owner email が解決できる\nときのみ発行されるゲストアクセストークン\n（QR の `/#/join/<code>?gt=<token>` リンク /\n`JOIN{guestToken}` / `bookq_guest` cookie の bearer。\nread-only・セッション連動失効）。\n",
+              "description": "リクエスト種別ごとの結果。CREATE は\n`{sessionId, code, memberId, role, trust, resumeToken,\nexpiresInSec, features, serverFeatures, guestToken?, invite?}` — `trust` は admission\n時に固定される member|guest、`serverFeatures` は canonical な\nserver-supported feature tokens（`features` は後方互換 alias）。\n`guestToken` は owner email が解決できる\nときのみ発行されるゲストアクセストークン\n（QR の `/#/join/<code>?gt=<token>` リンク /\n`JOIN{guestToken}` / `bookq_guest` cookie の bearer。\nread-only・セッション連動失効）。leader 向け CREATE/MATCH/RESUME ACK\nの `invite` は現在の invitation object（open では code/guestToken、\nそれ以外では両方 null）。\n",
               "type": "object"
             },
             "request": {
@@ -139,7 +145,19 @@
       "End": {
         "payload": {
           "properties": {
+            "memberId": {
+              "description": "member-scoped END の対象 member id",
+              "type": "string"
+            },
             "reason": {
+              "type": "string"
+            },
+            "scope": {
+              "description": "member は lifecycle-capable session で対象 member のみ終了したことを示す additive field",
+              "enum": [
+                "session",
+                "member"
+              ],
               "type": "string"
             },
             "type": {
@@ -162,7 +180,7 @@
         "payload": {
           "properties": {
             "code": {
-              "description": "session-scoped な load 失敗の理由語彙（manifest error 由来）。\nERROR は requestId を持たない uncorrelated な session event であり、\nframe-level の validation 失敗（ERR_*）は REJECT または close で返り、\nERROR frame には乗らない。\n",
+              "description": "session-scoped な load 失敗の理由語彙（manifest error 由来、または lifecycle\nremoval による未 commit load cancellation）。frame-level の validation 失敗\n（ERR_*）は REJECT または close で返り、ERROR frame には乗らない。\n",
               "enum": [
                 "not_found",
                 "empty_work",
@@ -173,11 +191,16 @@
                 "size",
                 "malformed",
                 "timeout",
-                "forbidden"
+                "forbidden",
+                "load_cancelled"
               ],
               "type": "string"
             },
             "message": {
+              "type": "string"
+            },
+            "requestId": {
+              "description": "load_cancelled では cancellation 対象 load request の id。それ以外では省略する。",
               "type": "string"
             },
             "type": {
@@ -201,7 +224,7 @@
         "payload": {
           "properties": {
             "features": {
-              "description": "server-supported feature tokens（現行 member-drive-v1）",
+              "description": "server-supported feature tokens（現行 pair-lifecycle-v1, member-drive-v1、後方互換 alias）",
               "items": {
                 "type": "string"
               },
@@ -210,6 +233,13 @@
             "link": {
               "description": "link id",
               "type": "string"
+            },
+            "serverFeatures": {
+              "description": "canonical server-supported feature tokens（内容は features と同一）",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "type": {
               "const": "HELLO",
@@ -229,9 +259,47 @@
         },
         "title": "接続直後の greeting"
       },
+      "Invite": {
+        "payload": {
+          "properties": {
+            "invite": {
+              "$ref": "#/components/schemas/Invitation"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "INVITE",
+              "type": "string"
+            },
+            "v": {
+              "const": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "v",
+            "type",
+            "sessionId",
+            "invite"
+          ],
+          "type": "object"
+        },
+        "title": "leader 向け invitation rotation 通知"
+      },
       "JoinCancel": {
         "payload": {
           "properties": {
+            "memberId": {
+              "type": "string"
+            },
+            "reason": {
+              "description": "pending candidate が消えた理由。省略は legacy/transport detach",
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
             "type": {
               "const": "JOIN_CANCEL",
               "type": "string"
@@ -252,6 +320,23 @@
         "payload": {
           "properties": {
             "link": {
+              "description": "legacy pre-memberId field",
+              "type": "string"
+            },
+            "memberId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "trust": {
+              "enum": [
+                "member",
+                "guest"
+              ],
               "type": "string"
             },
             "type": {
@@ -328,6 +413,42 @@
           "type": "object"
         },
         "title": "セッションマニフェスト（chunked 転送可）"
+      },
+      "MemberEpoch": {
+        "payload": {
+          "properties": {
+            "memberEpoch": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relayEpoch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "MEMBER_EPOCH",
+              "type": "string"
+            },
+            "v": {
+              "const": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "v",
+            "type",
+            "sessionId",
+            "memberEpoch",
+            "relayEpoch"
+          ],
+          "type": "object"
+        },
+        "title": "member/relay epoch fence 通知"
       },
       "Ping": {
         "payload": {
@@ -529,6 +650,56 @@
           "array",
           "null"
         ]
+      },
+      "Invitation": {
+        "properties": {
+          "code": {
+            "description": "open のとき 6桁 code、それ以外 null",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expiresInSec": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "guestToken": {
+            "description": "open のとき live grant bearer、それ以外 null",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inviteEpoch": {
+            "description": "invitation secret generation",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "inviteVersion": {
+            "description": "session 内で generation をまたいで単調増加する distributed state version",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "open",
+              "pending",
+              "closed",
+              "none"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "inviteEpoch",
+          "inviteVersion",
+          "state",
+          "code",
+          "expiresInSec",
+          "guestToken"
+        ],
+        "type": "object"
       },
       "PageRef": {
         "properties": {
@@ -857,6 +1028,25 @@
             "type": "object"
           },
           {
+            "properties": {
+              "payload": {
+                "properties": {
+                  "memberId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "memberId"
+                ],
+                "type": "object"
+              },
+              "type": {
+                "const": "KICK"
+              }
+            },
+            "type": "object"
+          },
+          {
             "not": {
               "properties": {
                 "type": {
@@ -893,7 +1083,7 @@
             "type": "integer"
           },
           "payload": {
-            "description": "type ごとのペイロード（下記 oneOf 参照）",
+            "description": "type ごとのペイロード（下記 oneOf 参照）。TURN/GOTO/SET_OFFSET/\nSWAP_SIDES/OPEN_WORK/READY/APPLIED では、MEMBER_EPOCH で配布された\n現在の `relayEpoch` を additive field として送る。memberEpoch>0 の\nlifecycle-capable session では missing/stale relayEpoch は fail-closed\nに reject される。leader は follower から DataChannel 経由で受けた\nbyte値を relay 時に保持する。\n",
             "type": "object"
           },
           "requestId": {
@@ -915,6 +1105,7 @@
               "JOIN",
               "APPROVE",
               "REJECT",
+              "KICK",
               "RESUME",
               "LEAVE",
               "MATCH",
@@ -987,6 +1178,11 @@
             "type": "string"
           },
           "manifestVersion": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memberEpoch": {
+            "description": "approved-follower removal generation。0 は初期 member set",
             "minimum": 0,
             "type": "integer"
           },
@@ -1165,6 +1361,12 @@
         },
         {
           "$ref": "#/channels/readerSync/messages/joinCancel"
+        },
+        {
+          "$ref": "#/channels/readerSync/messages/invite"
+        },
+        {
+          "$ref": "#/channels/readerSync/messages/memberEpoch"
         },
         {
           "$ref": "#/channels/readerSync/messages/error"

@@ -640,9 +640,9 @@ def test_guest_qr_url_pairs_and_turns(browser, guest_server):
 
 
 def test_guest_invite_button_qr_pairs(browser, guest_server):
-    """The REAL invite path: member taps 🔗 → 「ゲストを招待」 — a CREATE
-    (MATCH never mints a guestToken), then the QR's encoded composite URL
-    is what an unlogged-in device opens to pair."""
+    """The REAL invite path: member taps 🔗 → 「ゲストを招待」 — explicit
+    CREATE makes this device the inviting leader, then the QR's encoded
+    composite URL is what an unlogged-in device opens to pair."""
     timeout = 20000
     ctx_l, pl = _authed_page(browser, guest_server, ALICE)
     ctx_g = None
@@ -783,16 +783,23 @@ def test_guest_join_code_forbidden(guest_server):
             g.close()
 
 
-def test_match_session_mints_no_guest_token(guest_server):
-    """MATCH auto-pair never asked for a QR — no bearer grant is minted
-    for an origin='match' session."""
+def test_match_session_mints_live_guest_token(guest_server):
+    """A MATCH create-fallback invitation is logically open, so the v1 wire
+    invariant requires both the manual code and a live guest grant."""
     ws = _ws_user(guest_server, BOB)
     try:
         assert _recv(ws)["type"] == "HELLO"
         ws.send(_req("MATCH", rid="m"))
         data = _expect(ws, "ACK")["data"]
         assert data["role"] == "leader"
-        assert not data.get("guestToken")
+        token = data.get("guestToken")
+        assert token
+        assert re.fullmatch(r"\d{6}", data["code"])
+        assert data["invite"]["state"] == "open"
+        assert data["invite"]["guestToken"] == token
+        redeemed = _redeem(guest_server, token)
+        assert redeemed.status_code == 200, redeemed.text
+        assert _guest_cookie_value(redeemed) == token
         ws.send(_req("LEAVE", sid=data["sessionId"], rid="lv"))
     finally:
         ws.close()

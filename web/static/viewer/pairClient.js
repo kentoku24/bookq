@@ -13,7 +13,7 @@
  * Controller surface (the #83 pairing UI consumes a subset; #84 wires the
  * rest into the viewer):
  *   create() / join(code)          — start a session (leader / follower)
- *   approve() / reject()           — leader answers a pending join
+ *   approve() / reject() / kick()  — leader answers/removes members
  *   resume()                       — reattach with stored member creds
  *   leave()                        — immediate local teardown (+LEAVE if up)
  *   sendIntent(intent)             — navigation-port intents -> wire frames
@@ -50,6 +50,7 @@
    * additive within wire v1; absence on either member means the server and
    * this client must both preserve the legacy leader-only browse model. */
   var CAP_MEMBER_DRIVE = 'member-drive-v1';
+  var CAP_PAIR_LIFECYCLE = 'pair-lifecycle-v1';
   var DEFAULT_PATH = '/ws/reader-sync';
   var STORAGE_KEY = 'bookq.readerSync.v1';
   /* Cross-tab persist record (localStorage): lets a member rejoin after its
@@ -100,7 +101,9 @@
     LEFT: 'left', REJECTED: 'rejected', CODE_EXPIRED: 'code_expired',
     RESUME_EXPIRED: 'resume_expired', SESSION_LOST: 'session_lost',
     RESUME_IN_USE: 'resume_in_use', CREDENTIALS_LOST: 'credentials_lost',
-    INCOMPATIBLE: 'incompatible', ERROR: 'error',
+    INCOMPATIBLE: 'incompatible', KICKED: 'kicked', OWNER_DISABLED: 'owner_disabled',
+    RESET: 'reset', UNSUPPORTED: 'unsupported', DEDUP_EXHAUSTED: 'dedup_exhausted',
+    ERROR: 'error',
   };
 
   // RESUME REJECT reasons: value === terminal endReason, null === keep retrying
@@ -119,6 +122,8 @@
   var END_REASON_MAP = {
     left: 'left', rejected: 'rejected', code_expired: 'code_expired',
     resume_expired: 'resume_expired', shutdown: 'session_lost',
+    kicked: 'kicked', owner_disabled: 'owner_disabled', reset: 'reset',
+    unsupported: 'unsupported', dedup_exhausted: 'dedup_exhausted', internal: 'error',
   };
   var LIFECYCLE_EVENTS = ['hidden', 'visible', 'pagehide', 'pageshow',
                         'online', 'offline'];
@@ -372,6 +377,10 @@
     var _roleIntent = null;          // role shown while an entry op is in flight
     var _code = null;
     var _guestToken = null;          // CREATE ACK's guest-access token (leader only)
+    var _invite = null;              // latest authoritative invitation object
+    var _memberEpoch = 0;            // approved-follower removal generation
+    var _relayEpoch = null;          // current relay fence from MEMBER_EPOCH
+    var _memberEpochSeen = false;    // lifecycle server distributed MEMBER_EPOCH
     var _pendingMember = null;       // {memberId,name} awaiting leader approval
     var _approvedMemberId = null;    // memberId an APPROVE was already sent for
     var _link = null;                // {t, open, gone, gen}
@@ -535,7 +544,10 @@
         sessionId: _member ? _member.sessionId : null,
         code: _code,
         guestToken: _guestToken,
+        invite: _invite,
+        memberEpoch: _memberEpoch,
         joinRequest: !!_pendingMember,
+        joinRequestMemberId: _pendingMember ? _pendingMember.memberId : null,
         side: _side(),
         transport: _effPlane(),
         phase: _lastState ? _lastState.phase : null,
@@ -1015,6 +1027,13 @@
         type: type,
         payload: payload || {},
       };
+      if (_relayEpoch && f.payload && typeof f.payload === 'object' &&
+          _RELAYABLE[type] === 1) {
+        var stamped = {};
+        for (var pk in f.payload) stamped[pk] = f.payload[pk];
+        stamped.relayEpoch = _relayEpoch;
+        f.payload = stamped;
+      }
       if (over) for (var k in over) f[k] = over[k];
       return f;
     }
@@ -1186,6 +1205,10 @@
       if (!keepRole) _roleIntent = null;
       _code = null;
       _guestToken = null;
+      _invite = null;
+      _memberEpoch = 0;
+      _relayEpoch = null;
+      _memberEpochSeen = false;
       _pendingMember = null;
       _approvedMemberId = null;
     }
@@ -1343,6 +1366,16 @@
       }
       return _track(_ctlSendTrack('REJECT', {memberId: _pendingMember.memberId}),
                     'REJECT');
+    }
+
+    /* Lifecycle KICK is deliberately separate from reject(): reject answers
+     * the pending candidate, while kick removes an approved follower. The
+     * server authorizes the member id and capability mode. */
+    function kick(memberId) {
+      if (!_member || !_linkOpen() || typeof memberId !== 'string' || !memberId) {
+        return Promise.resolve({kicked: false});
+      }
+      return _track(_ctlSendTrack('KICK', {memberId: memberId}), 'KICK');
     }
 
     /* _ctlSendTrack builds + sends a session-bound control request and
@@ -1625,15 +1658,20 @@
         case 'PONG': return;
         case 'ACK': _onAck(f); return;
         case 'REJECT': _onReject(f); return;
-        case 'JOIN_REQUEST':
+        case 'JOIN_REQUEST': {
+          var duplicatePending = _pendingMember && f.memberId &&
+            _pendingMember.memberId === f.memberId;
           _pendingMember = {memberId: f.memberId, name: f.name};
-          _approvedMemberId = null;
+          if (!duplicatePending) _approvedMemberId = null;
           _notify(); return;
+        }
         case 'JOIN_CANCEL':
           _pendingMember = null;
           _approvedMemberId = null;
           _notify(); return;
         case 'STATE': _onState(f); return;
+        case 'MEMBER_EPOCH': _onMemberEpoch(f); return;
+        case 'INVITE': _onInvite(f); return;
         case 'MANIFEST': _onManifest(f); return;
         case 'APPLIED':
           if (typeof f.revision === 'number' && f.requestId) {
@@ -1660,6 +1698,70 @@
       }
     }
 
+    function _validInviteShape(inv) {
+      if (!inv || typeof inv !== 'object') return false;
+      if (!Number.isInteger(inv.inviteEpoch) || inv.inviteEpoch < 1 ||
+          !Number.isInteger(inv.inviteVersion) || inv.inviteVersion < 1) {
+        return false;
+      }
+      if (inv.state === 'open') {
+        return typeof inv.code === 'string' && !!inv.code &&
+               typeof inv.guestToken === 'string' && !!inv.guestToken;
+      }
+      if (inv.state === 'pending' || inv.state === 'closed' || inv.state === 'none') {
+        return inv.code === null && inv.guestToken === null;
+      }
+      return false;
+    }
+
+    function _adoptInvite(inv) {
+      if (!_validInviteShape(inv)) return;
+      // inviteVersion is the distributed state fence. inviteEpoch is only
+      // secret generation; a higher generation in an older state version is
+      // still stale and must not rotate the client backwards.
+      if (_invite && typeof _invite.inviteVersion === 'number' &&
+          inv.inviteVersion <= _invite.inviteVersion) {
+        return;
+      }
+      _invite = Object.assign({}, inv);
+      if (inv.state === 'open') {
+        _code = inv.code;
+        _guestToken = inv.guestToken;
+      } else {
+        _code = null;
+        _guestToken = null;
+      }
+      // The tab-scoped credential copy is a second bearer surface. Keep its
+      // flat code/token fields in step with every authoritative transition,
+      // not only admission/resume binding, while retaining resume credentials.
+      if (_member) _store();
+    }
+
+    function _onInvite(f) {
+      if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      _adoptInvite(f.invite);
+      _event('invite', {invite: _invite});
+      _notify();
+    }
+
+    function _onMemberEpoch(f) {
+      if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      _memberEpochSeen = true;
+      var advanced = typeof f.memberEpoch === 'number' && f.memberEpoch > _memberEpoch;
+      if (advanced) _resetPeerTransport();
+      if (typeof f.memberEpoch === 'number' && f.memberEpoch >= _memberEpoch) {
+        _memberEpoch = f.memberEpoch;
+      }
+      if (typeof f.relayEpoch === 'string' && f.relayEpoch) {
+        _relayEpoch = f.relayEpoch;
+      } else if (f.relayEpoch === null) {
+        _relayEpoch = null;
+      }
+      _event('member-epoch', {memberEpoch: _memberEpoch,
+                              relayEpoch: _relayEpoch});
+      _notify();
+    }
+
     function _onHello() {
       _connecting = false;
       if (_entry && !_entry.sent) {
@@ -1682,6 +1784,7 @@
       _roleIntent = _member.role;
       if (d.code) _code = d.code;
       if (d.guestToken) _guestToken = d.guestToken;
+      if (d.invite && typeof d.invite === 'object') _adoptInvite(d.invite);
       _readyFor = null;                              // READY must re-arm
       _store();
       _retry = 0;
@@ -1716,6 +1819,10 @@
         }
         p.res(d);
       } else {
+        if ((p.type === 'APPROVE' || p.type === 'REJECT') && _pendingMember) {
+          _pendingMember = null;
+          _approvedMemberId = null;
+        }
         p.res(f.data || {});
       }
       _notify();
@@ -1813,6 +1920,7 @@
         browseOpener: snap.browseOpener || null,
         browseOpenerRole: snap.browseOpenerRole || null,
         browseGeneration: snap.browseGeneration || 0,
+        memberEpoch: snap.memberEpoch,
         // Protocol contract: a REJECT snapshot is complete STATE-shaped
         // data. If a malformed/older peer omits presence or features, fail
         // closed on the missing capability facts instead of synthesizing
@@ -1848,6 +1956,18 @@
         return;
       }
       if (_member && f.sessionId && f.sessionId !== _member.sessionId) return;
+      if (typeof f.memberEpoch === 'number') {
+        // MEMBER_EPOCH is the ordered unicast fast path, but STATE/reject
+        // snapshots carry the same fence. Adopt it here too: a missed or
+        // reordered epoch notification must not leave a stale peer channel
+        // or trust a relay fence from the removed-member generation.
+        _memberEpochSeen = true;
+        if (f.memberEpoch > _memberEpoch) {
+          _memberEpoch = f.memberEpoch;
+          _relayEpoch = null;
+          _resetPeerTransport();
+        }
+      }
       var newer = f.workEpoch > _seen.epoch ||
         (f.workEpoch === _seen.epoch && f.revision > _seen.rev);
       if (!newer) return;                            // dup / out-of-order
@@ -1988,8 +2108,31 @@
 
     /* ── data-channel upgrade + transport switching ── */
 
+    /* Approved-follower replacement is a new peer, not a resume of the old
+     * one. The server atomically resets the data plane to server-ws; tear
+     * down the old signaling peer/DC locally so the next paired STATE can
+     * establish a fresh channel instead of reusing a frame path to the
+     * removed member. */
+    function _resetPeerTransport() {
+      if (_sig && _sig.pc) { try { _sig.pc.close(); } catch (e) {} }
+      _sig = null;
+      if (_dc.t) {
+        var d = _dc.t;
+        d.onframe = null; d.onclose = null;
+        try { d.close(); } catch (e) {}
+      }
+      _dc = {t: null, up: false};
+      if (_plane !== 'server-ws') _plane = 'server-ws';
+      _syncDataT();
+      _emitPlaneIfChanged();
+    }
+
     function _maybeStartDc() {
       if (!_webrtc || !_member || !_paired() || _sig) return;
+      // In the lifecycle dialect MEMBER_EPOCH is the transport-capability
+      // signal. relayEpoch:null is the degraded server-ws-only incarnation;
+      // legacy servers that never send the frame keep the old DC behavior.
+      if (_memberEpochSeen && !_relayEpoch) return;
       if (!PT || typeof PT.createSignalingPeer !== 'function') return;
       _sig = PT.createSignalingPeer({
         initiator: _member.role === 'leader',
@@ -2215,6 +2358,10 @@
       _roleIntent = null;
       _code = null;
       _guestToken = null;
+      _invite = null;
+      _memberEpoch = 0;
+      _relayEpoch = null;
+      _memberEpochSeen = false;
       _pendingMember = null;
       _clearCreds();
       if (_sig) { _sig = null; }
@@ -2278,6 +2425,7 @@
       match: match,
       approve: approve,
       reject: reject,
+      kick: kick,
       resume: resume,
       leave: leave,
       sendIntent: sendIntent,
@@ -2303,8 +2451,9 @@
   // integer generation tags through to the wire instead of stripping them.
   // member-drive advertised without this property silently drops the
   // client's own frames server-side during explicit open sessions, so the
-  // composition gate requires it. index.html watchdog 必須 marker。
-  globalThis.BOOKQ_PAIR_CLIENT_API = 2;
+  // composition gate requires it. API>=3 also applies MEMBER_EPOCH/INVITE
+  // and stamps relayEpoch. index.html watchdog 必須 marker。
+  globalThis.BOOKQ_PAIR_CLIENT_API = 3;
 
   /* Cheap boot check (pairController): does a dead owner's persisted
    * resume record sit inside the resume window? Same staleness rule as
@@ -2380,6 +2529,7 @@
     STATUS: STATUS,
     END_REASON: END_REASON,
     CAP_MEMBER_DRIVE: CAP_MEMBER_DRIVE,
+    CAP_PAIR_LIFECYCLE: CAP_PAIR_LIFECYCLE,
     createClient: createClient,
     domEventTarget: domEventTarget,
     canonicalJson: canonicalJson,

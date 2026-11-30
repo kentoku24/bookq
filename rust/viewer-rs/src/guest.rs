@@ -21,9 +21,9 @@ use crate::reader_sync::new_token;
 /// long-lived sessions — 8h covers a full day of shared reading.
 pub const GUEST_TTL_SECONDS: u64 = 8 * 3600;
 
-/// Sanity cap on live grants — lazy-purged on every `issue`, oldest
-/// `expires_at` evicted first. 256 concurrent pair sessions is far beyond
-/// realistic use; the cap only stops a leak from growing unboundedly.
+/// Sanity cap on live grants — lazy-purged on every `issue`. 256 concurrent
+/// pair sessions is far beyond realistic use; at the cap new mints fail
+/// closed rather than evicting a live grant beneath another session.
 const MAX_GRANTS: usize = 256;
 
 /// Token shape shared with the clients (`pairClient.joinGuest`,
@@ -40,6 +40,10 @@ pub struct Grant {
     pub owner_email: String,
     pub session_id: String,
     pub expires_at: Instant,
+    /// Whether the owner was a directory member when this grant was minted.
+    /// Test-mode/dev identities may be intentionally outside the directory;
+    /// only tracked owners are subject to membership-loss revocation.
+    pub owner_tracked: bool,
 }
 
 impl Grant {
@@ -76,19 +80,28 @@ impl GuestStore {
     /// bearer token (also the `bookq_guest` cookie value and the
     /// `JOIN{guestToken}` payload). `None` when the entropy source is
     /// unavailable — a grant must never mint from degraded randomness.
+    #[allow(dead_code)] // production minting goes through issue_with_tracking
     pub fn issue(&self, owner_email: &str, session_id: &str, ttl: Duration) -> Option<String> {
+        self.issue_with_tracking(owner_email, session_id, ttl, true)
+    }
+
+    pub fn issue_with_tracking(
+        &self,
+        owner_email: &str,
+        session_id: &str,
+        ttl: Duration,
+        owner_tracked: bool,
+    ) -> Option<String> {
         let token = new_token()?;
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
         g.retain(|_, v| v.expires_at > now);
         if g.len() >= MAX_GRANTS {
-            if let Some(k) = g
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                g.remove(&k);
-            }
+            // Never evict a live grant beneath an otherwise healthy session:
+            // the invitation/member credential owner cannot observe or repair
+            // that loss atomically. At the sanity cap, fail the new mint
+            // closed instead of breaking an unrelated pair.
+            return None;
         }
         g.insert(
             token.clone(),
@@ -96,6 +109,37 @@ impl GuestStore {
                 owner_email: owner_email.to_string(),
                 session_id: session_id.to_string(),
                 expires_at: now + ttl,
+                owner_tracked,
+            },
+        );
+        Some(token)
+    }
+
+    pub fn rotate_session(
+        &self,
+        session_id: &str,
+        owner_email: &str,
+        ttl: Duration,
+        owner_tracked: bool,
+    ) -> Option<String> {
+        let token = new_token()?;
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        g.retain(|_, v| v.session_id != session_id && v.expires_at > now);
+        if g.len() >= MAX_GRANTS {
+            // Never evict a live grant beneath an otherwise healthy session:
+            // the invitation/member credential owner cannot observe or repair
+            // that loss atomically. At the sanity cap, fail the new mint
+            // closed instead of breaking an unrelated pair.
+            return None;
+        }
+        g.insert(
+            token.clone(),
+            Grant {
+                owner_email: owner_email.to_string(),
+                session_id: session_id.to_string(),
+                expires_at: now + ttl,
+                owner_tracked,
             },
         );
         Some(token)
@@ -259,6 +303,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert!(matches!(store.status(&token), GrantStatus::Expired));
         assert!(store.resolve(&token).is_none());
+    }
+
+    #[test]
+    fn grant_cap_fails_new_mint_without_evicting_live_grants() {
+        let store = GuestStore::new();
+        let mut tokens = Vec::new();
+        for i in 0..MAX_GRANTS {
+            tokens.push(store.issue("a@example.com", &format!("s{i}"), Duration::from_secs(60)).unwrap());
+        }
+        assert!(store.issue("b@example.com", "overflow", Duration::from_secs(60)).is_none());
+        assert!(tokens.iter().all(|t| store.resolve(t).is_some()));
     }
 
     #[test]
