@@ -28,7 +28,10 @@ _WS_PATH = "/ws/reader-sync"
 
 CASES_PATH = Path(__file__).resolve().parent.parent / "api" / "reader-sync-cases.json"
 
-_KNOWN_OPS = {"link", "detach", "send", "expect", "drain", "tick"}
+_KNOWN_OPS = {
+    "link", "detach", "send", "expect", "drain", "tick",
+    "advance_time", "entropy_fail", "entropy_reset",
+}
 
 # conftest tree work used for the live OPEN_WORK replay below.
 WORK = "simple_manga"
@@ -95,6 +98,11 @@ def test_cases_file_is_wellformed():
                 assert isinstance(frame.get("requestId"), str)
                 if "type" in frame:
                     assert isinstance(frame["type"], str) and frame["type"]
+            if step["op"] == "advance_time":
+                assert isinstance(step.get("seconds"), (int, float))
+                assert step["seconds"] >= 0
+            if step["op"] == "entropy_fail":
+                assert isinstance(step.get("purpose"), str) and step["purpose"]
     resolver = doc.get("resolver") or {}
     for name, spec in resolver.items():
         assert isinstance(spec["folder"], str) and spec["folder"]
