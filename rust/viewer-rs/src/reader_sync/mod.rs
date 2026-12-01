@@ -631,7 +631,6 @@ pub struct Member {
     pub role: String, // "leader" | "follower"
     pub name: String,
     pub resume_token: String,
-    pub session_id: Option<String>,
     pub link_id: Option<String>,
     pub status: String, // active | suspended | offline | pending
     /// Trust class fixed at admission. Unlike `role` this never changes for
@@ -650,7 +649,6 @@ pub struct Member {
     pub capabilities: Vec<String>,
     pub offline_since: Option<Instant>,
     pub dc_state: String, // up | down
-    pub last_applied: Option<Value>,
     pub ui_sync_window_start: Instant,
     pub ui_sync_count: u32,
 }
@@ -661,7 +659,6 @@ impl Member {
     fn new(
         role: &str,
         name: String,
-        session_id: &str,
         link_id: &str,
         status: &str,
         trust: &str,
@@ -678,7 +675,6 @@ impl Member {
             role: role.to_string(),
             name,
             resume_token: entropy.token(EntropyPurpose::ResumeToken)?,
-            session_id: Some(session_id.to_string()),
             link_id: Some(link_id.to_string()),
             status: status.to_string(),
             trust: trust.to_string(),
@@ -688,7 +684,6 @@ impl Member {
             capabilities,
             offline_since: None,
             dc_state: "down".into(),
-            last_applied: None,
             // py default 0.0 (monotonic epoch): the first UI_SYNC always
             // sees elapsed >= the window and starts a fresh quota window.
             ui_sync_window_start: now
@@ -1486,9 +1481,6 @@ impl Inner {
         if s.pending.as_ref().is_none_or(|p| p.id != member_id) {
             return;
         }
-        if let Some(p) = s.pending.as_mut() {
-            p.session_id = None;
-        }
         s.pending = None;
         if s.invitation.state == "pending" {
             s.invitation.state = "open".into();
@@ -2048,8 +2040,7 @@ impl Inner {
             // session-scoped termination after grant revocation.
             return Some((pending_snapshot, false));
         }
-        let mut pending = self.session_mut(sid)?.pending.take()?;
-        pending.session_id = None;
+        let pending = self.session_mut(sid)?.pending.take()?;
         if exclude {
             if let Some(subject) = &pending.authenticated_subject {
                 let initiator = self.session(sid)?.initiator_subject.clone();
@@ -2076,8 +2067,7 @@ impl Inner {
             // still-connected member, rather than a premature success END.
             return Some((target_snapshot, None, false));
         }
-        let mut target = self.session_mut(sid)?.members.remove(pos);
-        target.session_id = None;
+        let target = self.session_mut(sid)?.members.remove(pos);
         if exclude {
             if let Some(subject) = &target.authenticated_subject {
                 let initiator = self.session(sid)?.initiator_subject.clone();
@@ -2192,7 +2182,6 @@ impl Inner {
         let Some(member) = Member::new(
             "leader",
             name,
-            &sid,
             link_id,
             "active",
             TRUST_MEMBER,
@@ -2408,7 +2397,6 @@ impl Inner {
         let Some(member) = Member::new(
             "follower",
             name,
-            sid,
             link_id,
             "pending",
             trust,
@@ -3695,18 +3683,6 @@ impl Inner {
             }
             "APPLIED" => {
                 // client-side apply report: acknowledged, never a broadcast.
-                if let Some(m) = self.member_mut(sid, eff_id) {
-                    m.last_applied = Some(protocol::frame(&[
-                        (
-                            "requestId",
-                            payload.get("requestId").cloned().unwrap_or(Value::Null),
-                        ),
-                        (
-                            "revision",
-                            req.get("baseRevision").cloned().unwrap_or(Value::Null),
-                        ),
-                    ]));
-                }
                 let resp = protocol::frame(&[
                     ("v", Value::from(protocol::PROTOCOL_VERSION)),
                     ("type", Value::String("ACK".into())),
