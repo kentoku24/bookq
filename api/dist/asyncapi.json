@@ -1090,7 +1090,11 @@
             "not": {
               "properties": {
                 "type": {
-                  "const": "READY"
+                  "enum": [
+                    "RESUME",
+                    "SET_ACTIVITY",
+                    "READY"
+                  ]
                 }
               }
             },

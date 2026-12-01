@@ -516,7 +516,7 @@ components:
           not:
             properties:
               type:
-                enum: [RESUME, SET_ACTIVITY]
+                enum: [RESUME, SET_ACTIVITY, READY]
           properties:
             type:
               enum:
@@ -529,12 +529,6 @@ components:
                 - PING
                 - TRANSPORT_STATE
             payload: {type: object}
-          # READY has a dedicated arm above so relayEpoch is documented there;
-          # keep its legacy enum value here for wire compatibility but exclude
-          # it from this fallback branch to preserve oneOf disjointness.
-          not:
-            properties:
-              type: {const: READY}
 
     PageRef:
       type: object
