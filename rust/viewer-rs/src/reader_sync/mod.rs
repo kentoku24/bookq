@@ -4861,11 +4861,11 @@ mod tests {
         // leader APPROVEs → paired
         inner.dispatch(&reg, &l1, &req("APPROVE", &sid, Value::Object(Map::new())));
         let _ack = next_json(&mut r1);
-        let frames1 = std::iter::once(next_json(&mut r1)).chain(std::iter::once(next_json(&mut r1))).collect::<Vec<_>>();
-        let st = frames1.iter().find(|f| f["type"] == "STATE").cloned().unwrap_or_else(|| frames1[0].clone());
+        let st = next_json(&mut r1);
+        assert_eq!(st["type"], "STATE");
         assert_eq!(st["phase"], "selecting");
-        let frames2 = std::iter::once(next_json(&mut r2)).chain(std::iter::once(next_json(&mut r2))).collect::<Vec<_>>();
-        let st2 = frames2.iter().find(|f| f["type"] == "STATE").cloned().unwrap_or_else(|| frames2[0].clone());
+        let st2 = next_json(&mut r2);
+        assert_eq!(st2["type"], "STATE");
         assert_eq!(st2["phase"], "selecting");
 
         // sequenced op on unpaired request while paired is fine — but a
