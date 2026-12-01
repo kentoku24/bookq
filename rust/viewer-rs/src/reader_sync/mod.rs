@@ -702,15 +702,12 @@ impl Member {
 #[derive(Debug, Clone)]
 pub struct LoadJob {
     pub seq: i64,
-    #[allow(dead_code)]
     pub kind: String,
     pub folder: String,
     pub page: Value,
     pub offset: Value,
     pub request_id: String,
     pub member_id: String,
-    #[allow(dead_code)]
-    pub role: String,
     /// Bootstrap-generated load. An automatic load is best-effort only and
     /// must never displace a deliberate (non-auto) pick.
     pub auto: bool,
@@ -725,8 +722,6 @@ pub struct Invitation {
     pub generation: i64,
     pub state_version: i64,
     pub state: String, // open | pending | closed | none
-    #[allow(dead_code)]
-    pub issued_at: Instant,
     pub offer_started_at: Option<Instant>,
     pub expires_at: Instant,
     pub code: String,
@@ -741,7 +736,6 @@ impl Invitation {
             generation: 1,
             state_version: 1,
             state: "none".into(),
-            issued_at: now,
             offer_started_at: None,
             expires_at: now + ttl,
             code: String::new(),
@@ -1943,7 +1937,6 @@ impl Inner {
             generation: generation + 1,
             state_version: version + 1,
             state: "open".into(),
-            issued_at: now,
             offer_started_at: if leader_active { Some(now) } else { None },
             expires_at: now + ttl,
             code,
@@ -2189,7 +2182,6 @@ impl Inner {
             generation: 1,
             state_version: 1,
             state: "open".into(),
-            issued_at: now,
             offer_started_at: Some(now),
             expires_at: now + reg.code_ttl,
             code: code.clone(),
@@ -2782,13 +2774,12 @@ impl Inner {
         let mid = member_id.unwrap();
         let capabilities = payload_features(payload);
         let lifecycle_capable = capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE);
-        let (paired, lifecycle_dependent, invitation_open) = self.session(&sid).map(|s| {
+        let (lifecycle_dependent, invitation_open) = self.session(&sid).map(|s| {
             (
-                s.paired(),
                 s.member_epoch > 0 || s.invitation.generation > 1,
                 s.invitation.state == "open",
             )
-        }).unwrap_or((false, false, false));
+        }).unwrap_or((false, false));
         if stored_role == "leader" && !lifecycle_capable && lifecycle_dependent {
             self.end_session(&sid, REASON_UNSUPPORTED);
             self.reject(
@@ -3808,7 +3799,6 @@ impl Inner {
                 offset: offset.clone(),
                 request_id: req["requestId"].as_str().unwrap_or("").to_string(),
                 member_id: member_id.to_string(),
-                role: role.to_string(),
                 auto,
                 ack_frame: None,
             };
@@ -4661,7 +4651,6 @@ mod tests {
             offset: Value::from(0),
             request_id: "open-cache-hit".into(),
             member_id: "leader-member".into(),
-            role: "leader".into(),
             auto: false,
             ack_frame: None,
         };
@@ -4725,7 +4714,6 @@ mod tests {
             offset: Value::from(0),
             request_id: "open-cache-recheck".into(),
             member_id: "leader-member".into(),
-            role: "leader".into(),
             auto: false,
             ack_frame: None,
         };
