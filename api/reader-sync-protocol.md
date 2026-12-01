@@ -384,6 +384,9 @@ unknown request type は `malformed` ではなく `type` で拒否する。
 - `/ws/reader-sync` では browser handshake の Origin を server-side で検査する。Origin を持つ handshake は
   bare `http(s)` origin で、authority が upgrade 対象 Host と一致する場合だけ受理する。native client の
   Origin 省略は許可する。scheme は reverse proxy 依存なので authority のみを boundary とする。
+  例外として、Origin authority と upgrade Host の両方が loopback (`localhost` / loopback IP) の場合は
+  port 不一致を許可する。reader-sync verify fixture は別 port で page を配信するためで、remote web origin は
+  loopback Origin を名乗れないため remote CSWSH boundary は広がらない。
 - session END と socket close は同一 link 上で ordered である。member-scoped END 後の close も bypass watch
   close ではなく queue 後ろの close で行い、END が flush 前に切り捨てられないようにする。
 - session END で member 認証 link は member binding を外して残す（再 CREATE/MATCH/RESUME に使える匿名化
