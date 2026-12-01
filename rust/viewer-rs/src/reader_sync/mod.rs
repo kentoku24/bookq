@@ -3488,6 +3488,22 @@ impl Inner {
             }
         };
 
+        // A relayed frame is only causally valid while its effective member
+        // still holds a live control plane. Offline/suspended members cannot
+        // observe the ACK/STATE convergence their mutation would cause, so
+        // fail closed instead of treating an old DataChannel as independent
+        // authority. Direct server-WS fallback remains governed by the
+        // member-bound socket itself and is unaffected.
+        if origin.is_some()
+            && self
+                .session(sid)
+                .and_then(|s| s.members.iter().find(|m| m.id == eff_id))
+                .is_some_and(|m| m.status != "active")
+        {
+            self.reject_snapshot(&resp_link, req, sid, &eff_id, REASON_PEER_OFFLINE, false);
+            return;
+        }
+
         let dkey = Self::dedup_key(req, &eff_id);
         if let Some(cached) = self.session(sid).and_then(|s| s.dedup.get(&dkey)).cloned() {
             self.send_obj(&resp_link, &cached); // identical replay
@@ -6672,6 +6688,46 @@ mod tests {
             assert_ne!(s.relay_epoch, old_relay);
         }
         assert!(c2.borrow().is_none(), "ordered close is queued, not the bypassing watch close");
+    }
+
+    #[tokio::test]
+    async fn relayed_open_work_fails_closed_when_origin_member_is_offline() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, _mid2) = paired_session(
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.detach_link(&l2);
+        drain_texts(&mut r1);
+        let relay = inner.session(&sid).unwrap().relay_epoch.clone().unwrap();
+        let payload = protocol::frame(&[
+            ("folder", Value::String("work".into())),
+            ("origin", Value::String("follower".into())),
+            ("relayEpoch", Value::String(relay)),
+        ]);
+        let mut relayed = req_named("OPEN_WORK", &sid, payload, "offline-relay-open");
+        relayed.insert("workEpoch".into(), Value::from(0));
+        relayed.insert("baseRevision".into(), Value::from(0));
+        inner.dispatch(&reg, &l1, &relayed);
+        let frames = drain_texts(&mut r1);
+        assert!(
+            frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_PEER_OFFLINE),
+            "offline origin relay was not fenced: {frames:?}"
+        );
+        assert!(inner.session(&sid).unwrap().pending_load.is_none());
     }
 
     #[tokio::test]
