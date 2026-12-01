@@ -11,7 +11,29 @@
 
 ## Round-1 disposition
 
-All round-1 actionable Devin Review findings were fixed or made obsolete in the final implementation. Orchestrator spot checks confirmed: invitation schemas/codegen are present; `JOIN_REQUEST.link` remains optional legacy compatibility; Android spec-only lifecycle types are handled; `load_cancelled` schema/docs match the initiator-only notification; foreign-account RESUME credential binding is documented; invite state/version semantics are consistent; MATCH invite redeem, reinvite generation, distinct-page LEAVE rollback, stale-shell approval compatibility, same-ID JOIN_REQUEST retry, and STATE.features semantics are covered. WebRTC peer replacement is materially fixed for lifecycle-capable web clients (`MEMBER_EPOCH`/`STATE` adoption tears down the old peer and starts a fresh one), subject to the remaining mixed-version degradation noted below.
+Round-1 findings are tracked individually below. `fixed` means the final pinned implementation contains the correction; `obsolete` means the final design removed the branch/assumption rather than merely leaving it unfixed.
+
+| Round-1 finding | Status | Basis |
+|---|---|---|
+| invitation AsyncAPI/codegen missing | fixed | `api/asyncapi.yaml` invitation/MEMBER_EPOCH schemas and generated `api/dist/asyncapi.json` exist at the pinned ref |
+| WebRTC re-establishment after member replacement | fixed | web `_onMemberEpoch`/STATE epoch adoption calls `_resetPeerTransport`; remaining lifecycle-incapable degradation is a round-2 medium finding |
+| JOIN_REQUEST/JOIN_CANCEL schema compatibility | fixed | legacy `link` remains optional and new `sessionId`/`memberId` are optional in the pinned schema |
+| Android unknown lifecycle frame contract failure | fixed | lifecycle frame names are explicitly spec-only in `android/core/src/test/kotlin/dev/bookq/core/sync/PairSpecTest.kt` |
+| load_cancelled schema mismatch | fixed | AsyncAPI models `load_cancelled` without treating it as a normal mandatory-code error; protocol documents initiator-only delivery |
+| foreign-account RESUME trust semantics undocumented | fixed | protocol credential-binding section distinguishes admission credential identity from effective trust |
+| direct WS relayEpoch exception undocumented | obsolete/fixed | final relayEpoch fencing and golden matrix define direct/relayed behavior; no unresolved round-2 action |
+| invite stateVersion semantics unclear | fixed | protocol/schema describe monotonic invitation versions across generations |
+| invitation `paired` vs `closed` mismatch | fixed | implementation/docs use `closed`; `none` is reserved failure vocabulary |
+| load_cancelled recipient semantics undocumented | fixed | protocol states only the still-connected load initiator receives optional requestId |
+| invite mint/rotation failure notifications unclear | fixed | CREATE rejects mint failure; established sessions fail closed |
+| MATCH invite usability untested | fixed | guest redeem/code form/cookie behavior has regression coverage |
+| reinvite tests missing invite data/generation assertions | fixed | reinvite waits assert invite data and epoch/generation progression |
+| LEAVE test failed to prove solo rollback to distinct shared page | fixed | regression changes shared page before LEAVE and proves solo snapshot differs |
+| stale mixed-shell auto-approval deadlock | fixed/obsolete | memberId-aware retry path plus boolean-only legacy fallback coverage |
+| reconnect with same pending JOIN_REQUEST suppresses APPROVE | fixed | memberId-aware edge logic retries approve; regression coverage exists |
+| STATE.features semantics mismatch | fixed | docs define server feature set and client-side intersection |
+
+WebRTC peer replacement is materially fixed for lifecycle-capable web clients (`MEMBER_EPOCH`/`STATE` adoption tears down the old peer and starts a fresh one), subject to the remaining mixed-version degradation noted below.
 
 ## Confirmed findings
 
@@ -31,6 +53,17 @@ All round-1 actionable Devin Review findings were fixed or made obsolete in the 
 | Medium | Dedup hard cap converts follower flood into whole-session death | Linus | confirmed behavior | Future hardening decision; document or redesign member-scoped quarantine |
 | Low | Offline rotation refreshes MATCH offer anchor on leader resume but not invitation `expires_at` | Lamport | confirmed edge | Include in #697 lifecycle expiry semantics |
 | Low | RESUME unit-test oracle predates canonical live-grant ACK shape | t-wada | confirmed test/documentation inconsistency | Update test/commentary in #697; live grant in RESUME ACK is an explicit #675 requirement, not a defect |
+
+## Verification references for confirmed findings
+
+- Follower dropout cascade: `rust/viewer-rs/src/reader_sync/mod.rs:1422-1429` marks offline; `:4344-4349` ends the session on any expired offline member; golden terminal case `api/reader-sync-cases.json:7008-7042`.
+- DC relay liveness: `web/static/viewer/pairClient.js:2213-2228` relays whitelisted DC frames independent of plane; server origin resolution/gates are `rust/viewer-rs/src/reader_sync/mod.rs:3458-3512`; OPEN_WORK handling `:3531-3595`.
+- Bulk ordering: `rust/viewer-rs/src/reader_sync/mod.rs:555-569` suppresses later markers; `rust/viewer-rs/src/main.rs:1458-1466` drains the whole current bulk queue for one marker.
+- MEMBER_EPOCH distribution: `rust/viewer-rs/src/reader_sync/mod.rs:1844-1863`, approval `:2644-2645`, resume `:2858-2859` lack recipient capability checks.
+- WS Origin validation: `rust/viewer-rs/src/main.rs:1347-1374` upgrades without checking Origin; compare HTTP same-site gate `rust/viewer-rs/src/oauth.rs:660-681`.
+- Unknown request type: `rust/viewer-rs/src/reader_sync/protocol.rs:172-173` has `ERR_TYPE`; dispatch maps parse failure to malformed at `rust/viewer-rs/src/reader_sync/mod.rs:1552-1564`; contract vocabulary `api/reader-sync-protocol.md:440`.
+- browseGeneration coupling: removal increment `rust/viewer-rs/src/reader_sync/mod.rs:2010-2014`; documented generation meaning `api/reader-sync-protocol.md` browseGeneration rules.
+- Offline rotation expiry: rotation expiry `rust/viewer-rs/src/reader_sync/mod.rs:657-665` / `:1930-1932`; resume anchor refresh `:2818-2825`; expiry reaper `:4340-4342`.
 
 ## Product-owner decision points / accepted boundaries
 
