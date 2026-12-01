@@ -48,6 +48,7 @@ pub const WS_CLOSE_TOO_BIG: u16 = 1009;
 // ── REJECT reasons (machine-readable; stable for clients) ──────────────────
 
 pub const REASON_MALFORMED: &str = "malformed";
+pub const REASON_TYPE: &str = "type";
 pub const REASON_NO_SESSION: &str = "no_session";
 pub const REASON_WRONG_SESSION: &str = "wrong_session";
 pub const REASON_ALREADY_BOUND: &str = "already_bound";
@@ -1549,17 +1550,22 @@ impl Inner {
             self.send_obj(link_id, &pong);
             return;
         }
-        if let Err(_) = protocol::parse_request(&frame) {
+        if let Err(e) = protocol::parse_request(&frame) {
             let rid = frame
                 .get("requestId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let rtype = t.map(str::to_string);
+            let reason = if e.code == protocol::ERR_TYPE {
+                REASON_TYPE
+            } else {
+                REASON_MALFORMED
+            };
             self.reject(
                 link_id,
                 rid.as_deref(),
                 rtype.as_deref(),
-                REASON_MALFORMED,
+                reason,
                 None,
             );
             return;
@@ -6671,6 +6677,23 @@ mod tests {
             assert_ne!(s.relay_epoch, old_relay);
         }
         assert!(c2.borrow().is_none(), "ordered close is queued, not the bypassing watch close");
+    }
+
+    #[tokio::test]
+    async fn unknown_request_type_rejects_with_type_reason() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.handle_raw(
+            &reg,
+            &l1,
+            br#"{"v":1,"requestId":"u1","sessionId":null,"workEpoch":0,"baseRevision":0,"type":"NOPE","payload":{}}"#,
+        );
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["request"], "NOPE");
+        assert_eq!(rej["reason"], REASON_TYPE);
     }
 
     #[tokio::test]
