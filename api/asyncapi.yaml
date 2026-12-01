@@ -316,6 +316,12 @@ components:
       items: {type: string, minLength: 1, maxLength: 64}
       description: client/server capability feature tokens。未知 token は無視してよい。null は未広告（空配列と同じ）として扱う
 
+    RelayEpoch:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: MEMBER_EPOCH で配布された opaque な relay epoch。leader は follower から DataChannel 経由で受けた byte 値を保持したまま relay する。memberEpoch>0 の lifecycle-capable session で leader link から送る sequenced data-plane op では必須、follower の authenticated server WebSocket direct op では省略可。現在値と不一致・不正 shape は bad_relay_epoch で fail-closed に拒否される
+
     RequestFrame:
       type: object
       required: [v, requestId, sessionId, workEpoch, baseRevision, type, payload]
@@ -404,6 +410,7 @@ components:
                 delta: {type: integer, enum: [1, -1]}
                 crossChapter: {type: boolean}
                 fromChapter: {type: [string, "null"]}
+                relayEpoch: {$ref: "#/components/schemas/RelayEpoch"}
         - type: object
           properties:
             type: {const: GOTO}
@@ -412,6 +419,7 @@ components:
               required: [page]
               properties:
                 page: {$ref: "#/components/schemas/PageRef"}
+                relayEpoch: {$ref: "#/components/schemas/RelayEpoch"}
         - type: object
           properties:
             type: {const: SET_OFFSET}
@@ -420,6 +428,7 @@ components:
               required: [offset]
               properties:
                 offset: {type: integer, enum: [0, 1]}
+                relayEpoch: {$ref: "#/components/schemas/RelayEpoch"}
         - type: object
           properties:
             type: {const: SWAP_SIDES}
@@ -428,6 +437,7 @@ components:
               required: [leaderSide]
               properties:
                 leaderSide: {type: string, enum: [right, left]}
+                relayEpoch: {$ref: "#/components/schemas/RelayEpoch"}
         - type: object
           properties:
             type: {const: OPEN_WORK}
@@ -440,6 +450,14 @@ components:
                 auto:
                   type: boolean
                   description: pairing bootstrap の自動 load。committed/in-flight の非 auto load を上書きしない
+                relayEpoch: {$ref: "#/components/schemas/RelayEpoch"}
+        - type: object
+          properties:
+            type: {const: READY}
+            payload:
+              type: object
+              properties:
+                relayEpoch: {$ref: "#/components/schemas/RelayEpoch"}
         - type: object
           properties:
             type: {const: SIGNAL}
@@ -456,6 +474,7 @@ components:
               required: [requestId]
               properties:
                 requestId: {type: string}
+                relayEpoch: {$ref: "#/components/schemas/RelayEpoch"}
         - type: object
           properties:
             type: {const: UI_SYNC}
@@ -506,7 +525,6 @@ components:
                 - RESUME
                 - LEAVE
                 - SET_ACTIVITY
-                - READY
                 - PING
                 - TRANSPORT_STATE
             payload: {type: object}
