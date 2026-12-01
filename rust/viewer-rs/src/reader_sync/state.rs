@@ -399,17 +399,3 @@ pub fn apply_swap_sides(
     session.leader_side = side.clone();
     Ok(side)
 }
-
-/// Deterministic order for a simultaneous request batch on the
-/// leader-sequenced webrtc-dc plane (port kept for completeness).
-#[allow(dead_code)]
-pub fn order_batch(pairs: &[(String, Value)]) -> Vec<(String, Value)> {
-    let rank = |role: &str| match role {
-        "leader" => 0,
-        "follower" => 1,
-        _ => 2,
-    };
-    let mut idx: Vec<usize> = (0..pairs.len()).collect();
-    idx.sort_by_key(|&i| (rank(&pairs[i].0), i));
-    idx.into_iter().map(|i| pairs[i].clone()).collect()
-}
