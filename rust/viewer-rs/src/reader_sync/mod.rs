@@ -214,26 +214,182 @@ fn secure_bytes(n: usize) -> Option<Vec<u8>> {
     Some(b)
 }
 
-fn new_id() -> String {
-    rand_bytes(8).iter().map(|b| format!("{b:02x}")).collect()
+/// Monotonic time source for the session core. Production uses the system
+/// clock; conformance tests can share one manual clock across Registry,
+/// Inner and GuestStore so expiry/race cases advance deterministically.
+#[derive(Clone, Default)]
+pub(crate) struct Clock {
+    #[cfg(test)]
+    manual: Option<Arc<std::sync::Mutex<Instant>>>,
 }
 
-pub(crate) fn new_token() -> Option<String> {
-    use base64::Engine;
-    Some(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secure_bytes(24)?),
-    )
+impl Clock {
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(manual) = &self.manual {
+            return *manual.lock().unwrap();
+        }
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manual() -> (Self, ManualClock) {
+        let state = Arc::new(std::sync::Mutex::new(Instant::now()));
+        (
+            Self { manual: Some(state.clone()) },
+            ManualClock { state },
+        )
+    }
 }
 
-fn new_code() -> Option<String> {
-    // secrets.randbelow(1_000_000) — rejection sampling, no modulo bias.
-    loop {
-        let b = secure_bytes(4)?;
-        let v = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-        if v < u32::MAX - u32::MAX % 1_000_000 {
-            return Some(format!("{:0width$}", v % 1_000_000, width = CODE_DIGITS));
+#[cfg(test)]
+pub(crate) struct ManualClock {
+    state: Arc<std::sync::Mutex<Instant>>,
+}
+
+#[cfg(test)]
+impl ManualClock {
+    pub(crate) fn advance(&self, delta: Duration) {
+        let mut now = self.state.lock().unwrap();
+        *now = *now + delta;
+    }
+}
+
+/// Bearer-material classes minted by the pair core. The purpose label is
+/// what makes test failure injection selective: a rotation-code failure
+/// must not also kill unrelated resume-token mints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum EntropyPurpose {
+    ResumeToken,
+    MatchToken,
+    InviteCode,
+    GuestGrant,
+    RelayEpoch,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+enum EntropyFailure {
+    Always,
+    Count(u64),
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct EntropyScriptState {
+    counter: u64,
+    failures: HashMap<EntropyPurpose, EntropyFailure>,
+}
+
+/// Entropy/fault port for bearer material. Production (`Default`) reads the
+/// operating-system source exactly as before. `scripted()` exists only in
+/// tests and produces deterministic bytes while allowing purpose-selective
+/// mint failures.
+#[derive(Clone, Default)]
+pub(crate) struct Entropy {
+    #[cfg(test)]
+    script: Option<Arc<std::sync::Mutex<EntropyScriptState>>>,
+}
+
+#[cfg(test)]
+fn deterministic_test_bytes(seed: u64, n: usize) -> Vec<u8> {
+    // splitmix64 — stable, platform-independent test data. This is never a
+    // production entropy source; it only makes conformance output repeatable.
+    let mut state = seed;
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        out.extend_from_slice(&z.to_be_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+impl Entropy {
+    #[cfg(test)]
+    pub(crate) fn scripted() -> Self {
+        Self {
+            script: Some(Arc::new(std::sync::Mutex::new(EntropyScriptState::default()))),
         }
     }
+
+    /// Fail the next `count` mints for one purpose, or every future mint
+    /// when `count` is None. No-op for the production entropy source.
+    #[cfg(test)]
+    pub(crate) fn fail_entropy(&self, purpose: EntropyPurpose, count: Option<u64>) {
+        if let Some(script) = &self.script {
+            let mode = match count {
+                Some(n) => EntropyFailure::Count(n),
+                None => EntropyFailure::Always,
+            };
+            script.lock().unwrap().failures.insert(purpose, mode);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_entropy_failure(&self, purpose: Option<EntropyPurpose>) {
+        if let Some(script) = &self.script {
+            let mut state = script.lock().unwrap();
+            match purpose {
+                Some(p) => {
+                    state.failures.remove(&p);
+                }
+                None => state.failures.clear(),
+            }
+        }
+    }
+
+    fn secure_bytes(&self, purpose: EntropyPurpose, n: usize) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            let mut state = script.lock().unwrap();
+            let mut fail = false;
+            if let Some(mode) = state.failures.get_mut(&purpose) {
+                match mode {
+                    EntropyFailure::Always => fail = true,
+                    EntropyFailure::Count(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        fail = true;
+                    }
+                    EntropyFailure::Count(_) => {}
+                }
+            }
+            if fail {
+                return None;
+            }
+            state.counter = state.counter.wrapping_add(1);
+            let purpose_mix = (purpose as u64).wrapping_add(1).wrapping_mul(0x517c_c1b7_2722_0a95);
+            return Some(deterministic_test_bytes(state.counter ^ purpose_mix, n));
+        }
+        secure_bytes(n)
+    }
+
+    pub(crate) fn token(&self, purpose: EntropyPurpose) -> Option<String> {
+        use base64::Engine;
+        Some(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(self.secure_bytes(purpose, 24)?),
+        )
+    }
+
+    fn code(&self) -> Option<String> {
+        // secrets.randbelow(1_000_000) — rejection sampling, no modulo bias.
+        loop {
+            let b = self.secure_bytes(EntropyPurpose::InviteCode, 4)?;
+            let v = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            if v < u32::MAX - u32::MAX % 1_000_000 {
+                return Some(format!("{:0width$}", v % 1_000_000, width = CODE_DIGITS));
+            }
+        }
+    }
+}
+
+fn new_id() -> String {
+    rand_bytes(8).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ── outbound plumbing ──────────────────────────────────────────────────────
@@ -449,7 +605,7 @@ impl Link {
     /// transport) is already gone, so nothing needs doing.
     /// First close wins like `request_transport_close` — a second Close
     /// on the wire can only contradict the first's code/reason.
-    fn queue_transport_close(&mut self, code: u16, reason: &str) {
+    fn queue_transport_close(&mut self, code: u16, reason: &str, now: Instant) {
         if self.close_queued {
             return;
         }
@@ -460,8 +616,7 @@ impl Link {
             Ok(()) => self.close_queued = true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.close_queued = true;
-                self.pending_close =
-                    Some((code, reason.to_string(), Instant::now()));
+                self.pending_close = Some((code, reason.to_string(), now));
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -514,12 +669,15 @@ impl Member {
         admission_guest_token: Option<String>,
         authenticated_subject: Option<String>,
         capabilities: Vec<String>,
+        clock: &Clock,
+        entropy: &Entropy,
     ) -> Option<Self> {
+        let now = clock.now();
         Some(Self {
             id: new_id(),
             role: role.to_string(),
             name,
-            resume_token: new_token()?,
+            resume_token: entropy.token(EntropyPurpose::ResumeToken)?,
             session_id: Some(session_id.to_string()),
             link_id: Some(link_id.to_string()),
             status: status.to_string(),
@@ -533,9 +691,9 @@ impl Member {
             last_applied: None,
             // py default 0.0 (monotonic epoch): the first UI_SYNC always
             // sees elapsed >= the window and starts a fresh quota window.
-            ui_sync_window_start: Instant::now()
+            ui_sync_window_start: now
                 .checked_sub(Duration::from_secs_f64(UI_SYNC_WINDOW_SEC + 1.0))
-                .unwrap_or_else(Instant::now),
+                .unwrap_or(now),
             ui_sync_count: 0,
         })
     }
@@ -577,8 +735,8 @@ pub struct Invitation {
 }
 
 impl Invitation {
-    fn placeholder(ttl: Duration) -> Option<Self> {
-        let now = Instant::now();
+    fn placeholder(ttl: Duration, clock: &Clock, entropy: &Entropy) -> Option<Self> {
+        let now = clock.now();
         Some(Self {
             generation: 1,
             state_version: 1,
@@ -587,7 +745,7 @@ impl Invitation {
             offer_started_at: None,
             expires_at: now + ttl,
             code: String::new(),
-            match_token: new_token()?,
+            match_token: entropy.token(EntropyPurpose::MatchToken)?,
             grant_token: None,
         })
     }
@@ -683,11 +841,11 @@ pub struct PairSession {
 impl PairSession {
     /// `None` when the entropy source is gone — match_token is bearer
     /// material and must never come out degraded.
-    fn new(origin: &str, code_ttl: Duration) -> Option<Self> {
-        let now = Instant::now();
+    fn new(origin: &str, code_ttl: Duration, clock: &Clock, entropy: &Entropy) -> Option<Self> {
+        let now = clock.now();
         Some(Self {
             id: new_id(),
-            invitation: Invitation::placeholder(code_ttl)?,
+            invitation: Invitation::placeholder(code_ttl, clock, entropy)?,
             created_at: now,
             initiator_subject: String::new(),
             initiator_directory_member: false,
@@ -742,6 +900,8 @@ pub struct Registry {
     /// `Inner` for session-lifecycle hooks; this field is the synchronous
     /// accessor auth/redeem paths use.
     guest: GuestStore,
+    clock: Clock,
+    entropy: Entropy,
     pub index: Arc<IndexState>,
     pub library: PathBuf,
     pub manifest_cache: Mutex<catalog::ManifestCache>,
@@ -780,6 +940,8 @@ pub struct Inner {
     // by reconnecting; authenticated manual-code guessing must survive reconnects.
     join_fail_subjects: HashMap<String, (Instant, u32)>,
     guest: GuestStore,
+    clock: Clock,
+    entropy: Entropy,
     /// Membership snapshot for the tick's guest-grant revalidation — `None`
     /// in tests/harnesses that don't wire the user store.
     directory: Option<Arc<UserDirectory>>,
@@ -810,8 +972,28 @@ impl Registry {
         library: PathBuf,
         directory: Option<Arc<UserDirectory>>,
     ) -> Arc<Self> {
+        Self::with_clock_and_entropy(
+            index,
+            library,
+            directory,
+            Clock::default(),
+            Entropy::default(),
+        )
+    }
+
+    /// Full constructor used by the conformance harness. The default public
+    /// constructor above is the production path and keeps real time/OS
+    /// entropy; tests may share scripted ports across the registry and the
+    /// guest-grant store.
+    fn with_clock_and_entropy(
+        index: Arc<IndexState>,
+        library: PathBuf,
+        directory: Option<Arc<UserDirectory>>,
+        clock: Clock,
+        entropy: Entropy,
+    ) -> Arc<Self> {
         let wake = Arc::new(Notify::new());
-        let guest = GuestStore::new();
+        let guest = GuestStore::with_clock_and_entropy(clock.clone(), entropy.clone());
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 sessions: Vec::new(),
@@ -819,6 +1001,8 @@ impl Registry {
                 by_code: HashMap::new(),
                 join_fail_subjects: HashMap::new(),
                 guest: guest.clone(),
+                clock: clock.clone(),
+                entropy: entropy.clone(),
                 directory,
                 bulk_max: SEND_BULK_MAX_BYTES,
                 no_response_timeout: Duration::from_secs_f64(NO_RESPONSE_TIMEOUT),
@@ -829,6 +1013,8 @@ impl Registry {
             }),
             wake,
             guest,
+            clock,
+            entropy,
             index,
             library,
             manifest_cache: Mutex::new(catalog::ManifestCache::new()),
@@ -911,7 +1097,7 @@ impl Registry {
             .collect();
         for lid in owner_links {
             if let Some(mut link) = g.detach_link(&lid) {
-                link.queue_transport_close(WS_CLOSE_POLICY, "owner_disabled");
+                link.queue_transport_close(WS_CLOSE_POLICY, "owner_disabled", g.clock.now());
             }
         }
         n
@@ -1189,7 +1375,7 @@ impl Inner {
 
     /// Attach a fresh transport; greets it with HELLO.
     pub fn register_link(&mut self, mut link: Link, heartbeat: Duration) -> String {
-        link.last_rx = Instant::now();
+        link.last_rx = self.clock.now();
         link.next_ping_due = link.last_rx + heartbeat;
         let id = link.id.clone();
         self.links.insert(id.clone(), link);
@@ -1241,7 +1427,7 @@ impl Inner {
             );
             return Some(link);
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         {
             let Some(s) = self.session_mut(&sid) else {
                 return Some(link);
@@ -1338,7 +1524,7 @@ impl Inner {
         if !link.alive {
             return;
         }
-        link.last_rx = Instant::now();
+        link.last_rx = self.clock.now();
         let frame = match protocol::parse_frame(raw) {
             Ok(f) => f,
             Err(e) => {
@@ -1629,7 +1815,7 @@ impl Inner {
 
     fn mint_unique_code(&self) -> Option<String> {
         for _ in 0..64 {
-            let code = new_code()?;
+            let code = self.entropy.code()?;
             if !self.by_code.contains_key(&code) {
                 return Some(code);
             }
@@ -1642,7 +1828,7 @@ impl Inner {
             ("v", Value::from(protocol::PROTOCOL_VERSION)),
             ("type", Value::String("INVITE".into())),
             ("sessionId", Value::String(sid.into())),
-            ("invite", invite.wire_object(Instant::now())),
+            ("invite", invite.wire_object(self.clock.now())),
         ])
     }
 
@@ -1726,11 +1912,11 @@ impl Inner {
         let Some(code) = self.mint_unique_code() else {
             return false;
         };
-        let Some(match_token) = new_token() else {
+        let Some(match_token) = self.entropy.token(EntropyPurpose::MatchToken) else {
             return false;
         };
         let relay_epoch = if approved_removal {
-            match new_token() {
+            match self.entropy.token(EntropyPurpose::RelayEpoch) {
                 Some(t) => Some(t),
                 None => return false,
             }
@@ -1749,7 +1935,7 @@ impl Inner {
             self.by_code.remove(&old_code);
         }
         self.by_code.insert(code.clone(), sid.to_string());
-        let now = Instant::now();
+        let now = self.clock.now();
         let Some(s) = self.session_mut(sid) else {
             return false;
         };
@@ -1817,7 +2003,7 @@ impl Inner {
         let guest = member.credential_class == "guest-bearer";
         if close_transport || guest {
             if let Some(l) = self.links.get_mut(lid) {
-                l.queue_transport_close(WS_CLOSE_NORMAL, reason);
+                l.queue_transport_close(WS_CLOSE_NORMAL, reason, self.clock.now());
             }
         }
     }
@@ -1951,7 +2137,7 @@ impl Inner {
         req: &Map<String, Value>,
         origin: &str,
     ) {
-        let Some(mut session) = PairSession::new(origin, reg.code_ttl) else {
+        let Some(mut session) = PairSession::new(origin, reg.code_ttl, &self.clock, &self.entropy) else {
             self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
@@ -1996,7 +2182,7 @@ impl Inner {
             self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
             return;
         };
-        let now = Instant::now();
+        let now = self.clock.now();
         session.initiator_subject = subject.clone();
         session.initiator_directory_member = owner_tracked;
         session.invitation = Invitation {
@@ -2022,6 +2208,8 @@ impl Inner {
             None,
             Some(subject),
             capabilities,
+            &self.clock,
+            &self.entropy,
         ) else {
             self.guest.revoke_token(&grant_token);
             self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
@@ -2036,7 +2224,7 @@ impl Inner {
         if let Some(l) = self.links.get_mut(link_id) {
             l.member_id = Some(mid.clone());
         }
-        let invite_wire = invite.wire_object(Instant::now());
+        let invite_wire = invite.wire_object(self.clock.now());
         let expires_in_sec = invite_wire
             .get("expiresInSec")
             .cloned()
@@ -2069,7 +2257,7 @@ impl Inner {
     /// transport closed instead of unlimited guesses.
     fn reject_join(&mut self, link_id: &str, req: &Map<String, Value>, reason: &str, sid: Option<&str>) {
         self.reject(link_id, req_id(req), Some("JOIN"), reason, sid);
-        let now = Instant::now();
+        let now = self.clock.now();
         let subject = self.links.get(link_id).and_then(|l| {
             if l.is_guest() { None } else { Self::normalized_link_subject(l) }
         });
@@ -2118,7 +2306,7 @@ impl Inner {
         if self.links.get(link_id).and_then(Self::normalized_link_subject).is_some_and(|subject| {
             self.join_fail_subjects.get(&subject).is_some_and(|(since, count)| {
                 *count > JOIN_FAIL_MAX
-                    && Instant::now().duration_since(*since)
+                    && self.clock.now().duration_since(*since)
                         < Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC)
             })
         }) {
@@ -2135,7 +2323,7 @@ impl Inner {
             self.reject_join(link_id, req, REASON_CODE_CONSUMED, Some(&sid));
             return;
         }
-        if Instant::now() >= s.invitation.expires_at {
+        if self.clock.now() >= s.invitation.expires_at {
             self.reject_join(link_id, req, REASON_CODE_EXPIRED, Some(&sid));
             return;
         }
@@ -2171,7 +2359,7 @@ impl Inner {
             Some(s) if s.invitation.state != "open" => {
                 self.reject_join(link_id, req, REASON_CODE_CONSUMED, Some(&sid));
             }
-            Some(s) if Instant::now() >= s.invitation.expires_at => {
+            Some(s) if self.clock.now() >= s.invitation.expires_at => {
                 self.reject_join(link_id, req, REASON_CODE_EXPIRED, Some(&sid));
             }
             Some(_) => self.bind_follower(link_id, req, &sid),
@@ -2240,6 +2428,8 @@ impl Inner {
             },
             subject,
             capabilities,
+            &self.clock,
+            &self.entropy,
         ) else {
             self.reject(
                 link_id,
@@ -2333,14 +2523,14 @@ impl Inner {
                 .map(|s| s.id.clone());
             let ok = target
                 .as_ref()
-                .is_some_and(|sid| self.matchable(self.session(sid).unwrap(), Instant::now(), reg, &requester_subject));
+                .is_some_and(|sid| self.matchable(self.session(sid).unwrap(), self.clock.now(), reg, &requester_subject));
             match (target, ok) {
                 (Some(sid), true) => self.bind_follower(link_id, req, &sid),
                 _ => self.reject(link_id, req_id(req), Some("MATCH"), REASON_BAD_CODE, None),
             }
             return;
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut candidates: Vec<&PairSession> = self
             .sessions
             .iter()
@@ -2461,6 +2651,7 @@ impl Inner {
         let follower_link = self.session(sid).and_then(|s| {
             s.pending.as_ref().and_then(|p| p.link_id.clone())
         });
+        let relay_entropy = self.entropy.clone();
         if let Some(s) = self.session_mut(sid) {
             if let Some(mut p) = s.pending.take() {
                 p.status = "active".into();
@@ -2468,7 +2659,7 @@ impl Inner {
                 s.invitation.state = "closed".into();
                 s.invitation.state_version += 1;
                 if s.member_epoch == 0 && s.relay_epoch.is_none() {
-                    s.relay_epoch = new_token();
+                    s.relay_epoch = relay_entropy.token(EntropyPurpose::RelayEpoch);
                 }
             }
         }
@@ -2577,7 +2768,7 @@ impl Inner {
             return;
         }
         if let Some(off) = offline_since {
-            if Instant::now().duration_since(off) >= self.resume_window {
+            if self.clock.now().duration_since(off) >= self.resume_window {
                 self.reject(
                     link_id,
                     req_id(req),
@@ -2648,9 +2839,10 @@ impl Inner {
             (m.role.clone(), m.resume_token.clone(), m.trust.clone())
         };
         if was_offline && role == "leader" {
+            let now = self.clock.now();
             if let Some(s) = self.session_mut(&sid) {
                 if s.origin == "match" && s.invitation.state == "open" {
-                    s.invitation.offer_started_at = Some(Instant::now());
+                    s.invitation.offer_started_at = Some(now);
                     s.invitation.state_version += 1;
                 }
             }
@@ -2682,7 +2874,7 @@ impl Inner {
             ("serverFeatures", self.server_features_json()),
         ];
         if role == "leader" {
-            if let Some(invite) = self.session(&sid).map(|s| s.invitation.wire_object(Instant::now())) {
+            if let Some(invite) = self.session(&sid).map(|s| s.invitation.wire_object(self.clock.now())) {
                 data.push(("invite", invite));
             }
         }
@@ -3041,7 +3233,7 @@ impl Inner {
         if !self.links.get(&ol).is_some_and(|l| l.alive) {
             return;
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         let role;
         {
             let Some(m) = self.member_mut(sid, mid) else {
@@ -4052,7 +4244,7 @@ impl Inner {
                     // Queued (not the watch bypass): the END frame just sent
                     // must reach the client first.
                     if l.is_guest() {
-                        l.queue_transport_close(WS_CLOSE_NORMAL, "session_end");
+                        l.queue_transport_close(WS_CLOSE_NORMAL, "session_end", self.clock.now());
                     }
                 }
             }
@@ -4093,7 +4285,7 @@ impl Inner {
     }
 
     pub fn tick(&mut self) {
-        let now = Instant::now();
+        let now = self.clock.now();
         let link_ids: Vec<String> = self.links.keys().cloned().collect();
         let mut revoked_member_links: Vec<String> = Vec::new();
         for lid in link_ids {
@@ -4199,7 +4391,7 @@ impl Inner {
 
     /// Seconds until the next due tick event.
     pub fn next_wakeup_delay(&self) -> Duration {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut dues: Vec<Instant> = Vec::new();
         for l in self.links.values() {
             if !l.alive {
@@ -4473,7 +4665,7 @@ mod tests {
             auto: false,
             ack_frame: None,
         };
-        let mut session = PairSession::new("create", Duration::from_secs(60)).unwrap();
+        let mut session = PairSession::new("create", Duration::from_secs(60), &Clock::default(), &Entropy::default()).unwrap();
         session.id = sid.into();
         session.load_seq = job.seq;
         session.pending_load = Some(job.clone());
@@ -4537,7 +4729,7 @@ mod tests {
             auto: false,
             ack_frame: None,
         };
-        let mut session = PairSession::new("create", Duration::from_secs(60)).unwrap();
+        let mut session = PairSession::new("create", Duration::from_secs(60), &Clock::default(), &Entropy::default()).unwrap();
         session.id = sid.into();
         session.load_seq = job.seq;
         session.pending_load = Some(job.clone());
@@ -5062,13 +5254,14 @@ mod tests {
             mk_link_full(&mut inner, Some(Value::Null), None);
         let _ = next_json(&mut rx); // HELLO
         {
+            let now = inner.clock.now();
             let l = inner.links.get_mut(&lid).unwrap();
             while l
                 .outq
                 .try_send(OutItem::Text("x".to_string()))
                 .is_ok()
             {}
-            l.queue_transport_close(WS_CLOSE_NORMAL, "session_end");
+            l.queue_transport_close(WS_CLOSE_NORMAL, "session_end", now);
             assert!(l.close_queued && l.pending_close.is_some());
         }
         // Full → no Close item and NO watch-channel bypass.

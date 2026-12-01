@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::reader_sync::new_token;
+use crate::reader_sync::{Clock, Entropy, EntropyPurpose};
 
 /// Backstop TTL measured from issue. The grant also dies with its pair
 /// session (`end_session` revokes), so this only bounds pathological
@@ -27,8 +27,8 @@ pub const GUEST_TTL_SECONDS: u64 = 8 * 3600;
 const MAX_GRANTS: usize = 256;
 
 /// Token shape shared with the clients (`pairClient.joinGuest`,
-/// `hash.js`, `login.js`): urlsafe base64, 16..=128 chars. `new_token`
-/// emits 32.
+/// `hash.js`, `login.js`): urlsafe base64, 16..=128 chars. Minted grants
+/// are 32 chars.
 pub fn valid_token_shape(s: &str) -> bool {
     (16..=128).contains(&s.len())
         && s.bytes()
@@ -44,13 +44,14 @@ pub struct Grant {
     /// Test-mode/dev identities may be intentionally outside the directory;
     /// only tracked owners are subject to membership-loss revocation.
     pub owner_tracked: bool,
+    clock: Clock,
 }
 
 impl Grant {
     /// Whole seconds until expiry — drives the cookie `Max-Age`.
     pub fn remaining_secs(&self) -> u64 {
         self.expires_at
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(self.clock.now())
             .as_secs()
     }
 }
@@ -69,11 +70,21 @@ pub enum GrantStatus {
 #[derive(Clone, Default)]
 pub struct GuestStore {
     inner: Arc<Mutex<HashMap<String, Grant>>>,
+    clock: Clock,
+    entropy: Entropy,
 }
 
 impl GuestStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_clock_and_entropy(clock: Clock, entropy: Entropy) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            clock,
+            entropy,
+        }
     }
 
     /// Mint a grant bound to `session_id` for `owner_email`; returns the
@@ -92,9 +103,9 @@ impl GuestStore {
         ttl: Duration,
         owner_tracked: bool,
     ) -> Option<String> {
-        let token = new_token()?;
+        let token = self.entropy.token(EntropyPurpose::GuestGrant)?;
         let mut g = self.inner.lock().unwrap();
-        let now = Instant::now();
+        let now = self.clock.now();
         g.retain(|_, v| v.expires_at > now);
         if g.len() >= MAX_GRANTS {
             // Never evict a live grant beneath an otherwise healthy session:
@@ -110,6 +121,7 @@ impl GuestStore {
                 session_id: session_id.to_string(),
                 expires_at: now + ttl,
                 owner_tracked,
+                clock: self.clock.clone(),
             },
         );
         Some(token)
@@ -122,9 +134,9 @@ impl GuestStore {
         ttl: Duration,
         owner_tracked: bool,
     ) -> Option<String> {
-        let token = new_token()?;
+        let token = self.entropy.token(EntropyPurpose::GuestGrant)?;
         let mut g = self.inner.lock().unwrap();
-        let now = Instant::now();
+        let now = self.clock.now();
         g.retain(|_, v| v.session_id != session_id && v.expires_at > now);
         if g.len() >= MAX_GRANTS {
             // Never evict a live grant beneath an otherwise healthy session:
@@ -140,6 +152,7 @@ impl GuestStore {
                 session_id: session_id.to_string(),
                 expires_at: now + ttl,
                 owner_tracked,
+                clock: self.clock.clone(),
             },
         );
         Some(token)
@@ -149,7 +162,7 @@ impl GuestStore {
         let mut g = self.inner.lock().unwrap();
         match g.get(token) {
             None => GrantStatus::Unknown,
-            Some(grant) if grant.expires_at <= Instant::now() => {
+            Some(grant) if grant.expires_at <= self.clock.now() => {
                 g.remove(token);
                 GrantStatus::Expired
             }
