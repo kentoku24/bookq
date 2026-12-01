@@ -1451,29 +1451,29 @@ impl Inner {
 
     /// Remove an unapproved join candidate: leader notified, claim dropped,
     /// and `code_consumed` reset so the pairing code works for a retry.
-    fn drop_pending(&mut self, sid: &str, member_id: &str) {
+    fn drop_pending(&mut self, sid: &str, member_id: &str) -> bool {
         if self.session(sid).is_some_and(Self::lifecycle_capable) {
             if self.session(sid).and_then(|s| s.pending.as_ref()).is_none_or(|p| p.id != member_id) {
-                return;
+                return false;
             }
             let ttl = self.code_ttl;
             let Some((pending, rotated)) = self.commit_pending_removal(sid, false, ttl) else {
-                return;
+                return false;
             };
             if !rotated {
                 self.end_session(sid, END_LEFT);
-                return;
+                return true;
             }
-            self.send_member_end(&pending, sid, END_LEFT, false);
+            self.send_member_end(&pending, sid, END_LEFT, true);
             self.send_join_cancel(sid, member_id, END_LEFT);
             self.notify_rotation_to_leader(sid);
-            return;
+            return true;
         }
         let Some(s) = self.session_mut(sid) else {
-            return;
+            return false;
         };
         if s.pending.as_ref().is_none_or(|p| p.id != member_id) {
-            return;
+            return false;
         }
         s.pending = None;
         if s.invitation.state == "pending" {
@@ -1490,6 +1490,7 @@ impl Inner {
             ]);
             self.send_obj(&lid, &frame);
         }
+        false
     }
 
     // ── inbound dispatch ─────────────────────────────────────────────
@@ -1652,8 +1653,10 @@ impl Inner {
         if is_pending {
             // Unapproved candidate: no state flows to it; only bail out.
             if t == "LEAVE" {
-                self.drop_pending(&sid, &mid);
-                self.close_link(link_id, "pending_left", WS_CLOSE_NORMAL);
+                let ordered_close = self.drop_pending(&sid, &mid);
+                if !ordered_close {
+                    self.close_link(link_id, "pending_left", WS_CLOSE_NORMAL);
+                }
             } else {
                 self.reject(link_id, req_id(req), Some(&t), REASON_NOT_PAIRED, None);
             }
@@ -7551,6 +7554,35 @@ mod tests {
         assert!(s.pending.is_none());
         assert_eq!(s.invitation.state, "open");
         assert_eq!(s.invitation.generation, 2);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_pending_leave_queues_end_before_close() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "pl-create"));
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        let (l2, mut r2, close_rx) = mk_link_full(&mut inner, Some(Value::Null), None);
+        let _ = next_json(&mut r2);
+        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "pl-join"));
+        let _ = next_json(&mut r2);
+        drain_texts(&mut r1);
+
+        inner.dispatch(&reg, &l2, &req_named("LEAVE", &sid, protocol::frame(&[]), "pl-leave"));
+        let end = next_json(&mut r2);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["reason"], END_LEFT);
+        assert_eq!(end["scope"], "member");
+        match r2.try_recv() {
+            Ok(OutItem::Close(code, _)) => assert_eq!(code, WS_CLOSE_NORMAL),
+            other => panic!("expected queued close after END, got {:?}", other.is_ok()),
+        }
+        assert!(close_rx.borrow().is_none(), "close must not bypass the ordered queue");
     }
 
     #[tokio::test]
