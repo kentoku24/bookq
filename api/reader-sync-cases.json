@@ -6268,6 +6268,10 @@
      ]
     },
     {
+     "op": "advance_time",
+     "seconds": 121
+    },
+    {
      "op": "link",
      "as": "L3",
      "user": {
@@ -6328,7 +6332,7 @@
          "inviteVersion": 5,
          "state": "open",
          "code": "@invite.code",
-         "expiresInSec": 300,
+         "expiresInSec": 179,
          "guestToken": "@invite.guestToken"
         }
        }
@@ -6371,6 +6375,65 @@
        ],
        "browse": false,
        "browseGeneration": 1
+      }
+     ]
+    },
+    {
+     "op": "link",
+     "as": "L4",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice Tablet",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L4"
+    },
+    {
+     "op": "send",
+     "link": "L4",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-match-after-resume",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L4",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ar-match-after-resume",
+       "request": "MATCH",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "memberId": "@L4.member",
+        "role": "follower",
+        "resumeToken": "@L4.token",
+        "leaderName": "Alice",
+        "trust": "member",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ]
+       }
       }
      ]
     }
