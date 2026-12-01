@@ -279,23 +279,19 @@ capability intersection 成立時:
 - open STATE では `browse:true` と同じ frame に限り、additive metadata として
   `browseOpener`（member id）と `browseOpenerRole` を送る。`browseGeneration` は open
   frame にも入る session-scoped な値で、初期値は 0、closed→open/open→closed の真の遷移、
-  OPEN_WORK commit、capability downgrade、および approved follower removal で increment する。
+  OPEN_WORK/SET_OFFSET manifest commit、および approved follower removal で increment する。
+  capability downgrade・explicit endBrowse・legacy leader close は true open→closed transition を
+  起こす場合に進む。冪等 close（既に closed）と duplicate open では進まない。
   follower removal での increment は意図した結合である: UI_SYNC generation は browse episode だけでなく
   member replacement を跨いだ straggler を落とす compatibility fence を兼ね、removal 前の generation を
-  replacement episode に持ち込めないようにする。冪等 close（既に closed）では進まないが、
-  browse が既に closed でも follower removal と OPEN_WORK commit は進む。
-  さらに **manifest commit（OPEN_WORK・SET_OFFSET のいずれでも）は browse open の
-  有無に関わらず常に epoch を 1 進める**:
-  casual picking（browse を一度も開かない初回作品選び）の mirror traffic は
-  untagged で、commit 後の traffic と区別する手段が世代以外にないため。
-  これにより commit 前に発生した in-flight frame が読書画面に sidebar を
-  重ねるのを untagged-straggler drop が防ぐ。これにより commit 前の因果知識で生成された frame と commit を
-  観測した後の frame を区別できる。冪等 close（既に closed）では進まず、
-  RESUME/reconnect を跨いでも session 終了まで reset しない。
-  duplicate open でも増えない。client mirror seed は自分の DOM 状態ではなく
-  opener member id で決める。opener だけが初期 seed を送り、非 opener は最初の remote frame を
-  適用してから送信 unlock する。generation は open 中だけでなく close 後の STATE でも継続消費し、
-  変化した時は opener/unlock/seed/pending mirror state を新 generation 用に再初期化する
+  replacement episode に持ち込めないようにする。browse が既に closed でも removal では進む。
+  manifest commit も browse open の有無に関わらず常に epoch を 1 進める。casual picking（browse を
+  一度も開かない初回作品選び）の mirror traffic は untagged で、commit 後の traffic と区別する手段が
+  世代以外にないため、commit 前に発生した in-flight frame が読書画面に sidebar を重ねるのを
+  untagged-straggler drop が防ぐ。generation は RESUME/reconnect を跨いでも session 終了まで reset しない。
+  client mirror seed は自分の DOM 状態ではなく opener member id で決める。opener だけが初期 seed を送り、
+  非 opener は最初の remote frame を適用してから送信 unlock する。generation は open 中だけでなく close 後の
+  STATE でも継続消費し、変化した時は opener/unlock/seed/pending mirror state を新 generation 用に再初期化する
 - 一度 generation が存在した後の closed STATE では、capability intersection の有無に関係なく
   additive な `browse:false` と `browseGeneration` を送る。これは close を commit した STATE
   だけの one-shot ではなく、offline 中の close を resume 後にも観測できるよう closed の間保持する。
