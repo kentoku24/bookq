@@ -162,7 +162,7 @@ pub fn sort_file_cmp(a: &str, b: &str) -> Ordering {
 /// classification — the Python side applies its own node assembly
 /// (flatten/cover rules stay in Python so archive/pdf expansion keeps
 /// using the Python cache and extractor paths).
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FsDir {
     pub files: Vec<String>,
     pub archives: Vec<String>,
