@@ -525,9 +525,16 @@ components:
                 - RESUME
                 - LEAVE
                 - SET_ACTIVITY
+                - READY
                 - PING
                 - TRANSPORT_STATE
             payload: {type: object}
+          # READY has a dedicated arm above so relayEpoch is documented there;
+          # keep its legacy enum value here for wire compatibility but exclude
+          # it from this fallback branch to preserve oneOf disjointness.
+          not:
+            properties:
+              type: {const: READY}
 
     PageRef:
       type: object

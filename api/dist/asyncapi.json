@@ -1090,10 +1090,7 @@
             "not": {
               "properties": {
                 "type": {
-                  "enum": [
-                    "RESUME",
-                    "SET_ACTIVITY"
-                  ]
+                  "const": "READY"
                 }
               }
             },
@@ -1108,6 +1105,7 @@
                   "RESUME",
                   "LEAVE",
                   "SET_ACTIVITY",
+                  "READY",
                   "PING",
                   "TRANSPORT_STATE"
                 ]
