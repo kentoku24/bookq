@@ -1794,16 +1794,16 @@
         "requestBody": {
           "content": {
             "application/json": {
+              "examples": {
+                "default": {
+                  "summary": "変更サブツリーのみ刷新",
+                  "value": {
+                    "path": "Series/Work01"
+                  }
+                }
+              },
               "schema": {
                 "additionalProperties": false,
-                "examples": {
-                  "default": {
-                    "summary": "変更サブツリーのみ刷新",
-                    "value": {
-                      "path": "Series/Work01"
-                    }
-                  }
-                },
                 "properties": {
                   "path": {
                     "description": "library 相対パス。先頭 `/`・`.`/`..` 成分・バックスラッシュは不可。空または省略時は全体再構築。",
@@ -1824,7 +1824,9 @@
                   "default": {
                     "summary": "正常系",
                     "value": {
+                      "changed": true,
                       "folders": 3,
+                      "generation": 4,
                       "partial": false,
                       "status": "ok"
                     }
@@ -1833,7 +1835,7 @@
                 "schema": {
                   "properties": {
                     "changed": {
-                      "description": "スコープ刷新で tree 内容が変わったか。全体再構築では省略され得る",
+                      "description": "今回の刷新で tree 内容が変わったか",
                       "type": "boolean"
                     },
                     "folders": {
@@ -1841,7 +1843,7 @@
                       "type": "integer"
                     },
                     "generation": {
-                      "description": "スコープ刷新後の generation。全体再構築では省略され得る",
+                      "description": "刷新後の generation。tree 内容が変わった時だけ増加する",
                       "type": "integer"
                     },
                     "partial": {
@@ -1862,6 +1864,8 @@
                   "required": [
                     "status",
                     "folders",
+                    "generation",
+                    "changed",
                     "partial"
                   ],
                   "type": "object"

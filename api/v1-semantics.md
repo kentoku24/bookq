@@ -24,9 +24,13 @@
 
 - **`kind`**: `"tree"` = フルツリー、`"children"` = `depth`/`path` 指定の部分木。
 - **`generation`**: 1 始まりの整数。ツリー内容が検証済みで変化した時に +1
-  (signature-gated のバックグラウンド走査か `POST /api/v1/index/refresh`)。
-  変化なしの index 再構築では進まない。世代番号は **opaque な単調増加値**として
-  扱うこと (内容のハッシュではない)。
+  (起動時 snapshot 検証、library write 後の scoped refresh、または
+  `POST /api/v1/index/refresh`)。変化なしの index 再構築では進まない。
+  世代番号は **opaque な単調増加値**として扱うこと (内容のハッシュではない)。
+  定常運転で全ディレクトリ signature walk は行わないため、bookq API 外からの
+  変更は必ず scoped/full refresh で報告する。rename/move は旧パスと新パスの
+  両方を指定するのが安全である。report されなかった変更は起動時検証または
+  explicit refresh まで残る。
 - **`since=<gen>`**: `since == 現在の generation` → **304**。古い世代 →
   **200 + 現在のフルツリー** (`{kind:"tree", nodes, generation}` — 差分ではない)。
   この応答には ETag を付けない。
@@ -320,9 +324,10 @@ mtime/size は `fmt_mtime` (`{:.0}`) で整数表記される
   操作にも応じず (fail closed)、TTL sweep で回収される。進行中の分割
   アップロードはデプロイをまたいで再開できないので、デプロイ前に完了
   または破棄しておくこと。
-- **index 反映**: 確定・削除の成功後にバックグラウンド refresh が走り、
-  signature 変化を検証して generation が進む。同期で確実に反映したい
-  クライアントは `POST /api/v1/index/refresh` を使う。
+- **index 反映**: 確定・削除の成功後、サーバは影響パスだけを同期で
+  scoped refresh し、semantic な tree 変化があれば generation を進める。
+  外部からライブラリを直接更新した場合は `POST /api/v1/index/refresh` に
+  変更した library 相対パスを指定して呼ぶ。body 省略時は全体再構築。
 - **delete**: `path` はファイル (単体) またはディレクトリ (再帰)。
   ルート・`.bookq-uploads` 配下は **400**、不存在は **404**。
   reading positions・visibility・クライアント側オフライン cache は

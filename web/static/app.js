@@ -5010,8 +5010,7 @@
     // iOS library.refresh() parity: rescan the index, then reload the tree
     // keeping the current folder.
     try {
-      const res = await _connFetch()(globalThis.BookqApi.endpoints.indexRefresh, {method: "POST"});
-      if (!res.ok) throw new Error("http " + res.status);
+      await globalThis.BookqApi.refreshIndex();
       await loadFolders({preservePath: true});
       // 検索クエリは同一レベルなので syncLevel が維持する — 新しい tree で
       // renderView が再ソートする (サーバー再検索は不要)。

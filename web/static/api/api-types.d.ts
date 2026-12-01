@@ -1110,10 +1110,10 @@ export interface operations {
                         folders: number;
                         /** @description path 指定の局所刷新が使われたか。false は全体再構築または fallback */
                         partial: boolean;
-                        /** @description スコープ刷新後の generation。全体再構築では省略され得る */
-                        generation?: number;
-                        /** @description スコープ刷新で tree 内容が変わったか。全体再構築では省略され得る */
-                        changed?: boolean;
+                        /** @description 刷新後の generation。tree 内容が変わった時だけ増加する */
+                        generation: number;
+                        /** @description 今回の刷新で tree 内容が変わったか */
+                        changed: boolean;
                         /** @description 実際に刷新した library 相対パス */
                         path?: string;
                     };
