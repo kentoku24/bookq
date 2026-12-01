@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
+use crate::folders;
 use crate::serve;
 use crate::state;
 use crate::AppState;
@@ -145,16 +146,10 @@ pub(crate) fn resolve_upload_dir(
         Ok(m) if !m.is_dir() => Err((StatusCode::BAD_REQUEST, "dir is not a directory")),
         Ok(_) => {
             if let Ok(rel) = rp.strip_prefix(library) {
-                if rel
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
+                if rel.components().next().and_then(|c| c.as_os_str().to_str())
                     == Some(UPLOAD_DIR_NAME)
                 {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "dir is the upload staging area",
-                    ));
+                    return Err((StatusCode::BAD_REQUEST, "dir is the upload staging area"));
                 }
             }
             Ok(rp)
@@ -251,10 +246,7 @@ fn session_dir(upload_root: &Path, id: &str) -> PathBuf {
     upload_root.join(id)
 }
 
-fn load_session(
-    upload_root: &Path,
-    id: &str,
-) -> Option<(UploadSession, PathBuf, PathBuf)> {
+fn load_session(upload_root: &Path, id: &str) -> Option<(UploadSession, PathBuf, PathBuf)> {
     if !valid_id(id) {
         return None;
     }
@@ -388,11 +380,7 @@ fn disposition_has_filename(headers: &axum::http::HeaderMap) -> bool {
 
 /// `dir` is resolved + validated by the caller. Streams each `file` field to
 /// a `.bq-tmp-*` sibling then renames; per-file failures land in `errors[]`.
-pub(crate) async fn post_files(
-    st: &AppState,
-    dir: &str,
-    mut mp: Multipart,
-) -> Response {
+pub(crate) async fn post_files(st: &AppState, dir: &str, mut mp: Multipart) -> Response {
     let Some(_root) = st.upload_root.clone() else {
         return uploads_disabled();
     };
@@ -524,11 +512,21 @@ pub(crate) async fn post_files(
     // per-file rejection (unlike unsupported extensions, which are
     // schema-valid input reported under `errors` at 200).
     if files.is_empty() && (errors.is_empty() || saw_malformed) {
-        let msg = if saw_malformed { "malformed multipart body" } else { "no file fields" };
+        let msg = if saw_malformed {
+            "malformed multipart body"
+        } else {
+            "no file fields"
+        };
         return state::detail(StatusCode::BAD_REQUEST, msg);
     }
     if !files.is_empty() {
-        st.index.schedule_refresh(&st.library);
+        // Writes know their exact targets: synchronously patch those paths
+        // instead of scheduling another whole-library signature/scan pass.
+        for entry in &files {
+            if let Some(path) = entry.get("path").and_then(|p| p.as_str()) {
+                let _ = folders::refresh_path(&st.index, &st.library, path).await;
+            }
+        }
     }
     json(
         StatusCode::OK,
@@ -560,25 +558,17 @@ pub(crate) async fn delete_file(st: &AppState, path: &str) -> Response {
     }
     let cand = st.library.join(path);
     if !serve::is_within(&st.library, &cand) {
-        return state::detail(
-            StatusCode::FORBIDDEN,
-            "path escapes library root",
-        );
+        return state::detail(StatusCode::FORBIDDEN, "path escapes library root");
     }
     let library = st.library.clone();
     let path_owned = path.to_string();
     let out = tokio::task::spawn_blocking(move || {
-        let rp = serve::realpath(&cand)
-            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let rp = serve::realpath(&cand).map_err(|_| StatusCode::NOT_FOUND)?;
         if rp == library {
             return Err(StatusCode::BAD_REQUEST);
         }
         if let Ok(rel) = rp.strip_prefix(&library) {
-            if rel
-                .components()
-                .next()
-                .and_then(|c| c.as_os_str().to_str())
-                == Some(UPLOAD_DIR_NAME)
+            if rel.components().next().and_then(|c| c.as_os_str().to_str()) == Some(UPLOAD_DIR_NAME)
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -592,24 +582,20 @@ pub(crate) async fn delete_file(st: &AppState, path: &str) -> Response {
         };
         match res {
             Ok(()) => Ok(kind),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(StatusCode::NOT_FOUND)
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
             Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         }
     })
     .await;
     match out {
         Ok(Ok(kind)) => {
-            st.index.schedule_refresh(&st.library);
+            let _ = folders::refresh_path(&st.index, &st.library, &path_owned).await;
             json(
                 StatusCode::OK,
                 serde_json::json!({"deleted": path_owned, "kind": kind}),
             )
         }
-        Ok(Err(StatusCode::NOT_FOUND)) => {
-            state::detail(StatusCode::NOT_FOUND, "not found")
-        }
+        Ok(Err(StatusCode::NOT_FOUND)) => state::detail(StatusCode::NOT_FOUND, "not found"),
         Ok(Err(StatusCode::BAD_REQUEST)) => {
             state::detail(StatusCode::BAD_REQUEST, "cannot delete this path")
         }
@@ -641,20 +627,14 @@ pub(crate) async fn uploads_init(st: &AppState, body: &[u8], owner: &str) -> Res
         return state::detail(StatusCode::BAD_REQUEST, msg);
     }
     if !upload_suffix(&init.name) {
-        return state::detail(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported file type",
-        );
+        return state::detail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported file type");
     }
     if init.size == 0 {
         return state::detail(StatusCode::BAD_REQUEST, "size must be >= 1");
     }
     if let Some(cap) = max_upload_bytes() {
         if init.size > cap {
-            return state::detail(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "size exceeds upload limit",
-            );
+            return state::detail(StatusCode::PAYLOAD_TOO_LARGE, "size exceeds upload limit");
         }
     }
     if let Err((c, m)) = resolve_upload_dir(&st.library, &init.dir) {
@@ -794,22 +774,12 @@ pub(crate) async fn upload_append(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     let Some(clen) = clen else {
-        return state::detail(
-            StatusCode::BAD_REQUEST,
-            "Content-Length required",
-        );
+        return state::detail(StatusCode::BAD_REQUEST, "Content-Length required");
     };
     if sess.offset.saturating_add(clen) > sess.size {
-        return state::detail(
-            StatusCode::BAD_REQUEST,
-            "chunk exceeds declared size",
-        );
+        return state::detail(StatusCode::BAD_REQUEST, "chunk exceeds declared size");
     }
-    let mut f = match tokio::fs::OpenOptions::new()
-        .append(true)
-        .open(&blob)
-        .await
-    {
+    let mut f = match tokio::fs::OpenOptions::new().append(true).open(&blob).await {
         Ok(f) => f,
         Err(_) => {
             return state::detail(
@@ -858,15 +828,9 @@ pub(crate) async fn upload_append(
         }
     }
     if io_fail || received != clen {
-        return state::detail(
-            StatusCode::BAD_REQUEST,
-            "incomplete chunk body",
-        );
+        return state::detail(StatusCode::BAD_REQUEST, "incomplete chunk body");
     }
-    json(
-        StatusCode::OK,
-        serde_json::json!({"offset": sess.offset}),
-    )
+    json(StatusCode::OK, serde_json::json!({"offset": sess.offset}))
 }
 
 /// POST /api/v1/library/uploads/{id}/finalize — `offset == size` required;
@@ -904,10 +868,7 @@ pub(crate) async fn upload_finalize(st: &AppState, id: &str, owner: &str) -> Res
         return state::detail(StatusCode::BAD_REQUEST, msg);
     }
     if !upload_suffix(&sess.name) {
-        return state::detail(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported file type",
-        );
+        return state::detail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported file type");
     }
     let target = match resolve_upload_dir(&st.library, &sess.dir) {
         Ok(p) => p,
@@ -934,14 +895,14 @@ pub(crate) async fn upload_finalize(st: &AppState, id: &str, owner: &str) -> Res
     };
     match placed {
         Ok(Ok(dest)) => {
-            st.index.schedule_refresh(&st.library);
             let mut e = placed_entry(&sess.dir, &dest);
+            if let Some(path) = e.get("path").and_then(|p| p.as_str()).map(str::to_string) {
+                let _ = folders::refresh_path(&st.index, &st.library, &path).await;
+            }
             e["size"] = serde_json::json!(sess.size);
             json(StatusCode::OK, e)
         }
-        Ok(Err("conflict")) => {
-            state::detail(StatusCode::CONFLICT, "no free filename slot")
-        }
+        Ok(Err("conflict")) => state::detail(StatusCode::CONFLICT, "no free filename slot"),
         _ => state::detail(StatusCode::INTERNAL_SERVER_ERROR, "finalize failed"),
     }
 }
@@ -1128,10 +1089,7 @@ mod tests {
     #[test]
     fn sweep_drops_stale_sessions() {
         let d = tmpdir("sweep");
-        for (id, created) in [
-            ("old", 0u64),
-            ("new", now_secs()),
-        ] {
+        for (id, created) in [("old", 0u64), ("new", now_secs())] {
             let id = if id == "old" {
                 "a".repeat(32)
             } else {
@@ -1243,10 +1201,7 @@ mod tests {
                         let _g = lock.lock().unwrap();
                         let dest = dedupe_name(&d, "a.rar").unwrap();
                         std::fs::write(&dest, b"x").unwrap();
-                        dest.file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .into_owned()
+                        dest.file_name().unwrap().to_string_lossy().into_owned()
                     })
                 })
                 .collect();
