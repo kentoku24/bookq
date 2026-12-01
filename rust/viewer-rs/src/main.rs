@@ -1341,10 +1341,51 @@ async fn guest_redeem(State(st): State<AppState>, req: Request<Body>) -> Respons
 
 // ── M8: /ws/reader-sync ────────────────────────────────────────────────────
 
+fn authority_without_default_port(scheme: &str, authority: &str) -> String {
+    let a = authority.trim().to_ascii_lowercase();
+    match scheme {
+        "http" => a.strip_suffix(":80").unwrap_or(&a).to_string(),
+        "https" => a.strip_suffix(":443").unwrap_or(&a).to_string(),
+        _ => a,
+    }
+}
+
+/// Browser WebSocket handshakes carry Origin; native clients generally do
+/// not. A present Origin must be a bare http(s) origin whose authority is
+/// the Host being upgraded. This is the server-side CSWSH boundary while
+/// still allowing the deployment's choice of scheme/proxy and non-browser
+/// clients without an Origin header.
+fn ws_origin_allowed(headers: &axum::http::HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let (scheme, authority) = origin
+        .strip_prefix("http://")
+        .map(|a| ("http", a))
+        .or_else(|| origin.strip_prefix("https://").map(|a| ("https", a)))
+        .unwrap_or(("", ""));
+    if scheme.is_empty()
+        || authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || host.trim().is_empty()
+        || host.contains(['/', '?', '#', '@'])
+    {
+        return false;
+    }
+    authority_without_default_port(scheme, authority)
+        == authority_without_default_port(scheme, host)
+}
+
 /// `/ws/reader-sync` — non-upgrade requests fall through to the
 /// `WebSocketUpgrade` extractor's rejection; unauthenticated handshakes
 /// answer HTTP 403.
 async fn reader_sync_ws(State(st): State<AppState>, req: Request<Body>) -> Response {
+    if !ws_origin_allowed(req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some((user, is_guest)) = st.resolve_ws_user(req.headers()) else {
         return StatusCode::FORBIDDEN.into_response();
     };
@@ -1967,6 +2008,21 @@ mod handler_tests {
         let mut res = state::detail(StatusCode::OK, "ok");
         apply_security_headers(&mut res, &extra, false);
         assert!(!res.headers().contains_key("content-security-policy"));
+    }
+
+    #[test]
+    fn ws_origin_must_match_host_when_present() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
+        assert!(ws_origin_allowed(&h), "native clients may omit Origin");
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example"));
+        assert!(ws_origin_allowed(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!ws_origin_allowed(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example/path"));
+        assert!(!ws_origin_allowed(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("javascript://bookq.example"));
+        assert!(!ws_origin_allowed(&h));
     }
 
     /// #631 follow-up: only bare scheme://host[:port] origins survive —
