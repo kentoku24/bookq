@@ -11,15 +11,18 @@
 //! latest session id, and so on — the binding semantics documented in
 //! the case-file header.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, watch};
 
-use super::{catalog, model, protocol, BulkQ, Link, LoadJob, OutItem, Registry};
+use super::{
+    catalog, model, protocol, BulkQ, Clock, Entropy, EntropyPurpose, Link, LoadJob, ManualClock,
+    OutItem, Registry,
+};
 use crate::folders::IndexState;
 
 fn cases_path() -> PathBuf {
@@ -171,6 +174,10 @@ struct LinkDriver {
     link_id: String,
     rx: mpsc::Receiver<OutItem>,
     bulk: Arc<std::sync::Mutex<BulkQ>>,
+    /// Non-heartbeat frames observed while `advance_time` maintains the
+    /// transport heartbeat. They are re-emitted before newly drained frames
+    /// so time advancement never silently drops lifecycle output.
+    deferred: VecDeque<Value>,
     #[allow(dead_code)]
     close_rx: watch::Receiver<Option<(u16, String)>>,
 }
@@ -183,7 +190,7 @@ impl LinkDriver {
     ) -> Self {
         let (tx, rx) = mpsc::channel(reg.send_queue_max());
         let (close_tx, close_rx) = watch::channel(None);
-        let link = Link::new(tx, close_tx, user, guest_token, Instant::now(),
+        let link = Link::new(tx, close_tx, user, guest_token, reg.clock.now(),
                              reg.heartbeat_interval());
         let bulk = link.bulk.clone();
         let link_id = reg
@@ -191,11 +198,12 @@ impl LinkDriver {
             .lock()
             .await
             .register_link(link, reg.heartbeat_interval());
-        Self { link_id, rx, bulk, close_rx }
+        Self { link_id, rx, bulk, deferred: VecDeque::new(), close_rx }
     }
 
-    /// Every pending outbound frame, bulk blocks expanded in place.
-    fn drain(&mut self) -> Vec<Value> {
+    /// Every pending outbound frame currently in the transport queues,
+    /// bulk blocks expanded in place.
+    fn drain_transport(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(item) = self.rx.try_recv() {
             match item {
@@ -214,12 +222,24 @@ impl LinkDriver {
         }
         out
     }
+
+    /// Every observable outbound frame: frames deferred during heartbeat
+    /// maintenance first (they were emitted earlier), then the live queues.
+    fn drain(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Some(frame) = self.deferred.pop_front() {
+            out.push(frame);
+        }
+        out.extend(self.drain_transport());
+        out
+    }
 }
 
 // ── case runner ──────────────────────────────────────────────────────
 
 struct Driver {
     reg: Arc<Registry>,
+    clock: ManualClock,
     bindings: Bindings,
     links: HashMap<String, LinkDriver>,
     senders: HashMap<String, String>, // requestId -> link name
@@ -250,6 +270,55 @@ impl Driver {
         self.reg.detach_link(&lid).await;
     }
 
+    /// Move the manual clock and run the core tick in small slices. Each
+    /// slice answers transport PINGs with PONGs, so lifecycle expiry cases
+    /// model responsive clients instead of accidentally testing the
+    /// no-response timeout. Non-PING frames emitted during the advance are
+    /// deferred back into the link's observable stream.
+    async fn advance_time(&mut self, seconds: f64) {
+        if !seconds.is_finite() || seconds < 0.0 {
+            panic!("advance_time seconds must be a finite non-negative number");
+        }
+        let mut remaining = seconds;
+        while remaining > f64::EPSILON {
+            let step = remaining.min(1.0);
+            self.clock.advance(Duration::from_secs_f64(step));
+            remaining -= step;
+            {
+                let mut inner = self.reg.inner.lock().await;
+                inner.tick();
+            }
+            self.answer_pings().await;
+        }
+    }
+
+    async fn tick(&mut self) {
+        let mut inner = self.reg.inner.lock().await;
+        inner.tick();
+    }
+
+    async fn answer_pings(&mut self) {
+        let mut names: Vec<String> = self.links.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let mut saw_ping = false;
+            {
+                let link = self.links.get_mut(&name).expect("unknown link");
+                for frame in link.drain_transport() {
+                    if frame["type"].as_str() == Some("PING") {
+                        saw_ping = true;
+                    } else {
+                        link.deferred.push_back(frame);
+                    }
+                }
+            }
+            if saw_ping {
+                let lid = self.links[&name].link_id.clone();
+                self.reg.handle_raw(&lid, br#"{"v":1,"type":"PONG"}"#).await;
+            }
+        }
+    }
+
     /// Drain+harvest a link until quiesced — loads commit through a
     /// spawned task, so yield until no session has a pending load and
     /// the queue is empty. Frames return in wire order.
@@ -277,6 +346,17 @@ impl Driver {
     }
 }
 
+fn entropy_purpose(v: &Value) -> EntropyPurpose {
+    match v.as_str().unwrap_or("") {
+        "resumeToken" | "resume_token" => EntropyPurpose::ResumeToken,
+        "matchToken" | "match_token" => EntropyPurpose::MatchToken,
+        "inviteCode" | "invite_code" => EntropyPurpose::InviteCode,
+        "guestGrant" | "guest_grant" => EntropyPurpose::GuestGrant,
+        "relayEpoch" | "relay_epoch" => EntropyPurpose::RelayEpoch,
+        other => panic!("unknown entropy purpose {other}"),
+    }
+}
+
 fn user_json(u: &Value) -> Option<Value> {
     if u.is_null() {
         None
@@ -298,10 +378,14 @@ async fn run_case(doc: &Value, case: &Value) {
         );
     }
 
-    let reg = Registry::new(
+    let (clock, manual_clock) = Clock::manual();
+    let entropy = Entropy::scripted();
+    let reg = Registry::with_clock_and_entropy(
         Arc::new(IndexState::new()),
         PathBuf::from("/nonexistent"),
         None,
+        clock,
+        entropy.clone(),
     );
     if rkey.is_some() {
         let specs_c = specs.clone();
@@ -337,6 +421,7 @@ async fn run_case(doc: &Value, case: &Value) {
 
     let mut drv = Driver {
         reg,
+        clock: manual_clock,
         bindings,
         links: HashMap::new(),
         senders: HashMap::new(),
@@ -445,7 +530,23 @@ async fn run_case(doc: &Value, case: &Value) {
                     serde_json::to_string_pretty(&got).unwrap(),
                 );
             }
-            "tick" => panic!("{at}: tick unsupported (real-clock core)"),
+            "tick" => drv.tick().await,
+            "advance_time" => {
+                let seconds = step
+                    .get("seconds")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or_else(|| panic!("{at}: advance_time requires numeric seconds"));
+                drv.advance_time(seconds).await;
+            }
+            "entropy_fail" => {
+                let purpose = entropy_purpose(&step["purpose"]);
+                let count = step.get("count").and_then(|v| v.as_u64());
+                drv.reg.entropy.fail_entropy(purpose, count);
+            }
+            "entropy_reset" => {
+                let purpose = step.get("purpose").map(entropy_purpose);
+                drv.reg.entropy.clear_entropy_failure(purpose);
+            }
             other => panic!("{at}: unknown op {other}"),
         }
     }

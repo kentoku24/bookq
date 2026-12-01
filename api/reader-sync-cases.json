@@ -1,6 +1,6 @@
 {
  "format": 1,
- "doc": "Canonical golden-frame cases for /ws/reader-sync (#210). Every implementation adapter drives its in-process session core through `steps` and must emit the exact frame sequence in each `expect`. Dynamic values use @bindings harvested from received frames: @<link>.link, @<link>.member, @<link>.token, @session, @code, @digest, @leader.member, @follower.member, @manifest.canonical (canonical JSON text of the case's resolver manifest; single-chunk cases only). Ops: link/send/expect/drain/detach/tick. Every client request carries the full request envelope {v, requestId, sessionId, workEpoch, baseRevision, type, payload} — lifecycle ops use sessionId:null workEpoch:0 baseRevision:0. Distinct logical requests must use unique requestIds within a case: .member/.token bindings resolve the sending link by requestId alone, so a second link reusing an id mis-attributes. A retransmission of the same logical request on the same link intentionally repeats that requestId (the dedup cases depend on this). tick currently has no live adapter implementation — the Python harness is retired and the rs adapter panics on it (real-clock core), so cases must not use it unless harness support is added.",
+ "doc": "Canonical golden-frame cases for /ws/reader-sync (#210). Every implementation adapter drives its in-process session core through `steps` and must emit the exact frame sequence in each `expect`. Dynamic values use @bindings harvested from received frames: @<link>.link, @<link>.member, @<link>.token, @session, @code, @digest, @leader.member, @follower.member, @manifest.canonical (canonical JSON text of the case's resolver manifest; single-chunk cases only). Ops: link/send/expect/drain/detach/tick/advance_time/entropy_fail/entropy_reset. Every client request carries the full request envelope {v, requestId, sessionId, workEpoch, baseRevision, type, payload} — lifecycle ops use sessionId:null workEpoch:0 baseRevision:0. Distinct logical requests must use unique requestIds within a case: .member/.token bindings resolve the sending link by requestId alone, so a second link reusing an id mis-attributes. A retransmission of the same logical request on the same link intentionally repeats that requestId (the dedup cases depend on this). tick executes one core tick at the current manual clock; advance_time(seconds) advances the manual clock in small slices, ticking and answering transport PINGs with PONGs so responsive-client lifecycle deadlines can be tested independently of heartbeat liveness. entropy_fail {purpose,count?} selectively fails resumeToken/matchToken/inviteCode/guestGrant/relayEpoch mints; entropy_reset clears one purpose or all.",
  "resolver": {
   "work": {
    "folder": "work",
@@ -82,7 +82,7 @@
         "memberId": "@L1.member",
         "role": "leader",
         "resumeToken": "@L1.token",
-        "expiresInSec": 299,
+        "expiresInSec": 300,
         "guestToken": "@L1.guestToken",
         "trust": "member",
         "features": [
@@ -94,7 +94,7 @@
          "state": "open",
          "code": "@code",
          "guestToken": "@L1.guestToken",
-         "expiresInSec": 299,
+         "expiresInSec": 300,
          "inviteVersion": 1
         },
         "serverFeatures": [
@@ -5244,6 +5244,372 @@
         "top": 55,
         "viewH": 100,
         "mode": "tile"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_invite_expiry_deterministic",
+   "title": "advance_time drives invite expiry without relying on real time",
+   "steps": [
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "lc-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "CREATE",
+      "payload": {}
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "advance_time",
+     "seconds": 301
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "reason": "code_expired"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_resume_expiry_deterministic",
+   "title": "advance_time drives offline-member resume expiry",
+   "setup": "pairing",
+   "steps": [
+    {
+     "op": "detach",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "advance_time",
+     "seconds": 301
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "reason": "resume_expired"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_rotation_invite_code_failure_deterministic",
+   "title": "selective inviteCode mint failure fails rotation closed",
+   "setup": "pairing",
+   "features": {
+    "L1": [
+     "pair-lifecycle-v1"
+    ],
+    "L2": [
+     "pair-lifecycle-v1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "entropy_fail",
+     "purpose": "inviteCode",
+     "count": 1
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "rot-kick",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 2,
+      "type": "KICK",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "reason": "kicked"
+      }
+     ]
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "reason": "kicked"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_guest_grant_failure_deterministic",
+   "title": "selective guestGrant mint failure rejects CREATE closed",
+   "steps": [
+    {
+     "op": "entropy_fail",
+     "purpose": "guestGrant",
+     "count": 1
+    },
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "grant-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "CREATE",
+      "payload": {}
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "REJECT",
+       "requestId": "grant-create",
+       "request": "CREATE",
+       "reason": "internal_error",
+       "sessionId": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_relay_epoch_null_deterministic",
+   "title": "selective relayEpoch mint failure leaves a null epoch in MEMBER_EPOCH",
+   "steps": [
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "null-relay-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "CREATE",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L2",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice iPad",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "null-relay-join",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "entropy_fail",
+     "purpose": "relayEpoch",
+     "count": 1
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "null-relay-approve",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 1,
+      "type": "APPROVE",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "null-relay-approve",
+       "request": "APPROVE",
+       "sessionId": "@session",
+       "data": {}
+      },
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 0,
+       "relayEpoch": null
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 2,
+       "memberEpoch": 0,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "selecting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        },
+        "@L2.member": {
+         "role": "follower",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice iPad",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ]
+      },
+      {
+       "v": 1,
+       "type": "INVITE",
+       "sessionId": "@session",
+       "invite": {
+        "inviteEpoch": 1,
+        "inviteVersion": 3,
+        "state": "closed",
+        "code": null,
+        "expiresInSec": 300,
+        "guestToken": null
        }
       }
      ]
