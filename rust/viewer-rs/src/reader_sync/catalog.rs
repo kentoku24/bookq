@@ -475,12 +475,6 @@ pub fn manifest_digest(manifest: &Value) -> Result<String, ManifestError> {
     Ok(format!("sha256:{:x}", Sha256::digest(data.as_bytes())))
 }
 
-/// Canonical wire bytes of the full manifest dict.
-#[allow(dead_code)]
-pub fn encode_manifest(manifest: &Value) -> Vec<u8> {
-    canonical(manifest).into_bytes()
-}
-
 /// Split the canonical manifest bytes into bounded chunk dicts.
 pub fn split_manifest(manifest: &Value) -> Result<Vec<Value>, ManifestError> {
     let digest = match manifest.get("digest").and_then(|v| v.as_str()) {
@@ -555,28 +549,6 @@ impl ManifestCache {
         if !same {
             self.tree = Some(cache.clone());
             self.items.clear();
-        }
-    }
-
-    /// Returns the cached manifest core for (folder, offset) or builds it.
-    #[allow(dead_code)]
-    pub fn get_or_build<F>(
-        &mut self,
-        cache: &std::sync::Arc<crate::folders::CacheData>,
-        key: (String, i64),
-        build: F,
-    ) -> Result<Value, ManifestError>
-    where
-        F: FnOnce() -> Result<Value, ManifestError>,
-    {
-        self.reset_for(cache);
-        match self.items.get(&key) {
-            Some(v) => Ok(v.clone()),
-            None => {
-                let v = build()?;
-                self.items.insert(key, v.clone());
-                Ok(v)
-            }
         }
     }
 }

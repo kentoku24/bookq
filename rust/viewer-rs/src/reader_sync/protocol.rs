@@ -40,15 +40,6 @@ pub const REQUEST_TYPES: &[&str] = &[
     "TRANSPORT_STATE",
     "UI_SYNC",
 ];
-#[allow(dead_code)]
-pub const PHASES: &[&str] = &[
-    "waiting",
-    "loading",
-    "reading",
-    "selecting",
-    "paused",
-    "ended",
-];
 pub const ROLES: &[&str] = &["leader", "follower"];
 pub const SIDES: &[&str] = &["right", "left"];
 pub const SIGNAL_KINDS: &[&str] = &["offer", "answer", "ice"];

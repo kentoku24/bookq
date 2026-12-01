@@ -195,42 +195,6 @@ pub fn turn_index(
     Ok((target).clamp(lo as i64, hi as i64))
 }
 
-/// Canonical projection: which ref this member renders.
-#[allow(dead_code)]
-pub fn assigned_ref<'a>(
-    spread: &'a Spread,
-    role: &str,
-    leader_side: &str,
-) -> Result<Option<&'a PageRef>, ModelError> {
-    if !["right", "left"].contains(&leader_side) {
-        return err(
-            "ERR_RANGE",
-            format!("leader_side must be right|left, got {leader_side}"),
-        );
-    }
-    let side = match role {
-        "leader" => leader_side,
-        "follower" => {
-            if leader_side == "right" {
-                "left"
-            } else {
-                "right"
-            }
-        }
-        _ => {
-            return err(
-                "ERR_MALFORMED",
-                format!("role must be leader|follower, got {role}"),
-            )
-        }
-    };
-    Ok(if side == "right" {
-        Some(&spread.right)
-    } else {
-        spread.left.as_ref()
-    })
-}
-
 pub fn serialize_spread(s: &Spread) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), Value::String(s.id.clone()));

@@ -44,8 +44,6 @@ pub const CODE_DIGITS: usize = 6;
 pub const WS_CLOSE_NORMAL: u16 = 1000;
 pub const WS_CLOSE_POLICY: u16 = 1008;
 pub const WS_CLOSE_TOO_BIG: u16 = 1009;
-#[allow(dead_code)]
-pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
 
 // ── REJECT reasons (machine-readable; stable for clients) ──────────────────
 
@@ -631,7 +629,6 @@ pub struct Member {
     pub role: String, // "leader" | "follower"
     pub name: String,
     pub resume_token: String,
-    pub session_id: Option<String>,
     pub link_id: Option<String>,
     pub status: String, // active | suspended | offline | pending
     /// Trust class fixed at admission. Unlike `role` this never changes for
@@ -650,7 +647,6 @@ pub struct Member {
     pub capabilities: Vec<String>,
     pub offline_since: Option<Instant>,
     pub dc_state: String, // up | down
-    pub last_applied: Option<Value>,
     pub ui_sync_window_start: Instant,
     pub ui_sync_count: u32,
 }
@@ -661,7 +657,6 @@ impl Member {
     fn new(
         role: &str,
         name: String,
-        session_id: &str,
         link_id: &str,
         status: &str,
         trust: &str,
@@ -678,7 +673,6 @@ impl Member {
             role: role.to_string(),
             name,
             resume_token: entropy.token(EntropyPurpose::ResumeToken)?,
-            session_id: Some(session_id.to_string()),
             link_id: Some(link_id.to_string()),
             status: status.to_string(),
             trust: trust.to_string(),
@@ -688,7 +682,6 @@ impl Member {
             capabilities,
             offline_since: None,
             dc_state: "down".into(),
-            last_applied: None,
             // py default 0.0 (monotonic epoch): the first UI_SYNC always
             // sees elapsed >= the window and starts a fresh quota window.
             ui_sync_window_start: now
@@ -702,15 +695,12 @@ impl Member {
 #[derive(Debug, Clone)]
 pub struct LoadJob {
     pub seq: i64,
-    #[allow(dead_code)]
     pub kind: String,
     pub folder: String,
     pub page: Value,
     pub offset: Value,
     pub request_id: String,
     pub member_id: String,
-    #[allow(dead_code)]
-    pub role: String,
     /// Bootstrap-generated load. An automatic load is best-effort only and
     /// must never displace a deliberate (non-auto) pick.
     pub auto: bool,
@@ -725,8 +715,6 @@ pub struct Invitation {
     pub generation: i64,
     pub state_version: i64,
     pub state: String, // open | pending | closed | none
-    #[allow(dead_code)]
-    pub issued_at: Instant,
     pub offer_started_at: Option<Instant>,
     pub expires_at: Instant,
     pub code: String,
@@ -741,7 +729,6 @@ impl Invitation {
             generation: 1,
             state_version: 1,
             state: "none".into(),
-            issued_at: now,
             offer_started_at: None,
             expires_at: now + ttl,
             code: String::new(),
@@ -1492,9 +1479,6 @@ impl Inner {
         if s.pending.as_ref().is_none_or(|p| p.id != member_id) {
             return;
         }
-        if let Some(p) = s.pending.as_mut() {
-            p.session_id = None;
-        }
         s.pending = None;
         if s.invitation.state == "pending" {
             s.invitation.state = "open".into();
@@ -1943,7 +1927,6 @@ impl Inner {
             generation: generation + 1,
             state_version: version + 1,
             state: "open".into(),
-            issued_at: now,
             offer_started_at: if leader_active { Some(now) } else { None },
             expires_at: now + ttl,
             code,
@@ -2055,8 +2038,7 @@ impl Inner {
             // session-scoped termination after grant revocation.
             return Some((pending_snapshot, false));
         }
-        let mut pending = self.session_mut(sid)?.pending.take()?;
-        pending.session_id = None;
+        let pending = self.session_mut(sid)?.pending.take()?;
         if exclude {
             if let Some(subject) = &pending.authenticated_subject {
                 let initiator = self.session(sid)?.initiator_subject.clone();
@@ -2083,8 +2065,7 @@ impl Inner {
             // still-connected member, rather than a premature success END.
             return Some((target_snapshot, None, false));
         }
-        let mut target = self.session_mut(sid)?.members.remove(pos);
-        target.session_id = None;
+        let target = self.session_mut(sid)?.members.remove(pos);
         if exclude {
             if let Some(subject) = &target.authenticated_subject {
                 let initiator = self.session(sid)?.initiator_subject.clone();
@@ -2189,7 +2170,6 @@ impl Inner {
             generation: 1,
             state_version: 1,
             state: "open".into(),
-            issued_at: now,
             offer_started_at: Some(now),
             expires_at: now + reg.code_ttl,
             code: code.clone(),
@@ -2200,7 +2180,6 @@ impl Inner {
         let Some(member) = Member::new(
             "leader",
             name,
-            &sid,
             link_id,
             "active",
             TRUST_MEMBER,
@@ -2416,7 +2395,6 @@ impl Inner {
         let Some(member) = Member::new(
             "follower",
             name,
-            sid,
             link_id,
             "pending",
             trust,
@@ -2782,13 +2760,12 @@ impl Inner {
         let mid = member_id.unwrap();
         let capabilities = payload_features(payload);
         let lifecycle_capable = capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE);
-        let (paired, lifecycle_dependent, invitation_open) = self.session(&sid).map(|s| {
+        let (lifecycle_dependent, invitation_open) = self.session(&sid).map(|s| {
             (
-                s.paired(),
                 s.member_epoch > 0 || s.invitation.generation > 1,
                 s.invitation.state == "open",
             )
-        }).unwrap_or((false, false, false));
+        }).unwrap_or((false, false));
         if stored_role == "leader" && !lifecycle_capable && lifecycle_dependent {
             self.end_session(&sid, REASON_UNSUPPORTED);
             self.reject(
@@ -2953,11 +2930,12 @@ impl Inner {
             self.reject(link_id, req_id(req), Some("KICK"), REASON_UNSUPPORTED, Some(sid));
             return;
         }
-        let target_id = req["payload"].get("memberId").and_then(|v| v.as_str()).map(str::to_string);
-        let Some(target_id) = target_id else {
-            self.reject(link_id, req_id(req), Some("KICK"), REASON_MALFORMED, Some(sid));
-            return;
-        };
+        // parse_request validates KICK.memberId as a non-empty string before
+        // dispatch; the pre-memberId malformed branch is unreachable here.
+        let target_id = req["payload"]["memberId"]
+            .as_str()
+            .expect("validated KICK memberId")
+            .to_string();
         let is_follower = self.session(sid).is_some_and(|s| {
             s.members.iter().any(|m| m.id == target_id && m.role == "follower")
         });
@@ -3704,18 +3682,6 @@ impl Inner {
             }
             "APPLIED" => {
                 // client-side apply report: acknowledged, never a broadcast.
-                if let Some(m) = self.member_mut(sid, eff_id) {
-                    m.last_applied = Some(protocol::frame(&[
-                        (
-                            "requestId",
-                            payload.get("requestId").cloned().unwrap_or(Value::Null),
-                        ),
-                        (
-                            "revision",
-                            req.get("baseRevision").cloned().unwrap_or(Value::Null),
-                        ),
-                    ]));
-                }
                 let resp = protocol::frame(&[
                     ("v", Value::from(protocol::PROTOCOL_VERSION)),
                     ("type", Value::String("ACK".into())),
@@ -3808,7 +3774,6 @@ impl Inner {
                 offset: offset.clone(),
                 request_id: req["requestId"].as_str().unwrap_or("").to_string(),
                 member_id: member_id.to_string(),
-                role: role.to_string(),
                 auto,
                 ack_frame: None,
             };
@@ -4661,7 +4626,6 @@ mod tests {
             offset: Value::from(0),
             request_id: "open-cache-hit".into(),
             member_id: "leader-member".into(),
-            role: "leader".into(),
             auto: false,
             ack_frame: None,
         };
@@ -4725,7 +4689,6 @@ mod tests {
             offset: Value::from(0),
             request_id: "open-cache-recheck".into(),
             member_id: "leader-member".into(),
-            role: "leader".into(),
             auto: false,
             ack_frame: None,
         };
