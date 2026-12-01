@@ -6377,6 +6377,267 @@
    ]
   },
   {
+   "id": "lifecycle_dedup_namespace_replacement_noncrossing",
+   "title": "replacement follower can reuse a removed member requestId because removal destroys that dedup namespace",
+   "setup": "paired_open",
+   "resolver": "work",
+   "features": {
+    "L1": [
+     "pair-lifecycle-v1"
+    ],
+    "L2": [
+     "pair-lifecycle-v1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-collision",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 4,
+      "type": "READY",
+      "payload": {
+       "manifestVersion": 1,
+       "relayEpoch": "@relayEpoch"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ns-collision",
+       "request": "READY",
+       "sessionId": "@session",
+       "data": {}
+      },
+      {
+       "v": 1,
+       "type": "APPLIED",
+       "sessionId": "@session",
+       "requestId": "ns-collision",
+       "revision": 5,
+       "by": "follower"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 5,
+       "memberEpoch": 0,
+       "workEpoch": 1,
+       "manifestVersion": 1,
+       "phase": "loading",
+       "spreadId": "c0:s0",
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        },
+        "@L2.member": {
+         "role": "follower",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Bob",
+         "ready": true
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 1
+      }
+     ]
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-kick",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 5,
+      "type": "KICK",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice Tablet",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-rejoin",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@invite.code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-approve",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 6,
+      "type": "APPROVE",
+      "payload": {
+       "memberId": "@L3.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-collision",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 7,
+      "type": "READY",
+      "payload": {
+       "manifestVersion": 1,
+       "relayEpoch": "@relayEpoch"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ns-collision",
+       "request": "READY",
+       "sessionId": "@session",
+       "data": {}
+      },
+      {
+       "v": 1,
+       "type": "APPLIED",
+       "sessionId": "@session",
+       "requestId": "ns-collision",
+       "revision": 8,
+       "by": "follower"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 8,
+       "memberEpoch": 1,
+       "workEpoch": 1,
+       "manifestVersion": 1,
+       "phase": "loading",
+       "spreadId": "c0:s0",
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        },
+        "@L3.member": {
+         "role": "follower",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice Tablet",
+         "ready": true
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "lifecycle_invite_expiry_deterministic",
    "title": "advance_time drives invite expiry without relying on real time",
    "steps": [
