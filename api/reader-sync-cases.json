@@ -6666,6 +6666,175 @@
    ]
   },
   {
+   "id": "lifecycle_mixed_replacement_stays_server_ws",
+   "title": "lifecycle-incapable replacement receives no MEMBER_EPOCH and cannot upgrade to WebRTC DC",
+   "setup": "pairing",
+   "features": {
+    "L1": [
+     "pair-lifecycle-v1"
+    ],
+    "L2": [
+     "pair-lifecycle-v1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "mix-kick",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 2,
+      "type": "KICK",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice Tablet",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "mix-join",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@invite.code",
+       "features": []
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "mix-approve",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 3,
+      "type": "APPROVE",
+      "payload": {
+       "memberId": "@L3.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 4,
+       "memberEpoch": 1,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "selecting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        },
+        "@L3.member": {
+         "role": "follower",
+         "status": "active",
+         "trust": "member",
+         "features": [],
+         "name": "Alice Tablet",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 1
+      }
+     ]
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "mix-dc-up",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 4,
+      "type": "TRANSPORT_STATE",
+      "payload": {
+       "state": "up"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "REJECT",
+       "requestId": "mix-dc-up",
+       "request": "TRANSPORT_STATE",
+       "reason": "unsupported",
+       "sessionId": "@session"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "lifecycle_relay_epoch_missing_and_stale_fail_closed",
    "title": "after memberEpoch rotation leader-link relayed ops require the current relayEpoch",
    "setup": "pairing",
