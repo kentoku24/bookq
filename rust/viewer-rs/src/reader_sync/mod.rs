@@ -399,14 +399,16 @@ fn new_id() -> String {
 /// the bypassing path for policy closes.
 pub enum OutItem {
     Text(String),
-    Bulk,
+    /// Drain exactly this many frames from the byte-bounded bulk queue.
+    /// One marker per queued block preserves causal ordering relative to
+    /// control-plane frames enqueued between bulk blocks.
+    Bulk(usize),
     Close(u16, String),
 }
 
 pub struct BulkQ {
     pub q: VecDeque<String>,
     pub bytes: usize,
-    pub pending: bool,
 }
 
 impl BulkQ {
@@ -482,7 +484,6 @@ impl Link {
             bulk: Arc::new(std::sync::Mutex::new(BulkQ {
                 q: VecDeque::new(),
                 bytes: 0,
-                pending: false,
             })),
             member_id: None,
             alive: true,
@@ -560,15 +561,9 @@ impl Link {
             }
             b.q.extend(raws);
             b.bytes += size;
-            if b.pending {
-                return SendOutcome::Sent;
-            }
         }
-        match self.outq.try_send(OutItem::Bulk) {
-            Ok(()) => {
-                self.bulk.lock().unwrap().pending = true;
-                SendOutcome::Sent
-            }
+        match self.outq.try_send(OutItem::Bulk(n)) {
+            Ok(()) => SendOutcome::Sent,
             Err(e) => {
                 // Marker failed — roll back only the just-enqueued block.
                 let mut b = self.bulk.lock().unwrap();
@@ -6680,6 +6675,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_blocks_preserve_control_frame_causal_order() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1); // HELLO
+        let bulk_a = protocol::frame(&[
+            ("type", Value::String("MANIFEST".into())),
+            ("index", Value::from(0)),
+        ]);
+        let control = protocol::frame(&[("type", Value::String("STATE".into()))]);
+        let bulk_b = protocol::frame(&[
+            ("type", Value::String("MANIFEST".into())),
+            ("index", Value::from(1)),
+        ]);
+        assert!(inner.send_objs_bulk(&l1, &[bulk_a]));
+        assert!(inner.send_obj(&l1, &control));
+        assert!(inner.send_objs_bulk(&l1, &[bulk_b]));
+        assert!(matches!(r1.try_recv(), Ok(OutItem::Bulk(1))));
+        assert!(matches!(r1.try_recv(), Ok(OutItem::Text(_))));
+        assert!(matches!(r1.try_recv(), Ok(OutItem::Bulk(1))));
+    }
+
+    #[tokio::test]
     async fn unknown_request_type_rejects_with_type_reason() {
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
@@ -7185,7 +7203,7 @@ mod tests {
                     let f: Value = serde_json::from_str(&text).unwrap();
                     sequence.push(f["type"].as_str().unwrap_or("?").to_string());
                 }
-                OutItem::Bulk => sequence.push("BULK".to_string()),
+                OutItem::Bulk(_) => sequence.push("BULK".to_string()),
                 OutItem::Close(_, _) => sequence.push("CLOSE".to_string()),
             }
         }

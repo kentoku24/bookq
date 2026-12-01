@@ -1455,9 +1455,8 @@ async fn reader_sync_drain(
             reader_sync::OutItem::Text(raw) => {
                 ws_tx.feed(Message::Text(raw.into())).await.is_ok()
             }
-            reader_sync::OutItem::Bulk => {
-                bulk.lock().unwrap().pending = false;
-                loop {
+            reader_sync::OutItem::Bulk(n) => {
+                for _ in 0..n {
                     let raw = { bulk.lock().unwrap().pop() };
                     let Some(raw) = raw else { break };
                     if ws_tx.feed(Message::Text(raw.into())).await.is_err() {
