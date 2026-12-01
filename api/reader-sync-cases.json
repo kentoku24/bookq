@@ -1,6 +1,6 @@
 {
  "format": 1,
- "doc": "Canonical golden-frame cases for /ws/reader-sync (#210). Every implementation adapter drives its in-process session core through `steps` and must emit the exact frame sequence in each `expect`. Dynamic values use @bindings harvested from received frames: @<link>.link, @<link>.member, @<link>.token, @session, @code, @digest, @leader.member, @follower.member, @manifest.canonical (canonical JSON text of the case's resolver manifest; single-chunk cases only). Ops: link/send/expect/drain/detach/tick/advance_time/entropy_fail/entropy_reset. Every client request carries the full request envelope {v, requestId, sessionId, workEpoch, baseRevision, type, payload} — lifecycle ops use sessionId:null workEpoch:0 baseRevision:0. Distinct logical requests must use unique requestIds within a case: .member/.token bindings resolve the sending link by requestId alone, so a second link reusing an id mis-attributes. A retransmission of the same logical request on the same link intentionally repeats that requestId (the dedup cases depend on this). tick executes one core tick at the current manual clock; advance_time(seconds) advances the manual clock in small slices, ticking and answering transport PINGs with PONGs so responsive-client lifecycle deadlines can be tested independently of heartbeat liveness. entropy_fail {purpose,count?} selectively fails resumeToken/matchToken/inviteCode/guestGrant/relayEpoch mints; omitted count fails every future mint, while a present count must be a positive integer. entropy_reset clears one purpose or all.",
+ "doc": "Canonical golden-frame cases for /ws/reader-sync (#210). Every implementation adapter drives its in-process session core through `steps` and must emit the exact frame sequence in each `expect`. Dynamic values use @bindings harvested from received frames: @<link>.link, @<link>.member, @<link>.token, @session, @code, @digest, @leader.member, @follower.member, @manifest.canonical (canonical JSON text of the case's resolver manifest; single-chunk cases only), @invite.code/@invite.guestToken (latest open INVITE secrets). Ops: link/send/expect/drain/detach/tick/advance_time/entropy_fail/entropy_reset. Every client request carries the full request envelope {v, requestId, sessionId, workEpoch, baseRevision, type, payload} — lifecycle ops use sessionId:null workEpoch:0 baseRevision:0. Distinct logical requests must use unique requestIds within a case: .member/.token bindings resolve the sending link by requestId alone, so a second link reusing an id mis-attributes. A retransmission of the same logical request on the same link intentionally repeats that requestId (the dedup cases depend on this). tick executes one core tick at the current manual clock; advance_time(seconds) advances the manual clock in small slices, ticking and answering transport PINGs with PONGs so responsive-client lifecycle deadlines can be tested independently of heartbeat liveness. entropy_fail {purpose,count?} selectively fails resumeToken/matchToken/inviteCode/guestGrant/relayEpoch mints; omitted count fails every future mint, while a present count must be a positive integer. entropy_reset clears one purpose or all.",
  "resolver": {
   "work": {
    "folder": "work",
@@ -5244,6 +5244,1699 @@
         "top": 55,
         "viewH": 100,
         "mode": "tile"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_pending_reject_rotates_invite",
+   "title": "REJECT of a pending candidate rotates INVITE without a member epoch fence",
+   "steps": [
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "lr-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "CREATE",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L2",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice iPad",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "lr-join",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "JOIN_REQUEST",
+       "sessionId": "@session",
+       "memberId": "@L2.member",
+       "trust": "member",
+       "name": "Alice iPad"
+      },
+      {
+       "v": 1,
+       "type": "INVITE",
+       "sessionId": "@session",
+       "invite": {
+        "inviteEpoch": 1,
+        "inviteVersion": 2,
+        "state": "pending",
+        "code": null,
+        "expiresInSec": 300,
+        "guestToken": null
+       }
+      }
+     ]
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "lr-reject",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 1,
+      "type": "REJECT",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "scope": "member",
+       "memberId": "@L2.member",
+       "reason": "rejected"
+      }
+     ]
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "lr-reject",
+       "request": "REJECT",
+       "sessionId": "@session",
+       "data": {}
+      },
+      {
+       "v": 1,
+       "type": "JOIN_CANCEL",
+       "sessionId": "@session",
+       "memberId": "@L2.member",
+       "reason": "rejected"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 2,
+       "memberEpoch": 0,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "waiting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ]
+      },
+      {
+       "v": 1,
+       "type": "INVITE",
+       "sessionId": "@session",
+       "invite": {
+        "inviteEpoch": 2,
+        "inviteVersion": 3,
+        "state": "open",
+        "code": "@invite.code",
+        "expiresInSec": 300,
+        "guestToken": "@invite.guestToken"
+       }
+      }
+     ]
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice Tablet",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "lr-rejoin",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@invite.code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "lr-rejoin",
+       "request": "JOIN",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "memberId": "@L3.member",
+        "role": "follower",
+        "resumeToken": "@L3.token",
+        "leaderName": "Alice",
+        "trust": "member",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_kick_member_epoch_rotation",
+   "title": "KICK removes only the follower and rotates member/relay/invite epochs",
+   "setup": "pairing",
+   "features": {
+    "L1": [
+     "pair-lifecycle-v1"
+    ],
+    "L2": [
+     "pair-lifecycle-v1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "lk-kick",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 2,
+      "type": "KICK",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "scope": "member",
+       "memberId": "@L2.member",
+       "reason": "kicked"
+      }
+     ]
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "lk-kick",
+       "request": "KICK",
+       "sessionId": "@session",
+       "data": {}
+      },
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 1,
+       "relayEpoch": "@relayEpoch"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 3,
+       "memberEpoch": 1,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "waiting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 1
+      },
+      {
+       "v": 1,
+       "type": "INVITE",
+       "sessionId": "@session",
+       "invite": {
+        "inviteEpoch": 2,
+        "inviteVersion": 4,
+        "state": "open",
+        "code": "@invite.code",
+        "expiresInSec": 300,
+        "guestToken": "@invite.guestToken"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_follower_leave_rotation_leader_leave_end",
+   "title": "follower LEAVE rotates the invitation while leader LEAVE ends the session",
+   "setup": "pairing",
+   "features": {
+    "L1": [
+     "pair-lifecycle-v1"
+    ],
+    "L2": [
+     "pair-lifecycle-v1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "ll-leave",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 2,
+      "type": "LEAVE",
+      "payload": {}
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "scope": "member",
+       "memberId": "@L2.member",
+       "reason": "left"
+      }
+     ]
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 1,
+       "relayEpoch": "@relayEpoch"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 3,
+       "memberEpoch": 1,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "waiting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 1
+      },
+      {
+       "v": 1,
+       "type": "INVITE",
+       "sessionId": "@session",
+       "invite": {
+        "inviteEpoch": 2,
+        "inviteVersion": 4,
+        "state": "open",
+        "code": "@invite.code",
+        "expiresInSec": 300,
+        "guestToken": "@invite.guestToken"
+       }
+      }
+     ]
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ll-leader-leave",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 3,
+      "type": "LEAVE",
+      "payload": {}
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "reason": "left"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_foreign_account_guest_trust_reject_exclusion",
+   "title": "foreign-account JOIN is guest trust and deliberate REJECT excludes the subject",
+   "steps": [
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "fx-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "CREATE",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L2",
+     "user": {
+      "email": "bob@example.com",
+      "name": "Bob",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "fx-join",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "fx-join",
+       "request": "JOIN",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "memberId": "@L2.member",
+        "role": "follower",
+        "resumeToken": "@L2.token",
+        "leaderName": "Alice",
+        "trust": "guest",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "JOIN_REQUEST",
+       "sessionId": "@session",
+       "memberId": "@L2.member",
+       "trust": "guest",
+       "name": "Bob"
+      },
+      {
+       "v": 1,
+       "type": "INVITE",
+       "sessionId": "@session",
+       "invite": {
+        "inviteEpoch": 1,
+        "inviteVersion": 2,
+        "state": "pending",
+        "code": null,
+        "expiresInSec": 300,
+        "guestToken": null
+       }
+      }
+     ]
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "fx-reject",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 1,
+      "type": "REJECT",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "bob@example.com",
+      "name": "Bob",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "fx-rejoin",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@invite.code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "REJECT",
+       "requestId": "fx-rejoin",
+       "request": "JOIN",
+       "reason": "removed",
+       "sessionId": "@session"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_match_same_account_only",
+   "title": "MATCH pairs same-account devices and never a foreign account",
+   "steps": [
+    {
+     "op": "link",
+     "as": "FX",
+     "user": {
+      "email": "bob@example.com",
+      "name": "Bob",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "FX"
+    },
+    {
+     "op": "send",
+     "link": "FX",
+     "frame": {
+      "v": 1,
+      "requestId": "mx-foreign",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "FX",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "mx-foreign",
+       "request": "MATCH",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "code": "@code",
+        "memberId": "@FX.member",
+        "role": "leader",
+        "resumeToken": "@FX.token",
+        "expiresInSec": 300,
+        "guestToken": "@FX.guestToken",
+        "trust": "member",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "invite": {
+         "inviteEpoch": 1,
+         "state": "open",
+         "code": "@code",
+         "guestToken": "@FX.guestToken",
+         "expiresInSec": 300,
+         "inviteVersion": 1
+        },
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ]
+       }
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 1,
+       "memberEpoch": 0,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "waiting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@FX.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Bob",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ]
+      }
+     ]
+    },
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "mx-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L2",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice iPad",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "mx-same",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "mx-same",
+       "request": "MATCH",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "memberId": "@L2.member",
+        "role": "follower",
+        "resumeToken": "@L2.token",
+        "leaderName": "Alice",
+        "trust": "member",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_resume_after_offline_rotation_refreshes_match_offer",
+   "title": "leader RESUME after offline rotation refreshes the MATCH offer anchor and INVITE version",
+   "steps": [
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L2",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice iPad",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-join",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-approve",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 1,
+      "type": "APPROVE",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "detach",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-leave",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 3,
+      "type": "LEAVE",
+      "payload": {}
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "scope": "member",
+       "memberId": "@L2.member",
+       "reason": "left"
+      }
+     ]
+    },
+    {
+     "op": "advance_time",
+     "seconds": 121
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-resume",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "RESUME",
+      "payload": {
+       "memberId": "@L1.member",
+       "resumeToken": "@L1.token",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ar-resume",
+       "request": "RESUME",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "memberId": "@L1.member",
+        "role": "leader",
+        "trust": "member",
+        "resumeToken": "@L1.token",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "invite": {
+         "inviteEpoch": 2,
+         "inviteVersion": 5,
+         "state": "open",
+         "code": "@invite.code",
+         "expiresInSec": 179,
+         "guestToken": "@invite.guestToken"
+        }
+       }
+      },
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 1,
+       "relayEpoch": "@relayEpoch"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 5,
+       "memberEpoch": 1,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "waiting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 1
+      }
+     ]
+    },
+    {
+     "op": "link",
+     "as": "L4",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice Tablet",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L4"
+    },
+    {
+     "op": "send",
+     "link": "L4",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-match-after-resume",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L4",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ar-match-after-resume",
+       "request": "MATCH",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "memberId": "@L4.member",
+        "role": "follower",
+        "resumeToken": "@L4.token",
+        "leaderName": "Alice",
+        "trust": "member",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_dedup_namespace_replacement_noncrossing",
+   "title": "replacement follower can reuse a removed member requestId because removal destroys that dedup namespace",
+   "setup": "paired_open",
+   "resolver": "work",
+   "features": {
+    "L1": [
+     "pair-lifecycle-v1"
+    ],
+    "L2": [
+     "pair-lifecycle-v1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-collision",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 4,
+      "type": "READY",
+      "payload": {
+       "manifestVersion": 1,
+       "relayEpoch": "@relayEpoch"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ns-collision",
+       "request": "READY",
+       "sessionId": "@session",
+       "data": {}
+      },
+      {
+       "v": 1,
+       "type": "APPLIED",
+       "sessionId": "@session",
+       "requestId": "ns-collision",
+       "revision": 5,
+       "by": "follower"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 5,
+       "memberEpoch": 0,
+       "workEpoch": 1,
+       "manifestVersion": 1,
+       "phase": "loading",
+       "spreadId": "c0:s0",
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        },
+        "@L2.member": {
+         "role": "follower",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Bob",
+         "ready": true
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 1
+      }
+     ]
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-kick",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 5,
+      "type": "KICK",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice Tablet",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-rejoin",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@invite.code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-approve",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 6,
+      "type": "APPROVE",
+      "payload": {
+       "memberId": "@L3.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "ns-collision",
+      "sessionId": "@session",
+      "workEpoch": 1,
+      "baseRevision": 7,
+      "type": "READY",
+      "payload": {
+       "manifestVersion": 1,
+       "relayEpoch": "@relayEpoch"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ns-collision",
+       "request": "READY",
+       "sessionId": "@session",
+       "data": {}
+      },
+      {
+       "v": 1,
+       "type": "APPLIED",
+       "sessionId": "@session",
+       "requestId": "ns-collision",
+       "revision": 8,
+       "by": "follower"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 8,
+       "memberEpoch": 1,
+       "workEpoch": 1,
+       "manifestVersion": 1,
+       "phase": "loading",
+       "spreadId": "c0:s0",
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        },
+        "@L3.member": {
+         "role": "follower",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice Tablet",
+         "ready": true
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "lifecycle_relay_epoch_missing_and_stale_fail_closed",
+   "title": "after memberEpoch rotation leader-link relayed ops require the current relayEpoch",
+   "setup": "pairing",
+   "features": {
+    "L1": [
+     "pair-lifecycle-v1"
+    ],
+    "L2": [
+     "pair-lifecycle-v1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "re-kick",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 2,
+      "type": "KICK",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice Tablet",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "re-rejoin",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "JOIN",
+      "payload": {
+       "code": "@invite.code",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "re-approve",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 3,
+      "type": "APPROVE",
+      "payload": {
+       "memberId": "@L3.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "re-missing",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 4,
+      "type": "TURN",
+      "payload": {
+       "delta": 1,
+       "crossChapter": true,
+       "origin": "follower"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "REJECT",
+       "requestId": "re-missing",
+       "request": "TURN",
+       "reason": "bad_relay_epoch",
+       "sessionId": "@session",
+       "snapshot": {
+        "sessionId": "@session",
+        "revision": 4,
+        "workEpoch": 0,
+        "manifestVersion": 0,
+        "phase": "selecting",
+        "spreadId": null,
+        "offset": 0,
+        "leaderSide": "left",
+        "dataPlane": "server-ws",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "presence": {
+         "@L1.member": {
+          "role": "leader",
+          "status": "active",
+          "name": "Alice",
+          "ready": false,
+          "trust": "member",
+          "features": [
+           "pair-lifecycle-v1"
+          ]
+         },
+         "@L3.member": {
+          "role": "follower",
+          "status": "active",
+          "name": "Alice Tablet",
+          "ready": false,
+          "trust": "member",
+          "features": [
+           "pair-lifecycle-v1"
+          ]
+         }
+        },
+        "browse": false,
+        "browseGeneration": 1,
+        "memberEpoch": 1
+       }
+      }
+     ]
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "re-stale",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 4,
+      "type": "TURN",
+      "payload": {
+       "delta": 1,
+       "crossChapter": true,
+       "origin": "follower",
+       "relayEpoch": "@relayEpoch.0"
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": [
+      {
+       "v": 1,
+       "type": "REJECT",
+       "requestId": "re-stale",
+       "request": "TURN",
+       "reason": "bad_relay_epoch",
+       "sessionId": "@session",
+       "snapshot": {
+        "sessionId": "@session",
+        "revision": 4,
+        "workEpoch": 0,
+        "manifestVersion": 0,
+        "phase": "selecting",
+        "spreadId": null,
+        "offset": 0,
+        "leaderSide": "left",
+        "dataPlane": "server-ws",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "presence": {
+         "@L1.member": {
+          "role": "leader",
+          "status": "active",
+          "name": "Alice",
+          "ready": false,
+          "trust": "member",
+          "features": [
+           "pair-lifecycle-v1"
+          ]
+         },
+         "@L3.member": {
+          "role": "follower",
+          "status": "active",
+          "name": "Alice Tablet",
+          "ready": false,
+          "trust": "member",
+          "features": [
+           "pair-lifecycle-v1"
+          ]
+         }
+        },
+        "browse": false,
+        "browseGeneration": 1,
+        "memberEpoch": 1
        }
       }
      ]

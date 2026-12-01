@@ -716,6 +716,12 @@
         ],
         "type": "object"
       },
+      "RelayEpoch": {
+        "description": "MEMBER_EPOCH で配布された opaque な relay epoch。leader は follower から DataChannel 経由で受けた byte 値を保持したまま relay する。memberEpoch>0 の lifecycle-capable session で leader link から送る sequenced data-plane op では必須、follower の authenticated server WebSocket direct op では省略可。現在値と不一致・不正 shape は bad_relay_epoch で fail-closed に拒否される",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "RequestFrame": {
         "discriminator": "type",
         "oneOf": [
@@ -814,6 +820,9 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "relayEpoch": {
+                    "$ref": "#/components/schemas/RelayEpoch"
                   }
                 },
                 "required": [
@@ -834,6 +843,9 @@
                 "properties": {
                   "page": {
                     "$ref": "#/components/schemas/PageRef"
+                  },
+                  "relayEpoch": {
+                    "$ref": "#/components/schemas/RelayEpoch"
                   }
                 },
                 "required": [
@@ -857,6 +869,9 @@
                       1
                     ],
                     "type": "integer"
+                  },
+                  "relayEpoch": {
+                    "$ref": "#/components/schemas/RelayEpoch"
                   }
                 },
                 "required": [
@@ -880,6 +895,9 @@
                       "left"
                     ],
                     "type": "string"
+                  },
+                  "relayEpoch": {
+                    "$ref": "#/components/schemas/RelayEpoch"
                   }
                 },
                 "required": [
@@ -906,6 +924,9 @@
                   },
                   "page": {
                     "$ref": "#/components/schemas/PageRef"
+                  },
+                  "relayEpoch": {
+                    "$ref": "#/components/schemas/RelayEpoch"
                   }
                 },
                 "required": [
@@ -915,6 +936,22 @@
               },
               "type": {
                 "const": "OPEN_WORK"
+              }
+            },
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "properties": {
+                  "relayEpoch": {
+                    "$ref": "#/components/schemas/RelayEpoch"
+                  }
+                },
+                "type": "object"
+              },
+              "type": {
+                "const": "READY"
               }
             },
             "type": "object"
@@ -947,6 +984,9 @@
             "properties": {
               "payload": {
                 "properties": {
+                  "relayEpoch": {
+                    "$ref": "#/components/schemas/RelayEpoch"
+                  },
                   "requestId": {
                     "type": "string"
                   }
@@ -1052,7 +1092,8 @@
                 "type": {
                   "enum": [
                     "RESUME",
-                    "SET_ACTIVITY"
+                    "SET_ACTIVITY",
+                    "READY"
                   ]
                 }
               }

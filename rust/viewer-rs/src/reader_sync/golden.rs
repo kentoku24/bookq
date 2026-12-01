@@ -122,6 +122,12 @@ fn harvest(b: &mut HashMap<String, Value>, linkname: &str, frame: &Value,
                 if let Some(tok) = data["guestToken"].as_str() {
                     b.insert(format!("{sender}.guestToken"), tok.into());
                 }
+                if let Some(code) = data["invite"]["code"].as_str() {
+                    b.insert("invite.code".into(), code.into());
+                }
+                if let Some(tok) = data["invite"]["guestToken"].as_str() {
+                    b.insert("invite.guestToken".into(), tok.into());
+                }
             }
         }
         if let Some(c) = frame["data"]["code"].as_str() {
@@ -145,6 +151,17 @@ fn harvest(b: &mut HashMap<String, Value>, linkname: &str, frame: &Value,
     if frame["type"] == "MEMBER_EPOCH" {
         if let Some(r) = frame["relayEpoch"].as_str() {
             b.insert("relayEpoch".into(), r.into());
+            if let Some(epoch) = frame["memberEpoch"].as_i64() {
+                b.insert(format!("relayEpoch.{epoch}"), r.into());
+            }
+        }
+    }
+    if frame["type"] == "INVITE" {
+        if let Some(c) = frame["invite"]["code"].as_str() {
+            b.insert("invite.code".into(), c.into());
+        }
+        if let Some(t) = frame["invite"]["guestToken"].as_str() {
+            b.insert("invite.guestToken".into(), t.into());
         }
     }
 }
