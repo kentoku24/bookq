@@ -195,8 +195,9 @@ struct LinkDriver {
     /// transport heartbeat. They are re-emitted before newly drained frames
     /// so time advancement never silently drops lifecycle output.
     deferred: VecDeque<Value>,
-    #[allow(dead_code)]
-    close_rx: watch::Receiver<Option<(u16, String)>>,
+    // Keep the receiver alive even though the harness never reads it:
+    // production close semantics depend on the watch channel remaining open.
+    _close_rx: watch::Receiver<Option<(u16, String)>>,
 }
 
 impl LinkDriver {
@@ -215,7 +216,7 @@ impl LinkDriver {
             .lock()
             .await
             .register_link(link, reg.heartbeat_interval());
-        Self { link_id, rx, bulk, deferred: VecDeque::new(), close_rx }
+        Self { link_id, rx, bulk, deferred: VecDeque::new(), _close_rx: close_rx }
     }
 
     /// Every pending outbound frame currently in the transport queues,

@@ -44,8 +44,6 @@ pub const CODE_DIGITS: usize = 6;
 pub const WS_CLOSE_NORMAL: u16 = 1000;
 pub const WS_CLOSE_POLICY: u16 = 1008;
 pub const WS_CLOSE_TOO_BIG: u16 = 1009;
-#[allow(dead_code)]
-pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
 
 // ── REJECT reasons (machine-readable; stable for clients) ──────────────────
 
