@@ -151,6 +151,9 @@ fn harvest(b: &mut HashMap<String, Value>, linkname: &str, frame: &Value,
     if frame["type"] == "MEMBER_EPOCH" {
         if let Some(r) = frame["relayEpoch"].as_str() {
             b.insert("relayEpoch".into(), r.into());
+            if let Some(epoch) = frame["memberEpoch"].as_i64() {
+                b.insert(format!("relayEpoch.{epoch}"), r.into());
+            }
         }
     }
     if frame["type"] == "INVITE" {
