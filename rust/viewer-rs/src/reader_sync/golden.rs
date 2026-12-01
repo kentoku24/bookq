@@ -147,6 +147,14 @@ fn harvest(b: &mut HashMap<String, Value>, linkname: &str, frame: &Value,
             b.insert("relayEpoch".into(), r.into());
         }
     }
+    if frame["type"] == "INVITE" {
+        if let Some(c) = frame["invite"]["code"].as_str() {
+            b.insert("invite.code".into(), c.into());
+        }
+        if let Some(t) = frame["invite"]["guestToken"].as_str() {
+            b.insert("invite.guestToken".into(), t.into());
+        }
+    }
 }
 
 /// Frame equality — golden-case semantics: objects compare by key/value,
