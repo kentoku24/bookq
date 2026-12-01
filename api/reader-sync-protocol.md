@@ -56,6 +56,18 @@ MATCH (別経路): origin='match' のオープン待ち受け。payload.pick の
 受ける共有経路であり、same-account MATCH とは別の信任境界である。
 ```
 
+MATCH picker/seat rotation と QR 併用時の意味論:
+
+- pick 無し MATCH で open な same-account seat が 1 件だけならその seat に pending follower として bind する。
+  複数なら server は `created_at` 昇順の先頭 8 件を `{id, leaderName, ageSec}` で返し、client が picker を
+  表示して `payload.pick=id` で再試行する。unknown/stale pick は `bad_code`。
+- QR/code/guestToken join と MATCH auto-bind は相互に preempt しない。どちらも pending seat を得た時点で
+  session は matchable ではなくなり、後着は server serialization 順に `code_consumed` / no-match create-fallback /
+  ambiguous picker のいずれかへ収束する。REJECT・pending detach・LEAVE による cancellation だけが seat を開放する。
+- invitation `expires_at` は mint/rotation した secret 自体の absolute TTL であり、leader offline や resume で
+  延長しない。leader resume 時に更新される `offer_started_at` は MATCH offer の再提示 anchor であり、
+  code/guestToken の寿命を伸ばすものではない。expiry 後は rotation/expiry 処理が新しい secret 境界を作る。
+
 ### ゲストアクセス（guestToken JOIN）
 
 アカウントを持たない端末向けの QR 経路。`CREATE` ACK の `data.guestToken`
@@ -152,6 +164,12 @@ relayed op（非-null `origin`）は、effective origin member の control-plane
 有効である。`suspended/offline` の member を origin に持つ relayed op は bounded drain ではなく
 fail-closed 意味論で `peer_offline` に拒否し、mutation・dedup outcome 化の双方を行わない。direct op は
 member-bound authenticated socket 自体が control-plane liveness なのでこの追加 gate の対象外である。
+
+lifecycle-incapable replacement follower は additive STATE だけを受け取り、server-ws に留まる。
+memberEpoch>0 の session で `pair-lifecycle-v1` を広告しない follower が `TRANSPORT_STATE{state:"up"}` を
+送っても `unsupported` で拒否し、data plane は server-ws のままである。これは portable fallback contract であり、
+`lifecycle_mixed_replacement_stays_server_ws` golden case が wire-level regression である。native client は
+WebRTC DC を実装しなくてもこの経路で機能完結する。
 
 deliberate REJECT/KICK は、session initiator と異なる認証 subject を `excludedSubjects` に記録する。
 initiator subject は自分の別端末を永久排除しないよう exempt とする。friendly LEAVE は exclusion ではない。
@@ -260,9 +278,12 @@ capability intersection 成立時:
   `paused` は `selecting` を mask するため、client の close/reconcile は派生 phase ではなくこの直交状態を使う
 - open STATE では `browse:true` と同じ frame に限り、additive metadata として
   `browseOpener`（member id）と `browseOpenerRole` を送る。`browseGeneration` は open
-  frame にも入る session-scoped な値で、初期値は 0、**真の遷移（closed→open と
-  open→closed の双方）ごとに increment する** — close も因果 epoch 境界であり、
-  explicit endBrowse・capability downgrade・legacy leader close の全てで進む。
+  frame にも入る session-scoped な値で、初期値は 0、closed→open/open→closed の真の遷移、
+  OPEN_WORK commit、capability downgrade、および approved follower removal で increment する。
+  follower removal での increment は意図した結合である: UI_SYNC generation は browse episode だけでなく
+  member replacement を跨いだ straggler を落とす compatibility fence を兼ね、removal 前の generation を
+  replacement episode に持ち込めないようにする。冪等 close（既に closed）では進まないが、
+  browse が既に closed でも follower removal と OPEN_WORK commit は進む。
   さらに **manifest commit（OPEN_WORK・SET_OFFSET のいずれでも）は browse open の
   有無に関わらず常に epoch を 1 進める**:
   casual picking（browse を一度も開かない初回作品選び）の mirror traffic は
