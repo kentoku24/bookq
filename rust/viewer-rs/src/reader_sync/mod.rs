@@ -1545,13 +1545,13 @@ impl Inner {
             self.send_obj(link_id, &pong);
             return;
         }
-        if let Err(e) = protocol::parse_request(&frame) {
+        if let Err(_e) = protocol::parse_request(&frame) {
             let rid = frame
                 .get("requestId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let rtype = t.map(str::to_string);
-            let reason = if e.code == protocol::ERR_TYPE {
+            let reason = if t.is_some_and(|v| !protocol::REQUEST_TYPES.contains(&v)) {
                 REASON_TYPE
             } else {
                 REASON_MALFORMED
@@ -6768,6 +6768,23 @@ mod tests {
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["request"], "NOPE");
         assert_eq!(rej["reason"], REASON_TYPE);
+    }
+
+    #[tokio::test]
+    async fn invalid_known_request_payload_rejects_as_malformed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.handle_raw(
+            &reg,
+            &l1,
+            br#"{"v":1,"requestId":"u1","sessionId":null,"workEpoch":0,"baseRevision":0,"type":"UI_SYNC","payload":{"view":"overview","top":0,"viewH":100}}"#,
+        );
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["request"], "UI_SYNC");
+        assert_eq!(rej["reason"], REASON_MALFORMED);
     }
 
     #[tokio::test]
