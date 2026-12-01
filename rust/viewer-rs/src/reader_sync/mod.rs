@@ -7764,7 +7764,13 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         resume_leader_once(&mut inner, &reg, &l2, &sid, &mid, &token, &[], "legacy-live-resume");
-        assert_eq!(next_json(&mut r2)["type"], "ACK");
+        let live_ack = next_json(&mut r2);
+        assert_eq!(live_ack["type"], "ACK");
+        assert_eq!(live_ack["data"]["invite"]["inviteEpoch"], 1);
+        assert_eq!(live_ack["data"]["invite"]["inviteVersion"], 1);
+        assert_eq!(live_ack["data"]["invite"]["state"], "open");
+        assert!(live_ack["data"]["invite"]["code"].is_string());
+        assert!(live_ack["data"]["invite"]["guestToken"].is_string());
         assert!(inner.session(&sid).is_some());
 
         // Lost generation-1 grant: legacy cannot repair and fails closed.
