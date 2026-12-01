@@ -103,6 +103,10 @@ def test_cases_file_is_wellformed():
                 assert step["seconds"] >= 0
             if step["op"] == "entropy_fail":
                 assert isinstance(step.get("purpose"), str) and step["purpose"]
+                if "count" in step:
+                    # bool is an int subclass in Python but is not a valid
+                    # injection count; omitted count means fail always.
+                    assert type(step["count"]) is int and step["count"] >= 1
     resolver = doc.get("resolver") or {}
     for name, spec in resolver.items():
         assert isinstance(spec["folder"], str) and spec["folder"]

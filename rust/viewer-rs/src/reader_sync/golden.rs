@@ -540,7 +540,18 @@ async fn run_case(doc: &Value, case: &Value) {
             }
             "entropy_fail" => {
                 let purpose = entropy_purpose(&step["purpose"]);
-                let count = step.get("count").and_then(|v| v.as_u64());
+                let count = match step.get("count") {
+                    None => None,
+                    Some(v) => {
+                        let n = v
+                            .as_u64()
+                            .unwrap_or_else(|| panic!("{at}: entropy_fail count must be a positive integer"));
+                        if n == 0 {
+                            panic!("{at}: entropy_fail count must be a positive integer");
+                        }
+                        Some(n)
+                    }
+                };
                 drv.reg.entropy.fail_entropy(purpose, count);
             }
             "entropy_reset" => {

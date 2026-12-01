@@ -1,6 +1,6 @@
 {
  "format": 1,
- "doc": "Canonical golden-frame cases for /ws/reader-sync (#210). Every implementation adapter drives its in-process session core through `steps` and must emit the exact frame sequence in each `expect`. Dynamic values use @bindings harvested from received frames: @<link>.link, @<link>.member, @<link>.token, @session, @code, @digest, @leader.member, @follower.member, @manifest.canonical (canonical JSON text of the case's resolver manifest; single-chunk cases only). Ops: link/send/expect/drain/detach/tick/advance_time/entropy_fail/entropy_reset. Every client request carries the full request envelope {v, requestId, sessionId, workEpoch, baseRevision, type, payload} — lifecycle ops use sessionId:null workEpoch:0 baseRevision:0. Distinct logical requests must use unique requestIds within a case: .member/.token bindings resolve the sending link by requestId alone, so a second link reusing an id mis-attributes. A retransmission of the same logical request on the same link intentionally repeats that requestId (the dedup cases depend on this). tick executes one core tick at the current manual clock; advance_time(seconds) advances the manual clock in small slices, ticking and answering transport PINGs with PONGs so responsive-client lifecycle deadlines can be tested independently of heartbeat liveness. entropy_fail {purpose,count?} selectively fails resumeToken/matchToken/inviteCode/guestGrant/relayEpoch mints; entropy_reset clears one purpose or all.",
+ "doc": "Canonical golden-frame cases for /ws/reader-sync (#210). Every implementation adapter drives its in-process session core through `steps` and must emit the exact frame sequence in each `expect`. Dynamic values use @bindings harvested from received frames: @<link>.link, @<link>.member, @<link>.token, @session, @code, @digest, @leader.member, @follower.member, @manifest.canonical (canonical JSON text of the case's resolver manifest; single-chunk cases only). Ops: link/send/expect/drain/detach/tick/advance_time/entropy_fail/entropy_reset. Every client request carries the full request envelope {v, requestId, sessionId, workEpoch, baseRevision, type, payload} — lifecycle ops use sessionId:null workEpoch:0 baseRevision:0. Distinct logical requests must use unique requestIds within a case: .member/.token bindings resolve the sending link by requestId alone, so a second link reusing an id mis-attributes. A retransmission of the same logical request on the same link intentionally repeats that requestId (the dedup cases depend on this). tick executes one core tick at the current manual clock; advance_time(seconds) advances the manual clock in small slices, ticking and answering transport PINGs with PONGs so responsive-client lifecycle deadlines can be tested independently of heartbeat liveness. entropy_fail {purpose,count?} selectively fails resumeToken/matchToken/inviteCode/guestGrant/relayEpoch mints; omitted count fails every future mint, while a present count must be a positive integer. entropy_reset clears one purpose or all.",
  "resolver": {
   "work": {
    "folder": "work",
@@ -5286,7 +5286,16 @@
     },
     {
      "op": "advance_time",
-     "seconds": 301
+     "seconds": 299
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": []
+    },
+    {
+     "op": "advance_time",
+     "seconds": 1
     },
     {
      "op": "expect",
@@ -5317,7 +5326,16 @@
     },
     {
      "op": "advance_time",
-     "seconds": 301
+     "seconds": 299
+    },
+    {
+     "op": "expect",
+     "link": "L1",
+     "frames": []
+    },
+    {
+     "op": "advance_time",
+     "seconds": 1
     },
     {
      "op": "expect",
