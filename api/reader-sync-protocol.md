@@ -135,8 +135,9 @@ lifecycle-capable session では本人だけの member end になる。`REJECT` 
 
 承認済み follower の除去は causal fence である。`memberEpoch` を 1 進め、新しい `relayEpoch` を採用し、
 data plane は server-ws へ戻り、uncommitted load は invalidate される。server は `MEMBER_EPOCH`
-を現在 member に unicast し、STATE にも additive `memberEpoch` を載せる。pending candidate rotation は
-approved-pair fence ではないので memberEpoch/relayEpoch を進めない。
+を、受信 member が `pair-lifecycle-v1` を広告している場合だけ現在 member に unicast し、STATE には
+additive `memberEpoch` を常に載せる。legacy/mixed recipient に未交渉の lifecycle frame は送らない。
+pending candidate rotation は approved-pair fence ではないので memberEpoch/relayEpoch を進めない。
 
 `memberEpoch>0` の lifecycle-capable session では、leader link から受け取る sequenced
 data-plane op（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/READY/APPLIED）の payload は現在の
@@ -146,6 +147,11 @@ data-plane op（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/READY/APPLIED）の pa
 一方、follower 自身の authenticated server WebSocket から direct に受け取る op は member binding
 で認証されるため `relayEpoch` 省略を許し、値がある場合だけ現在値と照合する。これにより、
 KICK 後も残り得る旧 WebRTC DataChannel からの frame が replacement follower の権限で再解釈されるのを防ぐ。
+
+relayed op（非-null `origin`）は、effective origin member の control-plane presence が `active` の間だけ
+有効である。`suspended/offline` の member を origin に持つ relayed op は bounded drain ではなく
+fail-closed 意味論で `peer_offline` に拒否し、mutation・dedup outcome 化の双方を行わない。direct op は
+member-bound authenticated socket 自体が control-plane liveness なのでこの追加 gate の対象外である。
 
 deliberate REJECT/KICK は、session initiator と異なる認証 subject を `excludedSubjects` に記録する。
 initiator subject は自分の別端末を永久排除しないよう exempt とする。friendly LEAVE は exclusion ではない。
@@ -351,6 +357,24 @@ targeted cancellation notice であり、broadcast failure outcome ではない�
 再送は load が既に失敗していても受理 ACK を受け取る。success/failure/superseded の意味論は別物であり、
 outcome は STATE/ERROR でのみ観測できる。`ERROR` frame の schema 上の `code` はこれらの理由語彙（manifest failure または `load_cancelled`）であり、
 frame-level の `ERR_*` 語彙（validation 失敗）は ERROR ではなく REJECT/close で返る点に注意。
+unknown request type は `malformed` ではなく `type` で拒否する。
+
+### transport ordering / browser Origin / teardown edge decisions
+
+- MANIFEST bulk chunk は byte-bounded queue に入るが、各 bulk block は outq に独立した ordered marker を
+  持つ。したがって bulk block 間に STATE/MEMBER_EPOCH 等の control frame が挟まった場合、後続 bulk が
+  先行 marker によって control frame を追い越すことはない。
+- `/ws/reader-sync` では browser handshake の Origin を server-side で検査する。Origin を持つ handshake は
+  bare `http(s)` origin で、authority が upgrade 対象 Host と一致する場合だけ受理する。native client の
+  Origin 省略は許可する。scheme は reverse proxy 依存なので authority のみを boundary とする。
+- session END と socket close は同一 link 上で ordered である。member-scoped END 後の close も bypass watch
+  close ではなく queue 後ろの close で行い、END が flush 前に切り捨てられないようにする。
+- session END で member 認証 link は member binding を外して残す（再 CREATE/MATCH/RESUME に使える匿名化
+  transport）。guest bearer link は session と共に grant が死ぬため END flush 後に close する。この差は
+  意図した挙動である。
+- `JOIN_REQUEST` は memberId/trust/name を持つ現在形のみを wire contract とし、legacy `created` field は
+  送らない。受信側は未知 additive field を許容するが、required semantics を `created` に置いてはならない。
+
   なお通常 tombstone（`DEDUP_TOMBSTONE_MAX`）は FIFO で有限であるため、TURN のような relative op は
   attacker による大量の無関係 outcome で victim entry が押し出された後では再送が再実行され得る。
   これは bounded memory とのトレードオフとして意図的に受容する — 有限の冪等性であり、
