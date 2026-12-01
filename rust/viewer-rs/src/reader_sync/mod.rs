@@ -4341,12 +4341,42 @@ impl Inner {
                 self.end_session(&sid, END_CODE_EXPIRED);
                 continue;
             }
-            if s.members.iter().any(|m| {
-                m.status == "offline"
-                    && m.offline_since
-                        .is_some_and(|o| now.duration_since(o) >= self.resume_window)
-            }) {
-                self.end_session(&sid, END_RESUME_EXPIRED);
+            let expired: Vec<(String, String)> = s
+                .members
+                .iter()
+                .filter(|m| {
+                    m.status == "offline"
+                        && m.offline_since
+                            .is_some_and(|o| now.duration_since(o) >= self.resume_window)
+                })
+                .map(|m| (m.role.clone(), m.id.clone()))
+                .collect();
+            if !expired.is_empty() {
+                let follower = expired.iter().find(|(role, _)| role == "follower");
+                let leader_expired = expired.iter().any(|(role, _)| role == "leader");
+                if leader_expired
+                    || follower.is_none()
+                    || !Self::lifecycle_capable(s)
+                {
+                    self.end_session(&sid, END_RESUME_EXPIRED);
+                    continue;
+                }
+                let target_mid = follower.unwrap().1.clone();
+                let ttl = self.code_ttl;
+                let Some((target, cancelled, rotated)) =
+                    self.commit_approved_follower_removal(&sid, &target_mid, false, ttl)
+                else {
+                    self.end_session(&sid, END_RESUME_EXPIRED);
+                    continue;
+                };
+                if !rotated {
+                    self.end_session(&sid, END_RESUME_EXPIRED);
+                    continue;
+                }
+                self.send_member_end(&target, &sid, END_RESUME_EXPIRED, false);
+                self.notify_load_cancelled(&sid, cancelled);
+                self.send_member_epoch_to_members(&sid);
+                self.notify_rotation_to_leader(&sid);
             }
         }
         for lid in revoked_member_links {
