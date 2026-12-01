@@ -248,13 +248,6 @@
       },
       {
        "v": 1,
-       "type": "MEMBER_EPOCH",
-       "sessionId": "@session",
-       "memberEpoch": 0,
-       "relayEpoch": "@relayEpoch"
-      },
-      {
-       "v": 1,
        "type": "STATE",
        "sessionId": "@session",
        "revision": 2,
@@ -295,13 +288,6 @@
      "op": "expect",
      "link": "L2",
      "frames": [
-      {
-       "v": 1,
-       "type": "MEMBER_EPOCH",
-       "sessionId": "@session",
-       "memberEpoch": 0,
-       "relayEpoch": "@relayEpoch"
-      },
       {
        "v": 1,
        "type": "STATE",
@@ -1803,13 +1789,6 @@
          "member-drive-v1"
         ]
        }
-      },
-      {
-       "v": 1,
-       "type": "MEMBER_EPOCH",
-       "sessionId": "@session",
-       "memberEpoch": 0,
-       "relayEpoch": "@relayEpoch"
       },
       {
        "v": 1,
@@ -3827,13 +3806,6 @@
       },
       {
        "v": 1,
-       "type": "MEMBER_EPOCH",
-       "sessionId": "@session",
-       "memberEpoch": 0,
-       "relayEpoch": "@relayEpoch"
-      },
-      {
-       "v": 1,
        "type": "STATE",
        "sessionId": "@session",
        "revision": 10,
@@ -4371,13 +4343,6 @@
          "member-drive-v1"
         ]
        }
-      },
-      {
-       "v": 1,
-       "type": "MEMBER_EPOCH",
-       "sessionId": "@session",
-       "memberEpoch": 0,
-       "relayEpoch": "@relayEpoch"
       },
       {
        "v": 1,

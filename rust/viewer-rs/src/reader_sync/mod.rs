@@ -1844,6 +1844,9 @@ impl Inner {
     fn send_member_epoch_to_member(&mut self, sid: &str, mid: &str) {
         let data = self.session(sid).and_then(|s| {
             s.members.iter().find(|m| m.id == mid).and_then(|m| {
+                if !m.capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE) {
+                    return None;
+                }
                 m.link_id.clone().map(|lid| (lid, s.member_epoch, s.relay_epoch.clone()))
             })
         });
@@ -6668,6 +6671,36 @@ mod tests {
             assert_ne!(s.relay_epoch, old_relay);
         }
         assert!(c2.borrow().is_none(), "ordered close is queued, not the bypassing watch close");
+    }
+
+    #[tokio::test]
+    async fn member_epoch_is_sent_only_to_lifecycle_capable_recipient() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (_sid, _mid2) = paired_session(
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[],
+        );
+        let leader_frames = drain_texts(&mut r1);
+        let follower_frames = drain_texts(&mut r2);
+        assert!(
+            leader_frames.iter().any(|f| f["type"] == "MEMBER_EPOCH"),
+            "lifecycle-capable leader should receive the additive epoch frame: {leader_frames:?}"
+        );
+        assert!(
+            !follower_frames.iter().any(|f| f["type"] == "MEMBER_EPOCH"),
+            "legacy follower must not receive an unnegotiated lifecycle frame: {follower_frames:?}"
+        );
     }
 
     #[tokio::test]
