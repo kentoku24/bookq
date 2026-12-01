@@ -2930,11 +2930,12 @@ impl Inner {
             self.reject(link_id, req_id(req), Some("KICK"), REASON_UNSUPPORTED, Some(sid));
             return;
         }
-        let target_id = req["payload"].get("memberId").and_then(|v| v.as_str()).map(str::to_string);
-        let Some(target_id) = target_id else {
-            self.reject(link_id, req_id(req), Some("KICK"), REASON_MALFORMED, Some(sid));
-            return;
-        };
+        // parse_request validates KICK.memberId as a non-empty string before
+        // dispatch; the pre-memberId malformed branch is unreachable here.
+        let target_id = req["payload"]["memberId"]
+            .as_str()
+            .expect("validated KICK memberId")
+            .to_string();
         let is_follower = self.session(sid).is_some_and(|s| {
             s.members.iter().any(|m| m.id == target_id && m.role == "follower")
         });
