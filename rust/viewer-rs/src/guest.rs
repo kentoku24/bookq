@@ -310,10 +310,11 @@ mod tests {
 
     #[test]
     fn unknown_and_expired_status() {
-        let store = GuestStore::new();
+        let (clock, manual) = Clock::manual();
+        let store = GuestStore::with_clock_and_entropy(clock, Entropy::scripted());
         assert!(matches!(store.status("nope"), GrantStatus::Unknown));
         let token = store.issue("a@example.com", "s1", Duration::from_millis(1)).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
+        manual.advance(Duration::from_millis(2));
         assert!(matches!(store.status(&token), GrantStatus::Expired));
         assert!(store.resolve(&token).is_none());
     }

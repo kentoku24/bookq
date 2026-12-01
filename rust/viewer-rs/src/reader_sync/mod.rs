@@ -6355,6 +6355,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scripted_entropy_failure_is_purpose_selective() {
+        let entropy = Entropy::scripted();
+        entropy.fail_entropy(EntropyPurpose::RelayEpoch, Some(1));
+        // A relay-epoch fault neither consumes nor blocks unrelated bearer
+        // material, and a counted fault only fails the requested mint.
+        assert!(entropy.token(EntropyPurpose::ResumeToken).is_some());
+        assert!(entropy.token(EntropyPurpose::RelayEpoch).is_none());
+        assert!(entropy.token(EntropyPurpose::RelayEpoch).is_some());
+    }
+
     #[tokio::test]
     async fn entropy_failure_fails_closed() {
         let reg = reg_for_test();
