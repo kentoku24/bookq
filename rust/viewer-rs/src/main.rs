@@ -1371,7 +1371,7 @@ fn loopback_authority(authority: &str) -> bool {
 /// cross-origin remote handshakes remain rejected. This is the server-side
 /// CSWSH boundary while still allowing the deployment's choice of
 /// scheme/proxy and non-browser clients without an Origin header.
-fn ws_origin_allowed(headers: &axum::http::HeaderMap) -> bool {
+fn ws_origin_allowed(headers: &axum::http::HeaderMap, test_mode: bool) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
@@ -1394,13 +1394,17 @@ fn ws_origin_allowed(headers: &axum::http::HeaderMap) -> bool {
     authority_without_default_port(scheme, authority)
         == authority_without_default_port(scheme, host)
         || (loopback_authority(authority) && loopback_authority(host))
+        || (test_mode
+            && authority_host(authority).is_some_and(|oh| {
+                authority_host(host).is_some_and(|hh| oh.eq_ignore_ascii_case(&hh))
+            }))
 }
 
 /// `/ws/reader-sync` — non-upgrade requests fall through to the
 /// `WebSocketUpgrade` extractor's rejection; unauthenticated handshakes
 /// answer HTTP 403.
 async fn reader_sync_ws(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !ws_origin_allowed(req.headers()) {
+    if !ws_origin_allowed(req.headers(), st.test_mode) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some((user, is_guest)) = st.resolve_ws_user(req.headers()) else {
@@ -2031,15 +2035,15 @@ mod handler_tests {
     fn ws_origin_must_match_host_when_present() {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
-        assert!(ws_origin_allowed(&h), "native clients may omit Origin");
+        assert!(ws_origin_allowed(&h, false), "native clients may omit Origin");
         h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example"));
-        assert!(ws_origin_allowed(&h));
+        assert!(ws_origin_allowed(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
-        assert!(!ws_origin_allowed(&h));
+        assert!(!ws_origin_allowed(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example/path"));
-        assert!(!ws_origin_allowed(&h));
+        assert!(!ws_origin_allowed(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("javascript://bookq.example"));
-        assert!(!ws_origin_allowed(&h));
+        assert!(!ws_origin_allowed(&h, false));
     }
 
     #[test]
@@ -2047,16 +2051,23 @@ mod handler_tests {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:39041"));
         h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4010"));
-        assert!(ws_origin_allowed(&h));
+        assert!(ws_origin_allowed(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:4010"));
-        assert!(ws_origin_allowed(&h));
+        assert!(ws_origin_allowed(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
-        assert!(!ws_origin_allowed(&h));
+        assert!(!ws_origin_allowed(&h, false));
 
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
         h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example:444"));
-        assert!(!ws_origin_allowed(&h));
+        assert!(!ws_origin_allowed(&h, false));
+        assert!(ws_origin_allowed(&h, true), "test-mode LAN/fixture ports may differ");
+
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("192.0.2.10:8080"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://192.0.2.10:4010"));
+        assert!(!ws_origin_allowed(&h, false));
+        assert!(ws_origin_allowed(&h, true));
     }
 
     /// #631 follow-up: only bare scheme://host[:port] origins survive —
