@@ -122,7 +122,7 @@ final class LibraryStore: ObservableObject {
     private var pollTask: Task<Void, Never>?
 
     /// Web fill-poll equivalent: while the app is active, re-request the
-    /// tree delta (`?since=<gen>`) on a fixed 15s cadence so newly added
+    /// tree delta (`?since=<gen>`) on a fixed 3s cadence so newly added
     /// works appear without a manual refresh. Polls only exist while
     /// online — LibraryView stops them on every non-online transition
     /// (spec §3: offline performs no automatic retry).
@@ -131,7 +131,7 @@ final class LibraryStore: ObservableObject {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard !Task.isCancelled else { return }
                 if UIApplication.shared.applicationState == .active {
                     await self?.load()

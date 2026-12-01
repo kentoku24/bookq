@@ -1789,8 +1789,33 @@
     },
     "/api/v1/index/refresh": {
       "post": {
-        "description": "完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。",
+        "description": "完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。body 省略時は従来どおり全体再構築。`path` 指定時は library 相対のファイルまたはディレクトリを同期刷新し、未変更の兄弟サブツリー走査・書庫 listing・metadata parse を再利用する。外部 rsync/移動スクリプトは変更した最終パス（rename/move は旧パスと新パス）を指定して呼ぶ。",
         "operationId": "refreshIndex",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "examples": {
+                  "default": {
+                    "summary": "変更サブツリーのみ刷新",
+                    "value": {
+                      "path": "Series/Work01"
+                    }
+                  }
+                },
+                "properties": {
+                  "path": {
+                    "description": "library 相対パス。先頭 `/`・`.`/`..` 成分・バックスラッシュは不可。空または省略時は全体再構築。",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
         "responses": {
           "200": {
             "content": {
@@ -1800,15 +1825,32 @@
                     "summary": "正常系",
                     "value": {
                       "folders": 3,
+                      "partial": false,
                       "status": "ok"
                     }
                   }
                 },
                 "schema": {
                   "properties": {
+                    "changed": {
+                      "description": "スコープ刷新で tree 内容が変わったか。全体再構築では省略され得る",
+                      "type": "boolean"
+                    },
                     "folders": {
                       "description": "インデックスされた作品数",
                       "type": "integer"
+                    },
+                    "generation": {
+                      "description": "スコープ刷新後の generation。全体再構築では省略され得る",
+                      "type": "integer"
+                    },
+                    "partial": {
+                      "description": "path 指定の局所刷新が使われたか。false は全体再構築または fallback",
+                      "type": "boolean"
+                    },
+                    "path": {
+                      "description": "実際に刷新した library 相対パス",
+                      "type": "string"
                     },
                     "status": {
                       "enum": [
@@ -1819,7 +1861,8 @@
                   },
                   "required": [
                     "status",
-                    "folders"
+                    "folders",
+                    "partial"
                   ],
                   "type": "object"
                 }
@@ -1828,7 +1871,7 @@
             "description": "再構築完了"
           }
         },
-        "summary": "メタデータインデックス同期再構築",
+        "summary": "メタデータインデックス同期再構築 / 指定パス刷新",
         "tags": [
           "meta"
         ]

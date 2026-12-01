@@ -553,7 +553,8 @@
       "summary": "正常系",
       "value": {
         "status": "ok",
-        "folders": 3
+        "folders": 3,
+        "partial": false
       }
     },
     {

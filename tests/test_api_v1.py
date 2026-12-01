@@ -94,6 +94,42 @@ def test_tree_since_304_and_stale_full(server):
     assert status == 200 and body2["kind"] == "tree"
 
 
+def test_index_refresh_scoped_path(server, library_tree):
+    _, before, _ = _get(server, "/api/v1/tree")
+    target = library_tree / "series" / "vol1" / "zz-partial.png"
+    target.write_bytes((library_tree / "series" / "vol1" / "p1.png").read_bytes())
+    try:
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "series/vol1/zz-partial.png"},
+        )
+        assert status == 200
+        assert body["status"] == "ok"
+        assert body["partial"] is True
+        assert body["changed"] is True
+        assert body["generation"] > before["generation"]
+    finally:
+        target.unlink(missing_ok=True)
+        _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "series/vol1/zz-partial.png"},
+        )
+
+
+def test_index_refresh_rejects_traversal(server):
+    status, _, _ = _req(
+        server,
+        "POST",
+        "/api/v1/index/refresh",
+        body={"path": "../outside"},
+    )
+    assert status == 400
+
+
 def test_tree_etag_revalidate(server):
     _, _, headers = _get(server, "/api/v1/tree")
     etag = headers["etag"]

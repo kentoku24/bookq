@@ -433,8 +433,23 @@ paths:
     post:
       tags: [meta]
       operationId: refreshIndex
-      summary: メタデータインデックス同期再構築
-      description: 完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。
+      summary: メタデータインデックス同期再構築 / 指定パス刷新
+      description: 完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。body 省略時は従来どおり全体再構築。`path` 指定時は library 相対のファイルまたはディレクトリを同期刷新し、未変更の兄弟サブツリー走査・書庫 listing・metadata parse を再利用する。外部 rsync/移動スクリプトは変更した最終パス（rename/move は旧パスと新パス）を指定して呼ぶ。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                path:
+                  type: string
+                  description: library 相対パス。先頭 `/`・`.`/`..` 成分・バックスラッシュは不可。空または省略時は全体再構築。
+              examples:
+                default:
+                  summary: 変更サブツリーのみ刷新
+                  value: {path: "Series/Work01"}
       responses:
         "200":
           description: 再構築完了
@@ -442,14 +457,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, folders]
+                required: [status, folders, partial]
                 properties:
                   status: {type: string, enum: [ok]}
                   folders: {type: integer, description: インデックスされた作品数}
+                  partial: {type: boolean, description: path 指定の局所刷新が使われたか。false は全体再構築または fallback}
+                  generation: {type: integer, description: スコープ刷新後の generation。全体再構築では省略され得る}
+                  changed: {type: boolean, description: スコープ刷新で tree 内容が変わったか。全体再構築では省略され得る}
+                  path: {type: string, description: 実際に刷新した library 相対パス}
               examples:
                 default:
                   summary: 正常系
-                  value: {status: ok, folders: 3}
+                  value: {status: ok, folders: 3, partial: false}
 
   /api/v1/thumb-sprite:
     get:
