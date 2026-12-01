@@ -89,9 +89,7 @@ fn utf8_name(e: &fs::DirEntry) -> Option<String> {
 /// `entry.stat()` follows — that is `fs::metadata(path)`.
 fn is_dir_e(e: &fs::DirEntry) -> bool {
     match e.file_type() {
-        Ok(t) if t.is_symlink() => {
-            fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false)
-        }
+        Ok(t) if t.is_symlink() => fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false),
         Ok(t) => t.is_dir(),
         Err(_) => false,
     }
@@ -100,9 +98,7 @@ fn is_dir_e(e: &fs::DirEntry) -> bool {
 /// `entry.is_file()` — follows symlinks.
 fn is_file_e(e: &fs::DirEntry) -> bool {
     match e.file_type() {
-        Ok(t) if t.is_symlink() => {
-            fs::metadata(e.path()).map(|m| m.is_file()).unwrap_or(false)
-        }
+        Ok(t) if t.is_symlink() => fs::metadata(e.path()).map(|m| m.is_file()).unwrap_or(false),
         Ok(t) => t.is_file(),
         Err(_) => false,
     }
@@ -166,6 +162,7 @@ pub fn sort_file_cmp(a: &str, b: &str) -> Ordering {
 /// classification — the Python side applies its own node assembly
 /// (flatten/cover rules stay in Python so archive/pdf expansion keeps
 /// using the Python cache and extractor paths).
+#[derive(Clone)]
 pub struct FsDir {
     pub files: Vec<String>,
     pub archives: Vec<String>,
@@ -173,7 +170,22 @@ pub struct FsDir {
     pub subdirs: Vec<(String, FsDir)>,
 }
 
-fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
+/// One directory level, without descending. `dirs` are the accepted child
+/// directory names in natural sort order; recursive scans still own cycle
+/// elimination through their shared `visited` set.
+#[derive(Clone)]
+pub struct FsDirEntries {
+    pub files: Vec<String>,
+    pub archives: Vec<String>,
+    pub pdfs: Vec<String>,
+    pub dirs: Vec<String>,
+}
+
+/// Classify one iterdir level exactly like `scan_dir`'s FS half. The
+/// recursive scanner passes its live `visited` set so hardlink/symlink
+/// cycles keep first-seen-in-iterdir semantics; shallow callers use a
+/// throwaway set because they never descend.
+fn scan_dir_level(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDirEntries> {
     let (mut files, mut archives, mut pdfs, mut dirnames) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for entry in fs::read_dir(base).ok()? {
@@ -205,14 +217,32 @@ fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
     dirnames.sort_by(|a, b| natural_cmp(a, b));
     archives.sort_by(|a, b| natural_cmp(a, b));
     pdfs.sort_by(|a, b| natural_cmp(a, b));
-    let mut subdirs = Vec::with_capacity(dirnames.len());
-    for d in dirnames {
-        subdirs.push((d.clone(), scan_dir(&base.join(&d), visited)?));
-    }
-    Some(FsDir {
+    Some(FsDirEntries {
         files,
         archives,
         pdfs,
+        dirs: dirnames,
+    })
+}
+
+/// Shallow classified listing for one existing directory. Used by the
+/// partial tree refresh to update one cached parent without walking its
+/// unchanged descendants.
+pub fn scan_dir_entries(base: &Path) -> Option<FsDirEntries> {
+    let mut visited = HashSet::new();
+    scan_dir_level(base, &mut visited)
+}
+
+fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
+    let level = scan_dir_level(base, visited)?;
+    let mut subdirs = Vec::with_capacity(level.dirs.len());
+    for d in &level.dirs {
+        subdirs.push((d.clone(), scan_dir(&base.join(d), visited)?));
+    }
+    Some(FsDir {
+        files: level.files,
+        archives: level.archives,
+        pdfs: level.pdfs,
         subdirs,
     })
 }
@@ -344,15 +374,10 @@ fn scan_dir_local(path: &Path, dir_st: &Metadata) -> Option<Local> {
     Some((local, children))
 }
 
-fn sig_level(
-    level: &[(PathBuf, Metadata)],
-) -> Vec<Option<(Vec<u8>, Vec<(String, Metadata)>)>> {
+fn sig_level(level: &[(PathBuf, Metadata)]) -> Vec<Option<(Vec<u8>, Vec<(String, Metadata)>)>> {
     let n = level.len();
     if n <= 2 {
-        return level
-            .iter()
-            .map(|(p, st)| scan_dir_local(p, st))
-            .collect();
+        return level.iter().map(|(p, st)| scan_dir_local(p, st)).collect();
     }
     let slots: Vec<std::sync::Mutex<Option<(Vec<u8>, Vec<(String, Metadata)>)>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
@@ -381,7 +406,8 @@ pub fn tree_signature(root: &Path) -> Option<String> {
     }
     let mut visited: HashSet<(u64, u64)> = HashSet::new();
     visited.insert((root_st.dev(), root_st.ino()));
-    let mut levels: Vec<Vec<(PathBuf, Metadata)>> = vec![vec![(root.to_path_buf(), root_st.clone())]];
+    let mut levels: Vec<Vec<(PathBuf, Metadata)>> =
+        vec![vec![(root.to_path_buf(), root_st.clone())]];
     let mut locals: std::collections::HashMap<(u64, u64), Vec<u8>> = Default::default();
     let mut kids: std::collections::HashMap<(u64, u64), Vec<(String, (u64, u64))>> =
         Default::default();
@@ -451,10 +477,7 @@ mod tests {
     /// the media category or the entry stays unlisted.
     #[test]
     fn list_images_classifies_symlinks_by_resolved_suffix() {
-        let d = std::env::temp_dir().join(format!(
-            "bookq-scans-symlink-{}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("bookq-scans-symlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("real.png"), b"x").unwrap();
@@ -489,10 +512,7 @@ mod tests {
     /// name↔target category agreement as images.
     #[test]
     fn scan_fs_classifies_archive_symlinks_consistently() {
-        let d = std::env::temp_dir().join(format!(
-            "bookq-scans-arch-{}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("bookq-scans-arch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("real.zip"), b"x").unwrap();
