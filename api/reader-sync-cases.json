@@ -6134,6 +6134,249 @@
    ]
   },
   {
+   "id": "lifecycle_resume_after_offline_rotation_refreshes_match_offer",
+   "title": "leader RESUME after offline rotation refreshes the MATCH offer anchor and INVITE version",
+   "steps": [
+    {
+     "op": "link",
+     "as": "L1",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-create",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "link",
+     "as": "L2",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice iPad",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-join",
+      "sessionId": null,
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "MATCH",
+      "payload": {
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "send",
+     "link": "L1",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-approve",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 1,
+      "type": "APPROVE",
+      "payload": {
+       "memberId": "@L2.member"
+      }
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "detach",
+     "link": "L1"
+    },
+    {
+     "op": "drain",
+     "link": "L2"
+    },
+    {
+     "op": "send",
+     "link": "L2",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-leave",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 3,
+      "type": "LEAVE",
+      "payload": {}
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L2",
+     "frames": [
+      {
+       "v": 1,
+       "type": "END",
+       "sessionId": "@session",
+       "scope": "member",
+       "memberId": "@L2.member",
+       "reason": "left"
+      }
+     ]
+    },
+    {
+     "op": "link",
+     "as": "L3",
+     "user": {
+      "email": "alice@example.com",
+      "name": "Alice",
+      "picture": ""
+     }
+    },
+    {
+     "op": "drain",
+     "link": "L3"
+    },
+    {
+     "op": "send",
+     "link": "L3",
+     "frame": {
+      "v": 1,
+      "requestId": "ar-resume",
+      "sessionId": "@session",
+      "workEpoch": 0,
+      "baseRevision": 0,
+      "type": "RESUME",
+      "payload": {
+       "memberId": "@L1.member",
+       "resumeToken": "@L1.token",
+       "features": [
+        "pair-lifecycle-v1"
+       ]
+      }
+     }
+    },
+    {
+     "op": "expect",
+     "link": "L3",
+     "frames": [
+      {
+       "v": 1,
+       "type": "ACK",
+       "requestId": "ar-resume",
+       "request": "RESUME",
+       "sessionId": "@session",
+       "data": {
+        "sessionId": "@session",
+        "memberId": "@L1.member",
+        "role": "leader",
+        "trust": "member",
+        "resumeToken": "@L1.token",
+        "features": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "serverFeatures": [
+         "pair-lifecycle-v1",
+         "member-drive-v1"
+        ],
+        "invite": {
+         "inviteEpoch": 2,
+         "inviteVersion": 5,
+         "state": "open",
+         "code": "@invite.code",
+         "expiresInSec": 300,
+         "guestToken": "@invite.guestToken"
+        }
+       }
+      },
+      {
+       "v": 1,
+       "type": "MEMBER_EPOCH",
+       "sessionId": "@session",
+       "memberEpoch": 1,
+       "relayEpoch": "@relayEpoch"
+      },
+      {
+       "v": 1,
+       "type": "STATE",
+       "sessionId": "@session",
+       "revision": 5,
+       "memberEpoch": 1,
+       "workEpoch": 0,
+       "manifestVersion": 0,
+       "phase": "waiting",
+       "spreadId": null,
+       "offset": 0,
+       "leaderSide": "left",
+       "dataPlane": "server-ws",
+       "presence": {
+        "@L1.member": {
+         "role": "leader",
+         "status": "active",
+         "trust": "member",
+         "features": [
+          "pair-lifecycle-v1"
+         ],
+         "name": "Alice",
+         "ready": false
+        }
+       },
+       "features": [
+        "pair-lifecycle-v1",
+        "member-drive-v1"
+       ],
+       "browse": false,
+       "browseGeneration": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "lifecycle_invite_expiry_deterministic",
    "title": "advance_time drives invite expiry without relying on real time",
    "steps": [
