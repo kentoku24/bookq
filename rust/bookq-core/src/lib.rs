@@ -20,13 +20,13 @@ mod pdf;
 mod scans;
 
 pub use archive::{
-    epub_raw, open_archive, rar_names, rar_needs_external_7z, rar_read_entry, zip_names,
-    zip_read_entry, OpenArchive, ZipEntry,
+    epub_raw, invalidate_open_archive, open_archive, rar_names, rar_needs_external_7z,
+    rar_read_entry, zip_names, zip_read_entry, OpenArchive, ZipEntry,
 };
 pub use meta::{meta_walk, parse_metadata_batch, ComicRec};
 pub use pdf::{
-    clear_pdf_page_count_memo, parse_pdf_page_name, pdf_memo_stats, pdf_page_count, pdf_page_name,
-    render_pdf_page,
+    clear_pdf_page_count_memo, invalidate_pdf_page_count, parse_pdf_page_name, pdf_memo_stats,
+    pdf_page_count, pdf_page_name, render_pdf_page,
 };
 pub use scans::{
     classified_suffix, list_images, natural_cmp, scan_dir_entries, scan_fs, sort_file_cmp,

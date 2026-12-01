@@ -230,6 +230,12 @@ fn scan_dir_level(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDi
 /// unchanged descendants.
 pub fn scan_dir_entries(base: &Path) -> Option<FsDirEntries> {
     let mut visited = HashSet::new();
+    // Recursive scans seed the root before descending. A shallow patch must
+    // do the same or a child symlink/hardlink back to this directory would
+    // newly appear even though a full scan suppresses that cycle.
+    if let Ok(st) = fs::metadata(base) {
+        visited.insert((st.dev(), st.ino()));
+    }
     scan_dir_level(base, &mut visited)
 }
 
@@ -542,4 +548,27 @@ mod tests {
 
         let _ = fs::remove_dir_all(&d);
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_dir_entries_suppresses_parent_symlink_cycle_like_full_scan() {
+        let d = std::env::temp_dir().join(format!("bookq-scans-cycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("a")).unwrap();
+        std::os::unix::fs::symlink(d.join("a"), d.join("a/loop")).unwrap();
+
+        let shallow = scan_dir_entries(&d.join("a")).unwrap();
+        assert!(!shallow.dirs.iter().any(|n| n == "loop"));
+        let full = scan_fs(&d).unwrap();
+        let a = full
+            .subdirs
+            .iter()
+            .find(|(name, _)| name == "a")
+            .map(|(_, child)| child)
+            .unwrap();
+        assert!(!a.subdirs.iter().any(|(name, _)| name == "loop"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }

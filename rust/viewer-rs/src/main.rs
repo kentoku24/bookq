@@ -944,7 +944,13 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
             Ok(v) => v,
             Err(_) => return state::detail(StatusCode::BAD_REQUEST, "invalid JSON body"),
         };
-        match v.get("path") {
+        let Some(obj) = v.as_object() else {
+            return state::detail(StatusCode::BAD_REQUEST, "body must be an object");
+        };
+        if obj.keys().any(|k| k != "path") {
+            return state::detail(StatusCode::BAD_REQUEST, "unknown request field");
+        }
+        match obj.get("path") {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::String(p)) => Some(p.clone()),
             _ => return state::detail(StatusCode::BAD_REQUEST, "path must be a string"),
@@ -952,13 +958,17 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
     };
 
     let json = if let Some(raw) = scoped_path {
-        let trimmed = raw.trim().trim_end_matches('/');
+        let trimmed = raw.trim_end_matches('/');
         if trimmed.is_empty() {
             // A root refresh is the explicit full rebuild.
-            match folders::force_rebuild(&st.index, &st.library).await {
-                Some(folders) => {
-                    serde_json::json!({"status":"ok","folders":folders,"partial":false})
-                }
+            match folders::force_rebuild_detailed(&st.index, &st.library).await {
+                Some(r) => serde_json::json!({
+                    "status":"ok",
+                    "folders":r.folders,
+                    "generation":r.generation,
+                    "changed":r.changed,
+                    "partial":false,
+                }),
                 None => {
                     return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed")
                 }
@@ -989,8 +999,14 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
             }
         }
     } else {
-        match folders::force_rebuild(&st.index, &st.library).await {
-            Some(folders) => serde_json::json!({"status":"ok","folders":folders,"partial":false}),
+        match folders::force_rebuild_detailed(&st.index, &st.library).await {
+            Some(r) => serde_json::json!({
+                "status":"ok",
+                "folders":r.folders,
+                "generation":r.generation,
+                "changed":r.changed,
+                "partial":false,
+            }),
             None => return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed"),
         }
     };

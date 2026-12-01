@@ -520,12 +520,16 @@ pub(crate) async fn post_files(st: &AppState, dir: &str, mut mp: Multipart) -> R
         return state::detail(StatusCode::BAD_REQUEST, msg);
     }
     if !files.is_empty() {
-        // Writes know their exact targets: synchronously patch those paths
-        // instead of scheduling another whole-library signature/scan pass.
-        for entry in &files {
-            if let Some(path) = entry.get("path").and_then(|p| p.as_str()) {
-                let _ = folders::refresh_path(&st.index, &st.library, path).await;
-            }
+        // Every multipart part landed in the same upload directory, and one
+        // file-scoped patch reclassifies that whole parent level. Newly
+        // dedupe-named files cannot have stale archive/PDF memos, so one
+        // synchronous patch is enough instead of one tree reassembly per file.
+        if let Some(path) = files
+            .first()
+            .and_then(|entry| entry.get("path"))
+            .and_then(|p| p.as_str())
+        {
+            let _ = folders::refresh_path(&st.index, &st.library, path).await;
         }
     }
     json(

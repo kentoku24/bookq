@@ -2806,6 +2806,24 @@ pub fn open_archive(path: &Path) -> Option<Arc<OpenArchive>> {
     Some(entry)
 }
 
+/// Drop every memoized parse for *path*, regardless of its recorded
+/// `(mtime, size)`. Explicit refresh/write hooks need path-authoritative
+/// invalidation: byte-preserving tools can replace an archive while
+/// reproducing both stat fields, and serving must never reuse the old
+/// central directory or file-offset table.
+pub fn invalidate_open_archive(path: &Path) {
+    let resolved = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(mut guard) = OPEN_ARCHIVES.lock() {
+        let (map, order) = &mut *guard;
+        map.retain(|key, _| key.0 != resolved);
+        order.retain(|key| key.0 != resolved);
+    }
+}
+
 /// Drop every cached archive (test isolation).
 #[cfg(test)]
 pub fn clear_open_archive_cache() {

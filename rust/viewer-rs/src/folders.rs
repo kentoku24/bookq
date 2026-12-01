@@ -223,9 +223,12 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
             return; // turned fresh during the scan
         }
         let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(1);
-        let prev_sig = c.as_ref().and_then(|d| d.signature.clone());
-        // Verified change → prev+1; unverifiable gate keeps the generation.
-        let changed = sig.is_some() && prev_sig.is_some() && sig.as_deref() != prev_sig.as_deref();
+        // The signature is only a cheap change detector. Generation follows
+        // the semantic tree so signature-less scoped snapshots and metadata /
+        // archive-content changes stay honest after a full rebuild too.
+        let changed = c
+            .as_ref()
+            .is_some_and(|old| !tree::nodes_equal(&old.tree, &data.tree));
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         data.signature = sig;
         snapshot_save(&data);
@@ -333,7 +336,13 @@ fn snapshot_load() -> Option<CacheData> {
 /// same rule as the background path — verified signature change bumps
 /// `prev+1`, otherwise `prev` — so `since=` tokens stay honest about a
 /// tree that actually changed.
-async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<usize> {
+pub struct RebuildResult {
+    pub folders: usize,
+    pub generation: i64,
+    pub changed: bool,
+}
+
+async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
     let mut data = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
         move || build_cache(&d)
@@ -342,19 +351,29 @@ async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<usi
     .ok()
     .flatten()?;
     let folders = data.comics.len();
-    {
+    let result = {
         let mut c = st.cache.lock().await;
-        let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(1);
-        let prev_sig = c.as_ref().and_then(|d| d.signature.clone());
-        let changed = prev_sig.is_some() && data.signature.as_deref() != prev_sig.as_deref();
+        let changed = c
+            .as_ref()
+            .is_some_and(|old| !tree::nodes_equal(&old.tree, &data.tree));
+        let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(data.generation);
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
+        let result = RebuildResult {
+            folders,
+            generation: data.generation,
+            changed,
+        };
         snapshot_save(&data);
         *c = Some(Arc::new(data));
-    }
-    Some(folders)
+        result
+    };
+    Some(result)
 }
 
-pub async fn force_rebuild(st: &Arc<IndexState>, library: &Path) -> Option<usize> {
+pub async fn force_rebuild_detailed(
+    st: &Arc<IndexState>,
+    library: &Path,
+) -> Option<RebuildResult> {
     let _write = st.updating.lock().await;
     force_rebuild_inner(st, library).await
 }
@@ -391,12 +410,11 @@ pub async fn refresh_path(
     .ok()
     .flatten();
     let Some(mut data) = patched else {
-        let folders = force_rebuild_inner(st, library).await?;
-        let generation = st.current().await.map(|d| d.generation).unwrap_or(1);
+        let rebuilt = force_rebuild_inner(st, library).await?;
         return Some(ScopedRefresh {
-            folders,
-            generation,
-            changed: true,
+            folders: rebuilt.folders,
+            generation: rebuilt.generation,
+            changed: rebuilt.changed,
             partial: false,
         });
     };
@@ -1102,5 +1120,52 @@ mod tests {
             .to_string();
         assert_ne!(e_since, e_v1);
         assert_eq!(data.body_cache.lock().await.len(), 2);
+    }
+
+    fn tmp_library(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bookq-folders-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn scoped_then_full_rebuild_tracks_semantic_generation() {
+        let library = tmp_library("generation");
+        std::fs::create_dir_all(library.join("series")).unwrap();
+        std::fs::write(library.join("series/p1.png"), b"x").unwrap();
+        let st = Arc::new(IndexState::new());
+        let initial = build_cache(&library).unwrap();
+        *st.cache.lock().await = Some(Arc::new(initial));
+        let g0 = st.current().await.unwrap().generation;
+
+        std::fs::write(library.join("series/p2.png"), b"x").unwrap();
+        let scoped = refresh_path(&st, &library, "series/p2.png").await.unwrap();
+        assert!(scoped.partial);
+        assert!(scoped.changed);
+        assert!(scoped.generation > g0);
+        assert!(st.current().await.unwrap().signature.is_none());
+
+        // A full rebuild after a scoped refresh can no longer use the old
+        // whole-tree signature as proof. It must still notice the semantic
+        // tree change and publish a newer generation.
+        std::fs::write(library.join("series/p3.png"), b"x").unwrap();
+        let full = force_rebuild_detailed(&st, &library).await.unwrap();
+        assert!(full.changed);
+        assert!(full.generation > scoped.generation);
+
+        // The same semantic comparison suppresses pointless client reloads
+        // for a no-op explicit full rebuild.
+        let noop = force_rebuild_detailed(&st, &library).await.unwrap();
+        assert!(!noop.changed);
+        assert_eq!(noop.generation, full.generation);
+
+        let _ = std::fs::remove_dir_all(&library);
     }
 }

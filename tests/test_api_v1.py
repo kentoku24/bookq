@@ -7,7 +7,9 @@ stale/tombstone contract is preserved).
 """
 
 import json
+import os
 import urllib.error
+import zipfile
 import urllib.request
 
 import pytest
@@ -118,6 +120,108 @@ def test_index_refresh_scoped_path(server, library_tree):
             "/api/v1/index/refresh",
             body={"path": "series/vol1/zz-partial.png"},
         )
+
+
+
+def _write_minimal_pdf(path, pages: int) -> None:
+    objs = ["1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"]
+    kids = " ".join(f"{3 + i} 0 R" for i in range(pages))
+    objs.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {pages} >>\nendobj\n")
+    for i in range(pages):
+        objs.append(
+            f"{3 + i} 0 obj\n<< /Type /Page /Parent 2 0 R "
+            f"/MediaBox [0 0 200 200] /Contents {3 + pages + i} 0 R >>\nendobj\n"
+        )
+    for i in range(pages):
+        content = f"BT 10 90 Td (Page {i + 1}) Tj ET"
+        objs.append(
+            f"{3 + pages + i} 0 obj\n<< /Length {len(content)} >>\n"
+            f"stream\n{content}\nendstream\nendobj\n"
+        )
+    path.write_bytes(
+        b"%PDF-1.4\n" + "".join(objs).encode() + b"trailer\n<< /Root 1 0 R >>\n%%EOF"
+    )
+
+def test_index_refresh_archive_replacement_same_stat(server, library_tree):
+    target = library_tree / "replace-test.cbz"
+    st = 1700000000_000000000
+
+    def write_zip(member):
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(member, b"x")
+        os.utime(target, ns=(st, st))
+
+    write_zip("a.png")
+    try:
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": target.name},
+        )
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert [c["name"] for c in node["children"]] == ["a.png"]
+
+        # Same size and same mtime: stat-keyed caches alone cannot detect
+        # this replacement. The explicit scoped refresh must invalidate and
+        # reopen the archive listing once.
+        write_zip("b.png")
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": target.name},
+        )
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert [c["name"] for c in node["children"]] == ["b.png"]
+    finally:
+        target.unlink(missing_ok=True)
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+
+
+
+def test_index_refresh_pdf_replacement_same_stat(server, library_tree):
+    target = library_tree / "replace-test.pdf"
+    st = 1700000000_000000000
+
+    def write_pdf(pages):
+        _write_minimal_pdf(target, pages)
+        # Keep byte size as well as mtime fixed so every stat-keyed memo key
+        # is identical across the replacement.
+        target.write_bytes(target.read_bytes() + b" " * (4096 - len(target.read_bytes())))
+        os.utime(target, ns=(st, st))
+
+    write_pdf(1)
+    try:
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert len(node["children"]) == 1
+
+        write_pdf(2)
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert len(node["children"]) == 2
+    finally:
+        target.unlink(missing_ok=True)
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+
+
+def test_index_refresh_rejects_unknown_fields(server):
+    status, _, _ = _req(
+        server,
+        "POST",
+        "/api/v1/index/refresh",
+        body={"path": "series", "unexpected": True},
+    )
+    assert status == 400
 
 
 def test_index_refresh_rejects_traversal(server):

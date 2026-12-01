@@ -372,6 +372,7 @@ fn cached_archive_entries(path: &Path) -> ArchiveEntries {
 /// Manual path refreshes use this so a same-(mtime,size) replacement still
 /// gets one authoritative reopen.
 pub fn invalidate_archive_listing(path: &Path) {
+    bookq_core::invalidate_open_archive(path);
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let key = resolved.to_string_lossy().into_owned();
     if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
@@ -479,14 +480,30 @@ fn find_fs_dir_mut<'a>(dir: &'a mut FsDir, rel: &str) -> Option<&'a mut FsDir> {
     find_fs_dir_mut(child, rest)
 }
 
-fn archive_listing_path(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("zip" | "cbz" | "rar" | "cbr" | "epub")
-    )
+fn symlink_targets_ancestor(child: &Path, parent: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(child) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let (Ok(target), Ok(parent_real)) = (child.canonicalize(), parent.canonicalize()) else {
+        return false;
+    };
+    parent_real == target || parent_real.starts_with(target)
+}
+
+fn invalidate_media_memos(path: &Path) {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("zip" | "cbz" | "rar" | "cbr" | "epub") => invalidate_archive_listing(path),
+        Some("pdf") => bookq_core::invalidate_pdf_page_count(path),
+        _ => {}
+    }
 }
 
 /// Refresh one library-relative physical path inside a cached `FsDir`
@@ -549,6 +566,13 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
         if !child_path.is_dir() {
             continue; // disappeared in the scan race window
         }
+        if symlink_targets_ancestor(&child_path, &parent_abs) {
+            // Full scans carry the complete ancestor inode chain in their
+            // visited set and suppress this entry. A shallow patch cannot
+            // prove the same classification locally, so correctness requires
+            // the caller's full-scan fallback.
+            return false;
+        }
         let child = if name == leaf {
             bookq_core::scan_fs(&child_path)
         } else if let Some(cached) = old.remove(&name) {
@@ -564,11 +588,13 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
     }
     parent.subdirs = subdirs;
 
+    // Invalidate by the caller-supplied path even when the target is
+    // currently missing: replacement may be a same-(mtime,size) file, and
+    // the explicit refresh contract must not be defeated by either memo.
     let target_abs = base.join(rel);
-    if target_abs.is_file() && archive_listing_path(&target_abs) {
-        invalidate_archive_listing(&target_abs);
-    }
-    invalidate_metadata_prefix(rel);
+    invalidate_media_memos(&target_abs);
+    let metadata_scope = if leaf == "metadata.toml" { parent_rel } else { rel };
+    invalidate_metadata_prefix(metadata_scope);
     true
 }
 
@@ -1548,4 +1574,28 @@ mod tests {
         });
         let _ = fs::remove_dir_all(&d);
     }
+    #[test]
+    fn partial_refresh_new_nested_chain_matches_full_scan() {
+        let d = tmpdir("partial-new-chain");
+        touch(&d, "other/001.png");
+        assert_partial_matches_full_after(&d, "brand/new/deep/001.png", || {
+            touch(&d, "brand/new/deep/001.png");
+        });
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn partial_refresh_falls_back_on_ancestor_symlink_cycle() {
+        let d = tmpdir("partial-cycle");
+        fs::create_dir_all(d.join("a")).unwrap();
+        touch(&d, "other/001.png");
+        std::os::unix::fs::symlink(&d, d.join("a/loop")).unwrap();
+        let mut interner = Interner::default();
+        let (mut fs, _before) = scan_tree_with_fs(&d, &mut interner).unwrap();
+        touch(&d, "a/new.png");
+        assert!(!refresh_fs_path(&mut fs, &d, "a/new.png"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }
