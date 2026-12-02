@@ -24,7 +24,7 @@ object PairProto {
     /** Request-envelope `type` values this client sends. */
     val SEND_TYPES = setOf(
         "CREATE", "JOIN", "APPROVE", "REJECT", "RESUME", "LEAVE",
-        "MATCH", "TURN", "GOTO", "SET_OFFSET", "SWAP_SIDES",
+        "MATCH", "KICK", "TURN", "GOTO", "SET_OFFSET", "SWAP_SIDES",
         "OPEN_WORK", "SET_ACTIVITY", "READY", "PING", "APPLIED",
     )
 
@@ -32,6 +32,7 @@ object PairProto {
     val INBOUND_TYPES = setOf(
         "HELLO", "PING", "PONG", "ACK", "REJECT", "JOIN_REQUEST",
         "JOIN_CANCEL", "STATE", "MANIFEST", "APPLIED", "END", "ERROR",
+        "INVITE", "MEMBER_EPOCH",
     )
 
     /** Spec request types tolerated without acting on (M8 relays). */
@@ -47,6 +48,17 @@ object PairProto {
     val DATA_PLANES = setOf("server-ws", "webrtc-dc")
 
     val JOIN_CODE = Regex("^\\d{6}$")
+
+    /** Capability advertisement understood by this client (#677). */
+    const val FEATURE_PAIR_LIFECYCLE = "pair-lifecycle-v1"
+
+    /** Exactly the sequenced data-plane op set that carries relayEpoch
+     *  and may cross the leader's WebRTC relay boundary. */
+    val SEQUENCED_TYPES = setOf(
+        "TURN", "GOTO", "SET_OFFSET", "SWAP_SIDES",
+        "OPEN_WORK", "READY", "APPLIED",
+    )
+
     const val PROTOCOL_VERSION = 1
     const val MAX_FRAME_BYTES = 64 * 1024
     const val MAX_MANIFEST_BYTES = 32 * 1024 * 1024
@@ -220,6 +232,20 @@ data class PairPresenceEntry(
     val status: String,        // active | suspended | offline | pending
     val name: String,
     val ready: Boolean,
+    val trust: String? = null, // member | guest (additive wire field)
+    val features: List<String> = emptyList(),
+)
+
+/** Authoritative invitation object distributed in CREATE/MATCH/RESUME
+ *  ACKs and INVITE rotations. `open` is the only state carrying live
+ *  code/grant secrets; every other state must carry explicit nulls. */
+data class PairInvitation(
+    val inviteEpoch: Int,
+    val inviteVersion: Int,
+    val state: String,
+    val code: String?,
+    val expiresInSec: Int,
+    val guestToken: String?,
 )
 
 /** Committed snapshot — STATE frame minus the envelope. */
@@ -252,6 +278,16 @@ data class PairProjection(
 /** QR / deep-link join payload parser — the web QR carries
  *  `<origin>/#/join/<code>` (pairUI.js); a bare 6-digit code is accepted
  *  too so the scanner and the manual field share one validation. */
+object PairInviteLink {
+    /** One QR/deep-link payload serves both member and guest readers:
+     *  members scan or type the embedded six-digit code, while an
+     *  unauthenticated browser redeems the additive `gt` bearer first. */
+    fun payload(origin: String, code: String, guestToken: String?): String {
+        val base = origin.trimEnd('/') + "/#/join/" + code
+        return if (guestToken.isNullOrEmpty()) base else "$base?gt=$guestToken"
+    }
+}
+
 object PairJoinCode {
     private val URL_CODE = Regex("""#/join/(\d{6})(?:\D|$)""")
     private val BARE_CODE = Regex("""^(\d{6})$""")

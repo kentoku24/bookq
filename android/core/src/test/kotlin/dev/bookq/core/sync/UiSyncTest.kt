@@ -160,6 +160,12 @@ class PairJoinCodeTest {
         // trailing path/query tolerated
         assertEquals("654321", PairJoinCode.parse(
             "https://h/#/join/654321?x=1"))
+        // Composite guest+member QR: native members deliberately ignore the
+        // bearer half and use the embedded six-digit code (#677).
+        val composite = PairInviteLink.payload(
+            "https://h", "654321", "gt-live_token")
+        assertEquals("https://h/#/join/654321?gt=gt-live_token", composite)
+        assertEquals("654321", PairJoinCode.parse(composite))
     }
     @Test fun parsesBareCode() {
         assertEquals("000001", PairJoinCode.parse("000001"))
