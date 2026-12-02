@@ -59,6 +59,8 @@ private val AUTH_TAB_BROWSER_CANDIDATES = listOf(
     "com.microsoft.emmx",
     "com.brave.browser",
     "org.mozilla.firefox",
+    "org.mozilla.firefox_beta",
+    "org.mozilla.fenix",
     "com.sec.android.app.sbrowser",
 )
 
