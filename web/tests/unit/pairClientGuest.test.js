@@ -342,12 +342,17 @@ describe('guestToken storage hygiene', () => {
     t.emit({ v: 1, type: 'HELLO' });
     const resume = t.sent.find((f) => f.type === 'RESUME');
     expect(resume).toBeTruthy();
-    // Server reality: the RESUME ACK carries neither code nor guestToken.
+    // Canonical RESUME: the server distributes the live open invitation so
+    // the leader can redraw the composite QR after a reload.
     t.emit({
       v: 1, type: 'ACK', request: 'RESUME', requestId: resume.requestId,
       data: {
         sessionId: 's9', memberId: 'm9', role: 'leader',
         resumeToken: 'rt9b',
+        invite: {
+          inviteEpoch: 1, inviteVersion: 1, state: 'open',
+          code: '123456', guestToken: TOKEN, expiresInSec: 240,
+        },
       },
     });
     await p;
@@ -355,9 +360,10 @@ describe('guestToken storage hygiene', () => {
     expect(c.state.guestToken).toBe(TOKEN);
   });
 
-  it('foreign-tab adoption restores code WITHOUT guestToken — code-only QR', async () => {
-    // The dead owner wrote a persist record: code survives (not bearer
-    // material) but the grant token correctly never left sessionStorage.
+  it('foreign-tab adoption redraws the composite QR from the live RESUME invite', async () => {
+    // The dead owner wrote a persist record: the bearer correctly never
+    // entered localStorage, but the server reissues the live invitation to
+    // the tab that proves the resume credential.
     const session = memStore(), persist = memStore();
     persist.m['bookq.readerSync.persist.v1'] = JSON.stringify({
       sessionId: 's9', memberId: 'm9', role: 'leader',
@@ -380,11 +386,15 @@ describe('guestToken storage hygiene', () => {
       data: {
         sessionId: 's9', memberId: 'm9', role: 'leader',
         resumeToken: 'rt9b',
+        invite: {
+          inviteEpoch: 1, inviteVersion: 1, state: 'open',
+          code: '123456', guestToken: TOKEN, expiresInSec: 240,
+        },
       },
     });
     await p;
-    expect(c.state.code).toBe('123456');      // code-only QR restorable
-    expect(c.state.guestToken).toBeNull();    // grant stays with dead tab
+    expect(c.state.code).toBe('123456');
+    expect(c.state.guestToken).toBe(TOKEN);   // composite QR redraws
   });
 });
 
