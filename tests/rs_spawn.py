@@ -185,6 +185,7 @@ def spawn_backend(
             # posture; targeted tests can override this with "" to cover
             # the fail-closed misconfiguration path.
             "ANDROID_APP_LINKS_SHA256_CERTS": "AA" * 32,
+            "ANDROID_APP_LINKS_DEBUG_SHA256_CERTS": "",
         }
     )
     if env_extra:

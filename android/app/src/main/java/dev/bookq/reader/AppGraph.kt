@@ -182,6 +182,10 @@ class AppGraph(app: Application) {
                     return@launch
                 }
                 model.didLogin()
+            } catch (_: AuthManager.AuthError.DuplicateCallback) {
+                // Auth Tab and the manifest deep-link can both deliver the
+                // same callback. The first completion owns didLogin; the
+                // duplicate must not compare scopes and wipe the session.
             } catch (e: AuthManager.AuthError) {
                 _loginError.value = e.message
             } catch (e: CancellationException) {

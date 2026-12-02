@@ -252,7 +252,7 @@ def eval_assetlinks(r: HttpResult) -> CheckOutcome:
     data = _json_body(r)
     if not isinstance(data, list):
         return CheckOutcome(False, "assetlinks payload is not a list", "contract_break")
-    package = os.environ.get("BOOKQ_MONITOR_ANDROID_PACKAGE", "dev.bookq.reader")
+    package = os.environ.get("BOOKQ_MONITOR_ANDROID_PACKAGE") or "dev.bookq.reader"
     expected_fp = _compact_cert_fp(os.environ.get("BOOKQ_MONITOR_ANDROID_SHA256_CERT", ""))
     for stmt in data:
         if not isinstance(stmt, dict):

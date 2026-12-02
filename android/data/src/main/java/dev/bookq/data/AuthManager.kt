@@ -75,6 +75,10 @@ class AuthManager(
         data object StateMismatch : AuthError("認証状態が一致しません (state)")
         data object NativeAuthUnavailable :
             AuthError("サーバーが HTTPS App Links ログインに対応していません。サーバーを更新してください")
+        /** Internal control flow for an already-consumed duplicate browser
+         *  callback; app-level callers ignore it rather than treating the
+         *  successful first completion as a competing login. */
+        data object DuplicateCallback : AuthError("duplicate auth callback")
         class Exchange(val status: Int) :
             AuthError("トークン交換に失敗しました (HTTP $status)")
         class Network(cause: Throwable) :
@@ -223,7 +227,7 @@ class AuthManager(
             if (completedCallbackKey == key && cached != null && _user.value == cached &&
                 System.currentTimeMillis() - completedCallbackAtMs < DUPLICATE_CALLBACK_CACHE_MS
             ) {
-                return@withLock cached
+                throw AuthError.DuplicateCallback
             }
             val user = doCompleteLogin(callbackUri)
             completedCallbackKey = key

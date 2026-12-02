@@ -1149,7 +1149,14 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
         .query()
         .unwrap_or("")
         .split('&')
-        .filter(|part| part.split('=').next() == Some("redirect_mode"))
+        .filter(|part| {
+            part.split('=').next().is_some_and(|raw_key| {
+                let plus_decoded = raw_key.replace('+', " ");
+                percent_encoding::percent_decode_str(&plus_decoded)
+                    .decode_utf8_lossy()
+                    == "redirect_mode"
+            })
+        })
         .count();
     if redirect_mode_count > 1 {
         return state::detail(StatusCode::BAD_REQUEST, "duplicate redirect_mode");

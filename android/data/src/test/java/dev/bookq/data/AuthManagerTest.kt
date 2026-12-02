@@ -241,13 +241,13 @@ class AuthManagerTest {
             }
         }
         val callback = httpsCallback(state = state)
-        val results = listOf(
-            async { auth.completeLogin(callback) },
-            async { auth.completeLogin(callback) },
-        ).awaitAll()
+        val user = auth.completeLogin(callback)
+        try {
+            auth.completeLogin(callback)
+            fail("expected DuplicateCallback")
+        } catch (e: AuthManager.AuthError.DuplicateCallback) { }
         assertEquals(1, hits.get())
-        assertEquals(results[0], results[1])
-        assertEquals("u@x.jp", results[0].email)
+        assertEquals("u@x.jp", user.email)
     }
 
     // MARK: - refresh
