@@ -159,26 +159,33 @@ fun LoginScreen(graph: AppGraph) {
                 snackbar.showSnackbar(noBrowserMsg)
                 return@launch
             }
+            fun launchCustomTab() {
+                // External-handler redirects let a verified App Link
+                // leave the tab on browsers that honor that contract;
+                // it is best-effort because arbitrary self-hosted hosts
+                // cannot be represented in the release manifest.
+                val customTab = CustomTabsIntent.Builder()
+                    .setSendToExternalDefaultHandlerEnabled(true)
+                    .build()
+                customTab.intent.setPackage(customTabsPackage)
+                customTab.launchUrl(act, uri)
+            }
             try {
                 if (authTabPackage != null) {
                     val authTab = AuthTabIntent.Builder().build()
                     authTab.intent.setPackage(authTabPackage)
-                    authTab.launch(
-                        launcher,
-                        uri,
-                        pending.redirectHost,
-                        pending.redirectPath,
-                    )
+                    try {
+                        authTab.launch(
+                            launcher,
+                            uri,
+                            pending.redirectHost,
+                            pending.redirectPath,
+                        )
+                    } catch (e: Exception) {
+                        launchCustomTab()
+                    }
                 } else {
-                    // External-handler redirects let a verified App Link
-                    // leave the tab on browsers that honor that contract;
-                    // it is best-effort because arbitrary self-hosted hosts
-                    // cannot be represented in the release manifest.
-                    val customTab = CustomTabsIntent.Builder()
-                        .setSendToExternalDefaultHandlerEnabled(true)
-                        .build()
-                    customTab.intent.setPackage(customTabsPackage)
-                    customTab.launchUrl(act, uri)
+                    launchCustomTab()
                 }
             } catch (e: Exception) {
                 busy = false
