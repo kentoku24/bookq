@@ -609,6 +609,7 @@ fn access_denied_with(clear_tx: bool) -> Response {
 struct NativeParams {
     code_challenge: String,
     state: String,
+    https_redirect: bool,
 }
 
 fn native_params(query: &HashMap<String, String>) -> Result<Option<NativeParams>, Response> {
@@ -621,6 +622,16 @@ fn native_params(query: &HashMap<String, String>) -> Result<Option<NativeParams>
         .cloned()
         .unwrap_or_else(|| "S256".into());
     let client_state = query.get("state").cloned().unwrap_or_default();
+    let https_redirect = match query.get("redirect_mode").map(String::as_str) {
+        None => false,
+        Some("https") => true,
+        Some(_) => {
+            return Err(state::detail(
+                StatusCode::BAD_REQUEST,
+                "invalid redirect_mode",
+            ));
+        }
+    };
     if !(43..=128).contains(&challenge.chars().count()) {
         return Err(state::detail(
             StatusCode::BAD_REQUEST,
@@ -639,6 +650,7 @@ fn native_params(query: &HashMap<String, String>) -> Result<Option<NativeParams>
     Ok(Some(NativeParams {
         code_challenge: challenge,
         state: client_state,
+        https_redirect,
     }))
 }
 
@@ -657,6 +669,10 @@ pub fn same_site_initiation(headers: &HeaderMap) -> bool {
             return false;
         }
     }
+    valid_origin(headers)
+}
+
+fn valid_origin(headers: &HeaderMap) -> bool {
     match (
         headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
         headers.get(header::HOST).and_then(|v| v.to_str().ok()),
@@ -670,6 +686,49 @@ pub fn same_site_initiation(headers: &HeaderMap) -> bool {
         (Some(_), None) => false,
         (None, _) => true,
     }
+}
+
+/// `/auth/login` variant of the initiation gate (#701). HTTPS App Links
+/// native callbacks are safe to initiate cross-site because ownership of
+/// the redirect target is verified by Android/Auth Tab and the app still
+/// validates `state`; legacy custom-scheme native flows remain strict.
+pub fn login_initiation_allowed(headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
+    let https_native = matches!(native_params(query), Ok(Some(n)) if n.https_redirect);
+    if !https_native {
+        return same_site_initiation(headers);
+    }
+    if !valid_origin(headers) {
+        return false;
+    }
+    // `redirect_mode=https` is a new protocol, so it deliberately does not
+    // inherit the legacy metadataless escape hatch. Require the complete
+    // top-level-navigation tuple: without it a malicious page could use
+    // background requests to consume the victim IP's login budget, and a
+    // bogus/unknown Fetch-Site value must fail closed (#701 review).
+    let site_ok = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|site| {
+            site.eq_ignore_ascii_case("same-origin")
+                || site.eq_ignore_ascii_case("none")
+                || site.eq_ignore_ascii_case("cross-site")
+                || site.eq_ignore_ascii_case("same-site")
+        });
+    let top_level_navigation = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("navigate"))
+        && headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("document"));
+    site_ok && top_level_navigation
+}
+
+/// Whether this login initiation negotiated the HTTPS App Links callback.
+pub fn https_native_requested(query: &HashMap<String, String>) -> bool {
+    query.get("client").map(String::as_str) == Some("native")
+        && query.get("redirect_mode").map(String::as_str) == Some("https")
 }
 
 /// Bare host of an absolute URI or `//authority` reference — `Uri::host`
@@ -699,6 +758,10 @@ pub fn login(flow: &AuthFlow, query: &HashMap<String, String>, client_ip: &str) 
     };
     let oauth_state = token_urlsafe(32);
     let tx = match &native {
+        Some(n) if n.https_redirect => json!({
+            "st": oauth_state,
+            "n": {"cc": n.code_challenge, "s": n.state, "r": "https"},
+        }),
         Some(n) => json!({
             "st": oauth_state,
             "n": {"cc": n.code_challenge, "s": n.state},
@@ -723,9 +786,75 @@ pub fn login(flow: &AuthFlow, query: &HashMap<String, String>, client_ip: &str) 
     res
 }
 
+pub const NATIVE_HTTPS_CALLBACK_PATH: &str = "/auth/native-callback";
+const OAUTH_CALLBACK_PATH: &str = "/auth/callback";
+
+fn native_https_callback_uri(redirect_uri: &str) -> String {
+    let base = redirect_uri
+        .strip_suffix(OAUTH_CALLBACK_PATH)
+        .unwrap_or(redirect_uri)
+        .trim_end_matches('/');
+    format!("{base}{NATIVE_HTTPS_CALLBACK_PATH}")
+}
+
+/// Canonical callback URL derived only from configured `BASE_URL` — never
+/// from request Host/forwarded headers. A path prefix in `BASE_URL` is
+/// preserved because `redirect_uri` already contains it.
+pub fn native_https_callback_url(flow: &AuthFlow) -> String {
+    native_https_callback_uri(&flow.redirect_uri)
+}
+
+fn native_redirect_location(flow: &AuthFlow, code: &str, native: &NativeParams) -> String {
+    let encoded_code = quote_plus(code);
+    let encoded_state = quote_plus(&native.state);
+    if native.https_redirect {
+        // Fragments never reach the HTTP server, so a failed interception
+        // does not expose the one-time code in access logs (#701).
+        let mut loc = format!(
+            "{}#code={encoded_code}",
+            native_https_callback_uri(&flow.redirect_uri)
+        );
+        if !native.state.is_empty() {
+            loc.push_str(&format!("&state={encoded_state}"));
+        }
+        loc
+    } else {
+        // Legacy custom-scheme path retained for iOS and older Android builds.
+        let mut loc = format!("bookq://auth?code={encoded_code}");
+        if !native.state.is_empty() {
+            loc.push_str(&format!("&state={encoded_state}"));
+        }
+        loc
+    }
+}
+
+/// Fallback document for `/auth/native-callback`. In the successful path
+/// Auth Tab/Android App Links intercepts the navigation before network;
+/// code/state stay in the fragment and therefore never reach this handler.
+pub fn native_callback_landing() -> Response {
+    let html = r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>bookq ログイン</title></head><body><main style="max-width:32rem;margin:4rem auto;padding:0 1rem;font-family:system-ui,sans-serif"><h1>ログインを完了できませんでした</h1><p>bookq アプリに戻れませんでした。アプリを最新版に更新して、もう一度ログインしてください。</p></main></body></html>"#;
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(html))
+        .unwrap();
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // The fallback page must stay inert even if service-worker/browser
+    // fallback behavior changes: no script may read the credential-bearing
+    // fragment and no subresource may leak it through constructed URLs.
+    res.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    res
+}
+
 /// `GET /auth/callback` — verify the tx cookie binds `?state=`, exchange
 /// the code, fetch userinfo, then either mint `session` (browser) or
-/// hand the native app a one-time `bookq://auth?code=` (PKCE).
+/// hand the native app a one-time code (PKCE).
 ///
 /// `session_lookup` is the caller's already-computed resolution —
 /// `User`/`NoUser` means a session was present so `session.clear()`
@@ -787,6 +916,7 @@ pub async fn callback(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            https_redirect: n.get("r").and_then(Value::as_str) == Some("https"),
         });
 
     let token_resp = flow
@@ -912,11 +1042,7 @@ pub async fn callback(
 
     if let Some(n) = native {
         let code = flow.issue_code(principal, &n.code_challenge);
-        // `urlencode({"code": c, "state": s})` — state omitted on "".
-        let mut loc = format!("bookq://auth?code={code}");
-        if !n.state.is_empty() {
-            loc.push_str(&format!("&state={}", quote_plus(&n.state)));
-        }
+        let loc = native_redirect_location(&flow, &code, &n);
         let mut res = redirect(&loc, StatusCode::SEE_OTHER);
         append_set_cookie(&mut res, cookie_clear_value(OAUTH_COOKIE));
         append_vary_cookie(&mut res);
@@ -1223,6 +1349,162 @@ mod tests {
         let mut q = base.clone();
         q.insert("state".into(), "s".repeat(257));
         assert!(native_params(&q).unwrap_err().status() == StatusCode::BAD_REQUEST);
+        // #701: exactly `redirect_mode=https` opts into the App Links
+        // callback; empty/unknown values are 400 rather than legacy mode.
+        let mut q = base.clone();
+        q.insert("redirect_mode".into(), "https".into());
+        assert!(native_params(&q).unwrap().unwrap().https_redirect);
+        for bad in ["", "true", "https ", "custom"] {
+            let mut q = base.clone();
+            q.insert("redirect_mode".into(), bad.into());
+            assert_eq!(
+                native_params(&q).unwrap_err().status(),
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+    }
+
+    fn https_native_query() -> HashMap<String, String> {
+        [
+            ("client".into(), "native".into()),
+            ("code_challenge".into(), "c".repeat(43)),
+            ("code_challenge_method".into(), "S256".into()),
+            ("state".into(), "client-state".into()),
+            ("redirect_mode".into(), "https".into()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn header_map(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for &(k, v) in pairs {
+            m.insert(
+                header::HeaderName::from_static(k),
+                header::HeaderValue::from_static(v),
+            );
+        }
+        m
+    }
+
+    /// #701: the HTTPS App Links mode may be initiated cross-site, but
+    /// only with the complete browser top-level-navigation metadata tuple;
+    /// the legacy metadataless escape hatch does not apply to the new mode.
+    #[test]
+    fn login_initiation_https_mode_requires_navigation_metadata() {
+        let q = https_native_query();
+        for site in ["cross-site", "same-site", "same-origin", "none"] {
+            let h = header_map(&[
+                ("sec-fetch-site", site),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ]);
+            assert!(login_initiation_allowed(&h, &q), "{site}");
+        }
+        for pairs in [
+            &[][..],
+            &[("sec-fetch-site", "cross-site")][..],
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+            ][..],
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "image"),
+            ][..],
+            &[
+                ("sec-fetch-site", "bogus"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ][..],
+        ] {
+            assert!(
+                !login_initiation_allowed(&header_map(pairs), &q),
+                "{pairs:?}"
+            );
+        }
+        // Legacy custom-scheme native login remains strict even with the
+        // navigation tuple present.
+        let mut legacy = q.clone();
+        legacy.remove("redirect_mode");
+        let navigation = header_map(&[
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ]);
+        assert!(!login_initiation_allowed(&navigation, &legacy));
+        // Origin mismatch still fails closed for the new mode.
+        let evil_origin = header_map(&[
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+            ("origin", "https://evil.example"),
+            ("host", "bookq.example"),
+        ]);
+        assert!(!login_initiation_allowed(&evil_origin, &q));
+    }
+
+    #[test]
+    fn native_https_login_tx_carries_redirect_mode() {
+        let f = flow();
+        let res = login(&f, &https_native_query(), "1.1.1.1");
+        assert_eq!(res.status(), StatusCode::FOUND);
+        let cookie = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let raw = cookie["bookq_oauth=".len()..].split(';').next().unwrap();
+        let payload = auth::unsign_session(&f.session_key, raw, OAUTH_TX_MAX_AGE_S, now_secs_i64())
+            .expect("tx cookie verifies");
+        let tx: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(tx["n"]["r"].as_str(), Some("https"));
+        assert_eq!(tx["n"]["s"].as_str(), Some("client-state"));
+    }
+
+    #[test]
+    fn native_redirect_location_https_uses_fragment_and_preserves_prefix() {
+        let mut f = flow();
+        f.redirect_uri = "https://bookq.example/sub/auth/callback".into();
+        let n = NativeParams {
+            code_challenge: "c".into(),
+            state: "s t".into(),
+            https_redirect: true,
+        };
+        let loc = native_redirect_location(&f, "co de", &n);
+        assert_eq!(
+            loc,
+            "https://bookq.example/sub/auth/native-callback#code=co+de&state=s+t"
+        );
+        assert!(
+            !loc.contains('?'),
+            "credentials must not enter the query/logs"
+        );
+
+        let legacy = NativeParams {
+            https_redirect: false,
+            ..n
+        };
+        assert_eq!(
+            native_redirect_location(&f, "co de", &legacy),
+            "bookq://auth?code=co+de&state=s+t"
+        );
+    }
+
+    #[test]
+    fn native_callback_landing_is_inert_and_uncached() {
+        let res = native_callback_landing();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("script-src 'none'"));
     }
 
     /// #373: `same_site_initiation` — the CSRF gate on the state-changing

@@ -133,8 +133,21 @@ spec の `security` は cookie OR Bearer のどちらか。
   **`&code_challenge_method=S256&state=<csrf>`**
   - `code_challenge` は 43–128 文字の unreserved 文字、`S256` 必須 (`plain` → 400)
   - `state` は callback でそのまま返る → 照合必須
-- **callback**: 303 → `bookq://auth?code=<one-time>&state=<echo>`
-  (`state` 省略時は param 自体なし)
+  - Android の現行クライアントはさらに **`redirect_mode=https`** を付ける。
+    値は zero-or-one で、許可される非省略値は exact `https` のみ（未知/空/重複 → 400）
+- **callback**:
+  - `redirect_mode=https` → 303 →
+    `https://<BASE_URL 由来の canonical host>/<任意 prefix>/auth/native-callback#code=<one-time>&state=<echo>`。
+    code/state は fragment に入るためサーバーには送信されない。Android は
+    `GET /auth/native-config` の `callback_url` と scheme/host/port/path・`state` を照合する
+  - legacy (`redirect_mode` なし) → 303 → `bookq://auth?code=<one-time>&state=<echo>`
+    (`state` 省略時は param 自体なし)。iOS と upgrade 前クライアントの移行互換用で、
+    ownership を証明できない残余リスクとして段階的に廃止する
+- **initiation CSRF gate**: browser/login 全般は #373 の Fetch Metadata ガード。
+  `redirect_mode=https` だけは cross-site/same-site からの top-level navigation を許可するが、
+  新 protocol には metadataless の例外を引き継がず `Sec-Fetch-Site` +
+  `Sec-Fetch-Mode: navigate` + `Sec-Fetch-Dest: document` を必須とする。
+  legacy custom-scheme native flow は cross-site/same-site を拒否し続ける
 - **`POST /api/v1/auth/token`** (`security: []` — bootstrap 自体なので非認証):
   - `grant_type=authorization_code` + `code` + `code_verifier` →
     `{access_token, token_type:"Bearer", expires_in:3600, refresh_token}`

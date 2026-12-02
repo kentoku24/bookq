@@ -267,8 +267,10 @@ export interface paths {
         /**
          * 認可コード / リフレッシュトークンを Bearer token に交換
          * @description ネイティブクライアント向け（RFC 8252）。`/auth/login?client=native`
-         *     が custom scheme (`bookq://auth?code=…`) にリダイレクトし、
-         *     その `code` + PKCE `code_verifier` をここで交換する。
+         *     は Android では `redirect_mode=https` により canonical HTTPS
+         *     `/auth/native-callback#code=…`（fragment）、legacy/iOS では custom scheme
+         *     (`bookq://auth?code=…`) にリダイレクトする。その `code` + PKCE
+         *     `code_verifier` をここで交換する。
          */
         post: operations["exchangeToken"];
         delete?: never;

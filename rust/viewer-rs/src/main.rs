@@ -23,6 +23,7 @@ use std::path::PathBuf;
 // are wired onto. v0 routes are deprecated and answer 501 via the fallback.
 mod admin;
 mod admin_ui;
+mod assetlinks;
 mod auth;
 #[cfg(test)]
 mod conformance_vectors;
@@ -65,6 +66,11 @@ pub(crate) struct AppState {
     /// #400: the whole auth surface (`/auth/*` + `/api/v1/auth/token`).
     /// `Some` iff the OAuth config is complete, else the surface answers 501.
     pub(crate) auth_flow: Option<std::sync::Arc<oauth::AuthFlow>>,
+    /// #701: Digital Asset Links statements for Android HTTPS auth callbacks.
+    pub(crate) assetlinks: assetlinks::Config,
+    /// Transitional iOS/pre-upgrade Android custom-scheme native login.
+    /// Enabled by default until those clients move to platform-verified links.
+    pub(crate) allow_legacy_native_auth: bool,
     /// `SECRET_KEY` — Bearer JWT verify + visibility owner HMAC.
     pub(crate) secret_key: String,
     /// Session-cookie signing key derived once from `secret_key` (`None`
@@ -1064,6 +1070,18 @@ async fn api_thumb_sprite(State(st): State<AppState>, req: Request<Body>) -> Res
     serve::maybe_gzip(&headers, res, compressible).await
 }
 
+/// `GET /.well-known/assetlinks.json` — public Android Digital Asset Links
+/// statements used by domain verification and Chrome Auth Tab (#701).
+async fn serve_assetlinks(State(st): State<AppState>, req: Request<Body>) -> Response {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return method_not_allowed("GET, HEAD");
+    }
+    assetlinks::response(&st.assetlinks)
+}
+
 // ── #400: /auth/* + /api/v1/auth/token ─────────────────────────────────────
 //
 // The callback mints the one-time codes the token endpoint redeems.
@@ -1081,6 +1099,33 @@ pub(crate) fn corrupt_session_response() -> Response {
     state::detail(StatusCode::INTERNAL_SERVER_ERROR, "invalid session")
 }
 
+/// `GET /auth/native-config` — unauthenticated capability discovery for
+/// updated native clients. Besides feature detection it exports the
+/// canonical callback URL, because the user-configured ingress host may be
+/// an alias while OAuth must return to configured `BASE_URL`.
+async fn auth_native_config(State(st): State<AppState>, req: Request<Body>) -> Response {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return method_not_allowed("GET, HEAD");
+    }
+    let body = match st.auth_flow.as_ref() {
+        Some(flow) if st.assetlinks.has_statements() => serde_json::json!({
+            "https_redirect": true,
+            "callback_url": oauth::native_https_callback_url(flow),
+            "authorized_packages": st.assetlinks.authorized_packages(),
+        }),
+        _ => serde_json::json!({"https_redirect": false}),
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(serde_json::to_string(&body).unwrap()))
+        .unwrap()
+}
+
 async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response {
     if !matches!(
         *req.method(),
@@ -1088,10 +1133,52 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
     ) {
         return method_not_allowed("GET, HEAD");
     }
-    // #373: a cross-site initiation must not write the `bookq_oauth` tx
-    // cookie (login CSRF plants an attacker PKCE challenge).
-    if !oauth::same_site_initiation(req.headers()) {
+    // `redirect_mode` is zero-or-one. Query<HashMap> would collapse a
+    // duplicate pair and make the wire grammar implementation-dependent.
+    let redirect_mode_count = req
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|part| {
+            part.split('=').next().is_some_and(|raw_key| {
+                let plus_decoded = raw_key.replace('+', " ");
+                percent_encoding::percent_decode_str(&plus_decoded).decode_utf8_lossy()
+                    == "redirect_mode"
+            })
+        })
+        .count();
+    if redirect_mode_count > 1 {
+        return state::detail(StatusCode::BAD_REQUEST, "duplicate redirect_mode");
+    }
+    let q = Query::<HashMap<String, String>>::try_from_uri(req.uri())
+        .map(|q| q.0)
+        .unwrap_or_default();
+    // Keep the wire grammar deterministic regardless of Fetch Metadata:
+    // malformed input is a 400 and, because login validates before cookie
+    // creation, still cannot become a tx-cookie write primitive.
+    if q.get("redirect_mode").is_some_and(|v| v != "https") {
+        return state::detail(StatusCode::BAD_REQUEST, "invalid redirect_mode");
+    }
+    // #373/#701: a cross-site initiation must not write the `bookq_oauth`
+    // tx cookie unless the client negotiated the verified HTTPS App Links
+    // native callback. Legacy custom-scheme native login stays strict.
+    if !oauth::login_initiation_allowed(req.headers(), &q) {
         return state::detail(StatusCode::FORBIDDEN, "Forbidden");
+    }
+    if oauth::https_native_requested(&q) && !st.assetlinks.has_statements() {
+        // Accepting this mode without assetlinks would strand the user in
+        // Auth Tab verification failure; fail before writing the tx cookie.
+        return state::detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "android app links not configured",
+        );
+    }
+    if q.get("client").map(String::as_str) == Some("native")
+        && !q.contains_key("redirect_mode")
+        && !st.allow_legacy_native_auth
+    {
+        return state::detail(StatusCode::FORBIDDEN, "legacy native auth disabled");
     }
     let Some(flow) = st.auth_flow.clone() else {
         return auth_unconfigured();
@@ -1102,9 +1189,6 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
     ) {
         return corrupt_session_response();
     }
-    let q = Query::<HashMap<String, String>>::try_from_uri(req.uri())
-        .map(|q| q.0)
-        .unwrap_or_default();
     oauth::login(&flow, &q, &oauth::client_ip(req.headers()))
 }
 
@@ -1688,10 +1772,19 @@ async fn main() {
     // flow (#237) — validated bare origins only, never the request param.
     let csp_extra =
         parse_csp_extra_origins(&std::env::var("BOOKQ_CSP_EXTRA_ORIGINS").unwrap_or_default());
+    let allow_legacy_native_auth = !matches!(
+        std::env::var("BOOKQ_LEGACY_NATIVE_AUTH")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    );
     let st = AppState {
         library: library.clone(),
         test_mode,
         auth_flow,
+        assetlinks: assetlinks::Config::from_env(),
+        allow_legacy_native_auth,
         index: index.clone(),
         position_store: std::sync::Arc::new(state::PositionStore::new(&state_dir)),
         visibility: std::sync::Arc::new(state::VisibilityStore::new(&state_dir)),
@@ -1803,10 +1896,26 @@ async fn main() {
         .route("/api/v1/health", any(api_health))
         .route("/api/v1/version", any(api_version))
         .route("/api/v1/index/refresh", any(api_refresh))
+        // #701: public Android Digital Asset Links + the no-credential
+        // landing document used when HTTPS App Links interception fails.
+        .route("/.well-known/assetlinks.json", any(serve_assetlinks))
+        .route(
+            oauth::NATIVE_HTTPS_CALLBACK_PATH,
+            any(|req: Request<Body>| async move {
+                if !matches!(
+                    *req.method(),
+                    axum::http::Method::GET | axum::http::Method::HEAD
+                ) {
+                    return method_not_allowed("GET, HEAD");
+                }
+                oauth::native_callback_landing()
+            }),
+        )
         // #400: the auth surface moves as one unit — the callback's
         // one-time codes are redeemed by the token endpoint in the same
         // process. `auth_flow.is_none()` answers 501 (unconfigured).
         .route("/auth/login", any(auth_login))
+        .route("/auth/native-config", any(auth_native_config))
         .route("/auth/callback", any(auth_callback))
         .route("/auth/logout", any(auth_logout))
         .route("/api/v1/auth/token", any(auth_token))
@@ -2188,6 +2297,8 @@ mod handler_tests {
             session_key: None,
             secret_key: "test-secret".into(),
             auth_flow: None,
+            assetlinks: assetlinks::Config::default(),
+            allow_legacy_native_auth: true,
             registry,
             web_dir: dir.join("web"),
             thumb_cache: dir.join("thumbs"),

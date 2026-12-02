@@ -181,6 +181,11 @@ def spawn_backend(
             # flake); rate-limit behavior itself has dedicated unit tests.
             "BOOKQ_GUEST_REDEEM_MAX": "10000",
             "BOOKQ_GUEST_REDEEM_GLOBAL_MAX": "100000",
+            # Exercise the #701 HTTPS-native path in the default test
+            # posture; targeted tests can override this with "" to cover
+            # the fail-closed misconfiguration path.
+            "ANDROID_APP_LINKS_SHA256_CERTS": "AA" * 32,
+            "ANDROID_APP_LINKS_DEBUG_SHA256_CERTS": "",
         }
     )
     if env_extra:

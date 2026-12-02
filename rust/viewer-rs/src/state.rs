@@ -1599,6 +1599,8 @@ mod tests {
             session_key: None,
             secret_key: "test-secret".into(),
             auth_flow: None,
+            assetlinks: crate::assetlinks::Config::default(),
+            allow_legacy_native_auth: true,
             registry,
             pair_reports: std::sync::Arc::new(crate::pair_report::PairReports::new(
                 std::collections::HashMap::new(),

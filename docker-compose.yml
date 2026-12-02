@@ -50,6 +50,14 @@ services:
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       - BASE_URL=${BASE_URL}
+      # #701 Android HTTPS App Links login: public Digital Asset Links
+      # statements. Release/debug fingerprint sets stay independent; empty
+      # means assetlinks 404 + native-config https_redirect=false.
+      - ANDROID_APP_LINKS_SHA256_CERTS=${ANDROID_APP_LINKS_SHA256_CERTS:-}
+      - ANDROID_APP_LINKS_DEBUG_SHA256_CERTS=${ANDROID_APP_LINKS_DEBUG_SHA256_CERTS:-}
+      # Transitional custom-scheme native login for iOS/pre-upgrade clients.
+      # Set off/false/0/no only after every native client uses verified links.
+      - BOOKQ_LEGACY_NATIVE_AUTH=${BOOKQ_LEGACY_NATIVE_AUTH:-}
     # イメージは distroless (#573): shell も curl/wget も無いので、
     # ヘルスチェックはバイナリ自身の `--healthcheck` が loopback で
     # /api/v1/health を叩く（200 → exit 0）。
