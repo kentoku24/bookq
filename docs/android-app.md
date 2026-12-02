@@ -87,12 +87,17 @@ Auth Tab と manifest deep-link の両経路で同じ URI が届いても、Auth
 短期 dedupe で one-time code を exactly-once で交換する。エラー表示に callback URI
 自体を出さない（code 漏洩防止）。
 
-非対応ブラウザでは `setSendToExternalDefaultHandlerEnabled(true)` 付き Custom Tab に
-落ちるが、これは best-effort。manifest に書ける production host 以外（任意の self-hosted
-host）ではプラットフォーム App Link への handoff を保証できないため、Auth Tab 対応
-ブラウザを要求する。`bookq://auth` custom scheme はアップグレード前アプリが永続化した
-pending login の移行互換としてだけ受け付ける。新規 Android ログインでは custom scheme
-へ downgrade しない。iOS は引き続き legacy custom scheme を使う。
+ブラウザは implicit VIEW に任せず、platform が解決した **既定ブラウザ** の package を
+明示して開く。同じ HTTPS domain を握る installed WebAPK が login 開始を横取りするのを
+防ぐためだが、package name だけでは browser の provenance を証明できないため、非既定
+browser を well-known package から自動選択はしない。既定ブラウザが Auth Tab 対応なら
+Auth Tab、Custom Tabs 対応なら `setSendToExternalDefaultHandlerEnabled(true)` 付き
+Custom Tab、どちらでもなければ通常 browser として開く。後者 2 つは best-effort で、
+manifest に書ける production host 以外（任意の self-hosted host）ではプラットフォーム
+App Link への handoff を保証できない。既定ブラウザが解決できない場合は browser を
+開かず、既定設定を促す。`bookq://auth` custom scheme はアップグレード前アプリが
+永続化した pending login の移行互換としてだけ受け付ける。新規 Android ログインでは
+custom scheme へ downgrade しない。iOS は引き続き legacy custom scheme を使う。
 
 `POST /api/v1/auth/token` で `authorization_code` + `code_verifier` を交換。access
 JWT（1h）+ refresh（30d、rotation）の pair は AndroidKeyStore AES-256-GCM で暗号化し

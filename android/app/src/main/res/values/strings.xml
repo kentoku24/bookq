@@ -18,7 +18,7 @@
     <string name="login_title">ログイン</string>
     <string name="login_google">Google でログイン</string>
     <string name="login_cancelled">ログインがキャンセルされました</string>
-    <string name="login_no_browser">ブラウザが見つかりません</string>
+    <string name="login_no_browser">既定のブラウザが見つかりません。ブラウザをインストールするか既定に設定してください</string>
     <string name="login_verification_failed">アプリの確認に失敗しました。サーバー設定とアプリの署名を確認してください</string>
 
     <string name="home_title">bookq</string>

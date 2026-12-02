@@ -284,6 +284,10 @@ pub struct AuthFlow {
     /// `BASE_URL.rstrip("/") + "/auth/callback"` — rs cannot derive the
     /// public URL from behind the sidecar, so BASE_URL is required.
     redirect_uri: String,
+    /// Optional native-only OAuth redirect URI on a WebAPK-scope-external
+    /// auth host. Google requires the token exchange to repeat exactly the
+    /// redirect URI used for authorization.
+    native_redirect_uri: String,
     session_key: SessionKey,
     secret_key: String,
     /// Membership is DB-authoritative; the callback checks this store
@@ -298,6 +302,29 @@ pub struct AuthFlow {
     refresh: Mutex<HashMap<String, RefreshEntry>>,
     /// #559: per-IP auth throttling (token failures + login hits).
     rate: AuthRateLimit,
+}
+
+fn valid_https_base(raw: &str) -> bool {
+    raw.parse::<axum::http::Uri>().ok().is_some_and(|u| {
+        u.scheme_str() == Some("https") && u.host().is_some() && u.query().is_none()
+    })
+}
+
+fn native_redirect_uri(base_url: &str) -> String {
+    let configured = std::env::var("BOOKQ_NATIVE_AUTH_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let base = match configured {
+        Some(v) if valid_https_base(v.trim()) => v.trim().to_string(),
+        Some(_) => {
+            tracing::warn!(
+                "ignoring malformed BOOKQ_NATIVE_AUTH_BASE_URL; using BASE_URL for native auth"
+            );
+            base_url.trim_end_matches('/').to_string()
+        }
+        None => base_url.trim_end_matches('/').to_string(),
+    };
+    format!("{}/auth/callback", base.trim_end_matches('/'))
 }
 
 impl AuthFlow {
@@ -333,6 +360,7 @@ impl AuthFlow {
             client_id,
             client_secret,
             redirect_uri: format!("{}/auth/callback", base_url.trim_end_matches('/')),
+            native_redirect_uri: native_redirect_uri(&base_url),
             session_key,
             secret_key,
             users,
@@ -771,7 +799,11 @@ pub fn login(flow: &AuthFlow, query: &HashMap<String, String>, client_ip: &str) 
     let url = format!(
         "{AUTH_ENDPOINT}?response_type=code&client_id={}&redirect_uri={}&scope=openid+email+profile&state={}",
         quote_plus(&flow.client_id),
-        quote_plus(&flow.redirect_uri),
+        quote_plus(if native.as_ref().is_some_and(|n| n.https_redirect) {
+            &flow.native_redirect_uri
+        } else {
+            &flow.redirect_uri
+        }),
         quote_plus(&oauth_state),
     );
     let mut res = redirect(&url, StatusCode::FOUND);
@@ -797,11 +829,11 @@ fn native_https_callback_uri(redirect_uri: &str) -> String {
     format!("{base}{NATIVE_HTTPS_CALLBACK_PATH}")
 }
 
-/// Canonical callback URL derived only from configured `BASE_URL` — never
-/// from request Host/forwarded headers. A path prefix in `BASE_URL` is
-/// preserved because `redirect_uri` already contains it.
+/// Canonical callback URL derived only from configured auth origins — never
+/// from request Host/forwarded headers. A path prefix in the configured base
+/// is preserved because `native_redirect_uri` already contains it.
 pub fn native_https_callback_url(flow: &AuthFlow) -> String {
-    native_https_callback_uri(&flow.redirect_uri)
+    native_https_callback_uri(&flow.native_redirect_uri)
 }
 
 fn native_redirect_location(flow: &AuthFlow, code: &str, native: &NativeParams) -> String {
@@ -812,7 +844,7 @@ fn native_redirect_location(flow: &AuthFlow, code: &str, native: &NativeParams) 
         // does not expose the one-time code in access logs (#701).
         let mut loc = format!(
             "{}#code={encoded_code}",
-            native_https_callback_uri(&flow.redirect_uri)
+            native_https_callback_uri(&flow.native_redirect_uri)
         );
         if !native.state.is_empty() {
             loc.push_str(&format!("&state={encoded_state}"));
@@ -927,7 +959,14 @@ pub async fn callback(
             ("client_secret", flow.client_secret.as_str()),
             ("code", code.as_str()),
             ("grant_type", "authorization_code"),
-            ("redirect_uri", flow.redirect_uri.as_str()),
+            (
+                "redirect_uri",
+                if native.as_ref().is_some_and(|n| n.https_redirect) {
+                    flow.native_redirect_uri.as_str()
+                } else {
+                    flow.redirect_uri.as_str()
+                },
+            ),
         ])
         .send()
         .await;
@@ -1159,6 +1198,7 @@ mod tests {
             client_id: "cid".into(),
             client_secret: "csec".into(),
             redirect_uri: "https://bookq.example/auth/callback".into(),
+            native_redirect_uri: "https://bookq-auth.example/auth/callback".into(),
             session_key: key,
             secret_key: "test-secret".into(),
             users,
@@ -1467,9 +1507,76 @@ mod tests {
     }
 
     #[test]
+    fn native_https_login_authorize_url_uses_native_redirect_uri() {
+        let f = flow();
+        let res = login(&f, &https_native_query(), "1.1.1.1");
+        assert_eq!(res.status(), StatusCode::FOUND);
+        let loc = res
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.contains("redirect_uri=https%3A%2F%2Fbookq-auth.example%2Fauth%2Fcallback"),
+            "{loc}"
+        );
+        assert!(!loc.contains("redirect_uri=https%3A%2F%2Fbookq.example%2Fauth%2Fcallback"));
+    }
+
+    #[test]
+    fn legacy_native_login_authorize_url_keeps_base_redirect_uri() {
+        let f = flow();
+        let mut q = https_native_query();
+        q.remove("redirect_mode");
+        let res = login(&f, &q, "1.1.1.1");
+        let loc = res
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.contains("redirect_uri=https%3A%2F%2Fbookq.example%2Fauth%2Fcallback"),
+            "{loc}"
+        );
+    }
+
+    #[test]
+    fn native_https_callback_url_uses_native_auth_host() {
+        let f = flow();
+        assert_eq!(
+            native_https_callback_url(&f),
+            "https://bookq-auth.example/auth/native-callback"
+        );
+    }
+
+    #[test]
+    fn valid_https_base_requires_https_host_and_no_query() {
+        assert!(valid_https_base("https://bookq-auth.example"));
+        assert!(valid_https_base("https://bookq-auth.example/base"));
+        assert!(!valid_https_base("http://bookq-auth.example"));
+        assert!(!valid_https_base("https://bookq-auth.example?x=1"));
+        assert!(!valid_https_base("not a uri"));
+    }
+
+    #[test]
+    fn native_redirect_location_https_uses_native_auth_host() {
+        let f = flow();
+        let n = NativeParams {
+            code_challenge: "c".into(),
+            state: "s".into(),
+            https_redirect: true,
+        };
+        assert!(native_redirect_location(&f, "code", &n)
+            .starts_with("https://bookq-auth.example/auth/native-callback#"));
+    }
+
+    #[test]
     fn native_redirect_location_https_uses_fragment_and_preserves_prefix() {
         let mut f = flow();
         f.redirect_uri = "https://bookq.example/sub/auth/callback".into();
+        f.native_redirect_uri = f.redirect_uri.clone();
         let n = NativeParams {
             code_challenge: "c".into(),
             state: "s t".into(),

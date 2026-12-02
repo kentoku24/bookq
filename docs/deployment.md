@@ -221,6 +221,13 @@ fail-closed する。
 設定:
 
 ```dotenv
+# installed PWA/WebAPK と共存させるため、native OAuth だけ WebAPK scope 外の
+# 専用 auth host に通す。DNS/TLS を同じ server へ向け、Google OAuth client に
+# https://<auth-host>/auth/callback を exact redirect URI として登録する。
+BOOKQ_NATIVE_AUTH_BASE_URL=https://bookq-auth.example.com
+# Cloudflare Universal SSL の wildcard は zone の 1 label 下だけに効く。
+# bookq.<zone> を使う zone では auth.bookq.<zone> ではなく bookq-auth.<zone> のような
+# sibling host を選ぶ。
 # release package dev.bookq.reader の SHA-256 署名 fingerprint
 ANDROID_APP_LINKS_SHA256_CERTS=51:44:57:32:...
 # debug package dev.bookq.reader.debug を検証したい場合だけ
@@ -244,7 +251,7 @@ ANDROID_APP_LINKS_DEBUG_SHA256_CERTS=51:44:57:32:...
   curl -fsS "$BASE_URL/auth/native-config"
   ```
 
-  `native-config` の `callback_url` は `BASE_URL` 由来の canonical HTTPS URL で
+  `native-config` の `callback_url` は `BOOKQ_NATIVE_AUTH_BASE_URL`（未設定なら `BASE_URL`）由来の canonical HTTPS URL で
   `/auth/native-callback` で終わり、`authorized_packages` に配布対象 package
   （通常 `dev.bookq.reader`）が含まれること。prod-monitor では repo variable
   `BOOKQ_MONITOR_ANDROID_SHA256_CERT` に release fingerprint を入れると shape に
@@ -276,7 +283,7 @@ iOS はまだ legacy `bookq://auth` custom scheme を使うため、server は
   "nodeAttrs": [{"target": ["*"], "attr": ["funnel"]}]
   ```
 - 設定後は `./prd.sh up` で有効化。`verify_url` は deploy ホスト (tailnet メンバー) から `BASE_URL/api/v1/health` を叩くため **tailnet 経路**の疎通確認になる。公開経路そのものの確認は tailnet 外端末で行う
-- `BASE_URL`・Google OAuth redirect URI は変更不要（ホスト名が変わらないため）
+- `BASE_URL` は変更不要。`BOOKQ_NATIVE_AUTH_BASE_URL` を使う場合は auth host の DNS/TLS（cloudflared tunnel を使う場合は public hostname/ingress も）と Google OAuth redirect URI 登録が必要
 - 停止は `TS_FUNNEL` を外して `./prd.sh up` — entrypoint が `funnel --https=443 off` を明示して公開を確実に閉じる
 - funnel 未許可のままだと `funnel --bg` が承認を待ち同一プロセス内でブロックする (exit しない)。その間 :443 proxy が無くサイト全体 (tailnet 経路も) 停止するが、sidecar コンテナは healthcheck 無しで Up のまま — restart loop にはならず自動検知もされない (実測で承認待ち ~106 秒)。復旧は承認リンク (`login.tailscale.com/f/funnel?node=...`) を踏むか `TS_FUNNEL` を外して `prd.sh up`。`funnel` コマンド自体が非ゼロ終了した場合のみ restart loop になる
 - Tailscale Funnel は beta で調整不可の帯域上限あり (数値非公開、実測 ~数十KB/s/接続)。`*.ts.net` 証明書は CT log に記録されるため funnel 公開により tailnet 名は公開情報になる

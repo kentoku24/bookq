@@ -10,6 +10,20 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
+    <!-- Android 11+ package visibility for browser/capability discovery.
+         The VIEW query enumerates browsers; the service query lets
+         CustomTabsClient determine which of them support Custom/Auth Tabs. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+    </queries>
+
     <!-- Tokens live in Context.noBackupFilesDir (KeystoreTokenStore /
          FilePendingLoginStore) — that dir is excluded from cloud backup AND
          device-to-device transfer by the platform. -->
@@ -58,6 +72,15 @@
                 <data
                     android:scheme="https"
                     android:host="bookq.mats.dpdns.org"
+                    android:path="/auth/native-callback" />
+            </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="bookq-auth.mats.dpdns.org"
                     android:path="/auth/native-callback" />
             </intent-filter>
         </activity>

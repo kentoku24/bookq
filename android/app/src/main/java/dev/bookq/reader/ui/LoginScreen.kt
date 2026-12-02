@@ -1,10 +1,13 @@
 package dev.bookq.reader.ui
 
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.browser.auth.AuthTabIntent
+import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -44,9 +47,9 @@ import kotlinx.coroutines.launch
 /**
  * RFC 8252 login over verified HTTPS App Links. Auth Tab receives the
  * canonical `/auth/native-callback` redirect in-process after Digital Asset
- * Links verification; non-Auth-Tab browsers get a plain Custom Tab with
- * external-handler redirects enabled, which can only be a best-effort
- * fallback for hosts represented by the manifest.
+ * Links verification. Non-Auth-Tab default browsers degrade to a Custom Tab
+ * or plain browser launch, which can only be a best-effort fallback for
+ * hosts represented by the manifest.
  */
 @Composable
 fun LoginScreen(graph: AppGraph) {
@@ -115,29 +118,66 @@ fun LoginScreen(graph: AppGraph) {
                 return@launch
             }
             val uri = Uri.parse(pending.authorizeUrl)
-            try {
-                AuthTabIntent.Builder().build()
-                    .launch(
-                        launcher,
-                        uri,
-                        pending.redirectHost,
-                        pending.redirectPath,
-                    )
-            } catch (e: Exception) {
-                // No auth-tab-capable handler — best-effort plain Custom
-                // Tab. External-handler redirects let a verified App Link
-                // leave the tab on browsers that honor that contract; it is
-                // not a substitute for Auth Tab on arbitrary self-hosted
-                // hosts. This also throws when no browser exists at all.
-                try {
-                    CustomTabsIntent.Builder()
+            // Never leave this as an implicit VIEW: an installed WebAPK for
+            // the same HTTPS domain can win resolution (CP08-J1 had one for
+            // bookq itself), bypassing the browser's Auth Tab machinery.
+            // Use only the platform-selected default browser. Package names
+            // are not proof of browser provenance, so a non-default app must
+            // never be promoted into the login flow merely because it uses a
+            // well-known browser package name.
+            val browserResolution = act.packageManager.resolveActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://")),
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+            )
+            val browserPackage = browserResolution?.activityInfo?.packageName?.takeUnless {
+                it == "android" || it == "com.android.intentresolver"
+            }
+            if (browserPackage == null) {
+                busy = false
+                snackbar.showSnackbar(noBrowserMsg)
+                return@launch
+            }
+            val authTabSupported = CustomTabsClient.isAuthTabSupported(act, browserPackage)
+            val customTabsSupported = authTabSupported ||
+                CustomTabsClient.getPackageName(act, listOf(browserPackage), true) != null
+
+            fun launchBrowserFallback() {
+                if (customTabsSupported) {
+                    // External-handler redirects let a verified App Link
+                    // leave the tab on browsers that honor that contract;
+                    // it is best-effort because arbitrary self-hosted hosts
+                    // cannot be represented in the release manifest.
+                    val customTab = CustomTabsIntent.Builder()
                         .setSendToExternalDefaultHandlerEnabled(true)
                         .build()
-                        .launchUrl(act, uri)
-                } catch (e2: Exception) {
-                    busy = false
-                    snackbar.showSnackbar(noBrowserMsg)
+                    customTab.intent.setPackage(browserPackage)
+                    customTab.launchUrl(act, uri)
+                } else {
+                    val browserIntent = Intent(Intent.ACTION_VIEW, uri)
+                        .setPackage(browserPackage)
+                    act.startActivity(browserIntent)
                 }
+            }
+            try {
+                if (authTabSupported) {
+                    val authTab = AuthTabIntent.Builder().build()
+                    authTab.intent.setPackage(browserPackage)
+                    try {
+                        authTab.launch(
+                            launcher,
+                            uri,
+                            pending.redirectHost,
+                            pending.redirectPath,
+                        )
+                    } catch (e: Exception) {
+                        launchBrowserFallback()
+                    }
+                } else {
+                    launchBrowserFallback()
+                }
+            } catch (e: Exception) {
+                busy = false
+                snackbar.showSnackbar(noBrowserMsg)
             }
         }
     }
