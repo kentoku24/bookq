@@ -237,7 +237,8 @@
         window.BOOKQ_PAIR_CLIENT_API >= 2 &&
         window.FolderVisibility && window.FolderVisibility.apiVersion === 1 &&
         window.Connectivity && window.Connectivity.apiVersion === 1 &&
-        window.__BOOKQ_VISIBILITY === true);
+        window.__BOOKQ_VISIBILITY === true &&
+        window.BOOKQ_LOCAL_SEARCH === true);
   }
   try { window.__shellStale = stale; } catch (e) {}
   function dropStaleJs() {
