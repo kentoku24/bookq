@@ -259,6 +259,7 @@ def test_native_config_exports_canonical_callback(server):
     assert body["https_redirect"] is True
     assert body["callback_url"].endswith("/auth/native-callback")
     assert body["callback_url"].startswith(server)
+    assert body["authorized_packages"] == ["dev.bookq.reader"]
 
 
 def test_assetlinks_endpoint_is_public_json(server):

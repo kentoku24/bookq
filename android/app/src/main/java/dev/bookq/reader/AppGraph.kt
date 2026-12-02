@@ -44,6 +44,7 @@ class AppGraph(app: Application) {
         pendingStore = FilePendingLoginStore(app),
         exchangeClient = BookqHttp.plainClient(base = sharedClient),
         baseUrlProvider = { settings.baseUrl() },
+        nativePackageNameProvider = { app.packageName },
         // Own IO scope: refresh continuations, keystore crypto and
         // AtomicFile IO must not run on (or wait on) the main thread.
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),

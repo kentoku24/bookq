@@ -50,6 +50,10 @@ class AuthManager(
     private val baseUrlProvider: () -> HttpUrl?,
     private val scope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    /** Application id whose signing statement must appear in native-config.
+     *  AppGraph supplies the real package so debug-only assetlinks cannot
+     *  send a release client into a browser flow that cannot complete. */
+    private val nativePackageNameProvider: () -> String = { "dev.bookq.reader" },
 ) {
 
     /** Result of [beginLogin] — hand [authorizeUrl] to the browser and
@@ -116,6 +120,7 @@ class AuthManager(
     private data class NativeAuthConfig(
         val https_redirect: Boolean = false,
         val callback_url: String? = null,
+        val authorized_packages: List<String> = emptyList(),
     )
 
     /** Capability discovery for the updated server. Old servers answer 404
@@ -154,6 +159,7 @@ class AuthManager(
         val callback = config.callback_url?.toHttpUrlOrNull()
             ?: throw AuthError.NativeAuthUnavailable
         if (!config.https_redirect ||
+            nativePackageNameProvider() !in config.authorized_packages ||
             callback.scheme != "https" ||
             callback.port != 443 ||
             callback.query != null ||

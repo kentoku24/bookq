@@ -55,6 +55,20 @@ impl Config {
     pub(crate) fn has_statements(&self) -> bool {
         !self.release_certs.is_empty() || !self.debug_certs.is_empty()
     }
+
+    /// Packages for which this server publishes a valid signing statement.
+    /// The capability endpoint exports them because a debug-only deployment
+    /// must not tell a release client that its own App Link can complete.
+    pub(crate) fn authorized_packages(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.release_certs.is_empty() {
+            out.push(RELEASE_PACKAGE);
+        }
+        if !self.debug_certs.is_empty() {
+            out.push(DEBUG_PACKAGE);
+        }
+        out
+    }
 }
 
 fn statement(package: &str, fingerprints: &[String]) -> Value {

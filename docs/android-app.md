@@ -66,7 +66,8 @@ adb shell am start -n dev.bookq.reader.debug/dev.bookq.reader.MainActivity \
 
 RFC 8252 PKCE + **HTTPS App Links / Digital Asset Links**（#701）。ログイン開始前に
 `GET /auth/native-config`（無認証 capability endpoint）を読み、サーバーが
-`https_redirect=true` と canonical `callback_url` を返すことを確認する。返らない
+`https_redirect=true`・canonical `callback_url`・自 package を含む
+`authorized_packages` を返すことを確認する。返らない
 旧サーバー・assetlinks 未設定サーバーではブラウザを開かず「サーバー更新/設定が必要」
 として fail-fast する（mixed-version の silent fallback は無い）。
 

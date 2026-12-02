@@ -56,7 +56,7 @@ class AuthManagerTest {
 
     private fun enqueueNativeConfig() {
         server.enqueue(MockResponse.Builder().code(200).body(
-            """{"https_redirect":true,"callback_url":"https://bookq.example/auth/native-callback"}""",
+            """{"https_redirect":true,"callback_url":"https://bookq.example/auth/native-callback","authorized_packages":["dev.bookq.reader"]}""",
         ).build())
     }
 
@@ -162,6 +162,22 @@ class AuthManagerTest {
         assertEquals(pair?.accessToken, auth2.token)
         assertEquals("u@x.jp", auth2.user.value?.email)
         assertNull(pending.load())
+    }
+
+    @Test fun nativeConfigMustAuthorizeCallingPackage() = runTest {
+        val auth = AuthManager(
+            store = InMemoryTokenStore(),
+            pendingStore = InMemoryPendingLoginStore(),
+            exchangeClient = BookqHttp.plainClient(),
+            baseUrlProvider = { server.url("/") },
+        )
+        server.enqueue(MockResponse.Builder().code(200).body(
+            """{"https_redirect":true,"callback_url":"https://bookq.example/auth/native-callback","authorized_packages":["dev.bookq.reader.debug"]}""",
+        ).build())
+        try {
+            auth.beginLogin(server.url("/"))
+            fail("expected NativeAuthUnavailable")
+        } catch (e: AuthManager.AuthError.NativeAuthUnavailable) { }
     }
 
     @Test fun beginLoginUsesNativeConfigAndRedirectMode() = runTest {

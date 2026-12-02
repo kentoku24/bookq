@@ -1126,6 +1126,7 @@ async fn auth_native_config(State(st): State<AppState>, req: Request<Body>) -> R
         Some(flow) if st.assetlinks.has_statements() => serde_json::json!({
             "https_redirect": true,
             "callback_url": oauth::native_https_callback_url(flow),
+            "authorized_packages": st.assetlinks.authorized_packages(),
         }),
         _ => serde_json::json!({"https_redirect": false}),
     };

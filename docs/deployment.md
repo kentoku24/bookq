@@ -245,7 +245,8 @@ ANDROID_APP_LINKS_DEBUG_SHA256_CERTS=51:44:57:32:...
   ```
 
   `native-config` の `callback_url` は `BASE_URL` 由来の canonical HTTPS URL で
-  `/auth/native-callback` で終わること。prod-monitor では repo variable
+  `/auth/native-callback` で終わり、`authorized_packages` に配布対象 package
+  （通常 `dev.bookq.reader`）が含まれること。prod-monitor では repo variable
   `BOOKQ_MONITOR_ANDROID_SHA256_CERT` に release fingerprint を入れると shape に
   加えて完全一致も監視する。
 
