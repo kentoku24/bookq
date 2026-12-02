@@ -4837,7 +4837,7 @@ mod tests {
         std::fs::write(library.join("work/p001.png"), b"x").unwrap();
         std::fs::write(library.join("work/p002.png"), b"x").unwrap();
         let index = Arc::new(IndexState::new());
-        assert!(crate::folders::force_rebuild(&index, &library)
+        assert!(crate::folders::force_rebuild_detailed(&index, &library)
             .await
             .is_some());
         let reg = Registry::new(index, library.clone(), None);
@@ -4905,7 +4905,7 @@ mod tests {
         // paths, so the fixture root must be canonicalized before use.
         let library = std::fs::canonicalize(&library).unwrap();
         let index = Arc::new(IndexState::new());
-        assert!(crate::folders::force_rebuild(&index, &library)
+        assert!(crate::folders::force_rebuild_detailed(&index, &library)
             .await
             .is_some());
         let reg = Registry::new(index, library.clone(), None);

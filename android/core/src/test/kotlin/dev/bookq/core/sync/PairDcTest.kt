@@ -8,6 +8,8 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -112,6 +114,16 @@ class PairDcTest {
         put("role", "follower"); put("resumeToken", "rt2")
     }
 
+    private val initialRelay = "relay-abcdef1234567890"
+
+    private fun memberEpochFrame(
+        epoch: Int = 0, relay: String? = initialRelay,
+    ) = buildJsonObject {
+        put("v", 1); put("type", "MEMBER_EPOCH"); put("sessionId", "s1")
+        put("memberEpoch", epoch)
+        put("relayEpoch", relay?.let { JsonPrimitive(it) } ?: JsonNull)
+    }
+
     private fun state(
         rev: Int, epoch: Int = 0, mv: Int = 0,
         phase: String = "selecting", dataPlane: String = "server-ws",
@@ -141,6 +153,9 @@ class PairDcTest {
         ack(fake, sent[0]["requestId"]!!.jsonPrimitive.content,
             "CREATE", leaderBind)
         job.join()
+        // Approval mints the initial relay epoch and the server orders
+        // MEMBER_EPOCH before the paired STATE on each recipient socket.
+        fake.emit(wire(memberEpochFrame()))
     }
 
     /** Bind as follower (JOIN). */
@@ -153,6 +168,7 @@ class PairDcTest {
         ack(fake, sent[0]["requestId"]!!.jsonPrimitive.content,
             "JOIN", followerBind)
         job.join()
+        fake.emit(wire(memberEpochFrame()))
     }
 
     private fun signalsOf(sent: List<JsonObject>) = sent.filter {
@@ -161,6 +177,45 @@ class PairDcTest {
         ?.get("kind")?.jsonPrimitive?.content
 
     // MARK: - signaling
+
+    @Test fun memberEpochWithoutRelayBlocksDcStart() = runTest {
+        val fake = FakeTransport(); val creds = MemCreds()
+        var factoryCalls = 0
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { factoryCalls += 1; FakePc() }
+        val job = launch { store.create() }
+        hello(fake)
+        val sent = waitForSent(fake, 1)
+        ack(fake, sent[0]["requestId"]!!.jsonPrimitive.content,
+            "CREATE", leaderBind)
+        job.join()
+        fake.emit(wire(memberEpochFrame(epoch = 0, relay = null)))
+        fake.emit(wire(state(rev = 1)))
+        delay(300)
+        assertEquals(0, factoryCalls)
+    }
+
+    @Test fun memberEpochRotationClosesPeerAndRestartsAfterState() = runTest {
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pcs = mutableListOf<FakePc>()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { FakePc().also { pcs.add(it) } }
+        bindLeader(fake, store)
+        fake.emit(wire(state(rev = 1)))
+        waitForSent(fake, 2)                 // CREATE + SIGNAL offer
+        assertEquals(1, pcs.size)
+        val rotatedRelay = "relay-abcdef1234567891"
+        fake.emit(wire(memberEpochFrame(epoch = 1, relay = rotatedRelay)))
+        for (i in 0..<100) {
+            if (pcs[0].closed) break
+            delay(10)
+        }
+        assertTrue(pcs[0].closed)
+        fake.emit(wire(state(rev = 2)))
+        waitForSent(fake, 3)                 // replacement peer's offer
+        assertEquals(2, pcs.size)
+        assertFalse(pcs[1].closed)
+    }
 
     @Test fun leaderOffersOncePaired() = runTest {
         val fake = FakeTransport(); val creds = MemCreds()
@@ -291,6 +346,49 @@ class PairDcTest {
         val wsSent = decoded(fake.sent()).drop(wsBefore)
         assertTrue(wsSent.all {
             it["type"]?.jsonPrimitive?.content != "TURN" })
+    }
+
+    @Test fun readyStaysOnServerWsWhenDcIsUp() = runTest {
+        // READY is authenticated membership metadata, not follower relay
+        // traffic. Even on a confirmed dc plane it must not depend on the
+        // origin member's control-plane liveness fence (#697 parity).
+        val fake = FakeTransport(); val creds = MemCreds()
+        val pc = FakePc()
+        val store = newStore(this, fake, creds)
+        store.rtcFactory = { pc }
+        val dc = followerOnDc(fake, store, pc)
+        assertEquals("webrtc-dc", store.effPlane.value)
+
+        val content = buildJsonObject {
+            put("v", 1); put("folder", "f"); put("offset", 0)
+            put("chapters", JsonArray(emptyList()))
+            put("pageRefs", JsonArray(emptyList()))
+            put("spreadTable", JsonArray(emptyList()))
+        }
+        val digest = CanonicalJson.manifestDigest(content)!!
+        val manifestMap = content.toMutableMap()
+        manifestMap["digest"] = JsonPrimitive(digest)
+        val manifest = JsonObject(manifestMap)
+        val wsBefore = fake.sent().size
+        fake.emit(wire(buildJsonObject {
+            put("v", 1); put("type", "MANIFEST")
+            put("kind", "manifest-chunk"); put("sessionId", "s1")
+            put("workEpoch", 1); put("manifestVersion", 1)
+            put("digest", digest); put("index", 0); put("count", 1)
+            put("data", manifest.toString())
+        }))
+        var ready: JsonObject? = null
+        for (i in 0..<100) {
+            ready = decoded(fake.sent()).drop(wsBefore).firstOrNull {
+                it["type"]?.jsonPrimitive?.content == "READY" }
+            if (ready != null) break
+            delay(10)
+        }
+        assertNotNull(ready)
+        assertEquals(initialRelay, ((ready!!["payload"] as JsonObject)
+            ["relayEpoch"])?.jsonPrimitive?.content)
+        assertTrue(decoded(dc.sent).none {
+            it["type"]?.jsonPrimitive?.content == "READY" })
     }
 
     @Test fun leaderRelaysDcFrameWithOrigin() = runTest {

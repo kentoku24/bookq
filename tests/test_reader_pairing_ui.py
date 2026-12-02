@@ -41,6 +41,7 @@ MOCK_JS = """
     join(code) { window.__pairCalls.push('join:' + code); },
     approve() { window.__pairCalls.push('approve'); },
     reject() { window.__pairCalls.push('reject'); },
+    kick(memberId) { window.__pairCalls.push('kick:' + memberId); },
     leave() { window.__pairCalls.push('leave'); },
     swapSides() { window.__pairCalls.push('swapSides'); },
   };
@@ -72,6 +73,7 @@ LINKED_MOCK_JS = """
     join(code) { window.__pairCalls.push('join:' + code); },
     approve() { window.__pairCalls.push('approve'); },
     reject() { window.__pairCalls.push('reject'); },
+    kick(memberId) { window.__pairCalls.push('kick:' + memberId); },
     leave() { window.__pairCalls.push('leave'); },
     swapSides() { window.__pairCalls.push('swapSides'); },
   };
@@ -357,6 +359,45 @@ def test_swap_sides_operable_from_both_roles(page, server):
     assert page.evaluate("window.__pairCalls") == ["swapSides", "swapSides"]
 
 
+def test_peer_trust_badge_and_leader_kick(page, server):
+    """Presence trust is always visible while paired, and the leader gets
+    the member-scoped KICK affordance for the approved follower."""
+    _with_mock(page)
+    _open_ui(page)
+    _emit(page, """{status:'connected', role:'leader', memberId:'m1',
+      side:'right', transport:'server-ws',
+      presence:{
+        m1:{role:'leader', status:'active', trust:'member'},
+        m2:{role:'follower', status:'active', trust:'guest'}}}""")
+    expect(page.locator("#pair-peer-trust")).to_have_text("ゲスト")
+    expect(page.locator("#pair-session-info")).to_contain_text("相手: ゲスト")
+    kick = page.locator("#pair-kick")
+    expect(kick).to_be_visible()
+    expect(kick).to_have_text("ゲストを切断")
+    kick.click()
+    assert page.evaluate("window.__pairCalls") == ["kick:m2"]
+
+
+def test_kick_hidden_for_follower_and_pending_peer(page, server):
+    """KICK is a leader lifecycle control. A follower never sees it, and a
+    pending candidate is still on the auto-approve path rather than the
+    approved-member removal path."""
+    _with_mock(page)
+    _open_ui(page)
+    _emit(page, """{status:'connected', role:'follower', memberId:'m2',
+      side:'left', transport:'server-ws',
+      presence:{
+        m1:{role:'leader', status:'active', trust:'member'},
+        m2:{role:'follower', status:'active', trust:'member'}}}""")
+    expect(page.locator("#pair-kick")).to_be_hidden()
+    _emit(page, """{status:'connected', role:'leader', memberId:'m1',
+      side:'right', transport:'server-ws',
+      presence:{
+        m1:{role:'leader', status:'active', trust:'member'},
+        m3:{role:'follower', status:'pending', trust:'guest'}}}""")
+    expect(page.locator("#pair-kick")).to_be_hidden()
+
+
 def test_work_change_hidden_for_follower(page, server):
     _with_mock(page)
     _open_ui(page)
@@ -392,8 +433,9 @@ def test_leader_waiting_cancel_calls_leave(page, server):
     _only_section_visible(page, "#pair-sec-leader")
     page.click("#pair-leader-cancel")
     assert page.evaluate("window.__pairCalls") == ["create", "leave"]
+    expect(page.locator("#pair-overlay")).to_be_hidden()
     _emit(page, "{status:'ended'}")
-    _only_section_visible(page, "#pair-sec-choice")
+    expect(page.locator("#pair-overlay")).to_be_hidden()
 
 
 def test_follower_waiting_cancel_calls_leave(page, server):
@@ -444,7 +486,7 @@ def test_qr_decode_roundtrip(page, server):
     readable by jsQR — the exact produce/scan pair used on real devices."""
     _with_mock(page)
     _open_ui(page)
-    _emit(page, "{status:'connecting', role:'leader', code:'042917'}")
+    _emit(page, "{status:'connecting', role:'leader', code:'042917', guestToken:'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'}")
     expect(page.locator("#pair-qr")).to_be_visible()
     decoded = page.evaluate(
         """() => {
@@ -453,8 +495,9 @@ def test_qr_decode_roundtrip(page, server):
           const r = window.jsQR(img.data, img.width, img.height);
           return r ? r.data : null;
         }""")
-    # URL-QR: the code rides a #/join/ deep link so any camera app pairs
-    assert decoded == f"{server}/#/join/042917"
+    # Unified QR (#676): the code rides the composite guest deep link;
+    # member/native scanners still extract the plain code as fallback.
+    assert decoded == f"{server}/#/join/042917?gt=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 
 def test_join_view_autostarts_camera_scan(page, server):
@@ -523,8 +566,11 @@ def test_error_section_offers_leave(page, server):
     expect(page.locator("#pair-error-text")).not_to_contain_text("apply_failed")
     page.click("#pair-error-leave")
     assert page.evaluate("window.__pairCalls") == ["leave"]
+    # Non-manual errors retry from the chain launcher — the dead error
+    # surface closes rather than resurrecting an idle choice menu (#676).
+    expect(page.locator("#pair-overlay")).to_be_hidden()
     _emit(page, "{status:'ended'}")
-    _only_section_visible(page, "#pair-sec-choice")
+    expect(page.locator("#pair-overlay")).to_be_hidden()
 
 
 def test_error_reason_maps_known_codes(page, server):
@@ -576,7 +622,11 @@ def test_error_without_join_view_does_not_leak_into_form(page, server):
     _open_ui(page)
     _emit(page, "{status:'error', error:'bad_code'}")
     page.click("#pair-error-leave")
+    expect(page.locator("#pair-overlay")).to_be_hidden()
     _emit(page, "{status:'ended'}")
+    # Reopen through the launcher (legacy mock: no connect(), so this is
+    # the compatibility choice surface) and enter the form fresh.
+    page.click("#pair-btn")
     _only_section_visible(page, "#pair-sec-choice")
     page.click("#pair-join-open")
     _only_section_visible(page, "#pair-sec-join")
@@ -1037,20 +1087,19 @@ CONNECT_JS = MOCK_JS.replace(
     create() { window.__pairCalls.push('create'); },""")
 
 
-def test_idle_tap_opens_choice_then_connect_fires_on_pick(page, server):
-    """#160: the launcher tap only opens the panel — MATCH is an explicit
-    pick (近くの相手とつながる), so a code holder never triggers an
-    unintended auto-join first."""
+def test_idle_tap_fires_connect_and_shows_cancelable_progress(page, server):
+    """#676: the chain-icon tap IS the MATCH gesture — no idle three-way
+    menu. The panel opens immediately as a cancelable progress surface."""
     _with_mock(page, js=CONNECT_JS)
     page.evaluate("window.__pairConnectResult = "
                   "{sessionId:'S1', code:'042917', role:'leader'}")
     _ensure_sidebar_open(page)
     page.click("#pair-btn")
-    expect(page.locator("#pair-overlay")).to_be_visible()
-    _only_section_visible(page, "#pair-sec-choice")
-    assert page.evaluate("window.__pairCalls") == []
-    page.click("#pair-create")   # 近くの相手とつながる
     assert page.evaluate("window.__pairCalls") == ["connect"]
+    expect(page.locator("#pair-overlay")).to_be_visible()
+    expect(page.locator("#pair-sec-choice")).to_be_hidden()
+    expect(page.locator("#pair-sec-waiting")).to_be_visible()
+    expect(page.locator("#pair-waiting-cancel")).to_be_visible()
     _emit(page, "{status:'connecting', role:'leader', code:'042917'}")
     _only_section_visible(page, "#pair-sec-leader")
     expect(page.locator("#pair-code-value")).to_have_text("042917")
@@ -1059,21 +1108,22 @@ def test_idle_tap_opens_choice_then_connect_fires_on_pick(page, server):
     expect(page.locator("#pair-leader-note")).to_contain_text("接続ボタン")
 
 
-def test_create_wait_guides_to_code_not_autoconnect(page, server):
-    """A CREATE-origin wait (ゲストを招待 / legacy 開始) can NEVER be found
-    by another device's connect() — matchable() excludes it — so the
-    leader note must point at the code/QR, not an auto-join that will
-    never happen."""
-    _with_mock(page, js=CONNECT_JS)
+def test_rotated_open_invite_shows_composite_qr_even_peer_away(page, server):
+    """Lifecycle reinvite: KICK/LEAVE rotation can reopen the invitation
+    while the session surface is peer-away. The authoritative open INVITE
+    must still surface the leader QR instead of hiding it in the session
+    management view."""
+    _with_mock(page)
     _open_ui(page)
-    page.click("#pair-guest-invite")
-    assert page.evaluate("window.__pairCalls") == ["create"]
-    _emit(page, "{status:'connecting', role:'leader', code:'042917'}")
+    _emit(page, """{status:'peer-away', role:'leader', memberId:'m1',
+      code:'042917', guestToken:'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+      invite:{inviteEpoch:2, inviteVersion:4, state:'open',
+              code:'042917', guestToken:'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', expiresInSec:240},
+      presence:{m1:{role:'leader',status:'active',trust:'member'}}}""")
     _only_section_visible(page, "#pair-sec-leader")
-    expect(page.locator("#pair-leader-note")).to_contain_text(
-        "コードまたはQR")
-    expect(page.locator("#pair-leader-note")).not_to_contain_text(
-        "接続ボタン")
+    expect(page.locator("#pair-code-value")).to_have_text("042917")
+    expect(page.locator("#pair-qr")).to_be_visible()
+    assert "?gt=" in page.locator("#pair-qr").get_attribute("data-qr-url")
 
 
 def test_legacy_create_wait_guides_to_code_not_autoconnect(page, server):
@@ -1091,16 +1141,20 @@ def test_legacy_create_wait_guides_to_code_not_autoconnect(page, server):
         "接続ボタン")
 
 
-def test_idle_choice_offers_direct_code_join(page, server):
-    """#160: コードで参加 opens the code form straight from idle — no
-    connect(), no waiting-leader detour."""
+def test_waiting_leader_code_join_is_the_escape_hatch(page, server):
+    """#676: manual code entry survives as the waiting leader's escape
+    hatch. It leaves the accidental waiting session, then joins the code."""
     _with_mock(page, js=CONNECT_JS)
-    _open_ui(page)
-    _only_section_visible(page, "#pair-sec-choice")
-    page.click("#pair-join-open")
+    _ensure_sidebar_open(page)
+    page.click("#pair-btn")
+    assert page.evaluate("window.__pairCalls") == ["connect"]
+    _emit(page, "{status:'connecting', role:'leader', code:'042917'}")
+    _only_section_visible(page, "#pair-sec-leader")
+    page.click("#pair-leader-join")
     _only_section_visible(page, "#pair-sec-join")
     page.fill("#pair-code-input", "314159")
-    assert page.evaluate("window.__pairCalls") == ["join:314159"]
+    assert page.evaluate("window.__pairCalls") == [
+        "connect", "leave", "join:314159"]
 
 
 def test_ambiguous_match_shows_picker_then_picks_token(page, server):
@@ -1112,8 +1166,7 @@ def test_ambiguous_match_shows_picker_then_picks_token(page, server):
              {id:'tok-a', leaderName:'A', ageSec:3},
              {id:'tok-b', leaderName:'B', ageSec:7}]}""")
     _ensure_sidebar_open(page)
-    page.click("#pair-btn")
-    page.click("#pair-create")   # 近くの相手とつながる → ambiguous
+    page.click("#pair-btn")      # direct MATCH → ambiguous
     _only_section_visible(page, "#pair-sec-picker")
     picks = page.locator(".pair-pick")
     assert picks.count() == 2
@@ -1129,8 +1182,7 @@ def test_unsupported_match_keeps_classic_choice(page, server):
     _with_mock(page, js=CONNECT_JS)
     page.evaluate("window.__pairConnectResult = {unsupported:'malformed'}")
     _ensure_sidebar_open(page)
-    page.click("#pair-btn")
-    page.click("#pair-create")   # connect() → {unsupported}
+    page.click("#pair-btn")      # direct connect() → {unsupported}
     _only_section_visible(page, "#pair-sec-choice")
     # the choice demotes to the classic pair once {unsupported} lands —
     # wait for the relabel so the re-click hits the create() wiring
@@ -1171,34 +1223,46 @@ CONNECT_PENDING_JS = CONNECT_JS.replace(
     "return new Promise(r => { window.__pairConnectResolve = r; });")
 
 
+def test_chain_tap_pending_cancel_closes_panel(page, server):
+    """Cancel is a real escape affordance: it leaves the pending MATCH and
+    dismisses the progress pane instead of stranding the user on 接続中…"""
+    _with_mock(page, js=CONNECT_PENDING_JS)
+    _ensure_sidebar_open(page)
+    page.click("#pair-btn")
+    expect(page.locator("#pair-sec-waiting")).to_be_visible()
+    page.click("#pair-waiting-cancel")
+    assert page.evaluate("window.__pairCalls") == ["connect", "leave"]
+    expect(page.locator("#pair-overlay")).to_be_hidden()
+    page.evaluate("window.__pairConnectResolve(null)")
+
+
 def test_connect_pick_ignores_second_tap_while_pending(page, server):
     """#160: while connect() is in flight the つながる pick is inert —
     a double-tap must not supersede the first MATCH with a second."""
     _with_mock(page, js=CONNECT_PENDING_JS)
     _ensure_sidebar_open(page)
     page.click("#pair-btn")
-    page.click("#pair-create")
-    page.click("#pair-create")   # still pending — must not re-fire
+    # The launcher handler is idempotent while MATCH is in flight. Use a
+    # DOM click for the second activation: a physical second tap lands on
+    # the just-opened overlay as backdrop, which is the #160 grace path.
+    page.evaluate("document.getElementById('pair-btn').click()")
     assert page.evaluate("window.__pairCalls") == ["connect"]
     page.evaluate("window.__pairConnectResolve({sessionId:'S1'})")
 
 
-def test_ambiguous_resolve_keeps_open_join_form(page, server):
-    """#160: a slow {ambiguous} resolving while the code form is open
-    must not steal the section — the picker waits for the user to back
-    out of the join view."""
-    _with_mock(page, js=CONNECT_PENDING_JS)
+def test_join_back_closes_in_chain_tap_flow(page, server):
+    """The manual-code escape hatch has no idle menu to return to in the
+    #676 flow; canceling it dismisses the panel instead of resurrecting
+    the dismantled entry choice."""
+    _with_mock(page, js=CONNECT_JS)
     _ensure_sidebar_open(page)
     page.click("#pair-btn")
-    page.click("#pair-create")              # connect() pending
-    page.click("#pair-join-open")           # user prefers code entry
-    _only_section_visible(page, "#pair-sec-join")
-    page.evaluate(
-        "window.__pairConnectResolve("
-        "{ambiguous:true, candidates:[{id:'tok-a', leaderName:'A'}]})")
+    _emit(page, "{status:'connecting', role:'leader', code:'042917'}")
+    page.click("#pair-leader-join")
     _only_section_visible(page, "#pair-sec-join")
     page.click("#pair-join-back")
-    _only_section_visible(page, "#pair-sec-picker")
+    expect(page.locator("#pair-overlay")).to_be_hidden()
+    expect(page.locator("#pair-sec-choice")).to_be_hidden()
 
 
 def test_join_deep_link_consumes_hash_and_joins(page, server):

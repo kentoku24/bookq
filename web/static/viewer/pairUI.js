@@ -5,14 +5,13 @@
  * Controller interface (parent issue #75 §3.3/§3.5):
  *   { create(), join(code), connect(pick?), approve(), reject(), leave(),
  *     swapSides(), subscribe(cb) -> unsubscribe, state }
- * connect() is the one-tap MATCH op: 「近くの相手とつながる」 binds this
- * device as follower of a fresh waiting session or as a new waiting
- * leader. It resolves {ambiguous, candidates} when several sessions wait
- * (picker → connect(candidate.id)) and {unsupported} on a pre-MATCH
- * server (the choice demotes to the classic 開始/参加 pair). The idle
- * launcher tap only opens the panel — MATCH and code-join are explicit
- * choices there (#160); controllers without connect() always get the
- * legacy 開始/参加 choice.
+ * connect() is the one-tap MATCH op: the idle chain-icon tap fires it
+ * directly (#676). It binds this device as follower of a fresh waiting
+ * session or as a new waiting leader. It resolves {ambiguous, candidates}
+ * when several sessions wait (picker → connect(candidate.id)) and
+ * {unsupported} on a pre-MATCH server; only that compatibility fallback
+ * (or a controller without connect()) shows the legacy 開始/参加 choice.
+ * The manual-code escape hatch lives inside the waiting-leader surface.
  * state shape this UI renders (all fields optional except status):
  *   status : 'idle' | 'connecting' | 'connected' | 'reconnecting'
  *          | 'peer-away' | 'loading' | 'error' | 'ended'
@@ -50,6 +49,7 @@
     'webrtc-dc': '端末間直接',
   };
   const SIDE_LABEL = { right: '右側担当', left: '左側担当' };
+  const TRUST_LABEL = { member: 'メンバー', guest: 'ゲスト' };
   // Wire-stable reason codes → user-facing text (#158). The protocol
   // vocabulary (sessions.py REJECT reasons, state.py sequencer rejects,
   // END reasons, manifest ERROR codes, local client errors) never reaches
@@ -123,6 +123,7 @@
   let qrDrawnFor = null;  // last code painted into #pair-qr
   let lastStatus = null;  // status from the previous render (auto-close edge)
   let leaderSince = 0;    // when the leader-waiting view first showed
+  let leaderInviteKey = null; // invitation generation leaderSince belongs to
   let leaderNoteTimer = null;
   let endFlashUntil = 0;  // strip stays visible on 'ended' until this
   let endFlashTimer = null;
@@ -168,9 +169,6 @@
             '<span id="pair-create-label">開始</span>' +
             '<span class="pair-sub" id="pair-create-sub">' +
               'この端末が leader になりコードを発行</span></button>' +
-          '<button id="pair-guest-invite" type="button" class="pair-action">' +
-            '<span>ゲストを招待</span>' +
-            '<span class="pair-sub">QR で未ログイン端末を招待（この端末が leader）</span></button>' +
           '<button id="pair-join-open" type="button" class="pair-action">' +
             '<span id="pair-join-open-label">参加</span>' +
             '<span class="pair-sub" id="pair-join-open-sub">' +
@@ -210,6 +208,7 @@
           '<p id="pair-session-info" class="pair-note"></p>' +
           '<button id="pair-swap" type="button">左右交換</button>' +
           '<button id="pair-change-work" type="button">作品変更</button>' +
+          '<button id="pair-kick" type="button" class="pair-danger" hidden>相手を切断</button>' +
           '<button id="pair-leave" type="button" class="pair-danger">解除</button>' +
         '</div>' +
         '<div id="pair-sec-error" class="pair-sec" hidden>' +
@@ -256,6 +255,7 @@
         'aria-expanded="false" aria-controls="pair-panel">' +
         '<span id="pair-status-text">未接続</span>' +
         '<span id="pair-side" hidden></span>' +
+        '<span id="pair-peer-trust" hidden></span>' +
         '<span id="pair-transport" hidden></span>' +
       '</button>';
     // Inside #toolbar the strip rides existing chrome and can never float
@@ -275,6 +275,7 @@
       statusBtn: _el('pair-status-btn'),
       statusText: _el('pair-status-text'),
       side: _el('pair-side'),
+      peerTrust: _el('pair-peer-trust'),
       transport: _el('pair-transport'),
       overlay: overlay,
       panel: _el('pair-panel'),
@@ -284,7 +285,6 @@
       createSub: _el('pair-create-sub'),
       joinOpenLabel: _el('pair-join-open-label'),
       joinOpenSub: _el('pair-join-open-sub'),
-      guestInvite: _el('pair-guest-invite'),
       guestNote: _el('pair-guest-note'),
       secJoin: _el('pair-sec-join'),
       secLeader: _el('pair-sec-leader'),
@@ -311,6 +311,7 @@
       sessionInfo: _el('pair-session-info'),
       swap: _el('pair-swap'),
       changeWork: _el('pair-change-work'),
+      kick: _el('pair-kick'),
       leave: _el('pair-leave'),
       errorText: _el('pair-error-text'),
       errorClose: _el('pair-error-close'),
@@ -358,6 +359,40 @@
 
   // ── render: state → indicators + section visibility ──
 
+  function peerInfo(s) {
+    const p = s && s.presence;
+    if (!p || typeof p !== 'object') return null;
+    const ids = Object.keys(p);
+    let id = s && s.memberId ? ids.find(x => x !== s.memberId) : null;
+    if (!id && !(s && s.memberId) && ids.length) id = ids[0];
+    if (!id) return null;
+    return Object.assign({id: id}, p[id] || {});
+  }
+
+  function legacyChoiceAvailable() {
+    return !ctl || typeof ctl.connect !== 'function' || connectUnsupported;
+  }
+
+  /* The authoritative invitation object decides whether the leader has a
+   * distributable invite. Lifecycle sessions use it even when the overall
+   * session status is peer-away/loading after KICK/LEAVE rotation; flat
+   * code is only the pre-invitation wire fallback while the first entry is
+   * still connecting. */
+  function inviteOpen(s, status, role) {
+    if (role !== 'leader') return false;
+    if (s && s.invite && typeof s.invite.state === 'string') {
+      return s.invite.state === 'open';
+    }
+    return status === 'connecting' && !!(s && s.code);
+  }
+
+  function inviteKey(s) {
+    if (s && s.invite && Number.isInteger(s.invite.inviteEpoch)) {
+      return 'epoch:' + s.invite.inviteEpoch;
+    }
+    return 'flat:' + ((s && s.code) || '');
+  }
+
   function render() {
     if (!built) return;
     const s = st();
@@ -397,46 +432,53 @@
     const sideText = SIDE_LABEL[s.side] || '';
     els.side.textContent = sideText;
     els.side.hidden = !(sideText && inSession);
+    const peer = peerInfo(s);
+    const peerTrustText = TRUST_LABEL[peer && peer.trust] || '';
+    els.peerTrust.textContent = peerTrustText;
+    els.peerTrust.hidden = !(peerTrustText && inSession);
     const trText = TRANSPORT_LABEL[s.transport] || '';
     els.transport.textContent = trText;
     els.transport.hidden = !(trText && inSession);
 
-    /* The idle choice follows controller capability (#160): a MATCH-aware
-     * client offers 「近くの相手とつながる / コードで参加」; a legacy
-     * client — or one whose connect() answered {unsupported} — keeps the
-     * classic 開始/参加 pair. A guest caller can never lead — CREATE and
-     * MATCH are rejected `forbidden` on a guest link — and their JOIN
-     * path is the invite URL, never a 6-digit code (the server rejects
-     * guest JOIN{code} outright), so every code surface hides for them:
-     * leader button, join form entry, and the guest-invite action itself.
-     * Only the explanatory note remains. */
+    /* The 開始/参加 choice is only the pre-MATCH compatibility fallback.
+     * In the normal #676 flow the launcher already fired connect(), so the
+     * idle panel is a progress/cancel surface rather than a three-way menu.
+     * A guest caller can never lead — CREATE and MATCH are rejected
+     * `forbidden` on a guest link — and their JOIN path is the invite URL,
+     * never a 6-digit code, so every code surface hides for them. */
     const isGuest = !!(globalThis.BookqGuest && globalThis.BookqGuest.isGuest());
-    const matchable = !isGuest &&
-                      !!(ctl && typeof ctl.connect === 'function' &&
-                         !connectUnsupported);
+    const matchCapable = !isGuest &&
+                         !!(ctl && typeof ctl.connect === 'function' &&
+                            !connectUnsupported);
     if (els.create) show(els.create, !isGuest);
     if (els.joinOpen) show(els.joinOpen, !isGuest);
-    if (els.guestInvite) show(els.guestInvite, !isGuest);
     if (els.guestNote) show(els.guestNote, isGuest);
-    els.createLabel.textContent = matchable ? '近くの相手とつながる' : '開始';
-    els.createSub.textContent = matchable
-      ? '自動でマッチング（なければ待機開始）'
-      : 'この端末が leader になりコードを発行';
-    els.joinOpenLabel.textContent = matchable ? 'コードで参加' : '参加';
-    els.joinOpenSub.textContent = matchable
-      ? '相手の6桁コードを入力' : '相手のコードを入力';
+    els.createLabel.textContent = '開始';
+    els.createSub.textContent = 'この端末が leader になりコードを発行';
+    els.joinOpenLabel.textContent = '参加';
+    els.joinOpenSub.textContent = '相手のコードを入力';
 
+    const invOpen = inviteOpen(s, status, role);
     let sec;
-    if (status === 'idle' || status === 'ended') {
+    if (status === 'error') {
+      sec = els.secError;
+    } else if (joinView && role === 'leader') {
+      // The waiting leader's manual-code escape hatch is a local intent:
+      // show it while LEAVE/entry rebind is still catching up. Once the
+      // client becomes a follower, the normal waiting surface takes over.
+      sec = els.secJoin;
+    } else if (invOpen) {
+      sec = els.secLeader;
+    } else if (status === 'idle' || status === 'ended') {
       // joinView wins: a slow {ambiguous} resolving while the code form
       // is open must not steal the section mid-entry — the picker waits
       // for the user to back out (#160).
-      sec = joinView ? els.secJoin
-                     : (pickList ? els.secPicker : els.secChoice);
+      sec = connectPending ? els.secWaiting
+        : joinView ? els.secJoin
+        : pickList ? els.secPicker
+        : (!matchCapable ? els.secChoice : els.secWaiting);
     } else if (status === 'connecting') {
       sec = role === 'leader' ? els.secLeader : els.secWaiting;
-    } else if (status === 'error') {
-      sec = els.secError;
     } else {
       sec = els.secSession;
     }
@@ -467,18 +509,21 @@
     if (sec === els.secLeader) {
       els.codeValue.textContent = s.code || '------';
       drawQR(s);
-      // Only a MATCH-origin wait (つながる) is discoverable by another
-      // device's connect() — matchable() excludes CREATE sessions, so a
-      // guest invite or legacy create can ONLY be joined via the code or
-      // QR. Don't promise an auto-join that can never happen; past the
-      // match window the same fallback applies to a match-origin wait.
-      if (!leaderSince) leaderSince = Date.now();
+      // Rotation re-opens the MATCH offer with a fresh server-side anchor;
+      // reset the local countdown only when the invitation generation moves.
+      const key = inviteKey(s);
+      if (key !== leaderInviteKey || !leaderSince) {
+        leaderInviteKey = key;
+        leaderSince = Date.now();
+      }
       const left = awaitingAutoMatch
         ? MATCH_WINDOW_MS - (Date.now() - leaderSince) : 0;
-      els.leaderNote.textContent = left > 0
-        ? 'もう1台が接続ボタンを押すと自動でつながります'
-        : (awaitingAutoMatch ? '自動接続の受付は終了しました。' : '') +
-          'コードまたはQRで参加できます';
+      els.leaderNote.textContent = !s.code
+        ? '参加を確認しています…'
+        : left > 0
+          ? 'もう1台が接続ボタンを押すと自動でつながります'
+          : (awaitingAutoMatch ? '自動接続の受付は終了しました。' : '') +
+            'コードまたはQRで参加できます';
       if (leaderNoteTimer) { clearTimeout(leaderNoteTimer); leaderNoteTimer = null; }
       if (left > 0) {
         leaderNoteTimer = setTimeout(() => {
@@ -488,16 +533,28 @@
       }
     } else {
       leaderSince = 0;
+      leaderInviteKey = null;
       if (leaderNoteTimer) { clearTimeout(leaderNoteTimer); leaderNoteTimer = null; }
       if (sec === els.secWaiting) {
-        els.waitingText.textContent =
-          role === 'follower' ? '承認を待っています…' : '接続中…';
+        els.waitingText.textContent = connectPending && !role
+          ? '接続先を探しています…'
+          : role === 'follower' ? '承認を待っています…' : '接続中…';
       } else if (sec === els.secSession) {
         const bits = [];
         if (role) bits.push(role);
         if (sideText) bits.push(sideText);
         if (trText) bits.push(trText);
+        if (peerTrustText) bits.push('相手: ' + peerTrustText);
         els.sessionInfo.textContent = bits.join(' · ');
+        const kickable = role === 'leader' && peer && peer.id &&
+          peer.role === 'follower' && peer.status !== 'pending' &&
+          !!(ctl && typeof ctl.kick === 'function');
+        els.kick.hidden = !kickable;
+        els.kick.disabled = !kickable;
+        if (kickable) {
+          els.kick.textContent = peerTrustText
+            ? peerTrustText + 'を切断' : '相手を切断';
+        }
         // 作品変更 is leader-only in legacy mixed pairs. When the server's
         // member-drive capability intersection is present, either member
         // trust=member may drive; guests never see an enabled control.
@@ -792,19 +849,32 @@
   // ── events ──
 
   function wireEvents() {
-    /* The idle launcher tap used to fire connect() itself — a quick
-     * second tap then closed the panel mid-MATCH, and anyone holding a
-     * 6-digit code had to become a waiting leader first (#160). The tap
-     * now only opens the panel; the choice section offers 「近くの相手と
-     * つながる」 (connect) and 「コードで参加」 (join form) explicitly. */
+    /* #676 reverses the #160 panel-first entry: an idle chain-icon tap is
+     * the MATCH gesture itself. The overlay still opens immediately so the
+     * user gets progress plus a visible cancel surface, and the dismiss
+     * grace below swallows the stray second tap. Active/error states only
+     * open their existing management surface — connect is never re-fired
+     * over a live or inspectable session. */
     els.btn.addEventListener('click', e => {
       e.stopPropagation();
+      const cur = st().status || 'idle';
+      const inactive = cur === 'idle' || cur === 'ended';
+      const guest = !!(globalThis.BookqGuest && globalThis.BookqGuest.isGuest());
+      if (inactive && !guest && ctl && typeof ctl.connect === 'function' &&
+          !connectUnsupported) {
+        fireConnect();
+      }
       open();
     });
     els.status.addEventListener('click', e => { e.stopPropagation(); open(); });
     els.close.addEventListener('click', close);
     els.errorClose.addEventListener('click', close);
-    els.errorLeave.addEventListener('click', () => { if (ctl) ctl.leave(); });
+    els.errorLeave.addEventListener('click', () => {
+      if (ctl) ctl.leave();
+      // Manual-code errors must return to the open form so the mistyped
+      // code can be corrected; other errors retry from the chain launcher.
+      if (!joinView) close();
+    });
     // Backdrop tap dismisses like the other sheets do; a tap that lands on
     // the panel itself never reaches this branch. Right after open() the
     // double-tap grace swallows the stray second launcher tap (#160).
@@ -839,10 +909,9 @@
       if (e.key === 'Escape') { e.preventDefault(); close(); }
     }, true);
 
-    /* 「近くの相手とつながる」 — the explicit MATCH trigger (#160-B).
-     * connect() joins a nearby waiting session or becomes the waiting
-     * leader; {ambiguous} lists candidates, {unsupported} demotes the
-     * choice back to the legacy 開始/参加 pair. */
+    /* connect() joins a nearby waiting session or becomes the waiting
+     * leader; {ambiguous} lists candidates, while {unsupported} demotes
+     * only the next render to the legacy 開始/参加 compatibility pair. */
     function fireConnect() {
       if (!ctl || typeof ctl.connect !== 'function' || connectPending) {
         return;
@@ -859,25 +928,18 @@
             pickList = r.candidates;
             if (open_) render(); else open();
           } else {
-            if (r && r.unsupported) connectUnsupported = true;
+            if (r && r.unsupported) {
+              connectUnsupported = true;
+              awaitingAutoMatch = false;
+            }
             if (open_) render();
           }
         }).catch(() => { connectPending = false; });
       }
     }
+    // The choice section is only reachable in the legacy fallback, so its
+    // leader button is always an explicit CREATE — never a disguised MATCH.
     els.create.addEventListener('click', () => {
-      if (ctl && typeof ctl.connect === 'function' && !connectUnsupported) {
-        fireConnect();
-      } else if (ctl) {
-        awaitingAutoMatch = false;
-        ctl.create();
-      }
-    });
-    /* 「ゲストを招待」 — explicit CREATE (never MATCH): connect() may
-     * instead join somebody else's waiting session as follower, while the
-     * invite action must make this device the leader distributing the
-     * composite `/#/join/<code>?gt=` QR. */
-    els.guestInvite.addEventListener('click', () => {
       awaitingAutoMatch = false;
       if (ctl && typeof ctl.create === 'function') ctl.create();
     });
@@ -895,8 +957,14 @@
       joinView = false;
       els.codeInput.value = '';
       stopScan();
-      render();
-      firstControl().focus();
+      if (legacyChoiceAvailable()) {
+        render();
+        firstControl().focus();
+      } else {
+        // In the chain-tap flow there is no idle menu to go back to; the
+        // escape hatch's cancel simply dismisses the join surface.
+        close();
+      }
     });
     els.joinSubmit.addEventListener('click', submitJoin);
     // The waiting leader can still join someone else's code — leave the
@@ -912,16 +980,30 @@
     });
     els.pickerBack.addEventListener('click', () => {
       pickList = null;
-      render();
+      close();
     });
     els.codeInput.addEventListener('input', sanitizeCode);
     els.codeInput.addEventListener('paste', onCodePaste);
     els.codeInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); submitJoin(); }
     });
-    els.leaderCancel.addEventListener('click', () => { if (ctl) ctl.leave(); });
-    els.waitingCancel.addEventListener('click', () => { if (ctl) ctl.leave(); });
+    els.leaderCancel.addEventListener('click', () => {
+      if (ctl) ctl.leave();
+      close();   // the next attempt is a fresh chain-icon tap
+    });
+    els.waitingCancel.addEventListener('click', () => {
+      if (ctl) ctl.leave();
+      // A manual-code join keeps its entry surface so a mistyped code can
+      // be corrected; a chain-tap MATCH cancel closes back to the launcher.
+      if (joinView) render(); else close();
+    });
     els.swap.addEventListener('click', () => { if (ctl) ctl.swapSides(); });
+    els.kick.addEventListener('click', () => {
+      const peer = peerInfo(st());
+      if (ctl && peer && peer.id && typeof ctl.kick === 'function') {
+        ctl.kick(peer.id);
+      }
+    });
     els.leave.addEventListener('click', () => { if (ctl) ctl.leave(); });
     // Optional extension point — S09 wires the real work picker; the mock
     // may or may not implement it. A successful call opens the browse list

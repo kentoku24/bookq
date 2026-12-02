@@ -140,8 +140,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * メタデータインデックス同期再構築
-         * @description 完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。
+         * メタデータインデックス同期再構築 / 指定パス刷新
+         * @description 完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。body 省略時は従来どおり全体再構築。`path` 指定時は library 相対のファイルまたはディレクトリを同期刷新し、未変更の兄弟サブツリー走査・書庫 listing・metadata parse を再利用する。外部 rsync/移動スクリプトは変更した最終パス（rename/move は旧パスと新パス）を指定して呼ぶ。
          */
         post: operations["refreshIndex"];
         delete?: never;
@@ -1088,7 +1088,14 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description library 相対パス。先頭 `/`・`.`/`..` 成分・バックスラッシュは不可。空・null・省略時は全体再構築。 */
+                    path?: string | null;
+                };
+            };
+        };
         responses: {
             /** @description 再構築完了 */
             200: {
@@ -1101,7 +1108,26 @@ export interface operations {
                         status: "ok";
                         /** @description インデックスされた作品数 */
                         folders: number;
+                        /** @description path 指定の局所刷新が使われたか。false は全体再構築または fallback */
+                        partial?: boolean;
+                        /** @description 刷新後の generation。tree 内容が変わった時だけ増加する */
+                        generation?: number;
+                        /** @description 今回の刷新で tree 内容が変わったか */
+                        changed?: boolean;
+                        /** @description 実際に刷新した library 相対パス */
+                        path?: string;
                     };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            409: components["responses"]["Conflict"];
+            /** @description リクエスト body が 64KiB 超過 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };

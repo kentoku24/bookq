@@ -543,6 +543,7 @@ body>#pair-status{display:none}
 #pair-status[data-status="peer-away"] #pair-status-text{color:#c9a24f;border-color:#6b5a2e}
 #pair-status[data-status="error"] #pair-status-text{color:#ffb4b4;border-color:#5c2a2a}
 #pair-side,#pair-transport{color:#8892a0}
+#pair-peer-trust{color:#c9a24f}
 /* launcher badge: the header icon mirrors session state at a glance */
 #pair-btn[data-status="connecting"],#pair-btn[data-status="loading"]{filter:drop-shadow(0 0 3px rgba(74,122,196,.9))}
 #pair-btn[data-status="connected"]{filter:drop-shadow(0 0 4px rgba(138,180,248,1))}

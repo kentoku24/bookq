@@ -919,8 +919,10 @@ async fn library_upload_finalize(
     library::upload_finalize(&st, &id, &user.email).await
 }
 
-/// `/api/v1/index/refresh` — authed POST; synchronous rebuild under the
-/// same swap semantics as the background gate, `{status,folders}`.
+/// `/api/v1/index/refresh` — authed POST. With no JSON `path` this keeps
+/// the original synchronous full-rebuild contract. With
+/// `{"path":"some/subtree"}` it refreshes that library-relative file or
+/// directory synchronously, reusing unchanged sibling scans where possible.
 async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response {
     if req.method() != axum::http::Method::POST {
         return method_not_allowed("POST");
@@ -929,22 +931,98 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
         return unauthenticated();
     }
     let headers = req.headers().clone();
-    match folders::force_rebuild(&st.index, &st.library).await {
-        Some(folders) => {
-            let mut res = Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from(format!(
-                    "{{\"status\":\"ok\",\"folders\":{folders}}}"
-                )))
-                .unwrap();
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            serve::maybe_gzip(&headers, res, true).await
+    let (_parts, body) = req.into_parts();
+    let body = http_body_util::Limited::new(body, 64 * 1024);
+    let body = match http_body_util::BodyExt::collect(body).await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => return state::detail(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    };
+    let scoped_path = if body.is_empty() {
+        None
+    } else {
+        let v: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return state::detail(StatusCode::BAD_REQUEST, "invalid JSON body"),
+        };
+        let Some(obj) = v.as_object() else {
+            return state::detail(StatusCode::BAD_REQUEST, "body must be an object");
+        };
+        if obj.keys().any(|k| k != "path") {
+            return state::detail(StatusCode::BAD_REQUEST, "unknown request field");
         }
-        None => state::detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed"),
-    }
+        match obj.get("path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(p)) => Some(p.clone()),
+            _ => return state::detail(StatusCode::BAD_REQUEST, "path must be a string"),
+        }
+    };
+
+    let json = if let Some(raw) = scoped_path {
+        if raw.chars().count() > 4096 {
+            return state::detail(StatusCode::BAD_REQUEST, "invalid library-relative path");
+        }
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            // A root refresh is the explicit full rebuild.
+            match folders::force_rebuild_detailed(&st.index, &st.library).await {
+                Some(r) => serde_json::json!({
+                    "status":"ok",
+                    "folders":r.folders,
+                    "generation":r.generation,
+                    "changed":r.changed,
+                    "partial":false,
+                }),
+                None => {
+                    return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed")
+                }
+            }
+        } else {
+            if trimmed.starts_with('/')
+                || trimmed.contains('\\')
+                || trimmed
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return state::detail(StatusCode::BAD_REQUEST, "invalid library-relative path");
+            }
+            let target = st.library.join(trimmed);
+            if !serve::is_within(&st.library, &target) {
+                return state::detail(StatusCode::FORBIDDEN, "path escapes library");
+            }
+            match folders::refresh_path(&st.index, &st.library, trimmed).await {
+                Some(r) => serde_json::json!({
+                    "status":"ok",
+                    "folders":r.folders,
+                    "generation":r.generation,
+                    "changed":r.changed,
+                    "partial":r.partial,
+                    "path":trimmed,
+                }),
+                None => return state::detail(StatusCode::CONFLICT, "index is not ready"),
+            }
+        }
+    } else {
+        match folders::force_rebuild_detailed(&st.index, &st.library).await {
+            Some(r) => serde_json::json!({
+                "status":"ok",
+                "folders":r.folders,
+                "generation":r.generation,
+                "changed":r.changed,
+                "partial":false,
+            }),
+            None => return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed"),
+        }
+    };
+
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::from(json.to_string()))
+        .unwrap();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    serve::maybe_gzip(&headers, res, true).await
 }
 
 /// `/image/{*path}` — a v1 contract path (media is not versioned) for plain

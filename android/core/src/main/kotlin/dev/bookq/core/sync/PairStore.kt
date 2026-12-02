@@ -56,6 +56,7 @@ data class PairMember(
     val memberId: String,
     val role: String,        // "leader" | "follower"
     val resumeToken: String,
+    val trust: String? = null, // member | guest — immutable after admission
 )
 
 interface PairCredStore {
@@ -129,6 +130,14 @@ class PairStore(
     val errorText: StateFlow<String?> = _errorText
     private val _endReason = MutableStateFlow<String?>(null)
     val endReason: StateFlow<String?> = _endReason
+    private val _guestToken = MutableStateFlow<String?>(null)
+    /** Live guest bearer for the leader QR — never persisted; RESUME
+     *  rebinds receive the current grant inside the invitation object. */
+    val guestToken: StateFlow<String?> = _guestToken
+    private val _invite = MutableStateFlow<PairInvitation?>(null)
+    val invite: StateFlow<PairInvitation?> = _invite
+    private val _memberEpoch = MutableStateFlow(0)
+    val memberEpoch: StateFlow<Int> = _memberEpoch
     private val _effPlane = MutableStateFlow("server-ws")
     /** Effective send plane ("server-ws"|"webrtc-dc") — web 'transport'
      *  event parity: flips only on an actual send-path change. */
@@ -152,11 +161,19 @@ class PairStore(
             _status.value != UiStatus.Connecting
 
     /** Peer display info (the other member in presence). */
-    val peer: PairPresenceEntry?
+    private val peerEntry: PairPresenceEntry?
         get() {
             val m = _member.value ?: return null
             return _presence.value.entries.firstOrNull { it.key != m.memberId }
                 ?.value
+        }
+    val peer: PairPresenceEntry? get() = peerEntry
+    /** Member id backing [peer] — needed for member-scoped KICK. */
+    val peerId: String?
+        get() {
+            val m = _member.value ?: return null
+            return _presence.value.entries.firstOrNull { it.key != m.memberId }
+                ?.key
         }
 
     // MARK: - Wiring
@@ -223,6 +240,8 @@ class PairStore(
     private var bootstrapTried = false
     private var suspended = false
     private var entryCont: CompletableDeferred<JsonObject>? = null
+    private var relayEpoch: String? = null
+    private var memberEpochSeen = false
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -300,7 +319,7 @@ class PairStore(
             attemptingResume = (mode == Entry.RESUME)
             if (memberOverride != null) _member.value = memberOverride
             entryType = type
-            entryPayload = payload
+            entryPayload = withLifecycleFeature(payload)
             _status.value = UiStatus.Connecting
         }
         openSocket()
@@ -308,6 +327,14 @@ class PairStore(
         lock.withLock { entryCont = waiter }
         armEntryTimeout()
         return waiter.await()
+    }
+
+    private fun withLifecycleFeature(payload: JsonObject): JsonObject {
+        if (payload["features"] is JsonArray) return payload
+        val out = payload.toMutableMap()
+        out["features"] = JsonArray(listOf(
+            JsonPrimitive(PairProto.FEATURE_PAIR_LIFECYCLE)))
+        return JsonObject(out)
     }
 
     private fun armEntryTimeout() {
@@ -408,13 +435,7 @@ class PairStore(
         eventJob?.cancel(); eventJob = null
         livenessJob?.cancel(); livenessJob = null
         retryJob?.cancel(); retryJob = null
-        sig?.close(); sig = null; pc = null
-        dcChannel?.let { ch ->
-            ch.onOpen = null; ch.onMessage = null; ch.onClose = null
-            runCatching { ch.close() }
-        }
-        dcChannel = null; dcUp = false; dcEscalated = false
-        dcWatchJob?.cancel(); dcWatchJob = null
+        resetPeerTransportLocked()
         plane = "server-ws"
         _effPlane.value = "server-ws"
         val t = transport; transport = null
@@ -424,6 +445,8 @@ class PairStore(
         entryCont?.completeExceptionally(PairException.Disconnected())
         entryCont = null
         _member.value = null; _code.value = null; _joinRequest.value = null
+        _guestToken.value = null; _invite.value = null
+        _memberEpoch.value = 0; relayEpoch = null; memberEpochSeen = false
         _lastState.value = null; _manifest.value = null; _projection.value = null
         _presence.value = emptyMap()
         seen = -1 to -1; applied = -1 to -1; seenMv = 0
@@ -477,6 +500,8 @@ class PairStore(
             }
             "JOIN_CANCEL" -> _joinRequest.value = null
             "STATE" -> onStateLocked(f)
+            "MEMBER_EPOCH" -> onMemberEpochLocked(f)
+            "INVITE" -> onInviteLocked(f)
             "MANIFEST" -> onManifestLocked(f)
             "APPLIED" -> {
                 val rev = (f["revision"] as? JsonPrimitive)?.intOrNull
@@ -519,6 +544,7 @@ class PairStore(
         workEpoch: Int? = null, baseRevision: Int? = null,
     ): OutRequest {
         val requestId = rid()
+        val stampedPayload = withRelayEpoch(type, payload)
         val f = buildJsonObject {
             put("v", 1); put("requestId", requestId)
             put("sessionId", (sessionId ?: _member.value?.sessionId)
@@ -526,9 +552,19 @@ class PairStore(
             put("workEpoch", workEpoch ?: seen.first.coerceAtLeast(0))
             put("baseRevision", baseRevision ?: seen.second.coerceAtLeast(0))
             put("type", type)
-            put("payload", payload)
+            put("payload", stampedPayload)
         }
         return OutRequest(requestId = requestId, text = f.toString())
+    }
+
+    /** relayEpoch rides only the sequenced data-plane op set. Control
+     *  frames and lifecycle operations must never gain relay authority. */
+    private fun withRelayEpoch(type: String, payload: JsonObject): JsonObject {
+        val relay = relayEpoch ?: return payload
+        if (type !in PairProto.SEQUENCED_TYPES) return payload
+        val out = payload.toMutableMap()
+        out["relayEpoch"] = JsonPrimitive(relay)
+        return JsonObject(out)
     }
 
     /** Send a session-bound request; resolves with ACK or throws. */
@@ -552,23 +588,6 @@ class PairStore(
                 }
             }
         }
-        waiter.await()
-    }
-
-    /** Tracked request that rides the data plane — web `_dataSend`+
-     *  `_track` parity (READY/APPLIED): the dc hop is follower-only and
-     *  the ACK still arrives on ws where the waiter resolves. */
-    private suspend fun sendDataRequest(
-        type: String, payload: JsonObject,
-        workEpoch: Int? = null, baseRevision: Int? = null,
-    ) {
-        val req = lock.withLock {
-            envelope(type, payload,
-                workEpoch = workEpoch, baseRevision = baseRevision)
-        }
-        val waiter = CompletableDeferred<JsonObject>()
-        lock.withLock { pending[req.requestId] = waiter }
-        dataSendReq(req)
         waiter.await()
     }
 
@@ -628,11 +647,17 @@ class PairStore(
         val tok = (d["resumeToken"] as? JsonPrimitive)?.content ?: return
         // MATCH ambiguous: no bind fields — caller handles candidates.
         if ((d["ambiguous"] as? JsonPrimitive)?.booleanOrNull == true) return
+        val trust = (d["trust"] as? JsonPrimitive)?.content
         val m = PairMember(sessionId = sid, memberId = mid,
-            role = role, resumeToken = tok)
+            role = role, resumeToken = tok, trust = trust)
         _member.value = m
         creds.save(m)
         (d["code"] as? JsonPrimitive)?.content?.let { _code.value = it }
+        (d["guestToken"] as? JsonPrimitive)?.content?.let {
+            _guestToken.value = it }
+        (d["invite"] as? JsonObject)?.let { inv ->
+            parseInvitation(inv)?.let { adoptInviteLocked(it) }
+        }
         readyFor = null
         retryCount = 0; offlineSince = null; attemptingResume = false
         // JOIN binds a *pending* candidate — paired only once the leader's
@@ -644,6 +669,86 @@ class PairStore(
         if (requestType == "RESUME" && suspended) setActivity("suspended")
     }
 
+    // MARK: - Invitation / member-epoch lifecycle
+
+    private fun parseInvitation(v: JsonObject): PairInvitation? {
+        val epoch = (v["inviteEpoch"] as? JsonPrimitive)?.intOrNull
+        val version = (v["inviteVersion"] as? JsonPrimitive)?.intOrNull
+        val expires = (v["expiresInSec"] as? JsonPrimitive)?.intOrNull
+        val state = (v["state"] as? JsonPrimitive)?.content
+        if (epoch == null || epoch < 1 || version == null || version < 1 ||
+            expires == null || state == null) return null
+        val codeEl = v["code"] ?: return null
+        val tokenEl = v["guestToken"] ?: return null
+        return when (state) {
+            "open" -> {
+                val code = (codeEl as? JsonPrimitive)
+                    ?.takeIf { it.isString }?.content
+                val token = (tokenEl as? JsonPrimitive)
+                    ?.takeIf { it.isString }?.content
+                if (code.isNullOrEmpty() || token.isNullOrEmpty()) null
+                else PairInvitation(epoch, version, state,
+                    code, expires, token)
+            }
+            "pending", "closed", "none" -> {
+                if (codeEl != JsonNull || tokenEl != JsonNull) null
+                else PairInvitation(epoch, version, state,
+                    null, expires, null)
+            }
+            else -> null
+        }
+    }
+
+    private fun adoptInviteLocked(inv: PairInvitation) {
+        // inviteVersion is the distributed-state fence across generations;
+        // a newer secret generation in an older state version is still stale.
+        _invite.value?.let { cur ->
+            if (inv.inviteVersion <= cur.inviteVersion) return
+        }
+        _invite.value = inv
+        if (inv.state == "open") {
+            _code.value = inv.code
+            _guestToken.value = inv.guestToken
+        } else {
+            _code.value = null
+            _guestToken.value = null
+        }
+    }
+
+    private fun onInviteLocked(f: JsonObject) {
+        _member.value?.let { m ->
+            val sid = (f["sessionId"] as? JsonPrimitive)?.content
+            if (sid != null && sid != m.sessionId) return
+        }
+        (f["invite"] as? JsonObject)?.let { inv ->
+            parseInvitation(inv)?.let { adoptInviteLocked(it) }
+        }
+    }
+
+    private fun onMemberEpochLocked(f: JsonObject) {
+        _member.value?.let { m ->
+            val sid = (f["sessionId"] as? JsonPrimitive)?.content
+            if (sid != null && sid != m.sessionId) return
+        }
+        memberEpochSeen = true
+        val epoch = (f["memberEpoch"] as? JsonPrimitive)?.intOrNull
+        val advanced = epoch != null && epoch > _memberEpoch.value
+        if (advanced) {
+            relayEpoch = null
+            resetPeerTransportLocked()
+        }
+        if (epoch != null && epoch >= _memberEpoch.value) {
+            _memberEpoch.value = epoch
+        }
+        when (val relay = f["relayEpoch"]) {
+            JsonNull -> relayEpoch = null
+            is JsonPrimitive -> if (relay.isString && relay.content.isNotEmpty()) {
+                relayEpoch = relay.content
+            }
+            else -> Unit
+        }
+    }
+
     // MARK: - STATE / MANIFEST / projection
 
     private fun adoptSnapshotLocked(snap: JsonObject) {
@@ -653,20 +758,14 @@ class PairStore(
                 ?: _member.value?.sessionId?.let { JsonPrimitive(it) }
                 ?: JsonNull)
             put("revision", snap["revision"] ?: JsonPrimitive(0))
+            snap["memberEpoch"]?.let { put("memberEpoch", it) }
             put("workEpoch", snap["workEpoch"] ?: JsonPrimitive(0))
             put("manifestVersion", snap["manifestVersion"] ?: JsonPrimitive(0))
             put("phase", snap["phase"] ?: JsonPrimitive("waiting"))
             put("spreadId", snap["spreadId"] ?: JsonNull)
             put("offset", snap["offset"] ?: JsonPrimitive(0))
             put("leaderSide", snap["leaderSide"] ?: JsonPrimitive("left"))
-            put("presence", buildJsonObject {
-                for ((k, v) in _presence.value) {
-                    put(k, buildJsonObject {
-                        put("role", v.role.name); put("status", v.status)
-                        put("name", v.name); put("ready", v.ready)
-                    })
-                }
-            })
+            put("presence", snap["presence"] ?: JsonObject(emptyMap()))
             put("dataPlane", snap["dataPlane"] ?: JsonPrimitive("server-ws"))
         }
         onStateLocked(pseudo)
@@ -678,6 +777,17 @@ class PairStore(
         _member.value?.let { m ->
             val sid = (f["sessionId"] as? JsonPrimitive)?.content
             if (sid != null && sid != m.sessionId) return
+        }
+        (f["memberEpoch"] as? JsonPrimitive)?.intOrNull?.let { me ->
+            // STATE/reject snapshots carry the same fence as the ordered
+            // MEMBER_EPOCH unicast. A missed or reordered fast-path frame
+            // must not leave a stale peer channel trusted.
+            memberEpochSeen = true
+            if (me > _memberEpoch.value) {
+                _memberEpoch.value = me
+                relayEpoch = null
+                resetPeerTransportLocked()
+            }
         }
         val newer = epoch > seen.first ||
             (epoch == seen.first && rev > seen.second)
@@ -708,7 +818,12 @@ class PairStore(
                     name = (d?.get("name")
                         as? JsonPrimitive)?.content ?: "",
                     ready = (d?.get("ready")
-                        as? JsonPrimitive)?.booleanOrNull ?: false)
+                        as? JsonPrimitive)?.booleanOrNull ?: false,
+                    trust = (d?.get("trust")
+                        as? JsonPrimitive)?.content,
+                    features = (d?.get("features") as? JsonArray)
+                        ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                        ?: emptyList())
             } ?: emptyMap()
 
         val snap = PairSnapshot(
@@ -856,7 +971,11 @@ class PairStore(
     }
 
     /** READY once per (workEpoch, manifestVersion) — rides the manifest's
-     *  own epoch (the commit STATE may lag the chunks). */
+     *  own epoch (the commit STATE may lag the chunks). It is membership
+     *  metadata for this authenticated member, so it always uses the server
+     *  WebSocket: a suspended follower's relayed WebRTC frame is fenced as
+     *  control-plane offline and could otherwise keep the session stuck in
+     *  loading. */
     private fun sendReady() {
         if (_member.value == null) return
         val e = manifestEpoch ?: return
@@ -866,7 +985,7 @@ class PairStore(
         readyFor = key
         scope.launch {
             runCatching {
-                sendDataRequest("READY", buildJsonObject {
+                sendRequest("READY", buildJsonObject {
                     put("manifestVersion", mv) }, workEpoch = e)
             }
         }
@@ -892,6 +1011,15 @@ class PairStore(
         } ?: return
         sendRequest("REJECT", buildJsonObject {
             put("memberId", jr.memberId) })
+    }
+
+    /** Leader-only member-scoped removal. The server rotates the
+     *  invitation/member/relay epochs and answers with INVITE + STATE;
+     *  this method intentionally performs no local pre-mutation. */
+    suspend fun kick(memberId: String) {
+        if (memberId.isEmpty()) throw PairException.Malformed("memberId required")
+        sendRequest("KICK", buildJsonObject {
+            put("memberId", memberId) })
     }
 
     /**
@@ -1067,6 +1195,11 @@ class PairStore(
         val factory = rtcFactory ?: return
         if (_member.value == null || sig != null ||
             !pairedEnoughLocked()) return
+        // In the lifecycle dialect MEMBER_EPOCH carries transport
+        // capability. relayEpoch:null is the degraded server-ws-only
+        // incarnation; legacy servers that never send the frame keep the
+        // old DC behavior.
+        if (memberEpochSeen && relayEpoch == null) return
         val conn = runCatching { factory() }.getOrNull() ?: return
         pc = conn
         val initiator = role == PairRole.leader || escalated
@@ -1107,6 +1240,22 @@ class PairStore(
                 }
             }
         }
+    }
+
+    /** Approved-follower replacement is a new peer, not a resume of the
+     *  removed one. The server atomically returns the plane to server-ws;
+     *  close the old peer/channel locally so the next paired STATE forms a
+     *  fresh channel instead of reusing a path to the removed member. */
+    private fun resetPeerTransportLocked() {
+        sig?.close(); sig = null; pc = null
+        dcChannel?.let { ch ->
+            ch.onOpen = null; ch.onMessage = null; ch.onClose = null
+            runCatching { ch.close() }
+        }
+        dcChannel = null; dcUp = false; dcEscalated = false
+        dcWatchJob?.cancel(); dcWatchJob = null
+        if (plane != "server-ws") plane = "server-ws"
+        emitPlaneLocked()
     }
 
     /** Re-run signaling after a mid-session dc drop: the pair/session

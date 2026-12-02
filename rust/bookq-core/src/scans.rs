@@ -162,6 +162,7 @@ pub fn sort_file_cmp(a: &str, b: &str) -> Ordering {
 /// classification — the Python side applies its own node assembly
 /// (flatten/cover rules stay in Python so archive/pdf expansion keeps
 /// using the Python cache and extractor paths).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FsDir {
     pub files: Vec<String>,
     pub archives: Vec<String>,
@@ -169,9 +170,28 @@ pub struct FsDir {
     pub subdirs: Vec<(String, FsDir)>,
 }
 
-fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
-    let (mut files, mut archives, mut pdfs, mut dirnames) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+/// One directory level, without descending. `dirs` are the accepted child
+/// directory names in natural sort order; recursive scans still own cycle
+/// elimination through their shared `visited` set.
+#[derive(Clone)]
+pub struct FsDirEntries {
+    pub files: Vec<String>,
+    pub archives: Vec<String>,
+    pub pdfs: Vec<String>,
+    pub dirs: Vec<String>,
+    /// Direct child directories reached through a symlink. Partial refresh
+    /// uses this as a conservative full-scan fallback signal: first-seen
+    /// inode semantics for symlinks depend on siblings outside the patch.
+    pub symlinked_dirs: Vec<String>,
+}
+
+/// Classify one iterdir level exactly like `scan_dir`'s FS half. The
+/// recursive scanner passes its live `visited` set so hardlink/symlink
+/// cycles keep first-seen-in-iterdir semantics; shallow callers use a
+/// throwaway set because they never descend.
+fn scan_dir_level(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDirEntries> {
+    let (mut files, mut archives, mut pdfs, mut dirnames, mut symlinked_dirnames) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for entry in fs::read_dir(base).ok()? {
         let entry = entry.ok()?; // iterdir OSError → Python raises → fallback
         let name_bytes = entry.file_name();
@@ -180,12 +200,16 @@ fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
         }
         let name = utf8_name(&entry)?; // non-UTF-8 → whole-scan fallback
         if is_dir_e(&entry) {
+            let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
             let st = match fs::metadata(entry.path()) {
                 Ok(m) => m,
                 Err(_) => continue, // broken symlink / unreadable entry
             };
             if !visited.insert((st.dev(), st.ino())) {
                 continue;
+            }
+            if is_symlink {
+                symlinked_dirnames.push(name.clone());
             }
             dirnames.push(name);
         } else if is_file_e(&entry) {
@@ -201,15 +225,80 @@ fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
     dirnames.sort_by(|a, b| natural_cmp(a, b));
     archives.sort_by(|a, b| natural_cmp(a, b));
     pdfs.sort_by(|a, b| natural_cmp(a, b));
-    let mut subdirs = Vec::with_capacity(dirnames.len());
-    for d in dirnames {
-        subdirs.push((d.clone(), scan_dir(&base.join(&d), visited)?));
-    }
-    Some(FsDir {
+    Some(FsDirEntries {
         files,
         archives,
         pdfs,
-        subdirs,
+        dirs: dirnames,
+        symlinked_dirs: symlinked_dirnames,
+    })
+}
+
+/// Shallow classified listing for one existing directory. Used by the
+/// partial tree refresh to update one cached parent without walking its
+/// unchanged descendants.
+pub fn scan_dir_entries(base: &Path) -> Option<FsDirEntries> {
+    let mut visited = HashSet::new();
+    // Recursive scans seed the root before descending. A shallow patch must
+    // do the same or a child symlink/hardlink back to this directory would
+    // newly appear even though a full scan suppresses that cycle.
+    if let Ok(st) = fs::metadata(base) {
+        visited.insert((st.dev(), st.ino()));
+    }
+    scan_dir_level(base, &mut visited)
+}
+
+fn scan_dir_report(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<(FsDir, bool)> {
+    let level = scan_dir_level(base, visited)?;
+    let mut has_symlinked_dirs = !level.symlinked_dirs.is_empty();
+    let mut subdirs = Vec::with_capacity(level.dirs.len());
+    for d in &level.dirs {
+        let (child, child_has_symlink) = scan_dir_report(&base.join(d), visited)?;
+        has_symlinked_dirs |= child_has_symlink;
+        subdirs.push((d.clone(), child));
+    }
+    Some((
+        FsDir {
+            files: level.files,
+            archives: level.archives,
+            pdfs: level.pdfs,
+            subdirs,
+        },
+        has_symlinked_dirs,
+    ))
+}
+
+fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
+    scan_dir_report(base, visited).map(|(dir, _)| dir)
+}
+
+pub struct FsScan {
+    pub tree: FsDir,
+    pub has_symlinked_dirs: bool,
+}
+
+/// `scan_fs` plus the metadata a partial refresh needs to decide whether a
+/// standalone subtree scan can reproduce the full scanner's shared-visited
+/// first-seen semantics.
+pub fn scan_fs_report(base: &Path) -> Option<FsScan> {
+    if !base.exists() {
+        return Some(FsScan {
+            tree: FsDir {
+                files: vec![],
+                archives: vec![],
+                pdfs: vec![],
+                subdirs: vec![],
+            },
+            has_symlinked_dirs: false,
+        });
+    }
+    let mut visited = HashSet::new();
+    if let Ok(st) = fs::metadata(base) {
+        visited.insert((st.dev(), st.ino()));
+    }
+    scan_dir_report(base, &mut visited).map(|(tree, has_symlinked_dirs)| FsScan {
+        tree,
+        has_symlinked_dirs,
     })
 }
 
@@ -505,6 +594,28 @@ mod tests {
         assert!(!tree.archives.iter().any(|n| n == "noext"));
         assert!(!tree.pdfs.iter().any(|n| n == "noext"));
         assert!(tree.files.iter().any(|n| n == "pic.png"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_dir_entries_suppresses_parent_symlink_cycle_like_full_scan() {
+        let d = std::env::temp_dir().join(format!("bookq-scans-cycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("a")).unwrap();
+        std::os::unix::fs::symlink(d.join("a"), d.join("a/loop")).unwrap();
+
+        let shallow = scan_dir_entries(&d.join("a")).unwrap();
+        assert!(!shallow.dirs.iter().any(|n| n == "loop"));
+        let full = scan_fs(&d).unwrap();
+        let a = full
+            .subdirs
+            .iter()
+            .find(|(name, _)| name == "a")
+            .map(|(_, child)| child)
+            .unwrap();
+        assert!(!a.subdirs.iter().any(|(name, _)| name == "loop"));
 
         let _ = fs::remove_dir_all(&d);
     }

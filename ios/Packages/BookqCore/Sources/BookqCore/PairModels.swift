@@ -149,12 +149,55 @@ public struct PairPresenceEntry: Equatable {
     public var status: String        // active | suspended | offline | pending
     public var name: String
     public var ready: Bool
+    public var trust: String?        // member | guest (additive wire field)
+    public var features: [String]
 
-    public init(role: PairRole, status: String, name: String, ready: Bool) {
+    public init(role: PairRole, status: String, name: String, ready: Bool,
+                trust: String? = nil, features: [String] = []) {
         self.role = role
         self.status = status
         self.name = name
         self.ready = ready
+        self.trust = trust
+        self.features = features
+    }
+}
+
+/// Authoritative invitation object distributed in CREATE/MATCH/RESUME
+/// ACKs and INVITE rotations. `open` is the only state carrying live
+/// code/grant secrets; every other state must carry explicit nulls.
+public struct PairInvitation: Equatable {
+    public var inviteEpoch: Int
+    public var inviteVersion: Int
+    public var state: String
+    public var code: String?
+    public var expiresInSec: Int
+    public var guestToken: String?
+
+    public init(inviteEpoch: Int, inviteVersion: Int, state: String,
+                code: String?, expiresInSec: Int, guestToken: String?) {
+        self.inviteEpoch = inviteEpoch
+        self.inviteVersion = inviteVersion
+        self.state = state
+        self.code = code
+        self.expiresInSec = expiresInSec
+        self.guestToken = guestToken
+    }
+}
+
+/// One QR/deep-link payload serves both member and guest readers:
+/// members scan or type the embedded six-digit code, while an
+/// unauthenticated browser redeems the additive `gt` bearer first.
+public enum PairInviteLink {
+    public static func payload(origin: String, code: String,
+                               guestToken: String?) -> String {
+        var base = origin
+        while base.hasSuffix("/") { base.removeLast() }
+        base += "/#/join/" + code
+        if let guestToken, !guestToken.isEmpty {
+            return base + "?gt=" + guestToken
+        }
+        return base
     }
 }
 
