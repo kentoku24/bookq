@@ -1109,14 +1109,25 @@ export interface operations {
                         /** @description インデックスされた作品数 */
                         folders: number;
                         /** @description path 指定の局所刷新が使われたか。false は全体再構築または fallback */
-                        partial: boolean;
+                        partial?: boolean;
                         /** @description 刷新後の generation。tree 内容が変わった時だけ増加する */
-                        generation: number;
+                        generation?: number;
                         /** @description 今回の刷新で tree 内容が変わったか */
-                        changed: boolean;
+                        changed?: boolean;
                         /** @description 実際に刷新した library 相対パス */
                         path?: string;
                     };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            409: components["responses"]["Conflict"];
+            /** @description リクエスト body が 64KiB 超過 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };

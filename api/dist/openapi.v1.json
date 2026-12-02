@@ -1863,16 +1863,29 @@
                   },
                   "required": [
                     "status",
-                    "folders",
-                    "generation",
-                    "changed",
-                    "partial"
+                    "folders"
                   ],
                   "type": "object"
                 }
               }
             },
             "description": "再構築完了"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "リクエスト body が 64KiB 超過"
           }
         },
         "summary": "メタデータインデックス同期再構築 / 指定パス刷新",

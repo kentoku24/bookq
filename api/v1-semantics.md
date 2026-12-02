@@ -30,7 +30,8 @@
   定常運転で全ディレクトリ signature walk は行わないため、bookq API 外からの
   変更は必ず scoped/full refresh で報告する。rename/move は旧パスと新パスの
   両方を指定するのが安全である。report されなかった変更は起動時検証または
-  explicit refresh まで残る。
+  explicit refresh まで残る。初回 index 構築中に scoped refresh を受けた場合は
+  **409** を返す。caller は構築完了後に再試行する (server は待機しない)。
 - **`since=<gen>`**: `since == 現在の generation` → **304**。古い世代 →
   **200 + 現在のフルツリー** (`{kind:"tree", nodes, generation}` — 差分ではない)。
   この応答には ETag を付けない。

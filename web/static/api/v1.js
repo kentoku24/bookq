@@ -518,8 +518,9 @@
       /** @type {import('./bookq-api').RefreshIndexResult} */
       var env = /** @type {any} */ (out.body);
       if (env && env.status === "ok" && typeof env.folders === "number"
-        && typeof env.generation === "number" && typeof env.changed === "boolean"
-        && typeof env.partial === "boolean") {
+        && (env.generation === undefined || typeof env.generation === "number")
+        && (env.changed === undefined || typeof env.changed === "boolean")
+        && (env.partial === undefined || typeof env.partial === "boolean")) {
         return env;
       }
       return throwApiError(url, out);

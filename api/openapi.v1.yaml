@@ -457,7 +457,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, folders, generation, changed, partial]
+                required: [status, folders]
                 properties:
                   status: {type: string, enum: [ok]}
                   folders: {type: integer, description: インデックスされた作品数}
@@ -469,6 +469,13 @@ paths:
                 default:
                   summary: 正常系
                   value: {status: ok, folders: 3, generation: 4, changed: true, partial: false}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413":
+          description: リクエスト body が 64KiB 超過
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
 
   /api/v1/thumb-sprite:
     get:

@@ -66,18 +66,22 @@ final class LibraryStore: ObservableObject {
             } else {
                 result = try await api.tree()
             }
+            var treeChanged = false
             switch result {
             case .nodes(_, let tree, let gen, let etag):
                 self.tree = tree
                 self.generation = gen      // v1 envelope carries it — no ETag parse
                 self.etag = etag
                 loadedOnce = true
+                treeChanged = true
             case .notModified:
                 break
             }
             republishTopLevel()
             Task { await visibility?.refresh() }
-            saveSnapshot()
+            if treeChanged {
+                saveSnapshot()
+            }
         } catch {
             self.error = error.localizedDescription
         }
