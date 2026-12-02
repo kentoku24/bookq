@@ -470,8 +470,28 @@
     // AFTER the user already opened another work must not clobber the
     // new view URL with the stale invite hash.
     var navGen = window.urlRestoreGen;
+    // Member path (#676): the composite QR always carries the plain 6-digit
+    // code beside the bearer grant. An authenticated member joins by that
+    // code directly — the redeem endpoint intentionally short-circuits
+    // authenticated callers without validating the grant, so relying on its
+    // result would strand members on a dead/expired grant instead of using
+    // the universal manual-code fallback.
+    var cm = guestHash.match(/^#\/join\/(\d{6})\?gt=/);
+    if (!BookqGuest.isGuest() && cm && typeof pc.join === 'function') {
+      try {
+        var cr = pc.join(cm[1]);
+        if (cr && typeof cr.catch === 'function') cr.catch(function () {});
+        if (window.PairUI && typeof window.PairUI.open === 'function') {
+          window.PairUI.open();
+        }
+      } catch (e) {}
+      return true;
+    }
     BookqGuest.redeem(gtoken).then(function (res) {
       if (!res.ok) {
+        // A guest link has no code fallback — guests are forbidden from
+        // JOIN{code} because the short manual code must not become a bearer
+        // capability independent of the pair invite.
         if (typeof window.showErrorToast === 'function') {
           window.showErrorToast('ゲストリンクが無効か期限切れです');
         }
