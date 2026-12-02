@@ -234,6 +234,44 @@ def eval_auth_gate(r: HttpResult) -> CheckOutcome:
     return CheckOutcome(False, f"HTTP {r.status} (expected 401)", classify_status(r.status, r.body))
 
 
+def _compact_cert_fp(value: str) -> str:
+    return value.replace(":", "").strip().upper()
+
+
+def eval_assetlinks(r: HttpResult) -> CheckOutcome:
+    """Android Digital Asset Links must publicly authorize the release app.
+
+    The exact fingerprint is operator config, so the monitor compares it only
+    when BOOKQ_MONITOR_ANDROID_SHA256_CERT is provided; otherwise it still
+    verifies the public shape/package so a 404/malformed endpoint cannot
+    silently strand Android login (#701).
+    """
+    pre = _unreachable_or_status(r)
+    if pre:
+        return pre
+    data = _json_body(r)
+    if not isinstance(data, list):
+        return CheckOutcome(False, "assetlinks payload is not a list", "contract_break")
+    package = os.environ.get("BOOKQ_MONITOR_ANDROID_PACKAGE", "dev.bookq.reader")
+    expected_fp = _compact_cert_fp(os.environ.get("BOOKQ_MONITOR_ANDROID_SHA256_CERT", ""))
+    for stmt in data:
+        if not isinstance(stmt, dict):
+            continue
+        target = stmt.get("target") or {}
+        if target.get("namespace") != "android_app" or target.get("package_name") != package:
+            continue
+        if "delegate_permission/common.handle_all_urls" not in (stmt.get("relation") or []):
+            return CheckOutcome(False, "handle_all_urls relation missing", "contract_break")
+        fps = target.get("sha256_cert_fingerprints")
+        if not isinstance(fps, list) or not fps:
+            return CheckOutcome(False, "release fingerprint list missing", "contract_break")
+        compact = {_compact_cert_fp(str(fp)) for fp in fps}
+        if expected_fp and expected_fp not in compact:
+            return CheckOutcome(False, "expected release fingerprint missing", "contract_break")
+        return CheckOutcome(True, "ok")
+    return CheckOutcome(False, f"statement for {package} missing", "contract_break")
+
+
 def eval_static_sw(r: HttpResult) -> CheckOutcome:
     pre = _unreachable_or_status(r)
     if pre:
@@ -257,6 +295,7 @@ CHECKS = [
     Check("v1_version_gate", "/api/v1/version", eval_version_gate),
     Check("root", "/", eval_root),
     Check("auth_login", "/auth/login", eval_auth_login),
+    Check("android_assetlinks", "/.well-known/assetlinks.json", eval_assetlinks),
     Check("tree_gate", "/api/v1/tree", eval_auth_gate),
     Check("static_sw", "/static/sw.js", eval_static_sw),
     Check("static_app", "/static/app.js", eval_static_app),

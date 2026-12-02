@@ -209,6 +209,63 @@ viewer は**ホストにポートを公開していない**。既定では `tail
 - Cloudflare 無料プランの TOS §2.8 は画像主体コンテンツの proxy 配信を制限する条項がある。個人利用なら実害はほぼない想定だが、転送量で問題化した場合の fallback は VPS リレー等の別方式。
 - token を消したい場合は `.env` から `CLOUDFLARE_TUNNEL_TOKEN` を削除して `./prd.sh up` — profile が外れて cloudflared は作られない（既存コンテナは `up` で `--remove-orphans` していないと残ることがあるので `docker rm -f bookq-prd-cloudflared` で掃除）。
 
+### Android HTTPS App Links（#701）
+
+Android の本番ログインは custom scheme ではなく HTTPS App Links / Digital Asset
+Links を使う。サーバーは `/.well-known/assetlinks.json` を公開し、Android は
+`GET /auth/native-config` で capability と canonical callback URL を確認してから
+Auth Tab を開く。assetlinks が未設定・全件不正なら endpoint は 404、
+`native-config` は `https_redirect=false`、login は tx cookie を書く前に 503 で
+fail-closed する。
+
+設定:
+
+```dotenv
+# release package dev.bookq.reader の SHA-256 署名 fingerprint
+ANDROID_APP_LINKS_SHA256_CERTS=51:44:57:32:...
+# debug package dev.bookq.reader.debug を検証したい場合だけ
+ANDROID_APP_LINKS_DEBUG_SHA256_CERTS=51:44:57:32:...
+```
+
+- fingerprint は APK 単位なら `apksigner verify --print-certs app.apk`、keystore
+  単位なら `keytool -list -v -keystore <keystore>` で確認する。コロン区切り大文字が
+  正規形。複数 fingerprint はカンマ区切り。
+- Cloudflare 側で `/.well-known/assetlinks.json` に cache/bot ルールを足す場合は
+  bypass / 短 TTL に留める。サーバーは `max-age=300, must-revalidate` を返す。
+- デプロイ順序は **server + assetlinks を先、Android アプリを後**。更新済み Android は
+  `/auth/native-config` が無い旧サーバーではブラウザを開かずログインできない
+  （旧サーバーは Chrome の cross-site navigation を #560 通り 403 にするため、
+  silent fallback は安全に作れない）。server をこの変更より前へ rollback すると
+  更新済み Android のログインも失敗する。
+- deploy 後は次を公開経路で確認する:
+
+  ```bash
+  curl -fsS "$BASE_URL/.well-known/assetlinks.json"
+  curl -fsS "$BASE_URL/auth/native-config"
+  ```
+
+  `native-config` の `callback_url` は `BASE_URL` 由来の canonical HTTPS URL で
+  `/auth/native-callback` で終わること。prod-monitor では repo variable
+  `BOOKQ_MONITOR_ANDROID_SHA256_CERT` に release fingerprint を入れると shape に
+  加えて完全一致も監視する。
+
+#### 署名鍵の運用上の注意
+
+現在の sideloaded production APK は machine-local Android debug key で署名されている
+ため、assetlinks にその fingerprint を置く構成は**個人利用向けの移行措置**である。
+debug keystore は well-known password・開発マシン上の平時利用鍵なので、長期的な
+production trust anchor にしてはいけない。minSdk 35 の install base は APK Signature
+Scheme v3.1 の key rotation を利用できるため、専用 release key を強い custody で作成し、
+`apksigner rotate` の lineage を CP08-J1 で data-preserving update 実機確認したうえで、
+移行期間だけ旧/新 fingerprint を併記し、最後に旧 fingerprint を外す。鍵移行までは
+debug keystore の複製を CI・backup・共有 volume に置かないこと。
+
+iOS はまだ legacy `bookq://auth` custom scheme を使うため、server は
+`redirect_mode` なしの native flow を残す。legacy は ownership を証明できない
+残余リスクなので、iOS Universal Links / AASA 対応後は
+`BOOKQ_LEGACY_NATIVE_AUTH=off` で停止する。同変数は `0/false/off/no` で無効、
+未設定を含むそれ以外では移行互換のため有効。
+
 ### 一般公開（Tailscale Funnel, #353）— 非推奨（帯域上限で画像配信不可）
 
 `TS_FUNNEL=1` を `.env` に設定すると、sidecar が `tailscale serve` ではなく `tailscale funnel` を張る。これにより **`https://bookq.<tailnet>.ts.net` が tailnet 外の public internet からも到達できる**（funnel は public :443 をノードへ中継し、TLS は従来どおり sidecar 内で終端。tailnet 内アクセスも継続）。**ただし公式に変更不可の帯域上限があり、実測 ~数十KB/s/接続のため画像ビューア用途では実用上使い物にならない** — 公開には Cloudflare Tunnel を使うこと。本節は経路の記録として残す。
@@ -309,7 +366,7 @@ docker rm -f <迷子のコンテナ名>
 
 `.github/workflows/prod-monitor.yml` が **10 分毎**（cron `*/10 * * * *`、手動は `gh workflow run prod-monitor.yml`）に公開ドメイン（repo variable `BOOKQ_MONITOR_BASE_URL` で設定）の無認証エンドポイントをプローブする。デプロイ時の `verify_url` は「デプロイの瞬間」しか見ないのに対し、こちらは継続監視。コストは public repo の Actions 無料枠のみで、解析用 opencode は障害時だけ走る。
 
-プローブ本体は `scripts/prod_monitor.py`（stdlib + `gh` CLI のみ）。7 つの check（#407 で v1 のみに整理 — v0 は viewer 停止と同時廃止のため監視対象外）:
+プローブ本体は `scripts/prod_monitor.py`（stdlib + `gh` CLI のみ）。8 つの check（#407 で v1 のみに整理 — v0 は viewer 停止と同時廃止のため監視対象外）:
 
 | check | path | 意味 |
 |---|---|---|
@@ -317,6 +374,7 @@ docker rm -f <迷子のコンテナ名>
 | `v1_version_gate` | `/api/v1/version` | 認証ゲートが 401 を返すこと（200 = バージョン情報漏洩で最重要。#359 の回帰監視を兼ねる。sha 記録は v1 が認証必須のため廃止） |
 | `root` | `/` | ログインページ shell の配信 |
 | `auth_login` | `/auth/login` | OAuth 開始リダイレクト（302 → accounts.google.com） |
+| `android_assetlinks` | `/.well-known/assetlinks.json` | Android App Links 用 statement が公開されていること。repo variable `BOOKQ_MONITOR_ANDROID_SHA256_CERT` を設定すると release fingerprint 完全一致も検査（`BOOKQ_MONITOR_ANDROID_PACKAGE` で package override 可） |
 | `tree_gate` | `/api/v1/tree` | 認証ゲートが 401 を返すこと（200 = 認証バイパスで最重要） |
 | `static_sw` / `static_app` | `/static/sw.js`, `/static/app.js` | SW・メインバンドルの配信健全性 |
 

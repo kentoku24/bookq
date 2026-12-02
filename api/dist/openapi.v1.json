@@ -1211,7 +1211,7 @@
     },
     "/api/v1/auth/token": {
       "post": {
-        "description": "ネイティブクライアント向け（RFC 8252）。`/auth/login?client=native`\nが custom scheme (`bookq://auth?code=…`) にリダイレクトし、\nその `code` + PKCE `code_verifier` をここで交換する。\n",
+        "description": "ネイティブクライアント向け（RFC 8252）。`/auth/login?client=native`\nは Android では `redirect_mode=https` により canonical HTTPS\n`/auth/native-callback#code=…`（fragment）、legacy/iOS では custom scheme\n(`bookq://auth?code=…`) にリダイレクトする。その `code` + PKCE\n`code_verifier` をここで交換する。\n",
         "operationId": "exchangeToken",
         "requestBody": {
           "content": {
