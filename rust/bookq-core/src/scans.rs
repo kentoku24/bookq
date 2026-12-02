@@ -179,6 +179,10 @@ pub struct FsDirEntries {
     pub archives: Vec<String>,
     pub pdfs: Vec<String>,
     pub dirs: Vec<String>,
+    /// Direct child directories reached through a symlink. Partial refresh
+    /// uses this as a conservative full-scan fallback signal: first-seen
+    /// inode semantics for symlinks depend on siblings outside the patch.
+    pub symlinked_dirs: Vec<String>,
 }
 
 /// Classify one iterdir level exactly like `scan_dir`'s FS half. The
@@ -186,8 +190,8 @@ pub struct FsDirEntries {
 /// cycles keep first-seen-in-iterdir semantics; shallow callers use a
 /// throwaway set because they never descend.
 fn scan_dir_level(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDirEntries> {
-    let (mut files, mut archives, mut pdfs, mut dirnames) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut files, mut archives, mut pdfs, mut dirnames, mut symlinked_dirnames) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for entry in fs::read_dir(base).ok()? {
         let entry = entry.ok()?; // iterdir OSError → Python raises → fallback
         let name_bytes = entry.file_name();
@@ -196,12 +200,16 @@ fn scan_dir_level(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDi
         }
         let name = utf8_name(&entry)?; // non-UTF-8 → whole-scan fallback
         if is_dir_e(&entry) {
+            let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
             let st = match fs::metadata(entry.path()) {
                 Ok(m) => m,
                 Err(_) => continue, // broken symlink / unreadable entry
             };
             if !visited.insert((st.dev(), st.ino())) {
                 continue;
+            }
+            if is_symlink {
+                symlinked_dirnames.push(name.clone());
             }
             dirnames.push(name);
         } else if is_file_e(&entry) {
@@ -222,6 +230,7 @@ fn scan_dir_level(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDi
         archives,
         pdfs,
         dirs: dirnames,
+        symlinked_dirs: symlinked_dirnames,
     })
 }
 
@@ -239,17 +248,60 @@ pub fn scan_dir_entries(base: &Path) -> Option<FsDirEntries> {
     scan_dir_level(base, &mut visited)
 }
 
-fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
+fn scan_dir_report(
+    base: &Path,
+    visited: &mut HashSet<(u64, u64)>,
+) -> Option<(FsDir, bool)> {
     let level = scan_dir_level(base, visited)?;
+    let mut has_symlinked_dirs = !level.symlinked_dirs.is_empty();
     let mut subdirs = Vec::with_capacity(level.dirs.len());
     for d in &level.dirs {
-        subdirs.push((d.clone(), scan_dir(&base.join(d), visited)?));
+        let (child, child_has_symlink) = scan_dir_report(&base.join(d), visited)?;
+        has_symlinked_dirs |= child_has_symlink;
+        subdirs.push((d.clone(), child));
     }
-    Some(FsDir {
-        files: level.files,
-        archives: level.archives,
-        pdfs: level.pdfs,
-        subdirs,
+    Some((
+        FsDir {
+            files: level.files,
+            archives: level.archives,
+            pdfs: level.pdfs,
+            subdirs,
+        },
+        has_symlinked_dirs,
+    ))
+}
+
+fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
+    scan_dir_report(base, visited).map(|(dir, _)| dir)
+}
+
+pub struct FsScan {
+    pub tree: FsDir,
+    pub has_symlinked_dirs: bool,
+}
+
+/// `scan_fs` plus the metadata a partial refresh needs to decide whether a
+/// standalone subtree scan can reproduce the full scanner's shared-visited
+/// first-seen semantics.
+pub fn scan_fs_report(base: &Path) -> Option<FsScan> {
+    if !base.exists() {
+        return Some(FsScan {
+            tree: FsDir {
+                files: vec![],
+                archives: vec![],
+                pdfs: vec![],
+                subdirs: vec![],
+            },
+            has_symlinked_dirs: false,
+        });
+    }
+    let mut visited = HashSet::new();
+    if let Ok(st) = fs::metadata(base) {
+        visited.insert((st.dev(), st.ino()));
+    }
+    scan_dir_report(base, &mut visited).map(|(tree, has_symlinked_dirs)| FsScan {
+        tree,
+        has_symlinked_dirs,
     })
 }
 

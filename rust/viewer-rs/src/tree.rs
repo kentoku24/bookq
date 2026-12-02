@@ -157,6 +157,32 @@ pub fn nodes_equal(a: &[Node], b: &[Node]) -> bool {
     })
 }
 
+
+fn facet_set_eq(a: &FacetSet, b: &FacetSet) -> bool {
+    arc_vec_eq(&a.artists, &b.artists) && arc_vec_eq(&a.tags, &b.tags)
+}
+
+pub fn facets_equal(a: &FacetMap, b: &FacetMap) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(path, fa)| {
+            b.get(&**path)
+                .is_some_and(|fb| facet_set_eq(fa, fb))
+        })
+}
+
+/// Equality for everything the tree response derives from the cache. The
+/// nodes carry per-work metadata, but flattened intermediate directories can
+/// contribute only through the side facet map; comparing nodes alone would
+/// miss that user-visible filter change.
+pub fn cache_content_equal(
+    a_nodes: &[Node],
+    a_facets: &FacetMap,
+    b_nodes: &[Node],
+    b_facets: &FacetMap,
+) -> bool {
+    nodes_equal(a_nodes, b_nodes) && facets_equal(a_facets, b_facets)
+}
+
 // ── construction (scan_fs → nodes) ───────────────────────────────────────────
 
 fn image_node(name: &str, interner: &mut Interner) -> Node {
@@ -386,6 +412,54 @@ pub fn invalidate_archive_listing(path: &Path) {
     }
 }
 
+fn invalidate_rar_family_listings(path: &Path) {
+    bookq_core::invalidate_open_rar_archives_in_dir(path);
+    let Some(parent) = path.parent() else { return };
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
+        let in_family = |key: &ArchiveListKey| {
+            let p = Path::new(&key.0);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            matches!(ext.as_deref(), Some("rar" | "cbr"))
+                && p.parent().map(|x| x.to_string_lossy().as_ref() == parent).unwrap_or(false)
+        };
+        let keys: Vec<_> = memo.map.keys().filter(|k| in_family(k)).cloned().collect();
+        for k in keys {
+            if let Some(entries) = memo.map.remove(&k) {
+                memo.bytes = memo.bytes.saturating_sub(archive_entries_cost(&entries));
+            }
+        }
+        memo.lru.retain(|k| !in_family(k));
+    }
+}
+
+fn possible_rar_volume(path: &Path) -> bool {
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if ext == "rar" || ext == "cbr" {
+        return true;
+    }
+    // Old-style multipart companions are `.r00`, `.r01`, ... (and the
+    // equivalent cbr-family names). They are not tree entries themselves,
+    // but adding one can complete the first volume's listing.
+    let bytes = ext.as_bytes();
+    bytes.len() >= 2
+        && matches!(bytes[0], b'r' | b'c')
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
 /// `_scan_archive_node` — virtual folder for ZIP/CBZ/RAR/EPUB.
 fn archive_node(path: &Path, aname: &str, interner: &mut Interner) -> Node {
     let inner = cached_archive_entries(path);
@@ -480,20 +554,19 @@ fn find_fs_dir_mut<'a>(dir: &'a mut FsDir, rel: &str) -> Option<&'a mut FsDir> {
     find_fs_dir_mut(child, rest)
 }
 
-fn symlink_targets_ancestor(child: &Path, parent: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(child) else {
-        return false;
-    };
-    if !meta.file_type().is_symlink() {
-        return false;
+pub fn invalidate_media_tree(dir: &FsDir, path: &Path) {
+    for name in dir.archives.iter().chain(dir.pdfs.iter()) {
+        invalidate_media_memos(&path.join(name));
     }
-    let (Ok(target), Ok(parent_real)) = (child.canonicalize(), parent.canonicalize()) else {
-        return false;
-    };
-    parent_real == target || parent_real.starts_with(target)
+    for (name, child) in &dir.subdirs {
+        invalidate_media_tree(child, &path.join(name));
+    }
 }
 
 fn invalidate_media_memos(path: &Path) {
+    if possible_rar_volume(path) {
+        invalidate_rar_family_listings(path);
+    }
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -523,6 +596,10 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
         let Some(fs) = bookq_core::scan_fs(base) else {
             return false;
         };
+        // An explicit whole-tree scoped refresh is authoritative for the
+        // media it is about to reassemble. Stat-keyed memos otherwise cannot
+        // notice byte replacements that preserved both mtime and size.
+        invalidate_media_tree(&fs, base);
         *root = fs;
         invalidate_metadata_prefix("");
         return true;
@@ -543,14 +620,23 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
         base.join(parent_rel)
     };
     if !parent_abs.is_dir() {
-        // The parent itself disappeared. The recursive parent refresh above
-        // has already removed it from the cached skeleton when possible;
-        // there is no remaining target to patch.
-        return true;
+        // The cached parent may still exist even though the directory is
+        // gone (cross-parent move/delete). Refreshing the parent path itself
+        // re-reads its parent level and removes the stale cached subtree;
+        // the original child target then has nothing left to patch.
+        return !parent_rel.is_empty() && refresh_fs_path(root, base, parent_rel);
     }
     let Some(level) = bookq_core::scan_dir_entries(&parent_abs) else {
         return false;
     };
+    if !level.symlinked_dirs.is_empty() {
+        // First-seen inode selection for symlinked directories depends on
+        // siblings and ancestors outside this shallow patch. Even when this
+        // level alone looks deterministic, descending into one scanned child
+        // with a fresh visited set can revive a duplicate a full scan would
+        // suppress. Correctness beats locality here: use the full fallback.
+        return false;
+    }
     let Some(parent) = find_fs_dir_mut(root, parent_rel) else {
         return false;
     };
@@ -566,22 +652,24 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
         if !child_path.is_dir() {
             continue; // disappeared in the scan race window
         }
-        if symlink_targets_ancestor(&child_path, &parent_abs) {
-            // Full scans carry the complete ancestor inode chain in their
-            // visited set and suppress this entry. A shallow patch cannot
-            // prove the same classification locally, so correctness requires
-            // the caller's full-scan fallback.
-            return false;
-        }
         let child = if name == leaf {
-            bookq_core::scan_fs(&child_path)
+            let scan = bookq_core::scan_fs_report(&child_path);
+            match scan {
+                Some(scan) if !scan.has_symlinked_dirs => Some(scan.tree),
+                _ => return false,
+            }
         } else if let Some(cached) = old.remove(&name) {
             Some(cached)
         } else {
             // A newly materialized sibling must be scanned once; reusing
             // nothing is still bounded to that sibling subtree, not the
-            // whole library.
-            bookq_core::scan_fs(&child_path)
+            // whole library. A symlink inside it has the same non-local
+            // first-seen problem, so fall back instead of guessing.
+            let scan = bookq_core::scan_fs_report(&child_path);
+            match scan {
+                Some(scan) if !scan.has_symlinked_dirs => Some(scan.tree),
+                _ => return false,
+            }
         };
         let Some(child) = child else { return false };
         subdirs.push((name, child));
@@ -593,6 +681,11 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
     // the explicit refresh contract must not be defeated by either memo.
     let target_abs = base.join(rel);
     invalidate_media_memos(&target_abs);
+    if target_abs.is_dir() {
+        if let Some(target_fs) = find_fs_dir(root, rel) {
+            invalidate_media_tree(target_fs, &target_abs);
+        }
+    }
     let metadata_scope = if leaf == "metadata.toml" { parent_rel } else { rel };
     invalidate_metadata_prefix(metadata_scope);
     true
@@ -1595,6 +1688,66 @@ mod tests {
         let (mut fs, _before) = scan_tree_with_fs(&d, &mut interner).unwrap();
         touch(&d, "a/new.png");
         assert!(!refresh_fs_path(&mut fs, &d, "a/new.png"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn partial_refresh_cross_parent_move_removes_old_subtree() {
+        let d = tmpdir("partial-cross-move");
+        touch(&d, "series/vol1/001.png");
+        touch(&d, "archive/other/001.png");
+        let mut interner = Interner::default();
+        let (mut fs, _before) = scan_tree_with_fs(&d, &mut interner).unwrap();
+        fs::rename(d.join("series/vol1"), d.join("archive/vol1")).unwrap();
+        assert!(refresh_fs_path(&mut fs, &d, "series/vol1/001.png"));
+        assert!(refresh_fs_path(&mut fs, &d, "archive/vol1/001.png"));
+        let mut partial_interner = Interner::default();
+        let partial = assemble_tree(&fs, &d, &mut partial_interner);
+        let mut full_interner = Interner::default();
+        let (_full_fs, full) = scan_tree_with_fs(&d, &mut full_interner).unwrap();
+        assert!(nodes_equal(&partial, &full), "partial != full for cross-parent move");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn partial_refresh_falls_back_when_level_contains_symlinked_dir() {
+        let d = tmpdir("partial-sibling-symlink");
+        touch(&d, "a/work/001.png");
+        touch(&d, "b/001.png");
+        std::os::unix::fs::symlink(d.join("b"), d.join("a/work/link")).unwrap();
+        let mut interner = Interner::default();
+        let (mut fs, _before) = scan_tree_with_fs(&d, &mut interner).unwrap();
+        touch(&d, "a/work/new.png");
+        assert!(!refresh_fs_path(&mut fs, &d, "a/work/new.png"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rar_volume_refresh_invalidates_family_listings_in_same_dir() {
+        let d = std::fs::canonicalize(tmpdir("rar-family-invalidate")).unwrap();
+        let first = d.join("book.part01.rar");
+        let zip = d.join("other.zip");
+        let first_key = (first.to_string_lossy().into_owned(), 1, 1);
+        let zip_key = (zip.to_string_lossy().into_owned(), 1, 1);
+        {
+            let mut memo = ARCHIVE_LIST_MEMO.lock().unwrap();
+            for key in [first_key.clone(), zip_key.clone()] {
+                let entries: ArchiveEntries = Arc::new(vec![Arc::from("a.png")]);
+                memo.bytes += archive_entries_cost(&entries);
+                memo.map.insert(key.clone(), entries);
+                memo.lru.push_back(key);
+            }
+        }
+
+        invalidate_media_memos(&d.join("book.part02.rar"));
+        invalidate_media_memos(&d.join("book.r00"));
+
+        let memo = ARCHIVE_LIST_MEMO.lock().unwrap();
+        assert!(!memo.map.contains_key(&first_key));
+        assert!(memo.map.contains_key(&zip_key));
+        drop(memo);
+        invalidate_archive_listing(&zip);
         let _ = fs::remove_dir_all(&d);
     }
 

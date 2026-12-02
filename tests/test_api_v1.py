@@ -184,6 +184,45 @@ def test_index_refresh_archive_replacement_same_stat(server, library_tree):
 
 
 
+
+def test_index_refresh_directory_and_full_invalidate_archive_same_stat(server, library_tree):
+    folder = library_tree / "scopedir"
+    folder.mkdir()
+    target = folder / "replace-dir-test.cbz"
+    st = 1700000000_000000000
+
+    def write_zip(member):
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(member, "x")
+        os.utime(target, ns=(st, st))
+
+    def read_child():
+        _, tree, _ = _get(server, "/api/v1/tree")
+        folder_node = next(n for n in tree["nodes"] if n["name"] == "scopedir")
+        node = next(n for n in folder_node["children"] if n["name"] == target.name)
+        return [c["name"] for c in node["children"]]
+
+    write_zip("a.png")
+    try:
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": "scopedir"})
+        assert status == 200 and body["changed"] is True
+        assert read_child() == ["a.png"]
+
+        write_zip("b.png")
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": "scopedir"})
+        assert status == 200 and body["changed"] is True
+        assert read_child() == ["b.png"]
+
+        write_zip("c.png")
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={})
+        assert status == 200 and body["changed"] is True
+        assert read_child() == ["c.png"]
+    finally:
+        target.unlink(missing_ok=True)
+        folder.rmdir()
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": "scopedir"})
+
+
 def test_index_refresh_pdf_replacement_same_stat(server, library_tree):
     target = library_tree / "replace-test.pdf"
     st = 1700000000_000000000
@@ -212,6 +251,61 @@ def test_index_refresh_pdf_replacement_same_stat(server, library_tree):
     finally:
         target.unlink(missing_ok=True)
         _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+
+
+
+def test_index_refresh_flattened_metadata_facets_advance_generation(server, library_tree):
+    meta = library_tree / "chain" / "only" / "metadata.toml"
+    st = 1700000000_000000000
+
+    def write_meta(tag):
+        meta.write_text(
+            "[source]\n"
+            'name = "generic"\n'
+            "\n"
+            "[comic]\n"
+            'title_jp = "facet test"\n'
+            "\n"
+            "[tags]\n"
+            f'artist = ["{tag}"]\n'
+        )
+        os.utime(meta, ns=(st, st))
+
+    def chain_node():
+        _, tree, _ = _get(server, "/api/v1/tree")
+        return tree, next(n for n in tree["nodes"] if n["name"] == "chain")
+
+    write_meta("aaaaa")
+    try:
+        _, before, _ = _get(server, "/api/v1/tree")
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "chain/only/metadata.toml"},
+        )
+        assert status == 200 and body["generation"] > before["generation"]
+        tree, node = chain_node()
+        assert "aaaaa" in node["subtree_facets"]["artists"]
+        first_generation = tree["generation"]
+
+        # Same length and mtime: even though the flattened intermediate
+        # metadata does not alter any Node field, its aggregated facet is part
+        # of the serialized tree contract and must advance the generation.
+        write_meta("bbbbb")
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "chain/only/metadata.toml"},
+        )
+        assert status == 200 and body["generation"] > first_generation
+        _, node = chain_node()
+        assert "bbbbb" in node["subtree_facets"]["artists"]
+        assert "aaaaa" not in node["subtree_facets"]["artists"]
+    finally:
+        meta.unlink(missing_ok=True)
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": "chain/only/metadata.toml"})
 
 
 def test_index_refresh_rejects_unknown_fields(server):

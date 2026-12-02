@@ -568,12 +568,18 @@ pub(crate) async fn delete_file(st: &AppState, path: &str) -> Response {
     let path_owned = path.to_string();
     let out = tokio::task::spawn_blocking(move || {
         let rp = serve::realpath(&cand).map_err(|_| StatusCode::NOT_FOUND)?;
-        if rp == library {
+        let library_real = serve::realpath(&library).unwrap_or_else(|_| library.clone());
+        if rp == library_real {
             return Err(StatusCode::BAD_REQUEST);
         }
-        if let Ok(rel) = rp.strip_prefix(&library) {
-            if rel.components().next().and_then(|c| c.as_os_str().to_str()) == Some(UPLOAD_DIR_NAME)
-            {
+        let canonical_rel = rp.strip_prefix(&library_real).ok().map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        });
+        if let Some(rel) = canonical_rel.as_deref() {
+            if rel.split('/').next() == Some(UPLOAD_DIR_NAME) {
                 return Err(StatusCode::BAD_REQUEST);
             }
         }
@@ -585,15 +591,21 @@ pub(crate) async fn delete_file(st: &AppState, path: &str) -> Response {
             std::fs::remove_file(&rp)
         };
         match res {
-            Ok(()) => Ok(kind),
+            Ok(()) => Ok((kind, canonical_rel)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
             Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         }
     })
     .await;
     match out {
-        Ok(Ok(kind)) => {
+        Ok(Ok((kind, canonical_rel))) => {
             let _ = folders::refresh_path(&st.index, &st.library, &path_owned).await;
+            // Deleting through a symlink deletes the resolved target, not the
+            // link itself. Both the requested link level and the target's real
+            // parent level can therefore change.
+            if let Some(real_rel) = canonical_rel.filter(|p| p != &path_owned) {
+                let _ = folders::refresh_path(&st.index, &st.library, &real_rel).await;
+            }
             json(
                 StatusCode::OK,
                 serde_json::json!({"deleted": path_owned, "kind": kind}),

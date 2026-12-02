@@ -305,6 +305,43 @@ def test_delete_symlink_escape_forbidden(lib_server, lib_root, tmp_path):
     assert (outside / "secret.cbz").exists()
 
 
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlink support")
+def test_delete_through_archive_symlink_refreshes_real_parent(lib_server, lib_root):
+    real = lib_root / "series" / "linked-real.cbz"
+    real.write_bytes(_zip_bytes("real.png"))
+    alias = lib_root / "series" / "linked-alias.cbz"
+    alias.symlink_to(real.name)
+
+    def refresh(path=""):
+        body = {"path": path} if path else {}
+        r = httpx.post(f"{lib_server}/api/v1/index/refresh", json=body)
+        assert r.status_code == 200, r.text
+
+    def archive_names():
+        r = httpx.get(f"{lib_server}/api/v1/tree")
+        assert r.status_code == 200
+        series = next(n for n in r.json()["nodes"] if n["name"] == "series")
+        return {n["name"] for n in series["children"]}
+
+    try:
+        refresh("series")
+        assert {"linked-real.cbz", "linked-alias.cbz"} <= archive_names()
+        r = httpx.delete(
+            f"{lib_server}/api/v1/library/files",
+            params={"path": "series/linked-alias.cbz"},
+        )
+        assert r.status_code == 200, r.text
+        assert not real.exists()
+        names = archive_names()
+        assert "linked-real.cbz" not in names
+        assert "linked-alias.cbz" not in names
+    finally:
+        alias.unlink(missing_ok=True)
+        real.unlink(missing_ok=True)
+        refresh("series")
+
+
 def test_delete_requires_admin_but_upload_stays_open(lib_server, lib_state, lib_root):
     """#633: DELETE /api/v1/library/files is admin-only; member upload is unaffected."""
     users_cli(lib_state, "add", TEST_EMAIL, "--role", "member")

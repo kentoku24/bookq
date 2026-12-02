@@ -228,7 +228,7 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
         // archive-content changes stay honest after a full rebuild too.
         let changed = c
             .as_ref()
-            .is_some_and(|old| !tree::nodes_equal(&old.tree, &data.tree));
+            .is_some_and(|old| !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets));
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         data.signature = sig;
         snapshot_save(&data);
@@ -345,7 +345,7 @@ pub struct RebuildResult {
 async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
     let mut data = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
-        move || build_cache(&d)
+        move || build_cache_authoritative(&d)
     })
     .await
     .ok()
@@ -355,7 +355,7 @@ async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<Reb
         let mut c = st.cache.lock().await;
         let changed = c
             .as_ref()
-            .is_some_and(|old| !tree::nodes_equal(&old.tree, &data.tree));
+            .is_some_and(|old| !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets));
         let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(data.generation);
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         let result = RebuildResult {
@@ -418,7 +418,7 @@ pub async fn refresh_path(
             partial: false,
         });
     };
-    let changed = !tree::nodes_equal(&cur.tree, &data.tree);
+    let changed = !tree::cache_content_equal(&cur.tree, &cur.facets, &data.tree, &data.facets);
     let folders = data.comics.len();
     {
         let mut c = st.cache.lock().await;
@@ -482,7 +482,7 @@ fn build_cache_from_fs(library: &Path, fs: FsDir, signature: Option<String>) -> 
 }
 
 /// `_scan_and_rebuild` — full tree + metadata + attaches in one walk.
-fn build_cache(library: &Path) -> Option<CacheData> {
+fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheData> {
     // The signature walk is independent of the scan/metadata walk — run it
     // on its own thread so the two full-tree traversals overlap instead of
     // serialising back to back (each is a complete stat-walk of the volume).
@@ -491,9 +491,26 @@ fn build_cache(library: &Path) -> Option<CacheData> {
         std::thread::spawn(move || bookq_core::tree_signature(&d))
     };
     let mut interner = tree::Interner::default();
-    let (fs, t) = tree::scan_tree_with_fs(library, &mut interner)?;
+    let fs = bookq_core::scan_fs(library)?;
+    if authoritative_media {
+        // Explicit full refreshes are authoritative. The scan already knows
+        // every media path, so drop their memos before assembly without any
+        // additional directory walk; unchanged files are reopened once while
+        // same-stat replacements cannot survive behind a stat-only key.
+        tree::invalidate_media_tree(&fs, library);
+        tree::invalidate_metadata_prefix("");
+    }
+    let t = tree::assemble_tree(&fs, library, &mut interner);
     let signature = signature_walk.join().ok().flatten();
     Some(finish_cache(library, fs, t, &mut interner, signature))
+}
+
+fn build_cache(library: &Path) -> Option<CacheData> {
+    build_cache_inner(library, false)
+}
+
+fn build_cache_authoritative(library: &Path) -> Option<CacheData> {
+    build_cache_inner(library, true)
 }
 
 pub enum Ensure {
