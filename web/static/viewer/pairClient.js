@@ -2094,9 +2094,14 @@
       if (_readyFor === key) return;
       // READY rides the manifest's own epoch — the commit STATE may not
       // have arrived yet, so _seen.epoch can still be the old epoch.
-      var ok = _dataSend(_req('READY',
-                              {manifestVersion: _manifest.manifestVersion},
-                              {workEpoch: _manifest.workEpoch}));
+      // READY is the readiness control signal for this authenticated member,
+      // not follower-originated data-plane traffic. Send it on the server WS:
+      // relayed WebRTC frames are fenced by the origin member's control-plane
+      // liveness, so a suspended follower would otherwise lose exactly the
+      // frame that lets the session leave 'loading'.
+      var ok = _ctlSend(_req('READY',
+                             {manifestVersion: _manifest.manifestVersion},
+                             {workEpoch: _manifest.workEpoch}));
       // Mark only on a real send: a dropped READY that still marked
       // _readyFor would leave the member un-READYed (phase stuck at
       // 'loading') until the next manifest re-delivery.

@@ -48,6 +48,7 @@ pub const WS_CLOSE_TOO_BIG: u16 = 1009;
 // ── REJECT reasons (machine-readable; stable for clients) ──────────────────
 
 pub const REASON_MALFORMED: &str = "malformed";
+pub const REASON_TYPE: &str = "type";
 pub const REASON_NO_SESSION: &str = "no_session";
 pub const REASON_WRONG_SESSION: &str = "wrong_session";
 pub const REASON_ALREADY_BOUND: &str = "already_bound";
@@ -404,14 +405,16 @@ fn new_id() -> String {
 /// the bypassing path for policy closes.
 pub enum OutItem {
     Text(String),
-    Bulk,
+    /// Drain exactly this many frames from the byte-bounded bulk queue.
+    /// One marker per queued block preserves causal ordering relative to
+    /// control-plane frames enqueued between bulk blocks.
+    Bulk(usize),
     Close(u16, String),
 }
 
 pub struct BulkQ {
     pub q: VecDeque<String>,
     pub bytes: usize,
-    pub pending: bool,
 }
 
 impl BulkQ {
@@ -487,7 +490,6 @@ impl Link {
             bulk: Arc::new(std::sync::Mutex::new(BulkQ {
                 q: VecDeque::new(),
                 bytes: 0,
-                pending: false,
             })),
             member_id: None,
             alive: true,
@@ -565,15 +567,9 @@ impl Link {
             }
             b.q.extend(raws);
             b.bytes += size;
-            if b.pending {
-                return SendOutcome::Sent;
-            }
         }
-        match self.outq.try_send(OutItem::Bulk) {
-            Ok(()) => {
-                self.bulk.lock().unwrap().pending = true;
-                SendOutcome::Sent
-            }
+        match self.outq.try_send(OutItem::Bulk(n)) {
+            Ok(()) => SendOutcome::Sent,
             Err(e) => {
                 // Marker failed — roll back only the just-enqueued block.
                 let mut b = self.bulk.lock().unwrap();
@@ -1455,33 +1451,33 @@ impl Inner {
 
     /// Remove an unapproved join candidate: leader notified, claim dropped,
     /// and `code_consumed` reset so the pairing code works for a retry.
-    fn drop_pending(&mut self, sid: &str, member_id: &str) {
+    fn drop_pending(&mut self, sid: &str, member_id: &str) -> bool {
         if self.session(sid).is_some_and(Self::lifecycle_capable) {
             if self
                 .session(sid)
                 .and_then(|s| s.pending.as_ref())
                 .is_none_or(|p| p.id != member_id)
             {
-                return;
+                return false;
             }
             let ttl = self.code_ttl;
             let Some((pending, rotated)) = self.commit_pending_removal(sid, false, ttl) else {
-                return;
+                return false;
             };
             if !rotated {
                 self.end_session(sid, END_LEFT);
-                return;
+                return true;
             }
-            self.send_member_end(&pending, sid, END_LEFT, false);
+            self.send_member_end(&pending, sid, END_LEFT, true);
             self.send_join_cancel(sid, member_id, END_LEFT);
             self.notify_rotation_to_leader(sid);
-            return;
+            return true;
         }
         let Some(s) = self.session_mut(sid) else {
-            return;
+            return false;
         };
         if s.pending.as_ref().is_none_or(|p| p.id != member_id) {
-            return;
+            return false;
         }
         s.pending = None;
         if s.invitation.state == "pending" {
@@ -1498,6 +1494,7 @@ impl Inner {
             ]);
             self.send_obj(&lid, &frame);
         }
+        false
     }
 
     // ── inbound dispatch ─────────────────────────────────────────────
@@ -1553,19 +1550,18 @@ impl Inner {
             self.send_obj(link_id, &pong);
             return;
         }
-        if let Err(_) = protocol::parse_request(&frame) {
+        if let Err(_e) = protocol::parse_request(&frame) {
             let rid = frame
                 .get("requestId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let rtype = t.map(str::to_string);
-            self.reject(
-                link_id,
-                rid.as_deref(),
-                rtype.as_deref(),
-                REASON_MALFORMED,
-                None,
-            );
+            let reason = if t.is_some_and(|v| !protocol::REQUEST_TYPES.contains(&v)) {
+                REASON_TYPE
+            } else {
+                REASON_MALFORMED
+            };
+            self.reject(link_id, rid.as_deref(), rtype.as_deref(), reason, None);
             return;
         }
         self.dispatch(reg, link_id, &frame);
@@ -1655,8 +1651,10 @@ impl Inner {
         if is_pending {
             // Unapproved candidate: no state flows to it; only bail out.
             if t == "LEAVE" {
-                self.drop_pending(&sid, &mid);
-                self.close_link(link_id, "pending_left", WS_CLOSE_NORMAL);
+                let ordered_close = self.drop_pending(&sid, &mid);
+                if !ordered_close {
+                    self.close_link(link_id, "pending_left", WS_CLOSE_NORMAL);
+                }
             } else {
                 self.reject(link_id, req_id(req), Some(&t), REASON_NOT_PAIRED, None);
             }
@@ -1860,6 +1858,9 @@ impl Inner {
     fn send_member_epoch_to_member(&mut self, sid: &str, mid: &str) {
         let data = self.session(sid).and_then(|s| {
             s.members.iter().find(|m| m.id == mid).and_then(|m| {
+                if !m.capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE) {
+                    return None;
+                }
                 m.link_id
                     .clone()
                     .map(|lid| (lid, s.member_epoch, s.relay_epoch.clone()))
@@ -3660,6 +3661,22 @@ impl Inner {
             }
         };
 
+        // A relayed frame is only causally valid while its effective member
+        // still holds a live control plane. Offline/suspended members cannot
+        // observe the ACK/STATE convergence their mutation would cause, so
+        // fail closed instead of treating an old DataChannel as independent
+        // authority. Direct server-WS fallback remains governed by the
+        // member-bound socket itself and is unaffected.
+        if origin.is_some()
+            && self
+                .session(sid)
+                .and_then(|s| s.members.iter().find(|m| m.id == eff_id))
+                .is_some_and(|m| m.status != "active")
+        {
+            self.reject_snapshot(&resp_link, req, sid, &eff_id, REASON_PEER_OFFLINE, false);
+            return;
+        }
+
         let dkey = Self::dedup_key(req, &eff_id);
         if let Some(cached) = self.session(sid).and_then(|s| s.dedup.get(&dkey)).cloned() {
             self.send_obj(&resp_link, &cached); // identical replay
@@ -4513,12 +4530,39 @@ impl Inner {
                 self.end_session(&sid, END_CODE_EXPIRED);
                 continue;
             }
-            if s.members.iter().any(|m| {
-                m.status == "offline"
-                    && m.offline_since
-                        .is_some_and(|o| now.duration_since(o) >= self.resume_window)
-            }) {
-                self.end_session(&sid, END_RESUME_EXPIRED);
+            let expired: Vec<(String, String)> = s
+                .members
+                .iter()
+                .filter(|m| {
+                    m.status == "offline"
+                        && m.offline_since
+                            .is_some_and(|o| now.duration_since(o) >= self.resume_window)
+                })
+                .map(|m| (m.role.clone(), m.id.clone()))
+                .collect();
+            if !expired.is_empty() {
+                let follower = expired.iter().find(|(role, _)| role == "follower");
+                let leader_expired = expired.iter().any(|(role, _)| role == "leader");
+                if leader_expired || follower.is_none() || !Self::lifecycle_capable(s) {
+                    self.end_session(&sid, END_RESUME_EXPIRED);
+                    continue;
+                }
+                let target_mid = follower.unwrap().1.clone();
+                let ttl = self.code_ttl;
+                let Some((target, cancelled, rotated)) =
+                    self.commit_approved_follower_removal(&sid, &target_mid, false, ttl)
+                else {
+                    self.end_session(&sid, END_RESUME_EXPIRED);
+                    continue;
+                };
+                if !rotated {
+                    self.end_session(&sid, END_RESUME_EXPIRED);
+                    continue;
+                }
+                self.send_member_end(&target, &sid, END_RESUME_EXPIRED, false);
+                self.notify_load_cancelled(&sid, cancelled);
+                self.send_member_epoch_to_members(&sid);
+                self.notify_rotation_to_leader(&sid);
             }
         }
         for lid in revoked_member_links {
@@ -5009,23 +5053,11 @@ mod tests {
         // leader APPROVEs → paired
         inner.dispatch(&reg, &l1, &req("APPROVE", &sid, Value::Object(Map::new())));
         let _ack = next_json(&mut r1);
-        let frames1 = std::iter::once(next_json(&mut r1))
-            .chain(std::iter::once(next_json(&mut r1)))
-            .collect::<Vec<_>>();
-        let st = frames1
-            .iter()
-            .find(|f| f["type"] == "STATE")
-            .cloned()
-            .unwrap_or_else(|| frames1[0].clone());
+        let st = next_json(&mut r1);
+        assert_eq!(st["type"], "STATE");
         assert_eq!(st["phase"], "selecting");
-        let frames2 = std::iter::once(next_json(&mut r2))
-            .chain(std::iter::once(next_json(&mut r2)))
-            .collect::<Vec<_>>();
-        let st2 = frames2
-            .iter()
-            .find(|f| f["type"] == "STATE")
-            .cloned()
-            .unwrap_or_else(|| frames2[0].clone());
+        let st2 = next_json(&mut r2);
+        assert_eq!(st2["type"], "STATE");
         assert_eq!(st2["phase"], "selecting");
 
         // sequenced op on unpaired request while paired is fine — but a
@@ -7065,6 +7097,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relayed_open_work_fails_closed_when_origin_member_is_offline() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (sid, _mid2) = paired_session(
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
+        );
+        drain_texts(&mut r1);
+        drain_texts(&mut r2);
+        inner.detach_link(&l2);
+        drain_texts(&mut r1);
+        let relay = inner.session(&sid).unwrap().relay_epoch.clone().unwrap();
+        let payload = protocol::frame(&[
+            ("folder", Value::String("work".into())),
+            ("origin", Value::String("follower".into())),
+            ("relayEpoch", Value::String(relay)),
+        ]);
+        let mut relayed = req_named("OPEN_WORK", &sid, payload, "offline-relay-open");
+        relayed.insert("workEpoch".into(), Value::from(0));
+        relayed.insert("baseRevision".into(), Value::from(0));
+        inner.dispatch(&reg, &l1, &relayed);
+        let frames = drain_texts(&mut r1);
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "REJECT" && f["reason"] == REASON_PEER_OFFLINE),
+            "offline origin relay was not fenced: {frames:?}"
+        );
+        assert!(inner.session(&sid).unwrap().pending_load.is_none());
+    }
+
+    #[tokio::test]
+    async fn bulk_blocks_preserve_control_frame_causal_order() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1); // HELLO
+        let bulk_a = protocol::frame(&[
+            ("type", Value::String("MANIFEST".into())),
+            ("index", Value::from(0)),
+        ]);
+        let control = protocol::frame(&[("type", Value::String("STATE".into()))]);
+        let bulk_b = protocol::frame(&[
+            ("type", Value::String("MANIFEST".into())),
+            ("index", Value::from(1)),
+        ]);
+        assert!(inner.send_objs_bulk(&l1, &[bulk_a]));
+        assert!(inner.send_obj(&l1, &control));
+        assert!(inner.send_objs_bulk(&l1, &[bulk_b]));
+        assert!(matches!(r1.try_recv(), Ok(OutItem::Bulk(1))));
+        assert!(matches!(r1.try_recv(), Ok(OutItem::Text(_))));
+        assert!(matches!(r1.try_recv(), Ok(OutItem::Bulk(1))));
+    }
+
+    #[tokio::test]
+    async fn unknown_request_type_rejects_with_type_reason() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.handle_raw(
+            &reg,
+            &l1,
+            br#"{"v":1,"requestId":"u1","sessionId":null,"workEpoch":0,"baseRevision":0,"type":"NOPE","payload":{}}"#,
+        );
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["request"], "NOPE");
+        assert_eq!(rej["reason"], REASON_TYPE);
+    }
+
+    #[tokio::test]
+    async fn invalid_known_request_payload_rejects_as_malformed() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.handle_raw(
+            &reg,
+            &l1,
+            br#"{"v":1,"requestId":"u1","sessionId":null,"workEpoch":0,"baseRevision":0,"type":"UI_SYNC","payload":{"view":"overview","top":0,"viewH":100}}"#,
+        );
+        let rej = next_json(&mut r1);
+        assert_eq!(rej["type"], "REJECT");
+        assert_eq!(rej["request"], "UI_SYNC");
+        assert_eq!(rej["reason"], REASON_MALFORMED);
+    }
+
+    #[tokio::test]
+    async fn member_epoch_is_sent_only_to_lifecycle_capable_recipient() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        let (l2, mut r2) = mk_link(&mut inner);
+        let _ = next_json(&mut r2);
+        let (_sid, _mid2) = paired_session(
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[],
+        );
+        let leader_frames = drain_texts(&mut r1);
+        let follower_frames = drain_texts(&mut r2);
+        assert!(
+            leader_frames.iter().any(|f| f["type"] == "MEMBER_EPOCH"),
+            "lifecycle-capable leader should receive the additive epoch frame: {leader_frames:?}"
+        );
+        assert!(
+            !follower_frames.iter().any(|f| f["type"] == "MEMBER_EPOCH"),
+            "legacy follower must not receive an unnegotiated lifecycle frame: {follower_frames:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn strict_epoch_requires_relay_epoch_on_leader_link() {
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
@@ -7777,7 +7938,7 @@ mod tests {
                     let f: Value = serde_json::from_str(&text).unwrap();
                     sequence.push(f["type"].as_str().unwrap_or("?").to_string());
                 }
-                OutItem::Bulk => sequence.push("BULK".to_string()),
+                OutItem::Bulk(_) => sequence.push("BULK".to_string()),
                 OutItem::Close(_, _) => sequence.push("CLOSE".to_string()),
             }
         }
@@ -8257,6 +8418,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lifecycle_pending_leave_queues_end_before_close() {
+        let reg = reg_for_test();
+        let mut inner = reg.inner.lock().await;
+        let (l1, mut r1) = mk_link(&mut inner);
+        let _ = next_json(&mut r1);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "pl-create",
+            ),
+        );
+        let ack = next_json(&mut r1);
+        let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
+        let code = ack["data"]["code"].as_str().unwrap().to_string();
+        drain_texts(&mut r1);
+        let (l2, mut r2, close_rx) = mk_link_full(&mut inner, Some(Value::Null), None);
+        let _ = next_json(&mut r2);
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "pl-join",
+            ),
+        );
+        let _ = next_json(&mut r2);
+        drain_texts(&mut r1);
+
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("LEAVE", &sid, protocol::frame(&[]), "pl-leave"),
+        );
+        let end = next_json(&mut r2);
+        assert_eq!(end["type"], "END");
+        assert_eq!(end["reason"], END_LEFT);
+        assert_eq!(end["scope"], "member");
+        match r2.try_recv() {
+            Ok(OutItem::Close(code, _)) => assert_eq!(code, WS_CLOSE_NORMAL),
+            other => panic!("expected queued close after END, got {:?}", other.is_ok()),
+        }
+        assert!(
+            close_rx.borrow().is_none(),
+            "close must not bypass the ordered queue"
+        );
+    }
+
+    #[tokio::test]
     async fn approved_removal_invalidates_uncommitted_load() {
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
@@ -8599,7 +8814,13 @@ mod tests {
             &[],
             "legacy-live-resume",
         );
-        assert_eq!(next_json(&mut r2)["type"], "ACK");
+        let live_ack = next_json(&mut r2);
+        assert_eq!(live_ack["type"], "ACK");
+        assert_eq!(live_ack["data"]["invite"]["inviteEpoch"], 1);
+        assert_eq!(live_ack["data"]["invite"]["inviteVersion"], 1);
+        assert_eq!(live_ack["data"]["invite"]["state"], "open");
+        assert!(live_ack["data"]["invite"]["code"].is_string());
+        assert!(live_ack["data"]["invite"]["guestToken"].is_string());
         assert!(inner.session(&sid).is_some());
 
         // Lost generation-1 grant: legacy cannot repair and fails closed.
