@@ -158,4 +158,17 @@ final class PairModelTests: XCTestCase {
         }
         XCTAssertFalse(PairReaderGate.closeSignalsSelecting(nil))
     }
+
+    /// Close-time parent navigation applies only while a shared work is
+    /// live. `selecting` clears the projection but keeps the stale manifest,
+    /// so an unguarded close would navigate to the PREVIOUS work's folder.
+    func testReaderGateCloseRevealsWorkOnlyInWorkPhases() {
+        for ph in [PairPhase.reading, .loading, .paused] {
+            XCTAssertTrue(PairReaderGate.closeRevealsWork(ph), "\(ph)")
+        }
+        for ph in [PairPhase.selecting, .waiting] {
+            XCTAssertFalse(PairReaderGate.closeRevealsWork(ph), "\(ph)")
+        }
+        XCTAssertFalse(PairReaderGate.closeRevealsWork(nil))
+    }
 }
