@@ -829,9 +829,9 @@ fn native_https_callback_uri(redirect_uri: &str) -> String {
     format!("{base}{NATIVE_HTTPS_CALLBACK_PATH}")
 }
 
-/// Canonical callback URL derived only from configured `BASE_URL` — never
-/// from request Host/forwarded headers. A path prefix in `BASE_URL` is
-/// preserved because `redirect_uri` already contains it.
+/// Canonical callback URL derived only from configured auth origins — never
+/// from request Host/forwarded headers. A path prefix in the configured base
+/// is preserved because `native_redirect_uri` already contains it.
 pub fn native_https_callback_url(flow: &AuthFlow) -> String {
     native_https_callback_uri(&flow.native_redirect_uri)
 }

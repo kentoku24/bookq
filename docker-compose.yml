@@ -50,6 +50,10 @@ services:
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       - BASE_URL=${BASE_URL}
+      # Optional dedicated host for HTTPS native OAuth. Kept separate from
+      # BASE_URL so an installed WebAPK scoped to the web host cannot capture
+      # the Google callback/native handoff.
+      - BOOKQ_NATIVE_AUTH_BASE_URL=${BOOKQ_NATIVE_AUTH_BASE_URL:-}
       # #701 Android HTTPS App Links login: public Digital Asset Links
       # statements. Release/debug fingerprint sets stay independent; empty
       # means assetlinks 404 + native-config https_redirect=false.
