@@ -277,7 +277,7 @@ def test_follower_join_waits_then_established(page, server):
     # approval resolves the wait → the modal steps aside
     expect(page.locator("#pair-overlay")).to_be_hidden()
     expect(page.locator("#pair-status")).to_contain_text("接続済")
-    expect(page.locator("#pair-status")).to_contain_text("follower")
+    expect(page.locator("#pair-status")).to_contain_text("参加者")
 
 
 # ── state → indicator mapping ──
@@ -286,8 +286,8 @@ STATE_CASES = [
     ("{status:'idle'}", "未接続"),
     ("{status:'connecting', role:'leader', code:'111111'}", "接続中"),
     ("{status:'connected', role:'leader', side:'right', transport:'server-ws'}", "接続済"),
-    ("{status:'connected', role:'leader', side:'right', transport:'server-ws'}", "leader"),
-    ("{status:'connected', role:'follower', side:'left', transport:'server-ws'}", "follower"),
+    ("{status:'connected', role:'leader', side:'right', transport:'server-ws'}", "開始者"),
+    ("{status:'connected', role:'follower', side:'left', transport:'server-ws'}", "参加者"),
     ("{status:'reconnecting', role:'leader', side:'right', transport:'server-ws'}", "再接続中"),
     ("{status:'peer-away', role:'leader', side:'right', transport:'server-ws'}", "相手不在"),
     ("{status:'loading', role:'leader', side:'right', transport:'server-ws'}", "読み込み中"),
@@ -581,6 +581,9 @@ def test_error_reason_maps_known_codes(page, server):
     expect(page.locator("#pair-error-text")).not_to_contain_text("bad_code")
     _emit(page, "{status:'error', error:'code_expired'}")
     expect(page.locator("#pair-error-text")).to_contain_text("コードの有効期限が切れました")
+    _emit(page, "{status:'error', error:'not_leader'}")
+    expect(page.locator("#pair-error-text")).to_contain_text("開始者のみ実行できます")
+    expect(page.locator("#pair-error-text")).not_to_contain_text("leader")
 
 
 def test_error_reason_unknown_shows_generic(page, server):
@@ -1187,6 +1190,8 @@ def test_unsupported_match_keeps_classic_choice(page, server):
     # the choice demotes to the classic pair once {unsupported} lands —
     # wait for the relabel so the re-click hits the create() wiring
     expect(page.locator("#pair-create-label")).to_have_text("開始")
+    expect(page.locator("#pair-create-sub")).to_have_text(
+        "この端末が開始者になりコードを発行")
     page.click("#pair-create")
     assert page.evaluate("window.__pairCalls") == ["connect", "create"]
 
