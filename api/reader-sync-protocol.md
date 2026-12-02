@@ -56,6 +56,18 @@ MATCH (別経路): origin='match' のオープン待ち受け。payload.pick の
 受ける共有経路であり、same-account MATCH とは別の信任境界である。
 ```
 
+MATCH picker/seat rotation と QR 併用時の意味論:
+
+- pick 無し MATCH で open な same-account seat が 1 件だけならその seat に pending follower として bind する。
+  複数なら server は `created_at` 昇順の先頭 8 件を `{id, leaderName, ageSec}` で返し、client が picker を
+  表示して `payload.pick=id` で再試行する。unknown/stale pick は `bad_code`。
+- QR/code/guestToken join と MATCH auto-bind は相互に preempt しない。どちらも pending seat を得た時点で
+  session は matchable ではなくなり、後着は server serialization 順に `code_consumed` / no-match create-fallback /
+  ambiguous picker のいずれかへ収束する。REJECT・pending detach・LEAVE による cancellation だけが seat を開放する。
+- invitation `expires_at` は mint/rotation した secret 自体の absolute TTL であり、leader offline や resume で
+  延長しない。leader resume 時に更新される `offer_started_at` は MATCH offer の再提示 anchor であり、
+  code/guestToken の寿命を伸ばすものではない。expiry 後は rotation/expiry 処理が新しい secret 境界を作る。
+
 ### ゲストアクセス（guestToken JOIN）
 
 アカウントを持たない端末向けの QR 経路。`CREATE` ACK の `data.guestToken`
@@ -135,8 +147,9 @@ lifecycle-capable session では本人だけの member end になる。`REJECT` 
 
 承認済み follower の除去は causal fence である。`memberEpoch` を 1 進め、新しい `relayEpoch` を採用し、
 data plane は server-ws へ戻り、uncommitted load は invalidate される。server は `MEMBER_EPOCH`
-を現在 member に unicast し、STATE にも additive `memberEpoch` を載せる。pending candidate rotation は
-approved-pair fence ではないので memberEpoch/relayEpoch を進めない。
+を、受信 member が `pair-lifecycle-v1` を広告している場合だけ現在 member に unicast し、STATE には
+additive `memberEpoch` を常に載せる。legacy/mixed recipient に未交渉の lifecycle frame は送らない。
+pending candidate rotation は approved-pair fence ではないので memberEpoch/relayEpoch を進めない。
 
 `memberEpoch>0` の lifecycle-capable session では、leader link から受け取る sequenced
 data-plane op（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/READY/APPLIED）の payload は現在の
@@ -146,6 +159,17 @@ data-plane op（TURN/GOTO/SET_OFFSET/SWAP_SIDES/OPEN_WORK/READY/APPLIED）の pa
 一方、follower 自身の authenticated server WebSocket から direct に受け取る op は member binding
 で認証されるため `relayEpoch` 省略を許し、値がある場合だけ現在値と照合する。これにより、
 KICK 後も残り得る旧 WebRTC DataChannel からの frame が replacement follower の権限で再解釈されるのを防ぐ。
+
+relayed op（非-null `origin`）は、effective origin member の control-plane presence が `active` の間だけ
+有効である。`suspended/offline` の member を origin に持つ relayed op は bounded drain ではなく
+fail-closed 意味論で `peer_offline` に拒否し、mutation・dedup outcome 化の双方を行わない。direct op は
+member-bound authenticated socket 自体が control-plane liveness なのでこの追加 gate の対象外である。
+
+lifecycle-incapable replacement follower は additive STATE だけを受け取り、server-ws に留まる。
+memberEpoch>0 の session で `pair-lifecycle-v1` を広告しない follower が `TRANSPORT_STATE{state:"up"}` を
+送っても `unsupported` で拒否し、data plane は server-ws のままである。これは portable fallback contract であり、
+`lifecycle_mixed_replacement_stays_server_ws` golden case が wire-level regression である。native client は
+WebRTC DC を実装しなくてもこの経路で機能完結する。
 
 deliberate REJECT/KICK は、session initiator と異なる認証 subject を `excludedSubjects` に記録する。
 initiator subject は自分の別端末を永久排除しないよう exempt とする。friendly LEAVE は exclusion ではない。
@@ -254,21 +278,20 @@ capability intersection 成立時:
   `paused` は `selecting` を mask するため、client の close/reconcile は派生 phase ではなくこの直交状態を使う
 - open STATE では `browse:true` と同じ frame に限り、additive metadata として
   `browseOpener`（member id）と `browseOpenerRole` を送る。`browseGeneration` は open
-  frame にも入る session-scoped な値で、初期値は 0、**真の遷移（closed→open と
-  open→closed の双方）ごとに increment する** — close も因果 epoch 境界であり、
-  explicit endBrowse・capability downgrade・legacy leader close の全てで進む。
-  さらに **manifest commit（OPEN_WORK・SET_OFFSET のいずれでも）は browse open の
-  有無に関わらず常に epoch を 1 進める**:
-  casual picking（browse を一度も開かない初回作品選び）の mirror traffic は
-  untagged で、commit 後の traffic と区別する手段が世代以外にないため。
-  これにより commit 前に発生した in-flight frame が読書画面に sidebar を
-  重ねるのを untagged-straggler drop が防ぐ。これにより commit 前の因果知識で生成された frame と commit を
-  観測した後の frame を区別できる。冪等 close（既に closed）では進まず、
-  RESUME/reconnect を跨いでも session 終了まで reset しない。
-  duplicate open でも増えない。client mirror seed は自分の DOM 状態ではなく
-  opener member id で決める。opener だけが初期 seed を送り、非 opener は最初の remote frame を
-  適用してから送信 unlock する。generation は open 中だけでなく close 後の STATE でも継続消費し、
-  変化した時は opener/unlock/seed/pending mirror state を新 generation 用に再初期化する
+  frame にも入る session-scoped な値で、初期値は 0、closed→open/open→closed の真の遷移、
+  OPEN_WORK/SET_OFFSET manifest commit、および approved follower removal で increment する。
+  capability downgrade・explicit endBrowse・legacy leader close は true open→closed transition を
+  起こす場合に進む。冪等 close（既に closed）と duplicate open では進まない。
+  follower removal での increment は意図した結合である: UI_SYNC generation は browse episode だけでなく
+  member replacement を跨いだ straggler を落とす compatibility fence を兼ね、removal 前の generation を
+  replacement episode に持ち込めないようにする。browse が既に closed でも removal では進む。
+  manifest commit も browse open の有無に関わらず常に epoch を 1 進める。casual picking（browse を
+  一度も開かない初回作品選び）の mirror traffic は untagged で、commit 後の traffic と区別する手段が
+  世代以外にないため、commit 前に発生した in-flight frame が読書画面に sidebar を重ねるのを
+  untagged-straggler drop が防ぐ。generation は RESUME/reconnect を跨いでも session 終了まで reset しない。
+  client mirror seed は自分の DOM 状態ではなく opener member id で決める。opener だけが初期 seed を送り、
+  非 opener は最初の remote frame を適用してから送信 unlock する。generation は open 中だけでなく close 後の
+  STATE でも継続消費し、変化した時は opener/unlock/seed/pending mirror state を新 generation 用に再初期化する
 - 一度 generation が存在した後の closed STATE では、capability intersection の有無に関係なく
   additive な `browse:false` と `browseGeneration` を送る。これは close を commit した STATE
   だけの one-shot ではなく、offline 中の close を resume 後にも観測できるよう closed の間保持する。
@@ -351,6 +374,28 @@ targeted cancellation notice であり、broadcast failure outcome ではない�
 再送は load が既に失敗していても受理 ACK を受け取る。success/failure/superseded の意味論は別物であり、
 outcome は STATE/ERROR でのみ観測できる。`ERROR` frame の schema 上の `code` はこれらの理由語彙（manifest failure または `load_cancelled`）であり、
 frame-level の `ERR_*` 語彙（validation 失敗）は ERROR ではなく REJECT/close で返る点に注意。
+unknown request type は `malformed` ではなく `type` で拒否する。
+
+### transport ordering / browser Origin / teardown edge decisions
+
+- MANIFEST bulk chunk は byte-bounded queue に入るが、各 bulk block は outq に独立した ordered marker を
+  持つ。したがって bulk block 間に STATE/MEMBER_EPOCH 等の control frame が挟まった場合、後続 bulk が
+  先行 marker によって control frame を追い越すことはない。
+- `/ws/reader-sync` では browser handshake の Origin を server-side で検査する。Origin を持つ handshake は
+  bare `http(s)` origin で、authority が upgrade 対象 Host と一致する場合だけ受理する。native client の
+  Origin 省略は許可する。scheme は reverse proxy 依存なので authority のみを boundary とする。
+  例外として、Origin authority と upgrade Host の両方が loopback (`localhost` / loopback IP) の場合は
+  port 不一致を許可する。reader-sync verify fixture は別 port で page を配信するためで、remote web origin は
+  loopback Origin を名乗れないため remote CSWSH boundary は広がらない。`BOOKQ_TEST_MODE=true` の検証用
+  server では、さらに同一 hostname の別 port (LAN fixture) を許可する。production では port まで一致する。
+- session END と socket close は同一 link 上で ordered である。member-scoped END 後の close も bypass watch
+  close ではなく queue 後ろの close で行い、END が flush 前に切り捨てられないようにする。
+- session END で member 認証 link は member binding を外して残す（再 CREATE/MATCH/RESUME に使える匿名化
+  transport）。guest bearer link は session と共に grant が死ぬため END flush 後に close する。この差は
+  意図した挙動である。
+- `JOIN_REQUEST` は memberId/trust/name を持つ現在形のみを wire contract とし、legacy `created` field は
+  送らない。受信側は未知 additive field を許容するが、required semantics を `created` に置いてはならない。
+
   なお通常 tombstone（`DEDUP_TOMBSTONE_MAX`）は FIFO で有限であるため、TURN のような relative op は
   attacker による大量の無関係 outcome で victim entry が押し出された後では再送が再実行され得る。
   これは bounded memory とのトレードオフとして意図的に受容する — 有限の冪等性であり、

@@ -474,6 +474,33 @@ describe('pairClient data-channel input authentication', () => {
     client.destroy();
   });
 
+  it('READY stays on the authenticated control socket after WebRTC upgrade', async () => {
+    const { t, client } = await bound('follower');
+    const dc = openDc(client);
+    t.emit(stateFrame(1, 'webrtc-dc'));
+    expect(client.state.transport).toBe('webrtc-dc');
+    t.sent.length = 0;
+    dc.sent.length = 0;
+
+    const digest = 'sha256:40137fe24403d7e0f9a564dda44df9cf758fab852f1cfcad712e2118c6f4f5f2';
+    const manifest = JSON.stringify({
+      v: 1, folder: 'f', offset: 0, chapters: [], pageRefs: [],
+      spreadTable: [], digest: digest,
+    });
+    t.emit({
+      v: 1, type: 'MANIFEST', sessionId: 's1', kind: 'manifest-chunk',
+      workEpoch: 1, manifestVersion: 1, index: 0, count: 1,
+      digest: digest, data: manifest,
+    });
+
+    const ready = t.sent.find((f) => f.type === 'READY');
+    expect(ready).toBeTruthy();
+    expect(ready.workEpoch).toBe(1);
+    expect(ready.payload.manifestVersion).toBe(1);
+    expect(dc.sent.some((f) => f.type === 'READY')).toBe(false);
+    client.destroy();
+  });
+
   it('follower drops every inbound DC frame, including plausible server frames', async () => {
     const events = [];
     const { t, client } = await bound('follower', events);
