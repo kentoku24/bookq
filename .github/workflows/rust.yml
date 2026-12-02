@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.filter.outputs.run }}
+      fmt: ${{ steps.filter.outputs.fmt }}
     steps:
       - uses: dorny/paths-filter@v4
         id: filter
@@ -38,6 +39,34 @@ jobs:
               - ".github/workflows/rust.yml"
               - "api/**"
               - "schemathesis.toml"
+            # Narrower gate for the fmt job — formatting only depends on
+            # the rust/ tree itself, not the contract inputs under api/.
+            fmt:
+              - "rust/**"
+              - ".github/workflows/rust.yml"
+
+  # rustfmt-clean gate (#704): the rust/ workspace must stay
+  # `cargo fmt --all -- --check` clean. Same floating `stable` channel as
+  # the test job — format locally with a current stable rustfmt
+  # (`rustup update stable` first) or the versions can drift apart.
+  fmt:
+    needs: changes-rust
+    if: github.event_name == 'workflow_dispatch' || needs.changes-rust.outputs.fmt == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - name: cargo fmt --check
+        working-directory: rust
+        run: cargo fmt --all -- --check
 
   test:
     needs: changes-rust
