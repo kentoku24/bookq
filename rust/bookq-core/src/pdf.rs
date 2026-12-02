@@ -42,7 +42,11 @@ pub fn parse_pdf_page_name(name: &str, page_count: usize) -> Option<usize> {
     // usize parses to Err → None, matching Python's int() → range-fail path
     // (a huge number is never `< page_count` anyway).
     let idx = inner.parse::<usize>().ok()?.checked_sub(1)?;
-    if idx < page_count { Some(idx) } else { None }
+    if idx < page_count {
+        Some(idx)
+    } else {
+        None
+    }
 }
 
 // ── process-internal count memo (mirrors _PDF_COUNT_MEMO) ─────────────────
@@ -57,15 +61,14 @@ struct PdfMemo {
     misses: u64,
 }
 
-static PDF_MEMO: std::sync::LazyLock<Mutex<PdfMemo>> =
-    std::sync::LazyLock::new(|| {
-        Mutex::new(PdfMemo {
-            map: HashMap::new(),
-            lru: VecDeque::new(),
-            hits: 0,
-            misses: 0,
-        })
-    });
+static PDF_MEMO: std::sync::LazyLock<Mutex<PdfMemo>> = std::sync::LazyLock::new(|| {
+    Mutex::new(PdfMemo {
+        map: HashMap::new(),
+        lru: VecDeque::new(),
+        hits: 0,
+        misses: 0,
+    })
+});
 
 fn memo_key(path: &Path) -> Option<(String, u64, u64)> {
     let st = path.metadata().ok()?;
@@ -136,7 +139,10 @@ const DISK_CACHE_MAX_ENTRIES: usize = 5000;
 
 fn cache_file_path() -> PathBuf {
     let base = std::env::var("BOOKQ_CACHE_DIR").unwrap_or_else(|_| {
-        std::env::temp_dir().join("bookq-cache").to_string_lossy().into_owned()
+        std::env::temp_dir()
+            .join("bookq-cache")
+            .to_string_lossy()
+            .into_owned()
     });
     PathBuf::from(base).join(DISK_CACHE_FILENAME)
 }
@@ -153,9 +159,19 @@ fn disk_cache_key(library_root: &str, path: &Path) -> Option<String> {
         .ok()?
         .as_nanos() as u64;
     let size = st.len();
-        if !library_root.is_empty() {
-            let root = Path::new(library_root);
-            if let Ok(rel) = path.strip_prefix(root) {
+    if !library_root.is_empty() {
+        let root = Path::new(library_root);
+        if let Ok(rel) = path.strip_prefix(root) {
+            return Some(format!(
+                "r:{}\x00{}\x00{}",
+                rel.to_string_lossy().replace('\\', "/"),
+                mtime_ns,
+                size
+            ));
+        }
+        // Same comparison on resolved paths (covers symlinked tmpdirs).
+        if let (Ok(p), Ok(r)) = (path.canonicalize(), root.canonicalize()) {
+            if let Ok(rel) = p.strip_prefix(&r) {
                 return Some(format!(
                     "r:{}\x00{}\x00{}",
                     rel.to_string_lossy().replace('\\', "/"),
@@ -163,19 +179,9 @@ fn disk_cache_key(library_root: &str, path: &Path) -> Option<String> {
                     size
                 ));
             }
-            // Same comparison on resolved paths (covers symlinked tmpdirs).
-            if let (Ok(p), Ok(r)) = (path.canonicalize(), root.canonicalize()) {
-                if let Ok(rel) = p.strip_prefix(&r) {
-                    return Some(format!(
-                        "r:{}\x00{}\x00{}",
-                        rel.to_string_lossy().replace('\\', "/"),
-                        mtime_ns,
-                        size
-                    ));
-                }
-            }
         }
-        Some(format!("a:{}\x00{}\x00{}", path.display(), mtime_ns, size))
+    }
+    Some(format!("a:{}\x00{}\x00{}", path.display(), mtime_ns, size))
 }
 
 fn disk_key_for_path(path: &Path) -> Option<String> {
@@ -232,9 +238,7 @@ fn disk_put(key: &str, count: usize) {
                 a.1.get("saved_at")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0)
-                    .partial_cmp(
-                        &b.1.get("saved_at").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    )
+                    .partial_cmp(&b.1.get("saved_at").and_then(|v| v.as_f64()).unwrap_or(0.0))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(k, _)| k.clone());
@@ -337,8 +341,7 @@ pub fn render_pdf_page(path: &Path, index: usize, scale: f32) -> Option<Vec<u8>>
         return None;
     }
     let page = pages.get(index as i32).ok()?;
-    let config = pdfium_render::prelude::PdfRenderConfig::new()
-        .scale_page_by_factor(scale);
+    let config = pdfium_render::prelude::PdfRenderConfig::new().scale_page_by_factor(scale);
     let bitmap = page.render_with_config(&config).ok()?;
     let image = bitmap.as_image().ok()?;
     let mut buf = Vec::new();
@@ -377,8 +380,7 @@ mod tests {
 
     /// Cargo runs tests in one process: the memo counters and env vars below
     /// are process-global, so these tests serialize on this lock.
-    static TEST_LOCK: std::sync::LazyLock<Mutex<()>> =
-        std::sync::LazyLock::new(|| Mutex::new(()));
+    static TEST_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
     fn make_pdf(path: &Path, pages: usize) {
         // Minimal multi-page PDF with a valid xref table (same objects as
@@ -463,7 +465,10 @@ mod tests {
         assert_eq!(uncached_pdf_page_count(&pdf), 2);
         // `/Type/Pagex` counts (`[^s]` only excludes `/Pages`); the
         // double-space variant exercises the `\s*` gap.
-        assert_eq!(count_page_markers(b"a /Type  /Page b /Type/Pagex /Type /Pages"), 2);
+        assert_eq!(
+            count_page_markers(b"a /Type  /Page b /Type/Pagex /Type /Pages"),
+            2
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

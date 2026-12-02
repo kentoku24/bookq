@@ -141,7 +141,17 @@ fn flatten_tags(tags: &toml::Table) -> Vec<String> {
 }
 
 fn minimal(rel: String, name: String) -> ComicRec {
-    (rel, name, String::new(), String::new(), vec![], vec![], String::new(), false, 0)
+    (
+        rel,
+        name,
+        String::new(),
+        String::new(),
+        vec![],
+        vec![],
+        String::new(),
+        false,
+        0,
+    )
 }
 
 /// `ComicMetadata.from_folder` → Rec; `relative_to` failure or an
@@ -219,9 +229,7 @@ fn parse_one(folder: &Path, base: &Path) -> Folder {
                     .collect::<Vec<_>>(),
             )
         }
-        Some(toml::Value::Table(t)) => {
-            split_aliases(&t.keys().cloned().collect::<Vec<_>>())
-        }
+        Some(toml::Value::Table(t)) => split_aliases(&t.keys().cloned().collect::<Vec<_>>()),
         Some(_) => return Folder::Skip,
     };
     let tags: Vec<String> = match tags_v {
@@ -294,16 +302,16 @@ fn walk_dir(
         // NOTE: `DirEntry::metadata()` is lstat; Python's stat follows —
         // use `fs::metadata(path)` wherever Python calls `entry.stat()`.
         let is_dir = match ft {
-            Some(t) if t.is_symlink() => {
-                fs::metadata(entry.path()).map(|m| m.is_dir()).unwrap_or(false)
-            }
+            Some(t) if t.is_symlink() => fs::metadata(entry.path())
+                .map(|m| m.is_dir())
+                .unwrap_or(false),
             Some(t) => t.is_dir(),
             None => false,
         };
         let is_file = match ft {
-            Some(t) if t.is_symlink() => {
-                fs::metadata(entry.path()).map(|m| m.is_file()).unwrap_or(false)
-            }
+            Some(t) if t.is_symlink() => fs::metadata(entry.path())
+                .map(|m| m.is_file())
+                .unwrap_or(false),
             Some(t) => t.is_file(),
             None => false,
         };

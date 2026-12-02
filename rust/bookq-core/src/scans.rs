@@ -89,9 +89,7 @@ fn utf8_name(e: &fs::DirEntry) -> Option<String> {
 /// `entry.stat()` follows — that is `fs::metadata(path)`.
 fn is_dir_e(e: &fs::DirEntry) -> bool {
     match e.file_type() {
-        Ok(t) if t.is_symlink() => {
-            fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false)
-        }
+        Ok(t) if t.is_symlink() => fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false),
         Ok(t) => t.is_dir(),
         Err(_) => false,
     }
@@ -100,9 +98,7 @@ fn is_dir_e(e: &fs::DirEntry) -> bool {
 /// `entry.is_file()` — follows symlinks.
 fn is_file_e(e: &fs::DirEntry) -> bool {
     match e.file_type() {
-        Ok(t) if t.is_symlink() => {
-            fs::metadata(e.path()).map(|m| m.is_file()).unwrap_or(false)
-        }
+        Ok(t) if t.is_symlink() => fs::metadata(e.path()).map(|m| m.is_file()).unwrap_or(false),
         Ok(t) => t.is_file(),
         Err(_) => false,
     }
@@ -344,15 +340,10 @@ fn scan_dir_local(path: &Path, dir_st: &Metadata) -> Option<Local> {
     Some((local, children))
 }
 
-fn sig_level(
-    level: &[(PathBuf, Metadata)],
-) -> Vec<Option<(Vec<u8>, Vec<(String, Metadata)>)>> {
+fn sig_level(level: &[(PathBuf, Metadata)]) -> Vec<Option<(Vec<u8>, Vec<(String, Metadata)>)>> {
     let n = level.len();
     if n <= 2 {
-        return level
-            .iter()
-            .map(|(p, st)| scan_dir_local(p, st))
-            .collect();
+        return level.iter().map(|(p, st)| scan_dir_local(p, st)).collect();
     }
     let slots: Vec<std::sync::Mutex<Option<(Vec<u8>, Vec<(String, Metadata)>)>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
@@ -381,7 +372,8 @@ pub fn tree_signature(root: &Path) -> Option<String> {
     }
     let mut visited: HashSet<(u64, u64)> = HashSet::new();
     visited.insert((root_st.dev(), root_st.ino()));
-    let mut levels: Vec<Vec<(PathBuf, Metadata)>> = vec![vec![(root.to_path_buf(), root_st.clone())]];
+    let mut levels: Vec<Vec<(PathBuf, Metadata)>> =
+        vec![vec![(root.to_path_buf(), root_st.clone())]];
     let mut locals: std::collections::HashMap<(u64, u64), Vec<u8>> = Default::default();
     let mut kids: std::collections::HashMap<(u64, u64), Vec<(String, (u64, u64))>> =
         Default::default();
@@ -451,10 +443,7 @@ mod tests {
     /// the media category or the entry stays unlisted.
     #[test]
     fn list_images_classifies_symlinks_by_resolved_suffix() {
-        let d = std::env::temp_dir().join(format!(
-            "bookq-scans-symlink-{}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("bookq-scans-symlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("real.png"), b"x").unwrap();
@@ -489,10 +478,7 @@ mod tests {
     /// name↔target category agreement as images.
     #[test]
     fn scan_fs_classifies_archive_symlinks_consistently() {
-        let d = std::env::temp_dir().join(format!(
-            "bookq-scans-arch-{}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("bookq-scans-arch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("real.zip"), b"x").unwrap();
