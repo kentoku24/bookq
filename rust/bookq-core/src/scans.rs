@@ -248,10 +248,7 @@ pub fn scan_dir_entries(base: &Path) -> Option<FsDirEntries> {
     scan_dir_level(base, &mut visited)
 }
 
-fn scan_dir_report(
-    base: &Path,
-    visited: &mut HashSet<(u64, u64)>,
-) -> Option<(FsDir, bool)> {
+fn scan_dir_report(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<(FsDir, bool)> {
     let level = scan_dir_level(base, visited)?;
     let mut has_symlinked_dirs = !level.symlinked_dirs.is_empty();
     let mut subdirs = Vec::with_capacity(level.dirs.len());
@@ -622,5 +619,4 @@ mod tests {
 
         let _ = fs::remove_dir_all(&d);
     }
-
 }

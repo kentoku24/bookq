@@ -21,19 +21,24 @@ use std::path::{Path, PathBuf};
 /// IBM437 code page, high half (0x80..=0xFF). Python `bytes.decode("cp437")`
 /// never fails; every byte maps to exactly one char.
 const CP437_HIGH: [char; 128] = [
-    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
-    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
-    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
-    '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
-    '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
-    '╨', '╤', '╥', '╙', '╘', '╒', '╓', '║', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
-    'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
-    '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00A0}',
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
+    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
+    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
+    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
+    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '║', '╪', '┘', '┌', '█', '▄', '▌', '▐',
+    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
+    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00A0}',
 ];
 
 fn decode_cp437(b: &[u8]) -> String {
     b.iter()
-        .map(|&c| if c < 0x80 { c as char } else { CP437_HIGH[(c - 0x80) as usize] })
+        .map(|&c| {
+            if c < 0x80 {
+                c as char
+            } else {
+                CP437_HIGH[(c - 0x80) as usize]
+            }
+        })
         .collect()
 }
 
@@ -41,10 +46,38 @@ fn decode_cp437(b: &[u8]) -> String {
 /// are undefined in the codec and decode to U+FFFD each.
 fn decode_cp1252_replace(b: &[u8]) -> String {
     const HIGH: [Option<char>; 32] = [
-        Some('€'), None, Some('‚'), Some('ƒ'), Some('„'), Some('…'), Some('†'), Some('‡'),
-        Some('ˆ'), Some('‰'), Some('Š'), Some('‹'), Some('Œ'), None, Some('Ž'), None,
-        None, Some('‘'), Some('’'), Some('“'), Some('”'), Some('•'), Some('–'), Some('—'),
-        Some('˜'), Some('™'), Some('š'), Some('›'), Some('œ'), None, Some('ž'), Some('Ÿ'),
+        Some('€'),
+        None,
+        Some('‚'),
+        Some('ƒ'),
+        Some('„'),
+        Some('…'),
+        Some('†'),
+        Some('‡'),
+        Some('ˆ'),
+        Some('‰'),
+        Some('Š'),
+        Some('‹'),
+        Some('Œ'),
+        None,
+        Some('Ž'),
+        None,
+        None,
+        Some('‘'),
+        Some('’'),
+        Some('“'),
+        Some('”'),
+        Some('•'),
+        Some('–'),
+        Some('—'),
+        Some('˜'),
+        Some('™'),
+        Some('š'),
+        Some('›'),
+        Some('œ'),
+        None,
+        Some('ž'),
+        Some('Ÿ'),
     ];
     b.iter()
         .map(|&c| match c {
@@ -475,15 +508,10 @@ fn read_cd(f: &mut File) -> Result<Option<Vec<ZipEntry>>, ()> {
             crc,
             compress_size,
             file_size,
-            header_offset: (header_offset.min(i64::MAX as u64) as i64)
-                .saturating_add(concat),
+            header_offset: (header_offset.min(i64::MAX as u64) as i64).saturating_add(concat),
             end_offset: 0,
         });
-        total = total
-            + SIZE_CD_ENTRY as u64
-            + fnlen as u64
-            + extralen as u64
-            + commentlen as u64;
+        total = total + SIZE_CD_ENTRY as u64 + fnlen as u64 + extralen as u64 + commentlen as u64;
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].header_offset);
@@ -529,9 +557,7 @@ fn zip_read_data(f: &mut File, e: &ZipEntry) -> ReadOutcome {
         return ReadOutcome::Bail;
     }
     let mut lfh = [0u8; SIZE_LFH];
-    if f.seek(SeekFrom::Start(e.header_offset as u64)).is_err()
-        || f.read_exact(&mut lfh).is_err()
-    {
+    if f.seek(SeekFrom::Start(e.header_offset as u64)).is_err() || f.read_exact(&mut lfh).is_err() {
         return ReadOutcome::Bail;
     }
     if &lfh[0..4] != LFH_SIG {
@@ -544,9 +570,7 @@ fn zip_read_data(f: &mut File, e: &ZipEntry) -> ReadOutcome {
         .saturating_add(SIZE_LFH as i64)
         .saturating_add(fnlen as i64)
         .saturating_add(extralen as i64);
-    if data_start < 0
-        || data_start.saturating_add(e.compress_size as i64) > e.end_offset
-    {
+    if data_start < 0 || data_start.saturating_add(e.compress_size as i64) > e.end_offset {
         return ReadOutcome::Bail; // "Overlapped entries" → BadZipFile
     }
     // `end_offset` only proves header-level consistency — it's the NEXT
@@ -562,9 +586,7 @@ fn zip_read_data(f: &mut File, e: &ZipEntry) -> ReadOutcome {
         return ReadOutcome::Bail;
     }
     let mut comp = vec![0u8; e.compress_size as usize];
-    if f.seek(SeekFrom::Start(data_start as u64)).is_err()
-        || f.read_exact(&mut comp).is_err()
-    {
+    if f.seek(SeekFrom::Start(data_start as u64)).is_err() || f.read_exact(&mut comp).is_err() {
         return ReadOutcome::Bail;
     }
     let out: Vec<u8> = match e.compress_type {
@@ -575,8 +597,7 @@ fn zip_read_data(f: &mut File, e: &ZipEntry) -> ReadOutcome {
             // check below could run. `take` caps the decoded stream; the
             // exact-length check then rejects both over- and undersize.
             let mut out = Vec::with_capacity(e.file_size.min(64 << 20) as usize);
-            let mut d =
-                flate2::read::DeflateDecoder::new(&comp[..]).take(MAX_ENTRY_BYTES + 1);
+            let mut d = flate2::read::DeflateDecoder::new(&comp[..]).take(MAX_ENTRY_BYTES + 1);
             match d.read_to_end(&mut out) {
                 Ok(_) => out,
                 Err(_) => return ReadOutcome::Bail,
@@ -790,8 +811,7 @@ fn epub_raw_with(f: &mut File, entries: &[ZipEntry]) -> Option<(Vec<String>, Vec
             .descendants()
             .filter(|n| n.is_element() && n.id() != root_el.id())
             .find(|n| {
-                n.tag_name().name() == "rootfile"
-                    && n.tag_name().namespace() == Some(NS_CONTAINER)
+                n.tag_name().name() == "rootfile" && n.tag_name().namespace() == Some(NS_CONTAINER)
             })?;
         let full_path = rootfile.attribute("full-path")?;
         if full_path.is_empty() {
@@ -978,9 +998,9 @@ type RResult<T> = Result<T, RarErr>;
 /// That is what makes header walks over compressed data areas cheap.
 struct Fd {
     f: File,
-    pos: u64,        // logical position
-    buf: Vec<u8>,    // window contents
-    buf_start: u64,  // file offset of buf[0]
+    pos: u64,         // logical position
+    buf: Vec<u8>,     // window contents
+    buf_start: u64,   // file offset of buf[0]
     buf_avail: usize, // valid bytes in buf
 }
 
@@ -994,7 +1014,13 @@ const FD_WIN: usize = 1024;
 impl Fd {
     fn open(path: &Path) -> Result<Fd, RarErr> {
         File::open(path)
-            .map(|f| Fd { f, pos: 0, buf: Vec::with_capacity(FD_WIN), buf_start: 0, buf_avail: 0 })
+            .map(|f| Fd {
+                f,
+                pos: 0,
+                buf: Vec::with_capacity(FD_WIN),
+                buf_start: 0,
+                buf_avail: 0,
+            })
             .map_err(|_| RarErr::Partial)
     }
     fn tell(&self) -> u64 {
@@ -1056,7 +1082,14 @@ struct UnicodeFilename<'a> {
 
 impl<'a> UnicodeFilename<'a> {
     fn new(name: &'a [u8], encdata: &'a [u8]) -> Self {
-        UnicodeFilename { std_name: name, encdata, pos: 0, encpos: 0, buf: Vec::new(), failed: false }
+        UnicodeFilename {
+            std_name: name,
+            encdata,
+            pos: 0,
+            encpos: 0,
+            buf: Vec::new(),
+            failed: false,
+        }
     }
     fn enc_byte(&mut self) -> u8 {
         if self.encpos < self.encdata.len() {
@@ -1410,7 +1443,9 @@ fn r3_parse_block_header(fd: &mut Fd) -> RResult<Option<R3Header>> {
 
     let mut hdata = buf;
     if header_size > 7 {
-        let rest = fd.read((header_size - 7) as u64).map_err(|_| RarErr::Partial)?;
+        let rest = fd
+            .read((header_size - 7) as u64)
+            .map_err(|_| RarErr::Partial)?;
         hdata.extend_from_slice(&rest);
     }
     let data_offset = fd.tell();
@@ -1743,7 +1778,11 @@ fn r5_parse_block_header(fd: &mut Fd, enc: &mut bool) -> RResult<Option<R5Header
     pos = p;
     if !matches!(
         block_type,
-        RAR5_BLOCK_MAIN | RAR5_BLOCK_FILE | RAR5_BLOCK_SERVICE | RAR5_BLOCK_ENCRYPTION | RAR5_BLOCK_ENDARC
+        RAR5_BLOCK_MAIN
+            | RAR5_BLOCK_FILE
+            | RAR5_BLOCK_SERVICE
+            | RAR5_BLOCK_ENCRYPTION
+            | RAR5_BLOCK_ENDARC
     ) {
         return Ok(None); // unknown type → h=None → stop
     }
@@ -1859,7 +1898,10 @@ fn rar3_names(path: &Path, sfx_offset: u64) -> RResult<(Vec<Entry>, bool)> {
     loop {
         let h: Option<R3Header> = if endarc {
             None
-        } else if main_flags.map(|f| f & RAR_MAIN_PASSWORD != 0).unwrap_or(false) {
+        } else if main_flags
+            .map(|f| f & RAR_MAIN_PASSWORD != 0)
+            .unwrap_or(false)
+        {
             None // encrypted headers, no password → _parse_header returns None
         } else {
             match r3_parse_block_header(&mut fd) {
@@ -2249,7 +2291,11 @@ fn rar5_read_store(path: &Path, sfx_offset: u64, inner: &str) -> Option<Vec<u8>>
             }
             want_size = Some(h.file_size);
             want_crc = h.file_crc;
-            parts.push(StorePart { volfile: volfile.clone(), offset: h.data_offset, len: h.add_size });
+            parts.push(StorePart {
+                volfile: volfile.clone(),
+                offset: h.data_offset,
+                len: h.add_size,
+            });
         }
         if h.add_size > 0 {
             // saturating: crafted near-u64::MAX offsets must not wrap in
@@ -2294,7 +2340,10 @@ fn rar3_read_store(path: &Path, sfx_offset: u64, inner: &str) -> Option<Vec<u8>>
     loop {
         let h: Option<R3Header> = if endarc {
             None
-        } else if main_flags.map(|f| f & RAR_MAIN_PASSWORD != 0).unwrap_or(false) {
+        } else if main_flags
+            .map(|f| f & RAR_MAIN_PASSWORD != 0)
+            .unwrap_or(false)
+        {
             None
         } else {
             match r3_parse_block_header(&mut fd) {
@@ -2389,7 +2438,11 @@ fn rar3_read_store(path: &Path, sfx_offset: u64, inner: &str) -> Option<Vec<u8>>
             }
             want_size = Some(h.file_size);
             want_crc = h.file_crc;
-            parts.push(StorePart { volfile: volfile.clone(), offset: h.data_offset, len: h.add_size });
+            parts.push(StorePart {
+                volfile: volfile.clone(),
+                offset: h.data_offset,
+                len: h.add_size,
+            });
         }
         // SUB "CMT" payloads don't affect store reads — skip data area.
         if h.add_size > 0 {
@@ -2431,8 +2484,7 @@ fn rar_entries(path: &Path) -> Option<(Vec<Entry>, bool)> {
 /// `rar_names(path)` → (filename, is_dir) pairs in header order.
 /// None → Python fallback (rarfile decides).
 pub fn rar_names(path: &Path) -> Option<Vec<(String, bool)>> {
-    rar_entries(path)
-        .map(|(es, _)| es.into_iter().map(|e| (e.filename, e.is_dir)).collect())
+    rar_entries(path).map(|(es, _)| es.into_iter().map(|e| (e.filename, e.is_dir)).collect())
 }
 
 /// `true` when the archive is a multipart set — store reads go native
@@ -2474,7 +2526,9 @@ pub fn rar_read_entry(path: &Path, inner: &str) -> Option<Vec<u8>> {
         let _ = entries;
         return None;
     }
-    let e = entries.iter().rposition(|e| e.filename == inner && !e.is_dir)?;
+    let e = entries
+        .iter()
+        .rposition(|e| e.filename == inner && !e.is_dir)?;
     let want = &entries[e];
     rar_read_ordinal(path, want.hdr_idx, inner, want)
 }
@@ -2486,12 +2540,7 @@ pub fn rar_read_entry(path: &Path, inner: &str) -> Option<Vec<u8>> {
 /// errors, encrypted members, and short bodies (RAR5 -oi file-reference
 /// entries read back empty in test mode) all yield `None` → 404; the
 /// `ArchiveToolMissing` (501) case cannot occur in-process.
-fn rar_read_ordinal(
-    path: &Path,
-    ord: usize,
-    inner: &str,
-    want: &Entry,
-) -> Option<Vec<u8>> {
+fn rar_read_ordinal(path: &Path, ord: usize, inner: &str, want: &Entry) -> Option<Vec<u8>> {
     let mut ar = unrar::Archive::new(path).open_for_processing().ok()?;
     let mut idx = 0usize;
     while let Some(header) = ar.read_header().ok()? {
@@ -2530,7 +2579,11 @@ fn rar_read_ordinal(
             // A short body (file-reference entry, truncated extraction)
             // must never go out as a 200 — a poisoned CacheFirst entry in
             // the service worker would survive otherwise.
-            return if data.len() as u64 == want.unpacked_size { Some(data) } else { None };
+            return if data.len() as u64 == want.unpacked_size {
+                Some(data)
+            } else {
+                None
+            };
         }
         idx += 1;
         // A corrupt member earlier in a SOLID archive makes the dll's
@@ -2666,7 +2719,9 @@ impl OpenArchive {
                     }
                     return None;
                 }
-                let e = entries.iter().rposition(|e| e.filename == inner && !e.is_dir)?;
+                let e = entries
+                    .iter()
+                    .rposition(|e| e.filename == inner && !e.is_dir)?;
                 let want = &entries[e];
                 rar_read_ordinal(path, want.hdr_idx, inner, want)
             }
@@ -2685,7 +2740,10 @@ impl OpenArchive {
     pub fn rar_names(&self) -> Option<Vec<(String, bool)>> {
         match &self.parsed {
             Parsed::Rar { entries, .. } => Some(
-                entries.iter().map(|e| (e.filename.clone(), e.is_dir)).collect(),
+                entries
+                    .iter()
+                    .map(|e| (e.filename.clone(), e.is_dir))
+                    .collect(),
             ),
             _ => None,
         }
@@ -2694,7 +2752,13 @@ impl OpenArchive {
     /// `true` when this RAR is a multipart set — native reads decline so
     /// routes answer 501 (bundled unrar cannot chain volumes).
     pub fn rar_needs_external_7z(&self) -> bool {
-        matches!(self.parsed, Parsed::Rar { needs_upstream: true, .. })
+        matches!(
+            self.parsed,
+            Parsed::Rar {
+                needs_upstream: true,
+                ..
+            }
+        )
     }
 }
 
@@ -2845,7 +2909,9 @@ pub fn invalidate_open_rar_archives_in_dir(path: &Path) {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase());
             matches!(ext.as_deref(), Some("rar" | "cbr"))
-                && p.parent().map(|x| x.to_string_lossy().as_ref() == parent).unwrap_or(false)
+                && p.parent()
+                    .map(|x| x.to_string_lossy().as_ref() == parent)
+                    .unwrap_or(false)
         };
         map.retain(|key, _| !in_family(key));
         order.retain(|key| !in_family(key));
@@ -3047,11 +3113,11 @@ mod memo_tests {
             let mut b = Vec::new();
             b.extend_from_slice(&(data.len() as u32).to_le_bytes()); // pack
             b.extend_from_slice(&(data.len() as u32).to_le_bytes()); // unp
-            b.push(3);                                              // unix
+            b.push(3); // unix
             b.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
             b.extend_from_slice(&0u32.to_le_bytes()); // ftime
-            b.push(20);                              // unp_ver 2.0
-            b.push(0x30);                            // method: store
+            b.push(20); // unp_ver 2.0
+            b.push(0x30); // method: store
             b.extend_from_slice(&(name.len() as u16).to_le_bytes());
             b.extend_from_slice(&0u32.to_le_bytes()); // attr
             b.extend_from_slice(name);
@@ -3499,14 +3565,12 @@ mod memo_tests {
         );
 
         let a = open_archive(&p1).unwrap();
-        let names: Vec<String> = a
-            .rar_names()
-            .unwrap()
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
+        let names: Vec<String> = a.rar_names().unwrap().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, vec!["001.png", "002.png", "003.png"]);
-        assert!(a.rar_needs_external_7z(), "multipart set must flag upstream");
+        assert!(
+            a.rar_needs_external_7z(),
+            "multipart set must flag upstream"
+        );
         assert!(rar_needs_external_7z(&p1));
         // #403 native store-concat: whole + split members read in-process.
         assert_eq!(a.read_entry(&p1, "001.png").unwrap(), b"page1");
@@ -3613,15 +3677,14 @@ mod memo_tests {
             rar_entries(&p).unwrap()
         };
         let wrong = &entries[1]; // b.png metadata
-        // idx 0 yields a.png — name check (ASCII) passes, crc/size don't.
+                                 // idx 0 yields a.png — name check (ASCII) passes, crc/size don't.
         assert_eq!(
             rar_read_ordinal(&p, entries[0].hdr_idx, "a.png", wrong),
             None
         );
         // Control: correct metadata still reads.
         assert_eq!(
-            rar_read_ordinal(&p, entries[0].hdr_idx, "a.png", &entries[0])
-                .unwrap(),
+            rar_read_ordinal(&p, entries[0].hdr_idx, "a.png", &entries[0]).unwrap(),
             b"aaa-data"
         );
         std::fs::remove_file(&p).ok();
@@ -4003,12 +4066,7 @@ mod memo_tests {
         let mut d2 = Vec::new();
         d2.extend_from_slice(&777u64.to_le_bytes());
         let extra2 = extra_field(0x0001, &d2);
-        let (mut fs2, mut cs2, mut ho2, mut n2) = (
-            55u64,
-            u32::MAX as u64,
-            42u64,
-            "x".to_string(),
-        );
+        let (mut fs2, mut cs2, mut ho2, mut n2) = (55u64, u32::MAX as u64, 42u64, "x".to_string());
         decode_extra(&extra2, &mut fs2, &mut cs2, &mut ho2, &mut n2, 0).unwrap();
         assert_eq!(fs2, 55); // untouched
         assert_eq!(cs2, 777);
@@ -4021,13 +4079,11 @@ mod memo_tests {
         let mut bad = 0x0001u16.to_le_bytes().to_vec();
         bad.extend_from_slice(&8u16.to_le_bytes());
         bad.extend_from_slice(&[0u8; 4]);
-        let (mut fs, mut cs, mut ho, mut n) =
-            (u64::MAX, 0u64, 0u64, "x".to_string());
+        let (mut fs, mut cs, mut ho, mut n) = (u64::MAX, 0u64, 0u64, "x".to_string());
         assert!(decode_extra(&bad, &mut fs, &mut cs, &mut ho, &mut n, 0).is_err());
         // ln=0 with a sentinel field → Err (no data to pull)
         let empty_zip64 = extra_field(0x0001, &[]);
-        let (mut fs2, mut cs2, mut ho2, mut n2) =
-            (u64::MAX, 0u64, 0u64, "x".to_string());
+        let (mut fs2, mut cs2, mut ho2, mut n2) = (u64::MAX, 0u64, 0u64, "x".to_string());
         assert!(decode_extra(&empty_zip64, &mut fs2, &mut cs2, &mut ho2, &mut n2, 0).is_err());
     }
 
@@ -4040,13 +4096,11 @@ mod memo_tests {
         d.extend_from_slice(&crc.to_le_bytes());
         d.extend_from_slice("リードミー.txt".as_bytes());
         let extra = extra_field(0x7075, &d);
-        let (mut fs, mut cs, mut ho, mut name) =
-            (1u64, 2u64, 3u64, raw.to_string());
+        let (mut fs, mut cs, mut ho, mut name) = (1u64, 2u64, 3u64, raw.to_string());
         decode_extra(&extra, &mut fs, &mut cs, &mut ho, &mut name, crc).unwrap();
         assert_eq!(name, "リードミー.txt");
         // crc mismatch → original kept
-        let (mut fs2, mut cs2, mut ho2, mut name2) =
-            (1u64, 2u64, 3u64, raw.to_string());
+        let (mut fs2, mut cs2, mut ho2, mut name2) = (1u64, 2u64, 3u64, raw.to_string());
         decode_extra(&extra, &mut fs2, &mut cs2, &mut ho2, &mut name2, crc ^ 1).unwrap();
         assert_eq!(name2, "readme.txt");
         // version != 1 → ignored
@@ -4054,8 +4108,7 @@ mod memo_tests {
         d3.extend_from_slice(&crc.to_le_bytes());
         d3.extend_from_slice("other.txt".as_bytes());
         let extra3 = extra_field(0x7075, &d3);
-        let (mut fs3, mut cs3, mut ho3, mut name3) =
-            (1u64, 2u64, 3u64, raw.to_string());
+        let (mut fs3, mut cs3, mut ho3, mut name3) = (1u64, 2u64, 3u64, raw.to_string());
         decode_extra(&extra3, &mut fs3, &mut cs3, &mut ho3, &mut name3, crc).unwrap();
         assert_eq!(name3, "readme.txt");
         // invalid UTF-8 in the unicode name → Err (BadZipFile equivalent)
@@ -4063,8 +4116,7 @@ mod memo_tests {
         d4.extend_from_slice(&crc.to_le_bytes());
         d4.extend_from_slice(&[0xFF, 0xFE]);
         let extra4 = extra_field(0x7075, &d4);
-        let (mut fs4, mut cs4, mut ho4, mut name4) =
-            (1u64, 2u64, 3u64, raw.to_string());
+        let (mut fs4, mut cs4, mut ho4, mut name4) = (1u64, 2u64, 3u64, raw.to_string());
         assert!(decode_extra(&extra4, &mut fs4, &mut cs4, &mut ho4, &mut name4, crc).is_err());
     }
 
@@ -4141,7 +4193,10 @@ mod memo_tests {
         assert_eq!(rar_names(&p), Some(vec![]));
         // Truncated mid-archive: Partial semantics keep already-parsed
         // names or fail — both acceptable, panic is not.
-        make_rar3_store(&p, &[(b"a.png".to_vec(), b"1", 0), (b"b.png".to_vec(), b"22", 0)]);
+        make_rar3_store(
+            &p,
+            &[(b"a.png".to_vec(), b"1", 0), (b"b.png".to_vec(), b"22", 0)],
+        );
         let full = std::fs::read(&p).unwrap();
         std::fs::write(&p, &full[..full.len() - 8]).unwrap();
         let _ = rar_names(&p);

@@ -60,8 +60,7 @@ mod tests {
 
     fn resolve_chapters(tree: &[tree::Node], folder: &str) -> (Vec<String>, Vec<Value>) {
         let node = tree::find_tree_node(tree, folder, "").and_then(|n| n.as_folder());
-        let is_mixed =
-            node.is_some_and(|f| catalog::has_images(f) && !catalog::has_only_images(f));
+        let is_mixed = node.is_some_and(|f| catalog::has_images(f) && !catalog::has_only_images(f));
         let siblings = catalog::sibling_leaf_folders(tree, folder);
         let (chapter_folders, in_tree_names) = match &siblings {
             Some(s) if s.len() > 1 && !is_mixed => (s.clone(), true),
@@ -86,7 +85,10 @@ mod tests {
     fn work_chapters_vectors() {
         let data: Value = serde_json::from_str(WORK_CHAPTERS).unwrap();
         assert_eq!(data["format"], 1);
-        assert!(data["languages"].as_array().unwrap().contains(&json!("rust")));
+        assert!(data["languages"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rust")));
         for case in data["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let tree = build_tree(case);
@@ -221,7 +223,9 @@ mod tests {
     }
 
     fn is_spacer(im: &Value) -> bool {
-        im.get("isSpacer").and_then(|v| v.as_bool()).unwrap_or(false)
+        im.get("isSpacer")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 
     /// Rebuild unpadded `build_spread_plan` chapters from padded solo
@@ -251,7 +255,10 @@ mod tests {
                         .to_string();
                 }
                 pages.push(Value::String(
-                    im.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    im.get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 ));
             }
             // Same-chapter duplicate names cannot happen (filenames are
@@ -282,8 +289,14 @@ mod tests {
                 continue;
             }
             let key = (
-                im.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                im.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                im.get("folder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                im.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             );
             queue.entry(key).or_default().push_back(idx);
         }
@@ -293,18 +306,22 @@ mod tests {
         let mut idx_to_spread = vec![-1i64; images.len()];
         for (plan_idx, s) in plan.iter().enumerate() {
             let si = seen.entry(s.chapter_folder.clone()).or_insert(0);
-            let want_id = format!("c{}:s{}", {
-                // chapter index = position of first occurrence of this folder
-                // in plan order; derive from the id itself is circular, so
-                // count distinct folders seen so far instead.
-                let mut order: Vec<String> = Vec::new();
-                for p in plan.iter().take(plan_idx + 1) {
-                    if !order.contains(&p.chapter_folder) {
-                        order.push(p.chapter_folder.clone());
+            let want_id = format!(
+                "c{}:s{}",
+                {
+                    // chapter index = position of first occurrence of this folder
+                    // in plan order; derive from the id itself is circular, so
+                    // count distinct folders seen so far instead.
+                    let mut order: Vec<String> = Vec::new();
+                    for p in plan.iter().take(plan_idx + 1) {
+                        if !order.contains(&p.chapter_folder) {
+                            order.push(p.chapter_folder.clone());
+                        }
                     }
-                }
-                order.iter().position(|f| f == &s.chapter_folder).unwrap()
-            }, *si);
+                    order.iter().position(|f| f == &s.chapter_folder).unwrap()
+                },
+                *si
+            );
             assert_eq!(s.id, want_id, "{name} spread_id");
             *si += 1;
             let mut pop = |r: &model::PageRef| -> usize {
@@ -350,7 +367,10 @@ mod tests {
     fn solo_spreads_vs_spread_plan() {
         let data: Value = serde_json::from_str(SOLO_SPREADS).unwrap();
         assert_eq!(data["format"], 1);
-        assert!(data["languages"].as_array().unwrap().contains(&json!("rust")));
+        assert!(data["languages"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rust")));
         let cases = data["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 10, "solo-spreads case count");
         let mut ran = 0usize;
@@ -358,8 +378,12 @@ mod tests {
         for case in cases {
             let name = case["name"].as_str().unwrap();
             let images = case["images"].as_array().unwrap();
-            let boundaries: Vec<i64> =
-                case["chapterBoundaries"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+            let boundaries: Vec<i64> = case["chapterBoundaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap())
+                .collect();
             let offset = case["spreadOffset"].as_i64().unwrap();
             let chapters = solo_chapters(images, &boundaries);
             let plan = model::build_spread_plan(&chapters, offset)
@@ -388,10 +412,16 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         expected.sort();
-        assert_eq!(actual_sorted, expected, "solo-spreads divergence table mismatch");
+        assert_eq!(
+            actual_sorted, expected,
+            "solo-spreads divergence table mismatch"
+        );
         // Every divergent case must carry a classification.
         for n in &actual_sorted {
-            assert!(known_spread_divergence(n).is_some(), "missing divergence entry for {n}");
+            assert!(
+                known_spread_divergence(n).is_some(),
+                "missing divergence entry for {n}"
+            );
         }
     }
 
@@ -399,7 +429,10 @@ mod tests {
     fn chapter_padding_vs_spread_plan() {
         let data: Value = serde_json::from_str(CHAPTER_PADDING).unwrap();
         assert_eq!(data["format"], 1);
-        assert!(data["languages"].as_array().unwrap().contains(&json!("rust")));
+        assert!(data["languages"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rust")));
         let cases = data["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 9, "chapter-padding case count");
         let mut ran = 0usize;
@@ -422,8 +455,12 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: build_spread_plan failed: {e}"));
             ran += 1;
             let images = case["expectImages"].as_array().unwrap();
-            let boundaries: Vec<i64> =
-                case["expectBoundaries"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+            let boundaries: Vec<i64> = case["expectBoundaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap())
+                .collect();
             if !spreads_match(
                 name,
                 &plan,
@@ -447,9 +484,15 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         expected.sort();
-        assert_eq!(actual_sorted, expected, "chapter-padding divergence table mismatch");
+        assert_eq!(
+            actual_sorted, expected,
+            "chapter-padding divergence table mismatch"
+        );
         for n in &actual_sorted {
-            assert!(known_spread_divergence(n).is_some(), "missing divergence entry for {n}");
+            assert!(
+                known_spread_divergence(n).is_some(),
+                "missing divergence entry for {n}"
+            );
         }
     }
 }

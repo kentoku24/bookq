@@ -259,11 +259,7 @@ fn chapter_pages(
     };
     if let Some(f) = node {
         if has_only_images(f) {
-            return Ok(f
-                .children
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect());
+            return Ok(f.children.iter().map(|c| c.name().to_string()).collect());
         }
         if has_images(f) {
             return Ok(f

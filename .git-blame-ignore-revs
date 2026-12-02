@@ -1,0 +1,14 @@
+# Mass-format commits that add noise to git blame (#704).
+# git blame --ignore-revs-file .git-blame-ignore-revs  (or: git config blame.ignoreRevsFile .git-blame-ignore-revs)
+# GitHub's blame view also honors this file.
+#
+# NOTE: the SHAs below are the branch commits of the rustfmt PR — they stay
+# valid only if the PR lands with a merge commit (this repo's norm), NOT a
+# squash merge. If squashed, replace them with the squashed commit SHAs.
+#
+# Only pure format-only commits belong in this list. The conflict-resolution
+# merge (27cb699) is deliberately NOT listed: it also carries #703's semantic
+# reader_sync changes, and ignoring a content-bearing merge makes blame
+# misattribute those lines to unrelated older commits (devin-review on #708).
+349b81245c947bd68de2d276d053d11180ab43e1
+1ea4aa4a2dbd36461a149d4928f33b13274c11e9

@@ -49,7 +49,7 @@ Full deployment (requires `.env` and a `TS_AUTHKEY` in the shell or in `.env`) â
 ./prd.sh
 ```
 
-There is no linter or formatter configured.
+Rust code must stay rustfmt-clean: run `cd rust && cargo fmt --all` before committing â€” the `fmt` job in `.github/workflows/rust.yml` enforces `cargo fmt --all -- --check` on PRs that touch `rust/**` (#704). No linter is configured; rustfmt uses default settings (no rustfmt.toml), so format with a current `stable` toolchain to match CI.
 
 ## Architecture
 

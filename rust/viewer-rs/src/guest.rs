@@ -253,7 +253,10 @@ impl RedeemRateLimit {
         Self {
             inner: Arc::new(Mutex::new(RedeemRateState::default())),
             max_attempts: env_u32("BOOKQ_GUEST_REDEEM_MAX", Self::MAX_ATTEMPTS),
-            max_global_attempts: env_u32("BOOKQ_GUEST_REDEEM_GLOBAL_MAX", Self::MAX_GLOBAL_ATTEMPTS),
+            max_global_attempts: env_u32(
+                "BOOKQ_GUEST_REDEEM_GLOBAL_MAX",
+                Self::MAX_GLOBAL_ATTEMPTS,
+            ),
         }
     }
 
@@ -301,7 +304,9 @@ mod tests {
     #[test]
     fn issue_resolve_roundtrip() {
         let store = GuestStore::new();
-        let token = store.issue("a@example.com", "s1", Duration::from_secs(60)).unwrap();
+        let token = store
+            .issue("a@example.com", "s1", Duration::from_secs(60))
+            .unwrap();
         assert!(valid_token_shape(&token));
         let g = store.resolve(&token).expect("valid grant");
         assert_eq!(g.owner_email, "a@example.com");
@@ -313,7 +318,9 @@ mod tests {
         let (clock, manual) = Clock::manual();
         let store = GuestStore::with_clock_and_entropy(clock, Entropy::scripted());
         assert!(matches!(store.status("nope"), GrantStatus::Unknown));
-        let token = store.issue("a@example.com", "s1", Duration::from_millis(1)).unwrap();
+        let token = store
+            .issue("a@example.com", "s1", Duration::from_millis(1))
+            .unwrap();
         manual.advance(Duration::from_millis(2));
         assert!(matches!(store.status(&token), GrantStatus::Expired));
         assert!(store.resolve(&token).is_none());
@@ -324,17 +331,27 @@ mod tests {
         let store = GuestStore::new();
         let mut tokens = Vec::new();
         for i in 0..MAX_GRANTS {
-            tokens.push(store.issue("a@example.com", &format!("s{i}"), Duration::from_secs(60)).unwrap());
+            tokens.push(
+                store
+                    .issue("a@example.com", &format!("s{i}"), Duration::from_secs(60))
+                    .unwrap(),
+            );
         }
-        assert!(store.issue("b@example.com", "overflow", Duration::from_secs(60)).is_none());
+        assert!(store
+            .issue("b@example.com", "overflow", Duration::from_secs(60))
+            .is_none());
         assert!(tokens.iter().all(|t| store.resolve(t).is_some()));
     }
 
     #[test]
     fn revoke_session_drops_only_that_session() {
         let store = GuestStore::new();
-        let t1 = store.issue("a@example.com", "s1", Duration::from_secs(60)).unwrap();
-        let t2 = store.issue("b@example.com", "s2", Duration::from_secs(60)).unwrap();
+        let t1 = store
+            .issue("a@example.com", "s1", Duration::from_secs(60))
+            .unwrap();
+        let t2 = store
+            .issue("b@example.com", "s2", Duration::from_secs(60))
+            .unwrap();
         store.revoke_session("s1");
         assert!(store.resolve(&t1).is_none());
         assert!(store.resolve(&t2).is_some());
@@ -343,8 +360,12 @@ mod tests {
     #[test]
     fn revoke_token_drops_single_grant() {
         let store = GuestStore::new();
-        let t1 = store.issue("a@example.com", "s1", Duration::from_secs(60)).unwrap();
-        let t2 = store.issue("b@example.com", "s2", Duration::from_secs(60)).unwrap();
+        let t1 = store
+            .issue("a@example.com", "s1", Duration::from_secs(60))
+            .unwrap();
+        let t2 = store
+            .issue("b@example.com", "s2", Duration::from_secs(60))
+            .unwrap();
         store.revoke_token(&t1);
         assert!(store.resolve(&t1).is_none());
         assert!(store.resolve(&t2).is_some());

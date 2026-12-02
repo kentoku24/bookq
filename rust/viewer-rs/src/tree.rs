@@ -157,17 +157,14 @@ pub fn nodes_equal(a: &[Node], b: &[Node]) -> bool {
     })
 }
 
-
 fn facet_set_eq(a: &FacetSet, b: &FacetSet) -> bool {
     arc_vec_eq(&a.artists, &b.artists) && arc_vec_eq(&a.tags, &b.tags)
 }
 
 pub fn facets_equal(a: &FacetMap, b: &FacetMap) -> bool {
     a.len() == b.len()
-        && a.iter().all(|(path, fa)| {
-            b.get(&**path)
-                .is_some_and(|fb| facet_set_eq(fa, fb))
-        })
+        && a.iter()
+            .all(|(path, fa)| b.get(&**path).is_some_and(|fb| facet_set_eq(fa, fb)))
 }
 
 /// Equality for everything the tree response derives from the cache. The
@@ -428,7 +425,9 @@ fn invalidate_rar_family_listings(path: &Path) {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase());
             matches!(ext.as_deref(), Some("rar" | "cbr"))
-                && p.parent().map(|x| x.to_string_lossy().as_ref() == parent).unwrap_or(false)
+                && p.parent()
+                    .map(|x| x.to_string_lossy().as_ref() == parent)
+                    .unwrap_or(false)
         };
         let keys: Vec<_> = memo.map.keys().filter(|k| in_family(k)).cloned().collect();
         for k in keys {
@@ -686,7 +685,11 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
             invalidate_media_tree(target_fs, &target_abs);
         }
     }
-    let metadata_scope = if leaf == "metadata.toml" { parent_rel } else { rel };
+    let metadata_scope = if leaf == "metadata.toml" {
+        parent_rel
+    } else {
+        rel
+    };
     invalidate_metadata_prefix(metadata_scope);
     true
 }
@@ -1705,7 +1708,10 @@ mod tests {
         let partial = assemble_tree(&fs, &d, &mut partial_interner);
         let mut full_interner = Interner::default();
         let (_full_fs, full) = scan_tree_with_fs(&d, &mut full_interner).unwrap();
-        assert!(nodes_equal(&partial, &full), "partial != full for cross-parent move");
+        assert!(
+            nodes_equal(&partial, &full),
+            "partial != full for cross-parent move"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1750,5 +1756,4 @@ mod tests {
         invalidate_archive_listing(&zip);
         let _ = fs::remove_dir_all(&d);
     }
-
 }

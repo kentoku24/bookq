@@ -125,7 +125,10 @@ pub(crate) fn response(config: &Config) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         // Short-lived revalidation keeps fingerprint rotation operationally
         // possible while still letting Android/edge caches coalesce probes.
-        .header(header::CACHE_CONTROL, "public, max-age=300, must-revalidate")
+        .header(
+            header::CACHE_CONTROL,
+            "public, max-age=300, must-revalidate",
+        )
         .body(Body::from(serde_json::to_string(&statements).unwrap()))
         .unwrap()
 }
@@ -181,9 +184,6 @@ mod tests {
         );
         assert_eq!(body[0]["target"]["package_name"], json!(RELEASE_PACKAGE));
         assert_eq!(body[1]["target"]["package_name"], json!(DEBUG_PACKAGE));
-        assert_eq!(
-            body[0]["target"]["sha256_cert_fingerprints"],
-            json!([fp])
-        );
+        assert_eq!(body[0]["target"]["sha256_cert_fingerprints"], json!([fp]));
     }
 }

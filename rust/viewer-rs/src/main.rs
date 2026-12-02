@@ -1151,7 +1151,10 @@ async fn api_thumb_sprite(State(st): State<AppState>, req: Request<Body>) -> Res
 /// `GET /.well-known/assetlinks.json` — public Android Digital Asset Links
 /// statements used by domain verification and Chrome Auth Tab (#701).
 async fn serve_assetlinks(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     assetlinks::response(&st.assetlinks)
@@ -1179,7 +1182,10 @@ pub(crate) fn corrupt_session_response() -> Response {
 /// canonical callback URL, because the user-configured ingress host may be
 /// an alias while OAuth must return to configured `BASE_URL`.
 async fn auth_native_config(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     let body = match st.auth_flow.as_ref() {
@@ -1215,8 +1221,7 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
         .filter(|part| {
             part.split('=').next().is_some_and(|raw_key| {
                 let plus_decoded = raw_key.replace('+', " ");
-                percent_encoding::percent_decode_str(&plus_decoded)
-                    .decode_utf8_lossy()
+                percent_encoding::percent_decode_str(&plus_decoded).decode_utf8_lossy()
                     == "redirect_mode"
             })
         })
@@ -1251,10 +1256,7 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
         && !q.contains_key("redirect_mode")
         && !st.allow_legacy_native_auth
     {
-        return state::detail(
-            StatusCode::FORBIDDEN,
-            "legacy native auth disabled",
-        );
+        return state::detail(StatusCode::FORBIDDEN, "legacy native auth disabled");
     }
     let Some(flow) = st.auth_flow.clone() else {
         return auth_unconfigured();
@@ -1507,7 +1509,8 @@ fn authority_host(authority: &str) -> Option<String> {
 fn loopback_authority(authority: &str) -> bool {
     authority_host(authority).is_some_and(|h| {
         h.eq_ignore_ascii_case("localhost")
-            || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            || h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     })
 }
 
@@ -1656,9 +1659,7 @@ async fn reader_sync_drain(
         item: reader_sync::OutItem,
     ) -> bool {
         match item {
-            reader_sync::OutItem::Text(raw) => {
-                ws_tx.feed(Message::Text(raw.into())).await.is_ok()
-            }
+            reader_sync::OutItem::Text(raw) => ws_tx.feed(Message::Text(raw.into())).await.is_ok(),
             reader_sync::OutItem::Bulk(n) => {
                 for _ in 0..n {
                     let raw = { bulk.lock().unwrap().pop() };
@@ -1847,9 +1848,8 @@ async fn main() {
     }
     // #631 follow-up: explicit operator opt-in for the `?api_base=` mock-dev
     // flow (#237) — validated bare origins only, never the request param.
-    let csp_extra = parse_csp_extra_origins(
-        &std::env::var("BOOKQ_CSP_EXTRA_ORIGINS").unwrap_or_default(),
-    );
+    let csp_extra =
+        parse_csp_extra_origins(&std::env::var("BOOKQ_CSP_EXTRA_ORIGINS").unwrap_or_default());
     let allow_legacy_native_auth = !matches!(
         std::env::var("BOOKQ_LEGACY_NATIVE_AUTH")
             .unwrap_or_default()
@@ -1980,7 +1980,10 @@ async fn main() {
         .route(
             oauth::NATIVE_HTTPS_CALLBACK_PATH,
             any(|req: Request<Body>| async move {
-                if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+                if !matches!(
+                    *req.method(),
+                    axum::http::Method::GET | axum::http::Method::HEAD
+                ) {
                     return method_not_allowed("GET, HEAD");
                 }
                 oauth::native_callback_landing()
@@ -2196,14 +2199,29 @@ mod handler_tests {
     fn ws_origin_must_match_host_when_present() {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
-        assert!(ws_origin_allowed(&h, false), "native clients may omit Origin");
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example"));
+        assert!(
+            ws_origin_allowed(&h, false),
+            "native clients may omit Origin"
+        );
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example"),
+        );
         assert!(ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
         assert!(!ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example/path"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example/path"),
+        );
         assert!(!ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("javascript://bookq.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("javascript://bookq.example"),
+        );
         assert!(!ws_origin_allowed(&h, false));
     }
 
@@ -2211,22 +2229,40 @@ mod handler_tests {
     fn ws_origin_loopback_fixture_may_use_a_different_port() {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:39041"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4010"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:4010"),
+        );
         assert!(ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:4010"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:4010"),
+        );
         assert!(ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
         assert!(!ws_origin_allowed(&h, false));
 
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example:444"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example:444"),
+        );
         assert!(!ws_origin_allowed(&h, false));
-        assert!(ws_origin_allowed(&h, true), "test-mode LAN/fixture ports may differ");
+        assert!(
+            ws_origin_allowed(&h, true),
+            "test-mode LAN/fixture ports may differ"
+        );
 
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("192.0.2.10:8080"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://192.0.2.10:4010"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://192.0.2.10:4010"),
+        );
         assert!(!ws_origin_allowed(&h, false));
         assert!(ws_origin_allowed(&h, true));
     }

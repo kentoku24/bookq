@@ -325,10 +325,7 @@ impl PositionStore {
 
     /// Rebuild `{folders, tombstone_ts, updated_at}`; folder rows come back
     /// in rowid order → seq 0..n, matching Python dict insertion order.
-    fn load_slot(
-        conn: &rusqlite::Connection,
-        user_key: &str,
-    ) -> rusqlite::Result<Option<Slot>> {
+    fn load_slot(conn: &rusqlite::Connection, user_key: &str) -> rusqlite::Result<Option<Slot>> {
         let user_row = conn
             .query_row(
                 "SELECT tombstone_ts, updated_at FROM position_users WHERE user_key = ?1",
@@ -361,8 +358,7 @@ impl PositionStore {
             next_seq: n,
             ..Slot::default()
         };
-        for (seq, (folder, page, total, ts, tombstone, updated_at)) in
-            rows.into_iter().enumerate()
+        for (seq, (folder, page, total, ts, tombstone, updated_at)) in rows.into_iter().enumerate()
         {
             slot.folders.insert(
                 folder.clone(),
@@ -384,11 +380,7 @@ impl PositionStore {
         Ok(Some(slot))
     }
 
-    fn save_slot(
-        conn: &rusqlite::Connection,
-        user_key: &str,
-        slot: &Slot,
-    ) -> rusqlite::Result<()> {
+    fn save_slot(conn: &rusqlite::Connection, user_key: &str, slot: &Slot) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO position_users (user_key, tombstone_ts, updated_at) \
              VALUES (?1, ?2, ?3) \
@@ -416,9 +408,7 @@ impl PositionStore {
                     "INSERT INTO position_folders \
                      (user_key, folder, page, total, ts, tombstone, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-                    rusqlite::params![
-                        user_key, r.folder, r.page, r.total, r.ts, r.updated_at
-                    ],
+                    rusqlite::params![user_key, r.folder, r.page, r.total, r.ts, r.updated_at],
                 )?;
             }
         }
@@ -436,10 +426,7 @@ impl PositionStore {
             )
             .optional()?;
         if let Some(key) = key {
-            conn.execute(
-                "DELETE FROM position_folders WHERE user_key = ?1",
-                [&key],
-            )?;
+            conn.execute("DELETE FROM position_folders WHERE user_key = ?1", [&key])?;
             conn.execute("DELETE FROM position_users WHERE user_key = ?1", [&key])?;
         }
         Ok(())
@@ -460,11 +447,8 @@ impl PositionStore {
         let result = op(&mut slot);
         if result == STORED {
             if is_new_user {
-                let n: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM position_users",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let n: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM position_users", [], |r| r.get(0))?;
                 if n as usize >= POSITION_MAX_USERS {
                     Self::evict_stalest_user(&tx)?;
                 }
@@ -525,10 +509,7 @@ impl PositionStore {
             "DELETE FROM position_folders WHERE user_key = ?1",
             [user_key],
         )?;
-        tx.execute(
-            "DELETE FROM position_users WHERE user_key = ?1",
-            [user_key],
-        )?;
+        tx.execute("DELETE FROM position_users WHERE user_key = ?1", [user_key])?;
         tx.commit()
     }
 }
@@ -592,10 +573,8 @@ pub async fn list_positions(
         })
         .collect();
     let mut res = json_response(StatusCode::OK, &serde_json::json!({"positions": items}));
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
@@ -630,12 +609,10 @@ pub async fn put_position(
     };
     let key = user_key.to_string();
     let folder = folder.to_string();
-    let result = tokio::task::spawn_blocking(move || {
-        store.put_v1(&key, &folder, page, total, ts)
-    })
-    .await
-    .ok()
-    .and_then(|r| r.ok());
+    let result = tokio::task::spawn_blocking(move || store.put_v1(&key, &folder, page, total, ts))
+        .await
+        .ok()
+        .and_then(|r| r.ok());
     match result {
         // REJECTED = far-future ts — the wrong-clock guard lives in the
         // book so py/rs cannot diverge on it.
@@ -734,8 +711,7 @@ pub(crate) fn connect_user_state(
                  v{USER_STATE_SCHEMA_VERSION} — refusing to downgrade"
             );
             conn.execute_batch(VIS_SCHEMA)?;
-            let stamped: i64 =
-                conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let stamped: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             assert_eq!(
                 stamped, USER_STATE_SCHEMA_VERSION,
                 "user-state schema file stamped v{stamped}; this build \
@@ -743,10 +719,8 @@ pub(crate) fn connect_user_state(
                  USER_STATE_SCHEMA_VERSION with the DDL"
             );
             drop(conn);
-            let _ = std::fs::set_permissions(
-                path,
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
-            );
+            let _ =
+                std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
             *done = true;
         }
     }
@@ -793,7 +767,8 @@ impl VisibilityStore {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let mut stmt = tx.prepare("SELECT root FROM hidden_roots WHERE user_key = ?1 ORDER BY root")?;
+        let mut stmt =
+            tx.prepare("SELECT root FROM hidden_roots WHERE user_key = ?1 ORDER BY root")?;
         let roots = stmt
             .query_map([user_key], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -806,7 +781,12 @@ impl VisibilityStore {
     }
 
     /// `set_hidden` — bump revision only when the hidden set actually changes.
-    pub fn set_hidden(&self, user_key: &str, root: &str, hidden: bool) -> rusqlite::Result<Snapshot> {
+    pub fn set_hidden(
+        &self,
+        user_key: &str,
+        root: &str,
+        hidden: bool,
+    ) -> rusqlite::Result<Snapshot> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: bool = tx
@@ -846,7 +826,8 @@ impl VisibilityStore {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let mut stmt = tx.prepare("SELECT root FROM hidden_roots WHERE user_key = ?1 ORDER BY root")?;
+        let mut stmt =
+            tx.prepare("SELECT root FROM hidden_roots WHERE user_key = ?1 ORDER BY root")?;
         let roots = stmt
             .query_map([user_key], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -864,7 +845,11 @@ pub fn visibility_owner(user_key: &str, secret: &str) -> String {
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("hmac takes any key");
     mac.update(format!("folder-visibility:v1:{user_key}").as_bytes());
-    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// `validate_root` — normalized top-level path, no empty/../dot segments.
@@ -877,10 +862,8 @@ fn validate_root(root: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('.'))
 }
 
-const PRIVATE_HEADERS: [(&str, &str); 2] = [
-    ("cache-control", "private, no-store"),
-    ("vary", "Cookie"),
-];
+const PRIVATE_HEADERS: [(&str, &str); 2] =
+    [("cache-control", "private, no-store"), ("vary", "Cookie")];
 
 fn vis_response(owner: &str, snap: &Snapshot) -> Response {
     let body = serde_json::json!({
@@ -933,7 +916,10 @@ pub async fn get_folder_visibility(st: &AppState, user_key: &str) -> Response {
         .and_then(|r| r.ok());
     match snap {
         Some(s) => vis_response(&owner_token(st, user_key), &s),
-        None => vis_detail(StatusCode::SERVICE_UNAVAILABLE, "visibility store unavailable"),
+        None => vis_detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "visibility store unavailable",
+        ),
     }
 }
 
@@ -953,8 +939,7 @@ pub async fn put_folder_visibility(
     // Latin-1 header bytes vs ASCII owner — constant-time compare.
     let hb = header_owner.as_bytes();
     let ob = owner.as_bytes();
-    let equal = hb.len() == ob.len()
-        && hb.iter().zip(ob).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    let equal = hb.len() == ob.len() && hb.iter().zip(ob).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
     if !equal {
         return vis_detail(StatusCode::CONFLICT, "visibility owner mismatch");
     }
@@ -968,7 +953,10 @@ pub async fn put_folder_visibility(
         .trim()
         .to_lowercase();
     if ctype != "application/json" {
-        return vis_detail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected application/json");
+        return vis_detail(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json",
+        );
     }
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
         return vis_detail(StatusCode::BAD_REQUEST, "invalid JSON body");
@@ -978,7 +966,10 @@ pub async fn put_folder_visibility(
     }
     let obj = body.as_object().unwrap();
     if obj.len() != 2 || !obj.contains_key("root") || !obj.contains_key("hidden") {
-        return vis_detail(StatusCode::BAD_REQUEST, "expected exactly 'root' and 'hidden'");
+        return vis_detail(
+            StatusCode::BAD_REQUEST,
+            "expected exactly 'root' and 'hidden'",
+        );
     }
     let Some(hidden) = body["hidden"].as_bool() else {
         return vis_detail(StatusCode::BAD_REQUEST, "hidden must be a boolean");
@@ -1026,7 +1017,10 @@ pub async fn put_folder_visibility(
             .and_then(|r| r.ok());
     match snap {
         Some(s) => vis_response(&owner, &s),
-        None => vis_detail(StatusCode::SERVICE_UNAVAILABLE, "visibility store unavailable"),
+        None => vis_detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "visibility store unavailable",
+        ),
     }
 }
 
@@ -1037,12 +1031,16 @@ mod tests {
     #[test]
     fn vis_schema_version_matches_file_stamp() {
         let needle = "PRAGMA user_version = ";
-        let pos = VIS_SCHEMA.find(needle).expect("schema file must stamp user_version");
+        let pos = VIS_SCHEMA
+            .find(needle)
+            .expect("schema file must stamp user_version");
         let digits: String = VIS_SCHEMA[pos + needle.len()..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
-        let stamped: i64 = digits.parse().expect("user_version stamp must be an integer");
+        let stamped: i64 = digits
+            .parse()
+            .expect("user_version stamp must be an integer");
         assert_eq!(stamped, USER_STATE_SCHEMA_VERSION);
     }
 
@@ -1071,8 +1069,7 @@ mod tests {
     // Same vectors the Python suite runs — py/rs cannot drift on slot
     // rules. `api/vectors/positions-cases.json` is the single source.
 
-    const POSITION_CASES: &str =
-        include_str!("../../../api/vectors/positions-cases.json");
+    const POSITION_CASES: &str = include_str!("../../../api/vectors/positions-cases.json");
 
     fn subset_match(expected: &Value, actual: &Rec) -> bool {
         let folder = expected.get("folder").and_then(|v| v.as_str());
@@ -1190,12 +1187,7 @@ mod tests {
                 .as_nanos()
         ));
         let store = PositionStore::new(&dir);
-        assert_eq!(
-            store
-                .put_v1("a@x.com", "vol1", 3, 10, 100)
-                .unwrap(),
-            STORED
-        );
+        assert_eq!(store.put_v1("a@x.com", "vol1", 3, 10, 100).unwrap(), STORED);
         store.put_v1("a@x.com", "vol2", 7, 10, 200).unwrap();
         store.delete_folder("a@x.com", "vol1").unwrap();
         // "Restart": a fresh store on the same file sees the same rows.
@@ -1204,20 +1196,14 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].folder, "vol2");
         // The persisted folder tombstone rejects the wiped ts.
-        assert_eq!(
-            store2.put_v1("a@x.com", "vol1", 1, 10, 100).unwrap(),
-            STALE
-        );
+        assert_eq!(store2.put_v1("a@x.com", "vol1", 1, 10, 100).unwrap(), STALE);
         assert_eq!(
             store2.put_v1("a@x.com", "vol1", 8, 10, 300).unwrap(),
             STORED
         );
         // Per-user isolation.
         store2.put_v1("b@x.com", "vol1", 9, 10, 400).unwrap();
-        assert_eq!(
-            store2.list_positions("b@x.com", None).unwrap()[0].page,
-            9
-        );
+        assert_eq!(store2.list_positions("b@x.com", None).unwrap()[0].page, 9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1282,19 +1268,10 @@ mod tests {
         let store2 = PositionStore::new(&dir);
         assert!(store2.list_positions("u@x.com", None).unwrap().is_empty());
         // Stale writes at/below the wipe ts still can't resurrect.
-        assert_eq!(
-            store2.put_v1("u@x.com", "a", 5, 10, 200).unwrap(),
-            STALE
-        );
-        assert_eq!(
-            store2.put_v1("u@x.com", "a", 5, 10, 100).unwrap(),
-            STALE
-        );
+        assert_eq!(store2.put_v1("u@x.com", "a", 5, 10, 200).unwrap(), STALE);
+        assert_eq!(store2.put_v1("u@x.com", "a", 5, 10, 100).unwrap(), STALE);
         // A write newer than the wipe is accepted.
-        assert_eq!(
-            store2.put_v1("u@x.com", "a", 5, 10, 201).unwrap(),
-            STORED
-        );
+        assert_eq!(store2.put_v1("u@x.com", "a", 5, 10, 201).unwrap(), STORED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1310,10 +1287,7 @@ mod tests {
         assert_eq!(brecs.len(), 1);
         assert_eq!(brecs[0].page, 2);
         assert!(store.list_positions("a@x.com", None).unwrap().is_empty());
-        assert_eq!(
-            store.put_v1("b@x.com", "g", 1, 10, 400).unwrap(),
-            STORED
-        );
+        assert_eq!(store.put_v1("b@x.com", "g", 1, 10, 400).unwrap(), STORED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1327,10 +1301,7 @@ mod tests {
         // an old-ts write that was STALE is accepted again.
         store.delete_user("u@x.com").unwrap();
         assert!(store.list_positions("u@x.com", None).unwrap().is_empty());
-        assert_eq!(
-            store.put_v1("u@x.com", "a", 1, 10, 100).unwrap(),
-            STORED
-        );
+        assert_eq!(store.put_v1("u@x.com", "a", 1, 10, 100).unwrap(), STORED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1376,10 +1347,7 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            store
-                .list_positions("u@x.com", Some("b"))
-                .unwrap()[0]
-                .page,
+            store.list_positions("u@x.com", Some("b")).unwrap()[0].page,
             2
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1473,7 +1441,7 @@ mod tests {
         assert_eq!(o, visibility_owner("a@x.com", "s3cret")); // deterministic
         assert_ne!(o, visibility_owner("b@x.com", "s3cret")); // per-user
         assert_ne!(o, visibility_owner("a@x.com", "other")); // per-secret
-        // No delimiter confusion between user keys.
+                                                             // No delimiter confusion between user keys.
         assert_ne!(
             visibility_owner("a@x.com", "s"),
             visibility_owner("a@x.com.evil", "s")
@@ -1521,21 +1489,12 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert_eq!(b["detail"], "invalid ts");
         // bool is not an int
-        let (s, _) = resp_json(
-            put("f", br#"{"page":true,"total":10,"ts":5}"#).await,
-        )
-        .await;
+        let (s, _) = resp_json(put("f", br#"{"page":true,"total":10,"ts":5}"#).await).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         // fractional float rejected, integral float accepted
-        let (s, _) = resp_json(
-            put("f", br#"{"page":1.5,"total":10,"ts":5}"#).await,
-        )
-        .await;
+        let (s, _) = resp_json(put("f", br#"{"page":1.5,"total":10,"ts":5}"#).await).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-        let (s, b) = resp_json(
-            put("f", br#"{"page":1.0,"total":10,"ts":5}"#).await,
-        )
-        .await;
+        let (s, b) = resp_json(put("f", br#"{"page":1.0,"total":10,"ts":5}"#).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "ok");
         // far-future ts → wrong-clock guard
@@ -1545,16 +1504,10 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert_eq!(b["detail"], "ts too far in the future");
         // stale vs stored status mapping (folder "g" fresh slot)
-        let (s, b) = resp_json(
-            put("g", br#"{"page":3,"total":10,"ts":100}"#).await,
-        )
-        .await;
+        let (s, b) = resp_json(put("g", br#"{"page":3,"total":10,"ts":100}"#).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "ok");
-        let (s, b) = resp_json(
-            put("g", br#"{"page":4,"total":10,"ts":50}"#).await,
-        )
-        .await;
+        let (s, b) = resp_json(put("g", br#"{"page":4,"total":10,"ts":50}"#).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "stale");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1580,10 +1533,8 @@ mod tests {
         assert_eq!(items[0]["page"], 5);
         assert_eq!(items[1]["folder"], "a");
         // folder filter
-        let (_, body) = resp_json(
-            list_positions(store.clone(), "u@x.com", Some("a".into())).await,
-        )
-        .await;
+        let (_, body) =
+            resp_json(list_positions(store.clone(), "u@x.com", Some("a".into())).await).await;
         assert_eq!(body["positions"].as_array().unwrap().len(), 1);
         // unknown user → empty positions, still 200
         let (_, body) = resp_json(list_positions(store, "nobody@x.com", None).await).await;
@@ -1598,10 +1549,7 @@ mod tests {
         store.put_v1("u@x.com", "a", 1, 10, 100).unwrap();
         store.put_v1("u@x.com", "b", 2, 10, 200).unwrap();
         // folder delete → tombstone; stale re-put rejected via handler
-        let (s, b) = resp_json(
-            delete_positions(store.clone(), "u@x.com", Some("a")).await,
-        )
-        .await;
+        let (s, b) = resp_json(delete_positions(store.clone(), "u@x.com", Some("a")).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "ok");
         let (s, b) = resp_json(
@@ -1617,10 +1565,8 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "stale");
         // invalid folder → 400
-        let (s, _) = resp_json(
-            delete_positions(store.clone(), "u@x.com", Some("/bad")).await,
-        )
-        .await;
+        let (s, _) =
+            resp_json(delete_positions(store.clone(), "u@x.com", Some("/bad")).await).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         // delete-all
         let (s, b) = resp_json(delete_positions(store.clone(), "u@x.com", None).await).await;
@@ -1639,8 +1585,7 @@ mod tests {
     fn vis_state(dir: &Path) -> crate::AppState {
         let index = std::sync::Arc::new(crate::folders::IndexState::new());
         let library = dir.join("lib");
-        let registry =
-            crate::reader_sync::Registry::new(index.clone(), library.clone(), None);
+        let registry = crate::reader_sync::Registry::new(index.clone(), library.clone(), None);
         let users_store = std::sync::Arc::new(crate::users::UserStore::new(dir));
         let directory = std::sync::Arc::new(crate::users::UserDirectory::new(users_store.clone()));
         crate::AppState {
@@ -1719,8 +1664,11 @@ mod tests {
         };
         // owner header required
         let (s, _) = resp_json(
-            put(vis_headers(None, Some("application/json")), br#"{"root":"a","hidden":false}"#)
-                .await,
+            put(
+                vis_headers(None, Some("application/json")),
+                br#"{"root":"a","hidden":false}"#,
+            )
+            .await,
         )
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN);
@@ -1765,10 +1713,9 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         // invalid JSON / non-object
-        let (s, _) = resp_json(
-            put(vis_headers(Some(&owner), Some("application/json")), b"nope").await,
-        )
-        .await;
+        let (s, _) =
+            resp_json(put(vis_headers(Some(&owner), Some("application/json")), b"nope").await)
+                .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         let (s, _) = resp_json(
             put(
@@ -1788,10 +1735,9 @@ mod tests {
             br#"{"root":"a/../b","hidden":false}"#,
             br#"{"root":".hid","hidden":false}"#,
         ] {
-            let (s, _) = resp_json(
-                put(vis_headers(Some(&owner), Some("application/json")), body).await,
-            )
-            .await;
+            let (s, _) =
+                resp_json(put(vis_headers(Some(&owner), Some("application/json")), body).await)
+                    .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "body {body:?}");
         }
         // unhide of a non-hidden root: valid, no tree check needed → 200
