@@ -336,6 +336,7 @@ describe('applyUrlState — #/join/<code>?gt=<token> deep link', () => {
       joinGuest: vi.fn(() => Promise.resolve()),
       join: vi.fn(() => Promise.resolve()),
       pairActive: vi.fn(() => false),
+      pairActiveLocal: vi.fn(() => false),
     }, extra);
   }
 
@@ -460,7 +461,8 @@ describe('applyUrlState — #/join/<code>?gt=<token> deep link', () => {
     vi.unstubAllGlobals();
   });
 
-  it('active session is never torn down — panel opens, NO redeem', async () => {
+  it('guest active session is never torn down — panel opens, NO redeem', async () => {
+    globalThis.__BOOKQ_GUEST__ = 'true';
     const fetchMock = vi.fn(() => Promise.resolve({ ok: true }));
     vi.stubGlobal('fetch', fetchMock);
     const open = vi.fn();
@@ -481,6 +483,26 @@ describe('applyUrlState — #/join/<code>?gt=<token> deep link', () => {
     expect(open).toHaveBeenCalled();
     expect(location.hash).toBe(GH);
     vi.unstubAllGlobals();
+  });
+
+  it('member composite QR ignores a foreign-tab pair but respects local pairing', async () => {
+    capablePair({
+      pairActive: vi.fn(() => true),       // foreign tab heartbeat
+      pairActiveLocal: vi.fn(() => false), // this tab is free
+    });
+    const join = window.PairController.join;
+    window.PairUI = { open: vi.fn() };
+    setHash(GH);
+    fireHash();
+    expect(join).toHaveBeenCalledWith('123456');
+    expect(window.PairUI.open).toHaveBeenCalled();
+
+    join.mockClear();
+    window.PairController.pairActiveLocal = vi.fn(() => true);
+    setHash(GH);
+    fireHash();
+    expect(join).not.toHaveBeenCalled();
+    expect(location.hash).toBe(GH);   // retryable after the local pair ends
   });
 
   it('stale shell without joinGuest — no redeem, reload toast, URL kept', async () => {

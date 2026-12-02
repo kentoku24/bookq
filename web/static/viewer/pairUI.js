@@ -869,7 +869,10 @@
     els.status.addEventListener('click', e => { e.stopPropagation(); open(); });
     els.close.addEventListener('click', close);
     els.errorClose.addEventListener('click', close);
-    els.errorLeave.addEventListener('click', () => { if (ctl) ctl.leave(); });
+    els.errorLeave.addEventListener('click', () => {
+      if (ctl) ctl.leave();
+      close();   // retry starts from the chain launcher, not a dead progress pane
+    });
     // Backdrop tap dismisses like the other sheets do; a tap that lands on
     // the panel itself never reaches this branch. Right after open() the
     // double-tap grace swallows the stray second launcher tap (#160).
@@ -982,8 +985,16 @@
     els.codeInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); submitJoin(); }
     });
-    els.leaderCancel.addEventListener('click', () => { if (ctl) ctl.leave(); });
-    els.waitingCancel.addEventListener('click', () => { if (ctl) ctl.leave(); });
+    els.leaderCancel.addEventListener('click', () => {
+      if (ctl) ctl.leave();
+      close();   // the next attempt is a fresh chain-icon tap
+    });
+    els.waitingCancel.addEventListener('click', () => {
+      if (ctl) ctl.leave();
+      // A manual-code join keeps its entry surface so a mistyped code can
+      // be corrected; a chain-tap MATCH cancel closes back to the launcher.
+      if (joinView) render(); else close();
+    });
     els.swap.addEventListener('click', () => { if (ctl) ctl.swapSides(); });
     els.kick.addEventListener('click', () => {
       const peer = peerInfo(st());

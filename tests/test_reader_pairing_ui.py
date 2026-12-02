@@ -433,8 +433,9 @@ def test_leader_waiting_cancel_calls_leave(page, server):
     _only_section_visible(page, "#pair-sec-leader")
     page.click("#pair-leader-cancel")
     assert page.evaluate("window.__pairCalls") == ["create", "leave"]
+    expect(page.locator("#pair-overlay")).to_be_hidden()
     _emit(page, "{status:'ended'}")
-    _only_section_visible(page, "#pair-sec-choice")
+    expect(page.locator("#pair-overlay")).to_be_hidden()
 
 
 def test_follower_waiting_cancel_calls_leave(page, server):
@@ -1213,6 +1214,19 @@ def test_backdrop_tap_after_grace_still_dismisses(page, server):
 CONNECT_PENDING_JS = CONNECT_JS.replace(
     "return Promise.resolve(window.__pairConnectResult || null);",
     "return new Promise(r => { window.__pairConnectResolve = r; });")
+
+
+def test_chain_tap_pending_cancel_closes_panel(page, server):
+    """Cancel is a real escape affordance: it leaves the pending MATCH and
+    dismisses the progress pane instead of stranding the user on 接続中…"""
+    _with_mock(page, js=CONNECT_PENDING_JS)
+    _ensure_sidebar_open(page)
+    page.click("#pair-btn")
+    expect(page.locator("#pair-sec-waiting")).to_be_visible()
+    page.click("#pair-waiting-cancel")
+    assert page.evaluate("window.__pairCalls") == ["connect", "leave"]
+    expect(page.locator("#pair-overlay")).to_be_hidden()
+    page.evaluate("window.__pairConnectResolve(null)")
 
 
 def test_connect_pick_ignores_second_tap_while_pending(page, server):
