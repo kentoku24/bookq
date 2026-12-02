@@ -57,11 +57,17 @@ private val AUTH_TAB_BROWSER_CANDIDATES = listOf(
     "com.chrome.dev",
     "com.chrome.canary",
     "com.microsoft.emmx",
+    "com.microsoft.emmx.beta",
+    "com.microsoft.emmx.dev",
+    "com.microsoft.emmx.canary",
     "com.brave.browser",
+    "com.brave.browser_beta",
+    "com.brave.browser_nightly",
     "org.mozilla.firefox",
     "org.mozilla.firefox_beta",
     "org.mozilla.fenix",
     "com.sec.android.app.sbrowser",
+    "com.sec.android.app.sbrowser.beta",
 )
 
 @Composable
