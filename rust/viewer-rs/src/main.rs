@@ -1328,10 +1328,73 @@ async fn guest_redeem(State(st): State<AppState>, req: Request<Body>) -> Respons
 
 // ── M8: /ws/reader-sync ────────────────────────────────────────────────────
 
+fn authority_without_default_port(scheme: &str, authority: &str) -> String {
+    let a = authority.trim().to_ascii_lowercase();
+    match scheme {
+        "http" => a.strip_suffix(":80").unwrap_or(&a).to_string(),
+        "https" => a.strip_suffix(":443").unwrap_or(&a).to_string(),
+        _ => a,
+    }
+}
+
+fn authority_host(authority: &str) -> Option<String> {
+    format!("http://{authority}")
+        .parse::<axum::http::Uri>()
+        .ok()
+        .and_then(|u| u.host().map(str::to_owned))
+}
+
+fn loopback_authority(authority: &str) -> bool {
+    authority_host(authority).is_some_and(|h| {
+        h.eq_ignore_ascii_case("localhost")
+            || h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+/// Browser WebSocket handshakes carry Origin; native clients generally do
+/// not. A present Origin must be a bare http(s) origin whose authority is
+/// the Host being upgraded. Loopback test/fixture pages may use a different
+/// loopback port: a remote web attacker cannot mint a loopback Origin, while
+/// cross-origin remote handshakes remain rejected. This is the server-side
+/// CSWSH boundary while still allowing the deployment's choice of
+/// scheme/proxy and non-browser clients without an Origin header.
+fn ws_origin_allowed(headers: &axum::http::HeaderMap, test_mode: bool) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let (scheme, authority) = origin
+        .strip_prefix("http://")
+        .map(|a| ("http", a))
+        .or_else(|| origin.strip_prefix("https://").map(|a| ("https", a)))
+        .unwrap_or(("", ""));
+    if scheme.is_empty()
+        || authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || host.trim().is_empty()
+        || host.contains(['/', '?', '#', '@'])
+    {
+        return false;
+    }
+    authority_without_default_port(scheme, authority)
+        == authority_without_default_port(scheme, host)
+        || (loopback_authority(authority) && loopback_authority(host))
+        || (test_mode
+            && authority_host(authority).is_some_and(|oh| {
+                authority_host(host).is_some_and(|hh| oh.eq_ignore_ascii_case(&hh))
+            }))
+}
+
 /// `/ws/reader-sync` — non-upgrade requests fall through to the
 /// `WebSocketUpgrade` extractor's rejection; unauthenticated handshakes
 /// answer HTTP 403.
 async fn reader_sync_ws(State(st): State<AppState>, req: Request<Body>) -> Response {
+    if !ws_origin_allowed(req.headers(), st.test_mode) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some((user, is_guest)) = st.resolve_ws_user(req.headers()) else {
         return StatusCode::FORBIDDEN.into_response();
     };
@@ -1435,9 +1498,8 @@ async fn reader_sync_drain(
     ) -> bool {
         match item {
             reader_sync::OutItem::Text(raw) => ws_tx.feed(Message::Text(raw.into())).await.is_ok(),
-            reader_sync::OutItem::Bulk => {
-                bulk.lock().unwrap().pending = false;
-                loop {
+            reader_sync::OutItem::Bulk(n) => {
+                for _ in 0..n {
                     let raw = { bulk.lock().unwrap().pop() };
                     let Some(raw) = raw else { break };
                     if ws_tx.feed(Message::Text(raw.into())).await.is_err() {
@@ -1944,6 +2006,78 @@ mod handler_tests {
         let mut res = state::detail(StatusCode::OK, "ok");
         apply_security_headers(&mut res, &extra, false);
         assert!(!res.headers().contains_key("content-security-policy"));
+    }
+
+    #[test]
+    fn ws_origin_must_match_host_when_present() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
+        assert!(
+            ws_origin_allowed(&h, false),
+            "native clients may omit Origin"
+        );
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example"),
+        );
+        assert!(ws_origin_allowed(&h, false));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!ws_origin_allowed(&h, false));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example/path"),
+        );
+        assert!(!ws_origin_allowed(&h, false));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("javascript://bookq.example"),
+        );
+        assert!(!ws_origin_allowed(&h, false));
+    }
+
+    #[test]
+    fn ws_origin_loopback_fixture_may_use_a_different_port() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:39041"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:4010"),
+        );
+        assert!(ws_origin_allowed(&h, false));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:4010"),
+        );
+        assert!(ws_origin_allowed(&h, false));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!ws_origin_allowed(&h, false));
+
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example:444"),
+        );
+        assert!(!ws_origin_allowed(&h, false));
+        assert!(
+            ws_origin_allowed(&h, true),
+            "test-mode LAN/fixture ports may differ"
+        );
+
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("192.0.2.10:8080"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://192.0.2.10:4010"),
+        );
+        assert!(!ws_origin_allowed(&h, false));
+        assert!(ws_origin_allowed(&h, true));
     }
 
     /// #631 follow-up: only bare scheme://host[:port] origins survive —

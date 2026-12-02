@@ -237,10 +237,11 @@ impl LinkDriver {
         while let Ok(item) = self.rx.try_recv() {
             match item {
                 OutItem::Text(raw) => out.push(serde_json::from_str(&raw).unwrap()),
-                OutItem::Bulk => {
-                    self.bulk.lock().unwrap().pending = false;
-                    while let Some(raw) = self.bulk.lock().unwrap().pop() {
-                        out.push(serde_json::from_str(&raw).unwrap());
+                OutItem::Bulk(n) => {
+                    for _ in 0..n {
+                        if let Some(raw) = self.bulk.lock().unwrap().pop() {
+                            out.push(serde_json::from_str(&raw).unwrap());
+                        }
                     }
                 }
                 // Ordered transport close — nothing frames after it.
