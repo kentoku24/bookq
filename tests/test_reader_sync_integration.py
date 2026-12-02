@@ -212,18 +212,15 @@ def test_solo_opens_no_socket_and_pair_idle(browser, server):
 
 # ── pairing establishment ─────────────────────────────────────────────────
 
-def test_match_explicit_choice_pairs_two_devices(devs):
+def test_match_chain_tap_pairs_two_devices(devs):
     timeout = 15000
-    """The 🔗 launcher opens the pair panel; MATCH fires on the explicit
-    近くの相手とつながる pick (#160) — the first device becomes the
-    waiting leader, the second MATCHes onto it as follower,
+    """#676: the 🔗 launcher tap itself fires MATCH — the first device
+    becomes the waiting leader, the second MATCHes onto it as follower,
     auto-approve runs, and a leader work pick then lands the shared
     spread on both."""
     pl, pf = devs
-    # sidebar is open on boot → the header launcher is a real click target;
-    # #160: MATCH fires on the explicit 近くの相手とつながる pick
+    # sidebar is open on boot → the header launcher is a real click target.
     pl.locator("#pair-btn").click()
-    pl.locator("#pair-create").click()
     pl.wait_for_function(
         "() => window.PairController.state.role === 'leader'",
         timeout=timeout)
@@ -231,7 +228,6 @@ def test_match_explicit_choice_pairs_two_devices(devs):
     assert code and len(str(code)) == 6
     expect(pl.locator("#pair-sec-leader")).to_be_visible()
     pf.locator("#pair-btn").click()
-    pf.locator("#pair-create").click()
     for p in (pl, pf):
         p.wait_for_function(
             "() => window.PairController.state.status === 'connected'"
@@ -255,8 +251,7 @@ def test_match_without_a_waiter_leaves_a_joinable_code(devs):
     """The MATCH-created waiting session still exposes its code — the
     classic JOIN stays a working fallback on the very same session."""
     pl, pf = devs
-    pl.locator("#pair-btn").click()
-    pl.locator("#pair-create").click()   # 近くの相手とつながる (#160)
+    pl.locator("#pair-btn").click()   # direct MATCH (#676)
     pl.wait_for_function(
         "() => window.PairController.state.role === 'leader'"
         " && !!window.PairController.state.code", timeout=timeout)

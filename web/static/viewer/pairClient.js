@@ -630,9 +630,9 @@
     /* ── cross-tab persist record (localStorage) ──
      * guestToken stays OUT of this record on purpose: it is bearer material
      * for an origin-wide cookie, and localStorage is shared across tabs and
-     * survives the browser — only the tab-scoped sessionStorage creds carry
-     * it, so a same-tab RESUME keeps the composite `?gt=` QR while a foreign
-     * tab's adoption degrades to the code-only QR. */
+     * survives the browser. Only tab-scoped sessionStorage carries a copy
+     * before RESUME; the canonical RESUME ACK's live invitation is what
+     * re-arms the composite QR in whichever tab proves the resume credential. */
 
     function _persistRec() {
       if (!_persist) return null;
@@ -1335,11 +1335,10 @@
         _member = {sessionId: creds.sessionId, memberId: creds.memberId,
                    role: creds.role || null, resumeToken: creds.resumeToken};
         // The leader's QR guest token + join code ride with the stored
-        // creds — a RESUME ACK carries neither, so without this restore a
-        // reload degrades the leader panel to '------' and no QR. A
-        // same-tab resume keeps the composite `?gt=` QR; a foreign tab's
-        // adoption (persist record) has the code but no guestToken —
-        // code-only QR, exactly the documented degradation.
+        // creds as pre-ACK continuity (and as the legacy-server fallback).
+        // The authoritative RESUME invitation then replaces or clears them;
+        // a foreign tab has no flat token in localStorage but still receives
+        // the live grant in that ACK.
         _guestToken = creds.guestToken || null;
         _code = creds.code || null;
         _roleIntent = _member.role;
