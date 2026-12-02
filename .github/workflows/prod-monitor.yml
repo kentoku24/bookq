@@ -39,6 +39,8 @@ jobs:
       - name: Probe production endpoints
         env:
           BOOKQ_MONITOR_BASE_URL: ${{ vars.BOOKQ_MONITOR_BASE_URL }}
+          BOOKQ_MONITOR_ANDROID_PACKAGE: ${{ vars.BOOKQ_MONITOR_ANDROID_PACKAGE }}
+          BOOKQ_MONITOR_ANDROID_SHA256_CERT: ${{ vars.BOOKQ_MONITOR_ANDROID_SHA256_CERT }}
           BOOKQ_MONITOR_OUT: monitor-result.json
         run: python3 scripts/prod_monitor.py probe
 

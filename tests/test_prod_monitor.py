@@ -119,6 +119,7 @@ def _stub_fetch_ok(url, timeout):
         "/api/v1/tree": b"",
         "/static/sw.js": b"bookq-shell-v1",
         "/static/app.js": b"x" * 200_000,
+        "/.well-known/assetlinks.json": b'[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"dev.bookq.reader","sha256_cert_fingerprints":["AA:BB"]}}]',
     }
     if path == "/auth/login":
         return _http(302, headers={"location": "https://accounts.google.com/x"})
@@ -136,7 +137,7 @@ def test_run_probe_all_ok(monkeypatch):
     assert len(result["checks"]) == len(pm.CHECKS)
     assert {c["id"] for c in result["checks"]} == {
         "v1_health", "v1_version_gate", "root", "auth_login",
-        "tree_gate", "static_sw", "static_app",
+        "tree_gate", "static_sw", "static_app", "android_assetlinks",
     }
 
 

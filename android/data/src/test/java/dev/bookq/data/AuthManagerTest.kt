@@ -54,6 +54,12 @@ class AuthManagerTest {
 
     // MARK: - callback validation
 
+    private fun enqueueNativeConfig() {
+        server.enqueue(MockResponse.Builder().code(200).body(
+            """{"https_redirect":true,"callback_url":"https://bookq.example/auth/native-callback","authorized_packages":["dev.bookq.reader"]}""",
+        ).build())
+    }
+
     private suspend fun seeded(): Pair<AuthManager, InMemoryPendingLoginStore> {
         val pending = InMemoryPendingLoginStore()
         val auth = AuthManager(
@@ -62,9 +68,13 @@ class AuthManagerTest {
             exchangeClient = BookqHttp.plainClient(),
             baseUrlProvider = { server.url("/") },
         )
+        enqueueNativeConfig()
         auth.beginLogin(server.url("/"))
         return auth to pending
     }
+
+    private fun httpsCallback(state: String, code: String = "abc") =
+        "https://bookq.example/auth/native-callback#code=$code&state=$state"
 
     @Test fun wrongSchemeRejected() = runTest {
         val (auth, _) = seeded()
@@ -77,17 +87,41 @@ class AuthManagerTest {
     @Test fun missingCodeRejected() = runTest {
         val (auth, _) = seeded()
         try {
-            auth.completeLogin("bookq://auth?state=x")
+            auth.completeLogin("https://bookq.example/auth/native-callback#state=x")
             fail("expected NoCode")
         } catch (e: AuthManager.AuthError.NoCode) { }
     }
 
     @Test fun stateMismatchRejected() = runTest {
-        val (auth, pending) = seeded()
+        val (auth, _) = seeded()
         try {
-            auth.completeLogin("bookq://auth?code=c&state=WRONG")
+            auth.completeLogin(httpsCallback(state = "WRONG"))
             fail("expected StateMismatch")
         } catch (e: AuthManager.AuthError.StateMismatch) { }
+    }
+
+    @Test fun httpsCallbackMustMatchCanonicalOriginAndPath() = runTest {
+        val (auth, pending) = seeded()
+        val state = pending.load()!!.state
+        for (uri in listOf(
+            "https://evil.example/auth/native-callback#code=c&state=$state",
+            "https://bookq.example/other#code=c&state=$state",
+            "https://bookq.example/auth/native-callback?code=c&state=$state",
+        )) {
+            try {
+                auth.completeLogin(uri)
+                fail("expected MalformedCallback for $uri")
+            } catch (e: AuthManager.AuthError.MalformedCallback) { }
+        }
+    }
+
+    @Test fun customSchemeRejectedForHttpsPendingLogin() = runTest {
+        val (auth, pending) = seeded()
+        val state = pending.load()!!.state
+        try {
+            auth.completeLogin("bookq://auth?code=c&state=$state")
+            fail("expected MalformedCallback")
+        } catch (e: AuthManager.AuthError.MalformedCallback) { }
     }
 
     @Test fun noPendingLoginRejected() = runTest {
@@ -111,8 +145,9 @@ class AuthManagerTest {
             baseUrlProvider = { server.url("/") },
         )
         val state = pending.load()!!.state
+        server.takeRequest() // seeded()'s capability-discovery GET
         server.enqueue(MockResponse.Builder().code(200).body(pairJson()).build())
-        auth2.completeLogin("bookq://auth?code=abc&state=$state")
+        auth2.completeLogin(httpsCallback(state = state))
 
         val req = server.takeRequest()
         assertEquals("POST", req.method)
@@ -127,6 +162,92 @@ class AuthManagerTest {
         assertEquals(pair?.accessToken, auth2.token)
         assertEquals("u@x.jp", auth2.user.value?.email)
         assertNull(pending.load())
+    }
+
+    @Test fun nativeConfigMustAuthorizeCallingPackage() = runTest {
+        val auth = AuthManager(
+            store = InMemoryTokenStore(),
+            pendingStore = InMemoryPendingLoginStore(),
+            exchangeClient = BookqHttp.plainClient(),
+            baseUrlProvider = { server.url("/") },
+        )
+        server.enqueue(MockResponse.Builder().code(200).body(
+            """{"https_redirect":true,"callback_url":"https://bookq.example/auth/native-callback","authorized_packages":["dev.bookq.reader.debug"]}""",
+        ).build())
+        try {
+            auth.beginLogin(server.url("/"))
+            fail("expected NativeAuthUnavailable")
+        } catch (e: AuthManager.AuthError.NativeAuthUnavailable) { }
+    }
+
+    @Test fun beginLoginUsesNativeConfigAndRedirectMode() = runTest {
+        val pending = InMemoryPendingLoginStore()
+        val auth = AuthManager(
+            store = InMemoryTokenStore(),
+            pendingStore = pending,
+            exchangeClient = BookqHttp.plainClient(),
+            baseUrlProvider = { server.url("/") },
+        )
+        enqueueNativeConfig()
+        val login = auth.beginLogin(server.url("/"))
+
+        assertEquals("bookq.example", login.redirectHost)
+        assertEquals("/auth/native-callback", login.redirectPath)
+        assertTrue(login.authorizeUrl.contains("redirect_mode=https"))
+        assertTrue(login.authorizeUrl.contains("client=native"))
+        assertEquals(
+            "https://bookq.example/auth/native-callback",
+            pending.load()?.httpsCallbackUrl,
+        )
+        assertEquals("/auth/native-config", server.takeRequest().target)
+    }
+
+    @Test fun oldServerWithoutNativeConfigFailsBeforeBrowserLaunch() = runTest {
+        val (auth, _) = manager()
+        server.enqueue(MockResponse.Builder().code(404).body("{}").build())
+        try {
+            auth.beginLogin(server.url("/"))
+            fail("expected NativeAuthUnavailable")
+        } catch (e: AuthManager.AuthError.NativeAuthUnavailable) { }
+    }
+
+    /** Legacy custom-scheme callbacks are accepted only for a login that
+     *  was already persisted by a pre-upgrade app (`httpsCallbackUrl` null). */
+    @Test fun legacyPersistedLoginStillCompletes() = runTest {
+        val pending = InMemoryPendingLoginStore()
+        pending.save(PendingLogin(server.url("/").toString(), "st", "verifier"))
+        val auth = AuthManager(
+            store = InMemoryTokenStore(),
+            pendingStore = pending,
+            exchangeClient = BookqHttp.plainClient(),
+            baseUrlProvider = { server.url("/") },
+        )
+        server.enqueue(MockResponse.Builder().code(200).body(pairJson()).build())
+        auth.completeLogin("bookq://auth?code=abc&state=st")
+        assertEquals("u@x.jp", auth.user.value?.email)
+    }
+
+    @Test fun duplicateHttpsCallbackExchangesExactlyOnce() = runTest {
+        val (auth, pending) = seeded()
+        val state = pending.load()!!.state
+        val hits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(req: RecordedRequest): MockResponse {
+                hits.incrementAndGet()
+                return MockResponse.Builder().code(200)
+                    .body(pairJson())
+                    .bodyDelay(150, TimeUnit.MILLISECONDS)
+                    .build()
+            }
+        }
+        val callback = httpsCallback(state = state)
+        val user = auth.completeLogin(callback)
+        try {
+            auth.completeLogin(callback)
+            fail("expected DuplicateCallback")
+        } catch (e: AuthManager.AuthError.DuplicateCallback) { }
+        assertEquals(1, hits.get())
+        assertEquals("u@x.jp", user.email)
     }
 
     // MARK: - refresh

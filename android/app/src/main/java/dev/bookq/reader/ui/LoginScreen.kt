@@ -42,10 +42,11 @@ import dev.bookq.reader.trace.BookqTrace
 import kotlinx.coroutines.launch
 
 /**
- * RFC 8252 login: preferred path is Auth Tab (`AuthTabIntent`, callback
- * scheme `bookq` delivered in-process); where Auth Tab is unsupported the
- * browser falls back to a plain Custom Tab and the `bookq://auth`
- * intent-filter on AuthCallbackActivity completes the flow.
+ * RFC 8252 login over verified HTTPS App Links. Auth Tab receives the
+ * canonical `/auth/native-callback` redirect in-process after Digital Asset
+ * Links verification; non-Auth-Tab browsers get a plain Custom Tab with
+ * external-handler redirects enabled, which can only be a best-effort
+ * fallback for hosts represented by the manifest.
  */
 @Composable
 fun LoginScreen(graph: AppGraph) {
@@ -57,6 +58,7 @@ fun LoginScreen(graph: AppGraph) {
     val loginError by graph.loginError.collectAsStateWithLifecycle()
     val cancelMsg = stringResource(R.string.login_cancelled)
     val noBrowserMsg = stringResource(R.string.login_no_browser)
+    val verificationMsg = stringResource(R.string.login_verification_failed)
 
     // Auth Tab result → exchange the returned callback URI.
     val launcher = rememberLauncherForActivityResult(
@@ -76,9 +78,13 @@ fun LoginScreen(graph: AppGraph) {
                         snackbar.showSnackbar(cancelMsg)
                     }
                 }
+            result.resultCode == AuthTabIntent.RESULT_VERIFICATION_FAILED ||
+                result.resultCode == AuthTabIntent.RESULT_VERIFICATION_TIMED_OUT ->
+                scope.launch { snackbar.showSnackbar(verificationMsg) }
             else ->
-                scope.launch { snackbar.showSnackbar(
-                    result.resultUri?.toString() ?: cancelMsg) }
+                // Never render resultUri here: callback URIs carry the
+                // one-time code and must not land in Snackbar/log/history.
+                scope.launch { snackbar.showSnackbar(cancelMsg) }
         }
     }
 
@@ -105,20 +111,29 @@ fun LoginScreen(graph: AppGraph) {
                 graph.auth.beginLogin(base)
             } catch (e: Exception) {
                 busy = false
+                snackbar.showSnackbar(e.message ?: cancelMsg)
                 return@launch
             }
             val uri = Uri.parse(pending.authorizeUrl)
             try {
                 AuthTabIntent.Builder().build()
-                    .launch(launcher, uri, "bookq")
+                    .launch(
+                        launcher,
+                        uri,
+                        pending.redirectHost,
+                        pending.redirectPath,
+                    )
             } catch (e: Exception) {
-                // No auth-tab-capable handler — plain Custom Tab; the
-                // bookq://auth intent-filter catches the redirect. This
-                // throws too when no browser exists at all (kiosk /
-                // enterprise devices) — an uncaught throw in this scope
-                // would crash the app.
+                // No auth-tab-capable handler — best-effort plain Custom
+                // Tab. External-handler redirects let a verified App Link
+                // leave the tab on browsers that honor that contract; it is
+                // not a substitute for Auth Tab on arbitrary self-hosted
+                // hosts. This also throws when no browser exists at all.
                 try {
-                    CustomTabsIntent.Builder().build().launchUrl(act, uri)
+                    CustomTabsIntent.Builder()
+                        .setSendToExternalDefaultHandlerEnabled(true)
+                        .build()
+                        .launchUrl(act, uri)
                 } catch (e2: Exception) {
                     busy = false
                     snackbar.showSnackbar(noBrowserMsg)

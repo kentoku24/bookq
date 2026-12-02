@@ -64,19 +64,45 @@ adb shell am start -n dev.bookq.reader.debug/dev.bookq.reader.MainActivity \
 
 ## 認証
 
-RFC 8252 PKCE（`app/auth_token.py` が契約、iOS と同一）。`GET
-/auth/login?client=native&code_challenge=<S256>&code_challenge_method=S256&state=<csrf>`
-→ **Auth Tab**（`AuthTabIntent`、非対応時は Custom Tab + `bookq://auth`
-intent-filter の `AuthCallbackActivity`）→ Google OAuth →
-`bookq://auth?code=<one-time>&state=…`（state 照合必須、pending login は
-ファイル永続化でプロセス死に耐える）→ `POST /api/v1/auth/token` で
-`authorization_code` + `code_verifier` を交換。access JWT（1h）+ refresh（30d、
-rotation）の pair は AndroidKeyStore AES-256-GCM で暗号化し
+RFC 8252 PKCE + **HTTPS App Links / Digital Asset Links**（#701）。ログイン開始前に
+`GET /auth/native-config`（無認証 capability endpoint）を読み、サーバーが
+`https_redirect=true`・canonical `callback_url`・自 package を含む
+`authorized_packages` を返すことを確認する。返らない
+旧サーバー・assetlinks 未設定サーバーではブラウザを開かず「サーバー更新/設定が必要」
+として fail-fast する（mixed-version の silent fallback は無い）。
+
+ブラウザ遷移は canonical callback origin から始める。ユーザー設定のサーバー URL が
+ts.net 等の ingress alias でも、OAuth tx cookie は host 固定なので `callback_url` から
+導いた canonical base の `/auth/login` を開く。token exchange は cookie を使わないため、
+従来どおり接続済みの設定 base に対して行う。
+
+フローは `GET /auth/login?client=native&code_challenge=<S256>&code_challenge_method=S256&state=<csrf>&redirect_mode=https`
+→ **Auth Tab**（`AuthTabIntent` の HTTPS overload、`redirectHost`/`redirectPath` は
+native-config の canonical callback）→ Google OAuth →
+`https://<canonical>/auth/native-callback#code=<one-time>&state=…`。code/state は
+fragment にあるためサーバー access log・fallback HTML には送られない。Auth Tab /
+Android App Links が callback host とアプリ署名の対応を Digital Asset Links で検証し、
+アプリ側は callback の scheme/host/port/path と `state` を pending login に照合する。
+Auth Tab と manifest deep-link の両経路で同じ URI が届いても、AuthManager の mutex +
+短期 dedupe で one-time code を exactly-once で交換する。エラー表示に callback URI
+自体を出さない（code 漏洩防止）。
+
+非対応ブラウザでは `setSendToExternalDefaultHandlerEnabled(true)` 付き Custom Tab に
+落ちるが、これは best-effort。manifest に書ける production host 以外（任意の self-hosted
+host）ではプラットフォーム App Link への handoff を保証できないため、Auth Tab 対応
+ブラウザを要求する。`bookq://auth` custom scheme はアップグレード前アプリが永続化した
+pending login の移行互換としてだけ受け付ける。新規 Android ログインでは custom scheme
+へ downgrade しない。iOS は引き続き legacy custom scheme を使う。
+
+`POST /api/v1/auth/token` で `authorization_code` + `code_verifier` を交換。access
+JWT（1h）+ refresh（30d、rotation）の pair は AndroidKeyStore AES-256-GCM で暗号化し
 `noBackupFilesDir` に原子保存（バックアップ・端末移行の対象外）。401 →
 single-flight refresh → 1 回 retry。identity は JWT claims（`sub`/`name`/`picture`）。
 
 native フローは TEST_MODE でも Google OAuth を通る。dev でのフロー検証には
-`AuthManager.testSeed` か実 OAuth が必要。
+`AuthManager.testSeed` か実 OAuth が必要。HTTPS App Links は public に検証可能な
+canonical HTTPS origin が前提で、localhost/dev サーバーでは実 OAuth round-trip ではなく
+unit test / testSeed を使う。
 
 ## モジュール構成
 

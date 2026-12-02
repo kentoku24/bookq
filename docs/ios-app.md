@@ -84,6 +84,11 @@ native フローは TEST_MODE でも Google OAuth を通る（`?client=native` �
 `_TEST_MODE` をバイパスしない）。dev 環境でのアプリ側フロー検証には
 `AuthManager.testSeed(_:)` フックか実 OAuth が必要。
 
+Android は #701 で HTTPS App Links callback に移行したが、iOS は引き続き
+`bookq://auth` custom scheme を使う。サーバーは `redirect_mode=https` を付けない
+legacy native flow を iOS 向けに残している。legacy flow は custom scheme の ownership
+を証明できないため、長期的には iOS Universal Links / AASA への移行と legacy 停止が必要。
+
 ## 構成
 
 | パス | 役割 |
