@@ -26,8 +26,7 @@ use super::{
 use crate::folders::IndexState;
 
 fn cases_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../api/reader-sync-cases.json")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../api/reader-sync-cases.json")
 }
 
 // ── resolver manifest construction ───────────────────────────────────
@@ -99,8 +98,12 @@ fn resolve_obj(v: &Value, b: &HashMap<String, Value>) -> Value {
 }
 
 /// Bind dynamic values an implementation issues into wire frames.
-fn harvest(b: &mut HashMap<String, Value>, linkname: &str, frame: &Value,
-           senders: &HashMap<String, String>) {
+fn harvest(
+    b: &mut HashMap<String, Value>,
+    linkname: &str,
+    frame: &Value,
+    senders: &HashMap<String, String>,
+) {
     if frame["type"] == "HELLO" {
         if let Some(l) = frame["link"].as_str() {
             b.insert(format!("{linkname}.link"), l.into());
@@ -201,22 +204,30 @@ struct LinkDriver {
 }
 
 impl LinkDriver {
-    async fn attach(
-        reg: &Arc<Registry>,
-        user: Option<Value>,
-        guest_token: Option<String>,
-    ) -> Self {
+    async fn attach(reg: &Arc<Registry>, user: Option<Value>, guest_token: Option<String>) -> Self {
         let (tx, rx) = mpsc::channel(reg.send_queue_max());
         let (close_tx, close_rx) = watch::channel(None);
-        let link = Link::new(tx, close_tx, user, guest_token, reg.clock.now(),
-                             reg.heartbeat_interval());
+        let link = Link::new(
+            tx,
+            close_tx,
+            user,
+            guest_token,
+            reg.clock.now(),
+            reg.heartbeat_interval(),
+        );
         let bulk = link.bulk.clone();
         let link_id = reg
             .inner
             .lock()
             .await
             .register_link(link, reg.heartbeat_interval());
-        Self { link_id, rx, bulk, deferred: VecDeque::new(), _close_rx: close_rx }
+        Self {
+            link_id,
+            rx,
+            bulk,
+            deferred: VecDeque::new(),
+            _close_rx: close_rx,
+        }
     }
 
     /// Every pending outbound frame currently in the transport queues,
@@ -225,9 +236,7 @@ impl LinkDriver {
         let mut out = Vec::new();
         while let Ok(item) = self.rx.try_recv() {
             match item {
-                OutItem::Text(raw) => {
-                    out.push(serde_json::from_str(&raw).unwrap())
-                }
+                OutItem::Text(raw) => out.push(serde_json::from_str(&raw).unwrap()),
                 OutItem::Bulk(n) => {
                     for _ in 0..n {
                         if let Some(raw) = self.bulk.lock().unwrap().pop() {
@@ -449,10 +458,14 @@ async fn run_case(doc: &Value, case: &Value) {
     // Canonical shared setup for cases that start from an established pair.
     if let Some(setup) = case.get("setup").and_then(|v| v.as_str()) {
         let users = case.get("users").cloned().unwrap_or(json!({}));
-        drv.attach("L1", user_json(&users["L1"]).or_else(|| {
-            Some(json!({"email": "alice@example.com", "name": "Alice",
+        drv.attach(
+            "L1",
+            user_json(&users["L1"]).or_else(|| {
+                Some(json!({"email": "alice@example.com", "name": "Alice",
                         "picture": ""}))
-        }), None)
+            }),
+            None,
+        )
         .await;
         drain_harvest(&mut drv, "L1").await;
         let l1_features = case
@@ -460,14 +473,22 @@ async fn run_case(doc: &Value, case: &Value) {
             .and_then(|f| f.get("L1"))
             .cloned()
             .unwrap_or_else(|| json!([]));
-        drv.send("L1", json!({"v":1,"requestId":"c1","sessionId":null,
+        drv.send(
+            "L1",
+            json!({"v":1,"requestId":"c1","sessionId":null,
                  "workEpoch":0,"baseRevision":0,"type":"CREATE",
-                 "payload":{"features": l1_features}})).await;
+                 "payload":{"features": l1_features}}),
+        )
+        .await;
         drain_harvest(&mut drv, "L1").await;
-        drv.attach("L2", user_json(&users["L2"]).or_else(|| {
-            Some(json!({"email": "alice@example.com", "name": "Bob",
+        drv.attach(
+            "L2",
+            user_json(&users["L2"]).or_else(|| {
+                Some(json!({"email": "alice@example.com", "name": "Bob",
                         "picture": ""}))
-        }), None)
+            }),
+            None,
+        )
         .await;
         drain_harvest(&mut drv, "L2").await;
         let l2_features = case
@@ -475,37 +496,57 @@ async fn run_case(doc: &Value, case: &Value) {
             .and_then(|f| f.get("L2"))
             .cloned()
             .unwrap_or_else(|| json!([]));
-        drv.send("L2", json!({"v":1,"requestId":"j1","sessionId":null,
+        drv.send(
+            "L2",
+            json!({"v":1,"requestId":"j1","sessionId":null,
                  "workEpoch":0,"baseRevision":0,"type":"JOIN",
-                 "payload":{"code":"@code", "features": l2_features}})).await;
+                 "payload":{"code":"@code", "features": l2_features}}),
+        )
+        .await;
         drain_harvest(&mut drv, "L1").await;
         drain_harvest(&mut drv, "L2").await;
-        drv.send("L1", json!({"v":1,"requestId":"a1","sessionId":"@session",
+        drv.send(
+            "L1",
+            json!({"v":1,"requestId":"a1","sessionId":"@session",
                  "workEpoch":0,"baseRevision":1,"type":"APPROVE",
-                 "payload":{"memberId":"@L2.member"}})).await;
+                 "payload":{"memberId":"@L2.member"}}),
+        )
+        .await;
         drain_harvest(&mut drv, "L1").await;
         drain_harvest(&mut drv, "L2").await;
         if setup == "paired_open" || setup == "reading" {
             let spec = &specs[rkey.unwrap()];
-            drv.send("L1", json!({"v":1,"requestId":"o1",
+            drv.send(
+                "L1",
+                json!({"v":1,"requestId":"o1",
                      "sessionId":"@session","workEpoch":0,"baseRevision":2,
                      "type":"OPEN_WORK",
                      "payload":{"folder": rkey,
                                 "page": {"folder": rkey,
                                          "name": spec["chapters"][0]["pages"][0]},
-                                "offset": spec["offset"]}})).await;
+                                "offset": spec["offset"]}}),
+            )
+            .await;
             drain_harvest(&mut drv, "L1").await;
             drain_harvest(&mut drv, "L2").await;
         }
         if setup == "reading" {
-            drv.send("L1", json!({"v":1,"requestId":"r1",
+            drv.send(
+                "L1",
+                json!({"v":1,"requestId":"r1",
                      "sessionId":"@session","workEpoch":1,"baseRevision":4,
-                     "type":"READY","payload":{"manifestVersion":1}})).await;
+                     "type":"READY","payload":{"manifestVersion":1}}),
+            )
+            .await;
             drain_harvest(&mut drv, "L1").await;
             drain_harvest(&mut drv, "L2").await;
-            drv.send("L2", json!({"v":1,"requestId":"r2",
+            drv.send(
+                "L2",
+                json!({"v":1,"requestId":"r2",
                      "sessionId":"@session","workEpoch":1,"baseRevision":5,
-                     "type":"READY","payload":{"manifestVersion":1}})).await;
+                     "type":"READY","payload":{"manifestVersion":1}}),
+            )
+            .await;
             drain_harvest(&mut drv, "L1").await;
             drain_harvest(&mut drv, "L2").await;
         }
@@ -520,9 +561,12 @@ async fn run_case(doc: &Value, case: &Value) {
                     .get("guestToken")
                     .map(|v| resolve_obj(v, &drv.b()))
                     .and_then(|v| v.as_str().map(str::to_string));
-                drv.attach(step["as"].as_str().unwrap(),
-                           user_json(&step["user"]), guest_token)
-                    .await;
+                drv.attach(
+                    step["as"].as_str().unwrap(),
+                    user_json(&step["user"]),
+                    guest_token,
+                )
+                .await;
             }
             "detach" => drv.detach(step["link"].as_str().unwrap()).await,
             "send" => {
@@ -562,9 +606,9 @@ async fn run_case(doc: &Value, case: &Value) {
                 let count = match step.get("count") {
                     None => None,
                     Some(v) => {
-                        let n = v
-                            .as_u64()
-                            .unwrap_or_else(|| panic!("{at}: entropy_fail count must be a positive integer"));
+                        let n = v.as_u64().unwrap_or_else(|| {
+                            panic!("{at}: entropy_fail count must be a positive integer")
+                        });
                         if n == 0 {
                             panic!("{at}: entropy_fail count must be a positive integer");
                         }

@@ -160,11 +160,7 @@ fn bearer_claims(
 }
 
 /// `_user_from_bearer` on an already-extracted token.
-pub fn validate_bearer(
-    token: &str,
-    secret: &str,
-    directory: &UserDirectory,
-) -> Option<Identity> {
+pub fn validate_bearer(token: &str, secret: &str, directory: &UserDirectory) -> Option<Identity> {
     let claims = bearer_claims(token, secret, directory)?;
     Some(Identity {
         email: claims.get("sub")?.as_str()?.to_lowercase(),
@@ -218,7 +214,11 @@ pub fn resolve(
     // still return it as the caller, and the Bearer may be someone else.
     match session_lookup(headers, session_key) {
         SessionLookup::User(u) => {
-            match u.get("email").and_then(|e| e.as_str()).filter(|e| !e.is_empty()) {
+            match u
+                .get("email")
+                .and_then(|e| e.as_str())
+                .filter(|e| !e.is_empty())
+            {
                 // #373: the Bearer path re-checks active membership on
                 // every request; the session cookie gets the same evaluation
                 // so a removed member loses access now, not at cookie
@@ -485,7 +485,11 @@ pub fn resolve_ws_user(
     }
     match session_lookup(headers, session_key) {
         SessionLookup::User(u) => {
-            match u.get("email").and_then(|e| e.as_str()).filter(|e| !e.is_empty()) {
+            match u
+                .get("email")
+                .and_then(|e| e.as_str())
+                .filter(|e| !e.is_empty())
+            {
                 // #373: same membership re-evaluation as `resolve` — a
                 // removed member fails the handshake; the Bearer fallback
                 // below still applies.
@@ -500,9 +504,7 @@ pub fn resolve_ws_user(
         SessionLookup::Corrupt => return None,
         SessionLookup::Absent | SessionLookup::NoUser => {}
     }
-    if let Some(claims) = bearer_token(headers)
-        .and_then(|t| bearer_claims(t, secret, directory))
-    {
+    if let Some(claims) = bearer_token(headers).and_then(|t| bearer_claims(t, secret, directory)) {
         let email = claims.get("sub")?.as_str()?.to_lowercase();
         let mut u = serde_json::Map::new();
         u.insert("email".into(), Value::String(email.clone()));
@@ -559,20 +561,14 @@ mod tests {
         assert!(matches!(secret_key_posture(""), SecretKeyPosture::Missing));
         // Whitespace-only is NOT missing — the raw value is non-empty, so
         // session_key()/bearer_claims() keep auth enabled with a weak key.
-        assert!(matches!(
-            secret_key_posture("   "),
-            SecretKeyPosture::Weak
-        ));
+        assert!(matches!(secret_key_posture("   "), SecretKeyPosture::Weak));
         // Whitespace-only is weak at ANY length — raw len() would call a
         // 40-space key "Strong" while it is trivially guessable.
         assert!(matches!(
             secret_key_posture(&" ".repeat(40)),
             SecretKeyPosture::Weak
         ));
-        assert!(matches!(
-            secret_key_posture(SECRET),
-            SecretKeyPosture::Weak
-        ));
+        assert!(matches!(secret_key_posture(SECRET), SecretKeyPosture::Weak));
         assert!(matches!(
             secret_key_posture("0123456789abcdef0123456789abcdef"),
             SecretKeyPosture::Strong
@@ -641,8 +637,26 @@ mod tests {
     #[test]
     fn rejects_bad_signature_and_alg() {
         assert!(validate_bearer(&fresh(3600), "wrong-key", &allowlist()).is_none());
-        assert!(validate_bearer(&mint("{\"sub\":\"a@example.com\",\"exp\":9999999999}", "none", SECRET), SECRET, &allowlist()).is_none());
-        assert!(validate_bearer(&mint("{\"sub\":\"a@example.com\",\"exp\":9999999999}", "RS256", SECRET), SECRET, &allowlist()).is_none());
+        assert!(validate_bearer(
+            &mint(
+                "{\"sub\":\"a@example.com\",\"exp\":9999999999}",
+                "none",
+                SECRET
+            ),
+            SECRET,
+            &allowlist()
+        )
+        .is_none());
+        assert!(validate_bearer(
+            &mint(
+                "{\"sub\":\"a@example.com\",\"exp\":9999999999}",
+                "RS256",
+                SECRET
+            ),
+            SECRET,
+            &allowlist()
+        )
+        .is_none());
     }
 
     #[test]
@@ -660,7 +674,11 @@ mod tests {
             .as_secs() as i64;
         assert!(validate_bearer(
             &mint(
-                &format!("{{\"sub\":\"a@example.com\",\"iat\":{},\"exp\":{}}}", now + 999, now + 3600),
+                &format!(
+                    "{{\"sub\":\"a@example.com\",\"iat\":{},\"exp\":{}}}",
+                    now + 999,
+                    now + 3600
+                ),
                 "HS256",
                 SECRET
             ),
@@ -715,7 +733,10 @@ mod tests {
             h.insert(header::COOKIE, header::HeaderValue::from_str(c).unwrap());
         }
         if let Some(a) = auth {
-            h.insert(header::AUTHORIZATION, header::HeaderValue::from_str(a).unwrap());
+            h.insert(
+                header::AUTHORIZATION,
+                header::HeaderValue::from_str(a).unwrap(),
+            );
         }
         h
     }
@@ -745,7 +766,14 @@ mod tests {
     fn session_cookie_identifies_caller() {
         let cookie = sign_session(SECRET, USER_JSON.as_bytes(), now_ts());
         let h = headers_with(Some(&format!("session={cookie}")), None);
-        match resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()) {
+        match resolve(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &allowlist(),
+            &GuestStore::new(),
+        ) {
             Caller::User(u) => assert_eq!(u.email, "a@example.com"), // lowercased
             Caller::Delegate => panic!("valid session delegated"),
             Caller::Guest(_) => panic!("session resolved as guest"),
@@ -760,7 +788,14 @@ mod tests {
         let cookie = sign_session(SECRET, payload, now_ts());
         assert!(cookie.split('.').next().unwrap().contains('+'));
         let h = headers_with(Some(&format!("session={cookie}")), None);
-        match resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()) {
+        match resolve(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &allowlist(),
+            &GuestStore::new(),
+        ) {
             Caller::User(u) => assert_eq!(u.email, "a@example.com"),
             Caller::Delegate => panic!("standard-b64 session delegated"),
             Caller::Guest(_) => panic!("session resolved as guest"),
@@ -777,7 +812,14 @@ mod tests {
             Some(&format!("session={cookie}")),
             Some(&format!("Bearer {}", bearer_for("b@example.com", 3600))),
         );
-        match resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &list, &GuestStore::new()) {
+        match resolve(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &list,
+            &GuestStore::new(),
+        ) {
             Caller::User(u) => assert_eq!(u.email, "a@example.com"),
             Caller::Delegate => panic!("valid session delegated"),
             Caller::Guest(_) => panic!("session resolved as guest"),
@@ -795,7 +837,14 @@ mod tests {
         // → Delegate.
         let h = headers_with(Some(&format!("session={good}; session={forged}")), None);
         assert!(matches!(
-            resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()),
+            resolve(
+                &h,
+                false,
+                SECRET,
+                session_key(SECRET).as_ref(),
+                &allowlist(),
+                &GuestStore::new()
+            ),
             Caller::Delegate
         ));
         // Forged first, across separate Cookie headers: the valid one wins.
@@ -808,7 +857,14 @@ mod tests {
             header::COOKIE,
             header::HeaderValue::from_str(&format!("session={good}")).unwrap(),
         );
-        match resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()) {
+        match resolve(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &allowlist(),
+            &GuestStore::new(),
+        ) {
             Caller::User(u) => assert_eq!(u.email, "a@example.com"),
             Caller::Delegate => panic!("last valid session lost"),
             Caller::Guest(_) => panic!("session resolved as guest"),
@@ -832,7 +888,14 @@ mod tests {
             );
             assert!(
                 matches!(
-                    resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &list, &GuestStore::new()),
+                    resolve(
+                        &h,
+                        false,
+                        SECRET,
+                        session_key(SECRET).as_ref(),
+                        &list,
+                        &GuestStore::new()
+                    ),
                     Caller::Delegate
                 ),
                 "payload {payload:?} fell through to bearer"
@@ -850,7 +913,14 @@ mod tests {
             Some(&format!("Bearer {}", bearer_for("a@example.com", 3600))),
         );
         assert!(matches!(
-            resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()),
+            resolve(
+                &h,
+                false,
+                SECRET,
+                session_key(SECRET).as_ref(),
+                &allowlist(),
+                &GuestStore::new()
+            ),
             Caller::Delegate
         ));
     }
@@ -866,7 +936,14 @@ mod tests {
             Some(&format!("session={cookie}")),
             Some(&format!("Bearer {bearer}")),
         );
-        match resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &list, &GuestStore::new()) {
+        match resolve(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &list,
+            &GuestStore::new(),
+        ) {
             Caller::User(u) => assert_eq!(u.email, "b@example.com"),
             Caller::Delegate => panic!("bearer after bad session delegated"),
             Caller::Guest(_) => panic!("bearer resolved as guest"),
@@ -883,7 +960,14 @@ mod tests {
         // No Bearer → the request is simply unauthenticated.
         let h = headers_with(Some(&format!("session={cookie}")), None);
         assert!(matches!(
-            resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()),
+            resolve(
+                &h,
+                false,
+                SECRET,
+                session_key(SECRET).as_ref(),
+                &allowlist(),
+                &GuestStore::new()
+            ),
             Caller::Delegate
         ));
         // A valid Bearer still wins — the disallowed session yields no
@@ -892,7 +976,14 @@ mod tests {
             Some(&format!("session={cookie}")),
             Some(&format!("Bearer {}", bearer_for("a@example.com", 3600))),
         );
-        match resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()) {
+        match resolve(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &allowlist(),
+            &GuestStore::new(),
+        ) {
             Caller::User(u) => assert_eq!(u.email, "a@example.com"),
             Caller::Delegate => panic!("bearer after disallowed session delegated"),
             Caller::Guest(_) => panic!("bearer resolved as guest"),
@@ -906,17 +997,27 @@ mod tests {
             "{\"user\":{\"email\":\"b@example.com\",\"name\":\"Bob\",\"picture\":\"\"}}";
         let cookie = sign_session(SECRET, REMOVED_JSON.as_bytes(), now_ts());
         let h = headers_with(Some(&format!("session={cookie}")), None);
-        assert!(
-            resolve_ws_user(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new())
-                .is_none()
-        );
+        assert!(resolve_ws_user(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &allowlist(),
+            &GuestStore::new()
+        )
+        .is_none());
         // An allowlisted session still resolves.
         let good = sign_session(SECRET, USER_JSON.as_bytes(), now_ts());
         let h = headers_with(Some(&format!("session={good}")), None);
-        assert!(
-            resolve_ws_user(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new())
-                .is_some()
-        );
+        assert!(resolve_ws_user(
+            &h,
+            false,
+            SECRET,
+            session_key(SECRET).as_ref(),
+            &allowlist(),
+            &GuestStore::new()
+        )
+        .is_some());
     }
 
     /// `SESSION_MAX_AGE` mirrors the Python-era `SessionMiddleware(max_age=86400 * 7)`
@@ -935,14 +1036,28 @@ mod tests {
         let cookie = sign_session(SECRET, b"{\"other\":1}", now_ts());
         let h = headers_with(Some(&format!("session={cookie}")), None);
         assert!(matches!(
-            resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()),
+            resolve(
+                &h,
+                false,
+                SECRET,
+                session_key(SECRET).as_ref(),
+                &allowlist(),
+                &GuestStore::new()
+            ),
             Caller::Delegate
         ));
         // Signed but older than SESSION_MAX_AGE.
         let old = sign_session(SECRET, USER_JSON.as_bytes(), now_ts() - (86400 * 8) as u64);
         let h = headers_with(Some(&format!("session={old}")), None);
         assert!(matches!(
-            resolve(&h, false, SECRET, session_key(SECRET).as_ref(), &allowlist(), &GuestStore::new()),
+            resolve(
+                &h,
+                false,
+                SECRET,
+                session_key(SECRET).as_ref(),
+                &allowlist(),
+                &GuestStore::new()
+            ),
             Caller::Delegate
         ));
     }
@@ -984,7 +1099,11 @@ mod tests {
         // once the WS tick runs revoke_owner).
         let store = GuestStore::new();
         let token = store
-            .issue("stranger@example.com", "s1", std::time::Duration::from_secs(60))
+            .issue(
+                "stranger@example.com",
+                "s1",
+                std::time::Duration::from_secs(60),
+            )
             .unwrap();
         let h = headers_with(Some(&format!("bookq_guest={token}")), None);
         assert!(matches!(
@@ -1045,7 +1164,11 @@ mod tests {
         // Non-member owner → no fallback identity.
         let store2 = GuestStore::new();
         let token2 = store2
-            .issue("stranger@example.com", "s1", std::time::Duration::from_secs(60))
+            .issue(
+                "stranger@example.com",
+                "s1",
+                std::time::Duration::from_secs(60),
+            )
             .unwrap();
         let h2 = headers_with(Some(&format!("bookq_guest={token2}")), None);
         assert!(resolve_ws_user(

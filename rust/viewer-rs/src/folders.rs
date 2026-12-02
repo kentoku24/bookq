@@ -226,9 +226,9 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
         // The signature is only a cheap change detector. Generation follows
         // the semantic tree so signature-less scoped snapshots and metadata /
         // archive-content changes stay honest after a full rebuild too.
-        let changed = c
-            .as_ref()
-            .is_some_and(|old| !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets));
+        let changed = c.as_ref().is_some_and(|old| {
+            !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets)
+        });
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         data.signature = sig;
         snapshot_save(&data);
@@ -353,9 +353,9 @@ async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<Reb
     let folders = data.comics.len();
     let result = {
         let mut c = st.cache.lock().await;
-        let changed = c
-            .as_ref()
-            .is_some_and(|old| !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets));
+        let changed = c.as_ref().is_some_and(|old| {
+            !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets)
+        });
         let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(data.generation);
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         let result = RebuildResult {
@@ -370,10 +370,7 @@ async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<Reb
     Some(result)
 }
 
-pub async fn force_rebuild_detailed(
-    st: &Arc<IndexState>,
-    library: &Path,
-) -> Option<RebuildResult> {
+pub async fn force_rebuild_detailed(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
     let _write = st.updating.lock().await;
     force_rebuild_inner(st, library).await
 }

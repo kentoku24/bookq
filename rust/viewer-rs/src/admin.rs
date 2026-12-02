@@ -13,8 +13,8 @@ use axum::{
 };
 
 use crate::{
-    admin_ui, auth, caller, corrupt_session, corrupt_session_response,
-    method_not_allowed, state, users, AppState,
+    admin_ui, auth, caller, corrupt_session, corrupt_session_response, method_not_allowed, state,
+    users, AppState,
 };
 
 // ── #608: /admin ───────────────────────────────────────────────────────────
@@ -162,7 +162,11 @@ pub(crate) async fn admin_page(State(st): State<AppState>, req: Request<Body>) -
     let mut res = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .body(if head { Body::empty() } else { Body::from(body) })
+        .body(if head {
+            Body::empty()
+        } else {
+            Body::from(body)
+        })
         .unwrap();
     admin_private_headers(&mut res);
     res.headers_mut()
@@ -237,7 +241,10 @@ pub(crate) async fn admin_users_add(State(st): State<AppState>, req: Request<Bod
     admin_member_action(st, req, MemberAction::Add).await
 }
 
-pub(crate) async fn admin_users_disable(State(st): State<AppState>, req: Request<Body>) -> Response {
+pub(crate) async fn admin_users_disable(
+    State(st): State<AppState>,
+    req: Request<Body>,
+) -> Response {
     admin_member_action(st, req, MemberAction::Disable).await
 }
 
@@ -245,11 +252,7 @@ pub(crate) async fn admin_users_enable(State(st): State<AppState>, req: Request<
     admin_member_action(st, req, MemberAction::Enable).await
 }
 
-async fn admin_member_action(
-    st: AppState,
-    req: Request<Body>,
-    action: MemberAction,
-) -> Response {
+async fn admin_member_action(st: AppState, req: Request<Body>, action: MemberAction) -> Response {
     // Gate order matters: identity → role → CSRF → body. Nothing is read
     // (or written) for a caller who is not an admin on this same origin.
     if *req.method() != axum::http::Method::POST {
@@ -281,9 +284,7 @@ async fn admin_member_action(
     let target_email =
         users::normalize_email(&email).unwrap_or_else(|| email.trim().to_lowercase());
     let result = tokio::task::spawn_blocking(move || match action {
-        MemberAction::Add | MemberAction::Enable => {
-            store.add_member(&email, &actor_email)
-        }
+        MemberAction::Add | MemberAction::Enable => store.add_member(&email, &actor_email),
         MemberAction::Disable => store.disable_member(&email, &actor_email),
     })
     .await;
@@ -303,12 +304,8 @@ async fn admin_member_action(
 
     let status = match (action, change) {
         (MemberAction::Add | MemberAction::Enable, users::Change::Added) => "added",
-        (MemberAction::Add | MemberAction::Enable, users::Change::Activated) => {
-            "reactivated"
-        }
-        (MemberAction::Add | MemberAction::Enable, users::Change::AlreadyPresent) => {
-            "exists"
-        }
+        (MemberAction::Add | MemberAction::Enable, users::Change::Activated) => "reactivated",
+        (MemberAction::Add | MemberAction::Enable, users::Change::AlreadyPresent) => "exists",
         (MemberAction::Add | MemberAction::Enable, users::Change::AdminProtected) => {
             "admin-readonly"
         }

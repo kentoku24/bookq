@@ -308,9 +308,7 @@ fn validate_payload(t: &str, p: &Map<String, Value>) -> Result<(), ProtocolError
                 let ok = p
                     .get("code")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|s| {
-                        s.chars().count() == 6 && s.chars().all(|c| c.is_numeric())
-                    });
+                    .is_some_and(|s| s.chars().count() == 6 && s.chars().all(|c| c.is_numeric()));
                 if !ok {
                     return fail(ERR_MALFORMED, "JOIN.code must be a 6-digit str");
                 }
@@ -345,7 +343,10 @@ fn validate_payload(t: &str, p: &Map<String, Value>) -> Result<(), ProtocolError
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| matches!(s, "active" | "suspended" | "selecting"))
             {
-                return fail(ERR_TYPE, "SET_ACTIVITY.state must be active|suspended|selecting");
+                return fail(
+                    ERR_TYPE,
+                    "SET_ACTIVITY.state must be active|suspended|selecting",
+                );
             }
             if let Some(end_browse) = p.get("endBrowse") {
                 if !end_browse.is_boolean() {
@@ -491,7 +492,10 @@ mod tests {
         let at_cap = "x".repeat(REQUEST_ID_MAX_LEN);
         let mut r = req(
             "TURN",
-            frame(&[("delta", Value::from(1)), ("crossChapter", Value::Bool(false))]),
+            frame(&[
+                ("delta", Value::from(1)),
+                ("crossChapter", Value::Bool(false)),
+            ]),
         );
         r.as_object_mut().unwrap()["requestId"] = Value::String(at_cap);
         parse_request(r.as_object().unwrap()).unwrap();

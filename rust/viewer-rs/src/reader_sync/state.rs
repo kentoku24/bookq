@@ -182,7 +182,10 @@ pub fn snapshot(
             ),
         );
         p.insert("name".into(), Value::String(member.name.clone()));
-        p.insert("ready".into(), Value::Bool(session.ready.contains(&member.id)));
+        p.insert(
+            "ready".into(),
+            Value::Bool(session.ready.contains(&member.id)),
+        );
         presence.insert(member.id.clone(), Value::Object(p));
     }
     m.insert("presence".into(), Value::Object(presence));
