@@ -765,17 +765,7 @@ class PairStore(
             put("spreadId", snap["spreadId"] ?: JsonNull)
             put("offset", snap["offset"] ?: JsonPrimitive(0))
             put("leaderSide", snap["leaderSide"] ?: JsonPrimitive("left"))
-            put("presence", snap["presence"] ?: buildJsonObject {
-                for ((k, v) in _presence.value) {
-                    put(k, buildJsonObject {
-                        put("role", v.role.name); put("status", v.status)
-                        put("name", v.name); put("ready", v.ready)
-                        v.trust?.let { put("trust", it) }
-                        put("features", JsonArray(v.features.map {
-                            JsonPrimitive(it) }))
-                    })
-                }
-            })
+            put("presence", snap["presence"] ?: JsonObject(emptyMap()))
             put("dataPlane", snap["dataPlane"] ?: JsonPrimitive("server-ws"))
         }
         onStateLocked(pseudo)

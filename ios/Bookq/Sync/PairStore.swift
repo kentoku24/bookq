@@ -645,23 +645,11 @@ final class PairStore: ObservableObject {
             "spreadId": snap["spreadId"] ?? NSNull(),
             "offset": snap["offset"] ?? 0,
             "leaderSide": snap["leaderSide"] ?? "left",
-            "presence": snap["presence"] ?? lastStatePresence(),
+            "presence": snap["presence"] ?? [String: Any](),
             "dataPlane": snap["dataPlane"] ?? "server-ws",
         ]
         if let me = snap["memberEpoch"] { pseudo["memberEpoch"] = me }
         onState(pseudo)
-    }
-
-    private func lastStatePresence() -> [String: Any] {
-        var out: [String: Any] = [:]
-        for (k, v) in presence {
-            var entry: [String: Any] = ["role": v.role.rawValue, "status": v.status,
-                                        "name": v.name, "ready": v.ready,
-                                        "features": v.features]
-            if let trust = v.trust { entry["trust"] = trust }
-            out[k] = entry
-        }
-        return out
     }
 
     private func onState(_ f: [String: Any]) {
