@@ -45,6 +45,21 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="bookq" android:host="auth" />
             </intent-filter>
+
+            <!-- Best-effort browser fallback for the production HTTPS auth
+                 callback. Auth Tab verifies the redirect host dynamically;
+                 this manifest entry is only for browsers that hand verified
+                 App Links back to the platform. Self-hosted runtime hosts
+                 cannot be enumerated in a released manifest. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="bookq.mats.dpdns.org"
+                    android:path="/auth/native-callback" />
+            </intent-filter>
         </activity>
 
         <!-- WorkManager foreground download service (dataSync type) -->
