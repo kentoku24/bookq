@@ -1091,8 +1091,8 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description library 相対パス。先頭 `/`・`.`/`..` 成分・バックスラッシュは不可。空または省略時は全体再構築。 */
-                    path?: string;
+                    /** @description library 相対パス。先頭 `/`・`.`/`..` 成分・バックスラッシュは不可。空・null・省略時は全体再構築。 */
+                    path?: string | null;
                 };
             };
         };
