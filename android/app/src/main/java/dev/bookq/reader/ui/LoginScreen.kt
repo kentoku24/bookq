@@ -47,29 +47,10 @@ import kotlinx.coroutines.launch
 /**
  * RFC 8252 login over verified HTTPS App Links. Auth Tab receives the
  * canonical `/auth/native-callback` redirect in-process after Digital Asset
- * Links verification; non-Auth-Tab browsers get a plain Custom Tab with
- * external-handler redirects enabled, which can only be a best-effort
- * fallback for hosts represented by the manifest.
+ * Links verification. Non-Auth-Tab default browsers degrade to a Custom Tab
+ * or plain browser launch, which can only be a best-effort fallback for
+ * hosts represented by the manifest.
  */
-private val AUTH_TAB_BROWSER_CANDIDATES = listOf(
-    "com.android.chrome",
-    "com.chrome.beta",
-    "com.chrome.dev",
-    "com.chrome.canary",
-    "com.microsoft.emmx",
-    "com.microsoft.emmx.beta",
-    "com.microsoft.emmx.dev",
-    "com.microsoft.emmx.canary",
-    "com.brave.browser",
-    "com.brave.browser_beta",
-    "com.brave.browser_nightly",
-    "org.mozilla.firefox",
-    "org.mozilla.firefox_beta",
-    "org.mozilla.fenix",
-    "com.sec.android.app.sbrowser",
-    "com.sec.android.app.sbrowser.beta",
-)
-
 @Composable
 fun LoginScreen(graph: AppGraph) {
     val scope = rememberCoroutineScope()
@@ -140,40 +121,47 @@ fun LoginScreen(graph: AppGraph) {
             // Never leave this as an implicit VIEW: an installed WebAPK for
             // the same HTTPS domain can win resolution (CP08-J1 had one for
             // bookq itself), bypassing the browser's Auth Tab machinery.
-            // Enumerate VIEW handlers only to confirm candidate browsers can
-            // handle this URL. Do not trust self-declared Auth Tab support
-            // from arbitrary handlers: an installed non-browser could win
-            // selection and render a phishing page. Unlisted browsers remain
-            // usable through AndroidX's default-VIEW-handler priority.
-            val viewHandlerPackages = act.packageManager.queryIntentActivities(
-                Intent(Intent.ACTION_VIEW, uri),
+            // Use only the platform-selected default browser. Package names
+            // are not proof of browser provenance, so a non-default app must
+            // never be promoted into the login flow merely because it uses a
+            // well-known browser package name.
+            val browserResolution = act.packageManager.resolveActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://")),
                 PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
-            ).map { it.activityInfo.packageName }.distinct()
-            val authTabPackage = AUTH_TAB_BROWSER_CANDIDATES.firstOrNull { pkg ->
-                pkg in viewHandlerPackages && CustomTabsClient.isAuthTabSupported(act, pkg)
+            )
+            val browserPackage = browserResolution?.activityInfo?.packageName?.takeUnless {
+                it == "android" || it == "com.android.intentresolver"
             }
-            val customTabsPackage = authTabPackage
-                ?: CustomTabsClient.getPackageName(act, AUTH_TAB_BROWSER_CANDIDATES, false)
-            if (customTabsPackage == null) {
+            if (browserPackage == null) {
                 busy = false
                 snackbar.showSnackbar(noBrowserMsg)
                 return@launch
             }
-            fun launchCustomTab() {
-                // External-handler redirects let a verified App Link
-                // leave the tab on browsers that honor that contract;
-                // it is best-effort because arbitrary self-hosted hosts
-                // cannot be represented in the release manifest.
-                val customTab = CustomTabsIntent.Builder()
-                    .setSendToExternalDefaultHandlerEnabled(true)
-                    .build()
-                customTab.intent.setPackage(customTabsPackage)
-                customTab.launchUrl(act, uri)
+            val authTabSupported = CustomTabsClient.isAuthTabSupported(act, browserPackage)
+            val customTabsSupported = authTabSupported ||
+                CustomTabsClient.getPackageName(act, listOf(browserPackage), true) != null
+
+            fun launchBrowserFallback() {
+                if (customTabsSupported) {
+                    // External-handler redirects let a verified App Link
+                    // leave the tab on browsers that honor that contract;
+                    // it is best-effort because arbitrary self-hosted hosts
+                    // cannot be represented in the release manifest.
+                    val customTab = CustomTabsIntent.Builder()
+                        .setSendToExternalDefaultHandlerEnabled(true)
+                        .build()
+                    customTab.intent.setPackage(browserPackage)
+                    customTab.launchUrl(act, uri)
+                } else {
+                    val browserIntent = Intent(Intent.ACTION_VIEW, uri)
+                        .setPackage(browserPackage)
+                    act.startActivity(browserIntent)
+                }
             }
             try {
-                if (authTabPackage != null) {
+                if (authTabSupported) {
                     val authTab = AuthTabIntent.Builder().build()
-                    authTab.intent.setPackage(authTabPackage)
+                    authTab.intent.setPackage(browserPackage)
                     try {
                         authTab.launch(
                             launcher,
@@ -182,10 +170,10 @@ fun LoginScreen(graph: AppGraph) {
                             pending.redirectPath,
                         )
                     } catch (e: Exception) {
-                        launchCustomTab()
+                        launchBrowserFallback()
                     }
                 } else {
-                    launchCustomTab()
+                    launchBrowserFallback()
                 }
             } catch (e: Exception) {
                 busy = false
