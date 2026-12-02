@@ -123,7 +123,8 @@ struct PairSheet: View {
                 .listRowBackground(Color.clear)
             if let code = pair.code,
                let host = model.config.baseURL?.absoluteString,
-               let img = QRImage.image("\(host)/#/join/\(code)") {
+               let img = QRImage.image(PairInviteLink.payload(
+                   origin: host, code: code, guestToken: pair.guestToken)) {
                 Image(uiImage: img)
                     .interpolation(.none)
                     .resizable()
@@ -158,6 +159,9 @@ struct PairSheet: View {
                 LabeledContent("あなた", value: pair.role == .leader ? "リーダー" : "フォロワー")
                 if let peer = pair.peer {
                     LabeledContent("相手", value: "\(peer.name.isEmpty ? peer.role.rawValue : peer.name)")
+                    if let trust = trustLabel(peer.trust) {
+                        LabeledContent("権限", value: trust)
+                    }
                     LabeledContent("状態", value: peerStatusText(peer))
                 }
                 if let ph = pair.phase {
@@ -165,6 +169,18 @@ struct PairSheet: View {
                 }
             }
             Section {
+                if pair.role == .leader, let peer = pair.peer,
+                   let kickTarget = pair.peerId,
+                   peer.role == .follower, peer.status != "pending" {
+                    Button(role: .destructive) {
+                        Task { try? await pair.kick(memberId: kickTarget) }
+                    } label: {
+                        Label(trustLabel(peer.trust).map { "\($0)を切断" }
+                              ?? "相手を切断",
+                              systemImage: "person.crop.circle.badge.xmark")
+                    }
+                    .accessibilityIdentifier("pairKick")
+                }
                 Button { pair.swapSides() } label: {
                     Label("左右を入れ替える", systemImage: "arrow.left.arrow.right")
                 }
@@ -187,6 +203,14 @@ struct PairSheet: View {
     }
 
     // MARK: - Labels
+
+    private func trustLabel(_ trust: String?) -> String? {
+        switch trust {
+        case "member": return "メンバー"
+        case "guest": return "ゲスト"
+        default: return nil
+        }
+    }
 
     private func peerStatusText(_ p: PairPresenceEntry) -> String {
         switch p.status {
@@ -215,6 +239,7 @@ struct PairSheet: View {
         case "resume_expired": return "再接続の期限が切れました"
         case "session_lost": return "セッションが失われました"
         case "resume_in_use": return "別の端末が参加中です"
+        case "kicked": return "ペアから削除されました"
         case "incompatible": return "プロトコルバージョンが非対応です"
         default: return "終了: \(r)"
         }
