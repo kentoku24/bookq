@@ -2806,6 +2806,52 @@ pub fn open_archive(path: &Path) -> Option<Arc<OpenArchive>> {
     Some(entry)
 }
 
+/// Drop every memoized parse for *path*, regardless of its recorded
+/// `(mtime, size)`. Explicit refresh/write hooks need path-authoritative
+/// invalidation: byte-preserving tools can replace an archive while
+/// reproducing both stat fields, and serving must never reuse the old
+/// central directory or file-offset table.
+pub fn invalidate_open_archive(path: &Path) {
+    let resolved = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(mut guard) = OPEN_ARCHIVES.lock() {
+        let (map, order) = &mut *guard;
+        map.retain(|key, _| key.0 != resolved);
+        order.retain(|key| key.0 != resolved);
+    }
+}
+
+/// Drop memoized parses for RAR/CBR first volumes in the same directory as
+/// *path*. Multipart member listings are derived from the whole sibling
+/// volume chain, so refreshing any one volume must invalidate every possible
+/// first volume beside it; exact `(mtime,size)` keys cannot express that
+/// dependency.
+pub fn invalidate_open_rar_archives_in_dir(path: &Path) {
+    let Some(parent) = path.parent() else { return };
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(mut guard) = OPEN_ARCHIVES.lock() {
+        let (map, order) = &mut *guard;
+        let in_family = |key: &ArchiveKey| {
+            let p = Path::new(&key.0);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            matches!(ext.as_deref(), Some("rar" | "cbr"))
+                && p.parent().map(|x| x.to_string_lossy().as_ref() == parent).unwrap_or(false)
+        };
+        map.retain(|key, _| !in_family(key));
+        order.retain(|key| !in_family(key));
+    }
+}
+
 /// Drop every cached archive (test isolation).
 #[cfg(test)]
 pub fn clear_open_archive_cache() {

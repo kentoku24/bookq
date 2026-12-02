@@ -7,7 +7,9 @@ stale/tombstone contract is preserved).
 """
 
 import json
+import os
 import urllib.error
+import zipfile
 import urllib.request
 
 import pytest
@@ -92,6 +94,263 @@ def test_tree_since_304_and_stale_full(server):
     assert status == 304
     status, body2, _ = _get(server, f"/api/v1/tree?since={gen + 1000}")
     assert status == 200 and body2["kind"] == "tree"
+
+
+def test_index_refresh_scoped_path(server, library_tree):
+    _, before, _ = _get(server, "/api/v1/tree")
+    target = library_tree / "series" / "vol1" / "zz-partial.png"
+    target.write_bytes((library_tree / "series" / "vol1" / "p1.png").read_bytes())
+    try:
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "series/vol1/zz-partial.png"},
+        )
+        assert status == 200
+        assert body["status"] == "ok"
+        assert body["partial"] is True
+        assert body["changed"] is True
+        assert body["generation"] > before["generation"]
+    finally:
+        target.unlink(missing_ok=True)
+        _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "series/vol1/zz-partial.png"},
+        )
+
+
+
+def _write_minimal_pdf(path, pages: int) -> None:
+    objs = ["1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"]
+    kids = " ".join(f"{3 + i} 0 R" for i in range(pages))
+    objs.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {pages} >>\nendobj\n")
+    for i in range(pages):
+        objs.append(
+            f"{3 + i} 0 obj\n<< /Type /Page /Parent 2 0 R "
+            f"/MediaBox [0 0 200 200] /Contents {3 + pages + i} 0 R >>\nendobj\n"
+        )
+    for i in range(pages):
+        content = f"BT 10 90 Td (Page {i + 1}) Tj ET"
+        objs.append(
+            f"{3 + pages + i} 0 obj\n<< /Length {len(content)} >>\n"
+            f"stream\n{content}\nendstream\nendobj\n"
+        )
+    path.write_bytes(
+        b"%PDF-1.4\n" + "".join(objs).encode() + b"trailer\n<< /Root 1 0 R >>\n%%EOF"
+    )
+
+def test_index_refresh_archive_replacement_same_stat(server, library_tree):
+    target = library_tree / "replace-test.cbz"
+    st = 1700000000_000000000
+
+    def write_zip(member):
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(member, b"x")
+        os.utime(target, ns=(st, st))
+
+    write_zip("a.png")
+    try:
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": target.name},
+        )
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert [c["name"] for c in node["children"]] == ["a.png"]
+
+        # Same size and same mtime: stat-keyed caches alone cannot detect
+        # this replacement. The explicit scoped refresh must invalidate and
+        # reopen the archive listing once.
+        write_zip("b.png")
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": target.name},
+        )
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert [c["name"] for c in node["children"]] == ["b.png"]
+    finally:
+        target.unlink(missing_ok=True)
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+
+
+
+
+def test_index_refresh_directory_and_full_invalidate_archive_same_stat(server, library_tree):
+    folder = library_tree / "scopedir"
+    folder.mkdir()
+    target = folder / "replace-dir-test.cbz"
+    st = 1700000000_000000000
+
+    def write_zip(member):
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(member, "x")
+        os.utime(target, ns=(st, st))
+
+    def read_child():
+        _, tree, _ = _get(server, "/api/v1/tree")
+        folder_node = next(n for n in tree["nodes"] if n["name"] == "scopedir")
+        node = next(n for n in folder_node["children"] if n["name"] == target.name)
+        return [c["name"] for c in node["children"]]
+
+    write_zip("a.png")
+    try:
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": "scopedir"})
+        assert status == 200 and body["changed"] is True
+        assert read_child() == ["a.png"]
+
+        write_zip("b.png")
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": "scopedir"})
+        assert status == 200 and body["changed"] is True
+        assert read_child() == ["b.png"]
+
+        write_zip("c.png")
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={})
+        assert status == 200 and body["changed"] is True
+        assert read_child() == ["c.png"]
+    finally:
+        target.unlink(missing_ok=True)
+        folder.rmdir()
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": "scopedir"})
+
+
+def test_index_refresh_pdf_replacement_same_stat(server, library_tree):
+    target = library_tree / "replace-test.pdf"
+    st = 1700000000_000000000
+
+    def write_pdf(pages):
+        _write_minimal_pdf(target, pages)
+        # Keep byte size as well as mtime fixed so every stat-keyed memo key
+        # is identical across the replacement.
+        target.write_bytes(target.read_bytes() + b" " * (4096 - len(target.read_bytes())))
+        os.utime(target, ns=(st, st))
+
+    write_pdf(1)
+    try:
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert len(node["children"]) == 1
+
+        write_pdf(2)
+        status, body, _ = _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+        assert status == 200 and body["changed"] is True
+        _, tree, _ = _get(server, "/api/v1/tree")
+        node = next(n for n in tree["nodes"] if n["name"] == target.name)
+        assert len(node["children"]) == 2
+    finally:
+        target.unlink(missing_ok=True)
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": target.name})
+
+
+
+def test_index_refresh_flattened_metadata_facets_advance_generation(server, library_tree):
+    meta = library_tree / "chain" / "only" / "metadata.toml"
+    st = 1700000000_000000000
+
+    def write_meta(tag):
+        meta.write_text(
+            "[source]\n"
+            'name = "generic"\n'
+            "\n"
+            "[comic]\n"
+            'title_jp = "facet test"\n'
+            "\n"
+            "[tags]\n"
+            f'artist = ["{tag}"]\n'
+        )
+        os.utime(meta, ns=(st, st))
+
+    def chain_node():
+        _, tree, _ = _get(server, "/api/v1/tree")
+        return tree, next(n for n in tree["nodes"] if n["name"] == "chain")
+
+    write_meta("aaaaa")
+    try:
+        _, before, _ = _get(server, "/api/v1/tree")
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "chain/only/metadata.toml"},
+        )
+        assert status == 200 and body["generation"] > before["generation"]
+        tree, node = chain_node()
+        assert "aaaaa" in node["subtree_facets"]["artists"]
+        first_generation = tree["generation"]
+
+        # Same length and mtime: even though the flattened intermediate
+        # metadata does not alter any Node field, its aggregated facet is part
+        # of the serialized tree contract and must advance the generation.
+        write_meta("bbbbb")
+        status, body, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": "chain/only/metadata.toml"},
+        )
+        assert status == 200 and body["generation"] > first_generation
+        _, node = chain_node()
+        assert "bbbbb" in node["subtree_facets"]["artists"]
+        assert "aaaaa" not in node["subtree_facets"]["artists"]
+    finally:
+        meta.unlink(missing_ok=True)
+        _req(server, "POST", "/api/v1/index/refresh", body={"path": "chain/only/metadata.toml"})
+
+
+def test_index_refresh_rejects_unknown_fields(server):
+    status, _, _ = _req(
+        server,
+        "POST",
+        "/api/v1/index/refresh",
+        body={"path": "series", "unexpected": True},
+    )
+    assert status == 400
+
+
+
+def test_index_refresh_enforces_raw_path_max_length(server):
+    # maxLength applies to the submitted JSON string before the server trims
+    # trailing separators. Overlong padding cannot bypass the contract.
+    overlong_series = "series" + "/" * (4097 - len("series"))
+    for raw in (overlong_series, "/" * 4097):
+        status, _, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": raw},
+        )
+        assert status == 400
+
+    boundary_series = "series" + "/" * (4096 - len("series"))
+    status, body, _ = _req(
+        server,
+        "POST",
+        "/api/v1/index/refresh",
+        body={"path": boundary_series},
+    )
+    assert status == 200
+    assert body["path"] == "series"
+
+
+def test_index_refresh_rejects_traversal(server):
+    status, _, _ = _req(
+        server,
+        "POST",
+        "/api/v1/index/refresh",
+        body={"path": "../outside"},
+    )
+    assert status == 400
 
 
 def test_tree_etag_revalidate(server):

@@ -120,6 +120,24 @@ pub fn clear_pdf_page_count_memo() {
     }
 }
 
+/// Drop memoized counts for one path across all stat generations. Manual
+/// scoped refreshes use this as authoritative invalidation: a replacement
+/// that preserved `(mtime_ns, size)` must still be reopened once.
+pub fn invalidate_pdf_page_count(path: &Path) {
+    let raw = path.to_string_lossy().into_owned();
+    let canonical = path
+        .canonicalize()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw.clone());
+    if let Ok(mut g) = PDF_MEMO.lock() {
+        g.map.retain(|k, _| k.0 != raw && k.0 != canonical);
+        g.lru.retain(|k| k.0 != raw && k.0 != canonical);
+    }
+    if let Some(key) = disk_key_for_path(path) {
+        disk_remove(&key);
+    }
+}
+
 /// Copy of the memo hit/miss counters (observability for tests).
 pub fn pdf_memo_stats() -> (u64, u64) {
     PDF_MEMO
@@ -204,6 +222,30 @@ fn disk_get(key: &str) -> Option<usize> {
     }
     let count = entry.get("count")?.as_u64()? as usize;
     Some(count)
+}
+
+fn disk_remove(key: &str) {
+    let target = cache_file_path();
+    let mut data: serde_json::Map<String, serde_json::Value> = (|| {
+        let raw = std::fs::read_to_string(&target).ok()?;
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()?
+            .as_object()
+            .cloned()
+    })()
+    .unwrap_or_default();
+    if data.remove(key).is_none() {
+        return;
+    }
+    let tmp = target.with_extension(format!("tmp-{}", std::process::id()));
+    if serde_json::to_string(&data)
+        .ok()
+        .and_then(|s| std::fs::write(&tmp, s).ok())
+        .is_some()
+    {
+        let _ = std::fs::rename(&tmp, &target);
+    }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 fn disk_put(key: &str, count: usize) {

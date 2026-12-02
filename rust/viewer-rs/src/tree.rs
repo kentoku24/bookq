@@ -13,9 +13,9 @@
 //! Repeated strings (page names like `001.jpg`, artist/tag values) are
 //! interned once per build (`Interner`) and shared via `Arc<str>`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
@@ -114,6 +114,75 @@ impl Node {
     }
 }
 
+fn arc_vec_eq(a: &[Arc<str>], b: &[Arc<str>]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.as_ref() == y.as_ref())
+}
+
+fn node_meta_eq(a: &NodeMeta, b: &NodeMeta) -> bool {
+    a.folder_name == b.folder_name
+        && a.title_jp == b.title_jp
+        && a.title_en == b.title_en
+        && arc_vec_eq(&a.artist, &b.artist)
+        && arc_vec_eq(&a.tags, &b.tags)
+        && a.source == b.source
+        && a.pages == b.pages
+}
+
+/// Semantic tree equality across independent builds/interners. Used by a
+/// scoped refresh to avoid publishing a new generation for a no-op scan.
+pub fn nodes_equal(a: &[Node], b: &[Node]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+        (Node::Image { name: x }, Node::Image { name: y }) => x.as_ref() == y.as_ref(),
+        (Node::Folder(x), Node::Folder(y)) => {
+            x.name.as_ref() == y.name.as_ref()
+                && x.thumb.as_deref() == y.thumb.as_deref()
+                && arc_vec_eq(&x.thumbs, &y.thumbs)
+                && x.archive == y.archive
+                && x.pdf == y.pdf
+                && x.has_metadata == y.has_metadata
+                && match (&x.metadata, &y.metadata) {
+                    (None, None) => true,
+                    (Some(mx), Some(my)) => node_meta_eq(mx, my),
+                    _ => false,
+                }
+                && nodes_equal(&x.children, &y.children)
+        }
+        _ => false,
+    })
+}
+
+
+fn facet_set_eq(a: &FacetSet, b: &FacetSet) -> bool {
+    arc_vec_eq(&a.artists, &b.artists) && arc_vec_eq(&a.tags, &b.tags)
+}
+
+pub fn facets_equal(a: &FacetMap, b: &FacetMap) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(path, fa)| {
+            b.get(&**path)
+                .is_some_and(|fb| facet_set_eq(fa, fb))
+        })
+}
+
+/// Equality for everything the tree response derives from the cache. The
+/// nodes carry per-work metadata, but flattened intermediate directories can
+/// contribute only through the side facet map; comparing nodes alone would
+/// miss that user-visible filter change.
+pub fn cache_content_equal(
+    a_nodes: &[Node],
+    a_facets: &FacetMap,
+    b_nodes: &[Node],
+    b_facets: &FacetMap,
+) -> bool {
+    nodes_equal(a_nodes, b_nodes) && facets_equal(a_facets, b_facets)
+}
+
 // ── construction (scan_fs → nodes) ───────────────────────────────────────────
 
 fn image_node(name: &str, interner: &mut Interner) -> Node {
@@ -138,7 +207,10 @@ fn first_image_of(children: &[Node]) -> Option<String> {
 }
 
 /// `folder_cover_fields` — (thumb, thumbs). thumbs kept only when 2+ exist.
-fn folder_cover_fields(children: &[Node], interner: &mut Interner) -> (Option<Arc<str>>, Vec<Arc<str>>) {
+fn folder_cover_fields(
+    children: &[Node],
+    interner: &mut Interner,
+) -> (Option<Arc<str>>, Vec<Arc<str>>) {
     let thumb = first_image_of(children).map(|s| interner.intern(&s));
     let mut sub: Vec<Arc<str>> = Vec::new();
     for child in children {
@@ -152,10 +224,7 @@ fn folder_cover_fields(children: &[Node], interner: &mut Interner) -> (Option<Ar
             break;
         }
     }
-    (
-        thumb,
-        if sub.len() >= 2 { sub } else { Vec::new() },
-    )
+    (thumb, if sub.len() >= 2 { sub } else { Vec::new() })
 }
 
 fn folder_node(name: &str, children: Vec<Node>, interner: &mut Interner) -> Node {
@@ -173,7 +242,7 @@ fn folder_node(name: &str, children: Vec<Node>, interner: &mut Interner) -> Node
 }
 
 /// `build_archive_tree` — nested folder tree from finalized entry names.
-fn build_archive_tree(entries: &[String], interner: &mut Interner) -> Vec<Node> {
+fn build_archive_tree<S: AsRef<str>>(entries: &[S], interner: &mut Interner) -> Vec<Node> {
     #[derive(Default)]
     struct Dir {
         files: Vec<String>,
@@ -182,11 +251,15 @@ fn build_archive_tree(entries: &[String], interner: &mut Interner) -> Vec<Node> 
     }
     let mut root = Dir::default();
     for name in entries {
+        let name = name.as_ref();
         if name.is_empty() || name.ends_with('/') {
             continue;
         }
         let parts: Vec<&str> = name.split('/').collect();
-        if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
             continue;
         }
         if parts.len() - 1 > ARCHIVE_TREE_MAX_DEPTH {
@@ -229,9 +302,167 @@ fn build_archive_tree(entries: &[String], interner: &mut Interner) -> Vec<Node> 
     build(&root, interner)
 }
 
+// ── archive listing memo ────────────────────────────────────────────────────
+//
+// `bookq_core::open_archive` is an 8-entry serving LRU: a full library scan
+// walks thousands of archives and evicts every row before the next rebuild,
+// so each refresh used to re-parse every central directory / RAR header.
+// The tree builder only needs the finalized image-entry list, which is cheap
+// to keep keyed by `(canonical path, mtime_ns, size)`. No file descriptors or
+// archive parsers are retained here.
+type ArchiveListKey = (String, u64, u64);
+type ArchiveEntries = Arc<Vec<Arc<str>>>;
+
+struct ArchiveListMemo {
+    map: HashMap<ArchiveListKey, ArchiveEntries>,
+    lru: VecDeque<ArchiveListKey>,
+    bytes: usize,
+}
+
+static ARCHIVE_LIST_MEMO: LazyLock<Mutex<ArchiveListMemo>> = LazyLock::new(|| {
+    Mutex::new(ArchiveListMemo {
+        map: HashMap::new(),
+        lru: VecDeque::new(),
+        bytes: 0,
+    })
+});
+
+const ARCHIVE_LIST_MEMO_MAX: usize = 4096;
+const ARCHIVE_LIST_MEMO_BYTES_MAX: usize = 64 * 1024 * 1024;
+
+fn archive_list_key(path: &Path) -> Option<ArchiveListKey> {
+    let st = path.metadata().ok()?;
+    let mtime_ns = st
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    Some((resolved.to_string_lossy().into_owned(), mtime_ns, st.len()))
+}
+
+fn archive_entries_cost(entries: &[Arc<str>]) -> usize {
+    // Chars plus a small per-entry allocation/boxing allowance. This is a
+    // memory budget heuristic, not an exact allocator accounting.
+    entries.iter().map(|e| e.len() + 16).sum()
+}
+
+fn cached_archive_entries(path: &Path) -> ArchiveEntries {
+    let Some(key) = archive_list_key(path) else {
+        return Arc::new(
+            list_archive_entries(path)
+                .into_iter()
+                .map(Arc::from)
+                .collect(),
+        );
+    };
+    if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
+        if let Some(hit) = memo.map.get(&key).cloned() {
+            if let Some(pos) = memo.lru.iter().position(|k| *k == key) {
+                let k = memo.lru.remove(pos).unwrap();
+                memo.lru.push_back(k);
+            }
+            return hit;
+        }
+    }
+    let entries: ArchiveEntries = Arc::new(
+        list_archive_entries(path)
+            .into_iter()
+            .map(Arc::from)
+            .collect(),
+    );
+    let cost = archive_entries_cost(&entries);
+    if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
+        if let Some(existing) = memo.map.get(&key) {
+            return existing.clone();
+        }
+        memo.map.insert(key.clone(), entries.clone());
+        memo.lru.push_back(key);
+        memo.bytes += cost;
+        while memo.map.len() > ARCHIVE_LIST_MEMO_MAX || memo.bytes > ARCHIVE_LIST_MEMO_BYTES_MAX {
+            let Some(old) = memo.lru.pop_front() else {
+                break;
+            };
+            if let Some(old_entries) = memo.map.remove(&old) {
+                memo.bytes = memo
+                    .bytes
+                    .saturating_sub(archive_entries_cost(&old_entries));
+            }
+        }
+    }
+    entries
+}
+
+/// Drop every cached listing for one library path (all stat generations).
+/// Manual path refreshes use this so a same-(mtime,size) replacement still
+/// gets one authoritative reopen.
+pub fn invalidate_archive_listing(path: &Path) {
+    bookq_core::invalidate_open_archive(path);
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let key = resolved.to_string_lossy().into_owned();
+    if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
+        let keys: Vec<_> = memo.map.keys().filter(|k| k.0 == key).cloned().collect();
+        for k in keys {
+            if let Some(entries) = memo.map.remove(&k) {
+                memo.bytes = memo.bytes.saturating_sub(archive_entries_cost(&entries));
+            }
+        }
+        memo.lru.retain(|k| k.0 != key);
+    }
+}
+
+fn invalidate_rar_family_listings(path: &Path) {
+    bookq_core::invalidate_open_rar_archives_in_dir(path);
+    let Some(parent) = path.parent() else { return };
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
+        let in_family = |key: &ArchiveListKey| {
+            let p = Path::new(&key.0);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            matches!(ext.as_deref(), Some("rar" | "cbr"))
+                && p.parent().map(|x| x.to_string_lossy().as_ref() == parent).unwrap_or(false)
+        };
+        let keys: Vec<_> = memo.map.keys().filter(|k| in_family(k)).cloned().collect();
+        for k in keys {
+            if let Some(entries) = memo.map.remove(&k) {
+                memo.bytes = memo.bytes.saturating_sub(archive_entries_cost(&entries));
+            }
+        }
+        memo.lru.retain(|k| !in_family(k));
+    }
+}
+
+fn possible_rar_volume(path: &Path) -> bool {
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if ext == "rar" || ext == "cbr" {
+        return true;
+    }
+    // Old-style multipart companions are `.r00`, `.r01`, ... (and the
+    // equivalent cbr-family names). They are not tree entries themselves,
+    // but adding one can complete the first volume's listing.
+    let bytes = ext.as_bytes();
+    bytes.len() >= 2
+        && matches!(bytes[0], b'r' | b'c')
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
 /// `_scan_archive_node` — virtual folder for ZIP/CBZ/RAR/EPUB.
 fn archive_node(path: &Path, aname: &str, interner: &mut Interner) -> Node {
-    let inner = list_archive_entries(path);
+    let inner = cached_archive_entries(path);
     if suffix_is_epub(aname) {
         let children: Vec<Node> = inner.iter().map(|n| image_node(n, interner)).collect();
         let thumb = inner.first().map(|s| interner.intern(s));
@@ -286,14 +517,191 @@ fn pdf_node(path: &Path, pname: &str, interner: &mut Interner) -> Node {
 /// `scan_tree` — assemble nodes from the `FsDir` skeleton.
 /// `None` means the FS walk failed (scan_fs error → caller proxies upstream).
 pub fn scan_tree(base: &Path, interner: &mut Interner) -> Option<Vec<Node>> {
+    scan_tree_with_fs(base, interner).map(|(_, nodes)| nodes)
+}
+
+/// Full scan retaining the physical `FsDir` skeleton. The index cache keeps
+/// that skeleton so a later path refresh can rescan only the requested
+/// subtree instead of walking the whole volume again.
+pub fn scan_tree_with_fs(base: &Path, interner: &mut Interner) -> Option<(FsDir, Vec<Node>)> {
     let fs = bookq_core::scan_fs(base)?;
+    let nodes = assemble_tree(&fs, base, interner);
+    Some((fs, nodes))
+}
+
+fn split_rel_parent(rel: &str) -> (&str, &str) {
+    match rel.rsplit_once('/') {
+        Some((parent, leaf)) => (parent, leaf),
+        None => ("", rel),
+    }
+}
+
+fn find_fs_dir<'a>(dir: &'a FsDir, rel: &str) -> Option<&'a FsDir> {
+    if rel.is_empty() {
+        return Some(dir);
+    }
+    let (first, rest) = rel.split_once('/').unwrap_or((rel, ""));
+    let (_, child) = dir.subdirs.iter().find(|(name, _)| name == first)?;
+    find_fs_dir(child, rest)
+}
+
+fn find_fs_dir_mut<'a>(dir: &'a mut FsDir, rel: &str) -> Option<&'a mut FsDir> {
+    if rel.is_empty() {
+        return Some(dir);
+    }
+    let (first, rest) = rel.split_once('/').unwrap_or((rel, ""));
+    let (_, child) = dir.subdirs.iter_mut().find(|(name, _)| name == first)?;
+    find_fs_dir_mut(child, rest)
+}
+
+pub fn invalidate_media_tree(dir: &FsDir, path: &Path) {
+    for name in dir.archives.iter().chain(dir.pdfs.iter()) {
+        invalidate_media_memos(&path.join(name));
+    }
+    for (name, child) in &dir.subdirs {
+        invalidate_media_tree(child, &path.join(name));
+    }
+}
+
+fn invalidate_media_memos(path: &Path) {
+    if possible_rar_volume(path) {
+        invalidate_rar_family_listings(path);
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("zip" | "cbz" | "rar" | "cbr" | "epub") => invalidate_archive_listing(path),
+        Some("pdf") => bookq_core::invalidate_pdf_page_count(path),
+        _ => {}
+    }
+}
+
+/// Refresh one library-relative physical path inside a cached `FsDir`
+/// skeleton. `rel` may name either a directory or a file. The directory's
+/// subtree is fully rescanned; a file causes its parent level to be
+/// reclassified while unchanged sibling subtrees are reused. Returns false
+/// when the cached parent chain cannot be made consistent and the caller
+/// should fall back to a full scan.
+///
+/// This is deliberately physical-tree surgery, not tree-node surgery: the
+/// flattened presentation tree is rebuilt from the patched skeleton. That
+/// keeps the single-child hoisting invariant exact even when one deep file
+/// changes an ancestor chain.
+pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() {
+        let Some(fs) = bookq_core::scan_fs(base) else {
+            return false;
+        };
+        // An explicit whole-tree scoped refresh is authoritative for the
+        // media it is about to reassemble. Stat-keyed memos otherwise cannot
+        // notice byte replacements that preserved both mtime and size.
+        invalidate_media_tree(&fs, base);
+        *root = fs;
+        invalidate_metadata_prefix("");
+        return true;
+    }
+
+    let (parent_rel, leaf) = split_rel_parent(rel);
+    if !parent_rel.is_empty() && find_fs_dir(root, parent_rel).is_none() {
+        // Missing ancestors can only become consistent after their own
+        // parent level is re-read (rename/move-in/delete cases).
+        if !refresh_fs_path(root, base, parent_rel) {
+            return false;
+        }
+    }
+
+    let parent_abs = if parent_rel.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(parent_rel)
+    };
+    if !parent_abs.is_dir() {
+        // The cached parent may still exist even though the directory is
+        // gone (cross-parent move/delete). Refreshing the parent path itself
+        // re-reads its parent level and removes the stale cached subtree;
+        // the original child target then has nothing left to patch.
+        return !parent_rel.is_empty() && refresh_fs_path(root, base, parent_rel);
+    }
+    let Some(level) = bookq_core::scan_dir_entries(&parent_abs) else {
+        return false;
+    };
+    if !level.symlinked_dirs.is_empty() {
+        // First-seen inode selection for symlinked directories depends on
+        // siblings and ancestors outside this shallow patch. Even when this
+        // level alone looks deterministic, descending into one scanned child
+        // with a fresh visited set can revive a duplicate a full scan would
+        // suppress. Correctness beats locality here: use the full fallback.
+        return false;
+    }
+    let Some(parent) = find_fs_dir_mut(root, parent_rel) else {
+        return false;
+    };
+
+    parent.files = level.files;
+    parent.archives = level.archives;
+    parent.pdfs = level.pdfs;
+
+    let mut old: HashMap<String, FsDir> = std::mem::take(&mut parent.subdirs).into_iter().collect();
+    let mut subdirs = Vec::with_capacity(level.dirs.len());
+    for name in level.dirs {
+        let child_path = parent_abs.join(&name);
+        if !child_path.is_dir() {
+            continue; // disappeared in the scan race window
+        }
+        let child = if name == leaf {
+            let scan = bookq_core::scan_fs_report(&child_path);
+            match scan {
+                Some(scan) if !scan.has_symlinked_dirs => Some(scan.tree),
+                _ => return false,
+            }
+        } else if let Some(cached) = old.remove(&name) {
+            Some(cached)
+        } else {
+            // A newly materialized sibling must be scanned once; reusing
+            // nothing is still bounded to that sibling subtree, not the
+            // whole library. A symlink inside it has the same non-local
+            // first-seen problem, so fall back instead of guessing.
+            let scan = bookq_core::scan_fs_report(&child_path);
+            match scan {
+                Some(scan) if !scan.has_symlinked_dirs => Some(scan.tree),
+                _ => return false,
+            }
+        };
+        let Some(child) = child else { return false };
+        subdirs.push((name, child));
+    }
+    parent.subdirs = subdirs;
+
+    // Invalidate by the caller-supplied path even when the target is
+    // currently missing: replacement may be a same-(mtime,size) file, and
+    // the explicit refresh contract must not be defeated by either memo.
+    let target_abs = base.join(rel);
+    invalidate_media_memos(&target_abs);
+    if target_abs.is_dir() {
+        if let Some(target_fs) = find_fs_dir(root, rel) {
+            invalidate_media_tree(target_fs, &target_abs);
+        }
+    }
+    let metadata_scope = if leaf == "metadata.toml" { parent_rel } else { rel };
+    invalidate_metadata_prefix(metadata_scope);
+    true
+}
+
+/// Assemble the reader tree from an already-known physical skeleton.
+/// Archive/PDF expansion goes through the memos above, so reassembly after
+/// a small FS patch does not reopen unchanged works.
+pub fn assemble_tree(fs: &FsDir, base: &Path, interner: &mut Interner) -> Vec<Node> {
     // #602 review: archive/pdf nodes are OPENED for their inner listing,
     // and a symlinked archive can resolve outside the library where
     // serving would 403 — the tree would still leak the inner names.
     // Canonicalize the root once and drop nodes whose target escapes it
     // (same rule `image()` applies via `is_within`).
     let root = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
-    Some(assemble(&fs, base, &root, interner))
+    assemble(fs, base, &root, interner)
 }
 
 fn assemble(dir: &FsDir, base: &Path, root: &Path, interner: &mut Interner) -> Vec<Node> {
@@ -506,10 +914,7 @@ impl Serialize for NodeSer<'_> {
                 } else {
                     format!("{}/{}", self.parent, f.name)
                 };
-                let facets = self
-                    .facets
-                    .get(path.as_str())
-                    .filter(|x| !x.is_empty());
+                let facets = self.facets.get(path.as_str()).filter(|x| !x.is_empty());
                 let mut m = s.serialize_map(None)?;
                 m.serialize_entry("name", &f.name)?;
                 m.serialize_entry("type", "folder")?;
@@ -544,13 +949,7 @@ impl Serialize for NodeSer<'_> {
                 if !self.shallow {
                     m.serialize_entry("has_metadata", &f.has_metadata)?;
                     if let Some(meta) = &f.metadata {
-                        m.serialize_entry(
-                            "metadata",
-                            &MetaSer {
-                                meta,
-                                path: &path,
-                            },
-                        )?;
+                        m.serialize_entry("metadata", &MetaSer { meta, path: &path })?;
                     }
                     if let Some(fac) = facets {
                         m.serialize_entry("subtree_facets", &FacetSer(fac))?;
@@ -642,14 +1041,11 @@ pub fn find_tree_node<'a>(nodes: &'a [Node], target: &str, parent_path: &str) ->
     None
 }
 
-/// `MetadataIndex.rebuild_from_tree` — parse every folder node's own path
-/// plus each ancestor prefix of a flattened name (``"a/b/c"`` → ``"a"``,
-/// ``"a/b"``, ``"a/b/c"``), on folder nodes AND on image-node dir prefixes
-/// (the image filename itself is never parsed). Deduped by first-seen
-/// prefix in DFS order — each folder is parsed at most once even when
-/// nested nodes repeat an ancestor. Paths under archive nodes are phantom
-/// FS paths by design (``x.rar/InnerDir`` parses to a minimal record).
-pub fn rebuild_index_from_tree(nodes: &[Node], base: &Path) -> Vec<ComicRec> {
+/// Collect the folder paths `MetadataIndex.rebuild_from_tree` parses:
+/// every folder node's own path plus each ancestor prefix of a flattened
+/// name, on folder nodes AND on image-node dir prefixes (the image filename
+/// itself is never parsed). Deduped by first-seen prefix in DFS order.
+fn metadata_folder_paths(nodes: &[Node]) -> Vec<String> {
     fn visit(nodes: &[Node], parent: &str, seen: &mut HashSet<String>, folders: &mut Vec<String>) {
         for node in nodes {
             let rel = if parent.is_empty() {
@@ -682,10 +1078,128 @@ pub fn rebuild_index_from_tree(nodes: &[Node], base: &Path) -> Vec<ComicRec> {
     let mut seen = HashSet::new();
     let mut folders = Vec::new();
     visit(nodes, "", &mut seen, &mut folders);
+    folders
+}
+
+// ── metadata.toml parse memo (#245) ─────────────────────────────────────────
+//
+// A rebuild used to parse every metadata.toml every time. The parse result
+// depends only on the folder path and the file's `(mtime_ns, size)`; keep a
+// small LRU, including minimal/no-file results, so a one-folder refresh does
+// not re-read thousands of unchanged TOML files.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MetaFp {
+    Missing,
+    File(u64, u64),
+}
+
+type MetaKey = (String, MetaFp);
+
+struct MetadataMemo {
+    map: HashMap<MetaKey, Option<ComicRec>>,
+    lru: VecDeque<MetaKey>,
+}
+
+static METADATA_MEMO: LazyLock<Mutex<MetadataMemo>> = LazyLock::new(|| {
+    Mutex::new(MetadataMemo {
+        map: HashMap::new(),
+        lru: VecDeque::new(),
+    })
+});
+
+const METADATA_MEMO_MAX: usize = 32768;
+
+fn metadata_key(base: &Path, rel: &str) -> MetaKey {
+    let fp = match std::fs::metadata(base.join(rel).join("metadata.toml")) {
+        Ok(st) => {
+            let mtime_ns = st
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            MetaFp::File(mtime_ns, st.len())
+        }
+        Err(_) => MetaFp::Missing,
+    };
+    (rel.to_string(), fp)
+}
+
+fn metadata_batch_cached(base: &Path, folders: &[String]) -> Option<Vec<Option<ComicRec>>> {
+    let keys: Vec<MetaKey> = folders.iter().map(|rel| metadata_key(base, rel)).collect();
+    let mut out: Vec<Option<Option<ComicRec>>> = vec![None; folders.len()];
+    let mut missing = Vec::new();
+    if let Ok(mut memo) = METADATA_MEMO.lock() {
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(hit) = memo.map.get(key) {
+                out[i] = Some(hit.clone());
+                if let Some(pos) = memo.lru.iter().position(|k| k == key) {
+                    let k = memo.lru.remove(pos).unwrap();
+                    memo.lru.push_back(k);
+                }
+            } else {
+                missing.push(i);
+            }
+        }
+    } else {
+        missing.extend(0..folders.len());
+    }
+    if !missing.is_empty() {
+        let miss_rels: Vec<String> = missing.iter().map(|i| folders[*i].clone()).collect();
+        let parsed = bookq_core::parse_metadata_batch(base, &miss_rels)?;
+        if let Ok(mut memo) = METADATA_MEMO.lock() {
+            for (slot, rec) in missing.iter().zip(parsed.iter()) {
+                let key = keys[*slot].clone();
+                memo.map.insert(key.clone(), rec.clone());
+                memo.lru.push_back(key);
+            }
+            while memo.map.len() > METADATA_MEMO_MAX {
+                let Some(old) = memo.lru.pop_front() else {
+                    break;
+                };
+                memo.map.remove(&old);
+            }
+        }
+        for (slot, rec) in missing.iter().zip(parsed.into_iter()) {
+            out[*slot] = Some(rec);
+        }
+    }
+    out.into_iter().collect::<Option<Vec<_>>>()
+}
+
+/// Drop cached parses at or below one folder path. A manual path refresh
+/// uses this as the authoritative invalidation even when a copy preserved
+/// `(mtime,size)` exactly.
+pub fn invalidate_metadata_prefix(prefix: &str) {
+    if let Ok(mut memo) = METADATA_MEMO.lock() {
+        let keys: Vec<_> = memo
+            .map
+            .keys()
+            .filter(|k| {
+                prefix.is_empty()
+                    || k.0 == prefix
+                    || k.0
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .cloned()
+            .collect();
+        for k in keys {
+            memo.map.remove(&k);
+            memo.lru.retain(|x| *x != k);
+        }
+    }
+}
+
+/// `MetadataIndex.rebuild_from_tree` — tree-driven parse: archive nodes'
+/// internal dirs produce phantom minimal records, and real dirs absent from
+/// the tree are never indexed.
+pub fn rebuild_index_from_tree(nodes: &[Node], base: &Path) -> Vec<ComicRec> {
+    let folders = metadata_folder_paths(nodes);
     // `_parse_folder` swallows per-folder errors → None; a batch-level
     // Poison (unprovable) falls back to the empty index, matching the
     // caller's `unwrap_or_default` posture.
-    bookq_core::parse_metadata_batch(base, &folders)
+    metadata_batch_cached(base, &folders)
         .map(|v| v.into_iter().flatten().collect())
         .unwrap_or_default()
 }
@@ -955,7 +1469,7 @@ mod tests {
         touch(&d, ".hidden/001.png");
         touch(&d, "notes.txt");
         touch(&d, "ok/001.png");
-        touch(&d, "other/002.png");   // second subdir → no flatten at base
+        touch(&d, "other/002.png"); // second subdir → no flatten at base
         let nodes = scan(&d);
         // .hidden skipped entirely; notes.txt is not media; two real
         // subdirs keep normal Folder nodes (sorted natural_cmp).
@@ -1061,16 +1575,8 @@ mod tests {
 
         let d = tmpdir("lib");
         fs::write(d.join("real.zip"), b"not a real zip").unwrap();
-        std::os::unix::fs::symlink(
-            outside.join("secret.zip"),
-            d.join("escape.zip"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            outside.join("secret.pdf"),
-            d.join("escape.pdf"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.zip"), d.join("escape.zip")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.pdf"), d.join("escape.pdf")).unwrap();
         std::os::unix::fs::symlink("real.zip", d.join("inside.zip")).unwrap();
         // keep base from flattening: a second real dir
         touch(&d, "pics/001.png");
@@ -1108,4 +1614,141 @@ mod tests {
 
         let _ = fs::remove_dir_all(&d);
     }
+
+    fn assert_partial_matches_full_after(d: &Path, rel: &str, mutate: impl FnOnce()) {
+        let mut interner = Interner::default();
+        let (mut fs, _before) = scan_tree_with_fs(d, &mut interner).unwrap();
+        mutate();
+        assert!(refresh_fs_path(&mut fs, d, rel), "refresh {rel}");
+        let mut partial_interner = Interner::default();
+        let partial = assemble_tree(&fs, d, &mut partial_interner);
+        let mut full_interner = Interner::default();
+        let (_full_fs, full) = scan_tree_with_fs(d, &mut full_interner).unwrap();
+        assert!(nodes_equal(&partial, &full), "partial != full for {rel}");
+    }
+
+    #[test]
+    fn partial_refresh_file_add_delete_matches_full_scan() {
+        let d = tmpdir("partial-file");
+        touch(&d, "series/vol1/001.png");
+        touch(&d, "other/001.png");
+
+        assert_partial_matches_full_after(&d, "series/vol1/002.png", || {
+            touch(&d, "series/vol1/002.png");
+        });
+
+        assert_partial_matches_full_after(&d, "series/vol1/002.png", || {
+            fs::remove_file(d.join("series/vol1/002.png")).unwrap();
+        });
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn partial_refresh_directory_rename_matches_full_scan() {
+        let d = tmpdir("partial-rename");
+        touch(&d, "series/vol1/001.png");
+        touch(&d, "other/001.png");
+        assert_partial_matches_full_after(&d, "series/vol2", || {
+            fs::rename(d.join("series/vol1"), d.join("series/vol2")).unwrap();
+        });
+        assert_partial_matches_full_after(&d, "series/vol1", || {});
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn partial_refresh_flatten_boundary_matches_full_scan() {
+        let d = tmpdir("partial-flatten");
+        touch(&d, "wrap/inner/001.png");
+        touch(&d, "other/001.png");
+        // Own media in wrap changes whether inner is hoisted; the physical
+        // patch must still rebuild the presentation tree exactly.
+        assert_partial_matches_full_after(&d, "wrap/cover.png", || {
+            touch(&d, "wrap/cover.png");
+        });
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn partial_refresh_new_nested_chain_matches_full_scan() {
+        let d = tmpdir("partial-new-chain");
+        touch(&d, "other/001.png");
+        assert_partial_matches_full_after(&d, "brand/new/deep/001.png", || {
+            touch(&d, "brand/new/deep/001.png");
+        });
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn partial_refresh_falls_back_on_ancestor_symlink_cycle() {
+        let d = tmpdir("partial-cycle");
+        fs::create_dir_all(d.join("a")).unwrap();
+        touch(&d, "other/001.png");
+        std::os::unix::fs::symlink(&d, d.join("a/loop")).unwrap();
+        let mut interner = Interner::default();
+        let (mut fs, _before) = scan_tree_with_fs(&d, &mut interner).unwrap();
+        touch(&d, "a/new.png");
+        assert!(!refresh_fs_path(&mut fs, &d, "a/new.png"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn partial_refresh_cross_parent_move_removes_old_subtree() {
+        let d = tmpdir("partial-cross-move");
+        touch(&d, "series/vol1/001.png");
+        touch(&d, "archive/other/001.png");
+        let mut interner = Interner::default();
+        let (mut fs, _before) = scan_tree_with_fs(&d, &mut interner).unwrap();
+        fs::rename(d.join("series/vol1"), d.join("archive/vol1")).unwrap();
+        assert!(refresh_fs_path(&mut fs, &d, "series/vol1/001.png"));
+        assert!(refresh_fs_path(&mut fs, &d, "archive/vol1/001.png"));
+        let mut partial_interner = Interner::default();
+        let partial = assemble_tree(&fs, &d, &mut partial_interner);
+        let mut full_interner = Interner::default();
+        let (_full_fs, full) = scan_tree_with_fs(&d, &mut full_interner).unwrap();
+        assert!(nodes_equal(&partial, &full), "partial != full for cross-parent move");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn partial_refresh_falls_back_when_level_contains_symlinked_dir() {
+        let d = tmpdir("partial-sibling-symlink");
+        touch(&d, "a/work/001.png");
+        touch(&d, "b/001.png");
+        std::os::unix::fs::symlink(d.join("b"), d.join("a/work/link")).unwrap();
+        let mut interner = Interner::default();
+        let (mut fs, _before) = scan_tree_with_fs(&d, &mut interner).unwrap();
+        touch(&d, "a/work/new.png");
+        assert!(!refresh_fs_path(&mut fs, &d, "a/work/new.png"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rar_volume_refresh_invalidates_family_listings_in_same_dir() {
+        let d = std::fs::canonicalize(tmpdir("rar-family-invalidate")).unwrap();
+        let first = d.join("book.part01.rar");
+        let zip = d.join("other.zip");
+        let first_key = (first.to_string_lossy().into_owned(), 1, 1);
+        let zip_key = (zip.to_string_lossy().into_owned(), 1, 1);
+        {
+            let mut memo = ARCHIVE_LIST_MEMO.lock().unwrap();
+            for key in [first_key.clone(), zip_key.clone()] {
+                let entries: ArchiveEntries = Arc::new(vec![Arc::from("a.png")]);
+                memo.bytes += archive_entries_cost(&entries);
+                memo.map.insert(key.clone(), entries);
+                memo.lru.push_back(key);
+            }
+        }
+
+        invalidate_media_memos(&d.join("book.part02.rar"));
+        invalidate_media_memos(&d.join("book.r00"));
+
+        let memo = ARCHIVE_LIST_MEMO.lock().unwrap();
+        assert!(!memo.map.contains_key(&first_key));
+        assert!(memo.map.contains_key(&zip_key));
+        drop(memo);
+        invalidate_archive_listing(&zip);
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }
