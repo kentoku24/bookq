@@ -147,7 +147,10 @@ pub(crate) fn is_within(base: &Path, target: &Path) -> bool {
 /// archive/PDF file → `(archive_path, inner_path)`. `.` and empty components
 /// are dropped; any `..` rejects the whole path.
 pub(crate) fn resolve_archive(library: &Path, rel: &str) -> Option<(PathBuf, String)> {
-    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<&str> = rel
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
     if parts.iter().any(|p| *p == "..") {
         return None;
     }
@@ -272,11 +275,13 @@ pub(crate) fn list_archive_entries(path: &Path) -> Vec<String> {
 /// run 32MB–4GB); spawn_blocking's ≤512 threads could otherwise stack
 /// enough concurrent windows to OOM the gateway. Cap concurrent
 /// in-process rar extraction at the CPU count — zip reads stay unbounded.
-static RAR_EXTRACT: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| {
-        tokio::sync::Semaphore::new(
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
-    });
+static RAR_EXTRACT: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+    tokio::sync::Semaphore::new(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
+    )
+});
 
 /// `read_archive_entry` read path (#217 port): the memoized open archive
 /// answers repeat page reads without re-parsing the central directory.
@@ -308,10 +313,7 @@ pub(crate) fn archive_read_entry(archive: &Path, inner: &str) -> Option<Vec<u8>>
 /// `_list_archive_prefix`: entries under an inner prefix, relative to it.
 pub(crate) fn list_archive_prefix(archive: &Path, inner: &str) -> Vec<String> {
     let prefix = inner.trim_matches('/');
-    if prefix.is_empty()
-        || prefix == "."
-        || prefix == ".."
-        || prefix.split('/').any(|p| p == "..")
+    if prefix.is_empty() || prefix == "." || prefix == ".." || prefix.split('/').any(|p| p == "..")
     {
         return Vec::new();
     }
@@ -330,17 +332,25 @@ pub(crate) fn fmt_mtime(mtime: f64) -> String {
 }
 
 pub(crate) fn http_date(secs_f64: f64) -> String {
-    httpdate::fmt_http_date(std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(secs_f64.max(0.0)))
+    httpdate::fmt_http_date(
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(secs_f64.max(0.0)),
+    )
 }
 
 /// `_not_modified` for archive entries (`int(mtime)` truncation).
 pub(crate) fn archive_not_modified(headers: &HeaderMap, etag: &str, mtime: f64) -> bool {
-    if let Some(v) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
         if v == etag {
             return true;
         }
     }
-    if let Some(v) = headers.get(header::IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Ok(t) = httpdate::parse_http_date(v) {
             let ts = t
                 .duration_since(std::time::UNIX_EPOCH)
@@ -356,12 +366,18 @@ pub(crate) fn archive_not_modified(headers: &HeaderMap, etag: &str, mtime: f64) 
 
 /// The `/image` plain-file conditional (`st_mtime <= ts` — float, no truncation).
 fn file_not_modified(headers: &HeaderMap, etag: &str, mtime: f64) -> bool {
-    if let Some(v) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
         if v == etag {
             return true;
         }
     }
-    if let Some(v) = headers.get(header::IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Ok(t) = httpdate::parse_http_date(v) {
             let ts = t
                 .duration_since(std::time::UNIX_EPOCH)
@@ -396,7 +412,11 @@ fn parse_archive_range(header: &str, size: u64) -> Option<(u64, u64)> {
         return Some((size.saturating_sub(n), size - 1));
     }
     let start: u64 = s.parse().ok()?;
-    let end: u64 = if e.is_empty() { size - 1 } else { e.parse().ok()? };
+    let end: u64 = if e.is_empty() {
+        size - 1
+    } else {
+        e.parse().ok()?
+    };
     if start >= size || end < start {
         return None;
     }
@@ -742,14 +762,7 @@ fn serve_pdf_page(archive: &Path, inner: &str, headers: &HeaderMap) -> Response 
         Some(d) => d,
         None => return not_implemented("PDF rendering unavailable"),
     };
-    archive_bytes_response(
-        headers,
-        data,
-        "image/png",
-        &etag,
-        &last_modified,
-        mtime,
-    )
+    archive_bytes_response(headers, data, "image/png", &etag, &last_modified, mtime)
 }
 
 /// `_serve_archive_entry` for ZIP/CBZ/EPUB and RAR/CBR.
@@ -866,7 +879,13 @@ fn plan_range(headers: &HeaderMap, size: u64) -> RangePlan {
     }
 }
 
-fn serve_plain_file(path: &Path, size: u64, etag: &str, last_modified: &str, headers: &HeaderMap) -> Response {
+fn serve_plain_file(
+    path: &Path,
+    size: u64,
+    etag: &str,
+    last_modified: &str,
+    headers: &HeaderMap,
+) -> Response {
     let mut r = response(StatusCode::OK, Body::empty());
     set_header(&mut r, header::CACHE_CONTROL, "private, max-age=3600");
     set_header(&mut r, header::ETAG, etag);
@@ -888,8 +907,16 @@ fn serve_plain_file(path: &Path, size: u64, etag: &str, last_modified: &str, hea
         },
         RangePlan::Single(start, end) => {
             *r.status_mut() = StatusCode::PARTIAL_CONTENT;
-            set_header(&mut r, header::CONTENT_RANGE, &format!("bytes {start}-{end}/{size}"));
-            set_header(&mut r, header::CONTENT_LENGTH, &(end - start + 1).to_string());
+            set_header(
+                &mut r,
+                header::CONTENT_RANGE,
+                &format!("bytes {start}-{end}/{size}"),
+            );
+            set_header(
+                &mut r,
+                header::CONTENT_LENGTH,
+                &(end - start + 1).to_string(),
+            );
             match std::fs::File::open(path) {
                 Ok(mut f) => {
                     use std::io::{Read, Seek, SeekFrom};
@@ -957,7 +984,9 @@ pub async fn maybe_gzip(req_headers: &HeaderMap, res: Response, compressible: bo
         return res;
     }
     let (mut parts, body) = res.into_parts();
-    parts.headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    parts
+        .headers
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     if !wants_gzip {
         return Response::from_parts(parts, body);
     }
@@ -976,7 +1005,9 @@ pub async fn maybe_gzip(req_headers: &HeaderMap, res: Response, compressible: bo
     }
     match enc.finish() {
         Ok(gz) => {
-            parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
             if let Ok(v) = HeaderValue::from_str(&gz.len().to_string()) {
                 parts.headers.insert(header::CONTENT_LENGTH, v);
             }
@@ -1020,19 +1051,55 @@ mod tests {
     fn range_parsing_matches_hypercorn() {
         let h = |v| hdrs(&[("range", v)]);
         assert!(matches!(plan_range(&hdrs(&[]), 100), RangePlan::Full));
-        assert!(matches!(plan_range(&h("bytes=0-99"), 100), RangePlan::Single(0, 99)));
-        assert!(matches!(plan_range(&h("bytes=50-"), 100), RangePlan::Single(50, 99)));
-        assert!(matches!(plan_range(&h("bytes=-20"), 100), RangePlan::Single(80, 99)));
-        assert!(matches!(plan_range(&h("bytes=0-500"), 100), RangePlan::Single(0, 99)));
-        assert!(matches!(plan_range(&h("bytes=abc"), 100), RangePlan::BadRequest(_)));
-        assert!(matches!(plan_range(&h("items=0-10"), 100), RangePlan::BadRequest(_)));
-        assert!(matches!(plan_range(&h("bytes=50-40"), 100), RangePlan::BadRequest(_)));
-        assert!(matches!(plan_range(&h("bytes=-"), 100), RangePlan::BadRequest(_)));
+        assert!(matches!(
+            plan_range(&h("bytes=0-99"), 100),
+            RangePlan::Single(0, 99)
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=50-"), 100),
+            RangePlan::Single(50, 99)
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=-20"), 100),
+            RangePlan::Single(80, 99)
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=0-500"), 100),
+            RangePlan::Single(0, 99)
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=abc"), 100),
+            RangePlan::BadRequest(_)
+        ));
+        assert!(matches!(
+            plan_range(&h("items=0-10"), 100),
+            RangePlan::BadRequest(_)
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=50-40"), 100),
+            RangePlan::BadRequest(_)
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=-"), 100),
+            RangePlan::BadRequest(_)
+        ));
         // open-ended past EOF → 416, not 400 (the fix verified against hypercorn)
-        assert!(matches!(plan_range(&h("bytes=100-"), 100), RangePlan::Unsatisfiable));
-        assert!(matches!(plan_range(&h("bytes=999999999999-"), 100), RangePlan::Unsatisfiable));
-        assert!(matches!(plan_range(&h("bytes=-0"), 100), RangePlan::Unsatisfiable));
-        assert!(matches!(plan_range(&h("bytes=0-1,5-9"), 100), RangePlan::Multi));
+        assert!(matches!(
+            plan_range(&h("bytes=100-"), 100),
+            RangePlan::Unsatisfiable
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=999999999999-"), 100),
+            RangePlan::Unsatisfiable
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=-0"), 100),
+            RangePlan::Unsatisfiable
+        ));
+        assert!(matches!(
+            plan_range(&h("bytes=0-1,5-9"), 100),
+            RangePlan::Multi
+        ));
     }
 
     /// #403 contract shrink: multi-range on plain files serves 200 full
@@ -1346,6 +1413,7 @@ mod tests {
 }
 
 pub(crate) fn suffix_is_epub(name: &str) -> bool {
-    name.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("epub"))
+    name.rsplit('.')
+        .next()
+        .is_some_and(|e| e.eq_ignore_ascii_case("epub"))
 }
-

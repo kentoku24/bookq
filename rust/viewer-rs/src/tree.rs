@@ -138,7 +138,10 @@ fn first_image_of(children: &[Node]) -> Option<String> {
 }
 
 /// `folder_cover_fields` — (thumb, thumbs). thumbs kept only when 2+ exist.
-fn folder_cover_fields(children: &[Node], interner: &mut Interner) -> (Option<Arc<str>>, Vec<Arc<str>>) {
+fn folder_cover_fields(
+    children: &[Node],
+    interner: &mut Interner,
+) -> (Option<Arc<str>>, Vec<Arc<str>>) {
     let thumb = first_image_of(children).map(|s| interner.intern(&s));
     let mut sub: Vec<Arc<str>> = Vec::new();
     for child in children {
@@ -152,10 +155,7 @@ fn folder_cover_fields(children: &[Node], interner: &mut Interner) -> (Option<Ar
             break;
         }
     }
-    (
-        thumb,
-        if sub.len() >= 2 { sub } else { Vec::new() },
-    )
+    (thumb, if sub.len() >= 2 { sub } else { Vec::new() })
 }
 
 fn folder_node(name: &str, children: Vec<Node>, interner: &mut Interner) -> Node {
@@ -186,7 +186,10 @@ fn build_archive_tree(entries: &[String], interner: &mut Interner) -> Vec<Node> 
             continue;
         }
         let parts: Vec<&str> = name.split('/').collect();
-        if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
             continue;
         }
         if parts.len() - 1 > ARCHIVE_TREE_MAX_DEPTH {
@@ -506,10 +509,7 @@ impl Serialize for NodeSer<'_> {
                 } else {
                     format!("{}/{}", self.parent, f.name)
                 };
-                let facets = self
-                    .facets
-                    .get(path.as_str())
-                    .filter(|x| !x.is_empty());
+                let facets = self.facets.get(path.as_str()).filter(|x| !x.is_empty());
                 let mut m = s.serialize_map(None)?;
                 m.serialize_entry("name", &f.name)?;
                 m.serialize_entry("type", "folder")?;
@@ -544,13 +544,7 @@ impl Serialize for NodeSer<'_> {
                 if !self.shallow {
                     m.serialize_entry("has_metadata", &f.has_metadata)?;
                     if let Some(meta) = &f.metadata {
-                        m.serialize_entry(
-                            "metadata",
-                            &MetaSer {
-                                meta,
-                                path: &path,
-                            },
-                        )?;
+                        m.serialize_entry("metadata", &MetaSer { meta, path: &path })?;
                     }
                     if let Some(fac) = facets {
                         m.serialize_entry("subtree_facets", &FacetSer(fac))?;
@@ -955,7 +949,7 @@ mod tests {
         touch(&d, ".hidden/001.png");
         touch(&d, "notes.txt");
         touch(&d, "ok/001.png");
-        touch(&d, "other/002.png");   // second subdir → no flatten at base
+        touch(&d, "other/002.png"); // second subdir → no flatten at base
         let nodes = scan(&d);
         // .hidden skipped entirely; notes.txt is not media; two real
         // subdirs keep normal Folder nodes (sorted natural_cmp).
@@ -1061,16 +1055,8 @@ mod tests {
 
         let d = tmpdir("lib");
         fs::write(d.join("real.zip"), b"not a real zip").unwrap();
-        std::os::unix::fs::symlink(
-            outside.join("secret.zip"),
-            d.join("escape.zip"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            outside.join("secret.pdf"),
-            d.join("escape.pdf"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.zip"), d.join("escape.zip")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.pdf"), d.join("escape.pdf")).unwrap();
         std::os::unix::fs::symlink("real.zip", d.join("inside.zip")).unwrap();
         // keep base from flattening: a second real dir
         touch(&d, "pics/001.png");

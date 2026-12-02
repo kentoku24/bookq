@@ -150,9 +150,7 @@ impl AuthRateLimit {
         if now - e.start >= AUTH_FAIL_WINDOW_S || e.count < AUTH_FAIL_MAX {
             return None;
         }
-        Some(
-            ((e.start + AUTH_FAIL_WINDOW_S - now).ceil().max(1.0)) as u32,
-        )
+        Some(((e.start + AUTH_FAIL_WINDOW_S - now).ceil().max(1.0)) as u32)
     }
 
     /// Record one failed token exchange for `ip`.
@@ -171,9 +169,10 @@ impl AuthRateLimit {
         if map.len() >= AUTH_RATE_MAX_IPS && !map.contains_key(ip) {
             return;
         }
-        let e = map
-            .entry(ip.to_string())
-            .or_insert(HitEntry { start: now, count: 0 });
+        let e = map.entry(ip.to_string()).or_insert(HitEntry {
+            start: now,
+            count: 0,
+        });
         if now - e.start >= AUTH_FAIL_WINDOW_S {
             e.start = now;
             e.count = 0;
@@ -193,17 +192,16 @@ impl AuthRateLimit {
         if map.len() >= AUTH_RATE_MAX_IPS && !map.contains_key(ip) {
             return None;
         }
-        let e = map
-            .entry(ip.to_string())
-            .or_insert(HitEntry { start: now, count: 0 });
+        let e = map.entry(ip.to_string()).or_insert(HitEntry {
+            start: now,
+            count: 0,
+        });
         if now - e.start >= AUTH_LOGIN_WINDOW_S {
             e.start = now;
             e.count = 0;
         }
         if e.count >= AUTH_LOGIN_MAX {
-            return Some(
-                ((e.start + AUTH_LOGIN_WINDOW_S - now).ceil().max(1.0)) as u32,
-            );
+            return Some(((e.start + AUTH_LOGIN_WINDOW_S - now).ceil().max(1.0)) as u32);
         }
         e.count += 1;
         None
@@ -229,16 +227,9 @@ pub fn client_ip(headers: &HeaderMap) -> String {
     // review). On the public (cloudflared) path CF edge manages both
     // headers so either order yields the same client IP.
     let ip = pick("x-forwarded-for")
-        .and_then(|xff| {
-            xff.rsplit(',')
-                .map(str::trim)
-                .find(|s| !s.is_empty())
-        })
+        .and_then(|xff| xff.rsplit(',').map(str::trim).find(|s| !s.is_empty()))
         .or_else(|| pick("cf-connecting-ip"));
-    ip.unwrap_or("unknown")
-        .chars()
-        .take(64)
-        .collect()
+    ip.unwrap_or("unknown").chars().take(64).collect()
 }
 
 trait HasExp {
@@ -517,7 +508,10 @@ fn ct_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 /// `_mint_access` — HS256 compact JWT, claims `{sub,name,picture,iat,exp}`.
@@ -658,10 +652,7 @@ fn native_params(query: &HashMap<String, String>) -> Result<Option<NativeParams>
 /// not apply to `/auth/callback`, which Google reaches cross-site by
 /// design.
 pub fn same_site_initiation(headers: &HeaderMap) -> bool {
-    if let Some(site) = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
             return false;
         }
@@ -692,18 +683,11 @@ fn uri_host(s: &str) -> Option<String> {
 
 /// `GET /auth/login` — validate native params (400s first), then 302 to
 /// Google's consent screen with the tx state in `bookq_oauth`.
-pub fn login(
-    flow: &AuthFlow,
-    query: &HashMap<String, String>,
-    client_ip: &str,
-) -> Response {
+pub fn login(flow: &AuthFlow, query: &HashMap<String, String>, client_ip: &str) -> Response {
     // #559: unlimited `bookq_oauth` issuance was part of AUTH-01 — cap
     // initiations per client IP (generous: legit logins never reach it).
     if let Some(retry) = flow.rate.login_hit(client_ip) {
-        let mut res = state::detail(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many login attempts",
-        );
+        let mut res = state::detail(StatusCode::TOO_MANY_REQUESTS, "too many login attempts");
         if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
             res.headers_mut().insert(header::RETRY_AFTER, v);
         }
@@ -818,11 +802,11 @@ pub async fn callback(
         .send()
         .await;
     let access_token = match token_resp {
-        Ok(r) if r.status().is_success() => r
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|t| t.get("access_token").and_then(Value::as_str).map(str::to_string)),
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|t| {
+            t.get("access_token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }),
         _ => None,
     };
     let Some(access_token) = access_token else {
@@ -851,10 +835,7 @@ pub async fn callback(
             reason = "userinfo_failed",
             "auth callback rejected"
         );
-        let mut res = state::detail(
-            StatusCode::BAD_GATEWAY,
-            "Auth provider error: no userinfo",
-        );
+        let mut res = state::detail(StatusCode::BAD_GATEWAY, "Auth provider error: no userinfo");
         append_set_cookie(&mut res, cookie_clear_value(OAUTH_COOKIE));
         append_vary_cookie(&mut res);
         return res;
@@ -901,7 +882,10 @@ pub async fn callback(
         // `session.clear()` → the null cookie only when a session was
         // actually present (initial_session_was_empty == False).
         let mut res = state::detail(StatusCode::FORBIDDEN, "Email not allowed");
-        if matches!(session_lookup, SessionLookup::User(_) | SessionLookup::NoUser) {
+        if matches!(
+            session_lookup,
+            SessionLookup::User(_) | SessionLookup::NoUser
+        ) {
             append_set_cookie(&mut res, cookie_clear_value("session"));
         }
         append_set_cookie(&mut res, cookie_clear_value(OAUTH_COOKIE));
@@ -947,7 +931,10 @@ pub async fn callback(
     let mut res = redirect("/", StatusCode::SEE_OTHER);
     append_set_cookie(
         &mut res,
-        session_set_value(&flow.session_key, serde_json::to_string(&payload).unwrap().as_bytes()),
+        session_set_value(
+            &flow.session_key,
+            serde_json::to_string(&payload).unwrap().as_bytes(),
+        ),
     );
     append_set_cookie(&mut res, cookie_clear_value(OAUTH_COOKIE));
     append_vary_cookie(&mut res);
@@ -960,7 +947,10 @@ pub async fn callback(
 /// session clear also wipes pending authorize data upstream.
 pub fn logout(_flow: &AuthFlow, session_lookup: &SessionLookup) -> Response {
     let mut res = redirect("/", StatusCode::SEE_OTHER);
-    if matches!(session_lookup, SessionLookup::User(_) | SessionLookup::NoUser) {
+    if matches!(
+        session_lookup,
+        SessionLookup::User(_) | SessionLookup::NoUser
+    ) {
         append_set_cookie(&mut res, cookie_clear_value("session"));
     }
     append_set_cookie(&mut res, cookie_clear_value(OAUTH_COOKIE));
@@ -998,14 +988,8 @@ pub fn token(flow: &AuthFlow, body_bytes: &[u8], client_ip: &str) -> Response {
         flow.rate.token_fail(client_ip);
         // NB: keep `Value::as_str` out of the macro args — inside
         // tracing! `Value` resolves to `tracing::field::Value`.
-        let grant = body
-            .get("grant_type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let detail = payload
-            .get("detail")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let grant = body.get("grant_type").and_then(Value::as_str).unwrap_or("");
+        let detail = payload.get("detail").and_then(Value::as_str).unwrap_or("");
         tracing::warn!(
             client_ip = %client_ip,
             grant = %grant,
@@ -1022,10 +1006,8 @@ pub fn token(flow: &AuthFlow, body_bytes: &[u8], client_ip: &str) -> Response {
 }
 
 fn no_store(mut res: Response) -> Response {
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
@@ -1069,7 +1051,9 @@ mod tests {
     fn token_urlsafe_shape() {
         let t = token_urlsafe(32);
         assert_eq!(t.len(), 43); // 32 bytes → 43 chars no-pad
-        assert!(t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert_ne!(token_urlsafe(32), token_urlsafe(32));
     }
 
@@ -1166,9 +1150,13 @@ mod tests {
             f.exchange(&json!("not an object")).0,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(f.exchange(&json!({"grant_type": "bogus"})).0, StatusCode::BAD_REQUEST);
         assert_eq!(
-            f.exchange(&json!({"grant_type": "authorization_code", "code": "x"})).0,
+            f.exchange(&json!({"grant_type": "bogus"})).0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            f.exchange(&json!({"grant_type": "authorization_code", "code": "x"}))
+                .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
@@ -1255,10 +1243,16 @@ mod tests {
         }
         assert!(same_site_initiation(&h(&[])));
         for site in ["same-origin", "none"] {
-            assert!(same_site_initiation(&h(&[("sec-fetch-site", site)])), "{site}");
+            assert!(
+                same_site_initiation(&h(&[("sec-fetch-site", site)])),
+                "{site}"
+            );
         }
         for site in ["cross-site", "same-site", "bogus"] {
-            assert!(!same_site_initiation(&h(&[("sec-fetch-site", site)])), "{site}");
+            assert!(
+                !same_site_initiation(&h(&[("sec-fetch-site", site)])),
+                "{site}"
+            );
         }
         // Origin names this host → pass, port differences ignored.
         assert!(same_site_initiation(&h(&[
@@ -1266,14 +1260,23 @@ mod tests {
             ("host", "bookq.example:443"),
         ])));
         for pairs in [
-            [("origin", "https://evil.example"), ("host", "bookq.example")],
-            [("origin", "https://sub.bookq.example"), ("host", "bookq.example")],
+            [
+                ("origin", "https://evil.example"),
+                ("host", "bookq.example"),
+            ],
+            [
+                ("origin", "https://sub.bookq.example"),
+                ("host", "bookq.example"),
+            ],
             [("origin", "null"), ("host", "bookq.example")],
         ] {
             assert!(!same_site_initiation(&h(&pairs)), "{pairs:?}");
         }
         // Origin with no Host fails closed.
-        assert!(!same_site_initiation(&h(&[("origin", "https://bookq.example")])));
+        assert!(!same_site_initiation(&h(&[(
+            "origin",
+            "https://bookq.example"
+        )])));
         // Fetch-site fires even when Origin matches.
         assert!(!same_site_initiation(&h(&[
             ("sec-fetch-site", "cross-site"),
@@ -1287,7 +1290,12 @@ mod tests {
         let f = flow();
         let res = login(&f, &HashMap::new(), "1.1.1.1");
         assert_eq!(res.status(), StatusCode::FOUND);
-        let loc = res.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+        let loc = res
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(loc.starts_with(AUTH_ENDPOINT));
         assert!(loc.contains("redirect_uri=https%3A%2F%2Fbookq.example%2Fauth%2Fcallback"));
         assert!(loc.contains("scope=openid+email+profile"));
@@ -1335,10 +1343,7 @@ mod tests {
         assert_eq!(cookies.len(), 1); // bookq_oauth clear only
         assert!(cookies[0].starts_with("bookq_oauth=null"));
 
-        let res = logout(
-            &f,
-            &SessionLookup::User(json!({"email": "a@example.com"})),
-        );
+        let res = logout(&f, &SessionLookup::User(json!({"email": "a@example.com"})));
         let cookies: Vec<_> = res
             .headers()
             .get_all(header::SET_COOKIE)
@@ -1383,7 +1388,12 @@ mod tests {
             "/?error=access_denied"
         );
         // No bookq_oauth clear — the in-flight GET flow stays retriable.
-        assert!(res.headers().get_all(header::SET_COOKIE).iter().next().is_none());
+        assert!(res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .next()
+            .is_none());
     }
 
     /* ── #559 AUTH-01: per-IP auth throttling ── */
@@ -1477,7 +1487,10 @@ mod tests {
         assert!(f.rate.fails.lock().unwrap().contains_key("10.0.0.0"));
         // login_hit has the same cap on its own map.
         for i in 0..AUTH_RATE_MAX_IPS {
-            assert!(f.rate.login_hit(&format!("10.1.{}.{}", i / 256, i % 256)).is_none());
+            assert!(f
+                .rate
+                .login_hit(&format!("10.1.{}.{}", i / 256, i % 256))
+                .is_none());
         }
         assert!(f.rate.login_hit("203.0.113.98").is_none());
         assert!(!f.rate.logins.lock().unwrap().contains_key("203.0.113.98"));

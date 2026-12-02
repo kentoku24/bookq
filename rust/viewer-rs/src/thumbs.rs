@@ -39,15 +39,16 @@ use image::ImageDecoder;
 use sha1::{Digest, Sha1};
 
 use crate::serve::{
-    archive_not_modified, fmt_mtime, has_dot_component, http_date, is_image_entry,
-    is_pdf_file, is_rar_path, is_within, not_implemented, not_modified, realpath,
-    resolve_archive, suffix_lower, valid_archive_inner,
+    archive_not_modified, fmt_mtime, has_dot_component, http_date, is_image_entry, is_pdf_file,
+    is_rar_path, is_within, not_implemented, not_modified, realpath, resolve_archive, suffix_lower,
+    valid_archive_inner,
 };
 
 const CACHE_MAX_AGE: i64 = 86400;
 const SPRITE_MAX_ENTRIES: usize = 9;
 const SPRITE_CELL_WIDTH: i64 = 200;
-const GRID_DIMS: [(i64, (i64, i64)); 3] = [(200, (240, 360)), (400, (480, 720)), (800, (960, 1440))];
+const GRID_DIMS: [(i64, (i64, i64)); 3] =
+    [(200, (240, 360)), (400, (480, 720)), (800, (960, 1440))];
 const JPEG_QUALITY: u8 = 70;
 const VIEW_JPEG_QUALITY: u8 = 85;
 const VIEW_MAX_WIDTH: u32 = 2560;
@@ -117,7 +118,9 @@ fn stat_archive_source(archive: &Path, inner: &str) -> Result<(f64, f64, String)
         let ok = inner.len() >= 6
             && inner.starts_with('p')
             && inner.ends_with(".png")
-            && inner[1..inner.len() - 4].chars().all(|c| c.is_ascii_digit());
+            && inner[1..inner.len() - 4]
+                .chars()
+                .all(|c| c.is_ascii_digit());
         if !ok {
             return Err(detail(StatusCode::NOT_FOUND, "File not found"));
         }
@@ -127,7 +130,12 @@ fn stat_archive_source(archive: &Path, inner: &str) -> Result<(f64, f64, String)
     Ok((
         mtime,
         size,
-        format!("{}|{inner}|{}|{}", archive.display(), py_float(mtime), size as u64),
+        format!(
+            "{}|{inner}|{}|{}",
+            archive.display(),
+            py_float(mtime),
+            size as u64
+        ),
     ))
 }
 
@@ -138,8 +146,8 @@ fn stat_source(library: &Path, path: &str) -> Result<(f64, f64, String), Respons
         if !is_within(library, &archive) {
             return Err(detail(StatusCode::FORBIDDEN, "Forbidden"));
         }
-        let archive = realpath(&archive)
-            .map_err(|_| detail(StatusCode::NOT_FOUND, "File not found"))?;
+        let archive =
+            realpath(&archive).map_err(|_| detail(StatusCode::NOT_FOUND, "File not found"))?;
         return stat_archive_source(&archive, &inner);
     }
     if path.starts_with('/') || path.ends_with('/') {
@@ -163,7 +171,12 @@ fn stat_source(library: &Path, path: &str) -> Result<(f64, f64, String), Respons
     Ok((
         mtime,
         size,
-        format!("{}|{}|{}", file_path.display(), py_float(mtime), size as u64),
+        format!(
+            "{}|{}|{}",
+            file_path.display(),
+            py_float(mtime),
+            size as u64
+        ),
     ))
 }
 
@@ -185,8 +198,8 @@ fn load_source_bytes(
         if !is_within(library, &archive) {
             return Err(detail(StatusCode::FORBIDDEN, "Forbidden"));
         }
-        let archive = realpath(&archive)
-            .map_err(|_| detail(StatusCode::NOT_FOUND, "File not found"))?;
+        let archive =
+            realpath(&archive).map_err(|_| detail(StatusCode::NOT_FOUND, "File not found"))?;
         if !valid_archive_inner(&inner) {
             return Err(detail(StatusCode::BAD_REQUEST, "Invalid image path"));
         }
@@ -251,13 +264,18 @@ fn load_source_bytes(
     let Some((mtime, size)) = stat_mtime_size(&file_path) else {
         return Err(detail(StatusCode::NOT_FOUND, "File not found"));
     };
-    let data = std::fs::read(&file_path)
-        .map_err(|_| detail(StatusCode::NOT_FOUND, "File not found"))?;
+    let data =
+        std::fs::read(&file_path).map_err(|_| detail(StatusCode::NOT_FOUND, "File not found"))?;
     Ok(Some((
         data,
         mtime,
         size,
-        format!("{}|{}|{}", file_path.display(), py_float(mtime), size as u64),
+        format!(
+            "{}|{}|{}",
+            file_path.display(),
+            py_float(mtime),
+            size as u64
+        ),
     )))
 }
 
@@ -330,14 +348,13 @@ fn native_decodable(path: &str) -> bool {
 /// each in-flight decode holds a full-resolution buffer (an RGBA webp at
 /// the /view ceiling is ~100MB), so a cold-cache 100-tile burst would OOM
 /// the container — Python was implicitly capped by anyio's 40-thread pool.
-static GEN_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| {
-        tokio::sync::Semaphore::new(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4),
-        )
-    });
+static GEN_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+    tokio::sync::Semaphore::new(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
+    )
+});
 
 /// `Image.open` + `ImageOps.exif_transpose`: format-sniffed decode with
 /// the EXIF orientation applied. Animated formats decode to their first
@@ -486,7 +503,9 @@ fn prune_dir(dir: &Path) {
 }
 
 fn prune_dir_cap(dir: &Path, cap: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     // Count via d_type first — a full-stat walk on every miss costs
     // cap×requests metadata calls (5000×100 tiles = 500k stats) when the
     // namespace is under the cap, which is almost always.
@@ -551,7 +570,13 @@ fn view_etag(mtime: f64, size: f64, digest: &str) -> String {
 /// in-process (SVG sources pass their bytes through like Pillow's
 /// `_make_thumb_bytes`), falling back to proxy only when the source can't
 /// be reached natively (rar/pdf) or the `image` crate can't decode it.
-pub fn thumb(library: &Path, cache: &Path, path: &str, w: Option<&String>, headers: &HeaderMap) -> Response {
+pub fn thumb(
+    library: &Path,
+    cache: &Path,
+    path: &str,
+    w: Option<&String>,
+    headers: &HeaderMap,
+) -> Response {
     // Dot-prefixed components are never listable — keep `.bookq-uploads`
     // staging unreadable here too (404 so it isn't discoverable).
     if has_dot_component(path) {
@@ -578,7 +603,11 @@ pub fn thumb(library: &Path, cache: &Path, path: &str, w: Option<&String>, heade
     };
     media_response(
         body,
-        if is_svg { "image/svg+xml" } else { "image/jpeg" },
+        if is_svg {
+            "image/svg+xml"
+        } else {
+            "image/jpeg"
+        },
         &etag,
         mtime,
         is_svg,
@@ -625,13 +654,19 @@ fn generate_thumb(
             };
             make_thumb(&data, width)
         };
-        let Some(body) = made else { return not_implemented("not implemented") };
+        let Some(body) = made else {
+            return not_implemented("not implemented");
+        };
         store_cached(&dest, &body);
         body
     };
     media_response(
         body,
-        if is_svg { "image/svg+xml" } else { "image/jpeg" },
+        if is_svg {
+            "image/svg+xml"
+        } else {
+            "image/jpeg"
+        },
         &etag,
         mtime,
         is_svg,
@@ -678,7 +713,13 @@ fn view_etag_w(mtime: f64, size: f64, wtag: &str, digest: &str) -> String {
 /// in-process with upstream fallback. `?w=<px>` opts into the normalized
 /// branch at that width — the fast-tier rendition mobile readers use
 /// while flip-through is in flight (iOS `BookqAPI.swift`; #440).
-pub fn view(library: &Path, cache: &Path, path: &str, w: Option<&String>, headers: &HeaderMap) -> Response {
+pub fn view(
+    library: &Path,
+    cache: &Path,
+    path: &str,
+    w: Option<&String>,
+    headers: &HeaderMap,
+) -> Response {
     if has_dot_component(path) {
         return detail(StatusCode::NOT_FOUND, "File not found");
     }
@@ -747,7 +788,13 @@ pub fn view(library: &Path, cache: &Path, path: &str, w: Option<&String>, header
 /// re-derive etag/dest → recheck the cache → `make_view_bytes` →
 /// `_store_thumb`. Sources only upstream can reach (rar/pdf) and decodes
 /// the `image` crate can't handle still proxy.
-fn generate_view(library: &Path, cache: &Path, path: &str, width: Option<u32>, headers: &HeaderMap) -> Response {
+fn generate_view(
+    library: &Path,
+    cache: &Path,
+    path: &str,
+    width: Option<u32>,
+    headers: &HeaderMap,
+) -> Response {
     if !native_decodable(path) {
         return not_implemented("not implemented"); // e.g. .tiff — decode would fail after the read
     }
@@ -931,8 +978,12 @@ fn compose_grid(
             let raw = cells[idx].as_ref();
             idx += 1;
             let Some(raw) = raw else { continue };
-            let Some(im) = load_oriented(raw) else { continue };
-            let Some(fitted) = cover_fit(&im, cw.max(1), row_h.max(1)) else { continue };
+            let Some(im) = load_oriented(raw) else {
+                continue;
+            };
+            let Some(fitted) = cover_fit(&im, cw.max(1), row_h.max(1)) else {
+                continue;
+            };
             let (ox, oy) = (c.max(0) as u32 * cw, r as u32 * row_h);
             for (dx, dy, px) in fitted.enumerate_pixels() {
                 if ox + dx < sheet_w && oy + dy < sheet_h {
@@ -963,10 +1014,15 @@ fn read_archive_sprite_cells(archive: &Path, names: &[String]) -> Option<Vec<Opt
     let available: std::collections::HashSet<String> = if suffix == ".epub" {
         match bookq_core::open_archive(archive).and_then(|oa| oa.epub_raw()) {
             Some((raw, _)) => raw.into_iter().collect(),
-            None => bookq_core::zip_names(archive).unwrap_or_default().into_iter().collect(),
+            None => bookq_core::zip_names(archive)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
         }
     } else {
-        crate::serve::list_archive_entries(archive).into_iter().collect()
+        crate::serve::list_archive_entries(archive)
+            .into_iter()
+            .collect()
     };
     let mut out = Vec::with_capacity(names.len());
     for name in names {
@@ -1089,7 +1145,10 @@ pub fn thumb_sprite(
     let rows_part = rows.as_ref().map(|r| {
         format!(
             "{}@{}x{}",
-            r.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("-"),
+            r.iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("-"),
             grid_size.0,
             grid_size.1
         )
@@ -1401,7 +1460,10 @@ mod tests {
         assert_eq!(stored[0].file_name().to_str().unwrap().len(), 44); // 40-hex + .jpg
         let mut h2 = HeaderMap::new();
         h2.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
-        assert_eq!(status(&thumb(&dl, &cache, "a.png", None, &h2)), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            status(&thumb(&dl, &cache, "a.png", None, &h2)),
+            StatusCode::NOT_MODIFIED
+        );
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
     }
 
@@ -1420,11 +1482,7 @@ mod tests {
             .unwrap()
             .flatten()
             .collect();
-        assert!(stored[0]
-            .file_name()
-            .to_str()
-            .unwrap()
-            .ends_with(".svg"));
+        assert!(stored[0].file_name().to_str().unwrap().ends_with(".svg"));
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
     }
 
@@ -1627,10 +1685,7 @@ mod tests {
         let r = res;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()[header::CONTENT_TYPE], "image/jpeg");
-        assert_eq!(
-            std::fs::read_dir(cache.join("view")).unwrap().count(),
-            1
-        );
+        assert_eq!(std::fs::read_dir(cache.join("view")).unwrap().count(), 1);
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
     }
 
@@ -1671,7 +1726,11 @@ mod tests {
         assert_eq!(normalize_view_width(s("100").as_ref()), Some(240));
         assert_eq!(normalize_view_width(s("9999").as_ref()), Some(4096));
         for bad in ["", "abc", "400.5", "4e2", "0x10", "1_0"] {
-            assert_eq!(normalize_view_width(s(bad).as_ref()), None, "{bad:?} invalid");
+            assert_eq!(
+                normalize_view_width(s(bad).as_ref()),
+                None,
+                "{bad:?} invalid"
+            );
         }
     }
 
@@ -1684,12 +1743,14 @@ mod tests {
         std::fs::write(dl.join("p.jpg"), jpg_rgb(1200, 800, [30, 60, 90])).unwrap();
         let h = HeaderMap::new();
         let w400 = "400".to_string();
-        let (status, headers, body) =
-            body_vec(view(&dl, &cache, "p.jpg", Some(&w400), &h));
+        let (status, headers, body) = body_vec(view(&dl, &cache, "p.jpg", Some(&w400), &h));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
         let etag = headers[header::ETAG].to_str().unwrap();
-        assert!(etag.contains("-view-400-"), "etag {etag} carries the width tag");
+        assert!(
+            etag.contains("-view-400-"),
+            "etag {etag} carries the width tag"
+        );
         assert_eq!(jpeg_dims(&body), (400, 267));
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
     }
@@ -1707,10 +1768,15 @@ mod tests {
                 body_vec(view(&dl, &cache, "p.jpg", w, &HeaderMap::new()));
             assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
             let etag = headers[header::ETAG].to_str().unwrap();
-            assert!(!etag.contains("-view-400-") && etag.matches('-').count() == 3,
-                "passthrough etag {etag} has no width tag");
+            assert!(
+                !etag.contains("-view-400-") && etag.matches('-').count() == 3,
+                "passthrough etag {etag} has no width tag"
+            );
             assert_eq!(body, src);
-            assert!(!cache.join("view").exists(), "no rendition cached for {w:?}");
+            assert!(
+                !cache.join("view").exists(),
+                "no rendition cached for {w:?}"
+            );
         }
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
     }
@@ -1767,7 +1833,10 @@ mod tests {
         let (w100, w240) = ("100".to_string(), "240".to_string());
         let r100 = view(&dl, &cache, "p.png", Some(&w100), &HeaderMap::new());
         let e100 = r100.headers()[header::ETAG].to_str().unwrap().to_string();
-        assert!(e100.contains("-view-240-"), "etag {e100} carries the clamped width");
+        assert!(
+            e100.contains("-view-240-"),
+            "etag {e100} carries the clamped width"
+        );
         let r240 = view(&dl, &cache, "p.png", Some(&w240), &HeaderMap::new());
         assert_eq!(
             r240.headers()[header::ETAG].to_str().unwrap(),
@@ -1918,11 +1987,22 @@ mod tests {
         std::fs::write(dl.join("g.png"), png_rgb(400, 300, [0, 255, 0])).unwrap();
         std::fs::write(dl.join("b.png"), png_rgb(400, 300, [0, 0, 255])).unwrap();
         let q = sprite_q(&[("folder", "."), ("names", "r.png,g.png,b.png")]);
-        let out = thumb_sprite(&dl, &cache, &q, "names=r.png,g.png,b.png", &HeaderMap::new());
+        let out = thumb_sprite(
+            &dl,
+            &cache,
+            &q,
+            "names=r.png,g.png,b.png",
+            &HeaderMap::new(),
+        );
         let body = sprite_body(out);
         assert_eq!(jpeg_dims(&body), (600, 150));
         // `sprites/200/` namespace shared with `thumbs.py`.
-        assert_eq!(std::fs::read_dir(cache.join("sprites/200")).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(cache.join("sprites/200"))
+                .unwrap()
+                .count(),
+            1
+        );
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
     }
 
@@ -1973,8 +2053,7 @@ mod tests {
             ("r.png", png_rgb(400, 300, [255, 0, 0])),
             ("g.png", png_rgb(400, 300, [0, 255, 0])),
         ];
-        let refs: Vec<(&str, Vec<u8>)> =
-            entries.iter().map(|(n, b)| (*n, b.clone())).collect();
+        let refs: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, b)| (*n, b.clone())).collect();
         write_zip(&dl.join("work.zip"), &refs);
         let q = sprite_q(&[("folder", "work.zip"), ("names", "r.png,nope.png")]);
         let body = sprite_body(thumb_sprite(
@@ -1996,7 +2075,13 @@ mod tests {
         );
         let qbad = sprite_q(&[("folder", "work.zip"), ("names", "nope.png,nada.png")]);
         assert_eq!(
-            status(&thumb_sprite(&dl, &cache, &qbad, "names=nope.png,nada.png", &HeaderMap::new())),
+            status(&thumb_sprite(
+                &dl,
+                &cache,
+                &qbad,
+                "names=nope.png,nada.png",
+                &HeaderMap::new()
+            )),
             StatusCode::NOT_FOUND
         );
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
@@ -2061,13 +2146,25 @@ mod tests {
         std::fs::write(dl.join("plain/big.png"), png_rgb(400, 300, [9, 9, 9])).unwrap();
         let qbad = sprite_q(&[("folder", "plain"), ("names", "nope.png"), ("rows", "1")]);
         assert_eq!(
-            status(&thumb_sprite(&dl, &cache, &qbad, "names=nope.png&rows=1", &HeaderMap::new())),
+            status(&thumb_sprite(
+                &dl,
+                &cache,
+                &qbad,
+                "names=nope.png&rows=1",
+                &HeaderMap::new()
+            )),
             StatusCode::NOT_FOUND
         );
         std::fs::write(dl.join("r.png"), png_rgb(400, 300, [255, 0, 0])).unwrap();
         std::fs::write(dl.join("g.png"), png_rgb(400, 300, [0, 255, 0])).unwrap();
         let q = sprite_q(&[("folder", "."), ("names", "r.png,g.png"), ("rows", "x")]);
-        let body = sprite_body(thumb_sprite(&dl, &cache, &q, "names=r.png,g.png&rows=x", &HeaderMap::new()));
+        let body = sprite_body(thumb_sprite(
+            &dl,
+            &cache,
+            &q,
+            "names=r.png,g.png&rows=x",
+            &HeaderMap::new(),
+        ));
         assert_eq!(jpeg_dims(&body), (400, 150));
         std::fs::remove_dir_all(dl.parent().unwrap()).ok();
     }
@@ -2279,11 +2376,7 @@ mod tests {
         std::fs::write(dl.join("r.png"), png_rgb(400, 300, [255, 0, 0])).unwrap();
         std::fs::write(dl.join("g.png"), png_rgb(400, 300, [0, 255, 0])).unwrap();
         for rows in ["0", "10", "1,1,1,1", "2,0"] {
-            let q = sprite_q(&[
-                ("folder", "."),
-                ("names", "r.png,g.png"),
-                ("rows", rows),
-            ]);
+            let q = sprite_q(&[("folder", "."), ("names", "r.png,g.png"), ("rows", rows)]);
             let body = sprite_body(thumb_sprite(
                 &dl,
                 &cache,
@@ -2322,11 +2415,8 @@ mod tests {
     /// arms must not fall through to the RGB encoder.
     #[test]
     fn jpeg_encode_luma_stays_grayscale() {
-        let l8 = image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
-            8,
-            8,
-            image::Luma([77]),
-        ));
+        let l8 =
+            image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([77])));
         let jpg = jpeg_encode(&l8, 75).unwrap();
         assert_eq!(
             image::load_from_memory(&jpg).unwrap().color(),

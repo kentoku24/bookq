@@ -214,9 +214,7 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
         let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(1);
         let prev_sig = c.as_ref().and_then(|d| d.signature.clone());
         // Verified change → prev+1; unverifiable gate keeps the generation.
-        let changed = sig.is_some()
-            && prev_sig.is_some()
-            && sig.as_deref() != prev_sig.as_deref();
+        let changed = sig.is_some() && prev_sig.is_some() && sig.as_deref() != prev_sig.as_deref();
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         data.signature = sig;
         snapshot_save(&data);
@@ -268,7 +266,9 @@ fn snapshot_save(c: &CacheData) {
             m.end()
         }
     }
-    let Ok(bytes) = serde_json::to_vec(&Snap { c }) else { return };
+    let Ok(bytes) = serde_json::to_vec(&Snap { c }) else {
+        return;
+    };
     let path = snapshot_path();
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, &bytes).is_ok() {
@@ -332,8 +332,7 @@ pub async fn force_rebuild(st: &Arc<IndexState>, library: &Path) -> Option<usize
         let mut c = st.cache.lock().await;
         let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(1);
         let prev_sig = c.as_ref().and_then(|d| d.signature.clone());
-        let changed = prev_sig.is_some()
-            && data.signature.as_deref() != prev_sig.as_deref();
+        let changed = prev_sig.is_some() && data.signature.as_deref() != prev_sig.as_deref();
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         *c = Some(Arc::new(data));
     }
@@ -415,7 +414,10 @@ pub async fn ensure_tree_and_index(st: &Arc<IndexState>, library: &PathBuf) -> E
         // Repeat-boot fast path: install a persisted snapshot as stale, then
         // let the signature-gated refresh verify it — unchanged re-stamps in
         // ~seconds, a reorganised library triggers the full rebuild+swap.
-        let snap = tokio::task::spawn_blocking(snapshot_load).await.ok().flatten();
+        let snap = tokio::task::spawn_blocking(snapshot_load)
+            .await
+            .ok()
+            .flatten();
         if let Some(data) = snap {
             {
                 let mut c = st.cache.lock().await;
@@ -564,7 +566,8 @@ async fn folders_response<T: Serialize + ?Sized>(
                     data.body_bytes.store(0, Ordering::Relaxed);
                 }
                 if let Some((old, _)) = bc.insert(key, (body.clone(), etag.clone())) {
-                    data.body_bytes.fetch_sub(old.len() as u64, Ordering::Relaxed);
+                    data.body_bytes
+                        .fetch_sub(old.len() as u64, Ordering::Relaxed);
                 }
                 data.body_bytes.fetch_add(len, Ordering::Relaxed);
             }
@@ -671,30 +674,15 @@ pub async fn api_tree(st: &AppState, headers: &HeaderMap, q: HashMap<String, Str
     let path = q.get("path").cloned().unwrap_or_default();
     let depth = match parse_i64(q.get("depth")) {
         Ok(d) => d,
-        Err(()) => {
-            return crate::serve::unprocessable(
-                "depth",
-                "value_error",
-                "invalid depth",
-            )
-        }
+        Err(()) => return crate::serve::unprocessable("depth", "value_error", "invalid depth"),
     };
     let since = match parse_i64(q.get("since")) {
         Ok(s) => s,
-        Err(()) => {
-            return crate::serve::unprocessable(
-                "since",
-                "value_error",
-                "invalid since",
-            )
-        }
+        Err(()) => return crate::serve::unprocessable("since", "value_error", "invalid since"),
     };
     if let Some(d) = depth {
         if d < 1 {
-            return detail_response(
-                StatusCode::BAD_REQUEST,
-                "depth must be >= 1",
-            );
+            return detail_response(StatusCode::BAD_REQUEST, "depth must be >= 1");
         }
     }
 
@@ -718,17 +706,12 @@ pub async fn api_tree(st: &AppState, headers: &HeaderMap, q: HashMap<String, Str
                 );
                 res.headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-                res.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-store"),
-                );
+                res.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                 return res;
             }
             Ensure::Failed => {
-                return detail_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "index build failed",
-                )
+                return detail_response(StatusCode::INTERNAL_SERVER_ERROR, "index build failed")
             }
         };
         let gen_int = data.generation;
@@ -780,10 +763,7 @@ pub async fn api_tree(st: &AppState, headers: &HeaderMap, q: HashMap<String, Str
     // session ids must not be enumerable through the tree API either (404
     // keeps the dir invisible, same as the listing filters).
     if crate::serve::has_dot_component(&norm) {
-        return detail_response(
-            StatusCode::NOT_FOUND,
-            "folder not found",
-        );
+        return detail_response(StatusCode::NOT_FOUND, "folder not found");
     }
     let target = if norm.is_empty() {
         st.library.clone()
@@ -791,10 +771,7 @@ pub async fn api_tree(st: &AppState, headers: &HeaderMap, q: HashMap<String, Str
         st.library.join(&norm)
     };
     if !is_within(&st.library, &target) {
-        return detail_response(
-            StatusCode::FORBIDDEN,
-            "path outside library dir",
-        );
+        return detail_response(StatusCode::FORBIDDEN, "path outside library dir");
     }
     match st.index.current().await {
         Some(data) if data.fresh() => {
@@ -803,12 +780,7 @@ pub async fn api_tree(st: &AppState, headers: &HeaderMap, q: HashMap<String, Str
             } else {
                 match tree::find_tree_node(&data.tree, &norm, "") {
                     Some(tree::Node::Folder(f)) => &f.children,
-                    _ => {
-                        return detail_response(
-                            StatusCode::NOT_FOUND,
-                            "folder not found",
-                        )
-                    }
+                    _ => return detail_response(StatusCode::NOT_FOUND, "folder not found"),
                 }
             };
             // `shallow_from_tree`: folder children only, `children: []`,
@@ -832,13 +804,7 @@ pub async fn api_tree(st: &AppState, headers: &HeaderMap, q: HashMap<String, Str
                 Some(d) => d.generation,
                 None => 0,
             };
-            live_fs_response(
-                &st.library,
-                &norm,
-                depth,
-                fallback_gen,
-                &headers,
-            )
+            live_fs_response(&st.library, &norm, depth, fallback_gen, &headers)
         }
     }
 }
@@ -911,9 +877,18 @@ mod tests {
         assert_eq!(parse_i64(None).unwrap(), None);
         assert_eq!(parse_i64(s("5").as_ref()).unwrap(), Some(5));
         assert_eq!(parse_i64(s("-7").as_ref()).unwrap(), Some(-7));
-        assert_eq!(parse_i64(s("9223372036854775808").as_ref()).unwrap(), Some(i64::MAX));
-        assert_eq!(parse_i64(s("-99999999999999999999").as_ref()).unwrap(), Some(i64::MIN));
-        assert_eq!(parse_i64(s("-9223372036854775808").as_ref()).unwrap(), Some(i64::MIN));
+        assert_eq!(
+            parse_i64(s("9223372036854775808").as_ref()).unwrap(),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_i64(s("-99999999999999999999").as_ref()).unwrap(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            parse_i64(s("-9223372036854775808").as_ref()).unwrap(),
+            Some(i64::MIN)
+        );
         // #326 literal parity: `+5`/whitespace are 422 upstream.
         assert!(parse_i64(s("+5").as_ref()).is_err());
         assert!(parse_i64(s(" 5").as_ref()).is_err());

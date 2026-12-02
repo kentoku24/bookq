@@ -234,7 +234,9 @@ impl Clock {
     pub(crate) fn manual() -> (Self, ManualClock) {
         let state = Arc::new(std::sync::Mutex::new(Instant::now()));
         (
-            Self { manual: Some(state.clone()) },
+            Self {
+                manual: Some(state.clone()),
+            },
             ManualClock { state },
         )
     }
@@ -311,7 +313,9 @@ impl Entropy {
     #[cfg(test)]
     pub(crate) fn scripted() -> Self {
         Self {
-            script: Some(Arc::new(std::sync::Mutex::new(EntropyScriptState::default()))),
+            script: Some(Arc::new(std::sync::Mutex::new(
+                EntropyScriptState::default(),
+            ))),
         }
     }
 
@@ -360,7 +364,9 @@ impl Entropy {
                 return None;
             }
             state.counter = state.counter.wrapping_add(1);
-            let purpose_mix = (purpose as u64).wrapping_add(1).wrapping_mul(0x517c_c1b7_2722_0a95);
+            let purpose_mix = (purpose as u64)
+                .wrapping_add(1)
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
             return Some(deterministic_test_bytes(state.counter ^ purpose_mix, n));
         }
         secure_bytes(n)
@@ -578,9 +584,7 @@ impl Link {
                 }
                 match e {
                     mpsc::error::TrySendError::Full(_) => SendOutcome::Full,
-                    mpsc::error::TrySendError::Closed(_) => {
-                        SendOutcome::Inactive
-                    }
+                    mpsc::error::TrySendError::Closed(_) => SendOutcome::Inactive,
                 }
             }
         }
@@ -607,10 +611,7 @@ impl Link {
         if self.close_queued {
             return;
         }
-        match self
-            .outq
-            .try_send(OutItem::Close(code, reason.to_string()))
-        {
+        match self.outq.try_send(OutItem::Close(code, reason.to_string())) {
             Ok(()) => self.close_queued = true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.close_queued = true;
@@ -758,7 +759,10 @@ impl Invitation {
             (
                 "guestToken",
                 if open {
-                    self.grant_token.clone().map(Value::String).unwrap_or(Value::Null)
+                    self.grant_token
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null)
                 } else {
                     Value::Null
                 },
@@ -1199,11 +1203,7 @@ impl Registry {
         };
         #[cfg(test)]
         if cached.is_none() {
-            let hook = self
-                .test_manifest_cache_miss_hook
-                .lock()
-                .unwrap()
-                .clone();
+            let hook = self.test_manifest_cache_miss_hook.lock().unwrap().clone();
             if let Some(hook) = hook {
                 hook();
             }
@@ -1457,7 +1457,11 @@ impl Inner {
     /// and `code_consumed` reset so the pairing code works for a retry.
     fn drop_pending(&mut self, sid: &str, member_id: &str) {
         if self.session(sid).is_some_and(Self::lifecycle_capable) {
-            if self.session(sid).and_then(|s| s.pending.as_ref()).is_none_or(|p| p.id != member_id) {
+            if self
+                .session(sid)
+                .and_then(|s| s.pending.as_ref())
+                .is_none_or(|p| p.id != member_id)
+            {
                 return;
             }
             let ttl = self.code_ttl;
@@ -1663,11 +1667,15 @@ impl Inner {
         // sequenced data-plane ops handled by `sequenced_op`. A relayed
         // control frame must never inherit leader authority — reject it at
         // the boundary rather than silently treating it as a direct frame.
-        let has_origin = req["payload"]
-            .get("origin")
-            .is_some_and(|v| !v.is_null());
+        let has_origin = req["payload"].get("origin").is_some_and(|v| !v.is_null());
         if has_origin && !state::SEQUENCED_TYPES.contains(&t.as_str()) {
-            self.reject(link_id, req_id(req), Some(&t), REASON_BAD_ORIGIN, Some(&sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(&t),
+                REASON_BAD_ORIGIN,
+                Some(&sid),
+            );
             return;
         }
 
@@ -1784,12 +1792,18 @@ impl Inner {
     }
 
     fn link_credential_class(link: &Link) -> &'static str {
-        if link.is_guest() { "guest-bearer" } else { "member" }
+        if link.is_guest() {
+            "guest-bearer"
+        } else {
+            "member"
+        }
     }
 
     fn valid_relay_epoch_shape(value: &str) -> bool {
         (22..=64).contains(&value.len())
-            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 
     fn lifecycle_capable(s: &PairSession) -> bool {
@@ -1836,7 +1850,9 @@ impl Inner {
             ("memberEpoch", Value::from(member_epoch)),
             (
                 "relayEpoch",
-                relay_epoch.map(|r| Value::String(r.into())).unwrap_or(Value::Null),
+                relay_epoch
+                    .map(|r| Value::String(r.into()))
+                    .unwrap_or(Value::Null),
             ),
         ])
     }
@@ -1844,7 +1860,9 @@ impl Inner {
     fn send_member_epoch_to_member(&mut self, sid: &str, mid: &str) {
         let data = self.session(sid).and_then(|s| {
             s.members.iter().find(|m| m.id == mid).and_then(|m| {
-                m.link_id.clone().map(|lid| (lid, s.member_epoch, s.relay_epoch.clone()))
+                m.link_id
+                    .clone()
+                    .map(|lid| (lid, s.member_epoch, s.relay_epoch.clone()))
             })
         });
         if let Some((lid, epoch, relay)) = data {
@@ -1864,12 +1882,10 @@ impl Inner {
     }
 
     fn invitation_grant_live(&mut self, sid: &str) -> bool {
-        let Some((token, expected_sid)) = self.session(sid).and_then(|s| {
-            s.invitation
-                .grant_token
-                .clone()
-                .map(|t| (t, s.id.clone()))
-        }) else {
+        let Some((token, expected_sid)) = self
+            .session(sid)
+            .and_then(|s| s.invitation.grant_token.clone().map(|t| (t, s.id.clone())))
+        else {
             return false;
         };
         match self.guest.status(&token) {
@@ -1879,18 +1895,20 @@ impl Inner {
     }
 
     fn rotate_invitation(&mut self, sid: &str, approved_removal: bool, ttl: Duration) -> bool {
-        let Some((old_code, owner, generation, version, leader_active, owner_tracked)) = self.session(sid).map(|s| {
-            (
-                s.invitation.code.clone(),
-                s.initiator_subject.clone(),
-                s.invitation.generation,
-                s.invitation.state_version,
-                s.leader().and_then(|m| m.link_id.as_ref()).is_some_and(|lid| {
-                    self.links.get(lid).is_some_and(|l| l.alive)
-                }),
-                s.initiator_directory_member,
-            )
-        }) else {
+        let Some((old_code, owner, generation, version, leader_active, owner_tracked)) =
+            self.session(sid).map(|s| {
+                (
+                    s.invitation.code.clone(),
+                    s.initiator_subject.clone(),
+                    s.invitation.generation,
+                    s.invitation.state_version,
+                    s.leader()
+                        .and_then(|m| m.link_id.as_ref())
+                        .is_some_and(|lid| self.links.get(lid).is_some_and(|l| l.alive)),
+                    s.initiator_directory_member,
+                )
+            })
+        else {
             return false;
         };
         let Some(code) = self.mint_unique_code() else {
@@ -2029,7 +2047,12 @@ impl Inner {
         }
     }
 
-    fn commit_pending_removal(&mut self, sid: &str, exclude: bool, ttl: Duration) -> Option<(Member, bool)> {
+    fn commit_pending_removal(
+        &mut self,
+        sid: &str,
+        exclude: bool,
+        ttl: Duration,
+    ) -> Option<(Member, bool)> {
         let pending_snapshot = self.session(sid)?.pending.clone()?;
         let rotated = self.rotate_invitation(sid, false, ttl);
         if !rotated {
@@ -2053,10 +2076,18 @@ impl Inner {
         Some((pending, true))
     }
 
-    fn commit_approved_follower_removal(&mut self, sid: &str, target_mid: &str, exclude: bool, ttl: Duration) -> Option<(Member, Option<LoadJob>, bool)> {
-        let pos = self.session(sid)?.members.iter().position(|m| {
-            m.id == target_mid && m.role == "follower"
-        })?;
+    fn commit_approved_follower_removal(
+        &mut self,
+        sid: &str,
+        target_mid: &str,
+        exclude: bool,
+        ttl: Duration,
+    ) -> Option<(Member, Option<LoadJob>, bool)> {
+        let pos = self
+            .session(sid)?
+            .members
+            .iter()
+            .position(|m| m.id == target_mid && m.role == "follower")?;
         let target_snapshot = self.session(sid)?.members[pos].clone();
         let rotated = self.rotate_invitation(sid, true, ttl);
         if !rotated {
@@ -2096,7 +2127,11 @@ impl Inner {
         };
         let target = self.session(sid).and_then(|s| {
             s.leader().and_then(|m| {
-                if m.id == job.member_id { m.link_id.clone() } else { None }
+                if m.id == job.member_id {
+                    m.link_id.clone()
+                } else {
+                    None
+                }
             })
         });
         if let Some(lid) = target {
@@ -2118,8 +2153,15 @@ impl Inner {
         req: &Map<String, Value>,
         origin: &str,
     ) {
-        let Some(mut session) = PairSession::new(origin, reg.code_ttl, &self.clock, &self.entropy) else {
-            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
+        let Some(mut session) = PairSession::new(origin, reg.code_ttl, &self.clock, &self.entropy)
+        else {
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(if origin == "match" { "MATCH" } else { "CREATE" }),
+                REASON_INTERNAL,
+                None,
+            );
             return;
         };
         let sid = session.id.clone();
@@ -2129,38 +2171,55 @@ impl Inner {
             .and_then(|l| l.user_str("name"))
             .unwrap_or("")
             .to_string();
-        let Some(subject) = self
-            .links
-            .get(link_id)
-            .and_then(Self::admission_subject)
-        else {
-            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_FORBIDDEN, None);
+        let Some(subject) = self.links.get(link_id).and_then(Self::admission_subject) else {
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(if origin == "match" { "MATCH" } else { "CREATE" }),
+                REASON_FORBIDDEN,
+                None,
+            );
             return;
         };
         let capabilities = payload_features(&req["payload"]);
-        let test_mode_auth = self
-            .links
-            .get(link_id)
-            .is_some_and(|l| l.test_mode_auth);
+        let test_mode_auth = self.links.get(link_id).is_some_and(|l| l.test_mode_auth);
         // A production link whose membership was removed after the WS
         // handshake must not mint a fresh ownership boundary. TEST_MODE's
         // mock identity is the deliberate exception for dev/test shells.
-        if !test_mode_auth
-            && matches!(&self.directory, Some(d) if !d.is_member(&subject))
-        {
-            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_FORBIDDEN, None);
+        if !test_mode_auth && matches!(&self.directory, Some(d) if !d.is_member(&subject)) {
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(if origin == "match" { "MATCH" } else { "CREATE" }),
+                REASON_FORBIDDEN,
+                None,
+            );
             return;
         }
         let owner_tracked = !test_mode_auth;
         let Some(code) = self.mint_unique_code() else {
-            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(if origin == "match" { "MATCH" } else { "CREATE" }),
+                REASON_INTERNAL,
+                None,
+            );
             return;
         };
-        let Some(grant_token) = self
-            .guest
-            .issue_with_tracking(&subject, &sid, Duration::from_secs(GUEST_TTL_SECONDS), owner_tracked)
-        else {
-            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
+        let Some(grant_token) = self.guest.issue_with_tracking(
+            &subject,
+            &sid,
+            Duration::from_secs(GUEST_TTL_SECONDS),
+            owner_tracked,
+        ) else {
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(if origin == "match" { "MATCH" } else { "CREATE" }),
+                REASON_INTERNAL,
+                None,
+            );
             return;
         };
         let now = self.clock.now();
@@ -2191,7 +2250,13 @@ impl Inner {
             &self.entropy,
         ) else {
             self.guest.revoke_token(&grant_token);
-            self.reject(link_id, req_id(req), Some(if origin == "match" { "MATCH" } else { "CREATE" }), REASON_INTERNAL, None);
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(if origin == "match" { "MATCH" } else { "CREATE" }),
+                REASON_INTERNAL,
+                None,
+            );
             return;
         };
         let mid = member.id.clone();
@@ -2234,11 +2299,21 @@ impl Inner {
     /// JOIN-path rejection: the frame itself, then the per-link throttle —
     /// a link fishing for codes/grants accumulates failures and gets its
     /// transport closed instead of unlimited guesses.
-    fn reject_join(&mut self, link_id: &str, req: &Map<String, Value>, reason: &str, sid: Option<&str>) {
+    fn reject_join(
+        &mut self,
+        link_id: &str,
+        req: &Map<String, Value>,
+        reason: &str,
+        sid: Option<&str>,
+    ) {
         self.reject(link_id, req_id(req), Some("JOIN"), reason, sid);
         let now = self.clock.now();
         let subject = self.links.get(link_id).and_then(|l| {
-            if l.is_guest() { None } else { Self::normalized_link_subject(l) }
+            if l.is_guest() {
+                None
+            } else {
+                Self::normalized_link_subject(l)
+            }
         });
         let mut flood = false;
         if let Some(l) = self.links.get_mut(link_id) {
@@ -2253,10 +2328,7 @@ impl Inner {
         }
         if let Some(subject) = subject {
             let window = Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC);
-            let entry = self
-                .join_fail_subjects
-                .entry(subject)
-                .or_insert((now, 0));
+            let entry = self.join_fail_subjects.entry(subject).or_insert((now, 0));
             if now.duration_since(entry.0) >= window {
                 *entry = (now, 0);
             }
@@ -2282,13 +2354,20 @@ impl Inner {
             self.reject_join(link_id, req, REASON_FORBIDDEN, None);
             return;
         }
-        if self.links.get(link_id).and_then(Self::normalized_link_subject).is_some_and(|subject| {
-            self.join_fail_subjects.get(&subject).is_some_and(|(since, count)| {
-                *count > JOIN_FAIL_MAX
-                    && self.clock.now().duration_since(*since)
-                        < Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC)
+        if self
+            .links
+            .get(link_id)
+            .and_then(Self::normalized_link_subject)
+            .is_some_and(|subject| {
+                self.join_fail_subjects
+                    .get(&subject)
+                    .is_some_and(|(since, count)| {
+                        *count > JOIN_FAIL_MAX
+                            && self.clock.now().duration_since(*since)
+                                < Duration::from_secs_f64(JOIN_FAIL_WINDOW_SEC)
+                    })
             })
-        }) {
+        {
             self.reject_join(link_id, req, REASON_BAD_CODE, None);
             return;
         }
@@ -2358,13 +2437,15 @@ impl Inner {
             .map(Self::link_credential_class)
             .unwrap_or("member");
         let subject = if credential_class == "member" {
-            let Some(subject) = self
-                .links
-                .get(link_id)
-                .and_then(Self::admission_subject)
-            else {
+            let Some(subject) = self.links.get(link_id).and_then(Self::admission_subject) else {
                 let rtype = req["type"].as_str().unwrap_or("JOIN").to_string();
-                self.reject(link_id, req_id(req), Some(&rtype), REASON_FORBIDDEN, Some(sid));
+                self.reject(
+                    link_id,
+                    req_id(req),
+                    Some(&rtype),
+                    REASON_FORBIDDEN,
+                    Some(sid),
+                );
                 return;
             };
             Some(subject)
@@ -2383,10 +2464,18 @@ impl Inner {
         });
         if excluded {
             let rtype = req["type"].as_str().unwrap_or("JOIN").to_string();
-            self.reject(link_id, req_id(req), Some(&rtype), REASON_REMOVED, Some(sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some(&rtype),
+                REASON_REMOVED,
+                Some(sid),
+            );
             return;
         }
-        let trust = if credential_class == "member" && subject.as_deref() == Some(initiator_subject.as_str()) {
+        let trust = if credential_class == "member"
+            && subject.as_deref() == Some(initiator_subject.as_str())
+        {
             TRUST_MEMBER
         } else {
             TRUST_GUEST
@@ -2499,9 +2588,14 @@ impl Inner {
                 .iter()
                 .find(|s| !s.invitation.match_token.is_empty() && s.invitation.match_token == pick)
                 .map(|s| s.id.clone());
-            let ok = target
-                .as_ref()
-                .is_some_and(|sid| self.matchable(self.session(sid).unwrap(), self.clock.now(), reg, &requester_subject));
+            let ok = target.as_ref().is_some_and(|sid| {
+                self.matchable(
+                    self.session(sid).unwrap(),
+                    self.clock.now(),
+                    reg,
+                    &requester_subject,
+                )
+            });
             match (target, ok) {
                 (Some(sid), true) => self.bind_follower(link_id, req, &sid),
                 _ => self.reject(link_id, req_id(req), Some("MATCH"), REASON_BAD_CODE, None),
@@ -2532,7 +2626,12 @@ impl Inner {
                         ),
                         (
                             "ageSec",
-                            Value::from(s.invitation.offer_started_at.map(|o| now.duration_since(o).as_secs() as i64).unwrap_or(0)),
+                            Value::from(
+                                s.invitation
+                                    .offer_started_at
+                                    .map(|o| now.duration_since(o).as_secs() as i64)
+                                    .unwrap_or(0),
+                            ),
                         ),
                     ])
                 })
@@ -2552,14 +2651,28 @@ impl Inner {
         self.bind_follower(link_id, req, &sid);
     }
 
-    fn matchable(&self, s: &PairSession, now: Instant, reg: &Arc<Registry>, requester_subject: &str) -> bool {
-        if s.origin != "match" || s.pending.is_some() || s.members.len() != 1 || s.invitation.state != "open" {
+    fn matchable(
+        &self,
+        s: &PairSession,
+        now: Instant,
+        reg: &Arc<Registry>,
+        requester_subject: &str,
+    ) -> bool {
+        if s.origin != "match"
+            || s.pending.is_some()
+            || s.members.len() != 1
+            || s.invitation.state != "open"
+        {
             return false;
         }
         if s.initiator_subject != requester_subject {
             return false;
         }
-        if now >= s.invitation.expires_at || s.invitation.offer_started_at.is_none_or(|o| now.duration_since(o) > reg.match_window) {
+        if now >= s.invitation.expires_at
+            || s.invitation
+                .offer_started_at
+                .is_none_or(|o| now.duration_since(o) > reg.match_window)
+        {
             return false;
         }
         match s.leader().and_then(|m| m.link_id.as_ref()) {
@@ -2603,7 +2716,8 @@ impl Inner {
                 self.end_session(sid, END_REJECTED);
                 return;
             }
-            let Some((pending, rotated)) = self.commit_pending_removal(sid, true, reg.code_ttl) else {
+            let Some((pending, rotated)) = self.commit_pending_removal(sid, true, reg.code_ttl)
+            else {
                 self.reject(link_id, req_id(req), Some(&t), REASON_NO_PENDING, Some(sid));
                 return;
             };
@@ -2620,15 +2734,19 @@ impl Inner {
                 ("memberId", Value::String(pending.id.clone())),
                 ("reason", Value::String(END_REJECTED.into())),
             ]);
-            if let Some(lid) = self.session(sid).and_then(|s| s.leader()).and_then(|m| m.link_id.clone()) {
+            if let Some(lid) = self
+                .session(sid)
+                .and_then(|s| s.leader())
+                .and_then(|m| m.link_id.clone())
+            {
                 self.send_obj(&lid, &cancel);
             }
             self.notify_rotation_to_leader(sid);
             return;
         }
-        let follower_link = self.session(sid).and_then(|s| {
-            s.pending.as_ref().and_then(|p| p.link_id.clone())
-        });
+        let follower_link = self
+            .session(sid)
+            .and_then(|s| s.pending.as_ref().and_then(|p| p.link_id.clone()));
         let relay_entropy = self.entropy.clone();
         if let Some(s) = self.session_mut(sid) {
             if let Some(mut p) = s.pending.take() {
@@ -2694,7 +2812,16 @@ impl Inner {
             );
             return;
         }
-        let (_, mlink, offline_since, _stored_trust, stored_role, stored_class, stored_subject, stored_guest_token) = member_exists.unwrap();
+        let (
+            _,
+            mlink,
+            offline_since,
+            _stored_trust,
+            stored_role,
+            stored_class,
+            stored_subject,
+            stored_guest_token,
+        ) = member_exists.unwrap();
         let current_class = self
             .links
             .get(link_id)
@@ -2709,11 +2836,11 @@ impl Inner {
             None
         };
         let credential_matches = if stored_class == "guest-bearer" {
-            let current_guest_token = self
-                .links
-                .get(link_id)
-                .and_then(|l| l.guest_token.clone());
-            match (stored_guest_token.as_deref(), current_guest_token.as_deref()) {
+            let current_guest_token = self.links.get(link_id).and_then(|l| l.guest_token.clone());
+            match (
+                stored_guest_token.as_deref(),
+                current_guest_token.as_deref(),
+            ) {
                 (Some(stored), Some(current)) if stored == current => {
                     matches!(self.guest.status(current), GrantStatus::Valid(g) if g.session_id == sid)
                 }
@@ -2760,12 +2887,15 @@ impl Inner {
         let mid = member_id.unwrap();
         let capabilities = payload_features(payload);
         let lifecycle_capable = capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE);
-        let (lifecycle_dependent, invitation_open) = self.session(&sid).map(|s| {
-            (
-                s.member_epoch > 0 || s.invitation.generation > 1,
-                s.invitation.state == "open",
-            )
-        }).unwrap_or((false, false));
+        let (lifecycle_dependent, invitation_open) = self
+            .session(&sid)
+            .map(|s| {
+                (
+                    s.member_epoch > 0 || s.invitation.generation > 1,
+                    s.invitation.state == "open",
+                )
+            })
+            .unwrap_or((false, false));
         if stored_role == "leader" && !lifecycle_capable && lifecycle_dependent {
             self.end_session(&sid, REASON_UNSUPPORTED);
             self.reject(
@@ -2851,7 +2981,10 @@ impl Inner {
             ("serverFeatures", self.server_features_json()),
         ];
         if role == "leader" {
-            if let Some(invite) = self.session(&sid).map(|s| s.invitation.wire_object(self.clock.now())) {
+            if let Some(invite) = self
+                .session(&sid)
+                .map(|s| s.invitation.wire_object(self.clock.now()))
+            {
                 data.push(("invite", invite));
             }
         }
@@ -2865,7 +2998,9 @@ impl Inner {
         }
         if role == "leader" {
             let pending = self.session(&sid).and_then(|s| {
-                s.pending.as_ref().map(|p| (p.id.clone(), p.name.clone(), p.trust.clone()))
+                s.pending
+                    .as_ref()
+                    .map(|p| (p.id.clone(), p.name.clone(), p.trust.clone()))
             });
             if let Some((pid, pname, ptrust)) = pending {
                 let frame = protocol::frame(&[
@@ -2893,7 +3028,13 @@ impl Inner {
             return;
         }
         if role.as_deref() != Some("follower") {
-            self.reject(link_id, req_id(req), Some("LEAVE"), REASON_NO_SESSION, Some(sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("LEAVE"),
+                REASON_NO_SESSION,
+                Some(sid),
+            );
             return;
         }
         if !self.session(sid).is_some_and(Self::lifecycle_capable) {
@@ -2904,7 +3045,13 @@ impl Inner {
         let Some((target, cancelled, rotated)) =
             self.commit_approved_follower_removal(sid, mid, false, ttl)
         else {
-            self.reject(link_id, req_id(req), Some("LEAVE"), REASON_NO_SESSION, Some(sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("LEAVE"),
+                REASON_NO_SESSION,
+                Some(sid),
+            );
             return;
         };
         if !rotated {
@@ -2923,11 +3070,23 @@ impl Inner {
             .and_then(|s| s.members.iter().find(|m| m.id == mid))
             .map(|m| m.role.clone());
         if role.as_deref() != Some("leader") {
-            self.reject(link_id, req_id(req), Some("KICK"), REASON_NOT_LEADER, Some(sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("KICK"),
+                REASON_NOT_LEADER,
+                Some(sid),
+            );
             return;
         }
         if !self.session(sid).is_some_and(Self::lifecycle_capable) {
-            self.reject(link_id, req_id(req), Some("KICK"), REASON_UNSUPPORTED, Some(sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("KICK"),
+                REASON_UNSUPPORTED,
+                Some(sid),
+            );
             return;
         }
         // parse_request validates KICK.memberId as a non-empty string before
@@ -2937,17 +3096,31 @@ impl Inner {
             .expect("validated KICK memberId")
             .to_string();
         let is_follower = self.session(sid).is_some_and(|s| {
-            s.members.iter().any(|m| m.id == target_id && m.role == "follower")
+            s.members
+                .iter()
+                .any(|m| m.id == target_id && m.role == "follower")
         });
         if !is_follower {
-            self.reject(link_id, req_id(req), Some("KICK"), REASON_NO_SESSION, Some(sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("KICK"),
+                REASON_NO_SESSION,
+                Some(sid),
+            );
             return;
         }
         let ttl = self.code_ttl;
         let Some((target, cancelled, rotated)) =
             self.commit_approved_follower_removal(sid, &target_id, true, ttl)
         else {
-            self.reject(link_id, req_id(req), Some("KICK"), REASON_NO_SESSION, Some(sid));
+            self.reject(
+                link_id,
+                req_id(req),
+                Some("KICK"),
+                REASON_NO_SESSION,
+                Some(sid),
+            );
             return;
         };
         if !rotated {
@@ -3180,7 +3353,10 @@ impl Inner {
         let intersection = self
             .session(sid)
             .is_some_and(|s| self.member_drive_intersection(s));
-        match req["payload"].get("browseGeneration").and_then(|v| v.as_i64()) {
+        match req["payload"]
+            .get("browseGeneration")
+            .and_then(|v| v.as_i64())
+        {
             Some(gen) => {
                 let current = self.session(sid).map(|s| s.browse_generation);
                 if current != Some(gen) {
@@ -3193,9 +3369,7 @@ impl Inner {
                 // pre-upgrade straggler or a pre-STATE boot artifact and is
                 // dropped regardless of the open boolean. Generation zero
                 // (never opened) is the casual picking mirror and passes.
-                let gen_positive = self
-                    .session(sid)
-                    .is_some_and(|s| s.browse_generation > 0);
+                let gen_positive = self.session(sid).is_some_and(|s| s.browse_generation > 0);
                 if intersection && gen_positive {
                     return;
                 }
@@ -3254,13 +3428,15 @@ impl Inner {
             );
             return;
         }
-        let strict_incapable_follower = st.as_deref() == Some("up") && self.session(sid).is_some_and(|s| {
-            s.member_epoch > 0 && s.members.iter().any(|m| {
-                m.id == mid
-                    && m.role == "follower"
-                    && !m.capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE)
-            })
-        });
+        let strict_incapable_follower = st.as_deref() == Some("up")
+            && self.session(sid).is_some_and(|s| {
+                s.member_epoch > 0
+                    && s.members.iter().any(|m| {
+                        m.id == mid
+                            && m.role == "follower"
+                            && !m.capabilities.iter().any(|c| c == CAP_PAIR_LIFECYCLE)
+                    })
+            });
         if strict_incapable_follower {
             self.reject(
                 link_id,
@@ -3423,7 +3599,9 @@ impl Inner {
             let supplied = payload.get("relayEpoch");
             let supplied_str = supplied.and_then(|v| v.as_str());
             let malformed = supplied.is_some_and(|v| {
-                v.is_null() || v.as_str().is_none_or(|text| !Self::valid_relay_epoch_shape(text))
+                v.is_null()
+                    || v.as_str()
+                        .is_none_or(|text| !Self::valid_relay_epoch_shape(text))
             });
             if malformed {
                 return true;
@@ -3434,9 +3612,7 @@ impl Inner {
             // A null relay epoch is the degraded server-ws-only incarnation.
             // Relayed/origin-tagged input must not become a real operation in
             // that epoch, even though direct server-WS input remains valid.
-            if s.relay_epoch.is_none()
-                && payload.get("origin").is_some_and(|v| !v.is_null())
-            {
+            if s.relay_epoch.is_none() && payload.get("origin").is_some_and(|v| !v.is_null()) {
                 return true;
             }
             member_role == "leader" && s.member_epoch > 0
@@ -3493,7 +3669,14 @@ impl Inner {
             .session(sid)
             .is_some_and(|s| dedup_has_tombstone(s, &dkey))
         {
-            self.reject_snapshot(&resp_link, req, sid, &eff_id, state::REASON_STALE_REQUEST, true);
+            self.reject_snapshot(
+                &resp_link,
+                req,
+                sid,
+                &eff_id,
+                state::REASON_STALE_REQUEST,
+                true,
+            );
             return;
         }
 
@@ -3555,10 +3738,8 @@ impl Inner {
                         .session(sid)
                         .and_then(|s| s.pending_load.as_ref())
                         .is_some_and(|job| !job.auto);
-                    let deliberate_committed = self
-                        .session(sid)
-                        .and_then(|s| s.committed_load_auto)
-                        == Some(false);
+                    let deliberate_committed =
+                        self.session(sid).and_then(|s| s.committed_load_auto) == Some(false);
                     if deliberate_in_flight || deliberate_committed {
                         // Bootstrap is best-effort: once a deliberate pick is
                         // committed or merely in flight, an automatic load is
@@ -3591,7 +3772,9 @@ impl Inner {
                     });
                 }
                 let folder = payload["folder"].as_str().unwrap_or("").to_string();
-                self.begin_load(reg, resp_link, req, sid, role, eff_id, folder, page, offset, auto);
+                self.begin_load(
+                    reg, resp_link, req, sid, role, eff_id, folder, page, offset, auto,
+                );
                 Ok(())
             }
             "TURN" | "GOTO" => {
@@ -3634,7 +3817,9 @@ impl Inner {
                     .to_string();
                 let page = model::ref_json(&anchor);
                 // raw offset (may be bool — resolve_work rejects it like py)
-                self.begin_load(reg, resp_link, req, sid, role, eff_id, folder, page, offset, false);
+                self.begin_load(
+                    reg, resp_link, req, sid, role, eff_id, folder, page, offset, false,
+                );
                 Ok(())
             }
             "SWAP_SIDES" => {
@@ -3651,9 +3836,7 @@ impl Inner {
                         reason: state::REASON_NO_WORK,
                     });
                 }
-                let already_ready = self
-                    .session(sid)
-                    .is_some_and(|s| s.ready.contains(eff_id));
+                let already_ready = self.session(sid).is_some_and(|s| s.ready.contains(eff_id));
                 if already_ready {
                     // READY is idempotent membership metadata. A fresh
                     // requestId still gets its own deduped ACK, but a no-op
@@ -3705,7 +3888,14 @@ impl Inner {
 
     /// Accepted sequenced op: one revision bump, apply-order log, ACK to
     /// the requester, then APPLIED + STATE commit broadcast to both members.
-    fn commit_op(&mut self, resp_link: &str, req: &Map<String, Value>, sid: &str, role: &str, member_id: &str) {
+    fn commit_op(
+        &mut self,
+        resp_link: &str,
+        req: &Map<String, Value>,
+        sid: &str,
+        role: &str,
+        member_id: &str,
+    ) {
         let Some(frame) = self.state_frame_for(sid) else {
             return;
         };
@@ -3842,10 +4032,7 @@ impl Inner {
             }
         }
         let trigger_ack = if let Some(s) = self.session_mut(sid) {
-            let ack = s
-                .pending_load
-                .as_ref()
-                .and_then(|j| j.ack_frame.clone());
+            let ack = s.pending_load.as_ref().and_then(|j| j.ack_frame.clone());
             s.pending_load = None;
             ack
         } else {
@@ -4081,13 +4268,7 @@ impl Inner {
             p.insert("trust".into(), Value::String(m.trust.clone()));
             p.insert(
                 "features".into(),
-                Value::Array(
-                    m.capabilities
-                        .iter()
-                        .cloned()
-                        .map(Value::String)
-                        .collect(),
-                ),
+                Value::Array(m.capabilities.iter().cloned().map(Value::String).collect()),
             );
             p.insert("name".into(), Value::String(m.name.clone()));
             p.insert("ready".into(), Value::Bool(s.ready.contains(&m.id)));
@@ -4123,10 +4304,7 @@ impl Inner {
             // unchanged. Opener metadata is additive alongside `browse:true`.
             if let Value::Object(ref mut obj) = frame {
                 obj.insert("browse".into(), Value::Bool(true));
-                obj.insert(
-                    "browseGeneration".into(),
-                    Value::from(s.browse_generation),
-                );
+                obj.insert("browseGeneration".into(), Value::from(s.browse_generation));
                 if let Some(opener) = &s.browse_opener_id {
                     obj.insert("browseOpener".into(), Value::String(opener.clone()));
                     if let Some(role) = s
@@ -4151,10 +4329,7 @@ impl Inner {
             // additive fields such as features/trust).
             if let Value::Object(ref mut obj) = frame {
                 obj.insert("browse".into(), Value::Bool(false));
-                obj.insert(
-                    "browseGeneration".into(),
-                    Value::from(s.browse_generation),
-                );
+                obj.insert("browseGeneration".into(), Value::from(s.browse_generation));
             }
         }
         Some(frame)
@@ -4184,7 +4359,11 @@ impl Inner {
         // (LEAVE/REJECT/expiry/end_all/shutdown) funnels through here.
         self.guest.revoke_session(sid);
         let mut session = self.sessions.remove(pos);
-        if self.by_code.get(&session.invitation.code).is_some_and(|v| *v == sid) {
+        if self
+            .by_code
+            .get(&session.invitation.code)
+            .is_some_and(|v| *v == sid)
+        {
             self.by_code.remove(&session.invitation.code);
         }
         let frame = protocol::frame(&[
@@ -4230,19 +4409,13 @@ impl Inner {
     /// and closing the socket alone would let a re-enable resurrect the
     /// bearer grant.
     fn guest_link_valid(&mut self, lid: &str) -> bool {
-        let Some(token) = self
-            .links
-            .get(lid)
-            .and_then(|l| l.guest_token.as_deref())
-        else {
+        let Some(token) = self.links.get(lid).and_then(|l| l.guest_token.as_deref()) else {
             return false;
         };
         let GrantStatus::Valid(g) = self.guest.status(token) else {
             return false;
         };
-        if g.owner_tracked
-            && matches!(&self.directory, Some(d) if !d.is_member(&g.owner_email))
-        {
+        if g.owner_tracked && matches!(&self.directory, Some(d) if !d.is_member(&g.owner_email)) {
             self.guest.revoke_owner(&g.owner_email);
             return false;
         }
@@ -4267,14 +4440,9 @@ impl Inner {
                 // queue that stays full past the no-response budget means
                 // a wedged transport; give up and bypass.
                 if let Some((code, reason, since)) = link.pending_close.clone() {
-                    let wedged =
-                        now.duration_since(since) >= self.no_response_timeout;
-                    match link
-                        .outq
-                        .try_send(OutItem::Close(code, reason.clone()))
-                    {
-                        Ok(())
-                        | Err(mpsc::error::TrySendError::Closed(_)) => {
+                    let wedged = now.duration_since(since) >= self.no_response_timeout;
+                    match link.outq.try_send(OutItem::Close(code, reason.clone())) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
                             if let Some(l) = self.links.get_mut(&lid) {
                                 l.pending_close = None;
                             }
@@ -4296,13 +4464,17 @@ impl Inner {
             }
             let (is_guest, test_mode_auth, member_subject) = {
                 let l = self.links.get(&lid).unwrap();
-                (l.is_guest(), l.test_mode_auth, Self::normalized_link_subject(l))
+                (
+                    l.is_guest(),
+                    l.test_mode_auth,
+                    Self::normalized_link_subject(l),
+                )
             };
             if !is_guest
                 && !test_mode_auth
-                && member_subject.is_some_and(|subject| {
-                    matches!(&self.directory, Some(d) if !d.is_member(&subject))
-                })
+                && member_subject.is_some_and(
+                    |subject| matches!(&self.directory, Some(d) if !d.is_member(&subject)),
+                )
             {
                 revoked_member_links.push(lid.clone());
                 continue;
@@ -4503,12 +4675,18 @@ mod tests {
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
         inner.member_drive_enabled = false;
-        assert_eq!(inner.server_features(), vec![CAP_PAIR_LIFECYCLE.to_string()]);
+        assert_eq!(
+            inner.server_features(),
+            vec![CAP_PAIR_LIFECYCLE.to_string()]
+        );
         assert_eq!(
             inner.server_features_json(),
             Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())])
         );
-        assert!(!inner.server_features().iter().any(|f| f == CAP_MEMBER_DRIVE));
+        assert!(!inner
+            .server_features()
+            .iter()
+            .any(|f| f == CAP_MEMBER_DRIVE));
     }
 
     fn feature_payload(caps: &[&str]) -> Value {
@@ -4615,7 +4793,9 @@ mod tests {
         std::fs::write(library.join("work/p001.png"), b"x").unwrap();
         std::fs::write(library.join("work/p002.png"), b"x").unwrap();
         let index = Arc::new(IndexState::new());
-        assert!(crate::folders::force_rebuild(&index, &library).await.is_some());
+        assert!(crate::folders::force_rebuild(&index, &library)
+            .await
+            .is_some());
         let reg = Registry::new(index, library.clone(), None);
         let sid = "cache-hit-session";
         let job = LoadJob {
@@ -4629,7 +4809,13 @@ mod tests {
             auto: false,
             ack_frame: None,
         };
-        let mut session = PairSession::new("create", Duration::from_secs(60), &Clock::default(), &Entropy::default()).unwrap();
+        let mut session = PairSession::new(
+            "create",
+            Duration::from_secs(60),
+            &Clock::default(),
+            &Entropy::default(),
+        )
+        .unwrap();
         session.id = sid.into();
         session.load_seq = job.seq;
         session.pending_load = Some(job.clone());
@@ -4648,11 +4834,8 @@ mod tests {
             .acquire_owned()
             .await
             .unwrap();
-        let hit = tokio::time::timeout(
-            Duration::from_millis(200),
-            reg.resolve_work(sid, &job),
-        )
-        .await;
+        let hit =
+            tokio::time::timeout(Duration::from_millis(200), reg.resolve_work(sid, &job)).await;
         drop(permit1);
         drop(permit2);
         let hit = hit.expect("cache hit must not wait for build permits");
@@ -4678,7 +4861,9 @@ mod tests {
         // paths, so the fixture root must be canonicalized before use.
         let library = std::fs::canonicalize(&library).unwrap();
         let index = Arc::new(IndexState::new());
-        assert!(crate::folders::force_rebuild(&index, &library).await.is_some());
+        assert!(crate::folders::force_rebuild(&index, &library)
+            .await
+            .is_some());
         let reg = Registry::new(index, library.clone(), None);
         let sid = "cache-recheck-session";
         let job = LoadJob {
@@ -4692,7 +4877,13 @@ mod tests {
             auto: false,
             ack_frame: None,
         };
-        let mut session = PairSession::new("create", Duration::from_secs(60), &Clock::default(), &Entropy::default()).unwrap();
+        let mut session = PairSession::new(
+            "create",
+            Duration::from_secs(60),
+            &Clock::default(),
+            &Entropy::default(),
+        )
+        .unwrap();
         session.id = sid.into();
         session.load_seq = job.seq;
         session.pending_load = Some(job.clone());
@@ -4754,13 +4945,20 @@ mod tests {
         leader_caps: &[&str],
         follower_caps: &[&str],
     ) -> (String, String) {
-        inner.dispatch(reg, l1, &req_named("CREATE", "", feature_payload(leader_caps), "pc-create"));
+        inner.dispatch(
+            reg,
+            l1,
+            &req_named("CREATE", "", feature_payload(leader_caps), "pc-create"),
+        );
         let ack1 = next_json(r1);
         let sid = ack1["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack1["data"]["code"].as_str().unwrap().to_string();
         let join_payload = protocol::frame(&[
             ("code", Value::String(code)),
-            ("features", feature_payload(follower_caps)["features"].clone()),
+            (
+                "features",
+                feature_payload(follower_caps)["features"].clone(),
+            ),
         ]);
         inner.dispatch(reg, l2, &req_named("JOIN", "", join_payload, "pc-join"));
         let ack2 = next_json(r2);
@@ -4811,11 +5009,23 @@ mod tests {
         // leader APPROVEs → paired
         inner.dispatch(&reg, &l1, &req("APPROVE", &sid, Value::Object(Map::new())));
         let _ack = next_json(&mut r1);
-        let frames1 = std::iter::once(next_json(&mut r1)).chain(std::iter::once(next_json(&mut r1))).collect::<Vec<_>>();
-        let st = frames1.iter().find(|f| f["type"] == "STATE").cloned().unwrap_or_else(|| frames1[0].clone());
+        let frames1 = std::iter::once(next_json(&mut r1))
+            .chain(std::iter::once(next_json(&mut r1)))
+            .collect::<Vec<_>>();
+        let st = frames1
+            .iter()
+            .find(|f| f["type"] == "STATE")
+            .cloned()
+            .unwrap_or_else(|| frames1[0].clone());
         assert_eq!(st["phase"], "selecting");
-        let frames2 = std::iter::once(next_json(&mut r2)).chain(std::iter::once(next_json(&mut r2))).collect::<Vec<_>>();
-        let st2 = frames2.iter().find(|f| f["type"] == "STATE").cloned().unwrap_or_else(|| frames2[0].clone());
+        let frames2 = std::iter::once(next_json(&mut r2))
+            .chain(std::iter::once(next_json(&mut r2)))
+            .collect::<Vec<_>>();
+        let st2 = frames2
+            .iter()
+            .find(|f| f["type"] == "STATE")
+            .cloned()
+            .unwrap_or_else(|| frames2[0].clone());
         assert_eq!(st2["phase"], "selecting");
 
         // sequenced op on unpaired request while paired is fine — but a
@@ -4915,8 +5125,8 @@ mod tests {
 
         let (l2, mut r2, _) = mk_link_full(&mut inner, Some(Value::Null), Some(gt.clone()));
         let _ = next_json(&mut r2); // HELLO
-        // A guest link JOINing a 6-digit code is refused — the code path is
-        // members-only; the grant is the only ticket a guest holds.
+                                    // A guest link JOINing a 6-digit code is refused — the code path is
+                                    // members-only; the grant is the only ticket a guest holds.
         inner.dispatch(
             &reg,
             &l2,
@@ -4974,7 +5184,11 @@ mod tests {
         let (l1, mut r1, mut c1) = mk_link_full(&mut inner, Some(user.clone()), None);
         let _ = next_json(&mut r1);
         for _ in 0..=JOIN_FAIL_MAX {
-            inner.dispatch(&reg, &l1, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+            inner.dispatch(
+                &reg,
+                &l1,
+                &req("JOIN", "", protocol::frame(&[("code", "000000".into())])),
+            );
             let _ = next_json(&mut r1);
         }
         c1.changed().await.unwrap();
@@ -4982,7 +5196,11 @@ mod tests {
 
         let (l2, mut r2, mut c2) = mk_link_full(&mut inner, Some(user), None);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req("JOIN", "", protocol::frame(&[("code", "000000".into())])),
+        );
         let _ = next_json(&mut r2);
         c2.changed().await.unwrap();
         assert_eq!(c2.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
@@ -4994,7 +5212,11 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (owner_link, mut owner_rx) = mk_link(&mut inner);
         let _ = next_json(&mut owner_rx);
-        inner.dispatch(&reg, &owner_link, &req_named("CREATE", "", protocol::frame(&[]), "flood-owner-create"));
+        inner.dispatch(
+            &reg,
+            &owner_link,
+            &req_named("CREATE", "", protocol::frame(&[]), "flood-owner-create"),
+        );
         let owner_ack = next_json(&mut owner_rx);
         let sid = owner_ack["data"]["sessionId"].as_str().unwrap().to_string();
         let good_code = owner_ack["data"]["code"].as_str().unwrap().to_string();
@@ -5002,12 +5224,24 @@ mod tests {
         let (bad1, mut br1, _bc1) = mk_link_full(&mut inner, Some(user.clone()), None);
         let _ = next_json(&mut br1);
         for _ in 0..=JOIN_FAIL_MAX {
-            inner.dispatch(&reg, &bad1, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+            inner.dispatch(
+                &reg,
+                &bad1,
+                &req("JOIN", "", protocol::frame(&[("code", "000000".into())])),
+            );
             let _ = next_json(&mut br1);
         }
         let (bad2, mut br2, _bc2) = mk_link_full(&mut inner, Some(user), None);
         let _ = next_json(&mut br2);
-        inner.dispatch(&reg, &bad2, &req("JOIN", "", protocol::frame(&[("code", Value::String(good_code))])));
+        inner.dispatch(
+            &reg,
+            &bad2,
+            &req(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(good_code))]),
+            ),
+        );
         let rej = next_json(&mut br2);
         assert_eq!(rej["type"], "REJECT");
         assert!(inner.session(&sid).unwrap().pending.is_none());
@@ -5020,7 +5254,11 @@ mod tests {
         let owner = user_json("owner@example.com", "Owner");
         let (lg, mut rg, _cg) = mk_link_full(&mut inner, Some(owner), Some("foreign".into()));
         let _ = next_json(&mut rg);
-        inner.dispatch(&reg, &lg, &req("JOIN", "", protocol::frame(&[("code", "000000".into())])));
+        inner.dispatch(
+            &reg,
+            &lg,
+            &req("JOIN", "", protocol::frame(&[("code", "000000".into())])),
+        );
         let _ = next_json(&mut rg);
         assert!(!inner.join_fail_subjects.contains_key("owner@example.com"));
     }
@@ -5033,7 +5271,7 @@ mod tests {
         let (_lg, mut rg, mut gclose) =
             mk_link_full(&mut inner, Some(Value::Null), Some("stale".into()));
         let _ = next_json(&mut rg); // HELLO
-        // A normal link is untouched.
+                                    // A normal link is untouched.
         let (l1, _r1) = mk_link(&mut inner);
         inner.tick();
         gclose.changed().await.unwrap();
@@ -5071,30 +5309,20 @@ mod tests {
         let (_lg, mut rg, mut gclose) =
             mk_link_full(&mut inner, Some(Value::Null), Some(ghost.clone()));
         let _ = next_json(&mut rg); // HELLO
-        // A member-owned grant survives the same tick.
+                                    // A member-owned grant survives the same tick.
         let member = reg
             .guest()
             .issue("member@example.com", "s1", Duration::from_secs(3600))
             .unwrap();
-        let (l1, _r1, _c1) =
-            mk_link_full(&mut inner, Some(Value::Null), Some(member.clone()));
+        let (l1, _r1, _c1) = mk_link_full(&mut inner, Some(Value::Null), Some(member.clone()));
         inner.tick();
         gclose.changed().await.unwrap();
         assert_eq!(gclose.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
         assert!(inner.links.get(&l1).is_some_and(|l| l.alive));
         // Both ghost grants are revoked outright; the member's stays Valid.
-        assert!(matches!(
-            reg.guest().status(&ghost),
-            GrantStatus::Unknown
-        ));
-        assert!(matches!(
-            reg.guest().status(&ghost2),
-            GrantStatus::Unknown
-        ));
-        assert!(matches!(
-            reg.guest().status(&member),
-            GrantStatus::Valid(_)
-        ));
+        assert!(matches!(reg.guest().status(&ghost), GrantStatus::Unknown));
+        assert!(matches!(reg.guest().status(&ghost2), GrantStatus::Unknown));
+        assert!(matches!(reg.guest().status(&member), GrantStatus::Valid(_)));
     }
 
     #[tokio::test]
@@ -5115,18 +5343,43 @@ mod tests {
         let _ = next_json(&mut r1);
         let (l2, mut r2, mut c2) = mk_link_full(&mut inner, Some(follower), None);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "revoked-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "revoked-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         let join_payload = protocol::frame(&[
             ("code", Value::String(code)),
-            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+            (
+                "features",
+                feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone(),
+            ),
         ]);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", join_payload, "revoked-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("JOIN", "", join_payload, "revoked-join"),
+        );
         let join = next_json(&mut r2);
         let mid = join["data"]["memberId"].as_str().unwrap().to_string();
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "revoked-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid))]),
+                "revoked-approve",
+            ),
+        );
         inner.tick();
         c2.changed().await.unwrap();
         assert_eq!(c2.borrow().as_ref().unwrap().0, WS_CLOSE_POLICY);
@@ -5148,8 +5401,7 @@ mod tests {
         let _ = next_json(&mut r1); // STATE
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let gt = ack["data"]["guestToken"].as_str().unwrap().to_string();
-        let (l2, mut r2, _gclose) =
-            mk_link_full(&mut inner, Some(Value::Null), Some(gt.clone()));
+        let (l2, mut r2, _gclose) = mk_link_full(&mut inner, Some(Value::Null), Some(gt.clone()));
         let _ = next_json(&mut r2); // HELLO
         inner.dispatch(
             &reg,
@@ -5184,8 +5436,7 @@ mod tests {
         let _ = next_json(&mut r1); // STATE
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let gt = ack["data"]["guestToken"].as_str().unwrap().to_string();
-        let (l2, mut r2, gclose) =
-            mk_link_full(&mut inner, Some(Value::Null), Some(gt.clone()));
+        let (l2, mut r2, gclose) = mk_link_full(&mut inner, Some(Value::Null), Some(gt.clone()));
         let _ = next_json(&mut r2); // HELLO
         inner.dispatch(
             &reg,
@@ -5213,17 +5464,12 @@ mod tests {
         // parked close lands at the queue tail.
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
-        let (lid, mut rx, close_rx) =
-            mk_link_full(&mut inner, Some(Value::Null), None);
+        let (lid, mut rx, close_rx) = mk_link_full(&mut inner, Some(Value::Null), None);
         let _ = next_json(&mut rx); // HELLO
         {
             let now = inner.clock.now();
             let l = inner.links.get_mut(&lid).unwrap();
-            while l
-                .outq
-                .try_send(OutItem::Text("x".to_string()))
-                .is_ok()
-            {}
+            while l.outq.try_send(OutItem::Text("x".to_string())).is_ok() {}
             l.queue_transport_close(WS_CLOSE_NORMAL, "session_end", now);
             assert!(l.close_queued && l.pending_close.is_some());
         }
@@ -5253,22 +5499,16 @@ mod tests {
         // bypass (nothing left to protect).
         let reg = reg_for_test();
         let mut inner = reg.inner.lock().await;
-        let (lid, _rx, close_rx) =
-            mk_link_full(&mut inner, Some(Value::Null), None);
+        let (lid, _rx, close_rx) = mk_link_full(&mut inner, Some(Value::Null), None);
         {
             let l = inner.links.get_mut(&lid).unwrap();
             // The retry must still see a FULL queue — only then does the
             // grace-expired park give up and fire the bypass.
-            while l
-                .outq
-                .try_send(OutItem::Text("x".to_string()))
-                .is_ok()
-            {}
+            while l.outq.try_send(OutItem::Text("x".to_string())).is_ok() {}
             l.pending_close = Some((
                 WS_CLOSE_NORMAL,
                 "session_end".to_string(),
-                Instant::now()
-                    - Duration::from_secs_f64(NO_RESPONSE_TIMEOUT + 1.0),
+                Instant::now() - Duration::from_secs_f64(NO_RESPONSE_TIMEOUT + 1.0),
             ));
             l.close_queued = true;
         }
@@ -5310,25 +5550,36 @@ mod tests {
         inner.dispatch(
             &reg,
             &l1,
-            &req_named("CREATE", "", feature_payload(&[CAP_MEMBER_DRIVE]), "gus-create"),
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_MEMBER_DRIVE]),
+                "gus-create",
+            ),
         );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let gt = ack["data"]["guestToken"].as_str().unwrap().to_string();
         let _ = next_json(&mut r1); // waiting STATE
 
-        let (l2, mut r2, _c2) =
-            mk_link_full(&mut inner, Some(Value::Null), Some(gt.clone()));
+        let (l2, mut r2, _c2) = mk_link_full(&mut inner, Some(Value::Null), Some(gt.clone()));
         let _ = next_json(&mut r2); // HELLO
         let join_payload = protocol::frame(&[
             ("guestToken", Value::String(gt)),
-            ("features", feature_payload(&[CAP_MEMBER_DRIVE])["features"].clone()),
+            (
+                "features",
+                feature_payload(&[CAP_MEMBER_DRIVE])["features"].clone(),
+            ),
         ]);
         inner.dispatch(&reg, &l2, &req_named("JOIN", "", join_payload, "gus-join"));
         let ack2 = next_json(&mut r2);
         let mid2 = ack2["data"]["memberId"].as_str().unwrap().to_string();
         let approve = protocol::frame(&[("memberId", Value::String(mid2))]);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, approve, "gus-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("APPROVE", &sid, approve, "gus-approve"),
+        );
 
         let ui = || {
             protocol::frame(&[
@@ -5341,24 +5592,33 @@ mod tests {
         // No member has opened shared browse yet (the initial pre-commit
         // selecting phase is not itself an open browse). A guest UI_SYNC must
         // not become a de facto open on the host.
-        inner.dispatch(&reg, &l2, &req_named("UI_SYNC", &sid, ui(), "guest-ui-closed"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("UI_SYNC", &sid, ui(), "guest-ui-closed"),
+        );
         let frames: Vec<Value> = std::iter::from_fn(|| match r2.try_recv() {
             Ok(OutItem::Text(raw)) => serde_json::from_str(&raw).ok(),
             _ => None,
         })
         .collect();
-        assert!(frames.iter().any(|f| {
-            f["type"] == "REJECT"
-                && f["requestId"] == "guest-ui-closed"
-                && f["reason"] == REASON_FORBIDDEN
-        }), "guest UI_SYNC while browse is closed must be forbidden: {frames:?}");
+        assert!(
+            frames.iter().any(|f| {
+                f["type"] == "REJECT"
+                    && f["requestId"] == "guest-ui-closed"
+                    && f["reason"] == REASON_FORBIDDEN
+            }),
+            "guest UI_SYNC while browse is closed must be forbidden: {frames:?}"
+        );
         let leader_frames: Vec<Value> = std::iter::from_fn(|| match r1.try_recv() {
             Ok(OutItem::Text(raw)) => serde_json::from_str(&raw).ok(),
             _ => None,
         })
         .collect();
-        assert!(!leader_frames.iter().any(|f| f["type"] == "UI_SYNC"),
-            "closed-browse guest frame must not reach the host: {leader_frames:?}");
+        assert!(
+            !leader_frames.iter().any(|f| f["type"] == "UI_SYNC"),
+            "closed-browse guest frame must not reach the host: {leader_frames:?}"
+        );
 
         // Once a member really opens shared browse, ordinary ephemeral mirror
         // frames remain relayable — the prohibition is on STARTING it, not on
@@ -5377,7 +5637,11 @@ mod tests {
         // generation-tagged — an untagged frame would drop as a straggler.
         let mut tagged = ui();
         tagged["browseGeneration"] = Value::from(1);
-        inner.dispatch(&reg, &l2, &req_named("UI_SYNC", &sid, tagged, "guest-ui-open"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("UI_SYNC", &sid, tagged, "guest-ui-open"),
+        );
         let mut forwarded = false;
         while let Ok(OutItem::Text(raw)) = r1.try_recv() {
             let f: Value = serde_json::from_str(&raw).unwrap();
@@ -5386,7 +5650,10 @@ mod tests {
                 break;
             }
         }
-        assert!(forwarded, "open shared browse must still relay guest mirror frames");
+        assert!(
+            forwarded,
+            "open shared browse must still relay guest mirror frames"
+        );
     }
 
     #[tokio::test]
@@ -5402,8 +5669,14 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, _mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_MEMBER_DRIVE], &[CAP_MEMBER_DRIVE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_MEMBER_DRIVE],
+            &[CAP_MEMBER_DRIVE],
         );
         assert!(inner.session(&sid).unwrap().manifest.is_none());
         let ui = || {
@@ -5414,11 +5687,16 @@ mod tests {
                 ("viewH", Value::from(600)),
             ])
         };
-        inner.dispatch(&reg, &l2, &req_named("UI_SYNC", &sid, ui(), "member-ui-precommit"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("UI_SYNC", &sid, ui(), "member-ui-precommit"),
+        );
         let sender_frames: Vec<Value> = std::iter::from_fn(|| match r2.try_recv() {
             Ok(OutItem::Text(raw)) => serde_json::from_str(&raw).ok(),
             _ => None,
-        }).collect();
+        })
+        .collect();
         assert!(
             !sender_frames.iter().any(|f| f["type"] == "REJECT"),
             "a member picking mirror must not be forbidden: {sender_frames:?}"
@@ -5426,7 +5704,8 @@ mod tests {
         let leader_frames: Vec<Value> = std::iter::from_fn(|| match r1.try_recv() {
             Ok(OutItem::Text(raw)) => serde_json::from_str(&raw).ok(),
             _ => None,
-        }).collect();
+        })
+        .collect();
         assert!(
             leader_frames.iter().any(|f| f["type"] == "UI_SYNC"),
             "the picking mirror must relay to the peer pre-commit: {leader_frames:?}"
@@ -5444,7 +5723,11 @@ mod tests {
         );
         let mut tagged = ui();
         tagged["browseGeneration"] = Value::from(1);
-        inner.dispatch(&reg, &l2, &req_named("UI_SYNC", &sid, tagged, "member-ui-open"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("UI_SYNC", &sid, tagged, "member-ui-open"),
+        );
         let mut forwarded = false;
         while let Ok(OutItem::Text(raw)) = r1.try_recv() {
             let f: Value = serde_json::from_str(&raw).unwrap();
@@ -5469,7 +5752,11 @@ mod tests {
         ]);
         let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(leader_user.clone()), None);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[]), "tm-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", feature_payload(&[]), "tm-create"),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let gt = ack["data"]["guestToken"].as_str().unwrap().to_string();
@@ -5488,7 +5775,10 @@ mod tests {
         );
         let join_ack = next_json(&mut rg);
         let mid = join_ack["data"]["memberId"].as_str().unwrap().to_string();
-        let token = join_ack["data"]["resumeToken"].as_str().unwrap().to_string();
+        let token = join_ack["data"]["resumeToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
         inner.dispatch(
             &reg,
             &l1,
@@ -5536,7 +5826,14 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, _mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2, &[CAP_MEMBER_DRIVE], &[],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_MEMBER_DRIVE],
+            &[],
         );
         // A one-sided advertisement is not an intersection: follower open is
         // still leader-only even though the new-capable leader is present.
@@ -5584,10 +5881,7 @@ mod tests {
             &req_named(
                 "SET_ACTIVITY",
                 &sid,
-                protocol::frame(&[
-                    ("state", "active".into()),
-                    ("endBrowse", Value::Bool(true)),
-                ]),
+                protocol::frame(&[("state", "active".into()), ("endBrowse", Value::Bool(true))]),
                 "follower-close",
             ),
         );
@@ -5614,8 +5908,14 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_MEMBER_DRIVE], &[CAP_MEMBER_DRIVE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_MEMBER_DRIVE],
+            &[CAP_MEMBER_DRIVE],
         );
         inner.dispatch(
             &reg,
@@ -5659,10 +5959,16 @@ mod tests {
         }
         assert_eq!(state["type"], "STATE");
         assert!(!inner.session(&sid).unwrap().browse_open);
-        assert_eq!(state.get("browse"), Some(&Value::Bool(false)),
-            "capability-loss close must stay explicit after the intersection is gone: {state:?}");
-        assert_eq!(state.get("browseGeneration"), Some(&Value::from(2)),
-            "the close is itself an epoch transition: generation advances past the open epoch");
+        assert_eq!(
+            state.get("browse"),
+            Some(&Value::Bool(false)),
+            "capability-loss close must stay explicit after the intersection is gone: {state:?}"
+        );
+        assert_eq!(
+            state.get("browseGeneration"),
+            Some(&Value::from(2)),
+            "the close is itself an epoch transition: generation advances past the open epoch"
+        );
         assert_eq!(state["presence"][mid2]["features"], Value::Array(vec![]));
     }
 
@@ -5688,14 +5994,8 @@ mod tests {
         drain_texts(&mut r2);
         let leader_mid = inner.session(&sid).unwrap().leader().unwrap().id.clone();
 
-        let page = protocol::frame(&[
-            ("folder", "work".into()),
-            ("name", "p001.png".into()),
-        ]);
-        let payload = protocol::frame(&[
-            ("folder", "work".into()),
-            ("page", page),
-        ]);
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let payload = protocol::frame(&[("folder", "work".into()), ("page", page)]);
         let open = req_named("OPEN_WORK", &sid, payload, "trigger-open");
         inner.dispatch(&reg, &l1, &open);
         let job = inner
@@ -5773,20 +6073,12 @@ mod tests {
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        let gen = |inner: &Inner, sid: &str| {
-            inner.session(sid).unwrap().browse_generation
-        };
+        let gen = |inner: &Inner, sid: &str| inner.session(sid).unwrap().browse_generation;
         assert_eq!(gen(&inner, &sid), 0);
 
         // First commit without any shared-browse open: 0 -> 1.
-        let page = protocol::frame(&[
-            ("folder", "work".into()),
-            ("name", "p001.png".into()),
-        ]);
-        let open_payload = protocol::frame(&[
-            ("folder", "work".into()),
-            ("page", page),
-        ]);
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let open_payload = protocol::frame(&[("folder", "work".into()), ("page", page)]);
         let open = req_named("OPEN_WORK", &sid, open_payload.clone(), "open-1");
         inner.dispatch(&reg, &l1, &open);
         let job1 = inner
@@ -5794,7 +6086,11 @@ mod tests {
             .and_then(|s| s.pending_load.clone())
             .expect("pending load");
         inner.finish_load(&sid, &job1, Ok(test_manifest()));
-        assert_eq!(gen(&inner, &sid), 1, "first commit advances the epoch even with browse never opened");
+        assert_eq!(
+            gen(&inner, &sid),
+            1,
+            "first commit advances the epoch even with browse never opened"
+        );
         assert!(!inner.session(&sid).unwrap().browse_open);
 
         // A non-no-op SET_OFFSET commit also advances it: 1 -> 2.
@@ -5811,7 +6107,11 @@ mod tests {
             .and_then(|s| s.pending_load.clone())
             .expect("non-no-op flip starts a load");
         inner.finish_load(&sid, &job2, Ok(test_manifest_with_offset(1)));
-        assert_eq!(gen(&inner, &sid), 2, "SET_OFFSET commit is also a causal boundary");
+        assert_eq!(
+            gen(&inner, &sid),
+            2,
+            "SET_OFFSET commit is also a causal boundary"
+        );
     }
 
     #[tokio::test]
@@ -5842,14 +6142,8 @@ mod tests {
         drain_texts(&mut r2);
 
         // Open a work so SET_OFFSET has something to resolve against.
-        let page = protocol::frame(&[
-            ("folder", "work".into()),
-            ("name", "p001.png".into()),
-        ]);
-        let open_payload = protocol::frame(&[
-            ("folder", "work".into()),
-            ("page", page),
-        ]);
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let open_payload = protocol::frame(&[("folder", "work".into()), ("page", page)]);
         let leader_mid = inner.session(&sid).unwrap().leader().unwrap().id.clone();
         let open = req_named("OPEN_WORK", &sid, open_payload, "open-1");
         inner.dispatch(&reg, &l1, &open);
@@ -5888,7 +6182,8 @@ mod tests {
             assert_eq!(carried["type"], "ACK");
             assert_eq!(carried["request"], "SET_OFFSET");
             assert!(
-                !s.dedup_load_seen.contains(&format!("{}:flip-1", leader_mid)),
+                !s.dedup_load_seen
+                    .contains(&format!("{}:flip-1", leader_mid)),
                 "an epoch-gated trigger must not consume OPEN_WORK tombstone budget"
             );
         }
@@ -5921,8 +6216,14 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, _mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_MEMBER_DRIVE], &[CAP_MEMBER_DRIVE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_MEMBER_DRIVE],
+            &[CAP_MEMBER_DRIVE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
@@ -5936,7 +6237,11 @@ mod tests {
 
         inner.dispatch(&reg, &l1, &req_named("READY", &sid, payload(), "ready-2"));
         let second = drain_texts(&mut r1);
-        assert_eq!(second.len(), 1, "duplicate READY must be ACK-only: {second:?}");
+        assert_eq!(
+            second.len(),
+            1,
+            "duplicate READY must be ACK-only: {second:?}"
+        );
         assert_eq!(second[0]["type"], "ACK");
         assert_eq!(second[0]["requestId"], "ready-2");
         assert_eq!(inner.session(&sid).unwrap().revision, rev_after_first);
@@ -5962,29 +6267,46 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, _mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_MEMBER_DRIVE], &[CAP_MEMBER_DRIVE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_MEMBER_DRIVE],
+            &[CAP_MEMBER_DRIVE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        let page = protocol::frame(&[
-            ("folder", "work".into()),
-            ("name", "p001.png".into()),
-        ]);
-        let payload = protocol::frame(&[
-            ("folder", "work".into()),
-            ("page", page),
-        ]);
-        inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, payload.clone(), "open-1"));
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let payload = protocol::frame(&[("folder", "work".into()), ("page", page)]);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("OPEN_WORK", &sid, payload.clone(), "open-1"),
+        );
         inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, payload, "open-2"));
         assert_eq!(
-            inner.session(&sid).unwrap().pending_load.as_ref().map(|j| j.request_id.as_str()),
+            inner
+                .session(&sid)
+                .unwrap()
+                .pending_load
+                .as_ref()
+                .map(|j| j.request_id.as_str()),
             Some("open-2")
         );
         drop(inner);
         for _ in 0..100 {
             if calls.load(Ordering::SeqCst) > 0
-                && reg.inner.lock().await.session(&sid).unwrap().pending_load.is_none() {
+                && reg
+                    .inner
+                    .lock()
+                    .await
+                    .session(&sid)
+                    .unwrap()
+                    .pending_load
+                    .is_none()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -6051,14 +6373,8 @@ mod tests {
             );
         }
 
-        let page = protocol::frame(&[
-            ("folder", "work".into()),
-            ("name", "p001.png".into()),
-        ]);
-        let payload = protocol::frame(&[
-            ("folder", "work".into()),
-            ("page", page),
-        ]);
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let payload = protocol::frame(&[("folder", "work".into()), ("page", page)]);
         let resend = req_named("OPEN_WORK", &sid, payload, "evicted-load");
         inner.dispatch(&reg, &l1, &resend);
         let frames = drain_texts(&mut r1);
@@ -6206,10 +6522,7 @@ mod tests {
             &req_named(
                 "SET_ACTIVITY",
                 &sid,
-                protocol::frame(&[
-                    ("state", "active".into()),
-                    ("endBrowse", Value::Bool(true)),
-                ]),
+                protocol::frame(&[("state", "active".into()), ("endBrowse", Value::Bool(true))]),
                 "close-1",
             ),
         );
@@ -6282,17 +6595,20 @@ mod tests {
             &[CAP_MEMBER_DRIVE],
             &[CAP_MEMBER_DRIVE],
         );
-        let page = protocol::frame(&[
-            ("folder", "work".into()),
-            ("name", "p001.png".into()),
-        ]);
-        let manual = protocol::frame(&[
-            ("folder", "work".into()),
-            ("page", page.clone()),
-        ]);
-        inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, manual, "manual-open"));
+        let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
+        let manual = protocol::frame(&[("folder", "work".into()), ("page", page.clone())]);
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("OPEN_WORK", &sid, manual, "manual-open"),
+        );
         assert_eq!(
-            inner.session(&sid).unwrap().pending_load.as_ref().map(|j| j.request_id.as_str()),
+            inner
+                .session(&sid)
+                .unwrap()
+                .pending_load
+                .as_ref()
+                .map(|j| j.request_id.as_str()),
             Some("manual-open")
         );
         let auto = protocol::frame(&[
@@ -6313,7 +6629,12 @@ mod tests {
         }));
         // The deliberate load remains the live generation.
         assert_eq!(
-            inner.session(&sid).unwrap().pending_load.as_ref().map(|j| j.request_id.as_str()),
+            inner
+                .session(&sid)
+                .unwrap()
+                .pending_load
+                .as_ref()
+                .map(|j| j.request_id.as_str()),
             Some("manual-open")
         );
     }
@@ -6345,9 +6666,6 @@ mod tests {
         assert!(inner.by_code.is_empty());
     }
 
-
-
-
     #[tokio::test]
     async fn invitation_expiry_ends_only_unpaired_sessions() {
         let reg = reg_for_test();
@@ -6357,7 +6675,11 @@ mod tests {
         // Open invitation expiry ends the waiting session.
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "exp-open"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", protocol::frame(&[]), "exp-open"),
+        );
         let ack = next_json(&mut r1);
         let open_sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         inner.session_mut(&open_sid).unwrap().invitation.expires_at = past;
@@ -6367,15 +6689,32 @@ mod tests {
         // Candidate-pending expiry also ends the session.
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("CREATE", "", protocol::frame(&[]), "exp-pending-create"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("CREATE", "", protocol::frame(&[]), "exp-pending-create"),
+        );
         let ack = next_json(&mut r2);
         let pending_sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);
-        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "exp-pending-join"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "exp-pending-join",
+            ),
+        );
         assert_eq!(next_json(&mut r3)["type"], "ACK");
-        inner.session_mut(&pending_sid).unwrap().invitation.expires_at = past;
+        inner
+            .session_mut(&pending_sid)
+            .unwrap()
+            .invitation
+            .expires_at = past;
         inner.tick();
         assert!(inner.session(&pending_sid).is_none());
 
@@ -6385,8 +6724,13 @@ mod tests {
         let _ = next_json(&mut r4);
         let (l5, mut r5) = mk_link(&mut inner);
         let _ = next_json(&mut r5);
-        let (paired_sid, _) = paired_session(&mut inner, &reg, &l4, &mut r4, &l5, &mut r5, &[], &[]);
-        inner.session_mut(&paired_sid).unwrap().invitation.expires_at = past;
+        let (paired_sid, _) =
+            paired_session(&mut inner, &reg, &l4, &mut r4, &l5, &mut r5, &[], &[]);
+        inner
+            .session_mut(&paired_sid)
+            .unwrap()
+            .invitation
+            .expires_at = past;
         inner.tick();
         assert!(inner.session(&paired_sid).is_some());
     }
@@ -6397,14 +6741,28 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "expired-guest-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", protocol::frame(&[]), "expired-guest-create"),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let token = ack["data"]["guestToken"].as_str().unwrap().to_string();
-        inner.session_mut(&sid).unwrap().invitation.expires_at = Instant::now() - Duration::from_secs(1);
+        inner.session_mut(&sid).unwrap().invitation.expires_at =
+            Instant::now() - Duration::from_secs(1);
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("guestToken", Value::String(token))]), "expired-guest-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("guestToken", Value::String(token))]),
+                "expired-guest-join",
+            ),
+        );
         let rej = next_json(&mut r2);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_CODE_EXPIRED);
@@ -6420,13 +6778,28 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         with_entropy_failure(|| {
-            inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "entropy-kick"));
+            inner.dispatch(
+                &reg,
+                &l1,
+                &req_named(
+                    "KICK",
+                    &sid,
+                    protocol::frame(&[("memberId", Value::String(mid2))]),
+                    "entropy-kick",
+                ),
+            );
         });
         let end = next_json(&mut r2);
         assert_eq!(end["type"], "END");
@@ -6445,26 +6818,64 @@ mod tests {
         let _ = next_json(&mut r1);
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "null-relay-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "null-relay-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         let join_payload = protocol::frame(&[
             ("code", Value::String(code)),
-            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+            (
+                "features",
+                feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone(),
+            ),
         ]);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", join_payload, "null-relay-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("JOIN", "", join_payload, "null-relay-join"),
+        );
         let join = next_json(&mut r2);
         let mid = join["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
         with_entropy_failure(|| {
-            inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "null-relay-approve"));
+            inner.dispatch(
+                &reg,
+                &l1,
+                &req_named(
+                    "APPROVE",
+                    &sid,
+                    protocol::frame(&[("memberId", Value::String(mid))]),
+                    "null-relay-approve",
+                ),
+            );
         });
         assert_eq!(next_json(&mut r1)["type"], "ACK");
         assert!(inner.session(&sid).unwrap().relay_epoch.is_none());
         for lid in [l1.clone(), l2.clone()] {
-            let rid = if lid == l1 { "null-up-leader" } else { "null-up-follower" };
-            inner.dispatch(&reg, &lid, &req_named("TRANSPORT_STATE", &sid, protocol::frame(&[("state", "up".into())]), rid));
+            let rid = if lid == l1 {
+                "null-up-leader"
+            } else {
+                "null-up-follower"
+            };
+            inner.dispatch(
+                &reg,
+                &lid,
+                &req_named(
+                    "TRANSPORT_STATE",
+                    &sid,
+                    protocol::frame(&[("state", "up".into())]),
+                    rid,
+                ),
+            );
         }
         assert!(drain_texts(&mut r1).iter().any(|f| f["type"] == "ACK"));
         assert!(drain_texts(&mut r2).iter().any(|f| f["type"] == "ACK"));
@@ -6479,7 +6890,12 @@ mod tests {
         relayed.insert("baseRevision".into(), Value::from(0));
         inner.dispatch(&reg, &l1, &relayed);
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH), "relay accepted without a relay epoch: {frames:?}");
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH),
+            "relay accepted without a relay epoch: {frames:?}"
+        );
     }
 
     fn user_json(email: &str, name: &str) -> Value {
@@ -6498,7 +6914,12 @@ mod tests {
         inner.dispatch(
             &reg,
             &l1,
-            &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "life-create"),
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "life-create",
+            ),
         );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
@@ -6637,7 +7058,10 @@ mod tests {
             assert_eq!(s.member_epoch, 1);
             assert_ne!(s.relay_epoch, old_relay);
         }
-        assert!(c2.borrow().is_none(), "ordered close is queued, not the bypassing watch close");
+        assert!(
+            c2.borrow().is_none(),
+            "ordered close is queued, not the bypassing watch close"
+        );
     }
 
     #[tokio::test]
@@ -6676,13 +7100,23 @@ mod tests {
         assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
 
         let payload = protocol::frame(&[]);
-        inner.dispatch(&reg, &l1, &req_named("READY", &sid, payload.clone(), "strict-missing"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("READY", &sid, payload.clone(), "strict-missing"),
+        );
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH));
 
         let mut with_epoch = payload.as_object().unwrap().clone();
         with_epoch.insert("relayEpoch".into(), Value::String(relay));
-        inner.dispatch(&reg, &l1, &req_named("READY", &sid, Value::Object(with_epoch), "strict-present"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("READY", &sid, Value::Object(with_epoch), "strict-present"),
+        );
         let frames = drain_texts(&mut r1);
         assert!(frames.iter().any(|f| f["type"] == "REJECT"));
         assert!(!frames.iter().any(|f| f["reason"] == REASON_BAD_RELAY_EPOCH));
@@ -6701,17 +7135,19 @@ mod tests {
         inner.dispatch(
             &reg,
             &l1,
-            &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "fx-create"),
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "fx-create",
+            ),
         );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        let (l2, mut r2, _c2) = mk_link_full(
-            &mut inner,
-            Some(user_json("bob@example.com", "Bob")),
-            None,
-        );
+        let (l2, mut r2, _c2) =
+            mk_link_full(&mut inner, Some(user_json("bob@example.com", "Bob")), None);
         let _ = next_json(&mut r2);
         inner.dispatch(
             &reg,
@@ -6751,11 +7187,8 @@ mod tests {
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let fresh_code = inner.session(&sid).unwrap().invitation.code.clone();
-        let (l3, mut r3, _c3) = mk_link_full(
-            &mut inner,
-            Some(user_json("bob@example.com", "Bob")),
-            None,
-        );
+        let (l3, mut r3, _c3) =
+            mk_link_full(&mut inner, Some(user_json("bob@example.com", "Bob")), None);
         let _ = next_json(&mut r3);
         inner.dispatch(
             &reg,
@@ -6772,17 +7205,19 @@ mod tests {
         assert_eq!(rej["reason"], REASON_REMOVED);
     }
 
-
-
-    fn commit_test_work(inner: &mut Inner, reg: &Arc<Registry>, leader_link: &str, sid: &str, rid: &str) {
+    fn commit_test_work(
+        inner: &mut Inner,
+        reg: &Arc<Registry>,
+        leader_link: &str,
+        sid: &str,
+        rid: &str,
+    ) {
         let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
         let open = protocol::frame(&[("folder", "work".into()), ("page", page)]);
         inner.dispatch(reg, leader_link, &req_named("OPEN_WORK", sid, open, rid));
         let job = inner.session(sid).unwrap().pending_load.clone().unwrap();
         inner.finish_load(sid, &job, Ok(test_manifest()));
     }
-
-
 
     #[tokio::test]
     async fn authenticated_member_without_usable_subject_fails_closed() {
@@ -6791,7 +7226,11 @@ mod tests {
         let no_email = protocol::frame(&[("name", "No Email".into())]);
         let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(no_email.clone()), None);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "no-subject-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", protocol::frame(&[]), "no-subject-create"),
+        );
         let rej = next_json(&mut r1);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_FORBIDDEN);
@@ -6801,13 +7240,26 @@ mod tests {
         // member must not collapse into the synthetic unknown subject.
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("CREATE", "", protocol::frame(&[]), "host-create"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("CREATE", "", protocol::frame(&[]), "host-create"),
+        );
         let ack = next_json(&mut r2);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         let (l3, mut r3, _c3) = mk_link_full(&mut inner, Some(no_email), None);
         let _ = next_json(&mut r3);
-        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "no-subject-join"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "no-subject-join",
+            ),
+        );
         let rej = next_json(&mut r3);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_FORBIDDEN);
@@ -6824,7 +7276,16 @@ mod tests {
             None,
         );
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "excl-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "excl-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
@@ -6832,27 +7293,48 @@ mod tests {
 
         // REJECT of an authenticated foreign candidate excludes that subject
         // even when the leader distributes a fresh invite.
-        let (l2, mut r2, _c2) = mk_link_full(
-            &mut inner,
-            Some(user_json("BoB@example.com", "Bob")),
-            None,
-        );
+        let (l2, mut r2, _c2) =
+            mk_link_full(&mut inner, Some(user_json("BoB@example.com", "Bob")), None);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "excl-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "excl-join",
+            ),
+        );
         let join = next_json(&mut r2);
         let bob_pending = join["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("REJECT", &sid, protocol::frame(&[("memberId", Value::String(bob_pending))]), "excl-reject"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "REJECT",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(bob_pending))]),
+                "excl-reject",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let fresh = inner.session(&sid).unwrap().invitation.code.clone();
-        let (l3, mut r3, _c3) = mk_link_full(
-            &mut inner,
-            Some(user_json("bob@example.com", "Bob")),
-            None,
-        );
+        let (l3, mut r3, _c3) =
+            mk_link_full(&mut inner, Some(user_json("bob@example.com", "Bob")), None);
         let _ = next_json(&mut r3);
-        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(fresh))]), "excl-rejoin"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(fresh))]),
+                "excl-rejoin",
+            ),
+        );
         let rej = next_json(&mut r3);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_REMOVED);
@@ -6866,14 +7348,36 @@ mod tests {
         );
         let _ = next_json(&mut r4);
         let fresh2 = inner.session(&sid).unwrap().invitation.code.clone();
-        inner.dispatch(&reg, &l4, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(fresh2))]), "friendly-join"));
+        inner.dispatch(
+            &reg,
+            &l4,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(fresh2))]),
+                "friendly-join",
+            ),
+        );
         let join = next_json(&mut r4);
         let carol = join["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(carol))]), "friendly-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(carol))]),
+                "friendly-approve",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r4);
-        inner.dispatch(&reg, &l4, &req_named("LEAVE", &sid, protocol::frame(&[]), "friendly-leave"));
+        inner.dispatch(
+            &reg,
+            &l4,
+            &req_named("LEAVE", &sid, protocol::frame(&[]), "friendly-leave"),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r4);
         let fresh3 = inner.session(&sid).unwrap().invitation.code.clone();
@@ -6883,7 +7387,16 @@ mod tests {
             None,
         );
         let _ = next_json(&mut r5);
-        inner.dispatch(&reg, &l5, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(fresh3))]), "friendly-rejoin"));
+        inner.dispatch(
+            &reg,
+            &l5,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(fresh3))]),
+                "friendly-rejoin",
+            ),
+        );
         assert_eq!(next_json(&mut r5)["type"], "ACK");
     }
 
@@ -6897,7 +7410,16 @@ mod tests {
             None,
         );
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "anchor-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "MATCH",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "anchor-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
@@ -6909,12 +7431,30 @@ mod tests {
             None,
         );
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "anchor-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "MATCH",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "anchor-join",
+            ),
+        );
         let join = next_json(&mut r2);
         assert_eq!(join["data"]["role"], "follower");
         let follower = join["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(follower))]), "anchor-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(follower))]),
+                "anchor-approve",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
 
@@ -6926,7 +7466,11 @@ mod tests {
             (leader.id.clone(), leader.resume_token.clone())
         };
         inner.detach_link(&l1);
-        inner.dispatch(&reg, &l2, &req_named("LEAVE", &sid, protocol::frame(&[]), "anchor-leave"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("LEAVE", &sid, protocol::frame(&[]), "anchor-leave"),
+        );
         drain_texts(&mut r2);
         {
             let s = inner.session(&sid).unwrap();
@@ -6942,7 +7486,16 @@ mod tests {
         );
         let _ = next_json(&mut r3);
         let before_version = inner.session(&sid).unwrap().invitation.state_version;
-        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader_id, &leader_token, &[CAP_PAIR_LIFECYCLE], "anchor-resume");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l3,
+            &sid,
+            &leader_id,
+            &leader_token,
+            &[CAP_PAIR_LIFECYCLE],
+            "anchor-resume",
+        );
         assert_eq!(next_json(&mut r3)["type"], "ACK");
         let s = inner.session(&sid).unwrap();
         assert!(s.invitation.offer_started_at.is_some());
@@ -6958,14 +7511,29 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, old_mid) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         commit_test_work(&mut inner, &reg, &l1, &sid, "strict-open");
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let old_relay = inner.session(&sid).unwrap().relay_epoch.clone().unwrap();
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "strict-relay-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(old_mid))]),
+                "strict-relay-kick",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let fresh_code = inner.session(&sid).unwrap().invitation.code.clone();
@@ -6973,13 +7541,29 @@ mod tests {
         let _ = next_json(&mut r3);
         let join_payload = protocol::frame(&[
             ("code", Value::String(fresh_code)),
-            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+            (
+                "features",
+                feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone(),
+            ),
         ]);
-        inner.dispatch(&reg, &l3, &req_named("JOIN", "", join_payload, "strict-rejoin"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named("JOIN", "", join_payload, "strict-rejoin"),
+        );
         let join_ack = next_json(&mut r3);
         let new_mid = join_ack["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(new_mid.clone()))]), "strict-reapprove"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(new_mid.clone()))]),
+                "strict-reapprove",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r3);
         let (revision, current_relay) = {
@@ -7000,9 +7584,19 @@ mod tests {
         stale.insert("baseRevision".into(), Value::from(revision));
         inner.dispatch(&reg, &l1, &stale);
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "REJECT" && f["reason"] == REASON_BAD_RELAY_EPOCH));
         assert!(!inner.session(&sid).unwrap().ready.contains(&new_mid));
-        assert!(!inner.session(&sid).unwrap().dedup.keys().any(|k| k.ends_with(":stale-relay-ready")), "transport-authentication failure must not consume replay budget");
+        assert!(
+            !inner
+                .session(&sid)
+                .unwrap()
+                .dedup
+                .keys()
+                .any(|k| k.ends_with(":stale-relay-ready")),
+            "transport-authentication failure must not consume replay budget"
+        );
 
         // Direct follower server-WS fallback may omit relayEpoch even in a
         // strict epoch; its member binding is the authentication boundary.
@@ -7012,7 +7606,12 @@ mod tests {
         direct.insert("baseRevision".into(), Value::from(revision));
         inner.dispatch(&reg, &l3, &direct);
         let frames = drain_texts(&mut r3);
-        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["request"] == "READY"), "direct fallback rejected: {frames:?}");
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "ACK" && f["request"] == "READY"),
+            "direct fallback rejected: {frames:?}"
+        );
         assert!(inner.session(&sid).unwrap().ready.contains(&new_mid));
 
         // The current-generation relayEpoch is forwarded byte-for-byte by the
@@ -7027,7 +7626,12 @@ mod tests {
         relayed.insert("baseRevision".into(), Value::from(revision));
         inner.dispatch(&reg, &l1, &relayed);
         let frames = drain_texts(&mut r3);
-        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["request"] == "READY"), "current relay rejected: {frames:?}");
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "ACK" && f["request"] == "READY"),
+            "current relay rejected: {frames:?}"
+        );
     }
 
     #[tokio::test]
@@ -7039,31 +7643,72 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, old_mid) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "incap-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(old_mid))]),
+                "incap-kick",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let code = inner.session(&sid).unwrap().invitation.code.clone();
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);
-        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "incap-join"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "incap-join",
+            ),
+        );
         let join = next_json(&mut r3);
         let mid = join["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "incap-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid))]),
+                "incap-approve",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r3);
-        inner.dispatch(&reg, &l3, &req_named("TRANSPORT_STATE", &sid, protocol::frame(&[("state", "up".into())]), "incap-dc-up"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "TRANSPORT_STATE",
+                &sid,
+                protocol::frame(&[("state", "up".into())]),
+                "incap-dc-up",
+            ),
+        );
         let rej = next_json(&mut r3);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
         assert_eq!(inner.session(&sid).unwrap().data_plane, "server-ws");
     }
-
 
     #[tokio::test]
     async fn replacement_receives_manifest_before_first_paired_state() {
@@ -7074,23 +7719,56 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, old_mid) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         commit_test_work(&mut inner, &reg, &l1, &sid, "late-open");
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "late-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(old_mid))]),
+                "late-kick",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let code = inner.session(&sid).unwrap().invitation.code.clone();
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);
-        inner.dispatch(&reg, &l3, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "late-join"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "late-join",
+            ),
+        );
         let join = next_json(&mut r3);
         let mid = join["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "late-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid))]),
+                "late-approve",
+            ),
+        );
 
         let mut sequence = Vec::new();
         while let Ok(item) = r3.try_recv() {
@@ -7103,9 +7781,18 @@ mod tests {
                 OutItem::Close(_, _) => sequence.push("CLOSE".to_string()),
             }
         }
-        let bulk_at = sequence.iter().position(|x| x == "BULK").expect("replacement manifest bulk marker");
-        let state_at = sequence.iter().position(|x| x == "STATE").expect("first paired STATE");
-        assert!(bulk_at < state_at, "manifest must precede paired STATE: {sequence:?}");
+        let bulk_at = sequence
+            .iter()
+            .position(|x| x == "BULK")
+            .expect("replacement manifest bulk marker");
+        let state_at = sequence
+            .iter()
+            .position(|x| x == "STATE")
+            .expect("first paired STATE");
+        assert!(
+            bulk_at < state_at,
+            "manifest must precede paired STATE: {sequence:?}"
+        );
         let bulk = inner.links.get(&l3).unwrap().bulk.lock().unwrap();
         let first: Value = serde_json::from_str(bulk.q.front().unwrap()).unwrap();
         assert_eq!(first["type"], "MANIFEST");
@@ -7122,13 +7809,32 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, old_mid) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE], &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE],
+            &[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        { let s = inner.session_mut(&sid).unwrap(); s.browse_open = true; s.browse_generation = 1; }
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(old_mid))]), "ui-kick"));
+        {
+            let s = inner.session_mut(&sid).unwrap();
+            s.browse_open = true;
+            s.browse_generation = 1;
+        }
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(old_mid))]),
+                "ui-kick",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         assert_eq!(inner.session(&sid).unwrap().browse_generation, 2);
@@ -7139,35 +7845,67 @@ mod tests {
         let _ = next_json(&mut r3);
         let join_payload = protocol::frame(&[
             ("code", Value::String(code)),
-            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE])["features"].clone()),
+            (
+                "features",
+                feature_payload(&[CAP_PAIR_LIFECYCLE, CAP_MEMBER_DRIVE])["features"].clone(),
+            ),
         ]);
         inner.dispatch(&reg, &l3, &req_named("JOIN", "", join_payload, "ui-rejoin"));
         let join = next_json(&mut r3);
         let mid = join["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid))]), "ui-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid))]),
+                "ui-approve",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r3);
 
         // A frame honestly tagged with the pre-removal generation is dropped
         // instead of crossing into the replacement episode.
-        inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
-            ("view", "browse".into()),
-            ("browseGeneration", Value::from(1)),
-            ("top", Value::from(0)),
-            ("viewH", Value::from(600)),
-        ]), "ui-stale"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "UI_SYNC",
+                &sid,
+                protocol::frame(&[
+                    ("view", "browse".into()),
+                    ("browseGeneration", Value::from(1)),
+                    ("top", Value::from(0)),
+                    ("viewH", Value::from(600)),
+                ]),
+                "ui-stale",
+            ),
+        );
         assert!(drain_texts(&mut r3).is_empty());
 
         // The current generation still relays normally.
-        inner.dispatch(&reg, &l1, &req_named("UI_SYNC", &sid, protocol::frame(&[
-            ("view", "browse".into()),
-            ("browseGeneration", Value::from(2)),
-            ("top", Value::from(0)),
-            ("viewH", Value::from(600)),
-        ]), "ui-current"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "UI_SYNC",
+                &sid,
+                protocol::frame(&[
+                    ("view", "browse".into()),
+                    ("browseGeneration", Value::from(2)),
+                    ("top", Value::from(0)),
+                    ("viewH", Value::from(600)),
+                ]),
+                "ui-current",
+            ),
+        );
         let frames = drain_texts(&mut r3);
-        assert!(frames.iter().any(|f| f["type"] == "UI_SYNC" && f["payload"]["browseGeneration"] == 2));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "UI_SYNC" && f["payload"]["browseGeneration"] == 2));
     }
 
     #[tokio::test]
@@ -7180,33 +7918,63 @@ mod tests {
             None,
         );
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "fm-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "fm-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
-        let (l2, mut r2, _c2) = mk_link_full(
-            &mut inner,
-            Some(user_json("bob@example.com", "Bob")),
-            None,
-        );
+        let (l2, mut r2, _c2) =
+            mk_link_full(&mut inner, Some(user_json("bob@example.com", "Bob")), None);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "fm-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "fm-join",
+            ),
+        );
         let join = next_json(&mut r2);
         assert_eq!(join["data"]["trust"], TRUST_GUEST);
         let mid = join["data"]["memberId"].as_str().unwrap().to_string();
         let token = join["data"]["resumeToken"].as_str().unwrap().to_string();
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid.clone()))]), "fm-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid.clone()))]),
+                "fm-approve",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         inner.detach_link(&l2);
-        let (l3, mut r3, _c3) = mk_link_full(
-            &mut inner,
-            Some(user_json("bob@example.com", "Bob")),
-            None,
-        );
+        let (l3, mut r3, _c3) =
+            mk_link_full(&mut inner, Some(user_json("bob@example.com", "Bob")), None);
         let _ = next_json(&mut r3);
-        resume_leader_once(&mut inner, &reg, &l3, &sid, &mid, &token, &[CAP_PAIR_LIFECYCLE], "fm-resume");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l3,
+            &sid,
+            &mid,
+            &token,
+            &[CAP_PAIR_LIFECYCLE],
+            "fm-resume",
+        );
         assert_eq!(next_json(&mut r3)["type"], "ACK");
     }
 
@@ -7216,19 +7984,46 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "gb-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "gb-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let grant = ack["data"]["guestToken"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
         let (l2, mut r2, _c2) = mk_link_full(&mut inner, None, Some(grant.clone()));
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("guestToken", Value::String(grant.clone()))]), "gb-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("guestToken", Value::String(grant.clone()))]),
+                "gb-join",
+            ),
+        );
         let join = next_json(&mut r2);
         assert_eq!(join["data"]["trust"], TRUST_GUEST);
         let mid = join["data"]["memberId"].as_str().unwrap().to_string();
         let resume = join["data"]["resumeToken"].as_str().unwrap().to_string();
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(mid.clone()))]), "gb-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid.clone()))]),
+                "gb-approve",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         inner.detach_link(&l2);
@@ -7236,7 +8031,16 @@ mod tests {
         // Same still-live bearer can resume the guest member.
         let (l3, mut r3, _c3) = mk_link_full(&mut inner, None, Some(grant.clone()));
         let _ = next_json(&mut r3);
-        resume_leader_once(&mut inner, &reg, &l3, &sid, &mid, &resume, &[], "gb-resume-same");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l3,
+            &sid,
+            &mid,
+            &resume,
+            &[],
+            "gb-resume-same",
+        );
         assert_eq!(next_json(&mut r3)["type"], "ACK");
         inner.detach_link(&l3);
 
@@ -7244,12 +8048,28 @@ mod tests {
         // impersonate the admission credential.
         let (lx, mut rx) = mk_link(&mut inner);
         let _ = next_json(&mut rx);
-        inner.dispatch(&reg, &lx, &req_named("CREATE", "", protocol::frame(&[]), "other-create"));
+        inner.dispatch(
+            &reg,
+            &lx,
+            &req_named("CREATE", "", protocol::frame(&[]), "other-create"),
+        );
         let other_ack = next_json(&mut rx);
-        let other_grant = other_ack["data"]["guestToken"].as_str().unwrap().to_string();
+        let other_grant = other_ack["data"]["guestToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let (l4, mut r4, _c4) = mk_link_full(&mut inner, None, Some(other_grant));
         let _ = next_json(&mut r4);
-        resume_leader_once(&mut inner, &reg, &l4, &sid, &mid, &resume, &[], "gb-resume-foreign");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l4,
+            &sid,
+            &mid,
+            &resume,
+            &[],
+            "gb-resume-foreign",
+        );
         let rej = next_json(&mut r4);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_TRUST_MISMATCH);
@@ -7259,7 +8079,16 @@ mod tests {
         inner.guest.revoke_token(&grant);
         let (l5, mut r5, _c5) = mk_link_full(&mut inner, None, Some(grant));
         let _ = next_json(&mut r5);
-        resume_leader_once(&mut inner, &reg, &l5, &sid, &mid, &resume, &[], "gb-resume-stale");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l5,
+            &sid,
+            &mid,
+            &resume,
+            &[],
+            "gb-resume-stale",
+        );
         let rej = next_json(&mut r5);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_TRUST_MISMATCH);
@@ -7278,22 +8107,29 @@ mod tests {
         inner.dispatch(
             &reg,
             &l1,
-            &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "match-create"),
+            &req_named(
+                "MATCH",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "match-create",
+            ),
         );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
 
-        let (l2, mut r2, _c2) = mk_link_full(
-            &mut inner,
-            Some(user_json("bob@example.com", "Bob")),
-            None,
-        );
+        let (l2, mut r2, _c2) =
+            mk_link_full(&mut inner, Some(user_json("bob@example.com", "Bob")), None);
         let _ = next_json(&mut r2);
         inner.dispatch(
             &reg,
             &l2,
-            &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "match-foreign"),
+            &req_named(
+                "MATCH",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "match-foreign",
+            ),
         );
         let foreign_ack = next_json(&mut r2);
         assert_eq!(foreign_ack["data"]["role"], "leader");
@@ -7309,14 +8145,18 @@ mod tests {
         inner.dispatch(
             &reg,
             &l3,
-            &req_named("MATCH", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "match-same"),
+            &req_named(
+                "MATCH",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "match-same",
+            ),
         );
         let same_ack = next_json(&mut r3);
         assert_eq!(same_ack["data"]["role"], "follower");
         assert_eq!(same_ack["data"]["sessionId"], sid);
         assert!(inner.session(&sid).unwrap().pending.is_some());
     }
-
 
     #[tokio::test]
     async fn lifecycle_follower_leave_rotates_and_leader_leave_still_ends() {
@@ -7327,23 +8167,41 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, _mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("LEAVE", &sid, protocol::frame(&[]), "life-leave"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named("LEAVE", &sid, protocol::frame(&[]), "life-leave"),
+        );
         let end = next_json(&mut r2);
         assert_eq!(end["type"], "END");
         assert_eq!(end["reason"], END_LEFT);
         assert_eq!(end["scope"], "member");
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "MEMBER_EPOCH" && f["memberEpoch"] == 1));
-        assert!(frames.iter().any(|f| f["type"] == "INVITE" && f["invite"]["state"] == "open"));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "MEMBER_EPOCH" && f["memberEpoch"] == 1));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "INVITE" && f["invite"]["state"] == "open"));
         assert_eq!(inner.session(&sid).unwrap().members.len(), 1);
         assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
 
-        inner.dispatch(&reg, &l1, &req_named("LEAVE", &sid, protocol::frame(&[]), "leader-leave"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("LEAVE", &sid, protocol::frame(&[]), "leader-leave"),
+        );
         let end = next_json(&mut r1);
         assert_eq!(end["type"], "END");
         assert_eq!(end["reason"], END_LEFT);
@@ -7356,20 +8214,42 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "pd-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "pd-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         drain_texts(&mut r1);
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "pd-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "pd-join",
+            ),
+        );
         let _ = next_json(&mut r2);
         drain_texts(&mut r1);
         inner.detach_link(&l2);
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "JOIN_CANCEL" && f["reason"] == END_LEFT));
-        assert!(frames.iter().any(|f| f["type"] == "INVITE" && f["invite"]["inviteEpoch"] == 2));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "JOIN_CANCEL" && f["reason"] == END_LEFT));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "INVITE" && f["invite"]["inviteEpoch"] == 2));
         let s = inner.session(&sid).unwrap();
         assert!(s.pending.is_none());
         assert_eq!(s.invitation.state, "open");
@@ -7385,26 +8265,46 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let page = protocol::frame(&[("folder", "work".into()), ("name", "p001.png".into())]);
         let open = protocol::frame(&[("folder", "work".into()), ("page", page)]);
-        inner.dispatch(&reg, &l1, &req_named("OPEN_WORK", &sid, open, "cancel-open"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("OPEN_WORK", &sid, open, "cancel-open"),
+        );
         let job = inner.session(&sid).unwrap().pending_load.clone().unwrap();
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "cancel-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid2))]),
+                "cancel-kick",
+            ),
+        );
         assert!(inner.session(&sid).unwrap().pending_load.is_none());
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "ERROR" && f["code"] == "load_cancelled" && f["requestId"] == "cancel-open"));
+        assert!(frames.iter().any(|f| f["type"] == "ERROR"
+            && f["code"] == "load_cancelled"
+            && f["requestId"] == "cancel-open"));
         inner.finish_load(&sid, &job, Ok(test_manifest()));
         assert_eq!(inner.session(&sid).unwrap().work_epoch, 0);
         assert!(inner.session(&sid).unwrap().manifest.is_none());
     }
-
 
     #[tokio::test]
     async fn ready_survives_inviting_gap_and_repairs_on_repair() {
@@ -7415,8 +8315,14 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
@@ -7427,7 +8333,16 @@ mod tests {
         inner.finish_load(&sid, &job, Ok(test_manifest()));
         drain_texts(&mut r1);
         drain_texts(&mut r2);
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "ready-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid2))]),
+                "ready-kick",
+            ),
+        );
         drain_texts(&mut r1);
         drain_texts(&mut r2);
         let (revision, relay) = {
@@ -7443,7 +8358,12 @@ mod tests {
         ready.insert("baseRevision".into(), Value::from(revision));
         inner.dispatch(&reg, &l1, &ready);
         let frames = drain_texts(&mut r1);
-        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["request"] == "READY"), "READY must be accepted while inviting: {frames:?}");
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "ACK" && f["request"] == "READY"),
+            "READY must be accepted while inviting: {frames:?}"
+        );
         let leader_mid = inner.session(&sid).unwrap().leader().unwrap().id.clone();
         assert!(inner.session(&sid).unwrap().ready.contains(&leader_mid));
     }
@@ -7454,7 +8374,16 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "rs-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "rs-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let leader_id = ack["data"]["memberId"].as_str().unwrap().to_string();
@@ -7473,7 +8402,10 @@ mod tests {
                 protocol::frame(&[
                     ("memberId", Value::String(leader_id.clone())),
                     ("resumeToken", Value::String(token.clone())),
-                    ("features", Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())])),
+                    (
+                        "features",
+                        Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())]),
+                    ),
                 ]),
                 "rs-resume-open",
             ),
@@ -7487,7 +8419,16 @@ mod tests {
 
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(invite_code))]), "rs-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(invite_code))]),
+                "rs-join",
+            ),
+        );
         let join_ack = next_json(&mut r2);
         let candidate = join_ack["data"]["memberId"].as_str().unwrap().to_string();
         drain_texts(&mut r3);
@@ -7503,14 +8444,22 @@ mod tests {
                 protocol::frame(&[
                     ("memberId", Value::String(leader_id)),
                     ("resumeToken", Value::String(token)),
-                    ("features", Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())])),
+                    (
+                        "features",
+                        Value::Array(vec![Value::String(CAP_PAIR_LIFECYCLE.into())]),
+                    ),
                 ]),
                 "rs-resume-pending",
             ),
         );
         let frames = drain_texts(&mut r4);
-        assert!(frames.iter().any(|f| f["type"] == "ACK" && f["data"]["invite"]["state"] == "pending" && f["data"]["invite"]["code"].is_null()));
-        let jr = frames.iter().find(|f| f["type"] == "JOIN_REQUEST").expect("pending JOIN_REQUEST is re-emitted");
+        assert!(frames.iter().any(|f| f["type"] == "ACK"
+            && f["data"]["invite"]["state"] == "pending"
+            && f["data"]["invite"]["code"].is_null()));
+        let jr = frames
+            .iter()
+            .find(|f| f["type"] == "JOIN_REQUEST")
+            .expect("pending JOIN_REQUEST is re-emitted");
         assert_eq!(jr["memberId"], candidate);
     }
 
@@ -7522,19 +8471,23 @@ mod tests {
         let _ = next_json(&mut r1);
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        let (sid, mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[], &[],
-        );
+        let (sid, mid2) = paired_session(&mut inner, &reg, &l1, &mut r1, &l2, &mut r2, &[], &[]);
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2))]), "legacy-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid2))]),
+                "legacy-kick",
+            ),
+        );
         let rej = next_json(&mut r1);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
         assert_eq!(inner.session(&sid).unwrap().members.len(), 2);
     }
-
-
 
     fn resume_leader_once(
         inner: &mut Inner,
@@ -7555,7 +8508,15 @@ mod tests {
                 protocol::frame(&[
                     ("memberId", Value::String(member_id.into())),
                     ("resumeToken", Value::String(token.into())),
-                    ("features", Value::Array(features.iter().map(|f| Value::String((*f).into())).collect())),
+                    (
+                        "features",
+                        Value::Array(
+                            features
+                                .iter()
+                                .map(|f| Value::String((*f).into()))
+                                .collect(),
+                        ),
+                    ),
                 ]),
                 rid,
             ),
@@ -7568,7 +8529,16 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "repair-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "repair-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let mid = ack["data"]["memberId"].as_str().unwrap().to_string();
@@ -7578,12 +8548,24 @@ mod tests {
         inner.detach_link(&l1);
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        resume_leader_once(&mut inner, &reg, &l2, &sid, &mid, &token, &[CAP_PAIR_LIFECYCLE], "repair-resume");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l2,
+            &sid,
+            &mid,
+            &token,
+            &[CAP_PAIR_LIFECYCLE],
+            "repair-resume",
+        );
         let ack2 = next_json(&mut r2);
         assert_eq!(ack2["type"], "ACK");
         assert_eq!(ack2["data"]["invite"]["state"], "open");
         assert_eq!(ack2["data"]["invite"]["inviteEpoch"], 2);
-        let fresh = ack2["data"]["invite"]["guestToken"].as_str().unwrap().to_string();
+        let fresh = ack2["data"]["invite"]["guestToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_ne!(fresh, old_grant);
         assert!(matches!(inner.guest.status(&fresh), GrantStatus::Valid(_)));
     }
@@ -7595,7 +8577,11 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "legacy-live-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", protocol::frame(&[]), "legacy-live-create"),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let mid = ack["data"]["memberId"].as_str().unwrap().to_string();
@@ -7603,14 +8589,27 @@ mod tests {
         inner.detach_link(&l1);
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        resume_leader_once(&mut inner, &reg, &l2, &sid, &mid, &token, &[], "legacy-live-resume");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l2,
+            &sid,
+            &mid,
+            &token,
+            &[],
+            "legacy-live-resume",
+        );
         assert_eq!(next_json(&mut r2)["type"], "ACK");
         assert!(inner.session(&sid).is_some());
 
         // Lost generation-1 grant: legacy cannot repair and fails closed.
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);
-        inner.dispatch(&reg, &l3, &req_named("CREATE", "", protocol::frame(&[]), "legacy-lost-create"));
+        inner.dispatch(
+            &reg,
+            &l3,
+            &req_named("CREATE", "", protocol::frame(&[]), "legacy-lost-create"),
+        );
         let ack = next_json(&mut r3);
         let sid2 = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let mid2 = ack["data"]["memberId"].as_str().unwrap().to_string();
@@ -7620,7 +8619,16 @@ mod tests {
         inner.detach_link(&l3);
         let (l4, mut r4) = mk_link(&mut inner);
         let _ = next_json(&mut r4);
-        resume_leader_once(&mut inner, &reg, &l4, &sid2, &mid2, &token2, &[], "legacy-lost-resume");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l4,
+            &sid2,
+            &mid2,
+            &token2,
+            &[],
+            "legacy-lost-resume",
+        );
         let rej = next_json(&mut r4);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
@@ -7633,7 +8641,16 @@ mod tests {
         let mut inner = reg.inner.lock().await;
         let (l1, mut r1) = mk_link(&mut inner);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", feature_payload(&[CAP_PAIR_LIFECYCLE]), "dep-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "CREATE",
+                "",
+                feature_payload(&[CAP_PAIR_LIFECYCLE]),
+                "dep-create",
+            ),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let leader = ack["data"]["memberId"].as_str().unwrap().to_string();
@@ -7641,15 +8658,42 @@ mod tests {
         let code = ack["data"]["code"].as_str().unwrap().to_string();
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
-        inner.dispatch(&reg, &l2, &req_named("JOIN", "", protocol::frame(&[("code", Value::String(code))]), "dep-join"));
+        inner.dispatch(
+            &reg,
+            &l2,
+            &req_named(
+                "JOIN",
+                "",
+                protocol::frame(&[("code", Value::String(code))]),
+                "dep-join",
+            ),
+        );
         let join_ack = next_json(&mut r2);
         let candidate = join_ack["data"]["memberId"].as_str().unwrap().to_string();
-        inner.dispatch(&reg, &l1, &req_named("REJECT", &sid, protocol::frame(&[("memberId", Value::String(candidate))]), "dep-reject"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "REJECT",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(candidate))]),
+                "dep-reject",
+            ),
+        );
         assert_eq!(inner.session(&sid).unwrap().invitation.generation, 2);
         inner.detach_link(&l1);
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);
-        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader, &token, &[], "dep-resume");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l3,
+            &sid,
+            &leader,
+            &token,
+            &[],
+            "dep-resume",
+        );
         let rej = next_json(&mut r3);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
@@ -7665,32 +8709,75 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, follower) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         let (leader, token) = {
             let s = inner.session(&sid).unwrap();
             let m = s.leader().unwrap();
             (m.id.clone(), m.resume_token.clone())
         };
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(follower))]), "strict-cap-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(follower))]),
+                "strict-cap-kick",
+            ),
+        );
         assert_eq!(inner.session(&sid).unwrap().member_epoch, 1);
         let fresh_code = inner.session(&sid).unwrap().invitation.code.clone();
         let (l4, mut r4) = mk_link(&mut inner);
         let _ = next_json(&mut r4);
         let join_payload = protocol::frame(&[
             ("code", Value::String(fresh_code)),
-            ("features", feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone()),
+            (
+                "features",
+                feature_payload(&[CAP_PAIR_LIFECYCLE])["features"].clone(),
+            ),
         ]);
-        inner.dispatch(&reg, &l4, &req_named("JOIN", "", join_payload, "strict-cap-rejoin"));
-        let replacement = next_json(&mut r4)["data"]["memberId"].as_str().unwrap().to_string();
+        inner.dispatch(
+            &reg,
+            &l4,
+            &req_named("JOIN", "", join_payload, "strict-cap-rejoin"),
+        );
+        let replacement = next_json(&mut r4)["data"]["memberId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         drain_texts(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("APPROVE", &sid, protocol::frame(&[("memberId", Value::String(replacement))]), "strict-cap-approve"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "APPROVE",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(replacement))]),
+                "strict-cap-approve",
+            ),
+        );
         assert!(inner.session(&sid).unwrap().paired());
         inner.detach_link(&l1);
         let (l3, mut r3) = mk_link(&mut inner);
         let _ = next_json(&mut r3);
-        resume_leader_once(&mut inner, &reg, &l3, &sid, &leader, &token, &[], "strict-cap-resume");
+        resume_leader_once(
+            &mut inner,
+            &reg,
+            &l3,
+            &sid,
+            &leader,
+            &token,
+            &[],
+            "strict-cap-resume",
+        );
         let rej = next_json(&mut r3);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_UNSUPPORTED);
@@ -7706,18 +8793,36 @@ mod tests {
         let (l2, mut r2) = mk_link(&mut inner);
         let _ = next_json(&mut r2);
         let (sid, mid2) = paired_session(
-            &mut inner, &reg, &l1, &mut r1, &l2, &mut r2,
-            &[CAP_PAIR_LIFECYCLE], &[CAP_PAIR_LIFECYCLE],
+            &mut inner,
+            &reg,
+            &l1,
+            &mut r1,
+            &l2,
+            &mut r2,
+            &[CAP_PAIR_LIFECYCLE],
+            &[CAP_PAIR_LIFECYCLE],
         );
         {
             let s = inner.session_mut(&sid).unwrap();
-            s.dedup.insert(format!("{}:collision", mid2), sequenced_ack("READY", "collision", &sid));
+            s.dedup.insert(
+                format!("{}:collision", mid2),
+                sequenced_ack("READY", "collision", &sid),
+            );
             s.dedup_order.push_back(format!("{}:collision", mid2));
             s.dedup_seen.insert(format!("{}:collision", mid2));
             s.dedup_seen_order.push_back(format!("{}:collision", mid2));
             s.dedup_load_seen.insert(format!("{}:load-collision", mid2));
         }
-        inner.dispatch(&reg, &l1, &req_named("KICK", &sid, protocol::frame(&[("memberId", Value::String(mid2.clone()))]), "dedup-kick"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named(
+                "KICK",
+                &sid,
+                protocol::frame(&[("memberId", Value::String(mid2.clone()))]),
+                "dedup-kick",
+            ),
+        );
         let s = inner.session(&sid).unwrap();
         assert!(!s.dedup.keys().any(|k| k.starts_with(&format!("{}:", mid2))));
         assert!(!dedup_has_tombstone(s, &format!("{}:collision", mid2)));
@@ -7743,17 +8848,23 @@ mod tests {
         let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
         let _ = next_json(&mut r1);
         inner.links.get_mut(&l1).unwrap().test_mode_auth = true;
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "dev-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", protocol::frame(&[]), "dev-create"),
+        );
         let ack = next_json(&mut r1);
         assert_eq!(ack["type"], "ACK");
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         let grant = ack["data"]["guestToken"].as_str().unwrap().to_string();
         assert!(!inner.session(&sid).unwrap().initiator_directory_member);
         inner.tick();
-        assert!(inner.session(&sid).is_some(), "unknown dev/test identity must not look like a removed member");
+        assert!(
+            inner.session(&sid).is_some(),
+            "unknown dev/test identity must not look like a removed member"
+        );
         assert!(matches!(inner.guest.status(&grant), GrantStatus::Valid(_)));
     }
-
 
     #[tokio::test]
     async fn removed_member_cannot_create_fresh_session_from_live_link() {
@@ -7770,7 +8881,11 @@ mod tests {
         ]);
         let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "removed-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", protocol::frame(&[]), "removed-create"),
+        );
         let rej = next_json(&mut r1);
         assert_eq!(rej["type"], "REJECT");
         assert_eq!(rej["reason"], REASON_FORBIDDEN);
@@ -7795,7 +8910,11 @@ mod tests {
         ]);
         let (l1, mut r1, _c1) = mk_link_full(&mut inner, Some(user), None);
         let _ = next_json(&mut r1);
-        inner.dispatch(&reg, &l1, &req_named("CREATE", "", protocol::frame(&[]), "tracked-create"));
+        inner.dispatch(
+            &reg,
+            &l1,
+            &req_named("CREATE", "", protocol::frame(&[]), "tracked-create"),
+        );
         let ack = next_json(&mut r1);
         let sid = ack["data"]["sessionId"].as_str().unwrap().to_string();
         assert!(inner.session(&sid).unwrap().initiator_directory_member);

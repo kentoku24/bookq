@@ -166,7 +166,10 @@ fn search_index(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(bookq_core::natural_cmp(&a.1, &b.1))
     });
-    candidates.iter().map(|(_, c)| tree::comic_to_json(c)).collect()
+    candidates
+        .iter()
+        .map(|(_, c)| tree::comic_to_json(c))
+        .collect()
 }
 
 // ── facets (_build_facets / _facets_for) ──────────────────────────────────────
@@ -229,7 +232,12 @@ async fn index_and_hidden(
     let data = match ensure_tree_and_index(&st.index, &st.library).await {
         Ensure::Fresh(d) | Ensure::Stale(d) => d,
         Ensure::Building => return Err(building()),
-        Ensure::Failed => return Err(detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed")),
+        Ensure::Failed => {
+            return Err(detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "index build failed",
+            ))
+        }
     };
     let hidden = if include_hidden {
         Vec::new()
@@ -251,11 +259,7 @@ async fn index_and_hidden(
 /// any other value answers FastAPI's 422 locally.
 pub async fn api_search(st: &AppState, q: &HashMap<String, String>) -> Response {
     if q.get("sort").map(|s| s.as_str()).unwrap_or("relevance") != "relevance" {
-        return crate::serve::unprocessable(
-            "sort",
-            "value_error",
-            "invalid sort",
-        );
+        return crate::serve::unprocessable("sort", "value_error", "invalid sort");
     }
     let Some(include_hidden) = bool_param(q, "include_hidden") else {
         return crate::serve::unprocessable(
@@ -326,7 +330,14 @@ mod tests {
     use super::*;
     use crate::folders::test_cache_data;
 
-    fn comic(path: &str, name: &str, tj: &str, te: &str, artists: &[&str], tags: &[&str]) -> ComicRec {
+    fn comic(
+        path: &str,
+        name: &str,
+        tj: &str,
+        te: &str,
+        artists: &[&str],
+        tags: &[&str],
+    ) -> ComicRec {
         (
             path.to_string(),
             name.to_string(),
@@ -361,7 +372,7 @@ mod tests {
         let c = comic("a", "n", "のだめ", "nodame", &["person A"], &["romance"]);
         // title_jp + title_en are concatenated into one haystack
         assert_eq!(relevance("nodame", &c), 10.0);
-        assert_eq!(relevance("person", &c), 8.0);  // artist substring
+        assert_eq!(relevance("person", &c), 8.0); // artist substring
         assert_eq!(relevance("romance", &c), 3.0); // tag substring
     }
 
@@ -406,25 +417,28 @@ mod tests {
     #[test]
     fn filters_artist_substring_case_insensitive() {
         let c = comic("a", "n", "", "", &["CLAMP Artist"], &[]);
-        assert!(matches_filters(&c, &filters(&[("artist", &["clamp"])]) ));
+        assert!(matches_filters(&c, &filters(&[("artist", &["clamp"])])));
         assert!(matches_filters(&c, &filters(&[("artist", &["ARTIST"])])));
-        assert!(!matches_filters(&c, &filters(&[("artist", &["other"])]) ));
+        assert!(!matches_filters(&c, &filters(&[("artist", &["other"])])));
     }
 
     #[test]
     fn filters_or_within_key_and_across_keys() {
         let c = comic("a", "n", "", "", &["A"], &["x", "y"]);
         // OR within tags
-        assert!(matches_filters(&c, &filters(&[("tags", &["x", "z"])]) ));
+        assert!(matches_filters(&c, &filters(&[("tags", &["x", "z"])])));
         // AND across keys: artist A ok but missing tag w → false
-        assert!(!matches_filters(&c, &filters(&[("artist", &["A"]), ("tags", &["w"])]) ));
+        assert!(!matches_filters(
+            &c,
+            &filters(&[("artist", &["A"]), ("tags", &["w"])])
+        ));
         // empty value list → key skipped
-        assert!(matches_filters(&c, &filters(&[("artist", &[] as &[&str])]) ));
+        assert!(matches_filters(&c, &filters(&[("artist", &[] as &[&str])])));
         // unknown key filters everything out
-        assert!(!matches_filters(&c, &filters(&[("genre", &["x"])]) ));
+        assert!(!matches_filters(&c, &filters(&[("genre", &["x"])])));
         // comic with no artists + artist filter → false
         let c2 = comic("a", "n", "", "", &[], &["x"]);
-        assert!(!matches_filters(&c2, &filters(&[("artist", &["A"])]) ));
+        assert!(!matches_filters(&c2, &filters(&[("artist", &["A"])])));
     }
 
     // ── search_index ───────────────────────────────────────────────────
@@ -447,9 +461,9 @@ mod tests {
     #[test]
     fn search_index_ranks_by_score_then_name() {
         let d = data(vec![
-            comic("lib/x", "zzz", "", "needle", &[], &[]),   // title_en hit → 10
+            comic("lib/x", "zzz", "", "needle", &[], &[]), // title_en hit → 10
             comic("lib/y", "yyy", "", "", &["needle"], &[]), // artist hit → 8
-            comic("lib/z", "needle2", "", "", &[], &[]),    // folder_name not scored! title_jp empty
+            comic("lib/z", "needle2", "", "", &[], &[]),   // folder_name not scored! title_jp empty
         ]);
         // "needle" hits title_en of lib/x (10) and artist of lib/y (8);
         // lib/z's folder_name isn't part of relevance haystack → score 0 → excluded
@@ -490,11 +504,21 @@ mod tests {
 
     #[test]
     fn search_index_result_shape_matches_comic_to_json() {
-        let d = data(vec![comic("lib/a", "A", "題", "Title", &["Ar"], &["tg"],)]);
+        let d = data(vec![comic("lib/a", "A", "題", "Title", &["Ar"], &["tg"])]);
         let out = search_index(&d, "", &HashMap::new(), &[]);
         assert_eq!(out.len(), 1);
         let r = &out[0];
-        for k in ["folder_path","folder_name","title_jp","title_en","artist","tags","source","has_metadata","total_pages"] {
+        for k in [
+            "folder_path",
+            "folder_name",
+            "title_jp",
+            "title_en",
+            "artist",
+            "tags",
+            "source",
+            "has_metadata",
+            "total_pages",
+        ] {
             assert!(r.get(k).is_some(), "missing key {k}");
         }
         assert_eq!(r["total_pages"], 10);
@@ -561,10 +585,10 @@ mod tests {
     #[test]
     fn parse_bool_accepts_fastapi_token_sets() {
         let s = |v: &str| Some(v.to_string());
-        for t in ["1","true","t","yes","y","on","TRUE","Yes"] {
+        for t in ["1", "true", "t", "yes", "y", "on", "TRUE", "Yes"] {
             assert_eq!(parse_bool(s(t).as_ref()), Some(true), "{t}");
         }
-        for t in ["0","false","f","no","n","off","FALSE","No"] {
+        for t in ["0", "false", "f", "no", "n", "off", "FALSE", "No"] {
             assert_eq!(parse_bool(s(t).as_ref()), Some(false), "{t}");
         }
         for t in ["", "maybe", "2", "enable"] {
