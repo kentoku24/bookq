@@ -3,6 +3,7 @@ package dev.bookq.reader.ui.pair
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import dev.bookq.core.sync.PairInviteLink
 import dev.bookq.core.sync.PairPhase
 import dev.bookq.core.sync.PairRole
 import dev.bookq.core.sync.PairStore
@@ -61,6 +63,7 @@ fun PairSheet(
     val phase by pair.lastState.collectAsState()
     val error by pair.errorText.collectAsState()
     val plane by pair.effPlane.collectAsState()
+    val guestToken by pair.guestToken.collectAsState()
     val scope = rememberCoroutineScope()
 
     var joinCode by remember { mutableStateOf("") }
@@ -239,7 +242,10 @@ fun PairSheet(
                     val host = wsBaseUrl
                     val c = code
                     if (c != null && host != null) {
-                        QrImage("$host/#/join/$c",
+                        // One QR serves both reader kinds: native/member
+                        // scanners extract the embedded code, while a
+                        // logged-out browser redeems the additive bearer.
+                        QrImage(PairInviteLink.payload(host, c, guestToken),
                             modifier = Modifier.size(168.dp)
                                 .testTag("pairQr"))
                     }
@@ -272,6 +278,14 @@ fun PairSheet(
                             horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("相手")
                             Text(p.name.ifEmpty { p.role.name })
+                        }
+                        trustLabel(p.trust)?.let { trust ->
+                            Row(Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("権限")
+                                Text(trust,
+                                    modifier = Modifier.testTag("pairPeerTrust"))
+                            }
                         }
                         Row(Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween) {
@@ -306,12 +320,25 @@ fun PairSheet(
                             modifier = Modifier.testTag("pairTransport"))
                     }
                     Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = { pair.swapSides() },
                             enabled = s_reading(phase),
                             modifier = Modifier.testTag("pairSwap")) {
                             Text("左右を入れ替える")
+                        }
+                        val kickTarget = pair.peerId
+                        val kickPeer = peer
+                        if (pair.role == PairRole.leader && kickTarget != null &&
+                            kickPeer?.role == PairRole.follower &&
+                            kickPeer.status != "pending") {
+                            OutlinedButton(
+                                onClick = { run { pair.kick(kickTarget) } },
+                                enabled = !busy,
+                                modifier = Modifier.testTag("pairKick")) {
+                                Text(kickPeer.trust?.let { trustLabel(it) }
+                                    ?.let { "$it を切断" } ?: "相手を切断")
+                            }
                         }
                         OutlinedButton(
                             onClick = { pair.leave(); onDismiss() },
@@ -334,6 +361,12 @@ fun PairSheet(
     }
 }
 
+private fun trustLabel(trust: String?): String? = when (trust) {
+    "member" -> "メンバー"
+    "guest" -> "ゲスト"
+    else -> null
+}
+
 private fun s_reading(s: dev.bookq.core.sync.PairSnapshot?): Boolean =
     s?.phase == PairPhase.reading
 
@@ -344,6 +377,7 @@ fun endReasonText(r: String): String = when (r) {
     "resume_expired" -> "再接続の期限が切れました"
     "session_lost" -> "セッションが失われました"
     "resume_in_use" -> "別の端末が参加中です"
+    "kicked" -> "ペアから削除されました"
     "incompatible" -> "プロトコルバージョンが非対応です"
     else -> "終了: $r"
 }
