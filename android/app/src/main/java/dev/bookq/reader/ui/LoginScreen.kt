@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.browser.auth.AuthTabIntent
+import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -48,6 +49,17 @@ import kotlinx.coroutines.launch
  * external-handler redirects enabled, which can only be a best-effort
  * fallback for hosts represented by the manifest.
  */
+private val AUTH_TAB_BROWSER_CANDIDATES = listOf(
+    "com.android.chrome",
+    "com.chrome.beta",
+    "com.chrome.dev",
+    "com.chrome.canary",
+    "com.microsoft.emmx",
+    "com.brave.browser",
+    "org.mozilla.firefox",
+    "com.sec.android.app.sbrowser",
+)
+
 @Composable
 fun LoginScreen(graph: AppGraph) {
     val scope = rememberCoroutineScope()
@@ -115,29 +127,46 @@ fun LoginScreen(graph: AppGraph) {
                 return@launch
             }
             val uri = Uri.parse(pending.authorizeUrl)
+            // Never leave this as an implicit VIEW: an installed WebAPK for
+            // the same HTTPS domain can win resolution (CP08-J1 had one for
+            // bookq itself), bypassing the browser's Auth Tab machinery.
+            // Pick a real Custom Tabs browser explicitly. Auth Tab is
+            // currently Chrome-only, so probe capability first and only use
+            // the Custom Tab fallback when the selected browser lacks it.
+            val authTabPackage = AUTH_TAB_BROWSER_CANDIDATES.firstOrNull { pkg ->
+                CustomTabsClient.isAuthTabSupported(act, pkg)
+            }
+            val customTabsPackage = authTabPackage
+                ?: CustomTabsClient.getPackageName(act, AUTH_TAB_BROWSER_CANDIDATES, true)
+            if (customTabsPackage == null) {
+                busy = false
+                snackbar.showSnackbar(noBrowserMsg)
+                return@launch
+            }
             try {
-                AuthTabIntent.Builder().build()
-                    .launch(
+                if (authTabPackage != null) {
+                    val authTab = AuthTabIntent.Builder().build()
+                    authTab.intent.setPackage(authTabPackage)
+                    authTab.launch(
                         launcher,
                         uri,
                         pending.redirectHost,
                         pending.redirectPath,
                     )
-            } catch (e: Exception) {
-                // No auth-tab-capable handler — best-effort plain Custom
-                // Tab. External-handler redirects let a verified App Link
-                // leave the tab on browsers that honor that contract; it is
-                // not a substitute for Auth Tab on arbitrary self-hosted
-                // hosts. This also throws when no browser exists at all.
-                try {
-                    CustomTabsIntent.Builder()
+                } else {
+                    // External-handler redirects let a verified App Link
+                    // leave the tab on browsers that honor that contract;
+                    // it is best-effort because arbitrary self-hosted hosts
+                    // cannot be represented in the release manifest.
+                    val customTab = CustomTabsIntent.Builder()
                         .setSendToExternalDefaultHandlerEnabled(true)
                         .build()
-                        .launchUrl(act, uri)
-                } catch (e2: Exception) {
-                    busy = false
-                    snackbar.showSnackbar(noBrowserMsg)
+                    customTab.intent.setPackage(customTabsPackage)
+                    customTab.launchUrl(act, uri)
                 }
+            } catch (e: Exception) {
+                busy = false
+                snackbar.showSnackbar(noBrowserMsg)
             }
         }
     }

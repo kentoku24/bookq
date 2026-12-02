@@ -10,6 +10,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
+    <!-- Android 11+ package visibility for CustomTabsClient browser/capability
+         discovery. Without this the Auth Tab support probe cannot see the
+         browser service even when Chrome is installed. -->
+    <queries>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+    </queries>
+
     <!-- Tokens live in Context.noBackupFilesDir (KeystoreTokenStore /
          FilePendingLoginStore) — that dir is excluded from cloud backup AND
          device-to-device transfer by the platform. -->
