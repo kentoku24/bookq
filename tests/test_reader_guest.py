@@ -639,18 +639,15 @@ def test_guest_qr_url_pairs_and_turns(browser, guest_server):
         ctx_l.close()
 
 
-def test_guest_invite_button_qr_pairs(browser, guest_server):
-    """The REAL invite path: member taps 🔗 → 「ゲストを招待」 — explicit
-    CREATE makes this device the inviting leader, then the QR's encoded
-    composite URL is what an unlogged-in device opens to pair."""
+def test_guest_chain_tap_qr_pairs(browser, guest_server):
+    """The REAL invite path (#676): member taps 🔗 — direct MATCH makes this
+    device the inviting leader when nobody waits, and the always-composite QR
+    is what an unlogged-in device opens to pair."""
     timeout = 20000
     ctx_l, pl = _authed_page(browser, guest_server, ALICE)
     ctx_g = None
     try:
         pl.click("#pair-btn")
-        pl.wait_for_selector("#pair-guest-invite", state="visible",
-                             timeout=timeout)
-        pl.click("#pair-guest-invite")
         pl.wait_for_function(
             "() => { var q = document.getElementById('pair-qr');"
             " return q && !q.hidden && !!q.dataset.qrUrl; }",
@@ -658,11 +655,10 @@ def test_guest_invite_button_qr_pairs(browser, guest_server):
         url = pl.evaluate(
             "() => document.getElementById('pair-qr').dataset.qrUrl")
         assert "/#/join/" in url and "?gt=" in url, url
-        # CREATE-origin sessions are never MATCH candidates, so the leader
-        # note must point at code/QR — not an auto-connect that can't fire
+        # MATCH-origin sessions are discoverable by another member's chain
+        # tap, while the same composite QR remains the guest invite.
         note = pl.text_content("#pair-leader-note")
-        assert "コードまたはQR" in note, note
-        assert "接続ボタン" not in note, note
+        assert "接続ボタン" in note, note
         # guest device: fresh context, NO cookies — opens the QR URL
         ctx_g = browser.new_context(
             viewport={"width": 900, "height": 600}, has_touch=True)
@@ -681,6 +677,44 @@ def test_guest_invite_button_qr_pairs(browser, guest_server):
     finally:
         if ctx_g is not None:
             ctx_g.close()
+        ctx_l.close()
+
+
+def test_member_composite_qr_dead_grant_falls_back_to_code(browser, guest_server):
+    """#676 acceptance: a logged-in member opening the composite QR can still
+    join by its embedded 6-digit code when the grant half is dead. The test
+    corrupts only the token; success therefore proves the code fallback ran."""
+    timeout = 20000
+    ctx_l, pl = _authed_page(browser, guest_server, ALICE)
+    ctx_m = None
+    try:
+        pl.click("#pair-btn")   # direct MATCH → waiting leader + composite QR
+        pl.wait_for_function(
+            "() => { var s = window.PairController.state;"
+            " return s.role === 'leader' && s.code && s.guestToken; }",
+            timeout=timeout)
+        code = pl.evaluate("() => window.PairController.state.code")
+        bad = "A" * 32
+        ctx_m, pm = _authed_page(browser, guest_server, ALICE)
+        pm.goto(f"{guest_server}/#/join/{code}?gt={bad}")
+        try:
+            for p in (pl, pm):
+                p.wait_for_function(
+                    "() => window.PairController.state.status === 'connected'"
+                    " || window.PairController.state.status === 'loading'",
+                    timeout=timeout)
+        except Exception as e:
+            states = [p.evaluate(
+                "() => ({url:location.href, state:window.PairController && window.PairController.state,"
+                " guest:window.__BOOKQ_GUEST__})") for p in (pl, pm)]
+            raise AssertionError(f"pair did not connect: {states}") from e
+        assert pl.evaluate(
+            "() => window.PairController.state.role") == "leader"
+        assert pm.evaluate(
+            "() => window.PairController.state.role") == "follower"
+    finally:
+        if ctx_m is not None:
+            ctx_m.close()
         ctx_l.close()
 
 

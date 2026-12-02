@@ -1,8 +1,8 @@
 //! `/api/folders` — index cache machinery + response shaping (R1b).
 //!
 //! Ports `app/routes.py`'s `_ensure_tree_and_index`/`_folders_response`
-//! contract exactly: TTL cache (300s) with stale-serve + single-flight
-//! signature-gated background refresh, cold-miss single-flight build with
+//! contract: a cold-miss single-flight build, stale-serve while a snapshot
+//! is verified once at startup, generation/`since` handling,
 //! an 0.8s await budget (202 + Retry-After), generation/`since` handling,
 //! sha1-ETag body cache, and the live-FS shallow fallback for `depth`
 //! requests while the cache is cold.
@@ -24,9 +24,8 @@ use sha1::{Digest, Sha1};
 use tokio::sync::{Mutex, Notify};
 
 use crate::tree;
-use bookq_core::ComicRec;
+use bookq_core::{ComicRec, FsDir};
 
-const INDEX_CACHE_TTL_SECS: f64 = 300.0;
 const INDEX_BUILD_AWAIT_SECS: f64 = 0.8;
 const FOLDERS_CACHE_CONTROL: &str = "private, max-age=60";
 /// #322: `folders_body_cache` byte budget per generation. A full-tree body
@@ -40,6 +39,9 @@ pub struct IndexState {
     cache: Mutex<Option<Arc<CacheData>>>,
     /// Single-flight cold build: `Some` while a build task is in flight.
     building: Mutex<Option<Arc<Notify>>>,
+    /// Serializes cache swaps produced by full or scoped rebuilds. Tree
+    /// reads only clone the current `Arc` and do not contend on this lock.
+    updating: Mutex<()>,
     /// Single-flight background refresh (`index_refresh_task`).
     refreshing: Mutex<bool>,
     /// A schedule request that arrived mid-refresh — the running task
@@ -48,6 +50,9 @@ pub struct IndexState {
 }
 
 pub struct CacheData {
+    /// Physical classified directory skeleton behind `tree`. Kept so a
+    /// scoped refresh can patch one subtree and reuse unchanged siblings.
+    pub fs: FsDir,
     /// #322: typed node tree (was `Vec<Value>` — a DOM that cost ~200-300B
     /// per leaf and was deep-cloned per serialization).
     pub tree: Vec<tree::Node>,
@@ -92,7 +97,10 @@ impl CacheData {
         self.timestamp_micros.store(0, Ordering::Relaxed);
     }
     fn fresh(&self) -> bool {
-        now_secs() - self.timestamp() <= INDEX_CACHE_TTL_SECS
+        // Once built, the index is event/manual-refresh driven rather than
+        // periodically re-crawled. A zero stamp is reserved for the startup
+        // snapshot verification and explicit write invalidation paths.
+        self.timestamp() != 0.0
     }
 }
 
@@ -108,6 +116,7 @@ impl IndexState {
         Self {
             cache: Mutex::new(None),
             building: Mutex::new(None),
+            updating: Mutex::new(()),
             refreshing: Mutex::new(false),
             refresh_pending: AtomicBool::new(false),
         }
@@ -197,7 +206,9 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
             }
         }
     }
-    // Full rebuild outside the lock; swap under it.
+    // Full rebuild outside the cache lock, but serialized against other
+    // full/scoped swaps so an older scan cannot overwrite a newer patch.
+    let _write = st.updating.lock().await;
     let built = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
         move || build_cache(&d)
@@ -212,9 +223,12 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
             return; // turned fresh during the scan
         }
         let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(1);
-        let prev_sig = c.as_ref().and_then(|d| d.signature.clone());
-        // Verified change → prev+1; unverifiable gate keeps the generation.
-        let changed = sig.is_some() && prev_sig.is_some() && sig.as_deref() != prev_sig.as_deref();
+        // The signature is only a cheap change detector. Generation follows
+        // the semantic tree so signature-less scoped snapshots and metadata /
+        // archive-content changes stay honest after a full rebuild too.
+        let changed = c.as_ref().is_some_and(|old| {
+            !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets)
+        });
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
         data.signature = sig;
         snapshot_save(&data);
@@ -238,7 +252,7 @@ fn snapshot_path() -> PathBuf {
 // library-boundary check. The FS signature hashes names+stat only, so a
 // v1 snapshot would keep serving the old (listable-but-unservable)
 // classification until the library itself changed.
-const SNAPSHOT_VERSION: i64 = 2;
+const SNAPSHOT_VERSION: i64 = 3;
 
 fn snapshot_save(c: &CacheData) {
     // #322: borrowed serialization — `json!` here used to deep-clone the
@@ -249,7 +263,7 @@ fn snapshot_save(c: &CacheData) {
     impl Serialize for Snap<'_> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeMap;
-            let mut m = s.serialize_map(Some(5))?;
+            let mut m = s.serialize_map(Some(6))?;
             m.serialize_entry("version", &SNAPSHOT_VERSION)?;
             m.serialize_entry("generation", &self.c.generation)?;
             m.serialize_entry("signature", &self.c.signature)?;
@@ -263,6 +277,7 @@ fn snapshot_save(c: &CacheData) {
                 },
             )?;
             m.serialize_entry("comics", &self.c.comics)?;
+            m.serialize_entry("fs", &self.c.fs)?;
             m.end()
         }
     }
@@ -284,6 +299,7 @@ fn snapshot_load() -> Option<CacheData> {
         signature: Option<String>,
         tree: Vec<tree::NodeDe>,
         comics: Vec<ComicRec>,
+        fs: FsDir,
     }
     let bytes = std::fs::read(snapshot_path()).ok()?;
     // #322: one-shot parse into typed nodes (was envelope-Value + per-field
@@ -300,6 +316,7 @@ fn snapshot_load() -> Option<CacheData> {
         .collect();
     let facets = tree::subtree_facets(&v.comics, &mut interner);
     Some(CacheData {
+        fs: v.fs,
         tree,
         comics: v.comics,
         facets,
@@ -319,50 +336,128 @@ fn snapshot_load() -> Option<CacheData> {
 /// same rule as the background path — verified signature change bumps
 /// `prev+1`, otherwise `prev` — so `since=` tokens stay honest about a
 /// tree that actually changed.
-pub async fn force_rebuild(st: &Arc<IndexState>, library: &Path) -> Option<usize> {
+pub struct RebuildResult {
+    pub folders: usize,
+    pub generation: i64,
+    pub changed: bool,
+}
+
+async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
     let mut data = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
-        move || build_cache(&d)
+        move || build_cache_authoritative(&d)
     })
     .await
     .ok()
     .flatten()?;
     let folders = data.comics.len();
-    {
+    let result = {
         let mut c = st.cache.lock().await;
-        let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(1);
-        let prev_sig = c.as_ref().and_then(|d| d.signature.clone());
-        let changed = prev_sig.is_some() && data.signature.as_deref() != prev_sig.as_deref();
+        let changed = c.as_ref().is_some_and(|old| {
+            !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets)
+        });
+        let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(data.generation);
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
+        let result = RebuildResult {
+            folders,
+            generation: data.generation,
+            changed,
+        };
+        snapshot_save(&data);
         *c = Some(Arc::new(data));
-    }
-    Some(folders)
+        result
+    };
+    Some(result)
 }
 
-/// `_scan_and_rebuild` — full tree + metadata + attaches in one walk.
-fn build_cache(library: &Path) -> Option<CacheData> {
-    // The signature walk is independent of the scan/metadata walk — run it
-    // on its own thread so the two full-tree traversals overlap instead of
-    // serialising back to back (each is a complete stat-walk of the volume).
-    let signature_walk = {
-        let d = library.to_path_buf();
-        std::thread::spawn(move || bookq_core::tree_signature(&d))
+pub async fn force_rebuild_detailed(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
+    let _write = st.updating.lock().await;
+    force_rebuild_inner(st, library).await
+}
+
+pub struct ScopedRefresh {
+    pub folders: usize,
+    pub generation: i64,
+    pub changed: bool,
+    pub partial: bool,
+}
+
+/// Synchronously refresh one normalized library-relative path. The common
+/// case patches the cached physical skeleton and reassembles the tree while
+/// memoized archive listings/metadata parses absorb unchanged works. If the
+/// path cannot be patched consistently (or no cache exists yet), fall back
+/// to the existing full rebuild so correctness never depends on path hints.
+pub async fn refresh_path(
+    st: &Arc<IndexState>,
+    library: &Path,
+    rel: &str,
+) -> Option<ScopedRefresh> {
+    let _write = st.updating.lock().await;
+    let cur = st.current().await?;
+    let rel_owned = rel.trim_matches('/').to_string();
+    let lib = library.to_path_buf();
+    let mut fs = cur.fs.clone();
+    let patched = tokio::task::spawn_blocking(move || {
+        if !tree::refresh_fs_path(&mut fs, &lib, &rel_owned) {
+            return None;
+        }
+        Some(build_cache_from_fs(&lib, fs, None))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(mut data) = patched else {
+        let rebuilt = force_rebuild_inner(st, library).await?;
+        return Some(ScopedRefresh {
+            folders: rebuilt.folders,
+            generation: rebuilt.generation,
+            changed: rebuilt.changed,
+            partial: false,
+        });
     };
-    let mut interner = tree::Interner::default();
-    let mut t = tree::scan_tree(library, &mut interner)?;
+    let changed = !tree::cache_content_equal(&cur.tree, &cur.facets, &data.tree, &data.facets);
+    let folders = data.comics.len();
+    {
+        let mut c = st.cache.lock().await;
+        let prev_gen = c.as_ref().map(|d| d.generation).unwrap_or(cur.generation);
+        data.generation = if changed { prev_gen + 1 } else { prev_gen };
+        // A scoped scan cannot update the whole-tree signature. Keep the
+        // cache explicitly unverifiable rather than pretending the old
+        // signature describes the new tree.
+        data.signature = None;
+        let generation = data.generation;
+        snapshot_save(&data);
+        *c = Some(Arc::new(data));
+        Some(ScopedRefresh {
+            folders,
+            generation,
+            changed,
+            partial: true,
+        })
+    }
+}
+
+/// Attach metadata/facets and package one already-assembled tree.
+fn finish_cache(
+    library: &Path,
+    fs: FsDir,
+    mut t: Vec<tree::Node>,
+    interner: &mut tree::Interner,
+    signature: Option<String>,
+) -> CacheData {
     // `rebuild_from_tree` (NOT `_walk`): tree-driven parse — archive
     // nodes' internal dirs produce phantom minimal records, and real
     // dirs absent from the tree are never indexed.
     let comics = tree::rebuild_index_from_tree(&t, library);
     let lookup: HashMap<String, ComicRec> =
         comics.iter().map(|c| (c.0.clone(), c.clone())).collect();
-    tree::attach_metadata(&mut t, &lookup, "", &mut interner);
+    tree::attach_metadata(&mut t, &lookup, "", interner);
     // #322: facets stay in a side map — serialized into the response by
     // path lookup instead of being cloned into every ancestor folder node.
-    let facets = tree::subtree_facets(&comics, &mut interner);
+    let facets = tree::subtree_facets(&comics, interner);
     let generation = 1 + tree::archive_node_count(&t);
-    let signature = signature_walk.join().ok().flatten();
-    Some(CacheData {
+    CacheData {
+        fs,
         tree: t,
         comics,
         facets,
@@ -371,7 +466,48 @@ fn build_cache(library: &Path) -> Option<CacheData> {
         signature,
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
-    })
+    }
+}
+
+/// Reassemble a cache from a physical skeleton without walking unchanged
+/// sibling directories. Archive listings and metadata parses are memoized
+/// by file stat, so this is the cheap half of a scoped refresh.
+fn build_cache_from_fs(library: &Path, fs: FsDir, signature: Option<String>) -> CacheData {
+    let mut interner = tree::Interner::default();
+    let t = tree::assemble_tree(&fs, library, &mut interner);
+    finish_cache(library, fs, t, &mut interner, signature)
+}
+
+/// `_scan_and_rebuild` — full tree + metadata + attaches in one walk.
+fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheData> {
+    // The signature walk is independent of the scan/metadata walk — run it
+    // on its own thread so the two full-tree traversals overlap instead of
+    // serialising back to back (each is a complete stat-walk of the volume).
+    let signature_walk = {
+        let d = library.to_path_buf();
+        std::thread::spawn(move || bookq_core::tree_signature(&d))
+    };
+    let mut interner = tree::Interner::default();
+    let fs = bookq_core::scan_fs(library)?;
+    if authoritative_media {
+        // Explicit full refreshes are authoritative. The scan already knows
+        // every media path, so drop their memos before assembly without any
+        // additional directory walk; unchanged files are reopened once while
+        // same-stat replacements cannot survive behind a stat-only key.
+        tree::invalidate_media_tree(&fs, library);
+        tree::invalidate_metadata_prefix("");
+    }
+    let t = tree::assemble_tree(&fs, library, &mut interner);
+    let signature = signature_walk.join().ok().flatten();
+    Some(finish_cache(library, fs, t, &mut interner, signature))
+}
+
+fn build_cache(library: &Path) -> Option<CacheData> {
+    build_cache_inner(library, false)
+}
+
+fn build_cache_authoritative(library: &Path) -> Option<CacheData> {
+    build_cache_inner(library, true)
 }
 
 pub enum Ensure {
@@ -836,6 +972,12 @@ pub async fn ensure_tree_and_index_wait(
 #[cfg(test)]
 pub(crate) fn test_cache_data(comics: Vec<ComicRec>) -> CacheData {
     CacheData {
+        fs: FsDir {
+            files: vec![],
+            archives: vec![],
+            pdfs: vec![],
+            subdirs: vec![],
+        },
         tree: Vec::new(),
         comics,
         facets: HashMap::new(),
@@ -854,6 +996,12 @@ mod tests {
 
     fn test_data(tree: Vec<tree::Node>, generation: i64) -> Arc<CacheData> {
         Arc::new(CacheData {
+            fs: FsDir {
+                files: vec![],
+                archives: vec![],
+                pdfs: vec![],
+                subdirs: vec![],
+            },
             tree,
             comics: Vec::new(),
             facets: HashMap::new(),
@@ -986,5 +1134,52 @@ mod tests {
             .to_string();
         assert_ne!(e_since, e_v1);
         assert_eq!(data.body_cache.lock().await.len(), 2);
+    }
+
+    fn tmp_library(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bookq-folders-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn scoped_then_full_rebuild_tracks_semantic_generation() {
+        let library = tmp_library("generation");
+        std::fs::create_dir_all(library.join("series")).unwrap();
+        std::fs::write(library.join("series/p1.png"), b"x").unwrap();
+        let st = Arc::new(IndexState::new());
+        let initial = build_cache(&library).unwrap();
+        *st.cache.lock().await = Some(Arc::new(initial));
+        let g0 = st.current().await.unwrap().generation;
+
+        std::fs::write(library.join("series/p2.png"), b"x").unwrap();
+        let scoped = refresh_path(&st, &library, "series/p2.png").await.unwrap();
+        assert!(scoped.partial);
+        assert!(scoped.changed);
+        assert!(scoped.generation > g0);
+        assert!(st.current().await.unwrap().signature.is_none());
+
+        // A full rebuild after a scoped refresh can no longer use the old
+        // whole-tree signature as proof. It must still notice the semantic
+        // tree change and publish a newer generation.
+        std::fs::write(library.join("series/p3.png"), b"x").unwrap();
+        let full = force_rebuild_detailed(&st, &library).await.unwrap();
+        assert!(full.changed);
+        assert!(full.generation > scoped.generation);
+
+        // The same semantic comparison suppresses pointless client reloads
+        // for a no-op explicit full rebuild.
+        let noop = force_rebuild_detailed(&st, &library).await.unwrap();
+        assert!(!noop.changed);
+        assert_eq!(noop.generation, full.generation);
+
+        let _ = std::fs::remove_dir_all(&library);
     }
 }

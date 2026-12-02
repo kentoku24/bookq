@@ -479,8 +479,8 @@
   // stamps the server idle clock, so the backoff growth doubles as the
   // quiet window the server-side fill needs — never poll faster than this
   // schedule or the fill starves.
-  var FILL_POLL_BASE_MS = 5000;
-  var FILL_POLL_MAX_MS = 30000;
+  var FILL_POLL_BASE_MS = 2000;
+  var FILL_POLL_MAX_MS = 4000;
   var _fillPoll = { gen: null, etag: null, delay: FILL_POLL_BASE_MS, timer: 0, onTree: null };
   // Bumped by noteFullLoad/fillPollStop so a tick that sat behind the
   // settle wait can't apply its stale body to the successor's onTree.

@@ -497,6 +497,37 @@
   }
 
   /**
+   * POST index refresh. `path` selects the scoped physical file/directory
+   * refresh; omitted/null means the legacy synchronous full rebuild.
+   * Response validation is spec-typed so generation/changed regressions are
+   * compile-time visible at call sites.
+   * @param {string | null | undefined} path
+   * @param {FetchOpts} [opts]
+   * @returns {Promise<import('./bookq-api').RefreshIndexResult>}
+   */
+  function refreshIndex(path, opts) {
+    var url = E.indexRefresh;
+    var init = {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(path ? { path: path } : {}),
+      signal: (opts && opts.signal) || undefined,
+    };
+    return fetchJson(url, /** @type {RequestInit} */ (init), opts && opts.fetch || undefined).then(function (out) {
+      if (out.status < 200 || out.status >= 300) return throwApiError(url, out);
+      /** @type {import('./bookq-api').RefreshIndexResult} */
+      var env = /** @type {any} */ (out.body);
+      if (env && env.status === "ok" && typeof env.folders === "number"
+        && (env.generation === undefined || typeof env.generation === "number")
+        && (env.changed === undefined || typeof env.changed === "boolean")
+        && (env.partial === undefined || typeof env.partial === "boolean")) {
+        return env;
+      }
+      return throwApiError(url, out);
+    });
+  }
+
+  /**
    * Validate an untyped value as a FolderVisibility snapshot; null when the
    * shape is wrong (fail-closed callers treat this as an error, never as an
    * empty hidden set).
@@ -575,6 +606,7 @@
     getImages: getImages,
     search: search,
     getFacets: getFacets,
+    refreshIndex: refreshIndex,
     getPositions: getPositions,
     putPosition: putPosition,
     deletePositions: deletePositions,

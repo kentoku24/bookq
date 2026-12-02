@@ -176,6 +176,91 @@ final class PairStoreTests: XCTestCase {
         XCTAssertNotNil(UserDefaults.standard.data(forKey: key))
     }
 
+
+    /// pair-lifecycle-v1 (#677): entry advertises the dialect, ACK/INVITE
+    /// invitation objects own the live guest grant, trust is retained, and
+    /// relayEpoch stamps sequenced ops only — never member-scoped KICK.
+    func testLifecycleInviteTrustKickAndRelayEpoch() async throws {
+        func invitation(_ code: String?, _ token: String?, state: String = "open",
+                        epoch: Int = 1, version: Int = 1) -> [String: Any] {
+            [
+                "inviteEpoch": epoch, "inviteVersion": version,
+                "state": state, "expiresInSec": 300,
+                "code": code ?? NSNull(), "guestToken": token ?? NSNull(),
+            ]
+        }
+        let task = Task { @MainActor in try await store.create() }
+        await hello()
+        let sent = await waitForSent(1)
+        guard let first = sent.first else { return }
+        XCTAssertEqual(first["type"] as? String, "CREATE")
+        XCTAssertEqual((first["payload"] as? [String: Any])?["features"]
+                       as? [String], ["pair-lifecycle-v1"])
+        var data = bindData
+        data["trust"] = "member"
+        data["invite"] = invitation("123456", "gt-live")
+        await ack(first["requestId"] as! String, request: "CREATE", data: data)
+        try await task.value
+        XCTAssertEqual(store.member?.trust, "member")
+        XCTAssertEqual(store.guestToken, "gt-live")
+        XCTAssertEqual(store.invite?.inviteVersion, 1)
+
+        await fake.emit(wire([
+            "v": 1, "type": "INVITE", "sessionId": "s1",
+            "invite": invitation(nil, nil, state: "closed", version: 2),
+        ]))
+        for _ in 0..<50 where store.guestToken != nil {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNil(store.guestToken)
+        XCTAssertNil(store.code)
+
+        await fake.emit(wire([
+            "v": 1, "type": "INVITE", "sessionId": "s1",
+            "invite": invitation("222222", "gt-new", epoch: 2, version: 3),
+        ]))
+        for _ in 0..<50 where store.guestToken != "gt-new" {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(store.code, "222222")
+        // inviteVersion, not inviteEpoch, is the cross-generation fence.
+        await fake.emit(wire([
+            "v": 1, "type": "INVITE", "sessionId": "s1",
+            "invite": invitation("999999", "gt-stale", epoch: 3, version: 2),
+        ]))
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(store.code, "222222")
+        XCTAssertEqual(store.guestToken, "gt-new")
+
+        await fake.emit(wire([
+            "v": 1, "type": "MEMBER_EPOCH", "sessionId": "s1",
+            "memberEpoch": 1, "relayEpoch": "relay-abcdef1234567890",
+        ]))
+        for _ in 0..<50 where store.memberEpoch != 1 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let turnTask = Task { @MainActor in
+            try? await store.sendRequest("TURN", payload: ["delta": 1])
+        }
+        let kickTask = Task { @MainActor in
+            try? await store.kick(memberId: "m2")
+        }
+        let sent2 = await waitForSent(3)
+        let turn = sent2[1]
+        let kick = sent2[2]
+        XCTAssertEqual(turn["type"] as? String, "TURN")
+        XCTAssertEqual((turn["payload"] as? [String: Any])?["relayEpoch"]
+                       as? String, "relay-abcdef1234567890")
+        XCTAssertEqual(kick["type"] as? String, "KICK")
+        XCTAssertEqual((kick["payload"] as? [String: Any])?["memberId"]
+                       as? String, "m2")
+        XCTAssertNil((kick["payload"] as? [String: Any])?["relayEpoch"])
+        await ack(turn["requestId"] as! String, request: "TURN", data: [:])
+        await ack(kick["requestId"] as! String, request: "KICK", data: [:])
+        _ = await turnTask.value
+        _ = await kickTask.value
+    }
+
     /// JOIN request → joinRequest surfaced for leader approval;
     /// APPROVE goes on the wire with memberId.
     func testJoinRequestApproveFlow() async throws {

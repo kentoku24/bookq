@@ -1789,8 +1789,37 @@
     },
     "/api/v1/index/refresh": {
       "post": {
-        "description": "完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。",
+        "description": "完了後にレスポンスを返す。次の /api/v1/tree 読み取りは新内容を見る。body 省略時は従来どおり全体再構築。`path` 指定時は library 相対のファイルまたはディレクトリを同期刷新し、未変更の兄弟サブツリー走査・書庫 listing・metadata parse を再利用する。外部 rsync/移動スクリプトは変更した最終パス（rename/move は旧パスと新パス）を指定して呼ぶ。",
         "operationId": "refreshIndex",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "examples": {
+                "default": {
+                  "summary": "変更サブツリーのみ刷新",
+                  "value": {
+                    "path": "Series/Work01"
+                  }
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "description": "library 相対パス。先頭 `/`・`.`/`..` 成分・バックスラッシュは不可。空・null・省略時は全体再構築。",
+                    "maxLength": 4096,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
         "responses": {
           "200": {
             "content": {
@@ -1799,16 +1828,35 @@
                   "default": {
                     "summary": "正常系",
                     "value": {
+                      "changed": true,
                       "folders": 3,
+                      "generation": 4,
+                      "partial": false,
                       "status": "ok"
                     }
                   }
                 },
                 "schema": {
                   "properties": {
+                    "changed": {
+                      "description": "今回の刷新で tree 内容が変わったか",
+                      "type": "boolean"
+                    },
                     "folders": {
                       "description": "インデックスされた作品数",
                       "type": "integer"
+                    },
+                    "generation": {
+                      "description": "刷新後の generation。tree 内容が変わった時だけ増加する",
+                      "type": "integer"
+                    },
+                    "partial": {
+                      "description": "path 指定の局所刷新が使われたか。false は全体再構築または fallback",
+                      "type": "boolean"
+                    },
+                    "path": {
+                      "description": "実際に刷新した library 相対パス",
+                      "type": "string"
                     },
                     "status": {
                       "enum": [
@@ -1826,9 +1874,25 @@
               }
             },
             "description": "再構築完了"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "リクエスト body が 64KiB 超過"
           }
         },
-        "summary": "メタデータインデックス同期再構築",
+        "summary": "メタデータインデックス同期再構築 / 指定パス刷新",
         "tags": [
           "meta"
         ]

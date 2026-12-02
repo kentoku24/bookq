@@ -21,6 +21,20 @@ final class PairJoinCodeTests: XCTestCase {
         XCTAssertEqual(PairJoinCode.extract("123456"), "123456")
     }
 
+    func testCompositeGuestMemberQrUsesEmbeddedCode() {
+        let payload = PairInviteLink.payload(
+            origin: "https://bookq.example.ts.net", code: "123456",
+            guestToken: "gt-live_token")
+        XCTAssertEqual(
+            payload,
+            "https://bookq.example.ts.net/#/join/123456?gt=gt-live_token")
+        XCTAssertEqual(PairJoinCode.extract(payload), "123456")
+        XCTAssertEqual(
+            PairInviteLink.payload(origin: "https://h/", code: "123456",
+                                   guestToken: nil),
+            "https://h/#/join/123456")
+    }
+
     func testRejectsNonPairPayloads() {
         XCTAssertNil(PairJoinCode.extract("https://host/"))
         XCTAssertNil(PairJoinCode.extract("https://host/#/browse/"))

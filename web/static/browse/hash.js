@@ -451,7 +451,36 @@
       }
       return true;
     }
-    // Live-or-pending pair check — BEFORE redeem: swapping the guest
+    // Member path (#676): the composite QR always carries the plain 6-digit
+    // code beside the bearer grant. An authenticated member joins by that
+    // code directly — the redeem endpoint intentionally short-circuits
+    // authenticated callers without validating the grant, so relying on its
+    // result would strand members on a dead/expired grant instead of using
+    // the universal manual-code fallback. Since no guest cookie is swapped,
+    // this follows the bare-code link rule and only cares whether THIS tab
+    // is already paired; a foreign tab's heartbeat must not block it.
+    var cm = guestHash.match(/^#\/join\/(\d{6})\?gt=/);
+    if (!BookqGuest.isGuest() && cm && typeof pc.join === 'function') {
+      var localActive = typeof pc.pairActiveLocal === 'function'
+        ? pc.pairActiveLocal() : pc.pairActive();
+      if (localActive) {
+        if (window.PairUI && typeof window.PairUI.open === 'function') {
+          window.PairUI.open();
+        }
+        return true;
+      }
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+      try { urlStackReplace(location.pathname + location.search); } catch (e) {}
+      try {
+        var cr = pc.join(cm[1]);
+        if (cr && typeof cr.catch === 'function') cr.catch(function () {});
+        if (window.PairUI && typeof window.PairUI.open === 'function') {
+          window.PairUI.open();
+        }
+      } catch (e) {}
+      return true;
+    }
+    // Guest live-or-pending pair check — BEFORE redeem: swapping the guest
     // cookie for a different invite must not starve a running pair of
     // its auth. pairActive covers the bound member (an 'error' surface
     // can still hold it), a saved-creds boot rejoin still in flight,
@@ -472,6 +501,9 @@
     var navGen = window.urlRestoreGen;
     BookqGuest.redeem(gtoken).then(function (res) {
       if (!res.ok) {
+        // A guest link has no code fallback — guests are forbidden from
+        // JOIN{code} because the short manual code must not become a bearer
+        // capability independent of the pair invite.
         if (typeof window.showErrorToast === 'function') {
           window.showErrorToast('ゲストリンクが無効か期限切れです');
         }
