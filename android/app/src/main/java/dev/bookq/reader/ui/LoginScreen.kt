@@ -1,5 +1,7 @@
 package dev.bookq.reader.ui
 
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
@@ -130,14 +132,21 @@ fun LoginScreen(graph: AppGraph) {
             // Never leave this as an implicit VIEW: an installed WebAPK for
             // the same HTTPS domain can win resolution (CP08-J1 had one for
             // bookq itself), bypassing the browser's Auth Tab machinery.
-            // Pick a real Custom Tabs browser explicitly. Auth Tab is
-            // currently Chrome-only, so probe capability first and only use
-            // the Custom Tab fallback when the selected browser lacks it.
-            val authTabPackage = AUTH_TAB_BROWSER_CANDIDATES.firstOrNull { pkg ->
+            // Enumerate VIEW handlers and keep only packages that expose the
+            // Custom Tabs service; WebAPKs handle the domain but do not expose
+            // that service. Well-known browsers are only a preference order —
+            // unlisted browsers such as Firefox Beta must remain usable.
+            val viewHandlerPackages = act.packageManager.queryIntentActivities(
+                Intent(Intent.ACTION_VIEW, uri),
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+            ).map { it.activityInfo.packageName }.distinct()
+            val preferredPackages = AUTH_TAB_BROWSER_CANDIDATES.filter { it in viewHandlerPackages } +
+                viewHandlerPackages.filter { it !in AUTH_TAB_BROWSER_CANDIDATES }
+            val authTabPackage = preferredPackages.firstOrNull { pkg ->
                 CustomTabsClient.isAuthTabSupported(act, pkg)
             }
             val customTabsPackage = authTabPackage
-                ?: CustomTabsClient.getPackageName(act, AUTH_TAB_BROWSER_CANDIDATES, true)
+                ?: CustomTabsClient.getPackageName(act, preferredPackages, false)
             if (customTabsPackage == null) {
                 busy = false
                 snackbar.showSnackbar(noBrowserMsg)
