@@ -974,7 +974,8 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
                 }
             }
         } else {
-            if trimmed.starts_with('/')
+            if trimmed.chars().count() > 4096
+                || trimmed.starts_with('/')
                 || trimmed.contains('\\')
                 || trimmed
                     .split('/')
