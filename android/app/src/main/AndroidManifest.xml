@@ -80,7 +80,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="auth.bookq.mats.dpdns.org"
+                    android:host="bookq-auth.mats.dpdns.org"
                     android:path="/auth/native-callback" />
             </intent-filter>
         </activity>

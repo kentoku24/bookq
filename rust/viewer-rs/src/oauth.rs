@@ -1198,7 +1198,7 @@ mod tests {
             client_id: "cid".into(),
             client_secret: "csec".into(),
             redirect_uri: "https://bookq.example/auth/callback".into(),
-            native_redirect_uri: "https://auth.bookq.example/auth/callback".into(),
+            native_redirect_uri: "https://bookq-auth.example/auth/callback".into(),
             session_key: key,
             secret_key: "test-secret".into(),
             users,
@@ -1507,6 +1507,60 @@ mod tests {
     }
 
     #[test]
+    fn native_https_login_authorize_url_uses_native_redirect_uri() {
+        let f = flow();
+        let res = login(&f, &https_native_query(), "1.1.1.1");
+        assert_eq!(res.status(), StatusCode::FOUND);
+        let loc = res
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.contains("redirect_uri=https%3A%2F%2Fbookq-auth.example%2Fauth%2Fcallback"),
+            "{loc}"
+        );
+        assert!(!loc.contains("redirect_uri=https%3A%2F%2Fbookq.example%2Fauth%2Fcallback"));
+    }
+
+    #[test]
+    fn legacy_native_login_authorize_url_keeps_base_redirect_uri() {
+        let f = flow();
+        let mut q = https_native_query();
+        q.remove("redirect_mode");
+        let res = login(&f, &q, "1.1.1.1");
+        let loc = res
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.contains("redirect_uri=https%3A%2F%2Fbookq.example%2Fauth%2Fcallback"),
+            "{loc}"
+        );
+    }
+
+    #[test]
+    fn native_https_callback_url_uses_native_auth_host() {
+        let f = flow();
+        assert_eq!(
+            native_https_callback_url(&f),
+            "https://bookq-auth.example/auth/native-callback"
+        );
+    }
+
+    #[test]
+    fn valid_https_base_requires_https_host_and_no_query() {
+        assert!(valid_https_base("https://bookq-auth.example"));
+        assert!(valid_https_base("https://bookq-auth.example/base"));
+        assert!(!valid_https_base("http://bookq-auth.example"));
+        assert!(!valid_https_base("https://bookq-auth.example?x=1"));
+        assert!(!valid_https_base("not a uri"));
+    }
+
+    #[test]
     fn native_redirect_location_https_uses_native_auth_host() {
         let f = flow();
         let n = NativeParams {
@@ -1515,7 +1569,7 @@ mod tests {
             https_redirect: true,
         };
         assert!(native_redirect_location(&f, "code", &n)
-            .starts_with("https://auth.bookq.example/auth/native-callback#"));
+            .starts_with("https://bookq-auth.example/auth/native-callback#"));
     }
 
     #[test]
