@@ -318,6 +318,31 @@ def test_index_refresh_rejects_unknown_fields(server):
     assert status == 400
 
 
+
+def test_index_refresh_enforces_raw_path_max_length(server):
+    # maxLength applies to the submitted JSON string before the server trims
+    # trailing separators. Overlong padding cannot bypass the contract.
+    overlong_series = "series" + "/" * (4097 - len("series"))
+    for raw in (overlong_series, "/" * 4097):
+        status, _, _ = _req(
+            server,
+            "POST",
+            "/api/v1/index/refresh",
+            body={"path": raw},
+        )
+        assert status == 400
+
+    boundary_series = "series" + "/" * (4096 - len("series"))
+    status, body, _ = _req(
+        server,
+        "POST",
+        "/api/v1/index/refresh",
+        body={"path": boundary_series},
+    )
+    assert status == 200
+    assert body["path"] == "series"
+
+
 def test_index_refresh_rejects_traversal(server):
     status, _, _ = _req(
         server,

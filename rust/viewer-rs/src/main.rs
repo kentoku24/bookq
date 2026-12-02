@@ -958,6 +958,9 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
     };
 
     let json = if let Some(raw) = scoped_path {
+        if raw.chars().count() > 4096 {
+            return state::detail(StatusCode::BAD_REQUEST, "invalid library-relative path");
+        }
         let trimmed = raw.trim_end_matches('/');
         if trimmed.is_empty() {
             // A root refresh is the explicit full rebuild.
@@ -974,8 +977,7 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
                 }
             }
         } else {
-            if trimmed.chars().count() > 4096
-                || trimmed.starts_with('/')
+            if trimmed.starts_with('/')
                 || trimmed.contains('\\')
                 || trimmed
                     .split('/')
