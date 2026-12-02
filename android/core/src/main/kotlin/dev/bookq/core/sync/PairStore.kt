@@ -733,7 +733,10 @@ class PairStore(
         memberEpochSeen = true
         val epoch = (f["memberEpoch"] as? JsonPrimitive)?.intOrNull
         val advanced = epoch != null && epoch > _memberEpoch.value
-        if (advanced) resetPeerTransportLocked()
+        if (advanced) {
+            relayEpoch = null
+            resetPeerTransportLocked()
+        }
         if (epoch != null && epoch >= _memberEpoch.value) {
             _memberEpoch.value = epoch
         }

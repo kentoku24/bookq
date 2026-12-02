@@ -55,12 +55,18 @@ final class PairStore: ObservableObject {
     @Published private(set) var projection: PairProjection?
     @Published private(set) var errorText: String?
     @Published private(set) var endReason: String?
+    /// Live guest bearer for the leader QR — never persisted; RESUME
+    /// rebinds receive the current grant inside the invitation object.
+    @Published private(set) var guestToken: String?
+    @Published private(set) var invite: PairInvitation?
+    @Published private(set) var memberEpoch = 0
 
     struct Member: Codable, Equatable {
         var sessionId: String
         var memberId: String
         var role: String        // "leader" | "follower"
         var resumeToken: String
+        var trust: String?      // member | guest — immutable after admission
     }
 
     var paired: Bool {
@@ -75,6 +81,11 @@ final class PairStore: ObservableObject {
     var peer: PairPresenceEntry? {
         guard let m = member, lastState != nil else { return nil }
         return presence.first { $0.key != m.memberId }?.value
+    }
+    /// Member id backing `peer` — needed for member-scoped KICK.
+    var peerId: String? {
+        guard let m = member, lastState != nil else { return nil }
+        return presence.first { $0.key != m.memberId }?.key
     }
     @Published private(set) var presence: [String: PairPresenceEntry] = [:]
 
@@ -208,7 +219,7 @@ final class PairStore: ObservableObject {
         attemptingResume = (mode == .resume)
         if let mo = memberOverride { member = mo }
         entryType = type
-        entryPayload = payload
+        entryPayload = withLifecycleFeature(payload)
         status = .connecting
         openSocket()
         // The entry request is sent from onHello; ACK/REJECT resolves it.
@@ -219,6 +230,18 @@ final class PairStore: ObservableObject {
     }
 
     private var entryCont: CheckedContinuation<Void, Error>?
+    private var relayEpoch: String?
+    private var memberEpochSeen = false
+
+    private func withLifecycleFeature(_ payload: [String: Any]) -> [String: Any] {
+        var out = payload
+        var features = payload["features"] as? [String] ?? []
+        if !features.contains("pair-lifecycle-v1") {
+            features.append("pair-lifecycle-v1")
+        }
+        out["features"] = features
+        return out
+    }
 
     private func armEntryTimeout() {
         let budget: TimeInterval = 10
@@ -340,6 +363,8 @@ final class PairStore: ObservableObject {
         entryCont?.resume(throwing: PairError.disconnected)
         entryCont = nil
         member = nil; code = nil; joinRequest = nil
+        guestToken = nil; invite = nil
+        memberEpoch = 0; relayEpoch = nil; memberEpochSeen = false
         lastState = nil; manifest = nil; projection = nil
         presence = [:]
         seen = (-1, -1); applied = (-1, -1); seenMv = 0
@@ -373,6 +398,8 @@ final class PairStore: ObservableObject {
         case "JOIN_CANCEL":
             joinRequest = nil
         case "STATE": onState(f)
+        case "MEMBER_EPOCH": onMemberEpoch(f)
+        case "INVITE": onInvite(f)
         case "MANIFEST": onManifest(f)
         case "APPLIED":
             if let rev = f["revision"] as? Int,
@@ -417,16 +444,30 @@ final class PairStore: ObservableObject {
                           sessionId: String? = nil,
                           workEpoch: Int? = nil, baseRevision: Int? = nil) -> OutRequest {
         let requestId = rid()
+        let stampedPayload = withRelayEpoch(type: type, payload: payload)
         let f: [String: Any] = [
             "v": 1, "requestId": requestId,
             "sessionId": sessionId ?? member?.sessionId ?? NSNull(),
             "workEpoch": workEpoch ?? max(seen.epoch, 0),
             "baseRevision": baseRevision ?? max(seen.rev, 0),
-            "type": type, "payload": payload,
+            "type": type, "payload": stampedPayload,
         ]
         let d = (try? JSONSerialization.data(withJSONObject: f)) ?? Data()
         return OutRequest(requestId: requestId,
                           text: String(decoding: d, as: UTF8.self))
+    }
+
+    /// relayEpoch rides only the sequenced data-plane op set. Control
+    /// frames and lifecycle operations must never gain relay authority.
+    private func withRelayEpoch(type: String, payload: [String: Any]) -> [String: Any] {
+        let sequenced: Set<String> = [
+            "TURN", "GOTO", "SET_OFFSET", "SWAP_SIDES",
+            "OPEN_WORK", "READY", "APPLIED",
+        ]
+        guard let relayEpoch, sequenced.contains(type) else { return payload }
+        var out = payload
+        out["relayEpoch"] = relayEpoch
+        return out
     }
 
     /// Send a session-bound request; resolves with ACK data or throws
@@ -504,9 +545,14 @@ final class PairStore: ObservableObject {
         // MATCH ambiguous: no bind fields — caller handles candidates.
         if d["ambiguous"] as? Bool == true { return }
         member = Member(sessionId: sid, memberId: mid, role: role,
-                        resumeToken: tok)
+                        resumeToken: tok, trust: d["trust"] as? String)
         credStore = member
         if let c = d["code"] as? String { code = c }
+        if let gt = d["guestToken"] as? String { guestToken = gt }
+        if let inv = d["invite"] as? [String: Any],
+           let parsed = parseInvitation(inv) {
+            adoptInvite(parsed)
+        }
         readyFor = nil
         retryCount = 0; offlineSince = nil; attemptingResume = false
         // JOIN binds a *pending* candidate — paired only once the leader's
@@ -518,10 +564,78 @@ final class PairStore: ObservableObject {
         if requestType == "RESUME", suspended { setActivity("suspended") }
     }
 
+    // MARK: - Invitation / member-epoch lifecycle
+
+    private func parseInvitation(_ v: [String: Any]) -> PairInvitation? {
+        guard let epoch = v["inviteEpoch"] as? Int, epoch >= 1,
+              let version = v["inviteVersion"] as? Int, version >= 1,
+              let expires = v["expiresInSec"] as? Int,
+              let state = v["state"] as? String,
+              v.keys.contains("code"), v.keys.contains("guestToken") else {
+            return nil
+        }
+        switch state {
+        case "open":
+            guard let code = v["code"] as? String, !code.isEmpty,
+                  let token = v["guestToken"] as? String, !token.isEmpty else {
+                return nil
+            }
+            return PairInvitation(inviteEpoch: epoch, inviteVersion: version,
+                                  state: state, code: code,
+                                  expiresInSec: expires, guestToken: token)
+        case "pending", "closed", "none":
+            guard v["code"] is NSNull, v["guestToken"] is NSNull else {
+                return nil
+            }
+            return PairInvitation(inviteEpoch: epoch, inviteVersion: version,
+                                  state: state, code: nil,
+                                  expiresInSec: expires, guestToken: nil)
+        default:
+            return nil
+        }
+    }
+
+    private func adoptInvite(_ inv: PairInvitation) {
+        // inviteVersion is the distributed-state fence across generations;
+        // a newer secret generation in an older state version is still stale.
+        if let cur = invite, inv.inviteVersion <= cur.inviteVersion { return }
+        invite = inv
+        if inv.state == "open" {
+            code = inv.code
+            guestToken = inv.guestToken
+        } else {
+            code = nil
+            guestToken = nil
+        }
+    }
+
+    private func onInvite(_ f: [String: Any]) {
+        if let m = member, let sid = f["sessionId"] as? String,
+           sid != m.sessionId { return }
+        guard let inv = f["invite"] as? [String: Any],
+              let parsed = parseInvitation(inv) else { return }
+        adoptInvite(parsed)
+    }
+
+    private func onMemberEpoch(_ f: [String: Any]) {
+        if let m = member, let sid = f["sessionId"] as? String,
+           sid != m.sessionId { return }
+        memberEpochSeen = true
+        if let epoch = f["memberEpoch"] as? Int, epoch >= memberEpoch {
+            if epoch > memberEpoch { relayEpoch = nil }
+            memberEpoch = epoch
+        }
+        if f["relayEpoch"] is NSNull {
+            relayEpoch = nil
+        } else if let relay = f["relayEpoch"] as? String, !relay.isEmpty {
+            relayEpoch = relay
+        }
+    }
+
     // MARK: - STATE / MANIFEST / projection
 
     private func adoptSnapshot(_ snap: [String: Any]) {
-        let pseudo: [String: Any] = [
+        var pseudo: [String: Any] = [
             "v": 1, "type": "STATE",
             "sessionId": snap["sessionId"] ?? member?.sessionId ?? NSNull(),
             "revision": snap["revision"] ?? 0,
@@ -531,17 +645,21 @@ final class PairStore: ObservableObject {
             "spreadId": snap["spreadId"] ?? NSNull(),
             "offset": snap["offset"] ?? 0,
             "leaderSide": snap["leaderSide"] ?? "left",
-            "presence": lastStatePresence(),
+            "presence": snap["presence"] ?? lastStatePresence(),
             "dataPlane": snap["dataPlane"] ?? "server-ws",
         ]
+        if let me = snap["memberEpoch"] { pseudo["memberEpoch"] = me }
         onState(pseudo)
     }
 
     private func lastStatePresence() -> [String: Any] {
         var out: [String: Any] = [:]
         for (k, v) in presence {
-            out[k] = ["role": v.role.rawValue, "status": v.status,
-                      "name": v.name, "ready": v.ready]
+            var entry: [String: Any] = ["role": v.role.rawValue, "status": v.status,
+                                        "name": v.name, "ready": v.ready,
+                                        "features": v.features]
+            if let trust = v.trust { entry["trust"] = trust }
+            out[k] = entry
         }
         return out
     }
@@ -551,6 +669,16 @@ final class PairStore: ObservableObject {
               let epoch = f["workEpoch"] as? Int else { return }
         if let m = member, let sid = f["sessionId"] as? String,
            sid != m.sessionId { return }
+        if let me = f["memberEpoch"] as? Int {
+            // STATE/reject snapshots carry the same fence as the ordered
+            // MEMBER_EPOCH unicast. A missed or reordered fast-path frame
+            // must not leave a stale relay epoch trusted.
+            memberEpochSeen = true
+            if me > memberEpoch {
+                memberEpoch = me
+                relayEpoch = nil
+            }
+        }
         let newer = epoch > seen.epoch || (epoch == seen.epoch && rev > seen.rev)
         guard newer else { return }   // dup / out-of-order
         seen = (epoch, rev)
@@ -564,7 +692,9 @@ final class PairStore: ObservableObject {
                 role: PairRole(rawValue: d["role"] as? String ?? "") ?? .follower,
                 status: d["status"] as? String ?? "",
                 name: d["name"] as? String ?? "",
-                ready: d["ready"] as? Bool ?? false)
+                ready: d["ready"] as? Bool ?? false,
+                trust: d["trust"] as? String,
+                features: d["features"] as? [String] ?? [])
         }
         presence = pres
 
@@ -727,6 +857,14 @@ final class PairStore: ObservableObject {
         guard let jr = joinRequest else { return }
         joinRequest = nil
         try await sendRequest("REJECT", payload: ["memberId": jr.memberId])
+    }
+
+    /// Leader-only member-scoped removal. The server rotates the
+    /// invitation/member/relay epochs and answers with INVITE + STATE;
+    /// this method intentionally performs no local pre-mutation.
+    func kick(memberId: String) async throws {
+        guard !memberId.isEmpty else { throw PairError.malformed("memberId required") }
+        try await sendRequest("KICK", payload: ["memberId": memberId])
     }
 
     /// Polite leave — the server ENDs the session for both sides.
