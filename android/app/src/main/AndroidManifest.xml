@@ -74,6 +74,15 @@
                     android:host="bookq.mats.dpdns.org"
                     android:path="/auth/native-callback" />
             </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="auth.bookq.mats.dpdns.org"
+                    android:path="/auth/native-callback" />
+            </intent-filter>
         </activity>
 
         <!-- WorkManager foreground download service (dataSync type) -->
