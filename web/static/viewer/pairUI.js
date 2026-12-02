@@ -871,7 +871,9 @@
     els.errorClose.addEventListener('click', close);
     els.errorLeave.addEventListener('click', () => {
       if (ctl) ctl.leave();
-      close();   // retry starts from the chain launcher, not a dead progress pane
+      // Manual-code errors must return to the open form so the mistyped
+      // code can be corrected; other errors retry from the chain launcher.
+      if (!joinView) close();
     });
     // Backdrop tap dismisses like the other sheets do; a tap that lands on
     // the panel itself never reaches this branch. Right after open() the
