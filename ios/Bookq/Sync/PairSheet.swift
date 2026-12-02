@@ -146,7 +146,7 @@ struct PairSheet: View {
 
     private var pendingSection: some View {
         Section {
-            Label("リーダーの承認待ち…", systemImage: "hourglass")
+            Label("開始者の承認待ち…", systemImage: "hourglass")
             Button(role: .destructive) { pair.leave(); dismiss() } label: {
                 Label("キャンセル", systemImage: "xmark.circle")
             }
@@ -156,7 +156,7 @@ struct PairSheet: View {
     private var pairedSection: some View {
         Group {
             Section("セッション") {
-                LabeledContent("あなた", value: pair.role == .leader ? "リーダー" : "フォロワー")
+                LabeledContent("あなた", value: pair.role == .leader ? "開始者" : "参加者")
                 if let peer = pair.peer {
                     LabeledContent("相手", value: "\(peer.name.isEmpty ? peer.role.rawValue : peer.name)")
                     if let trust = trustLabel(peer.trust) {

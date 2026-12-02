@@ -431,7 +431,7 @@ struct LibraryView: View {
             let p = pair.projection
             return p.map { "同期中: \($0.spreadIndex + 1)/\($0.spreadTotal)" } ?? "同期中"
         case .selecting:
-            return pair.role == .leader ? "ペア中: 作品を選んでください" : "ペア中: リーダーが選択中"
+            return pair.role == .leader ? "ペア中: 作品を選んでください" : "ペア中: 開始者が選択中"
         case .loading: return "ペア中: 読み込み中…"
         case .paused: return "ペア中: 相手が離席中"
         case .waiting: return "ペア中: 参加者待ち"
