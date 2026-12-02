@@ -124,7 +124,7 @@ struct PairedReaderView: View {
                 .font(.largeTitle).foregroundStyle(.white.opacity(0.7))
             Text(pair.role == .leader
                  ? "ブラウズから共有する作品を選んでください"
-                 : "リーダーが作品を選ぶのを待っています")
+                 : "開始者が作品を選ぶのを待っています")
                 .foregroundStyle(.white).font(.subheadline)
             Button("閉じる") { dismiss() }
                 .buttonStyle(.borderedProminent)
@@ -147,7 +147,7 @@ struct PairedReaderView: View {
                     VStack(spacing: 2) {
                         Text("\(p.spreadIndex + 1) / \(p.spreadTotal)")
                             .font(.subheadline).monospacedDigit()
-                        Text(pair.role == .leader ? "リーダー" : "フォロワー")
+                        Text(pair.role == .leader ? "開始者" : "参加者")
                             .font(.caption2).foregroundStyle(.white.opacity(0.8))
                     }
                     .foregroundStyle(.white)

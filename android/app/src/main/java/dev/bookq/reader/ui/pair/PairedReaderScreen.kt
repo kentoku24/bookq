@@ -153,7 +153,7 @@ fun PairedReaderScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(if (pair.role == PairRole.leader)
                     "ブラウズから共有する作品を選んでください"
-                    else "リーダーが作品を選ぶのを待っています",
+                    else "開始者が作品を選ぶのを待っています",
                     color = Color.White,
                     modifier = Modifier.testTag("pairSelecting"))
                 Button(onClick = onClose) { Text("閉じる") }
@@ -186,7 +186,7 @@ fun PairedReaderScreen(
                                     color = Color.White,
                                     modifier = Modifier.testTag("pairCounter"))
                                 Text(if (pair.role == PairRole.leader)
-                                    "リーダー" else "フォロワー",
+                                    "開始者" else "参加者",
                                     color = Color.White.copy(alpha = 0.8f),
                                     style = MaterialTheme.typography.labelSmall)
                             }

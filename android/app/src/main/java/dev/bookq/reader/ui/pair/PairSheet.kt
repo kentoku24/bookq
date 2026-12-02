@@ -260,7 +260,7 @@ fun PairSheet(
                     }
                 }
                 PairStore.UiStatus.Pending -> Column {
-                    Text("リーダーの承認待ち…")
+                    Text("開始者の承認待ち…")
                     TextButton(onClick = { pair.leave(); onDismiss() }) {
                         Text("キャンセル")
                     }
@@ -271,7 +271,7 @@ fun PairSheet(
                         horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("あなた")
                         Text(if (pair.role == PairRole.leader)
-                            "リーダー" else "フォロワー")
+                            "開始者" else "参加者")
                     }
                     peer?.let { p ->
                         Row(Modifier.fillMaxWidth(),

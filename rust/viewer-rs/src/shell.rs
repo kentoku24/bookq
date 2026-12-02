@@ -35,7 +35,10 @@ pub(crate) enum ShellUser {
     /// still renders, with `null` embedded globals. `guest` marks a
     /// `bookq_guest` grant: its `user_key` is namespaced `guest:<email>`
     /// so guest positions never land in the owner's browser store.
-    Viewer { user_key: Option<String>, guest: bool },
+    Viewer {
+        user_key: Option<String>,
+        guest: bool,
+    },
     /// A signed session whose payload is not a dict — Python's middleware
     /// raises on `json.loads`, producing a 500. Answered locally (#532).
     Corrupt,
@@ -207,8 +210,22 @@ pub(crate) fn render_index(src: &str, ctx: &IndexCtx) -> Option<String> {
         .replace(PUKEY_EXPR, &jinja_tojson(&opt_json(&ctx.user_key)))
         // #633: JS-visible admin flag — cosmetic only (hides the delete
         // badge); the DELETE route re-checks the role per request.
-        .replace(ADMIN_EXPR, if ctx.is_admin { "\"true\"" } else { "\"false\"" })
-        .replace(GUEST_EXPR, if ctx.is_guest { "\"true\"" } else { "\"false\"" });
+        .replace(
+            ADMIN_EXPR,
+            if ctx.is_admin {
+                "\"true\""
+            } else {
+                "\"false\""
+            },
+        )
+        .replace(
+            GUEST_EXPR,
+            if ctx.is_guest {
+                "\"true\""
+            } else {
+                "\"false\""
+            },
+        );
     out = render_if_block(&out, ADMIN_IF, ctx.is_admin)?;
 
     // {% if thumbnail_perf %}…{% endif %} — flat blocks; inner substitutions.
@@ -272,7 +289,9 @@ pub(crate) fn jinja_tojson(v: &Value) -> String {
 }
 
 fn opt_json(v: &Option<String>) -> Value {
-    v.as_ref().map(|s| Value::String(s.clone())).unwrap_or(Value::Null)
+    v.as_ref()
+        .map(|s| Value::String(s.clone()))
+        .unwrap_or(Value::Null)
 }
 
 fn py_dumps(v: &Value, out: &mut String) {
@@ -418,32 +437,20 @@ pub(crate) fn index(
         ShellUser::Login => (false, None, false),
         ShellUser::Viewer { user_key, guest } => (true, user_key.clone(), *guest),
         ShellUser::Corrupt => {
-            return state::detail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "invalid session",
-            )
+            return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "invalid session")
         }
     };
     let Ok(template) = std::fs::read_to_string(web_dir.join("templates").join("index.html")) else {
-        return state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "template missing",
-        );
+        return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "template missing");
     };
     // `?thumb_perf=1` reads the probe + panel sources only when enabled.
     let (probe, perf_tpl) = if thumb_perf {
         let Ok(p) = std::fs::read_to_string(web_dir.join("perf").join("thumbnail-probe.js")) else {
-            return state::detail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "probe missing",
-            );
+            return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "probe missing");
         };
         let Ok(t) = std::fs::read_to_string(web_dir.join("templates").join("thumbnail_perf.html"))
         else {
-            return state::detail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "template missing",
-            );
+            return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "template missing");
         };
         (Some(p), Some(t))
     } else {
@@ -499,10 +506,7 @@ pub(crate) fn index(
     };
     let login = !viewer;
     let Some(body) = render_index_for(login, &template, &ctx) else {
-        return state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "template render failed",
-        );
+        return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "template render failed");
     };
     let mut h: Vec<(HeaderName, HeaderValue)> = Vec::new();
     push(&mut h, "content-length", &body.len().to_string());
@@ -510,14 +514,22 @@ pub(crate) fn index(
     push(
         &mut h,
         "cache-control",
-        if thumb_perf { "no-store" } else { "private, no-cache" },
+        if thumb_perf {
+            "no-store"
+        } else {
+            "private, no-cache"
+        },
     );
     // `session.get("user")` is touched on every non-test request upstream
     // (SessionMiddleware then emits `Vary: Cookie` — even with no cookie).
     if !test_mode {
         push(&mut h, "vary", "Cookie");
     }
-    finish(h, if head { Vec::new() } else { body.into_bytes() }, StatusCode::OK)
+    finish(
+        h,
+        if head { Vec::new() } else { body.into_bytes() },
+        StatusCode::OK,
+    )
 }
 
 /// Dispatch on the login/viewer branch without complicating `IndexCtx`.
@@ -551,10 +563,7 @@ pub(crate) fn named_file(
     // always answer 200/206 regardless of If-None-Match.
     match file_response(path, &md, media_type, extra, &[], req, head, false) {
         Ok(res) => res,
-        Err(_) => state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "file read failed",
-        ),
+        Err(_) => state::detail(StatusCode::INTERNAL_SERVER_ERROR, "file read failed"),
     }
 }
 
@@ -567,10 +576,7 @@ pub(crate) fn static_file(static_dir: &Path, rel: &str, req: &HeaderMap, head: b
     let base = match serve::realpath(static_dir) {
         Ok(b) => b,
         Err(_) => {
-            return state::detail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "static root unavailable",
-            )
+            return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "static root unavailable")
         }
     };
     let full = match serve::realpath(&base.join(rel)) {
@@ -591,10 +597,7 @@ pub(crate) fn static_file(static_dir: &Path, rel: &str, req: &HeaderMap, head: b
                 std::io::ErrorKind::PermissionDenied => {
                     state::detail(StatusCode::UNAUTHORIZED, "Unauthorized")
                 }
-                _ => state::detail(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "file stat failed",
-                ),
+                _ => state::detail(StatusCode::INTERNAL_SERVER_ERROR, "file stat failed"),
             };
         }
     };
@@ -603,10 +606,7 @@ pub(crate) fn static_file(static_dir: &Path, rel: &str, req: &HeaderMap, head: b
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             state::detail(StatusCode::NOT_FOUND, "Not Found")
         }
-        Err(_) => state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "file read failed",
-        ),
+        Err(_) => state::detail(StatusCode::INTERNAL_SERVER_ERROR, "file read failed"),
     }
 }
 
@@ -615,8 +615,7 @@ pub(crate) const SW_HEADERS: &[(&str, &str)] = &[
     ("service-worker-allowed", "/"),
     ("cache-control", "no-cache"),
 ];
-pub(crate) const FAVICON_HEADERS: &[(&str, &str)] =
-    &[("cache-control", "public, max-age=86400")];
+pub(crate) const FAVICON_HEADERS: &[(&str, &str)] = &[("cache-control", "public, max-age=86400")];
 
 /// `FileResponse`: init_headers order is [extra dict] → content-type →
 /// accept-ranges → content-length → last-modified → etag; NoCacheStaticFiles
@@ -646,7 +645,10 @@ fn file_response(
         std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(mtime.trunc()),
     );
     let etag_base = format!("{}-{}", py_float_str(mtime), size);
-    let etag = format!("\"{:x}\"", <md5::Md5 as md5::Digest>::digest(etag_base.as_bytes()));
+    let etag = format!(
+        "\"{:x}\"",
+        <md5::Md5 as md5::Digest>::digest(etag_base.as_bytes())
+    );
 
     let content_type = if media_type.starts_with("text/") && !media_type.contains("charset=") {
         format!("{media_type}; charset=utf-8")
@@ -668,9 +670,18 @@ fn file_response(
     }
 
     if conditional && is_not_modified(req, &etag, &last_modified) {
-        const KEEP: [&str; 6] =
-            ["cache-control", "content-location", "date", "etag", "expires", "vary"];
-        let mut res = Response::builder().status(StatusCode::NOT_MODIFIED).body(Body::empty()).unwrap();
+        const KEEP: [&str; 6] = [
+            "cache-control",
+            "content-location",
+            "date",
+            "etag",
+            "expires",
+            "vary",
+        ];
+        let mut res = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap();
         for (n, v) in &h {
             if KEEP.contains(&n.as_str()) {
                 res.headers_mut().append(n.clone(), v.clone());
@@ -693,11 +704,19 @@ fn file_response(
     };
 
     if !use_range {
-        return Ok(finish(h, if head { Vec::new() } else { bytes }, StatusCode::OK));
+        return Ok(finish(
+            h,
+            if head { Vec::new() } else { bytes },
+            StatusCode::OK,
+        ));
     }
     let range_hdr = req.get(header::RANGE).unwrap().to_str().unwrap_or("");
     match parse_range(range_hdr, size) {
-        RangePlan::Full => Ok(finish(h, if head { Vec::new() } else { bytes }, StatusCode::OK)),
+        RangePlan::Full => Ok(finish(
+            h,
+            if head { Vec::new() } else { bytes },
+            StatusCode::OK,
+        )),
         RangePlan::Malformed(msg) => Ok(plaintext(StatusCode::BAD_REQUEST, msg, &[])),
         RangePlan::Unsatisfiable => Ok(plaintext(
             StatusCode::RANGE_NOT_SATISFIABLE,
@@ -707,13 +726,25 @@ fn file_response(
         RangePlan::Ranges(mut ranges) if ranges.len() == 1 => {
             let (s, e) = ranges.remove(0);
             set_header(&mut h, "content-length", &(e - s).to_string());
-            push(&mut h, "content-range", &format!("bytes {s}-{}/{size}", e - 1));
-            let body = if head { Vec::new() } else { bytes[s as usize..e as usize].to_vec() };
+            push(
+                &mut h,
+                "content-range",
+                &format!("bytes {s}-{}/{size}", e - 1),
+            );
+            let body = if head {
+                Vec::new()
+            } else {
+                bytes[s as usize..e as usize].to_vec()
+            };
             Ok(finish(h, body, StatusCode::PARTIAL_CONTENT))
         }
         RangePlan::Ranges(ranges) => {
             let boundary = boundary();
-            set_header(&mut h, "content-type", &format!("multipart/byteranges; boundary={boundary}"));
+            set_header(
+                &mut h,
+                "content-type",
+                &format!("multipart/byteranges; boundary={boundary}"),
+            );
             let mut body: Vec<u8> = Vec::new();
             for (s, e) in &ranges {
                 body.extend_from_slice(
@@ -725,7 +756,11 @@ fn file_response(
             }
             body.extend_from_slice(format!("--{boundary}--").as_bytes());
             set_header(&mut h, "content-length", &body.len().to_string());
-            Ok(finish(h, if head { Vec::new() } else { body }, StatusCode::PARTIAL_CONTENT))
+            Ok(finish(
+                h,
+                if head { Vec::new() } else { body },
+                StatusCode::PARTIAL_CONTENT,
+            ))
         }
     }
 }
@@ -787,7 +822,10 @@ fn parse_range(hdr: &str, size: u64) -> RangePlan {
                 let e = py_int(es)?;
                 // Saturate: a suffix like `bytes=--<i64::MIN>` must land
                 // on py's "unsatisfiable" (416), not wrap to a valid 206.
-                Some((std::cmp::max((size as i64).saturating_sub(e), 0), size as i64))
+                Some((
+                    std::cmp::max((size as i64).saturating_sub(e), 0),
+                    size as i64,
+                ))
             } else {
                 let s = py_int(ss)?;
                 let e = if es.is_empty() {
@@ -950,7 +988,10 @@ fn push(h: &mut Vec<(HeaderName, HeaderValue)>, name: &str, value: &str) {
 }
 
 fn set_header(h: &mut Vec<(HeaderName, HeaderValue)>, name: &str, value: &str) {
-    if let Some(e) = h.iter_mut().find(|(n, _)| n.as_str().eq_ignore_ascii_case(name)) {
+    if let Some(e) = h
+        .iter_mut()
+        .find(|(n, _)| n.as_str().eq_ignore_ascii_case(name))
+    {
         e.1 = HeaderValue::from_str(value).expect("header value");
     } else {
         push(h, name, value);
@@ -958,7 +999,10 @@ fn set_header(h: &mut Vec<(HeaderName, HeaderValue)>, name: &str, value: &str) {
 }
 
 fn finish(h: Vec<(HeaderName, HeaderValue)>, body: Vec<u8>, status: StatusCode) -> Response {
-    let mut res = Response::builder().status(status).body(Body::from(body)).unwrap();
+    let mut res = Response::builder()
+        .status(status)
+        .body(Body::from(body))
+        .unwrap();
     for (n, v) in h {
         res.headers_mut().append(n, v);
     }
@@ -968,10 +1012,15 @@ fn finish(h: Vec<(HeaderName, HeaderValue)>, body: Vec<u8>, status: StatusCode) 
 /// `PlainTextResponse` — `text/plain; charset=utf-8`, content-length first
 /// (init_headers appends it before content-type).
 fn plaintext(status: StatusCode, body: &str, extra: &[(String, String)]) -> Response {
-    let mut res = Response::builder().status(status).body(Body::from(body.to_string())).unwrap();
+    let mut res = Response::builder()
+        .status(status)
+        .body(Body::from(body.to_string()))
+        .unwrap();
     for (k, v) in extra {
-        res.headers_mut()
-            .append(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+        res.headers_mut().append(
+            HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            HeaderValue::from_str(v).unwrap(),
+        );
     }
     res.headers_mut().append(
         header::CONTENT_LENGTH,
@@ -992,7 +1041,10 @@ mod tests {
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut m = HeaderMap::new();
         for (k, v) in pairs {
-            m.insert(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+            m.insert(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
         }
         m
     }
@@ -1004,7 +1056,10 @@ mod tests {
         assert_eq!(jinja_tojson(&Value::Null), "null");
         assert_eq!(jinja_tojson(&Value::String("abc".into())), "\"abc\"");
         assert_eq!(jinja_tojson(&json_str("あ")), "\"\\u3042\"");
-        assert_eq!(jinja_tojson(&json_str("<a&'>")), "\"\\u003ca\\u0026\\u0027\\u003e\"");
+        assert_eq!(
+            jinja_tojson(&json_str("<a&'>")),
+            "\"\\u003ca\\u0026\\u0027\\u003e\""
+        );
         // keys sort alphabetically — jinja2 tojson passes sort_keys=True
         let snap = serde_json::json!({"owner":"h","revision":3,"hiddenRoots":["r1","あ/折"]});
         assert_eq!(
@@ -1053,7 +1108,11 @@ mod tests {
     fn index_caller_guest_grant_renders_guest_viewer() {
         let store = crate::guest::GuestStore::new();
         let token = store
-            .issue("alice@example.com", "s1", std::time::Duration::from_secs(60))
+            .issue(
+                "alice@example.com",
+                "s1",
+                std::time::Duration::from_secs(60),
+            )
             .unwrap();
         let h = hdrs(&[("cookie", &format!("bookq_guest={token}"))]);
         match index_caller(false, "s", None, &member_dir(), &h, &store) {
@@ -1071,7 +1130,11 @@ mod tests {
         // even the read-only shell.
         let store = crate::guest::GuestStore::new();
         let token = store
-            .issue("stranger@example.com", "s1", std::time::Duration::from_secs(60))
+            .issue(
+                "stranger@example.com",
+                "s1",
+                std::time::Duration::from_secs(60),
+            )
             .unwrap();
         let h = hdrs(&[("cookie", &format!("bookq_guest={token}"))]);
         assert!(matches!(
@@ -1143,7 +1206,10 @@ mod tests {
     #[test]
     fn viewer_branch_substitutes_globals() {
         let out = render_index(TEMPLATE, &ctx()).unwrap();
-        assert!(out.contains("<html lang=\"ja\" class=\"\">"), "ua class empty");
+        assert!(
+            out.contains("<html lang=\"ja\" class=\"\">"),
+            "ua class empty"
+        );
         assert!(out.contains("window.__BOOKQ_TEST_MODE__ = \"false\";"));
         assert!(out.contains("window.__BOOKQ_VISIBILITY_OWNER__ = \"deadbeef\";"));
         assert!(out.contains(
@@ -1168,9 +1234,7 @@ mod tests {
         // the JS side reads this verbatim for position reads.
         c.user_key = Some("guest:alice@example.com".into());
         let out = render_index(TEMPLATE, &c).unwrap();
-        assert!(out.contains(
-            "window.__BOOKQ_PROGRESS_USER__ = \"guest:alice@example.com\";"
-        ));
+        assert!(out.contains("window.__BOOKQ_PROGRESS_USER__ = \"guest:alice@example.com\";"));
     }
 
     #[test]
@@ -1246,25 +1310,31 @@ mod tests {
         assert_eq!(p("bytes=0-99"), "[(0, 100)]");
         assert_eq!(p("bytes=50-"), "[(50, 100)]");
         assert_eq!(p("bytes=-20"), "[(80, 100)]");
-        assert_eq!(p("bytes=0-500"), "[(0, 100)]");           // clamped
+        assert_eq!(p("bytes=0-500"), "[(0, 100)]"); // clamped
         assert_eq!(p("bytes=5-9"), "[(5, 10)]");
         assert_eq!(p("bytes=0-1,5-9"), "[(0, 2), (5, 10)]");
-        assert_eq!(p("bytes=0-5,5-9"), "[(0, 10)]");           // merge
-        assert_eq!(p("bytes=5-9,0-2"), "[(0, 3), (5, 10)]");   // sorted
+        assert_eq!(p("bytes=0-5,5-9"), "[(0, 10)]"); // merge
+        assert_eq!(p("bytes=5-9,0-2"), "[(0, 3), (5, 10)]"); // sorted
         assert_eq!(p("garbage"), "400:Malformed range header.");
         assert_eq!(p("items=0-9"), "400:Only support bytes range");
         assert_eq!(p("bytes="), "400:Range header: range must be requested");
         assert_eq!(p("bytes=-"), "400:Range header: range must be requested");
         assert_eq!(p("bytes=abc"), "400:Range header: range must be requested");
-        assert_eq!(p("bytes=50-40"), "400:Range header: start must be less than end");
+        assert_eq!(
+            p("bytes=50-40"),
+            "400:Range header: start must be less than end"
+        );
         assert_eq!(p("bytes=100-"), "416");
         assert_eq!(p("bytes=200-300"), "416");
-        assert_eq!(p("bytes=-0"), "416");                       // start==size
+        assert_eq!(p("bytes=-0"), "416"); // start==size
         assert_eq!(p("bytes=+5-9"), "[(5, 10)]");
         assert_eq!(p("bytes=1_0-2_0"), "[(10, 21)]");
         assert_eq!(p("bytes=9_9-"), "[(99, 100)]");
         // >100 comma parts → ignore the header entirely (full body)
-        let many = (0..101).map(|i| format!("{i}-{i}")).collect::<Vec<_>>().join(",");
+        let many = (0..101)
+            .map(|i| format!("{i}-{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
         assert_eq!(p(&format!("bytes={many}")), "full");
     }
 
@@ -1308,7 +1378,13 @@ mod tests {
         let res = file_response(&p, &md, "text/plain", &[], NO_CACHE, &req, false, true).unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let hs = hdr_list(&res);
-        assert_eq!(hs[0], ("content-type".to_string(), "text/plain; charset=utf-8".to_string()));
+        assert_eq!(
+            hs[0],
+            (
+                "content-type".to_string(),
+                "text/plain; charset=utf-8".to_string()
+            )
+        );
         assert_eq!(hs[1].0, "accept-ranges");
         assert_eq!(hs[2].0, "content-length");
         assert_eq!(hs[3].0, "last-modified");
@@ -1318,19 +1394,52 @@ mod tests {
         assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() == 34);
 
         // if-none-match → 304 keeping only etag + cache-control, in order
-        let res2 = file_response(&p, &md, "text/plain", &[], NO_CACHE, &hdrs(&[("if-none-match", &etag)]), false, true).unwrap();
+        let res2 = file_response(
+            &p,
+            &md,
+            "text/plain",
+            &[],
+            NO_CACHE,
+            &hdrs(&[("if-none-match", &etag)]),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(res2.status(), StatusCode::NOT_MODIFIED);
         let h2 = hdr_list(&res2);
-        assert_eq!(h2, vec![
-            ("etag".to_string(), etag.clone()),
-            ("cache-control".to_string(), "no-cache".to_string()),
-        ]);
+        assert_eq!(
+            h2,
+            vec![
+                ("etag".to_string(), etag.clone()),
+                ("cache-control".to_string(), "no-cache".to_string()),
+            ]
+        );
         // weak etag compare
-        let res3 = file_response(&p, &md, "text/plain", &[], NO_CACHE, &hdrs(&[("if-none-match", &format!("W/{etag}"))]), false, true).unwrap();
+        let res3 = file_response(
+            &p,
+            &md,
+            "text/plain",
+            &[],
+            NO_CACHE,
+            &hdrs(&[("if-none-match", &format!("W/{etag}"))]),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(res3.status(), StatusCode::NOT_MODIFIED);
         // if-modified-since
         let lm = hs[3].1.clone();
-        let res4 = file_response(&p, &md, "text/plain", &[], NO_CACHE, &hdrs(&[("if-modified-since", &lm)]), false, true).unwrap();
+        let res4 = file_response(
+            &p,
+            &md,
+            "text/plain",
+            &[],
+            NO_CACHE,
+            &hdrs(&[("if-modified-since", &lm)]),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(res4.status(), StatusCode::NOT_MODIFIED);
     }
 
@@ -1342,24 +1451,46 @@ mod tests {
         assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(res.headers()["content-range"], "bytes 2-4/10");
         assert_eq!(res.headers()["content-length"], "3");
-        let body = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes();
+        let body = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
         assert_eq!(&body[..], b"234");
 
         // HEAD: same headers, no body
         let res = file_response(&p, &md, "text/plain", &[], NO_CACHE, &req, true, true).unwrap();
         assert_eq!(res.headers()["content-range"], "bytes 2-4/10");
         assert_eq!(res.headers()["content-length"], "3");
-        let body = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes();
+        let body = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
         assert!(body.is_empty());
 
         // multipart
-        let res = file_response(&p, &md, "text/plain", &[], NO_CACHE, &hdrs(&[("range", "bytes=0-1,4-5")]), false, true).unwrap();
+        let res = file_response(
+            &p,
+            &md,
+            "text/plain",
+            &[],
+            NO_CACHE,
+            &hdrs(&[("range", "bytes=0-1,4-5")]),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
         let ct = res.headers()["content-type"].to_str().unwrap().to_string();
         let boundary = ct.strip_prefix("multipart/byteranges; boundary=").unwrap();
         assert_eq!(boundary.len(), 26);
-        let cl = res.headers()["content-length"].to_str().unwrap().to_string();
-        let body = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes();
+        let cl = res.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
         let expect = format!(
             "--{b}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 0-1/10\r\n\r\n01\r\n--{b}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 4-5/10\r\n\r\n45\r\n--{b}--",
             b = boundary
@@ -1368,16 +1499,45 @@ mod tests {
         assert_eq!(cl, expect.len().to_string());
 
         // malformed / unsatisfiable
-        let res = file_response(&p, &md, "text/plain", &[], NO_CACHE, &hdrs(&[("range", "items=0-1")]), false, true).unwrap();
+        let res = file_response(
+            &p,
+            &md,
+            "text/plain",
+            &[],
+            NO_CACHE,
+            &hdrs(&[("range", "items=0-1")]),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
-        let res = file_response(&p, &md, "text/plain", &[], NO_CACHE, &hdrs(&[("range", "bytes=100-")]), false, true).unwrap();
+        let res = file_response(
+            &p,
+            &md,
+            "text/plain",
+            &[],
+            NO_CACHE,
+            &hdrs(&[("range", "bytes=100-")]),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(res.headers()["content-range"], "bytes */10");
 
         // i64::MIN-magnitude suffix: py bigint → unsatisfiable, not a wrap.
-        let res = file_response(&p, &md, "text/plain", &[], NO_CACHE,
-            &hdrs(&[("range", "bytes=--9223372036854775808")]), false, true).unwrap();
+        let res = file_response(
+            &p,
+            &md,
+            "text/plain",
+            &[],
+            NO_CACHE,
+            &hdrs(&[("range", "bytes=--9223372036854775808")]),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     }
 
@@ -1386,10 +1546,29 @@ mod tests {
         // FileResponse.__call__ has no is_not_modified — sw.js/favicon
         // answer 200 even on a matching If-None-Match.
         let (p, md) = tmpfile("sw.js", b"self.__sw = 1;");
-        let res = file_response(&p, &md, "application/javascript", &[], &[], &hdrs(&[]), false, false).unwrap();
+        let res = file_response(
+            &p,
+            &md,
+            "application/javascript",
+            &[],
+            &[],
+            &hdrs(&[]),
+            false,
+            false,
+        )
+        .unwrap();
         let etag = res.headers()["etag"].to_str().unwrap().to_string();
-        let res = file_response(&p, &md, "application/javascript", &[], &[],
-            &hdrs(&[("if-none-match", &etag)]), false, false).unwrap();
+        let res = file_response(
+            &p,
+            &md,
+            "application/javascript",
+            &[],
+            &[],
+            &hdrs(&[("if-none-match", &etag)]),
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(res.headers().get("content-length").is_some());
     }

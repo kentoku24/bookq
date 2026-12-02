@@ -315,7 +315,7 @@ class TreeRepository(
     }
 
     companion object {
-        const val POLL_INTERVAL_MS = 15_000L
+        const val POLL_INTERVAL_MS = 3_000L
         private const val FULL_RETRY_MS = 5_000L
         private const val MAX_FULL_RETRIES = 8
     }

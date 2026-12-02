@@ -233,17 +233,14 @@ async fn guest_write_guard(
     // `== x || starts_with(x + "/")` like the neighbors: any future
     // sub-route (per-work position, history) is private for the same
     // reason and must not slip past the guard unmarked.
-    let positions_path = path == "/api/v1/reading-positions"
-        || path.starts_with("/api/v1/reading-positions/");
+    let positions_path =
+        path == "/api/v1/reading-positions" || path.starts_with("/api/v1/reading-positions/");
     if (safe_method && !admin_path && !library_path && !positions_path)
         || path == "/api/v1/guest/redeem"
     {
         return next.run(req).await;
     }
-    if matches!(
-        st.resolve(req.headers()),
-        auth::Caller::Guest(_)
-    ) {
+    if matches!(st.resolve(req.headers()), auth::Caller::Guest(_)) {
         return state::detail(StatusCode::FORBIDDEN, "guest access is read-only");
     }
     next.run(req).await
@@ -507,7 +504,12 @@ async fn folder_visibility(State(st): State<AppState>, req: Request<Body>) -> Re
     let headers = req.headers().clone();
     match *req.method() {
         axum::http::Method::GET => {
-            serve::maybe_gzip(&headers, state::get_folder_visibility(&st, &key).await, true).await
+            serve::maybe_gzip(
+                &headers,
+                state::get_folder_visibility(&st, &key).await,
+                true,
+            )
+            .await
         }
         axum::http::Method::PUT => {
             let (_parts, body) = req.into_parts();
@@ -623,21 +625,19 @@ pub(crate) fn corrupt_session(st: &AppState, headers: &axum::http::HeaderMap) ->
     )
 }
 
-
 /// `GET /` — the Jinja shell: viewer page for identified callers, the
 /// login page for everyone else (200, not a redirect).
 async fn shell_index(State(st): State<AppState>, req: Request<Body>) -> Response {
     if !matches!(
-            *req.method(),
-            axum::http::Method::GET | axum::http::Method::HEAD
-        )
-    {
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     let head = *req.method() == axum::http::Method::HEAD;
     let headers = req.headers().clone();
-    let thumb_perf = st.test_mode
-        && shell::first_query_param(req.uri(), "thumb_perf").as_deref() == Some("1");
+    let thumb_perf =
+        st.test_mode && shell::first_query_param(req.uri(), "thumb_perf").as_deref() == Some("1");
     let user = shell::index_caller(
         st.test_mode,
         &st.secret_key,
@@ -678,16 +678,12 @@ async fn shell_index(State(st): State<AppState>, req: Request<Body>) -> Response
 /// `GET|HEAD /sw.js` — public FileResponse with `Service-Worker-Allowed: /`.
 async fn serve_sw(State(st): State<AppState>, req: Request<Body>) -> Response {
     if corrupt_session(&st, req.headers()) {
-        return state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid session",
-        );
+        return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "invalid session");
     }
     if !matches!(
-            *req.method(),
-            axum::http::Method::GET | axum::http::Method::HEAD
-        )
-    {
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     let head = *req.method() == axum::http::Method::HEAD;
@@ -713,16 +709,12 @@ async fn serve_sw(State(st): State<AppState>, req: Request<Body>) -> Response {
 /// `GET|HEAD /favicon.ico` — public FileResponse, day-long cache.
 async fn serve_favicon(State(st): State<AppState>, req: Request<Body>) -> Response {
     if corrupt_session(&st, req.headers()) {
-        return state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid session",
-        );
+        return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "invalid session");
     }
     if !matches!(
-            *req.method(),
-            axum::http::Method::GET | axum::http::Method::HEAD
-        )
-    {
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     let head = *req.method() == axum::http::Method::HEAD;
@@ -747,16 +739,12 @@ async fn serve_favicon(State(st): State<AppState>, req: Request<Body>) -> Respon
 /// NoCacheStaticFiles: realpath containment, no-cache, 304 + range.
 async fn serve_static(State(st): State<AppState>, req: Request<Body>) -> Response {
     if corrupt_session(&st, req.headers()) {
-        return state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid session",
-        );
+        return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "invalid session");
     }
     if !matches!(
-            *req.method(),
-            axum::http::Method::GET | axum::http::Method::HEAD
-        )
-    {
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     let head = *req.method() == axum::http::Method::HEAD;
@@ -830,10 +818,8 @@ async fn api_version(State(st): State<AppState>, req: Request<Body>) -> Response
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     serve::maybe_gzip(&headers, res, true).await
 }
 
@@ -933,8 +919,10 @@ async fn library_upload_finalize(
     library::upload_finalize(&st, &id, &user.email).await
 }
 
-/// `/api/v1/index/refresh` — authed POST; synchronous rebuild under the
-/// same swap semantics as the background gate, `{status,folders}`.
+/// `/api/v1/index/refresh` — authed POST. With no JSON `path` this keeps
+/// the original synchronous full-rebuild contract. With
+/// `{"path":"some/subtree"}` it refreshes that library-relative file or
+/// directory synchronously, reusing unchanged sibling scans where possible.
 async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response {
     if req.method() != axum::http::Method::POST {
         return method_not_allowed("POST");
@@ -943,23 +931,98 @@ async fn api_refresh(State(st): State<AppState>, req: Request<Body>) -> Response
         return unauthenticated();
     }
     let headers = req.headers().clone();
-    match folders::force_rebuild(&st.index, &st.library).await {
-        Some(folders) => {
-            let mut res = Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from(format!("{{\"status\":\"ok\",\"folders\":{folders}}}")))
-                .unwrap();
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            serve::maybe_gzip(&headers, res, true).await
+    let (_parts, body) = req.into_parts();
+    let body = http_body_util::Limited::new(body, 64 * 1024);
+    let body = match http_body_util::BodyExt::collect(body).await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => return state::detail(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    };
+    let scoped_path = if body.is_empty() {
+        None
+    } else {
+        let v: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return state::detail(StatusCode::BAD_REQUEST, "invalid JSON body"),
+        };
+        let Some(obj) = v.as_object() else {
+            return state::detail(StatusCode::BAD_REQUEST, "body must be an object");
+        };
+        if obj.keys().any(|k| k != "path") {
+            return state::detail(StatusCode::BAD_REQUEST, "unknown request field");
         }
-        None => state::detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "index build failed",
-        ),
-    }
+        match obj.get("path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(p)) => Some(p.clone()),
+            _ => return state::detail(StatusCode::BAD_REQUEST, "path must be a string"),
+        }
+    };
+
+    let json = if let Some(raw) = scoped_path {
+        if raw.chars().count() > 4096 {
+            return state::detail(StatusCode::BAD_REQUEST, "invalid library-relative path");
+        }
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            // A root refresh is the explicit full rebuild.
+            match folders::force_rebuild_detailed(&st.index, &st.library).await {
+                Some(r) => serde_json::json!({
+                    "status":"ok",
+                    "folders":r.folders,
+                    "generation":r.generation,
+                    "changed":r.changed,
+                    "partial":false,
+                }),
+                None => {
+                    return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed")
+                }
+            }
+        } else {
+            if trimmed.starts_with('/')
+                || trimmed.contains('\\')
+                || trimmed
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return state::detail(StatusCode::BAD_REQUEST, "invalid library-relative path");
+            }
+            let target = st.library.join(trimmed);
+            if !serve::is_within(&st.library, &target) {
+                return state::detail(StatusCode::FORBIDDEN, "path escapes library");
+            }
+            match folders::refresh_path(&st.index, &st.library, trimmed).await {
+                Some(r) => serde_json::json!({
+                    "status":"ok",
+                    "folders":r.folders,
+                    "generation":r.generation,
+                    "changed":r.changed,
+                    "partial":r.partial,
+                    "path":trimmed,
+                }),
+                None => return state::detail(StatusCode::CONFLICT, "index is not ready"),
+            }
+        }
+    } else {
+        match folders::force_rebuild_detailed(&st.index, &st.library).await {
+            Some(r) => serde_json::json!({
+                "status":"ok",
+                "folders":r.folders,
+                "generation":r.generation,
+                "changed":r.changed,
+                "partial":false,
+            }),
+            None => return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "index build failed"),
+        }
+    };
+
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::from(json.to_string()))
+        .unwrap();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    serve::maybe_gzip(&headers, res, true).await
 }
 
 /// `/image/{*path}` — a v1 contract path (media is not versioned) for plain
@@ -1016,9 +1079,11 @@ async fn serve_thumb(State(st): State<AppState>, req: Request<Body>) -> Response
     let cache = st.thumb_cache.clone();
     let path = path.into_owned();
     // /thumb is outside the gzip prefixes.
-    tokio::task::spawn_blocking(move || thumbs::thumb(&library, &cache, &path, q.get("w"), &headers))
-        .await
-        .unwrap_or_else(|_| state::detail(StatusCode::INTERNAL_SERVER_ERROR, "task failed"))
+    tokio::task::spawn_blocking(move || {
+        thumbs::thumb(&library, &cache, &path, q.get("w"), &headers)
+    })
+    .await
+    .unwrap_or_else(|_| state::detail(StatusCode::INTERNAL_SERVER_ERROR, "task failed"))
 }
 
 /// `/view/{*path}` — passthrough formats serve natively; normalized
@@ -1046,11 +1111,9 @@ async fn serve_view(State(st): State<AppState>, req: Request<Body>) -> Response 
     let cache = st.thumb_cache.clone();
     let path = path.into_owned();
     // /view is outside the gzip prefixes.
-    tokio::task::spawn_blocking(move || {
-        thumbs::view(&library, &cache, &path, q.get("w"), &headers)
-    })
-    .await
-    .unwrap_or_else(|_| state::detail(StatusCode::INTERNAL_SERVER_ERROR, "task failed"))
+    tokio::task::spawn_blocking(move || thumbs::view(&library, &cache, &path, q.get("w"), &headers))
+        .await
+        .unwrap_or_else(|_| state::detail(StatusCode::INTERNAL_SERVER_ERROR, "task failed"))
 }
 
 /// `/api/v1/thumb-sprite` — v1 contract.
@@ -1088,7 +1151,10 @@ async fn api_thumb_sprite(State(st): State<AppState>, req: Request<Body>) -> Res
 /// `GET /.well-known/assetlinks.json` — public Android Digital Asset Links
 /// statements used by domain verification and Chrome Auth Tab (#701).
 async fn serve_assetlinks(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     assetlinks::response(&st.assetlinks)
@@ -1103,10 +1169,7 @@ async fn serve_assetlinks(State(st): State<AppState>, req: Request<Body>) -> Res
 
 /// Missing OAuth config answers 501 (no upstream fallback exists anymore).
 fn auth_unconfigured() -> Response {
-    state::detail(
-        StatusCode::NOT_IMPLEMENTED,
-        "oauth not configured",
-    )
+    state::detail(StatusCode::NOT_IMPLEMENTED, "oauth not configured")
 }
 
 /// A corrupt session cookie answers 500 like starlette's middleware.
@@ -1119,7 +1182,10 @@ pub(crate) fn corrupt_session_response() -> Response {
 /// canonical callback URL, because the user-configured ingress host may be
 /// an alias while OAuth must return to configured `BASE_URL`.
 async fn auth_native_config(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     let body = match st.auth_flow.as_ref() {
@@ -1139,7 +1205,10 @@ async fn auth_native_config(State(st): State<AppState>, req: Request<Body>) -> R
 }
 
 async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     // `redirect_mode` is zero-or-one. Query<HashMap> would collapse a
@@ -1152,8 +1221,7 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
         .filter(|part| {
             part.split('=').next().is_some_and(|raw_key| {
                 let plus_decoded = raw_key.replace('+', " ");
-                percent_encoding::percent_decode_str(&plus_decoded)
-                    .decode_utf8_lossy()
+                percent_encoding::percent_decode_str(&plus_decoded).decode_utf8_lossy()
                     == "redirect_mode"
             })
         })
@@ -1188,10 +1256,7 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
         && !q.contains_key("redirect_mode")
         && !st.allow_legacy_native_auth
     {
-        return state::detail(
-            StatusCode::FORBIDDEN,
-            "legacy native auth disabled",
-        );
+        return state::detail(StatusCode::FORBIDDEN, "legacy native auth disabled");
     }
     let Some(flow) = st.auth_flow.clone() else {
         return auth_unconfigured();
@@ -1206,7 +1271,10 @@ async fn auth_login(State(st): State<AppState>, req: Request<Body>) -> Response 
 }
 
 async fn auth_callback(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     let Some(flow) = st.auth_flow.clone() else {
@@ -1249,14 +1317,15 @@ async fn auth_callback(State(st): State<AppState>, req: Request<Body>) -> Respon
 fn clear_guest_cookie(res: &mut Response) {
     res.headers_mut().append(
         header::SET_COOKIE,
-        HeaderValue::from_static(
-            "bookq_guest=; path=/; Max-Age=0; httponly; samesite=lax; secure",
-        ),
+        HeaderValue::from_static("bookq_guest=; path=/; Max-Age=0; httponly; samesite=lax; secure"),
     );
 }
 
 async fn auth_logout(State(st): State<AppState>, req: Request<Body>) -> Response {
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
         return method_not_allowed("GET, HEAD");
     }
     // #373: logout is a state-changing GET — refuse cross-site
@@ -1344,7 +1413,10 @@ async fn guest_redeem(State(st): State<AppState>, req: Request<Body>) -> Respons
     ) {
         return corrupt_session_response();
     }
-    if !st.guest_redeem_limit.check(&oauth::client_ip(req.headers())) {
+    if !st
+        .guest_redeem_limit
+        .check(&oauth::client_ip(req.headers()))
+    {
         return state::detail(StatusCode::TOO_MANY_REQUESTS, "too many requests");
     }
 
@@ -1364,10 +1436,7 @@ async fn guest_redeem(State(st): State<AppState>, req: Request<Body>) -> Respons
     let Some(token) = token.filter(|t| guest::valid_token_shape(t)) else {
         return state::detail(StatusCode::BAD_REQUEST, "invalid token");
     };
-    if matches!(
-        st.resolve(&headers),
-        auth::Caller::User(_)
-    ) {
+    if matches!(st.resolve(&headers), auth::Caller::User(_)) {
         let mut res = Response::builder()
             .status(StatusCode::OK)
             .body(Body::from("{\"ok\":true}"))
@@ -1399,10 +1468,8 @@ async fn guest_redeem(State(st): State<AppState>, req: Request<Body>) -> Respons
             );
             // The response carries a credential (Set-Cookie) — never let
             // a shared cache store it, matching `/api/v1/auth/token`.
-            res.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            );
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             if let Ok(v) = HeaderValue::from_str(&format!(
                 "bookq_guest={token}; path=/; Max-Age={max_age}; httponly; samesite=lax; secure"
             )) {
@@ -1442,7 +1509,8 @@ fn authority_host(authority: &str) -> Option<String> {
 fn loopback_authority(authority: &str) -> bool {
     authority_host(authority).is_some_and(|h| {
         h.eq_ignore_ascii_case("localhost")
-            || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            || h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     })
 }
 
@@ -1513,9 +1581,7 @@ async fn reader_sync_ws(State(st): State<AppState>, req: Request<Body>) -> Respo
             // transport dying mid-stream without a close frame.
             wsu.max_message_size(256 * 1024)
                 .max_frame_size(256 * 1024)
-                .on_upgrade(move |socket| {
-                    reader_sync_conn(socket, st2, user, guest_token)
-                })
+                .on_upgrade(move |socket| reader_sync_conn(socket, st2, user, guest_token))
         }
         Err(rej) => rej.into_response(),
     }
@@ -1588,17 +1654,12 @@ async fn reader_sync_drain(
     /// Feed one queued item into the sink without flushing — a Bulk
     /// marker expands to every queued bulk frame, in order.
     async fn feed_item(
-        ws_tx: &mut futures_util::stream::SplitSink<
-            axum::extract::ws::WebSocket,
-            Message,
-        >,
+        ws_tx: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, Message>,
         bulk: &std::sync::Mutex<reader_sync::BulkQ>,
         item: reader_sync::OutItem,
     ) -> bool {
         match item {
-            reader_sync::OutItem::Text(raw) => {
-                ws_tx.feed(Message::Text(raw.into())).await.is_ok()
-            }
+            reader_sync::OutItem::Text(raw) => ws_tx.feed(Message::Text(raw.into())).await.is_ok(),
             reader_sync::OutItem::Bulk(n) => {
                 for _ in 0..n {
                     let raw = { bulk.lock().unwrap().pop() };
@@ -1723,7 +1784,8 @@ async fn main() {
         .init();
 
     let bind = std::env::var("BOOKQ_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let library = PathBuf::from(std::env::var("LIBRARY_DIR").unwrap_or_else(|_| "/app/library".into()));
+    let library =
+        PathBuf::from(std::env::var("LIBRARY_DIR").unwrap_or_else(|_| "/app/library".into()));
     // Canonicalize once — `is_within` treats this as the canonical base so
     // per-request checks canonicalize only the target path.
     let library = std::fs::canonicalize(&library).unwrap_or(library);
@@ -1731,9 +1793,8 @@ async fn main() {
     let test_mode = std::env::var("BOOKQ_TEST_MODE")
         .unwrap_or_default()
         .eq_ignore_ascii_case("true");
-    let state_dir = PathBuf::from(
-        std::env::var("BOOKQ_STATE_DIR").unwrap_or_else(|_| "/var/lib/bookq".into()),
-    );
+    let state_dir =
+        PathBuf::from(std::env::var("BOOKQ_STATE_DIR").unwrap_or_else(|_| "/var/lib/bookq".into()));
     // #632: SECRET_KEY signs session cookies, verifies Bearer JWTs and keys
     // the visibility owner HMAC. The .env.example placeholder is public
     // knowledge — refuse to boot with it; empty stays fail-closed (warned),
@@ -1787,9 +1848,8 @@ async fn main() {
     }
     // #631 follow-up: explicit operator opt-in for the `?api_base=` mock-dev
     // flow (#237) — validated bare origins only, never the request param.
-    let csp_extra = parse_csp_extra_origins(
-        &std::env::var("BOOKQ_CSP_EXTRA_ORIGINS").unwrap_or_default(),
-    );
+    let csp_extra =
+        parse_csp_extra_origins(&std::env::var("BOOKQ_CSP_EXTRA_ORIGINS").unwrap_or_default());
     let allow_legacy_native_auth = !matches!(
         std::env::var("BOOKQ_LEGACY_NATIVE_AUTH")
             .unwrap_or_default()
@@ -1823,9 +1883,7 @@ async fn main() {
         build_date: std::env::var("BOOKQ_BUILD_DATE").unwrap_or_else(|_| "unknown".into()),
         // #401: the image ships `web/{static,templates,perf}` at /web; dev
         // points this at the worktree's `web/` for live asset edits.
-        web_dir: PathBuf::from(
-            std::env::var("BOOKQ_WEB_DIR").unwrap_or_else(|_| "/web".into()),
-        ),
+        web_dir: PathBuf::from(std::env::var("BOOKQ_WEB_DIR").unwrap_or_else(|_| "/web".into())),
         // Library write surface: probe once — a read-only deploy keeps every
         // read route but `/api/v1/library/*` answers 503.
         upload_root: library::probe_upload_root(&library),
@@ -1866,9 +1924,7 @@ async fn main() {
             loop {
                 ticker.tick().await;
                 let dir = dir.clone();
-                if let Ok(Err(e)) =
-                    tokio::task::spawn_blocking(move || dir.refresh()).await
-                {
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || dir.refresh()).await {
                     tracing::debug!(error = %e, "user directory refresh failed");
                 }
             }
@@ -1924,7 +1980,10 @@ async fn main() {
         .route(
             oauth::NATIVE_HTTPS_CALLBACK_PATH,
             any(|req: Request<Body>| async move {
-                if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+                if !matches!(
+                    *req.method(),
+                    axum::http::Method::GET | axum::http::Method::HEAD
+                ) {
                     return method_not_allowed("GET, HEAD");
                 }
                 oauth::native_callback_landing()
@@ -1970,10 +2029,12 @@ async fn main() {
                 )
                 .route_layer(axum::extract::DefaultBodyLimit::disable()),
         )
-        .fallback(axum::routing::any(|State(_st): State<AppState>, req: Request<Body>| async move {
-            tracing::warn!(path = %req.uri().path(), "unknown route: answered 501");
-            state::detail(StatusCode::NOT_IMPLEMENTED, "not found")
-        }))
+        .fallback(axum::routing::any(
+            |State(_st): State<AppState>, req: Request<Body>| async move {
+                tracing::warn!(path = %req.uri().path(), "unknown route: answered 501");
+                state::detail(StatusCode::NOT_IMPLEMENTED, "not found")
+            },
+        ))
         // Innermost: runs after vary_session_cookie so its 403s still get
         // `Vary: Cookie`, and before every handler.
         .layer(axum::middleware::from_fn_with_state(
@@ -2001,7 +2062,9 @@ async fn main() {
 
     let addr: SocketAddr = bind.parse().expect("BOOKQ_BIND must be host:port");
     tracing::info!(%addr, "viewer-rs listening (all routes native)");
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind failed");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind failed");
     axum::serve(NoDelayListener(listener), app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -2029,10 +2092,7 @@ mod handler_tests {
     /// Unverifiable callers answer 401 locally (#532: no upstream chain left).
     #[test]
     fn unauthenticated_answers_401() {
-        assert_eq!(
-            unauthenticated().status(),
-            StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(unauthenticated().status(), StatusCode::UNAUTHORIZED);
     }
 
     /// #631: every response gets the baseline headers; HTML additionally
@@ -2139,14 +2199,29 @@ mod handler_tests {
     fn ws_origin_must_match_host_when_present() {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
-        assert!(ws_origin_allowed(&h, false), "native clients may omit Origin");
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example"));
+        assert!(
+            ws_origin_allowed(&h, false),
+            "native clients may omit Origin"
+        );
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example"),
+        );
         assert!(ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
         assert!(!ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example/path"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example/path"),
+        );
         assert!(!ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("javascript://bookq.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("javascript://bookq.example"),
+        );
         assert!(!ws_origin_allowed(&h, false));
     }
 
@@ -2154,22 +2229,40 @@ mod handler_tests {
     fn ws_origin_loopback_fixture_may_use_a_different_port() {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:39041"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4010"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:4010"),
+        );
         assert!(ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:4010"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:4010"),
+        );
         assert!(ws_origin_allowed(&h, false));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
         assert!(!ws_origin_allowed(&h, false));
 
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("bookq.example"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://bookq.example:444"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://bookq.example:444"),
+        );
         assert!(!ws_origin_allowed(&h, false));
-        assert!(ws_origin_allowed(&h, true), "test-mode LAN/fixture ports may differ");
+        assert!(
+            ws_origin_allowed(&h, true),
+            "test-mode LAN/fixture ports may differ"
+        );
 
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("192.0.2.10:8080"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://192.0.2.10:4010"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://192.0.2.10:4010"),
+        );
         assert!(!ws_origin_allowed(&h, false));
         assert!(ws_origin_allowed(&h, true));
     }
@@ -2188,14 +2281,14 @@ mod handler_tests {
             assert!(csp_origin_valid(ok), "{ok} should be valid");
         }
         for bad in [
-            "http://127.0.0.1:4010/api",   // path
-            "http://127.0.0.1:4010?x=1",   // query
-            "javascript:alert(1)",          // wrong scheme
-            "http://",                      // no host
-            "http://host';object-src *",    // CSP injection attempt
-            "http://user@host:1",           // userinfo
-            "127.0.0.1:4010",               // no scheme
-            "http://host name:1",           // space
+            "http://127.0.0.1:4010/api", // path
+            "http://127.0.0.1:4010?x=1", // query
+            "javascript:alert(1)",       // wrong scheme
+            "http://",                   // no host
+            "http://host';object-src *", // CSP injection attempt
+            "http://user@host:1",        // userinfo
+            "127.0.0.1:4010",            // no scheme
+            "http://host name:1",        // space
         ] {
             assert!(!csp_origin_valid(bad), "{bad} should be invalid");
         }
@@ -2215,10 +2308,7 @@ mod handler_tests {
     /// Missing OAuth config answers 501 locally (#532: no proxy fallback).
     #[test]
     fn auth_unconfigured_answers_501() {
-        assert_eq!(
-            auth_unconfigured().status(),
-            StatusCode::NOT_IMPLEMENTED
-        );
+        assert_eq!(auth_unconfigured().status(), StatusCode::NOT_IMPLEMENTED);
     }
 
     /// #359: `/api/v1/version` requires auth; health stays public.
@@ -2226,12 +2316,14 @@ mod handler_tests {
     async fn version_requires_auth_health_stays_public() {
         // Unauthenticated version is 401 — sha/build_date must not leak.
         let st = hook_state(false);
-        let (status, body) = body_json(
-            api_version(State(st.clone()), http_req("GET", "/api/v1/version", "")).await,
-        )
-        .await;
+        let (status, body) =
+            body_json(api_version(State(st.clone()), http_req("GET", "/api/v1/version", "")).await)
+                .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body, serde_json::json!({"detail": "authentication required"}));
+        assert_eq!(
+            body,
+            serde_json::json!({"detail": "authentication required"})
+        );
         // Health stays public for uptime probes.
         let (status, body) =
             body_json(api_health(State(st), http_req("GET", "/api/v1/health", "")).await).await;
@@ -2397,12 +2489,19 @@ mod handler_tests {
                 "report-post",
                 http_req("POST", "/api/v1/pair-report", r#"{"id":"x"}"#),
             ),
-            ("report-get", http_req("GET", "/api/v1/pair-report?id=x", "")),
+            (
+                "report-get",
+                http_req("GET", "/api/v1/pair-report?id=x", ""),
+            ),
         ] {
             let (status, body) =
                 body_json(pair_report::handle_report(State(st.clone()), req).await).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{handler}");
-            assert_eq!(body, serde_json::json!({"detail": "Not Found"}), "{handler}");
+            assert_eq!(
+                body,
+                serde_json::json!({"detail": "Not Found"}),
+                "{handler}"
+            );
         }
         let (status, body) = body_json(
             pair_report::handle_reset(

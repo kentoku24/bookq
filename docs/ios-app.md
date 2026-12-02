@@ -199,7 +199,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 - タイル/リスト/カード切替（永続化）、マルチサムネスプライト、
   単一子 flatten、self-tile（直下画像・混合フォルダの「このフォルダを読む」）、
   `N 件` カウンタ、`続きから: <name> p.<page>` ピル。
-- ツリー自動更新: web の fill-poll 相当（15s 間隔・active 時のみ、
+- ツリー自動更新: web の fill-poll 相当（3s 間隔・active 時のみ、
   `?since=<gen>` 差分）。手動「再読み込み」は /api/v1/index/refresh + 強制再取得。
 - 隠しルート: GET で読み取り、トップレベルでフィルタ +
   「隠しルートを表示」トグル（web の 全表示 相当）。hide/unhide 操作 UI は Phase 5。

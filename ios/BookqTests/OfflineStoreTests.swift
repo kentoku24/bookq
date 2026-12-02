@@ -273,19 +273,33 @@ final class OfflineStoreTests: XCTestCase {
             if path.hasSuffix("p1.jpg") {
                 return .init(status: 200, body: Data([1]))
             }
-            Thread.sleep(forTimeInterval: 1.0)
+            Thread.sleep(forTimeInterval: 2.0)
             return .init(status: 200, body: Data([1]))
         }
         let s = wiredStore()
         s.download(path: "w", leaves: ["w"])
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        let first = s.fileURL(folder: "w", name: "p1.jpg")
+        var firstLanded = false
+        for _ in 0..<200 {
+            if FileManager.default.fileExists(atPath: first.path) {
+                firstLanded = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(firstLanded)
         s.stop(path: "w")
-        try? await Task.sleep(nanoseconds: 1_600_000_000)
+        var rec: OfflineStore.LeafRecord?
+        for _ in 0..<300 {
+            rec = s.records["w"]
+            if rec != nil { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         // The in-flight image finishes (URLProtocol sleep isn't
         // interruptible); the record keeps whatever landed — partial.
-        let rec = s.records["w"]
         XCTAssertNotNil(rec)
-        XCTAssertLessThan(rec!.cachedCount, rec!.pageCount)
+        guard let rec else { return }
+        XCTAssertLessThan(rec.cachedCount, rec.pageCount)
         XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .partial)
     }
 

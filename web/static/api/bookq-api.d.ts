@@ -49,6 +49,9 @@ export type ImagesResult = NonNullable<
 export type PutVisibilityBody = NonNullable<
   NonNullable<operations['putFolderVisibility']['requestBody']>['content']['application/json']
 >;
+export type RefreshIndexResult = NonNullable<
+  operations['refreshIndex']['responses'][200]['content']['application/json']
+>;
 
 export interface FetchOpts {
   fetch?: typeof fetch;
@@ -100,6 +103,7 @@ export interface BookqApiShape {
   getPositions(query?: PositionsQuery, opts?: FetchOpts): Promise<ReadingPosition[]>;
   putPosition(rec: PutPositionBody & { folder: string }, opts?: FetchOpts): Promise<PutPositionResult>;
   deletePositions(query?: DeletePositionsQuery, opts?: FetchOpts): Promise<boolean>;
+  refreshIndex(path?: string | null, opts?: FetchOpts): Promise<RefreshIndexResult>;
   getVisibility(opts?: FetchOpts): Promise<FolderVisibility>;
   putVisibility(root: string, hidden: boolean, owner: string, opts?: FetchOpts): Promise<FolderVisibility>;
 }

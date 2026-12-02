@@ -82,6 +82,12 @@ issue タイトルからスラッグを生成する:
 
 - `api/` または `scripts/api/` 配下を変更したら `./scripts/api/codegen.sh` を実行し、生成物 (`api/dist/*.json`、`web/static/api/api-types.d.ts`) を同じコミットに含めること。生成物の手編集は禁止 — `api-spec-lint` の codegen-drift ジョブが stale な生成物を検出して PR を落とす (#636)。codegen.sh は `npx` (openapi-typescript) と `uv run` (pyyaml) を使う — CI では両方 agent フェーズ前に用意済み。契約の正本規約は `api/README.md`。
 
+### Rust フォーマット (#704)
+
+- Rust コードは rustfmt-clean が前提 — `.github/workflows/rust.yml` の `fmt` ジョブが `cargo fmt --all -- --check` を強制する。`rust/**` を変更するコミット前に `cd rust && cargo fmt --all` を通すこと。
+- rustfmt.toml は置かず default style のまま。toolchain は CI・ローカルとも floating `stable` channel — 大きめの format 適用前には `rustup update stable` で rustfmt 版差による drift を避ける。
+- 大規模 format コミットの blame ノイズは `.git-blame-ignore-revs` で吸収する (`git config blame.ignoreRevsFile .git-blame-ignore-revs`)。
+
 ### テスト
 
 ```bash

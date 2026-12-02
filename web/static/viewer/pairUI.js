@@ -48,6 +48,7 @@
     'server-ws': 'サーバー経由',
     'webrtc-dc': '端末間直接',
   };
+  const ROLE_LABEL = { leader: '開始者', follower: '参加者' };
   const SIDE_LABEL = { right: '右側担当', left: '左側担当' };
   const TRUST_LABEL = { member: 'メンバー', guest: 'ゲスト' };
   // Wire-stable reason codes → user-facing text (#158). The protocol
@@ -66,7 +67,7 @@
     credentials_lost: '接続情報が失われました。もう一度ペアリングしてください',
     peer_offline: '相手がオフラインです',
     not_paired: 'ペアが成立していません',
-    not_leader: 'leader のみ実行できます',
+    not_leader: '開始者のみ実行できます',
     no_pending: '参加リクエストがありません',
     already_bound: '既に接続中です',
     no_session: 'セッションが見つかりません',
@@ -168,7 +169,7 @@
           '<button id="pair-create" type="button" class="pair-action">' +
             '<span id="pair-create-label">開始</span>' +
             '<span class="pair-sub" id="pair-create-sub">' +
-              'この端末が leader になりコードを発行</span></button>' +
+              'この端末が開始者になりコードを発行</span></button>' +
           '<button id="pair-join-open" type="button" class="pair-action">' +
             '<span id="pair-join-open-label">参加</span>' +
             '<span class="pair-sub" id="pair-join-open-sub">' +
@@ -418,7 +419,9 @@
     }
 
     let label = STATUS_LABEL[status] || status;
-    if (status === 'connected' && role) label += '（' + role + '）';
+    if (status === 'connected' && role) {
+      label += '（' + (ROLE_LABEL[role] || role) + '）';
+    }
     els.status.dataset.status = status;
     // The strip only exists while a session is (or is becoming) real —
     // solo reading never sees it. Tap → the session panel.
@@ -454,7 +457,7 @@
     if (els.joinOpen) show(els.joinOpen, !isGuest);
     if (els.guestNote) show(els.guestNote, isGuest);
     els.createLabel.textContent = '開始';
-    els.createSub.textContent = 'この端末が leader になりコードを発行';
+    els.createSub.textContent = 'この端末が開始者になりコードを発行';
     els.joinOpenLabel.textContent = '参加';
     els.joinOpenSub.textContent = '相手のコードを入力';
 
@@ -541,7 +544,7 @@
           : role === 'follower' ? '承認を待っています…' : '接続中…';
       } else if (sec === els.secSession) {
         const bits = [];
-        if (role) bits.push(role);
+        if (role) bits.push(ROLE_LABEL[role] || role);
         if (sideText) bits.push(sideText);
         if (trText) bits.push(trText);
         if (peerTrustText) bits.push('相手: ' + peerTrustText);
