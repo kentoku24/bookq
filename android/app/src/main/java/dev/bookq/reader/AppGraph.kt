@@ -44,6 +44,7 @@ class AppGraph(app: Application) {
         pendingStore = FilePendingLoginStore(app),
         exchangeClient = BookqHttp.plainClient(base = sharedClient),
         baseUrlProvider = { settings.baseUrl() },
+        nativePackageNameProvider = { app.packageName },
         // Own IO scope: refresh continuations, keystore crypto and
         // AtomicFile IO must not run on (or wait on) the main thread.
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
@@ -181,6 +182,10 @@ class AppGraph(app: Application) {
                     return@launch
                 }
                 model.didLogin()
+            } catch (_: AuthManager.AuthError.DuplicateCallback) {
+                // Auth Tab and the manifest deep-link can both deliver the
+                // same callback. The first completion owns didLogin; the
+                // duplicate must not compare scopes and wipe the session.
             } catch (e: AuthManager.AuthError) {
                 _loginError.value = e.message
             } catch (e: CancellationException) {

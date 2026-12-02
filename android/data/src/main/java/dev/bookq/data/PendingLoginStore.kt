@@ -14,6 +14,9 @@ data class PendingLogin(
     val baseUrl: String,
     val state: String,
     val verifier: String,
+    /** Canonical verified HTTPS callback exported by `/auth/native-config`.
+     *  Null only for a login persisted by a pre-App-Links app version. */
+    val httpsCallbackUrl: String? = null,
 )
 
 interface PendingLoginStore {
