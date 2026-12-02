@@ -566,8 +566,11 @@ def test_error_section_offers_leave(page, server):
     expect(page.locator("#pair-error-text")).not_to_contain_text("apply_failed")
     page.click("#pair-error-leave")
     assert page.evaluate("window.__pairCalls") == ["leave"]
+    # Non-manual errors retry from the chain launcher — the dead error
+    # surface closes rather than resurrecting an idle choice menu (#676).
+    expect(page.locator("#pair-overlay")).to_be_hidden()
     _emit(page, "{status:'ended'}")
-    _only_section_visible(page, "#pair-sec-choice")
+    expect(page.locator("#pair-overlay")).to_be_hidden()
 
 
 def test_error_reason_maps_known_codes(page, server):
@@ -619,7 +622,11 @@ def test_error_without_join_view_does_not_leak_into_form(page, server):
     _open_ui(page)
     _emit(page, "{status:'error', error:'bad_code'}")
     page.click("#pair-error-leave")
+    expect(page.locator("#pair-overlay")).to_be_hidden()
     _emit(page, "{status:'ended'}")
+    # Reopen through the launcher (legacy mock: no connect(), so this is
+    # the compatibility choice surface) and enter the form fresh.
+    page.click("#pair-btn")
     _only_section_visible(page, "#pair-sec-choice")
     page.click("#pair-join-open")
     _only_section_visible(page, "#pair-sec-join")
