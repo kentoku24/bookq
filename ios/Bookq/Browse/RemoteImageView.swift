@@ -35,7 +35,7 @@ final class RemoteImageLoader: ObservableObject {
 
     func load(_ url: URL) async -> UIImage? {
         let urlString = url.absoluteString
-        let isCover = urlString.contains("/thumb/") || urlString.contains("/api/thumb-sprite")
+        let isCover = url.path.contains("/thumb/") || url.path.contains("/thumb-sprite")
         if let hit = image(for: url) {
             PerfMonitor.shared.mark(
                 isCover ? "bookq.ux.coverCacheHit" : "bookq.ux.pageCacheHit",

@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "fixture": "ios-perf-v1",
-  "environment": "simulator-release",
-  "metrics": {},
-  "note": "Populate with scripts/ios-perf/report.py --update-baseline after validating the reference environment. Empty metrics mean compare-but-do-not-fail while the first canonical baseline is established."
-}
