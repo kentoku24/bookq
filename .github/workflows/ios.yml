@@ -43,6 +43,12 @@ jobs:
               - "api/**"
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
+              - ".github/scripts/ios-perf-test.sh"
+              - "scripts/perf/ios_report.py"
+              - "scripts/perf/ios_device_measure.sh"
+              - "tests/fixtures/perf_tree.py"
+              - "tests/test_ios_perf_report.py"
+              - "tests/test_perf_fixture.py"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
@@ -225,5 +231,141 @@ jobs:
         if: always()
         with:
           name: ios-test-results
+          path: ios/build/ios-test-results/
+          if-no-files-found: ignore
+
+  # Parallel measurement-only regression gate. This job uses the large
+  # deterministic ios-perf-v1 fixture and the committed simulator baseline;
+  # it intentionally does not share the small functional-test tree.
+  ios-perf:
+    needs: changes-ios
+    if: github.event_name == 'workflow_dispatch' || needs.changes-ios.outputs.run == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DERIVED_DATA_PATH: ${{ github.workspace }}/.dd/ios-perf
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select latest Xcode
+        id: xcode
+        run: |
+          best=""; best_v=""
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+              "$app/Contents/Info.plist" 2>/dev/null || echo 0)"
+            if [ "$(printf '%s\n%s\n' "$best_v" "$v" | sort -V | tail -1)" = "$v" ]; then
+              best="$app"; best_v="$v"
+            fi
+          done
+          echo "selected Xcode: $best ($best_v)"
+          [ -n "$best" ] || { echo "no Xcode.app found"; exit 1; }
+          sudo xcode-select -s "$best/Contents/Developer"
+          xcodebuild -version
+          echo "version=$best_v" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure iOS simulator runtime
+        run: |
+          if ! xcrun simctl list runtimes | grep -q "iOS"; then
+            xcodebuild -downloadPlatform iOS
+          fi
+          xcrun simctl list devices available | grep -i iphone | head -10
+
+      - name: Check iOS SDK >= 27
+        id: sdk
+        run: |
+          sdk="$(xcodebuild -showsdks | awk '/iphoneos/ {print $NF}' | sort -V | tail -1)"
+          ver="${sdk#iphoneos}"; major="${ver%%.*}"
+          echo "selected iPhoneOS SDK: $sdk"
+          if [ "${major:-0}" -ge 27 ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::iOS SDK $sdk < 27 — perf job skipped"
+          fi
+
+      - uses: astral-sh/setup-uv@v7
+        if: steps.sdk.outputs.ok == 'true'
+      - name: Warm Xcode build service
+        if: steps.sdk.outputs.ok == 'true'
+        run: nohup xcodebuild -list -project ios/Bookq.xcodeproj >/dev/null 2>&1 &
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.sdk.outputs.ok == 'true'
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        if: steps.sdk.outputs.ok == 'true'
+      - name: System deps (dav1d for avif-native, #563)
+        if: steps.sdk.outputs.ok == 'true'
+        run: brew install dav1d pkg-config || brew upgrade dav1d pkg-config || true
+      - name: Drop stale dav1d-sys build cache
+        if: steps.sdk.outputs.ok == 'true'
+        run: cargo clean --manifest-path rust/Cargo.toml -p dav1d-sys
+      - name: Build viewer-rs
+        if: steps.sdk.outputs.ok == 'true'
+        run: cargo build --manifest-path rust/Cargo.toml -p viewer-rs
+
+      - name: Build large deterministic perf fixture
+        if: steps.sdk.outputs.ok == 'true'
+        run: |
+          rm -rf /tmp/bookq-ios-perf-library /tmp/bookq-perf-state
+          mkdir -p /tmp/bookq-perf-state
+          python3 tests/fixtures/perf_tree.py /tmp/bookq-ios-perf-library
+
+      - name: Start bookq perf server (test mode)
+        if: steps.sdk.outputs.ok == 'true'
+        run: |
+          BOOKQ_TEST_MODE=true BOOKQ_STATE_DIR=/tmp/bookq-perf-state             LIBRARY_DIR=/tmp/bookq-ios-perf-library BOOKQ_WEB_DIR="$GITHUB_WORKSPACE/web"             BOOKQ_BIND=127.0.0.1:8080             ./rust/target/debug/viewer-rs > /tmp/bookq-ios-perf-server.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:8080/api/v1/health && exit 0 || sleep 1
+          done
+          echo "perf server did not become healthy"
+          cat /tmp/bookq-ios-perf-server.log
+          exit 1
+
+      - name: Cache Xcode DerivedData
+        if: steps.sdk.outputs.ok == 'true'
+        uses: actions/cache@v6
+        with:
+          path: .dd/ios-perf
+          key: ios-perf-dd-${{ runner.os }}-xcode${{ steps.xcode.outputs.version }}-${{ hashFiles('ios/**') }}
+          restore-keys: |
+            ios-perf-dd-${{ runner.os }}-xcode${{ steps.xcode.outputs.version }}-
+            ios-perf-dd-${{ runner.os }}-
+
+      - name: Run iOS tile UX performance gate
+        if: steps.sdk.outputs.ok == 'true'
+        run: |
+          START=$(date +%s)
+          set +e
+          bash .github/scripts/ios-perf-test.sh http://127.0.0.1:8080 /tmp/bookq-ios-perf-library/perf-fixture-manifest.json
+          RC=$?
+          set -e
+          ELAPSED=$(( $(date +%s) - START ))
+          {
+            echo "### iOS perf job"
+            echo ""
+            echo "- result: $([ "$RC" -eq 0 ] && echo PASS || echo FAIL)"
+            echo "- wall time: ${ELAPSED}s"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f ios/build/ios-test-results/perf-report/report.md ]; then
+            cat ios/build/ios-test-results/perf-report/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$RC"
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p ios/build/ios-test-results
+          cp /tmp/bookq-ios-perf-server.log ios/build/ios-test-results/server.log 2>/dev/null || true
+
+      - name: Upload perf results
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-perf-results
           path: ios/build/ios-test-results/
           if-no-files-found: ignore

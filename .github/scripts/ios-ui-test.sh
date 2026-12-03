@@ -472,13 +472,18 @@ perf_extract_and_report() {
     return 1
   fi
   cp -R "$PERF_CONTAINER/Library/Application Support/perf/" "$RESULTS/perf-sessions/"
+  FIXTURE_ARGS=()
+  if [ -n "${IOS_PERF_FIXTURE_MANIFEST:-}" ]; then
+    FIXTURE_ARGS=("--fixture-manifest" "$IOS_PERF_FIXTURE_MANIFEST")
+  fi
   python3 scripts/perf/ios_report.py \
     --xcresult "$BUNDLE" \
     --app-container "$RESULTS/perf-sessions" \
     --output "$RESULTS/perf-report/index.html" \
     --json-output "$RESULTS/perf-report/summary.json" \
     --baseline ios/perf/baseline.simulator.json \
-    --server-kind synthetic-test
+    --server-kind synthetic-test \
+    ${FIXTURE_ARGS[@]+"${FIXTURE_ARGS[@]}"}
 }
 
 TEST_SELECTION=()
@@ -512,8 +517,13 @@ for attempt in 1 2; do
   [ "$attempt" -eq 1 ] || break
   echo "== infra error on attempt $attempt — retrying once"
   # xcodebuild refuses to reuse an existing -resultBundlePath; the
-  # attempt-1 bundle holds only the infra failure, so drop it.
+  # attempt-1 bundle holds only the infra failure, so drop it. Perf sessions
+  # live in the app data container, so remove the app too — otherwise the
+  # retry report would mix measurements from two independent test runs.
   rm -rf "$BUNDLE"
+  if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
+    xcrun simctl uninstall "$UDID" dev.bookq.reader 2>/dev/null || true
+  fi
   sleep 10
 done
 exit 1
