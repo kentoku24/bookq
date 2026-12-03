@@ -21,8 +21,9 @@ private struct PerfHUDView: View {
             }
             controlStrip(visible: PerfRuntime.hudEnabled && expanded)
         }
-        .padding(.top, 44)
-        .padding(.leading, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        .padding(.bottom, 18)
+        .padding(.trailing, 8)
     }
 
     private var visiblePanel: some View {
@@ -76,9 +77,10 @@ private struct PerfHUDView: View {
                 .background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 7))
                 .foregroundStyle(.white)
         } else {
+            // Keep natural finite frames and alpha above UIKit's hit-test
+            // cutoff; otherwise XCUITest taps pass through to the grid.
             strip
-                .frame(width: 1, height: 1)
-                .opacity(0.01)
+                .opacity(0.05)
                 .accessibilityHidden(false)
         }
     }
