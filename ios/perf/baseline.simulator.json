@@ -1,42 +1,43 @@
 {
-  "schema": 1,
   "fixture": {
     "id": "ios-perf-v1",
     "sha256": "e20e68a83dba8128cf6134a42ea02da90232c593cadc95e433350c3208c31fc2"
   },
   "generated": {
-    "commit": "4609fbdd",
+    "commit": "79ecc5e2dfc1ed6fe73a352887be698ccf9127b8",
+    "configuration": "Release",
     "device": "GitHub Actions xcode-27 iPhone simulator",
     "ios": "27.2",
-    "configuration": "Release",
-    "note": "Provisional CI-population calibration from the first xcode-27 perf run. Cover uses the server-cache-hit cluster because the original run mixed cold-server generation and retry-attempt sessions; recalibrate explicitly after validating clean ordered runs."
+    "note": "Calibrated with --update-baseline from the first clean ordered xcode-27 run after retry isolation and cover measurement fixes. Reader-open remains noisier than the other hard gates, so the scenario uses five measured iterations."
   },
   "hardGates": {
-    "drilldown.duration_ms": {
-      "baseline": 103.487,
-      "polarity": "lower",
+    "coverLoad.duration_ms": {
+      "baseline": 69.013,
       "maxRegressionPct": 25,
-      "minAbsDeltaMs": 100
+      "minAbsDeltaMs": 100,
+      "polarity": "lower"
+    },
+    "drilldown.duration_ms": {
+      "baseline": 80.654,
+      "maxRegressionPct": 25,
+      "minAbsDeltaMs": 100,
+      "polarity": "lower"
     },
     "readerOpen.duration_ms": {
-      "baseline": 134.846,
-      "polarity": "lower",
+      "baseline": 284.047,
       "maxRegressionPct": 25,
-      "minAbsDeltaMs": 100
-    },
-    "coverLoad.duration_ms": {
-      "baseline": 152.5,
-      "polarity": "lower",
-      "maxRegressionPct": 25,
-      "minAbsDeltaMs": 100
+      "minAbsDeltaMs": 100,
+      "polarity": "lower"
     }
   },
+  "schema": 1,
+  "updatedAt": "2026-12-03",
   "warningMetrics": {
     "scroll.hitchTimeRatio": {
-      "baseline": 0.0645,
-      "polarity": "lower",
+      "baseline": 0.09396,
       "maxRegressionPct": 100,
-      "minAbsDelta": 0.02
+      "minAbsDelta": 0.02,
+      "polarity": "lower"
     }
   }
 }

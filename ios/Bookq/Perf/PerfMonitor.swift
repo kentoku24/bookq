@@ -417,6 +417,7 @@ final class PerfMonitor: ObservableObject {
             var scrollFrames: Int
             var scrollP90Ms: Double?
             var activeCoverLoads: Int
+            var activePageLoads: Int
             var flushCompletedEpoch: Int
         }
         let now = uptime()
@@ -427,6 +428,7 @@ final class PerfMonitor: ObservableObject {
             frameP50Ms: all.p50, frameP90Ms: all.p90, frameWorstMs: all.worst,
             scrollFrames: scroll.count, scrollP90Ms: scroll.p90,
             activeCoverLoads: activeSpanCount("bookq.ux.imageCoverLoad"),
+            activePageLoads: activeSpanCount("bookq.ux.imagePageLoad"),
             flushCompletedEpoch: flushCompletedEpoch)
         guard let data = try? JSONEncoder().encode(summary) else { return "{}" }
         return String(decoding: data, as: UTF8.self)

@@ -41,32 +41,50 @@ final class PerfUITests: XCTestCase {
         wait(for: [done], timeout: 5)
     }
 
-    private func activeCoverLoads(_ app: XCUIApplication) -> Int {
+    private func activeLoadCount(_ app: XCUIApplication, _ key: String) -> Int {
         guard let data = app.staticTexts["perfSummary"].label.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return 0
         }
-        return object["activeCoverLoads"] as? Int ?? 0
+        return object[key] as? Int ?? 0
     }
 
-    /// Wait until cover fetches have both started and drained. The quiet period
-    /// avoids racing SwiftUI's asynchronous `.task` startup immediately after
-    /// new tiles appear; it is test synchronization only, not a measurement.
-    private func waitForCoverLoadsToSettle(_ app: XCUIApplication,
+    /// Wait until image fetches have drained. The quiet period reduces the
+    /// chance of racing SwiftUI's asynchronous `.task` startup immediately
+    /// after new views appear; it is test synchronization only, not a measurement.
+    private func waitForImageLoadsToSettle(_ app: XCUIApplication,
+                                           key: String,
+                                           label: String,
                                            timeout: TimeInterval = 45,
                                            file: StaticString = #filePath,
                                            line: UInt = #line) {
         let deadline = Date().addingTimeInterval(timeout)
         var quietSince = Date()
         while Date() < deadline {
-            if activeCoverLoads(app) == 0 {
+            if activeLoadCount(app, key) == 0 {
                 if Date().timeIntervalSince(quietSince) >= 1.0 { return }
             } else {
                 quietSince = Date()
             }
             usleep(100_000)
         }
-        XCTFail("cover loads did not settle", file: file, line: line)
+        XCTFail("\(label) loads did not settle", file: file, line: line)
+    }
+
+    private func waitForCoverLoadsToSettle(_ app: XCUIApplication,
+                                           timeout: TimeInterval = 45,
+                                           file: StaticString = #filePath,
+                                           line: UInt = #line) {
+        waitForImageLoadsToSettle(app, key: "activeCoverLoads", label: "cover",
+                                  timeout: timeout, file: file, line: line)
+    }
+
+    private func waitForPageLoadsToSettle(_ app: XCUIApplication,
+                                          timeout: TimeInterval = 45,
+                                          file: StaticString = #filePath,
+                                          line: UInt = #line) {
+        waitForImageLoadsToSettle(app, key: "activePageLoads", label: "page",
+                                  timeout: timeout, file: file, line: line)
     }
 
     private func signpostMetrics(_ app: XCUIApplication, _ names: [String]) -> [XCTMetric] {
@@ -155,12 +173,13 @@ final class PerfUITests: XCTestCase {
         waitTile(app, "tile:\(series1)").tap()
         let leaf = waitTile(app, "tile:\(volume1)")
         let metrics = signpostMetrics(app, ["bookq.ux.readerOpen"])
-        measure(metrics: metrics, options: measureOptions(3)) {
+        measure(metrics: metrics, options: measureOptions(5)) {
             leaf.tap()
             XCTAssertTrue(app.buttons["readerClose"].waitForExistence(timeout: 10))
-            // The signpost ends when the first image actually renders. Give the
-            // loader a short bounded window before closing outside measurement.
-            usleep(700_000)
+            // The signpost ends when the first image actually renders. Drain
+            // the parallel page fetches too; closing early and clearing the
+            // cache would cancel them and perturb the next iteration.
+            waitForPageLoadsToSettle(app)
             stopMeasuring()
             app.buttons["readerClose"].tap()
             _ = waitTile(app, "tile:\(volume1)", timeout: 5)

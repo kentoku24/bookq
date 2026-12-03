@@ -105,7 +105,7 @@ python3 scripts/perf/ios_report.py \
   --update-baseline
 ```
 
-hard gate 対象は drilldown / cold cover load / reader open に限定し、scroll/hitch metric は simulator では warning-only です。実機値と simulator 値を同じ baseline に混ぜないでください。hard-gated metric が欠損した場合は fail、warning metric が欠損した場合は warning として扱われます。
+hard gate 対象は drilldown / cold cover load / reader open に限定し、scroll/hitch metric は simulator では warning-only です。実機値と simulator 値を同じ baseline に混ぜないでください。hard-gated metric が欠損した場合は fail、warning metric が欠損した場合は warning として扱われます。reader open は parallel page prefetch を伴うため simulator 上の分散が大きく、5 measured iterations の median を使います。また iteration 終了前に page fetch の drain を待ち、cache clear が次 iteration の network measurement を cancel/perturb しないようにします。
 
 ### Physical-device smoke
 
