@@ -322,11 +322,22 @@ private struct PerfScrollTracking: ViewModifier {
     func body(content: Content) -> some View {
         Group {
             if PerfRuntime.enabled {
-                content
-                    .coordinateSpace(name: "browseScroll")
-                    .onPreferenceChange(BrowseScrollOffsetKey.self) { _ in
-                        PerfMonitor.shared.noteScrollOffsetChanged()
-                    }
+                if #available(iOS 18.0, *) {
+                    content
+                        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                            geometry.contentOffset.y
+                        } action: { oldValue, newValue in
+                            if abs(newValue - oldValue) > 0.5 {
+                                PerfMonitor.shared.noteScrollOffsetChanged()
+                            }
+                        }
+                } else {
+                    content
+                        .coordinateSpace(name: "browseScroll")
+                        .onPreferenceChange(BrowseScrollOffsetKey.self) { _ in
+                            PerfMonitor.shared.noteScrollOffsetChanged()
+                        }
+                }
             } else {
                 content
             }

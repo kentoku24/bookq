@@ -85,7 +85,7 @@ final class PerfUITests: XCTestCase {
     func testScrollPerf() throws {
         let app = launch("scroll")
         _ = waitTile(app, "tile:\(series1)")
-        measure(metrics: [XCTClockMetric()], options: measureOptions(3)) {
+        measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric, XCTClockMetric()], options: measureOptions(3)) {
             let scroll = app.scrollViews["browseScroll"]
             XCTAssertTrue(scroll.waitForExistence(timeout: 5))
             for _ in 0..<6 {
