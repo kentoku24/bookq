@@ -34,8 +34,26 @@ final class RemoteImageLoader: ObservableObject {
     }
 
     func load(_ url: URL) async -> UIImage? {
-        if let hit = image(for: url) { return hit }
-        if let existing = inFlight[url] { return await existing.value }
+        let urlString = url.absoluteString
+        let isCover = urlString.contains("/thumb/") || urlString.contains("/api/thumb-sprite")
+        if let hit = image(for: url) {
+            PerfMonitor.shared.mark(
+                isCover ? "bookq.ux.coverCacheHit" : "bookq.ux.pageCacheHit",
+                meta: ["url": urlString])
+            return hit
+        }
+        if let existing = inFlight[url] {
+            PerfMonitor.shared.mark(
+                isCover ? "bookq.ux.coverLoadDeduped" : "bookq.ux.pageLoadDeduped",
+                meta: ["url": urlString])
+            return await existing.value
+        }
+        let perfToken = PerfMonitor.shared.begin(
+            isCover ? "bookq.ux.imageCoverLoad" : "bookq.ux.imagePageLoad",
+            key: urlString,
+            meta: ["url": urlString, "kind": isCover ? "cover" : "page"])
+        var perfOutcome = "failed"
+        var perfBytes = "0"
         let epoch = cacheEpoch
         let task = Task<UIImage?, Never> { [api, offlineResolver, fetcher] in
             if let local = offlineResolver?(url),
@@ -53,6 +71,7 @@ final class RemoteImageLoader: ObservableObject {
                     guard let api else { return nil }
                     data = try await api.imageData(url: url)
                 }
+                perfBytes = String(data.count)
                 guard let img = UIImage(data: data, scale: 1) else { return nil }
                 guard self.cacheEpoch == epoch else { return nil }
                 let cost = Int(img.size.width * img.size.height * 4)
@@ -65,6 +84,11 @@ final class RemoteImageLoader: ObservableObject {
         inFlight[url] = task
         let result = await task.value
         inFlight[url] = nil
+        if result != nil { perfOutcome = "loaded" }
+        PerfMonitor.shared.end(perfToken, meta: [
+            "outcome": perfOutcome,
+            "bytes": perfBytes,
+        ])
         return result
     }
 

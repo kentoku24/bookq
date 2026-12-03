@@ -102,6 +102,10 @@ final class AppModel: ObservableObject {
             print("[bookq] uitest reset: local state wiped")
         }
         #endif
+        if let token = PerfMonitor.shared.begin(
+            "bookq.ux.initialGrid", animation: true) {
+            PerfMonitor.shared.deferEnd(token, key: "initialGrid")
+        }
         if config.baseURL != nil {
             configureAPI()
             Task { await boot() }
