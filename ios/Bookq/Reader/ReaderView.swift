@@ -332,6 +332,9 @@ struct ReaderView: View {
                 let ar = img.size.width / max(img.size.height, 1)
                 if lastAR != ar { lastAR = ar }
                 if pageAR[idx] != ar { pageAR[idx] = ar }
+                PerfMonitor.shared.endDeferred(
+                    key: "reader|\(path)",
+                    meta: ["outcome": "firstImage", "page": String(idx)])
             }
             .background(Color.black)
         }

@@ -330,3 +330,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   コンパイルには SDK 自体が必要）。イメージが再指向・退行した場合の
   安全網としてゲートは残してある。
   ローカル再現は `.github/scripts/ios-ui-test.sh`。
+
+  tile UX の性能計測は通常 test とは分離し、`BookqPerf.xcscheme` +
+  `IOS_PERF_ONLY=1` の Release perf suite を使う。手順・HUD・HTML
+  report・live data redaction は `docs/ios-performance.md` を参照。

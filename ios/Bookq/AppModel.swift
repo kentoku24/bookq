@@ -77,31 +77,36 @@ final class AppModel: ObservableObject {
         // AppModel.sessionExpired parity: a live Ready session drops to
         // Login; AuthManager already ran logout().
         auth.onSessionExpired = { [weak self] in self?.sessionDidExpire() }
-        #if DEBUG
-        // `BOOKQ_TEST_TOKEN` env or `-testToken <jwt>` argv seeds a dummy
-        // pair for simulator/dev runs against BOOKQ_TEST_MODE servers,
-        // which accept any Bearer — only the JWT `sub` claim is decoded
-        // client-side to build AuthUser. Seeded after restore() so it
-        // wins over a stale Keychain pair. Debug-only: a release build
-        // must never accept an injected credential.
-        if let token = Self.injectedTestToken() {
-            print("[bookq] test token injected")
-            auth.testSeed(TokenPair(TokenPairResponse(
-                access_token: token, token_type: "Bearer",
-                expires_in: 3600,
-                refresh_token: Self.injectedTestRefreshToken() ?? "")))
+        if Self.measurementUtilitiesAllowed() {
+            // `BOOKQ_TEST_TOKEN` env or `-testToken <jwt>` argv seeds a dummy
+            // pair for simulator/dev runs against BOOKQ_TEST_MODE servers,
+            // which accept any Bearer — only the JWT `sub` claim is decoded
+            // client-side to build AuthUser. Seeded after restore() so it
+            // wins over a stale Keychain pair. Debug-only: a release build
+            // must never accept an injected credential; performance harnesses
+            // explicitly opt into the same TEST_MODE-only path in Release.
+            if let token = Self.injectedTestToken() {
+                print("[bookq] test token injected")
+                auth.testSeed(TokenPair(TokenPairResponse(
+                    access_token: token, token_type: "Bearer",
+                    expires_in: 3600,
+                    refresh_token: Self.injectedTestRefreshToken() ?? "")))
+            }
+            // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
+            // every launch starts from clean persisted state. Local keys are
+            // wiped here, before configureAPI() lazily initialises the
+            // stores that read them; server-side positions are deleted in
+            // boot() ahead of the first syncWithServer().
+            if Self.uitestResetRequested() {
+                Self.wipeUITestState()
+                Self.wipeUITestOfflineDownloads()
+                print("[bookq] uitest reset: local state wiped")
+            }
         }
-        // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
-        // every launch starts from clean persisted state. Local keys are
-        // wiped here, before configureAPI() lazily initialises the
-        // stores that read them; server-side positions are deleted in
-        // boot() ahead of the first syncWithServer().
-        if Self.uitestResetRequested() {
-            Self.wipeUITestState()
-            Self.wipeUITestOfflineDownloads()
-            print("[bookq] uitest reset: local state wiped")
+        if let token = PerfMonitor.shared.begin(
+            "bookq.ux.initialGrid", animation: true) {
+            PerfMonitor.shared.deferEnd(token, key: "initialGrid")
         }
-        #endif
         if config.baseURL != nil {
             configureAPI()
             Task { await boot() }
@@ -124,7 +129,16 @@ final class AppModel: ObservableObject {
         return v.isEmpty ? nil : v
     }
 
-    #if DEBUG
+    /// TEST_MODE utilities are compile-included in every configuration but
+    /// execute only in Debug or in an explicitly launched perf session.
+    static func measurementUtilitiesAllowed() -> Bool {
+        #if DEBUG
+        return true
+        #else
+        return PerfRuntime.sessionID != nil
+        #endif
+    }
+
     /// `BOOKQ_TEST_TOKEN` env var or `-testToken <jwt>` argv pair, or nil.
     static func injectedTestToken() -> String? {
         if let e = ProcessInfo.processInfo.environment["BOOKQ_TEST_TOKEN"]?
@@ -192,7 +206,6 @@ final class AppModel: ObservableObject {
         let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
-    #endif
 
     /// (Re)build the API client after a server URL change or login.
     func configureAPI() {
@@ -313,13 +326,11 @@ final class AppModel: ObservableObject {
             visibility.accountChanged(knownOwner: auth.user?.email)
             offline.scopeChanged()
             progress.scopeChanged()
-            #if DEBUG
-            if Self.uitestResetRequested() {
+            if Self.measurementUtilitiesAllowed(), Self.uitestResetRequested() {
                 // Positions live server-side too — wipe before the sync
                 // below repopulates local entries from remote.
                 try? await api.deleteReadingPosition()
             }
-            #endif
             Task { await progress.syncWithServer() }
             pair.bootResume()
             print("[bookq] boot: probe ok")
