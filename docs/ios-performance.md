@@ -104,3 +104,7 @@ python3 scripts/perf/ios_report.py \
 ```
 
 hard gate 対象は drilldown / cold cover load / reader open に限定し、scroll/hitch metric は simulator では warning-only です。実機値と simulator 値を同じ baseline に混ぜないでください。hard-gated metric が欠損した場合は fail、warning metric が欠損した場合は warning として扱われます。
+
+### Physical-device smoke
+
+`scripts/perf/ios_device_measure.sh --server-url http://<mac-lan-ip>:8081` deploys the Release dev app, launches it with perf recording/HUD enabled, copies `Library/Application Support/perf` through `devicectl`, and renders the same HTML report. The device must be paired, trusted, unlocked, and kept awake; launch/copy failures are hard errors rather than silent skips. Automated physical XCUITest still depends on separate provisioning/bundle-id setup, so this harness is the explicit fallback.
