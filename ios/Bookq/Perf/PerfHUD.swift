@@ -80,7 +80,10 @@ private struct PerfHUDView: View {
             // Keep natural finite frames and alpha above UIKit's hit-test
             // cutoff; otherwise XCUITest taps pass through to the grid.
             strip
-                .opacity(0.05)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 5))
+                .foregroundStyle(.white.opacity(0.75))
                 .accessibilityHidden(false)
         }
     }
