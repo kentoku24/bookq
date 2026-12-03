@@ -400,6 +400,10 @@ final class PerfMonitor: ObservableObject {
         mark("bookq.ux.flushFailed", meta: ["error": error])
     }
 
+    private func activeSpanCount(_ name: String) -> Int {
+        spans.values.filter { Self.staticName($0.name) == name }.count
+    }
+
     /// Compact machine-readable summary exposed through accessibility for XCUITest.
     /// It carries aggregates only — never raw paths.
     func compactSummaryJSON() -> String {
@@ -412,6 +416,7 @@ final class PerfMonitor: ObservableObject {
             var frameWorstMs: Double?
             var scrollFrames: Int
             var scrollP90Ms: Double?
+            var activeCoverLoads: Int
             var flushCompletedEpoch: Int
         }
         let now = uptime()
@@ -421,6 +426,7 @@ final class PerfMonitor: ObservableObject {
             schema: 1, frames: frames.count, events: events.count,
             frameP50Ms: all.p50, frameP90Ms: all.p90, frameWorstMs: all.worst,
             scrollFrames: scroll.count, scrollP90Ms: scroll.p90,
+            activeCoverLoads: activeSpanCount("bookq.ux.imageCoverLoad"),
             flushCompletedEpoch: flushCompletedEpoch)
         guard let data = try? JSONEncoder().encode(summary) else { return "{}" }
         return String(decoding: data, as: UTF8.self)

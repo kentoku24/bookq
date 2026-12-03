@@ -341,7 +341,7 @@ jobs:
         run: |
           START=$(date +%s)
           set +e
-          bash .github/scripts/ios-perf-test.sh http://127.0.0.1:8080
+          bash .github/scripts/ios-perf-test.sh http://127.0.0.1:8080 /tmp/bookq-ios-perf-library/perf-fixture-manifest.json
           RC=$?
           set -e
           ELAPSED=$(( $(date +%s) - START ))

@@ -13,7 +13,7 @@ Options:
   --server-url URL      TEST_MODE server reachable from the iPhone over LAN (required)
   --udid UDID           paired device UDID (default: first available physical device)
   --output DIR          output root (default: ios/build/ios-device-perf)
-  --flush-after SEC     in-app auto flush delay (default: 8)
+  --flush-after SEC     in-app auto flush delay (default: 20)
   --skip-deploy         reuse the currently installed dev app
 
 The script deploys the Release dev app, launches it with perf recording and
@@ -25,7 +25,7 @@ USAGE
 SERVER_URL=""
 UDID=""
 OUT="ios/build/ios-device-perf"
-FLUSH_AFTER="8"
+FLUSH_AFTER="20"
 SKIP_DEPLOY=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -90,7 +90,7 @@ PY
 echo "== launch physical perf smoke: $SESSION"
 if ! xcrun devicectl device process launch --device "$UDID" --terminate-existing \
   -e "$ENVJSON" dev.bookq.reader.dev -- \
-  -perfSession "$SESSION" -perfHUD -perfFixture ios-perf-v1; then
+  -perfSession "$SESSION" -perfHUD -perfFixture ios-perf-v1 -perfRedactPaths; then
   echo "physical launch failed. Unlock/trust the device and keep it awake, then retry." >&2
   exit 1
 fi
@@ -109,9 +109,11 @@ if ! xcrun devicectl device copy from --device "$UDID" \
 fi
 
 python3 scripts/perf/ios_report.py \
-  --sessions "$OUT/perf-sessions" \
-  --output "$OUT/report" \
-  --baseline ios/perf/baseline.simulator.json
+  --app-container "$OUT/perf-sessions" \
+  --output "$OUT/report/index.html" \
+  --json-output "$OUT/report/summary.json" \
+  --markdown-output "$OUT/report/report.md" \
+  --no-baseline
 
 echo "physical perf report: $OUT/report/index.html"
 echo "physical perf summary: $OUT/report/summary.json"

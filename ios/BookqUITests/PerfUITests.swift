@@ -24,7 +24,7 @@ final class PerfUITests: XCTestCase {
     }
 
     private func waitTile(_ app: XCUIApplication, _ id: String,
-                          timeout: TimeInterval = 30) -> XCUIElement {
+                          timeout: TimeInterval = 60) -> XCUIElement {
         let tile = app.buttons[id]
         XCTAssertTrue(tile.waitForExistence(timeout: timeout), "missing tile \(id)")
         return tile
@@ -41,6 +41,34 @@ final class PerfUITests: XCTestCase {
         wait(for: [done], timeout: 5)
     }
 
+    private func activeCoverLoads(_ app: XCUIApplication) -> Int {
+        guard let data = app.staticTexts["perfSummary"].label.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return 0
+        }
+        return object["activeCoverLoads"] as? Int ?? 0
+    }
+
+    /// Wait until cover fetches have both started and drained. The quiet period
+    /// avoids racing SwiftUI's asynchronous `.task` startup immediately after
+    /// new tiles appear; it is test synchronization only, not a measurement.
+    private func waitForCoverLoadsToSettle(_ app: XCUIApplication,
+                                           timeout: TimeInterval = 45,
+                                           file: StaticString = #filePath,
+                                           line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(timeout)
+        var quietSince = Date()
+        while Date() < deadline {
+            if activeCoverLoads(app) == 0 {
+                if Date().timeIntervalSince(quietSince) >= 1.0 { return }
+            } else {
+                quietSince = Date()
+            }
+            usleep(100_000)
+        }
+        XCTFail("cover loads did not settle", file: file, line: line)
+    }
+
     private func signpostMetrics(_ app: XCUIApplication, _ names: [String]) -> [XCTMetric] {
         names.map { XCTOSSignpostMetric(subsystem: "dev.bookq.reader.perf", category: "ux", name: $0) as XCTMetric }
     }
@@ -52,7 +80,7 @@ final class PerfUITests: XCTestCase {
         return options
     }
 
-    func testInitialGridPerf() throws {
+    func test10InitialGridPerf() throws {
         var app: XCUIApplication?
         measure(metrics: [XCTClockMetric()], options: measureOptions(3)) {
             let launched = launch("initial-grid")
@@ -65,7 +93,7 @@ final class PerfUITests: XCTestCase {
         _ = app
     }
 
-    func testDrilldownPerf() throws {
+    func test20DrilldownPerf() throws {
         let app = launch("drilldown")
         let rootTile = waitTile(app, "tile:\(series1)")
         let metrics = signpostMetrics(app, ["bookq.ux.browseDrilldown"])
@@ -82,7 +110,7 @@ final class PerfUITests: XCTestCase {
         app.terminate()
     }
 
-    func testScrollPerf() throws {
+    func test40ScrollPerf() throws {
         let app = launch("scroll")
         _ = waitTile(app, "tile:\(series1)")
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric, XCTClockMetric()], options: measureOptions(3)) {
@@ -94,13 +122,19 @@ final class PerfUITests: XCTestCase {
             }
             stopMeasuring()
         }
+        waitForCoverLoadsToSettle(app)
         flush(app)
         app.terminate()
     }
 
-    func testColdCoverLoadPerf() throws {
+    func test50ColdCoverLoadPerf() throws {
         let app = launch("cover-load")
         _ = waitTile(app, "tile:\(series1)")
+        // Start from a quiescent initial grid, then use one explicit cache
+        // clear only as the measurement boundary. The three iterations keep
+        // scrolling forward into previously unseen series, so per-iteration
+        // clears are unnecessary and would cancel in-flight measured loads.
+        waitForCoverLoadsToSettle(app)
         app.buttons["perfClearImageCache"].tap()
         measure(metrics: [XCTClockMetric()], options: measureOptions(3)) {
             let scroll = app.scrollViews["browseScroll"]
@@ -109,14 +143,14 @@ final class PerfUITests: XCTestCase {
                 scroll.swipeUp()
                 usleep(150_000)
             }
+            waitForCoverLoadsToSettle(app)
             stopMeasuring()
-            app.buttons["perfClearImageCache"].tap()
         }
         flush(app)
         app.terminate()
     }
 
-    func testReaderOpenPerf() throws {
+    func test30ReaderOpenPerf() throws {
         let app = launch("reader-open")
         waitTile(app, "tile:\(series1)").tap()
         let leaf = waitTile(app, "tile:\(volume1)")

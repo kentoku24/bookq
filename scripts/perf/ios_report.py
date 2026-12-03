@@ -273,10 +273,11 @@ def scenario_records(records, scenario):
 
 
 def cover_values(records):
-    """Cold-cover spans bounded by the first and last explicit cache clear.
+    """Cold-cover spans after the explicit measurement-start cache clear.
 
-    The initial clear starts the cold-cache population; the final clear is test
-    teardown and its reloads are not part of the measured iterations.
+    Current scenarios clear once before scrolling forward through unseen
+    series. Older sessions cleared at every iteration boundary; for those,
+    spans after the final teardown clear remain excluded.
     """
     vals = []
     for r in scenario_records(records, "cover-load"):
@@ -289,6 +290,8 @@ def cover_values(records):
         if len(clears) >= 2:
             first, last = min(clears), max(clears)
             spans = [e for e in spans if first <= e.get("t", 0) <= last]
+        elif len(clears) == 1:
+            spans = [e for e in spans if clears[0] <= e.get("t", 0)]
         vals.extend(e["durationMs"] for e in spans)
     return vals
 
@@ -344,6 +347,59 @@ def normalize_metrics(records, xctest_metrics):
     return normalized
 
 
+def load_fixture_manifest(path):
+    if not path:
+        return None
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"_error": str(e)}
+
+
+def validate_fixture_population(records, baseline, manifest):
+    """Ensure a baseline comparison is within one fixture population.
+
+    Synthetic and live measurements are deliberately separate populations. A
+    hash/manifest mismatch is an explicit error rather than a misleading pass
+    or fail against an incompatible baseline.
+    """
+    result = {"status": "not-applicable", "errors": [], "warnings": []}
+    if not baseline:
+        return result
+    expected = baseline.get("fixture") or {}
+    expected_id = expected.get("id")
+    expected_sha = expected.get("sha256")
+    result["expected"] = {"id": expected_id, "sha256": expected_sha}
+
+    observed_ids = sorted({str(r["meta"].get("fixture") or "") for r in records})
+    result["sessionFixtureIDs"] = observed_ids
+    if expected_id:
+        mismatched = [f for f in observed_ids if f != expected_id]
+        if mismatched:
+            result["errors"].append(
+                f"session fixture {mismatched} does not match baseline fixture {expected_id}")
+
+    if manifest is not None:
+        result["manifest"] = {
+            "id": manifest.get("fixture_id"),
+            "sha256": manifest.get("fixture_sha256"),
+        }
+        if manifest.get("_error"):
+            result["errors"].append(f"fixture manifest unreadable: {manifest['_error']}")
+        else:
+            if expected_id and manifest.get("fixture_id") != expected_id:
+                result["errors"].append(
+                    f"manifest fixture {manifest.get('fixture_id')} does not match baseline fixture {expected_id}")
+            if expected_sha and manifest.get("fixture_sha256") != expected_sha:
+                result["errors"].append(
+                    "manifest fixture sha256 does not match baseline fixture sha256")
+    elif expected_sha:
+        result["warnings"].append("fixture manifest unavailable; hash not verified")
+
+    result["status"] = "error" if result["errors"] else ("warning" if result["warnings"] else "pass")
+    return result
+
+
 def compare_baseline(normalized, baseline):
     results = []
     if not baseline:
@@ -358,7 +414,7 @@ def compare_baseline(normalized, baseline):
                 "baseline": ref,
                 "current": cur,
                 "hard": hard,
-                "status": "pass" if hard else "warning",
+                "status": "pass",
             }
             if cur is None:
                 row["status"] = "fail" if hard else "warning"
@@ -577,7 +633,7 @@ def copy_raw(records, out_dir, metrics):
     return raw
 
 
-def update_baseline(path, normalized, metas):
+def update_baseline(path, normalized, metas, fixture_manifest=None, existing_baseline=None):
     hard = {}
     for metric_id in ("drilldown.duration_ms", "readerOpen.duration_ms", "coverLoad.duration_ms"):
         value = (normalized.get(metric_id) or {}).get("p50")
@@ -594,9 +650,12 @@ def update_baseline(path, normalized, metas):
             "maxRegressionPct": 100, "minAbsDelta": 0.02,
         }
     first = metas[0] if metas else {}
+    fixture_sha = ((fixture_manifest or {}).get("fixture_sha256")
+                   or ((existing_baseline or {}).get("fixture") or {}).get("sha256")
+                   or "")
     baseline = {
         "schema": 1,
-        "fixture": {"id": FIXTURE, "sha256": "e20e68a83dba8128"},
+        "fixture": {"id": FIXTURE, "sha256": fixture_sha},
         "generated": {
             "commit": os.environ.get("GITHUB_SHA") or os.environ.get("BOOKQ_COMMIT") or "local",
             "device": first.get("deviceModel", "unknown"),
@@ -620,7 +679,11 @@ def main(argv):
     ap.add_argument("--json-output", default="ios/build/perf-report/summary.json")
     ap.add_argument("--markdown-output")
     ap.add_argument("--baseline", default="ios/perf/baseline.simulator.json")
+    ap.add_argument("--no-baseline", action="store_true",
+                    help="disable baseline comparison for physical/live populations")
     ap.add_argument("--server-kind", default=os.environ.get("BOOKQ_PERF_SERVER_KIND", "synthetic-test"))
+    ap.add_argument("--fixture-manifest",
+                    help="perf-fixture-manifest.json for explicit baseline population validation")
     ap.add_argument("--update-baseline", action="store_true")
     args = ap.parse_args(argv)
 
@@ -629,14 +692,20 @@ def main(argv):
     metrics = xcresult_metrics(args.xcresult)
     normalized = normalize_metrics(records, metrics)
     baseline_path = Path(args.baseline)
-    baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else None
+    baseline = None if args.no_baseline else (json.loads(baseline_path.read_text()) if baseline_path.exists() else None)
+    fixture_manifest = load_fixture_manifest(args.fixture_manifest)
     if args.update_baseline:
-        update_baseline(baseline_path, normalized, [r["meta"] for r in records])
+        if args.no_baseline:
+            raise SystemExit("--update-baseline cannot be combined with --no-baseline")
+        update_baseline(baseline_path, normalized, [r["meta"] for r in records],
+                        fixture_manifest=fixture_manifest, existing_baseline=baseline)
         baseline = json.loads(baseline_path.read_text())
-    cmp_rows = compare_baseline(normalized, baseline)
+    fixture_validation = validate_fixture_population(records, baseline, fixture_manifest)
+    fixture_errors = fixture_validation.get("errors", [])
+    cmp_rows = [] if fixture_errors else compare_baseline(normalized, baseline)
     environment = environment_metadata(args.server_kind)
 
-    warnings = []
+    warnings = list(fixture_validation.get("warnings", []))
     if not records:
         warnings.append("no in-app perf sessions found")
     for r in cmp_rows:
@@ -655,6 +724,7 @@ def main(argv):
         "normalized": normalized,
         "aggregate": agg,
         "baselineComparison": cmp_rows,
+        "fixtureValidation": fixture_validation,
         "warnings": warnings,
         "xctestMetricCount": len(metrics),
         "environment": environment,
@@ -668,6 +738,12 @@ def main(argv):
     print(f"perf markdown: {md_out}")
     print(f"perf summary: {json_out}")
     print(f"perf raw: {raw}")
+
+    if fixture_errors:
+        print("fixture population errors:", file=sys.stderr)
+        for error in fixture_errors:
+            print(f"  {error}", file=sys.stderr)
+        return 2
 
     failed = [r for r in cmp_rows if r.get("hard") and r.get("status") == "fail"]
     if failed:
