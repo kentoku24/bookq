@@ -26,5 +26,6 @@ struct RootView: View {
                 model.foregrounded()
             }
         }
+        .overlay(alignment: .topLeading) { PerfHUDHost() }
     }
 }
