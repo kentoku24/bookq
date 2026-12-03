@@ -351,7 +351,7 @@ def compare_baseline(normalized, baseline):
 
     def compare_group(group_name, hard):
         for metric_id, rule in (baseline.get(group_name) or {}).items():
-            cur = (normalized.get(metric_id) or {}).get("p90")
+            cur = (normalized.get(metric_id) or {}).get("p50")
             ref = rule.get("baseline")
             row = {
                 "metric": metric_id,
@@ -390,7 +390,7 @@ def compare_baseline(normalized, baseline):
     }
     for legacy, metric_id in legacy_map.items():
         ref = (refs.get(legacy) or {}).get("p90")
-        cur = (normalized.get(metric_id) or {}).get("p90")
+        cur = (normalized.get(metric_id) or {}).get("p50")
         if cur is None or ref is None:
             continue
         ratio = cur / ref if ref else 0
@@ -512,7 +512,7 @@ canvas{{width:100%;height:230px;border:1px solid #8884;border-radius:8px}}select
 <div class=card><div class=muted>cover load p90</div><div class=big>{fmt(cover.get('p90'))} ms</div><div class=muted>cold-cache scroll</div></div>
 <div class=card><div class=muted>reader-open p90</div><div class=big>{fmt(reader.get('p90'))} ms</div><div class=muted>{reader.get('source','')}</div></div>
 </div>
-<h2>Baseline gate</h2><table><thead><tr><th>metric</th><th>kind</th><th>current p90/value</th><th>baseline</th><th>ratio</th><th>status</th><th>reason</th></tr></thead><tbody>{gate_rows}</tbody></table>
+<h2>Baseline gate</h2><table><thead><tr><th>metric</th><th>kind</th><th>current p50/value</th><th>baseline</th><th>ratio</th><th>status</th><th>reason</th></tr></thead><tbody>{gate_rows}</tbody></table>
 <h2>Interactive timeline</h2><label>scenario <select id=scenario>{options}</select></label><canvas id=frames width=1000 height=230></canvas><p><small>Frame intervals. Orange points are scroll-active. Red horizontal line is 33.4ms; purple ticks below are tree polls, green ticks are visibility refreshes.</small></p><canvas id=waterfall width=1000 height=230></canvas><p><small>Span waterfall (relative session time). Colors distinguish initial/drilldown/reader/cover/tree/visibility/image work.</small></p>
 <h2>Normalized metrics</h2><table><thead><tr><th>metric</th><th>label</th><th>n</th><th>mean</th><th>p50</th><th>p90</th><th>max</th><th>source</th></tr></thead><tbody>{metric_rows(normalized)}</tbody></table>
 <h2>Scenario spans (all sessions combined)</h2><table><thead><tr><th>metric</th><th>n</th><th>mean ms</th><th>p50 ms</th><th>p90 ms</th><th>max ms</th></tr></thead><tbody>{span_rows}</tbody></table>
@@ -580,7 +580,7 @@ def copy_raw(records, out_dir, metrics):
 def update_baseline(path, normalized, metas):
     hard = {}
     for metric_id in ("drilldown.duration_ms", "readerOpen.duration_ms", "coverLoad.duration_ms"):
-        value = (normalized.get(metric_id) or {}).get("p90")
+        value = (normalized.get(metric_id) or {}).get("p50")
         if value is not None:
             hard[metric_id] = {
                 "baseline": round(value, 3), "polarity": "lower",

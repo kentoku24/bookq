@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "fixture": {
+    "id": "ios-perf-v1",
+    "sha256": "e20e68a83dba8128cf6134a42ea02da90232c593cadc95e433350c3208c31fc2"
+  },
+  "generated": {
+    "commit": "838eb919",
+    "device": "iPhone simulator",
+    "ios": "27.2",
+    "configuration": "Release",
+    "note": "Baselines are medians from the initial canonical local simulator runs; update only explicitly with --update-baseline after validating a quiet reference run."
+  },
+  "hardGates": {
+    "drilldown.duration_ms": {
+      "baseline": 42.693,
+      "polarity": "lower",
+      "maxRegressionPct": 25,
+      "minAbsDeltaMs": 100
+    },
+    "readerOpen.duration_ms": {
+      "baseline": 75.108,
+      "polarity": "lower",
+      "maxRegressionPct": 25,
+      "minAbsDeltaMs": 100
+    },
+    "coverLoad.duration_ms": {
+      "baseline": 10.555,
+      "polarity": "lower",
+      "maxRegressionPct": 25,
+      "minAbsDeltaMs": 100
+    }
+  },
+  "warningMetrics": {
+    "scroll.hitchTimeRatio": {
+      "baseline": 0.04368,
+      "polarity": "lower",
+      "maxRegressionPct": 100,
+      "minAbsDelta": 0.02
+    }
+  }
+}
