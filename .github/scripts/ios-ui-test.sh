@@ -461,6 +461,26 @@ sys.exit(0 if msgs and all(INFRA.search(m) for m in msgs) else 1)
 ' 2>/dev/null
 }
 
+perf_extract_and_report() {
+  [ "${IOS_PERF_ONLY:-0}" = "1" ] || return 0
+  echo "== extract perf sessions and render report"
+  PERF_CONTAINER="$(xcrun simctl get_app_container "$UDID" dev.bookq.reader data 2>/dev/null || true)"
+  rm -rf "$RESULTS/perf-sessions"
+  mkdir -p "$RESULTS/perf-sessions"
+  if [ -z "$PERF_CONTAINER" ] || [ ! -d "$PERF_CONTAINER/Library/Application Support/perf" ]; then
+    echo "ERROR: no perf session container found (container=$PERF_CONTAINER)"
+    return 1
+  fi
+  cp -R "$PERF_CONTAINER/Library/Application Support/perf/" "$RESULTS/perf-sessions/"
+  python3 scripts/perf/ios_report.py \
+    --xcresult "$BUNDLE" \
+    --app-container "$RESULTS/perf-sessions" \
+    --output "$RESULTS/perf-report/index.html" \
+    --json-output "$RESULTS/perf-report/summary.json" \
+    --baseline ios/perf/baseline.simulator.json \
+    --server-kind synthetic-test
+}
+
 TEST_SELECTION=()
 PARALLEL_ARGS=()
 if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
@@ -478,27 +498,15 @@ for attempt in 1 2; do
       "${TEST_SELECTION[@]}" \
       "${PARALLEL_ARGS[@]}" \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
-    if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
-      echo "== extract perf sessions and render report"
-      PERF_CONTAINER="$(xcrun simctl get_app_container "$UDID" dev.bookq.reader data 2>/dev/null || true)"
-      rm -rf "$RESULTS/perf-sessions"
-      mkdir -p "$RESULTS/perf-sessions"
-      if [ -n "$PERF_CONTAINER" ] && [ -d "$PERF_CONTAINER/Library/Application Support/perf" ]; then
-        cp -R "$PERF_CONTAINER/Library/Application Support/perf/" "$RESULTS/perf-sessions/"
-        python3 scripts/ios-perf/report.py \
-          --xcresult "$BUNDLE" \
-          --app-container "$RESULTS/perf-sessions" \
-          --output "$RESULTS/perf-report/index.html" \
-          --json-output "$RESULTS/perf-report/summary.json" \
-          --baseline tests/perf/ios-baseline.json || exit $?
-      else
-        echo "WARN: no perf session container found (container=$PERF_CONTAINER)"
-      fi
-    fi
+    perf_extract_and_report || exit $?
     exit 0
   fi
   if ! infra_failure "$log"; then
     echo "== test failures (not infra) — no retry"
+    # Perf JSONL is often the only useful evidence for a measurement regression
+    # or flush/hit-test failure, so keep artifact extraction independent of the
+    # XCTest verdict. Extraction errors must not mask the original test failure.
+    perf_extract_and_report || echo "WARN: perf artifact extraction/reporting failed"
     exit 1
   fi
   [ "$attempt" -eq 1 ] || break

@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""Build the native-iOS tile UX performance report.
+"""Build and gate native-iOS tile UX performance reports.
 
-Inputs are intentionally plain files: an .xcresult bundle for XCTest metrics
-and either a simulator app data container or a directory containing extracted
-perf sessions. No xcodebuild state is required at report time.
+The report consumes two plain artifact families:
+* XCTest metrics extracted from an .xcresult bundle
+* in-app perf JSONL sessions copied out of the app data container
+
+It writes a self-contained HTML report, a Markdown summary, machine-readable
+summary JSON, and sanitized raw copies suitable for CI artifact upload.
 """
 import argparse
+import hashlib
 import html
 import json
 import math
 import os
+import re
+import shutil
 import subprocess
 import sys
+import platform
 import time
 from pathlib import Path
 
@@ -25,6 +32,48 @@ SPANS = [
 ]
 DIAGNOSTIC_PREFIXES = ("browse.levelQuery", "browse.selfTiles", "browse.leafPaths")
 FIXTURE = "ios-perf-v1"
+SENSITIVE_KEYS = {"path", "folder", "target", "url", "key", "tile", "work", "leaf"}
+UUID_SUFFIX = re.compile(r"-[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
+
+METRICS = {
+    "initialGrid.duration_ms": {
+        "label": "initial grid", "span": "bookq.ux.initialGrid", "scenario": "initial-grid",
+    },
+    "drilldown.duration_ms": {
+        "label": "drilldown", "span": "bookq.ux.browseDrilldown", "scenario": "drilldown",
+        "xctest": "bookq.ux.browseDrilldown",
+    },
+    "readerOpen.duration_ms": {
+        "label": "reader open", "span": "bookq.ux.readerOpen", "scenario": "reader-open",
+        "xctest": "bookq.ux.readerOpen",
+    },
+    "coverLoad.duration_ms": {
+        "label": "cold cover load", "span": "bookq.ux.imageCoverLoad", "scenario": "cover-load",
+    },
+}
+
+
+def git_value(args):
+    try:
+        return subprocess.check_output(["git"] + args, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return "unknown"
+
+
+def environment_metadata(server_kind):
+    try:
+        xcode = subprocess.check_output(["xcodebuild", "-version"], text=True,
+                                        stderr=subprocess.DEVNULL).splitlines()[0].strip()
+    except Exception:
+        xcode = "unknown"
+    return {
+        "commit": os.environ.get("GITHUB_SHA") or git_value(["rev-parse", "HEAD"]),
+        "branch": os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or git_value(["branch", "--show-current"]),
+        "xcode": xcode,
+        "hostOS": platform.platform(),
+        "serverKind": server_kind,
+    }
 
 
 def pct(values, q):
@@ -60,9 +109,32 @@ def read_jsonl(path):
     return rows
 
 
+def sha12(value):
+    return "sha256:" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]
+
+
+def sanitize_obj(value, key=None):
+    """Defense-in-depth redaction for report artifacts.
+
+    The app redacts live paths before writing JSONL. The reporter applies the
+    same rule again so a future instrumentation mistake cannot turn an HTML
+    artifact or raw copy into a live-library leak.
+    """
+    if isinstance(value, dict):
+        return {k: sanitize_obj(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_obj(v, key) for v in value]
+    if isinstance(value, str) and key and key.lower() in SENSITIVE_KEYS:
+        return value if value.startswith("sha256:") else sha12(value)
+    return value
+
+
+def scenario_name(session_id):
+    return UUID_SUFFIX.sub("", str(session_id or "unknown")) or "unknown"
+
+
 def load_sessions(root):
-    """Return events, frames, metas from either an app data container or a
-    directory already containing session folders."""
+    """Load session records from an app container or extracted session tree."""
     root = Path(root)
     candidates = []
     if (root / "Library/Application Support/perf").is_dir():
@@ -71,15 +143,15 @@ def load_sessions(root):
         candidates = [root]
     else:
         candidates = sorted(root.rglob("events.jsonl"))
-    events, frames, metas = [], [], []
+
+    records = []
     for item in candidates:
         session = item if item.is_dir() else item.parent
-        if not (session / "events.jsonl").exists():
+        events_path = session / "events.jsonl"
+        if not events_path.exists():
             continue
-        ev = read_jsonl(session / "events.jsonl")
-        fr = read_jsonl(session / "frames.jsonl")
-        events.extend(ev)
-        frames.extend(fr)
+        events = [sanitize_obj(e) for e in read_jsonl(events_path)]
+        frames = read_jsonl(session / "frames.jsonl")
         meta_file = session / "session.json"
         meta = {}
         if meta_file.exists():
@@ -87,14 +159,18 @@ def load_sessions(root):
                 meta = json.loads(meta_file.read_text())
             except Exception:
                 meta = {}
+        meta = sanitize_obj(meta)
         meta.setdefault("sessionID", session.name)
-        meta["eventCount"] = len(ev)
-        meta["frameCount"] = len(fr)
-        metas.append(meta)
-    return events, frames, metas
+        meta["scenario"] = scenario_name(meta["sessionID"])
+        meta["eventCount"] = len(events)
+        meta["frameCount"] = len(frames)
+        records.append({
+            "session": session, "events": events, "frames": frames, "meta": meta,
+        })
+    return records
 
 
-def aggregate(events, frames):
+def aggregate_events(events, frames):
     spans = {}
     for name in SPANS:
         vals = [e.get("durationMs") for e in events
@@ -113,20 +189,40 @@ def aggregate(events, frames):
     all_dt = [f.get("dtMs", 0) for f in frames]
     scroll_dt = [f.get("dtMs", 0) for f in frames if f.get("scroll")]
     hitches = [v for v in scroll_dt if v > 33.4]
+    hitch_ms = sum(max(0, v - 16.7) for v in hitches)
+    scroll_total = sum(scroll_dt)
     frame_summary = {
         "frames": len(frames),
         "all": stats(all_dt),
         "scroll": stats(scroll_dt),
         "scrollHitchCount": len(hitches),
-        "scrollHitchMs": sum(max(0, v - 16.7) for v in hitches),
+        "scrollHitchMs": hitch_ms,
+        "scrollHitchTimeRatio": hitch_ms / scroll_total if scroll_total else None,
     }
     return {"spans": spans, "diagnostics": diagnostics, "frames": frame_summary}
 
 
+def aggregate_records(records):
+    all_events = [e for r in records for e in r["events"]]
+    all_frames = [f for r in records for f in r["frames"]]
+    by_scenario = {}
+    for r in records:
+        scenario = r["meta"]["scenario"]
+        bucket = by_scenario.setdefault(scenario, {"events": [], "frames": [], "sessions": 0})
+        bucket["events"].extend(r["events"])
+        bucket["frames"].extend(r["frames"])
+        bucket["sessions"] += 1
+    return {
+        "all": aggregate_events(all_events, all_frames),
+        "byScenario": {
+            name: {**aggregate_events(v["events"], v["frames"]), "sessions": v["sessions"]}
+            for name, v in sorted(by_scenario.items())
+        },
+    }
+
+
 def flatten_metric_nodes(node, out, path):
     if isinstance(node, dict):
-        # New xcresulttool schema: metric objects carry displayName/unit and
-        # a measurements array. Some Xcode versions wrap them in summaries.
         if "displayName" in node and ("measurements" in node or "measurement" in node):
             item = dict(node)
             item["testPath"] = "/".join(path)
@@ -156,7 +252,6 @@ def xcresult_metrics(xcresult):
         return [{"error": str(e), "command": " ".join(cmd)}]
     out = []
     flatten_metric_nodes(root, out, [])
-    # De-duplicate recursive wrappers by object content.
     unique, seen = [], set()
     for item in out:
         key = json.dumps(item, sort_keys=True, default=str)
@@ -166,103 +261,354 @@ def xcresult_metrics(xcresult):
     return unique
 
 
-def compare_baseline(agg, baseline):
+def valid_span_values(events, span_name):
+    return [e.get("durationMs") for e in events
+            if e.get("type") == "span" and e.get("name") == span_name
+            and e.get("durationMs") is not None
+            and e.get("meta", {}).get("outcome") not in ("cancelled", "failed")]
+
+
+def scenario_records(records, scenario):
+    return [r for r in records if r["meta"]["scenario"] == scenario]
+
+
+def cover_values(records):
+    """Cold-cover spans bounded by the first and last explicit cache clear.
+
+    The initial clear starts the cold-cache population; the final clear is test
+    teardown and its reloads are not part of the measured iterations.
+    """
+    vals = []
+    for r in scenario_records(records, "cover-load"):
+        clears = [e["t"] for e in r["events"]
+                  if e.get("type") == "mark" and e.get("name") == "bookq.ux.imageCacheCleared"]
+        spans = [e for e in r["events"]
+                 if e.get("type") == "span" and e.get("name") == "bookq.ux.imageCoverLoad"
+                 and e.get("durationMs") is not None
+                 and e.get("meta", {}).get("outcome") not in ("cancelled", "failed")]
+        if len(clears) >= 2:
+            first, last = min(clears), max(clears)
+            spans = [e for e in spans if first <= e.get("t", 0) <= last]
+        vals.extend(e["durationMs"] for e in spans)
+    return vals
+
+
+def normalize_metrics(records, xctest_metrics):
+    normalized = {}
+    xvals = {}
+    for item in xctest_metrics:
+        ident = str(item.get("identifier", "")) + " " + str(item.get("displayName", ""))
+        measurements = item.get("measurements") or []
+        for metric_id, spec in METRICS.items():
+            wanted = spec.get("xctest")
+            if wanted and wanted in ident and measurements:
+                unit = item.get("unitOfMeasurement", "s")
+                scale = 1000.0 if unit == "s" else 1.0
+                xvals.setdefault(metric_id, []).extend(float(v) * scale for v in measurements)
+
+    for metric_id, spec in METRICS.items():
+        scenario = spec["scenario"]
+        if metric_id == "coverLoad.duration_ms":
+            app_values = cover_values(records)
+        else:
+            app_values = []
+            for r in scenario_records(records, scenario):
+                app_values.extend(valid_span_values(r["events"], spec["span"]))
+        values = xvals.get(metric_id) or app_values
+        normalized[metric_id] = {
+            **stats(values),
+            "label": spec["label"],
+            "source": "xctest-signpost" if xvals.get(metric_id) else "in-app-jsonl",
+            "appCount": len(app_values),
+        }
+
+    scroll_events = []
+    scroll_frames = []
+    for r in scenario_records(records, "scroll"):
+        scroll_events.extend(r["events"])
+        scroll_frames.extend(r["frames"])
+    scroll_agg = aggregate_events(scroll_events, scroll_frames)["frames"]
+    ratio = scroll_agg.get("scrollHitchTimeRatio")
+    normalized["scroll.hitchTimeRatio"] = {
+        **stats([ratio] if ratio is not None else []),
+        "label": "scroll hitch time ratio",
+        "source": "in-app-jsonl",
+        "scrollHitchCount": scroll_agg.get("scrollHitchCount", 0),
+        "scrollHitchMs": scroll_agg.get("scrollHitchMs", 0),
+    }
+    normalized["scroll.p90FrameMs"] = {
+        **stats([scroll_agg["scroll"].get("p90")] if scroll_agg["scroll"].get("p90") is not None else []),
+        "label": "scroll p90 frame interval",
+        "source": "in-app-jsonl",
+    }
+    return normalized
+
+
+def compare_baseline(normalized, baseline):
     results = []
     if not baseline:
         return results
+
+    def compare_group(group_name, hard):
+        for metric_id, rule in (baseline.get(group_name) or {}).items():
+            cur = (normalized.get(metric_id) or {}).get("p90")
+            ref = rule.get("baseline")
+            row = {
+                "metric": metric_id,
+                "baseline": ref,
+                "current": cur,
+                "hard": hard,
+                "status": "pass" if hard else "warning",
+            }
+            if cur is None:
+                row["status"] = "fail" if hard else "warning"
+                row["reason"] = "missing"
+            elif ref is None:
+                row["status"] = "fail" if hard else "warning"
+                row["reason"] = "missing-baseline"
+            else:
+                ratio = cur / ref if ref else None
+                delta = cur - ref
+                allowed_ratio = 1 + float(rule.get("maxRegressionPct", 0)) / 100.0
+                min_delta = float(rule.get("minAbsDeltaMs", rule.get("minAbsDelta", 0)))
+                regress = ratio is not None and ratio > allowed_ratio and delta > min_delta
+                row.update({"ratio": ratio, "delta": delta, "regression": regress})
+                if regress:
+                    row["status"] = "fail" if hard else "warning"
+                    row["reason"] = "regression"
+            results.append(row)
+
+    compare_group("hardGates", True)
+    compare_group("warningMetrics", False)
+
+    # Backward compatibility with the PR1 bootstrap schema.
     refs = baseline.get("metrics", {})
-    for name in ("bookq.ux.browseDrilldown", "bookq.ux.imageCoverLoad", "bookq.ux.readerOpen"):
-        cur = agg["spans"].get(name, {}).get("p90")
-        ref = refs.get(name, {}).get("p90")
+    legacy_map = {
+        "bookq.ux.browseDrilldown": "drilldown.duration_ms",
+        "bookq.ux.imageCoverLoad": "coverLoad.duration_ms",
+        "bookq.ux.readerOpen": "readerOpen.duration_ms",
+    }
+    for legacy, metric_id in legacy_map.items():
+        ref = (refs.get(legacy) or {}).get("p90")
+        cur = (normalized.get(metric_id) or {}).get("p90")
         if cur is None or ref is None:
             continue
         ratio = cur / ref if ref else 0
         regress = ratio > 1.15 and cur - ref > 20
         results.append({
-            "metric": name, "currentP90Ms": cur, "baselineP90Ms": ref,
-            "ratio": ratio, "status": "fail" if regress else "pass",
+            "metric": metric_id, "baseline": ref, "current": cur, "ratio": ratio,
+            "delta": cur - ref, "hard": True,
+            "status": "fail" if regress else "pass",
         })
     return results
 
 
-def render_html(out_path, agg, metrics, metas, baseline_cmp, xcresult):
+def fmt(v, digits=1):
+    return "—" if v is None else f"{v:.{digits}f}"
+
+
+def metric_rows(normalized):
+    rows = []
+    for metric_id, m in normalized.items():
+        rows.append(
+            f"<tr><td>{html.escape(metric_id)}</td><td>{html.escape(m.get('label',''))}</td>"
+            f"<td>{m.get('count',0)}</td><td>{fmt(m.get('mean'))}</td><td>{fmt(m.get('p50'))}</td>"
+            f"<td>{fmt(m.get('p90'))}</td><td>{fmt(m.get('max'))}</td>"
+            f"<td>{html.escape(m.get('source',''))}</td></tr>")
+    return "\n".join(rows)
+
+
+def timeline_payload(records):
+    payload = {}
+    counts = {}
+    for r in records:
+        scenario = r["meta"]["scenario"]
+        counts[scenario] = counts.get(scenario, 0) + 1
+        key = scenario if counts[scenario] == 1 else f"{scenario} #{counts[scenario]}"
+        times = [f.get("t", 0) for f in r["frames"]] + [e.get("t", 0) for e in r["events"]]
+        t0 = min(times) if times else 0
+        bucket = {"frames": [], "spans": [], "marks": []}
+        bucket["frames"] = [
+            [round((f.get("t", 0) - t0) * 1000, 2), round(f.get("dtMs", 0), 2), 1 if f.get("scroll") else 0]
+            for f in r["frames"]
+        ]
+        for e in r["events"]:
+            if e.get("type") == "span" and str(e.get("name", "")).startswith("bookq.ux"):
+                end_ms = (e.get("t", 0) - t0) * 1000
+                duration = e.get("durationMs") or 0
+                bucket["spans"].append({
+                    "start": round(end_ms - duration, 2), "end": round(end_ms, 2),
+                    "name": e.get("name"), "duration": round(duration, 2),
+                    "outcome": e.get("meta", {}).get("outcome", ""),
+                })
+            elif e.get("type") == "mark" and str(e.get("name", "")).startswith("bookq.ux"):
+                bucket["marks"].append([round((e.get("t", 0) - t0) * 1000, 2), e.get("name")])
+        payload[key] = bucket
+    return payload
+
+
+def render_html(out_path, normalized, agg, metrics, metas, baseline_cmp, warnings, records, xcresult, environment):
     data = {
         "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "fixture": FIXTURE,
         "xcresult": str(xcresult) if xcresult else None,
         "sessions": metas,
+        "normalized": normalized,
         "aggregate": agg,
         "xctestMetrics": metrics,
         "baselineComparison": baseline_cmp,
+        "timeline": timeline_payload(records),
+        "environment": environment,
     }
+    scroll = normalized.get("scroll.p90FrameMs", {})
+    hitch = normalized.get("scroll.hitchTimeRatio", {})
+    drill = normalized.get("drilldown.duration_ms", {})
+    reader = normalized.get("readerOpen.duration_ms", {})
+    cover = normalized.get("coverLoad.duration_ms", {})
+    initial = normalized.get("initialGrid.duration_ms", {})
 
-    def row_metric(name, s):
-        label = html.escape(name.replace("bookq.ux.", ""))
-        return (f"<tr><td>{label}</td><td>{s.get('count',0)}</td>"
-                f"<td>{fmt(s.get('mean'))}</td><td>{fmt(s.get('p50'))}</td>"
-                f"<td>{fmt(s.get('p90'))}</td><td>{fmt(s.get('max'))}</td></tr>")
-
-    def fmt(v):
-        return "—" if v is None else f"{v:.1f}"
-
-    span_rows = "\n".join(row_metric(k, v) for k, v in agg["spans"].items())
-    diag_rows = "\n".join(row_metric(k, v) for k, v in agg["diagnostics"].items())
-    frames = agg["frames"]
     gate_rows = "".join(
         f"<tr class='{r['status']}'><td>{html.escape(r['metric'])}</td>"
-        f"<td>{r['currentP90Ms']:.1f}</td><td>{r['baselineP90Ms']:.1f}</td>"
-        f"<td>{r['ratio']:.2f}x</td><td>{r['status']}</td></tr>"
-        for r in baseline_cmp) or "<tr><td colspan=5>No committed baseline comparison yet</td></tr>"
-    metric_pre = html.escape(json.dumps(metrics, indent=2, ensure_ascii=False)[:20000])
+        f"<td>{'hard' if r.get('hard') else 'warning'}</td><td>{fmt(r.get('current'))}</td>"
+        f"<td>{fmt(r.get('baseline'))}</td><td>{fmt(r.get('ratio'),2)}</td>"
+        f"<td>{html.escape(r.get('status',''))}</td><td>{html.escape(r.get('reason',''))}</td></tr>"
+        for r in baseline_cmp) or "<tr><td colspan=7>No committed baseline comparison</td></tr>"
+
+    span_rows = "\n".join(
+        f"<tr><td>{html.escape(k.replace('bookq.ux.',''))}</td><td>{v.get('count',0)}</td>"
+        f"<td>{fmt(v.get('mean'))}</td><td>{fmt(v.get('p50'))}</td><td>{fmt(v.get('p90'))}</td><td>{fmt(v.get('max'))}</td></tr>"
+        for k, v in agg["all"]["spans"].items())
+    diag_rows = "\n".join(
+        f"<tr><td>{html.escape(k)}</td><td>{v.get('count',0)}</td>"
+        f"<td>{fmt(v.get('mean'))}</td><td>{fmt(v.get('p50'))}</td><td>{fmt(v.get('p90'))}</td><td>{fmt(v.get('max'))}</td></tr>"
+        for k, v in agg["all"]["diagnostics"].items())
     sessions = "".join(
-        f"<li>{html.escape(str(m.get('sessionID')))}: {m.get('eventCount',0)} events, "
-        f"{m.get('frameCount',0)} frames, {html.escape(str(m.get('configuration','?')))}, "
-        f"{html.escape(str(m.get('systemVersion','?')))}</li>"
+        f"<li>{html.escape(str(m.get('scenario')))}: {html.escape(str(m.get('sessionID')))} — "
+        f"{m.get('eventCount',0)} events, {m.get('frameCount',0)} frames, "
+        f"{html.escape(str(m.get('configuration','?')))}, iOS {html.escape(str(m.get('systemVersion','?')))}</li>"
         for m in metas)
+    warning_items = "".join(f"<li>{html.escape(w)}</li>" for w in warnings) or "<li>none</li>"
+    metric_pre = html.escape(json.dumps(metrics, indent=2, ensure_ascii=False)[:20000])
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    scenarios = sorted(data["timeline"])
+    options = "".join(f"<option>{html.escape(s)}</option>" for s in scenarios)
+
     body = f"""<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
 <title>bookq iOS tile UX perf</title>
 <style>
 :root{{color-scheme:light dark;font-family:-apple-system,system-ui,sans-serif}}body{{margin:24px;max-width:1180px}}
 table{{border-collapse:collapse;width:100%;margin:12px 0 28px}}td,th{{border-bottom:1px solid #8884;padding:6px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}
-.card{{border:1px solid #8885;border-radius:12px;padding:16px;margin:12px 0}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}}
-.big{{font-size:28px;font-weight:700}}.muted{{opacity:.68}}.fail td{{color:#d33;font-weight:700}}.pass td{{color:#187a2c}}pre{{white-space:pre-wrap;max-height:420px;overflow:auto;background:#8881;padding:12px;border-radius:8px}}
-canvas{{width:100%;height:220px;border:1px solid #8884;border-radius:8px}}button,input{{font:inherit}}.warn{{color:#a66a00}}
+.card{{border:1px solid #8885;border-radius:12px;padding:16px;margin:12px 0}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}}
+.big{{font-size:28px;font-weight:700}}.muted{{opacity:.68}}.fail td{{color:#d33;font-weight:700}}.pass td{{color:#187a2c}}.warning td{{color:#a66a00}}pre{{white-space:pre-wrap;max-height:420px;overflow:auto;background:#8881;padding:12px;border-radius:8px}}
+canvas{{width:100%;height:230px;border:1px solid #8884;border-radius:8px}}select{{font:inherit;margin:0 0 8px}}small{{opacity:.7}}
 </style>
 <h1>bookq iOS tile UX performance</h1>
-<p class=muted>Generated {html.escape(data['generatedAt'])} · fixture {FIXTURE} · measurement-only build flags</p>
+<p class=muted>Generated {html.escape(data['generatedAt'])} · fixture {FIXTURE} · measurement-only build flags · paths/URLs are hash-redacted in report artifacts<br>commit {html.escape(str(environment.get('commit','unknown'))[:12])} · branch {html.escape(str(environment.get('branch','unknown')))} · {html.escape(str(environment.get('xcode','unknown')))} · server {html.escape(str(environment.get('serverKind','unknown')))}</p>
 <div class=grid>
-<div class=card><div class=muted>scroll p90 frame interval</div><div class=big>{fmt(frames['scroll'].get('p90'))} ms</div><div class=muted>warning-only on simulator</div></div>
-<div class=card><div class=muted>scroll hitches &gt;33ms</div><div class=big>{frames['scrollHitchCount']}</div><div class=muted>{frames['scrollHitchMs']:.0f} ms excess</div></div>
-<div class=card><div class=muted>drilldown p90</div><div class=big>{fmt(agg['spans']['bookq.ux.browseDrilldown'].get('p90'))} ms</div></div>
-<div class=card><div class=muted>reader-open p90</div><div class=big>{fmt(agg['spans']['bookq.ux.readerOpen'].get('p90'))} ms</div></div>
+<div class=card><div class=muted>initial grid p90</div><div class=big>{fmt(initial.get('p90'))} ms</div><div class=muted>n={initial.get('count',0)}</div></div>
+<div class=card><div class=muted>scroll p90 frame</div><div class=big>{fmt(scroll.get('p90'))} ms</div><div class=muted>warning-only</div></div>
+<div class=card><div class=muted>scroll hitches</div><div class=big>{hitch.get('scrollHitchCount',0)}</div><div class=muted>{fmt((hitch.get('p90') or 0)*100,2)}% hitch time</div></div>
+<div class=card><div class=muted>drilldown p90</div><div class=big>{fmt(drill.get('p90'))} ms</div><div class=muted>{drill.get('source','')}</div></div>
+<div class=card><div class=muted>cover load p90</div><div class=big>{fmt(cover.get('p90'))} ms</div><div class=muted>cold-cache scroll</div></div>
+<div class=card><div class=muted>reader-open p90</div><div class=big>{fmt(reader.get('p90'))} ms</div><div class=muted>{reader.get('source','')}</div></div>
 </div>
-<h2>Scenario spans</h2><table><thead><tr><th>metric</th><th>n</th><th>mean ms</th><th>p50 ms</th><th>p90 ms</th><th>max ms</th></tr></thead><tbody>{span_rows}</tbody></table>
-<h2>Baseline gate</h2><table><thead><tr><th>metric</th><th>current p90</th><th>baseline p90</th><th>ratio</th><th>status</th></tr></thead><tbody>{gate_rows}</tbody></table>
-<h2>Frame distribution</h2><canvas id=chart width=1000 height=220></canvas><p class=muted>Blue: all frames. Orange: frames within 250ms of browse scroll movement. Values are frame-to-frame intervals in milliseconds.</p>
+<h2>Baseline gate</h2><table><thead><tr><th>metric</th><th>kind</th><th>current p90/value</th><th>baseline</th><th>ratio</th><th>status</th><th>reason</th></tr></thead><tbody>{gate_rows}</tbody></table>
+<h2>Interactive timeline</h2><label>scenario <select id=scenario>{options}</select></label><canvas id=frames width=1000 height=230></canvas><p><small>Frame intervals. Orange points are scroll-active. Red horizontal line is 33.4ms; purple ticks below are tree polls, green ticks are visibility refreshes.</small></p><canvas id=waterfall width=1000 height=230></canvas><p><small>Span waterfall (relative session time). Colors distinguish initial/drilldown/reader/cover/tree/visibility/image work.</small></p>
+<h2>Normalized metrics</h2><table><thead><tr><th>metric</th><th>label</th><th>n</th><th>mean</th><th>p50</th><th>p90</th><th>max</th><th>source</th></tr></thead><tbody>{metric_rows(normalized)}</tbody></table>
+<h2>Scenario spans (all sessions combined)</h2><table><thead><tr><th>metric</th><th>n</th><th>mean ms</th><th>p50 ms</th><th>p90 ms</th><th>max ms</th></tr></thead><tbody>{span_rows}</tbody></table>
 <h2>Diagnostics / suspected causes</h2><table><thead><tr><th>probe</th><th>n</th><th>mean ms</th><th>p50 ms</th><th>p90 ms</th><th>max ms</th></tr></thead><tbody>{diag_rows}</tbody></table>
+<h2>Warnings</h2><ul>{warning_items}</ul>
 <h2>Sessions</h2><ul>{sessions}</ul>
 <h2>XCTest metrics raw extraction</h2><pre>{metric_pre}</pre>
 <script id=perf-data type=application/json>{payload}</script>
 <script>
 const data=JSON.parse(document.getElementById('perf-data').textContent);
-// The raw frame rows are not embedded in the JSON payload to keep the report
-// compact; draw the aggregate percentile comparison as a deterministic chart.
-const c=document.getElementById('chart'),ctx=c.getContext('2d');
-ctx.clearRect(0,0,c.width,c.height);ctx.font='13px system-ui';
-const rows=[['all',data.aggregate.frames.all],['scroll',data.aggregate.frames.scroll]];
-const max=Math.max(40,...rows.map(r=>r[1].max||0));
-rows.forEach((r,i)=>{{
- const y=35+i*70, x=90; ctx.fillStyle='#888';ctx.fillText(r[0],25,y+13);
- const vals=[['p50',r[1].p50],['p90',r[1].p90],['max',r[1].max]];
- vals.forEach((v,j)=>{{ const w=(v[1]||0)/max*820; ctx.fillStyle=i? '#e88324':'#2476e8';ctx.globalAlpha=.28+j*.25;ctx.fillRect(x,y+j*13,w,10);}});
- ctx.globalAlpha=1;ctx.fillStyle='#888';ctx.fillText('p50 '+fmtv(r[1].p50)+' / p90 '+fmtv(r[1].p90)+' / max '+fmtv(r[1].max)+' ms',x,y+52);
-}});
-function fmtv(v){{return v==null?'—':v.toFixed(1)}}
+const frameCanvas=document.getElementById('frames'),waterfall=document.getElementById('waterfall'),select=document.getElementById('scenario');
+const palette={{'bookq.ux.initialGrid':'#7c3aed','bookq.ux.browseDrilldown':'#2563eb','bookq.ux.readerOpen':'#059669','bookq.ux.imageCoverLoad':'#ea580c','bookq.ux.libraryTreeLoad':'#9333ea','bookq.ux.visibilityRefresh':'#16a34a','bookq.ux.imagePageLoad':'#ca8a04'}};
+function draw(){{const sc=select.value,t=data.timeline[sc]||{{frames:[],spans:[],marks:[]}};drawFrames(t);drawSpans(t)}}
+function setup(c){{const x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);x.font='11px system-ui';return x}}
+function drawFrames(t){{const x=setup(frameCanvas),W=frameCanvas.width,H=frameCanvas.height,pad=34;if(!t.frames.length){{x.fillText('no frame samples',pad,30);return}}const maxT=Math.max(...t.frames.map(f=>f[0]),1),maxV=Math.min(500,Math.max(40,...t.frames.map(f=>f[1])));x.strokeStyle='#888';x.beginPath();x.moveTo(pad,10);x.lineTo(pad,H-24);x.lineTo(W-8,H-24);x.stroke();const y33=H-24-33.4/maxV*(H-40);x.strokeStyle='#dc2626';x.beginPath();x.moveTo(pad,y33);x.lineTo(W-8,y33);x.stroke();x.fillStyle='#888';x.fillText('33.4ms',pad+4,y33-3);for(const f of t.frames){{const px=pad+f[0]/maxT*(W-pad-14),py=H-24-Math.min(f[1],maxV)/maxV*(H-40);x.fillStyle=f[2]?'#ea580c':'#2563eb';x.globalAlpha=f[2]?.9:.35;x.fillRect(px,py,1.6,1.6)}}x.globalAlpha=1;for(const m of t.marks){{const px=pad+m[0]/maxT*(W-pad-14);x.fillStyle=m[1].includes('Tree')?'#9333ea':'#16a34a';x.fillRect(px,H-20,2,12)}}
+}}
+function drawSpans(t){{const x=setup(waterfall),W=waterfall.width,H=waterfall.height,pad=116;if(!t.spans.length){{x.fillText('no spans',pad,30);return}}const min=Math.min(...t.spans.map(s=>s.start)),max=Math.max(...t.spans.map(s=>s.end),min+1);const rows=t.spans.slice().sort((a,b)=>a.start-b.start).slice(0,220);const laneH=Math.max(8,Math.min(16,(H-32)/Math.max(rows.length,1)));rows.forEach((s,i)=>{{const y=8+i*laneH,xx=pad+(s.start-min)/(max-min)*(W-pad-10),ww=Math.max(1,(s.end-s.start)/(max-min)*(W-pad-10));x.fillStyle=palette[s.name]||'#64748b';x.globalAlpha=s.outcome==='cancelled'?.25:.78;x.fillRect(xx,y,ww,Math.max(3,laneH-2));x.globalAlpha=1;if(i<24){{x.fillStyle='#888';x.fillText(s.name.replace('bookq.ux.','')+' '+s.duration.toFixed(0)+'ms',4,y+laneH-2)}}}});x.fillStyle='#888';x.fillText(((max-min)/1000).toFixed(1)+'s window',pad,H-4)}}
+select.onchange=draw;draw();
 </script>
 """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(body, encoding="utf-8")
+
+
+def render_markdown(path, normalized, baseline_cmp, warnings, metas):
+    lines = [
+        "# bookq iOS tile UX performance", "",
+        "| metric | n | p50 | p90/value | source |", "|---|---:|---:|---:|---|",
+    ]
+    for metric_id, m in normalized.items():
+        lines.append(f"| `{metric_id}` | {m.get('count',0)} | {fmt(m.get('p50'))} | {fmt(m.get('p90'))} | {m.get('source','')} |")
+    lines += ["", "## Baseline gate", "", "| metric | kind | current | baseline | status |", "|---|---|---:|---:|---|"]
+    if baseline_cmp:
+        for r in baseline_cmp:
+            lines.append(f"| `{r['metric']}` | {'hard' if r.get('hard') else 'warning'} | {fmt(r.get('current'))} | {fmt(r.get('baseline'))} | {r.get('status')} {r.get('reason','')} |")
+    else:
+        lines.append("| — | — | — | — | no baseline |")
+    lines += ["", "## Warnings", ""]
+    lines += [f"- {w}" for w in warnings] or ["- none"]
+    lines += ["", "## Sessions", ""]
+    lines += [f"- `{m.get('scenario')}` `{m.get('sessionID')}`: {m.get('eventCount',0)} events, {m.get('frameCount',0)} frames" for m in metas]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def copy_raw(records, out_dir, metrics):
+    raw = out_dir / "raw"
+    if raw.exists():
+        shutil.rmtree(raw)
+    (raw / "sessions").mkdir(parents=True, exist_ok=True)
+    for r in records:
+        dest = raw / "sessions" / r["session"].name
+        sanitized = {
+            "session.json": json.dumps(r["meta"], indent=2, sort_keys=True) + "\n",
+            "events.jsonl": "".join(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n" for e in r["events"]),
+            "frames.jsonl": "".join(json.dumps(f, sort_keys=True) + "\n" for f in r["frames"]),
+        }
+        dest.mkdir(parents=True, exist_ok=True)
+        for name, content in sanitized.items():
+            (dest / name).write_text(content, encoding="utf-8")
+    (raw / "xctest-metrics.json").write_text(json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return raw
+
+
+def update_baseline(path, normalized, metas):
+    hard = {}
+    for metric_id in ("drilldown.duration_ms", "readerOpen.duration_ms", "coverLoad.duration_ms"):
+        value = (normalized.get(metric_id) or {}).get("p90")
+        if value is not None:
+            hard[metric_id] = {
+                "baseline": round(value, 3), "polarity": "lower",
+                "maxRegressionPct": 25, "minAbsDeltaMs": 100,
+            }
+    warnings = {}
+    ratio = (normalized.get("scroll.hitchTimeRatio") or {}).get("p90")
+    if ratio is not None:
+        warnings["scroll.hitchTimeRatio"] = {
+            "baseline": round(ratio, 5), "polarity": "lower",
+            "maxRegressionPct": 100, "minAbsDelta": 0.02,
+        }
+    first = metas[0] if metas else {}
+    baseline = {
+        "schema": 1,
+        "fixture": {"id": FIXTURE, "sha256": "e20e68a83dba8128"},
+        "generated": {
+            "commit": os.environ.get("GITHUB_SHA") or os.environ.get("BOOKQ_COMMIT") or "local",
+            "device": first.get("deviceModel", "unknown"),
+            "ios": first.get("systemVersion", "unknown"),
+            "configuration": first.get("configuration", "unknown"),
+        },
+        "hardGates": hard,
+        "warningMetrics": warnings,
+        "updatedAt": time.strftime("%Y-%m-%d"),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main(argv):
@@ -272,46 +618,65 @@ def main(argv):
                     help="simctl data container root, extracted device container, or session directory")
     ap.add_argument("--output", default="ios/build/perf-report/index.html")
     ap.add_argument("--json-output", default="ios/build/perf-report/summary.json")
-    ap.add_argument("--baseline", default="tests/perf/ios-baseline.json")
+    ap.add_argument("--markdown-output")
+    ap.add_argument("--baseline", default="ios/perf/baseline.simulator.json")
+    ap.add_argument("--server-kind", default=os.environ.get("BOOKQ_PERF_SERVER_KIND", "synthetic-test"))
     ap.add_argument("--update-baseline", action="store_true")
     args = ap.parse_args(argv)
 
-    events, frames, metas = load_sessions(args.app_container)
-    agg = aggregate(events, frames)
+    records = load_sessions(args.app_container)
+    agg = aggregate_records(records)
     metrics = xcresult_metrics(args.xcresult)
-    baseline = None
-    if Path(args.baseline).exists():
-        baseline = json.loads(Path(args.baseline).read_text())
-    cmp_rows = compare_baseline(agg, baseline)
-
+    normalized = normalize_metrics(records, metrics)
+    baseline_path = Path(args.baseline)
+    baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else None
     if args.update_baseline:
-        refs = {}
-        for name in SPANS[:4]:
-            p90 = agg["spans"].get(name, {}).get("p90")
-            if p90 is not None:
-                refs[name] = {"p90": p90}
-        baseline = {"schema": 1, "fixture": FIXTURE, "environment": "simulator-release",
-                    "metrics": refs, "updatedAt": time.strftime("%Y-%m-%d")}
-        Path(args.baseline).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.baseline).write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n")
-        cmp_rows = compare_baseline(agg, baseline)
+        update_baseline(baseline_path, normalized, [r["meta"] for r in records])
+        baseline = json.loads(baseline_path.read_text())
+    cmp_rows = compare_baseline(normalized, baseline)
+    environment = environment_metadata(args.server_kind)
 
-    summary = {"schema": 1, "fixture": FIXTURE, "sessions": metas,
-               "aggregate": agg, "baselineComparison": cmp_rows,
-               "xctestMetricCount": len(metrics)}
-    Path(args.json_output).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.json_output).write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    render_html(Path(args.output), agg, metrics, metas, cmp_rows, args.xcresult)
-    print(f"perf report: {args.output}")
-    print(f"perf summary: {args.json_output}")
-    failed = [r for r in cmp_rows if r["status"] == "fail"]
+    warnings = []
+    if not records:
+        warnings.append("no in-app perf sessions found")
+    for r in cmp_rows:
+        if not r.get("hard") and r.get("status") == "warning":
+            warnings.append(f"warning metric {r['metric']}: {r.get('reason','missing or regressed')}")
+    if (normalized.get("scroll.hitchTimeRatio") or {}).get("count", 0) == 0:
+        warnings.append("scroll hitch metric missing; simulator scroll metrics remain warning-only")
+
+    out = Path(args.output)
+    json_out = Path(args.json_output)
+    md_out = Path(args.markdown_output) if args.markdown_output else out.with_name("report.md")
+    summary = {
+        "schema": 1,
+        "fixture": FIXTURE,
+        "sessions": [r["meta"] for r in records],
+        "normalized": normalized,
+        "aggregate": agg,
+        "baselineComparison": cmp_rows,
+        "warnings": warnings,
+        "xctestMetricCount": len(metrics),
+        "environment": environment,
+    }
+    json_out.parent.mkdir(parents=True, exist_ok=True)
+    json_out.write_text(json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    render_html(out, normalized, agg, metrics, [r["meta"] for r in records], cmp_rows, warnings, records, args.xcresult, environment)
+    render_markdown(md_out, normalized, cmp_rows, warnings, [r["meta"] for r in records])
+    raw = copy_raw(records, out.parent, metrics)
+    print(f"perf report: {out}")
+    print(f"perf markdown: {md_out}")
+    print(f"perf summary: {json_out}")
+    print(f"perf raw: {raw}")
+
+    failed = [r for r in cmp_rows if r.get("hard") and r.get("status") == "fail"]
     if failed:
         print("performance gate failures:", file=sys.stderr)
         for r in failed:
-            print(f"  {r['metric']}: {r['currentP90Ms']:.1f}ms vs baseline {r['baselineP90Ms']:.1f}ms", file=sys.stderr)
+            print(f"  {r['metric']}: {fmt(r.get('current'))} vs baseline {fmt(r.get('baseline'))} ({r.get('reason','regression')})", file=sys.stderr)
         return 2
-    if not events:
-        print("WARN: no in-app perf events found", file=sys.stderr)
+    for w in warnings:
+        print(f"WARN: {w}", file=sys.stderr)
     return 0
 
 
