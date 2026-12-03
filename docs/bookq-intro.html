@@ -6,6 +6,7 @@
 <title>bookq 二台で一冊</title>
 <!--
   bookq 紹介プレゼン（単体の HTML）。このファイルだけで動き、外部への通信はしない。
+  背景と粒子は外部依存なしの raw WebGL でリアルタイム描画し、拍・タップ・ページ送りに同期する。
   操作: ← / Space / 画面の左側で次へ、→ / 画面の右側で前へ、中央でメニュー（場面の一覧・語り・出典）。
   内容は main @ 8b068d1 時点の README・docs・コードで確かめたもの。各拍の出典はメニューの「出典」に出る。
 
@@ -77,7 +78,9 @@ ol { list-style: none; }
 
 /* ───── 舞台 ───── */
 #stage { position: fixed; inset: 0; overflow: hidden; background: var(--paper); outline: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
-#world { position: absolute; left: 0; top: 0; width: 900px; height: 900px; transform-origin: 0 0; }
+#glstage { position: absolute; inset: 0; z-index: 0; width: 100%; height: 100%; pointer-events: none; }
+#world { position: absolute; left: 0; top: 0; z-index: 1; width: 900px; height: 900px; transform-origin: 0 0; }
+body.gl-on #bg { opacity: .13; }
 #bg { position: absolute; left: -1400px; top: -1400px; width: 3700px; height: 3700px; pointer-events: none;
   background-image: radial-gradient(circle at center, var(--tone) 0 1.6px, transparent 1.9px); background-size: 10px 10px;
   -webkit-mask-image: radial-gradient(circle at 50% 50%, transparent 0 430px, #000 1000px); mask-image: radial-gradient(circle at 50% 50%, transparent 0 430px, #000 1000px); }
@@ -407,7 +410,7 @@ body.playing .gate button { cursor: pointer; }
 .devlabel { font: 900 25px/1 var(--f-body); white-space: nowrap; }
 
 /* ───── 操作の手がかり ───── */
-#zones { position: absolute; inset: 0; display: flex; pointer-events: none; opacity: 0; transition: opacity .4s; }
+#zones { position: absolute; inset: 0; z-index: 2; display: flex; pointer-events: none; opacity: 0; transition: opacity .4s; }
 body:not(.started) #zones, body.menu #zones { opacity: 1; }
 .zb { display: flex; align-items: flex-end; justify-content: center; padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px)); }
 .zb i { font: 900 14px/1 var(--f-body); font-style: normal; color: var(--ink-2); padding: 7px 14px; border-radius: 99px; background: var(--panel); border: 2px solid var(--ink-3); }
@@ -447,6 +450,7 @@ body:not(.started) #zones, body.menu #zones { opacity: 1; }
 </svg>
 
 <main id="stage" tabindex="0" aria-label="bookq の紹介。左側のタップか左矢印キーで次へ、右側で前へ、中央でメニュー">
+  <canvas id="glstage" aria-hidden="true"></canvas>
   <div id="world">
     <div id="bg" aria-hidden="true"></div>
     <div id="cam"><div id="under" class="lay"></div><div id="actors" class="lay"></div><div id="props" class="lay"></div></div>
@@ -930,6 +934,7 @@ window.BQ.icon = 'data:image/webp;base64,UklGRnpiAABXRUJQVlA4WAoAAAAQAAAA/wEA/wE
   function after(tl) {
     var sc = scenes[cur.s], beat = sc.beats[cur.b];
     document.body.dataset.scene = sc.id;
+    if (BQ.gl && BQ.gl.setScene) BQ.gl.setScene(sc.id, cur.b);
     var n = ord(cur.s, cur.b) + 1, tot = total();
     elHud.querySelector('i').style.right = (tot > 1 ? (n - 1) / (tot - 1) * 100 : 0) + '%';
     elHud.querySelector('b').textContent = n + ' / ' + tot;
@@ -976,6 +981,564 @@ window.BQ.icon = 'data:image/webp;base64,UklGRnpiAABXRUJQVlA4WAoAAAAQAAAA/wEA/wE
   BQ.T = { mk: mk, put: put, go: go, fly: fly, E: E, TL: TL, bumpRev: bumpRev, fit: fit, reduce: reduce, isLand: function () { return land; } };
 })();
 </script>
+<script>
+/* ── glfx.js ── */
+/* glfx.js — raw WebGL の舞台裏。domain-warped ink shader、場面ごとに形を変える三次元粒子、
+   タップ/ページ送りに同期した衝撃波を、外部依存なしで重ねる。動きを減らす設定では静止画にする。 */
+(function () {
+  'use strict';
+  var BQ = window.BQ = window.BQ || {};
+  var D = BQ.deck;
+  var canvas = document.getElementById('glstage');
+  var stage = document.getElementById('stage');
+  if (!canvas || !D) return;
+  var reduce = !!(BQ.T && BQ.T.reduce);
+  var COUNT = window.innerWidth < 700 ? 1800 : 2400;
+  var state = { ready: false, scene: '', beat: 0, shape: 'boot', frames: 0, particles: COUNT };
+  function fallbackStats() {
+    return { ready: false, scene: state.scene, beat: state.beat, shape: state.shape, frames: state.frames, particles: 0 };
+  }
+  function publishFallback() {
+    BQ.gl = { ready: false, stats: fallbackStats, sample: function () { return []; }, burst: function () { } };
+  }
+  var opts = { alpha: true, antialias: true, depth: false, stencil: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' };
+  var gl = canvas.getContext('webgl', opts) || canvas.getContext('experimental-webgl', opts);
+  if (!gl) { canvas.hidden = true; publishFallback(); return; }
+
+  function compile(type, src) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      if (window.console && console.warn) console.warn('bookq gl shader:', gl.getShaderInfoLog(sh));
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  }
+  function program(vsSrc, fsSrc) {
+    var vs = compile(gl.VERTEX_SHADER, vsSrc), fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    var p = gl.createProgram();
+    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      if (window.console && console.warn) console.warn('bookq gl link:', gl.getProgramInfoLog(p));
+      gl.deleteProgram(p);
+      return null;
+    }
+    return p;
+  }
+  function uniforms(p, names) {
+    var out = {};
+    for (var i = 0; i < names.length; i++) out[names[i]] = gl.getUniformLocation(p, names[i]);
+    return out;
+  }
+
+  var bgVS = [
+    'attribute vec2 aPos;',
+    'varying vec2 vUv;',
+    'void main(){vUv=aPos*.5+.5;gl_Position=vec4(aPos,0.,1.);}'
+  ].join('\n');
+  var bgFS = [
+    '#ifdef GL_FRAGMENT_PRECISION_HIGH',
+    'precision highp float;',
+    '#else',
+    'precision mediump float;',
+    '#endif',
+    'varying vec2 vUv;',
+    'uniform vec2 uRes;',
+    'uniform vec2 uMouse;',
+    'uniform float uTime,uBeat,uClick,uDark,uSeed;',
+    'uniform vec3 uPaper,uInk,uAccent,uSceneA,uSceneB;',
+    'float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);}',
+    'float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);',
+    ' return mix(mix(hash(i),hash(i+vec2(1.,0.)),u.x),mix(hash(i+vec2(0.,1.)),hash(i+vec2(1.,1.)),u.x),u.y);}',
+    'float fbm(vec2 p){float v=0.;float a=.5;mat2 r=mat2(.8,-.6,.6,.8);',
+    ' for(int i=0;i<4;i++){v+=a*noise(p);p=r*p*2.03+vec2(11.7,9.2);a*=.5;}return v;}',
+    'void main(){',
+    ' vec2 uv=(gl_FragCoord.xy-.5*uRes)/min(uRes.x,uRes.y);',
+    ' float t=uTime;',
+    ' vec2 q=uv+vec2(fbm(uv*1.7+vec2(t*.035,uSeed)),fbm(uv*1.7+vec2(-uSeed,t*.028)))-.5;',
+    ' float n=fbm(q*2.2+vec2(t*.045,-t*.032)+uSeed);',
+    ' float n2=fbm(q*5.5-vec2(t*.025,t*.04)+uSeed*1.7);',
+    ' float r=length(uv);',
+    ' float md=length(uv-uMouse);',
+    ' float ring=exp(-pow((md-(1.-uBeat)*1.05)*10.,2.))*uBeat;',
+    ' float clickRing=exp(-pow((md-(1.-uClick)*.8)*14.,2.))*uClick;',
+    ' vec3 wash=mix(uSceneA,uSceneB,smoothstep(.2,.85,n));',
+    ' float washAmt=(smoothstep(.28,.82,n)*.32+smoothstep(.45,.9,n2)*.14)*smoothstep(1.15,.25,r);',
+    ' vec3 col=mix(uPaper,wash,washAmt*(uDark>.5?.34:.27));',
+    ' float contour=smoothstep(.018,.0,abs(n-.52))+smoothstep(.012,.0,abs(n2-.58));',
+    ' col=mix(col,uInk,contour*(uDark>.5?.11:.085));',
+    ' float sweep=exp(-pow((uv.x+uv.y*.32+(1.-uBeat)*1.9-.95)*5.5,2.))*uBeat;',
+    ' col=mix(col,uAccent,clamp(ring*.26+clickRing*.2+sweep*.13,0.,.5));',
+    ' float grain=(hash(gl_FragCoord.xy+vec2(floor(t*18.)))-.5)*(uDark>.5?.045:.035);',
+    ' col+=grain;',
+    ' col=mix(uPaper,col,smoothstep(1.35,.3,r));',
+    ' gl_FragColor=vec4(col,1.);',
+    '}'
+  ].join('\n');
+
+  var ptVS = [
+    'attribute vec3 aSeed;',
+    'attribute vec3 aFrom;',
+    'attribute vec3 aTo;',
+    'attribute vec3 aInfo;',
+    'uniform float uTime,uMorph,uAspect,uPointScale,uBurst;',
+    'uniform vec2 uMouse;',
+    'varying float vAlpha,vShade,vDepth;',
+    'void main(){',
+    ' float m=smoothstep(0.,1.,uMorph);',
+    ' vec3 p=mix(aFrom,aTo,m);',
+    ' float chaos=sin(m*3.14159265);',
+    ' float ph=aInfo.y*6.2831853;',
+    ' p.xy+=chaos*vec2(sin(ph*3.7+uTime*1.4),cos(ph*4.1+uTime*1.1))*.16;',
+    ' p.xy+=vec2(sin(uTime*(.23+aInfo.z*.21)+ph),cos(uTime*(.19+aInfo.z*.17)+ph*1.3))*(.014+aInfo.z*.012);',
+    ' p.z+=sin(uTime*.31+ph)*.035;',
+    ' float ry=sin(uTime*.1)*.16+uMouse.x*.12;',
+    ' float rx=cos(uTime*.083)*.07-uMouse.y*.09;',
+    ' float cy=cos(ry),sy=sin(ry),cx=cos(rx),sx=sin(rx);',
+    ' vec3 q=vec3(cy*p.x+sy*p.z,p.y,-sy*p.x+cy*p.z);',
+    ' q=vec3(q.x,cx*q.y-sx*q.z,sx*q.y+cx*q.z);',
+    ' vec2 pre=q.xy/(1.+q.z*.42);',
+    ' vec2 dm=pre-uMouse;',
+    ' float dl=max(length(dm),.001);',
+    ' pre+=(dm/dl)*exp(-dl*4.2)*(.018+uBurst*.055);',
+    ' pre+=normalize(pre+vec2(.0007,.0003))*uBurst*(.035+aInfo.z*.035);',
+    ' vec2 fit=vec2(min(1.,1./uAspect),min(1.,uAspect));',
+    ' vec2 ndc=pre*fit;',
+    ' gl_Position=vec4(ndc,0.,1.);',
+    ' float depth=clamp(1.-q.z*.32,.55,1.35);',
+    ' gl_PointSize=aInfo.x*uPointScale*depth*(1.+uBurst*.35);',
+    ' vAlpha=(.3+aInfo.z*.42)*depth;',
+    ' vShade=clamp(aInfo.z+chaos*.35,0.,1.);',
+    ' vDepth=depth;',
+    '}'
+  ].join('\n');
+  var ptFS = [
+    'precision mediump float;',
+    'uniform vec3 uAccent,uSceneA,uSceneB,uInk;',
+    'uniform float uDark;',
+    'varying float vAlpha,vShade,vDepth;',
+    'void main(){',
+    ' vec2 c=gl_PointCoord-.5;',
+    ' float d=length(c);',
+    ' float disc=smoothstep(.5,.12,d);',
+    ' float core=smoothstep(.16,.0,d);',
+    ' vec3 col=mix(uSceneA,uAccent,vShade);',
+    ' col=mix(col,uSceneB,(1.-vDepth)*.35);',
+    ' col=mix(col,uInk,core*.16+(1.-uDark)*.9);',
+    ' float a=disc*vAlpha*(uDark>.5?.76:.95);',
+    ' if(a<.01)discard;',
+    ' gl_FragColor=vec4(col,a);',
+    '}'
+  ].join('\n');
+
+  var bgProg = program(bgVS, bgFS), ptProg = program(ptVS, ptFS);
+  if (!bgProg || !ptProg) { canvas.hidden = true; publishFallback(); return; }
+  var bgU = uniforms(bgProg, ['uRes', 'uMouse', 'uTime', 'uBeat', 'uClick', 'uDark', 'uSeed', 'uPaper', 'uInk', 'uAccent', 'uSceneA', 'uSceneB']);
+  var ptU = uniforms(ptProg, ['uTime', 'uMorph', 'uAspect', 'uPointScale', 'uBurst', 'uMouse', 'uAccent', 'uSceneA', 'uSceneB', 'uInk', 'uDark']);
+  var bgPos = gl.getAttribLocation(bgProg, 'aPos');
+  var ptLoc = {
+    seed: gl.getAttribLocation(ptProg, 'aSeed'), from: gl.getAttribLocation(ptProg, 'aFrom'),
+    to: gl.getAttribLocation(ptProg, 'aTo'), info: gl.getAttribLocation(ptProg, 'aInfo')
+  };
+
+  var quad = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+
+  function rng(seed) {
+    var s = (seed >>> 0) || 1;
+    return function () {
+      s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0;
+      return s / 4294967296;
+    };
+  }
+  var seeds = new Float32Array(COUNT * 3), infos = new Float32Array(COUNT * 3);
+  var r0 = rng(918273);
+  for (var si = 0; si < COUNT; si++) {
+    seeds[si * 3] = (r0() * 2 - 1) * 1.25;
+    seeds[si * 3 + 1] = (r0() * 2 - 1) * 1.25;
+    seeds[si * 3 + 2] = (r0() * 2 - 1) * .9;
+    infos[si * 3] = 2.0 + r0() * 2.9;
+    infos[si * 3 + 1] = r0();
+    infos[si * 3 + 2] = r0();
+  }
+  var seedBuf = gl.createBuffer(), infoBuf = gl.createBuffer(), fromBuf = gl.createBuffer(), toBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, seedBuf); gl.bufferData(gl.ARRAY_BUFFER, seeds, gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, infoBuf); gl.bufferData(gl.ARRAY_BUFFER, infos, gl.STATIC_DRAW);
+
+  function rectSegs(cx, cy, w, h, weight) {
+    var x0 = cx - w / 2, x1 = cx + w / 2, y0 = cy - h / 2, y1 = cy + h / 2;
+    return [[x0, y0, x1, y0, weight], [x1, y0, x1, y1, weight], [x1, y1, x0, y1, weight], [x0, y1, x0, y0, weight]];
+  }
+  function arcSegs(cx, cy, rx, ry, a0, a1, steps, weight) {
+    var out = [];
+    for (var i = 0; i < steps; i++) {
+      var aa = a0 + (a1 - a0) * i / steps, ab = a0 + (a1 - a0) * (i + 1) / steps;
+      out.push([cx + Math.cos(aa) * rx, cy + Math.sin(aa) * ry, cx + Math.cos(ab) * rx, cy + Math.sin(ab) * ry, weight / steps]);
+    }
+    return out;
+  }
+  function sampleSegs(segs, seed, zAmp) {
+    var out = new Float32Array(COUNT * 3), rnd = rng(seed), total = 0, i, j;
+    for (i = 0; i < segs.length; i++) total += segs[i][4] || 1;
+    for (i = 0; i < COUNT; i++) {
+      var pick = rnd() * total, sg = segs[segs.length - 1];
+      for (j = 0; j < segs.length; j++) { pick -= segs[j][4] || 1; if (pick <= 0) { sg = segs[j]; break; } }
+      var t = rnd(), x = sg[0] + (sg[2] - sg[0]) * t, y = sg[1] + (sg[3] - sg[1]) * t;
+      var dx = sg[2] - sg[0], dy = sg[3] - sg[1], len = Math.sqrt(dx * dx + dy * dy) || 1;
+      var jitter = (rnd() - .5) * .018;
+      out[i * 3] = x + (-dy / len) * jitter + (rnd() - .5) * .006;
+      out[i * 3 + 1] = y + (dx / len) * jitter + (rnd() - .5) * .006;
+      out[i * 3 + 2] = (rnd() * 2 - 1) * (zAmp == null ? .1 : zAmp);
+    }
+    return out;
+  }
+  function concatSegs() {
+    var out = [];
+    for (var i = 0; i < arguments.length; i++) out = out.concat(arguments[i]);
+    return out;
+  }
+  function shelfSegs() {
+    var s = [], rnd = rng(101);
+    for (var i = 0; i < 7; i++) {
+      var cx = -.78 + i * .26, w = .15 + rnd() * .055, h = .68 + rnd() * .24;
+      var cy = -.02 + (rnd() - .5) * .08;
+      s = s.concat(rectSegs(cx, cy, w, h, 1.0));
+      s.push([cx, cy - h * .34, cx, cy + h * .34, .38]);
+    }
+    s.push([-.98, -.56, .98, -.56, 2.4], [-.94, .56, .94, .56, 1.0]);
+    return s;
+  }
+  function bookSegs() {
+    var s = concatSegs(rectSegs(-.34, 0, .62, .82, .95), rectSegs(.34, 0, .62, .82, .95));
+    s.push([0, -.45, 0, .45, 1.8]);
+    for (var i = 0; i < 5; i++) {
+      var y = -.28 + i * .14;
+      s.push([-.58, y, -.1, y + .025 * Math.sin(i), .38]);
+      s.push([.1, y + .025 * Math.cos(i), .58, y, .38]);
+    }
+    return s;
+  }
+  function turnSegs() {
+    var s = [];
+    for (var i = 0; i < 5; i++) {
+      var x = -.72 + i * .34;
+      s.push([x, -.42, x + .22, 0, 1.1], [x + .22, 0, x, .42, 1.1]);
+      s.push([x + .06, -.3, x + .2, 0, .35], [x + .2, 0, x + .06, .3, .35]);
+    }
+    return s;
+  }
+  function fitSegs() {
+    var s = arcSegs(.18, .1, .31, .31, 0, Math.PI * 2, 42, 2.1);
+    s.push([.41, -.13, .69, -.41, 1.5], [.34, -.2, .62, -.48, .6]);
+    s = s.concat(rectSegs(-.48, .04, .42, .58, .55));
+    s.push([-.7, .45, -.54, .45, 1], [-.7, .45, -.7, .29, 1], [-.7, -.45, -.54, -.45, 1], [-.7, -.45, -.7, -.29, 1]);
+    return s;
+  }
+  function resumeSegs() {
+    var s = arcSegs(0, 0, .53, .53, -.35, Math.PI * 1.65, 58, 2.4);
+    s.push([.42, .4, .58, .34, 1.1], [.58, .34, .5, .17, 1.1]);
+    s.push([-.11, -.24, -.11, .24, 1], [-.11, .24, .24, 0, 1], [.24, 0, -.11, -.24, 1]);
+    s.push([-.72, -.62, -.72, .62, .55], [-.72, -.62, -.58, -.62, .55]);
+    return s;
+  }
+  function offlineSegs() {
+    var s = [];
+    for (var k = 0; k < 3; k++) s = s.concat(arcSegs(0, -.42, .28 + k * .24, .28 + k * .24, Math.PI * .18, Math.PI * .82, 28, 1.5));
+    s.push([-.73, -.56, .73, .56, 2.1], [-.66, -.64, .8, .48, .45]);
+    s.push([0, -.46, 0, -.3, 1.2]);
+    return s;
+  }
+  function pairSegs() {
+    var s = concatSegs(rectSegs(-.34, 0, .38, .74, 1.15), rectSegs(.34, 0, .38, .74, 1.15));
+    s.push([-.12, -.46, .12, -.46, .9], [-.12, .46, .12, .46, .9]);
+    s = s.concat(arcSegs(0, 0, .15, .15, Math.PI * .2, Math.PI * 1.8, 28, 1.1));
+    s.push([-.02, -.14, .12, 0, .8], [.12, 0, -.02, .14, .8]);
+    return s;
+  }
+  function bigSegs() {
+    var s = rectSegs(0, .12, 1.32, .72, 1.55);
+    s.push([0, -.24, 0, -.48, 1], [-.28, -.56, .28, -.56, 1.2]);
+    for (var i = 0; i < 9; i++) {
+      var a = -Math.PI * .85 + i * Math.PI * .21;
+      s.push([Math.cos(a) * .78, .12 + Math.sin(a) * .46, Math.cos(a) * .94, .12 + Math.sin(a) * .6, .38]);
+    }
+    return s;
+  }
+  function privateSegs() {
+    var s = arcSegs(0, .02, .55, .55, 0, Math.PI * 2, 64, 2.2);
+    s = s.concat(rectSegs(0, -.02, .48, .36, 1.15));
+    s = s.concat(arcSegs(0, .17, .18, .18, Math.PI, Math.PI * 2, 22, 1.1));
+    s.push([0, -.08, 0, -.2, 1.2], [-.06, -.2, .06, -.2, .7]);
+    return s;
+  }
+  function everySegs() {
+    var s = concatSegs(rectSegs(-.58, 0, .34, .68, 1), rectSegs(0, 0, .6, .44, 1), rectSegs(.58, 0, .38, .62, 1));
+    s.push([-.36, 0, -.2, 0, .45], [.2, 0, .36, 0, .45]);
+    s = s.concat(arcSegs(-.42, 0, .055, .055, 0, Math.PI * 2, 14, .5));
+    s = s.concat(arcSegs(.42, 0, .055, .055, 0, Math.PI * 2, 14, .5));
+    return s;
+  }
+  function spiralSegs() {
+    var s = [], steps = 72;
+    for (var i = 0; i < steps; i++) {
+      var a0 = i * .19, a1 = (i + 1) * .19, rr0 = .04 + i * .009, rr1 = .04 + (i + 1) * .009;
+      s.push([Math.cos(a0) * rr0, Math.sin(a0) * rr0, Math.cos(a1) * rr1, Math.sin(a1) * rr1, 1.4 / steps]);
+    }
+    return s;
+  }
+  function textPoints(text) {
+    var c = document.createElement('canvas'); c.width = 760; c.height = 240;
+    var x = c.getContext('2d');
+    if (!x) return [];
+    x.clearRect(0, 0, c.width, c.height);
+    x.fillStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.font = '500 168px "Zen Kaku Gothic New", "Hiragino Kaku Gothic ProN", sans-serif';
+    x.fillText(text, c.width / 2, c.height / 2 + 8);
+    var img;
+    try { img = x.getImageData(0, 0, c.width, c.height).data; } catch (e) { return []; }
+    var pts = [];
+    for (var yy = 0; yy < c.height; yy += 4) for (var xx = 0; xx < c.width; xx += 4) {
+      if (img[(yy * c.width + xx) * 4 + 3] > 80) pts.push([(xx / c.width - .5) * 1.55, -(yy / c.height - .5) * .72]);
+    }
+    return pts;
+  }
+  function samplePoints(points, seed, zAmp) {
+    var out = new Float32Array(COUNT * 3), rnd = rng(seed);
+    if (!points.length) return sampleSegs(spiralSegs(), seed, zAmp);
+    for (var i = 0; i < COUNT; i++) {
+      var p = points[Math.floor(rnd() * points.length)];
+      out[i * 3] = p[0] + (rnd() - .5) * .012;
+      out[i * 3 + 1] = p[1] + (rnd() - .5) * .012;
+      out[i * 3 + 2] = (rnd() * 2 - 1) * (zAmp == null ? .08 : zAmp);
+    }
+    return out;
+  }
+
+  var shapeCache = {};
+  function targetFor(name) {
+    if (shapeCache[name]) return shapeCache[name];
+    var segs = spiralSegs(), seed = 4711, z = .1;
+    if (name === 'shelf') { segs = shelfSegs(); seed = 101; z = .07; }
+    else if (name === 'book') { segs = bookSegs(); seed = 202; z = .08; }
+    else if (name === 'turn') { segs = turnSegs(); seed = 303; z = .16; }
+    else if (name === 'fit') { segs = fitSegs(); seed = 404; z = .12; }
+    else if (name === 'resume') { segs = resumeSegs(); seed = 505; z = .12; }
+    else if (name === 'offline') { segs = offlineSegs(); seed = 606; z = .1; }
+    else if (name === 'pair') { segs = pairSegs(); seed = 707; z = .14; }
+    else if (name === 'big') { segs = bigSegs(); seed = 808; z = .1; }
+    else if (name === 'private') { segs = privateSegs(); seed = 909; z = .1; }
+    else if (name === 'every') { segs = everySegs(); seed = 1010; z = .12; }
+    var arr;
+    if (name === 'end') arr = samplePoints(textPoints('bookq'), 1111, .06);
+    else arr = sampleSegs(segs, seed, z);
+    if (name !== 'end') shapeCache[name] = arr;
+    return arr;
+  }
+
+  var from = new Float32Array(seeds), to = targetFor('shelf');
+  gl.bindBuffer(gl.ARRAY_BUFFER, fromBuf); gl.bufferData(gl.ARRAY_BUFFER, from, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, toBuf); gl.bufferData(gl.ARRAY_BUFFER, to, gl.DYNAMIC_DRAW);
+  var morphStart = performance.now(), morphDur = reduce ? 1 : 1250;
+  function easeMorph(x) { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); }
+  function morphNow(now) { return easeMorph((now - morphStart) / morphDur); }
+  function uploadTargets() {
+    gl.bindBuffer(gl.ARRAY_BUFFER, fromBuf); gl.bufferData(gl.ARRAY_BUFFER, from, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, toBuf); gl.bufferData(gl.ARRAY_BUFFER, to, gl.DYNAMIC_DRAW);
+  }
+
+  var energy = 0, beatPulse = 0, clickPulse = 0;
+  function burst(amount) { energy = Math.min(1.4, energy + amount); }
+  function freezeMorph() {
+    var m = morphNow(performance.now());
+    for (var i = 0; i < from.length; i++) from[i] = from[i] + (to[i] - from[i]) * m;
+  }
+  function setScene(id, beat) {
+    state.scene = id || '';
+    state.beat = beat || 0;
+    state.shape = id || 'boot';
+    freezeMorph();
+    to = targetFor(state.shape);
+    uploadTargets();
+    morphStart = performance.now();
+    morphDur = reduce ? 1 : 1050;
+    beatPulse = 1;
+    burst(.34);
+    if (reduce) render(performance.now());
+  }
+
+  var mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+  function pointToShader(e) {
+    var w = window.innerWidth || 1, h = window.innerHeight || 1, m = Math.min(w, h);
+    return [(e.clientX - w / 2) / m, -(e.clientY - h / 2) / m];
+  }
+  if (stage) {
+    stage.addEventListener('pointermove', function (e) {
+      var p = pointToShader(e); mouse.tx = p[0]; mouse.ty = p[1];
+    }, { passive: true });
+    stage.addEventListener('pointerdown', function (e) {
+      var p = pointToShader(e); mouse.tx = mouse.x = p[0]; mouse.ty = mouse.y = p[1];
+      clickPulse = 1; burst(.24);
+    }, { passive: true });
+  }
+
+  function hexColor(v) {
+    v = (v || '').trim();
+    var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(v);
+    if (!m) return null;
+    var h = m[1];
+    if (h.length === 3) h = h.replace(/./g, function (c) { return c + c; });
+    return [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255];
+  }
+  function cssColor(name, fallback) {
+    var v = '';
+    try { v = getComputedStyle(document.documentElement).getPropertyValue(name); } catch (e) { }
+    return hexColor(v) || fallback;
+  }
+  var MOODS = {
+    shelf: ['#F0773A', '#0A54BA'], book: ['#0A54BA', '#F0773A'], turn: ['#FE9962', '#4C9BF5'],
+    fit: ['#4C9BF5', '#86DB98'], resume: ['#86DB98', '#4C9BF5'], offline: ['#FFD27A', '#4C9BF5'],
+    pair: ['#FE9962', '#FF8A7E'], big: ['#4C9BF5', '#FE9962'], private: ['#86DB98', '#0A54BA'],
+    every: ['#FE9962', '#86DB98'], end: ['#FE9962', '#FBF6EA'], boot: ['#F0773A', '#0A54BA']
+  };
+  function palette() {
+    var paper = cssColor('--paper', [ .965, .941, .882 ]);
+    var ink = cssColor('--ink', [ .043, .145, .4 ]);
+    var accent = cssColor('--accent-fill', [ .941, .467, .227 ]);
+    var dark = paper[0] * .2126 + paper[1] * .7152 + paper[2] * .0722 < .32 ? 1 : 0;
+    var mood = MOODS[state.shape] || MOODS.boot;
+    return {
+      paper: paper, ink: ink, accent: accent, dark: dark,
+      a: hexColor(mood[0]) || accent, b: hexColor(mood[1]) || ink
+    };
+  }
+
+  function bindAttrib(loc, buf, size) {
+    if (loc < 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  }
+  function resize() {
+    var rect = canvas.getBoundingClientRect();
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5) * (window.innerWidth < 700 ? .78 : .85);
+    var w = Math.max(2, Math.round(rect.width * dpr)), h = Math.max(2, Math.round(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+  }
+  window.addEventListener('resize', resize);
+
+  function render(now) {
+    resize();
+    var pal = palette();
+    var t = reduce ? 0 : (now - startTime) / 1000;
+    mouse.x += (mouse.tx - mouse.x) * (reduce ? 1 : .075);
+    mouse.y += (mouse.ty - mouse.y) * (reduce ? 1 : .075);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.disable(gl.BLEND);
+    gl.useProgram(bgProg);
+    bindAttrib(bgPos, quad, 2);
+    gl.uniform2f(bgU.uRes, canvas.width, canvas.height);
+    gl.uniform2f(bgU.uMouse, mouse.x, mouse.y);
+    gl.uniform1f(bgU.uTime, t);
+    gl.uniform1f(bgU.uBeat, beatPulse);
+    gl.uniform1f(bgU.uClick, clickPulse);
+    gl.uniform1f(bgU.uDark, pal.dark);
+    gl.uniform1f(bgU.uSeed, (state.shape.length * .173) % 7.7);
+    gl.uniform3f(bgU.uPaper, pal.paper[0], pal.paper[1], pal.paper[2]);
+    gl.uniform3f(bgU.uInk, pal.ink[0], pal.ink[1], pal.ink[2]);
+    gl.uniform3f(bgU.uAccent, pal.accent[0], pal.accent[1], pal.accent[2]);
+    gl.uniform3f(bgU.uSceneA, pal.a[0], pal.a[1], pal.a[2]);
+    gl.uniform3f(bgU.uSceneB, pal.b[0], pal.b[1], pal.b[2]);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    gl.enable(gl.BLEND);
+    if (pal.dark) gl.blendFunc(gl.SRC_ALPHA, gl.ONE); else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(ptProg);
+    bindAttrib(ptLoc.seed, seedBuf, 3);
+    bindAttrib(ptLoc.from, fromBuf, 3);
+    bindAttrib(ptLoc.to, toBuf, 3);
+    bindAttrib(ptLoc.info, infoBuf, 3);
+    gl.uniform1f(ptU.uTime, t);
+    gl.uniform1f(ptU.uMorph, morphNow(now));
+    gl.uniform1f(ptU.uAspect, canvas.width / Math.max(1, canvas.height));
+    gl.uniform1f(ptU.uPointScale, canvas.height / 720);
+    gl.uniform1f(ptU.uBurst, energy);
+    gl.uniform2f(ptU.uMouse, mouse.x, mouse.y);
+    gl.uniform3f(ptU.uAccent, pal.accent[0], pal.accent[1], pal.accent[2]);
+    gl.uniform3f(ptU.uSceneA, pal.a[0], pal.a[1], pal.a[2]);
+    gl.uniform3f(ptU.uSceneB, pal.b[0], pal.b[1], pal.b[2]);
+    gl.uniform3f(ptU.uInk, pal.ink[0], pal.ink[1], pal.ink[2]);
+    gl.uniform1f(ptU.uDark, pal.dark);
+    gl.drawArrays(gl.POINTS, 0, COUNT);
+    state.frames++;
+  }
+
+  var startTime = performance.now(), last = startTime, raf = 0;
+  function frame(now) {
+    raf = 0;
+    var dt = Math.min(.05, Math.max(.001, (now - last) / 1000));
+    last = now;
+    var decay = Math.pow(.5, dt / .48);
+    energy *= decay; beatPulse *= Math.pow(.5, dt / .62); clickPulse *= Math.pow(.5, dt / .38);
+    if (energy < .002) energy = 0; if (beatPulse < .002) beatPulse = 0; if (clickPulse < .002) clickPulse = 0;
+    render(now);
+    if (!reduce && !document.hidden) raf = requestAnimationFrame(frame);
+  }
+  function kick() { if (!raf && !document.hidden) raf = requestAnimationFrame(frame); }
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { last = performance.now(); kick(); } });
+
+  /* 実際のページ送りには弱い衝撃波だけ足す。DOM のめくり演出はそのまま生かす */
+  ['L', 'R'].forEach(function (side) {
+    var ph = BQ.A && BQ.A[side];
+    if (!ph || !ph.page) return;
+    var orig = ph.page;
+    ph.page = function (p, dir, anim) {
+      var out = orig.apply(this, arguments);
+      if (anim && dir) burst(.18);
+      return out;
+    };
+  });
+
+  BQ.gl = {
+    get ready() { return state.ready; },
+    stats: function () {
+      return { ready: state.ready, scene: state.scene, beat: state.beat, shape: state.shape, frames: state.frames, particles: COUNT };
+    },
+    sample: function () {
+      if (!state.ready) return [];
+      var out = [], px = new Uint8Array(4);
+      var pts = [[.18, .18], [.5, .18], [.82, .18], [.18, .5], [.5, .5], [.82, .5], [.18, .82], [.5, .82], [.82, .82]];
+      for (var i = 0; i < pts.length; i++) {
+        var x = Math.max(0, Math.min(canvas.width - 1, Math.floor(canvas.width * pts[i][0])));
+        var y = Math.max(0, Math.min(canvas.height - 1, Math.floor(canvas.height * pts[i][1])));
+        gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        out.push(px[0], px[1], px[2], px[3]);
+      }
+      return out;
+    },
+    burst: burst,
+    setScene: setScene
+  };
+  state.ready = true;
+  document.body.classList.add('gl-on');
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(function () {
+      delete shapeCache.end;
+      if (state.shape === 'end') setScene('end', state.beat);
+    });
+  }
+  resize();
+  kick();
+})();
+</script>
+
 <script>
 /* ── scenes-a.js ── */
 /* scenes-a.js — 場面 1〜4: 置くだけで本棚、本として読む、めくる、切らない・寄れる。
@@ -1504,7 +2067,7 @@ window.BQ.icon = 'data:image/webp;base64,UklGRnpiAABXRUJQVlA4WAoAAAAQAAAA/wEA/wE
         return S.el('line3', t, { x: 450, y: 742 + i * 52, op: 0 });
       });
       S.v.logo = S.el('biglogo', ICON + '<b>bookq</b>', { x: 450, y: 330, sc: .4, op: 0 });
-      S.v.meta = S.el('endmeta', 'ここで見せた機能と数値は、リポジトリ kentoku24/bookq（main @ 8b068d1）の README・docs・コードで 2026-12-03 に確かめたものです。動く絵は、その動作をなぞった模型です。', { x: 450, y: 560, op: 0 });
+      S.v.meta = S.el('endmeta', 'ここで見せた機能と数値は、リポジトリ kentoku24/bookq（main @ 8b068d1）の README・docs・コードで 2026-12-03 に確かめたものです。動く絵は、その動作をなぞった模型です。背景の流体インクと場面ごとに形を変える粒子は、この HTML 内の raw WebGL/GLSL でリアルタイム描画しています。', { x: 450, y: 560, op: 0 });
       S.v.btn = S.el('endbtn', '<button type="button" data-ui data-go="pair">' + (LOCAL ? 'この資料も、二つの画面で読めます' : 'この資料も、二台で読めます') + '</button>', { x: 450, y: 700, op: 0 });
     },
     beats: [
