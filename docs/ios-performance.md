@@ -43,6 +43,8 @@ IOS_PERF_ONLY=1 .github/scripts/ios-ui-test.sh http://127.0.0.1:8080
 - `ios/build/ios-test-results/perf-sessions/` — app 内 JSONL (`events.jsonl`, `frames.jsonl`)
 - `ios/build/ios-test-results/perf-report/index.html` — standalone HTML report
 - `ios/build/ios-test-results/perf-report/summary.json` — CI / trend 用 JSON
+- `ios/build/ios-test-results/perf-report/report.md` — PR/CI summary 用 Markdown
+- `ios/build/ios-test-results/perf-report/raw/` — sanitize 済み raw metrics/JSONL copy
 
 別ディレクトリへ出力する場合:
 
@@ -60,7 +62,7 @@ simulator の app data container から直接再生成できます。
 ```bash
 UDID=<simulator-udid>
 CONTAINER=$(xcrun simctl get_app_container "$UDID" dev.bookq.reader data)
-python3 scripts/ios-perf/report.py \
+python3 scripts/perf/ios_report.py \
   --xcresult ios/build/ios-test-results/tests.xcresult \
   --app-container "$CONTAINER" \
   --output ios/build/perf-report/index.html \
@@ -93,12 +95,12 @@ xcrun simctl launch booted dev.bookq.reader \
 
 ## baseline
 
-`tests/perf/ios-baseline.json` が committed baseline です。最初は空で、canonical simulator Release run を検証した後に次のコマンドで値を確定します。
+committed baseline は `ios/perf/baseline.simulator.json` です（CI gate 化は PR2）。canonical simulator Release run を検証した後にだけ、次の explicit command で更新します。CI や通常の report 生成から自動更新はしません。
 
 ```bash
-python3 scripts/ios-perf/report.py \
+python3 scripts/perf/ios_report.py \
   --app-container <perf-sessions-or-container> \
   --update-baseline
 ```
 
-stable metric（drilldown / cover load / reader open）は p90 が baseline 比 115% かつ +20ms を超えると gate failure になります。scroll/hitch metric は simulator では warning-only です。実機値と simulator 値を同じ baseline に混ぜないでください。
+hard gate 対象は drilldown / cold cover load / reader open に限定し、scroll/hitch metric は simulator では warning-only です。実機値と simulator 値を同じ baseline に混ぜないでください。hard-gated metric が欠損した場合は fail、warning metric が欠損した場合は warning として扱われます。
