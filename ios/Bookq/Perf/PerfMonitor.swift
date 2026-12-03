@@ -75,11 +75,46 @@ struct PerfSessionMeta: Codable {
 /// and every begin/end/measure call exits immediately.
 @MainActor
 final class PerfMonitor: ObservableObject {
+    struct Configuration {
+        var enabled: Bool
+        var sessionID: String?
+        var hudEnabled: Bool
+        var redactPaths: Bool
+        var fixture: String?
+        var configuration: String
+        var applicationSupportBase: URL?
+        var eventLimit: Int
+        var frameLimit: Int
+
+        init(enabled: Bool = PerfRuntime.enabled,
+             sessionID: String? = PerfRuntime.sessionID,
+             hudEnabled: Bool = PerfRuntime.hudEnabled,
+             redactPaths: Bool = PerfRuntime.redactPaths,
+             fixture: String? = PerfRuntime.fixture,
+             configuration: String = PerfRuntime.configuration,
+             applicationSupportBase: URL? = nil,
+             eventLimit: Int = 6_000,
+             frameLimit: Int = 24_000) {
+            self.enabled = enabled
+            self.sessionID = sessionID
+            self.hudEnabled = hudEnabled
+            self.redactPaths = redactPaths
+            self.fixture = fixture
+            self.configuration = configuration
+            self.applicationSupportBase = applicationSupportBase
+            self.eventLimit = eventLimit
+            self.frameLimit = frameLimit
+        }
+
+        static func runtime() -> Configuration { Configuration() }
+    }
+
     static let shared = PerfMonitor()
 
+    private let configuration: Configuration
+    private var enabled: Bool { configuration.enabled }
+    private var sessionID: String { configuration.sessionID ?? "hud" }
     private let log = OSLog(subsystem: "dev.bookq.reader.perf", category: "ux")
-    private let enabled = PerfRuntime.enabled
-    private let sessionID = PerfRuntime.sessionID ?? "hud"
     private let startedUptime = ProcessInfo.processInfo.systemUptime
     private let startedAt = ISO8601DateFormatter().string(from: Date())
 
@@ -97,8 +132,8 @@ final class PerfMonitor: ObservableObject {
 
     private var spans: [String: Span] = [:]
     private var continuations: [String: String] = [:]
-    private var events: [PerfEvent] = []
-    private var frames: [PerfFrame] = []
+    private(set) var events: [PerfEvent] = []
+    private(set) var frames: [PerfFrame] = []
     private var lastFrameTimestamp: CFTimeInterval = 0
     private var lastScrollChange: TimeInterval = -1
     private var lastHudUpdate: TimeInterval = 0
@@ -106,14 +141,15 @@ final class PerfMonitor: ObservableObject {
     private var displayLink: CADisplayLink?
     private let ticker = Ticker()
 
-    private let maxEvents = 6_000
-    private let maxFrames = 24_000
+    private var maxEvents: Int { configuration.eventLimit }
+    private var maxFrames: Int { configuration.frameLimit }
 
-    private init() {
+    init(configuration: Configuration = .runtime()) {
+        self.configuration = configuration
         ticker.monitor = self
         guard enabled else { return }
         startSampler()
-        mark("bookq.ux.sessionStart", meta: ["fixture": PerfRuntime.fixture ?? ""])
+        mark("bookq.ux.sessionStart", meta: ["fixture": configuration.fixture ?? ""])
     }
 
     // CADisplayLink must be an NSObject target. The link is installed on the
@@ -148,7 +184,7 @@ final class PerfMonitor: ObservableObject {
     }
 
     private func sanitizeValue(_ key: String, _ value: String) -> String {
-        guard PerfRuntime.redactPaths else { return value }
+        guard configuration.redactPaths else { return value }
         let sensitiveKeys: Set<String> = [
             "path", "folder", "target", "url", "key", "tile", "work", "leaf",
         ]
@@ -292,8 +328,8 @@ final class PerfMonitor: ObservableObject {
     }
 
     private func sessionDir(fileManager: FileManager = .default) -> URL? {
-        guard PerfRuntime.sessionID != nil else { return nil }
-        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        guard configuration.sessionID != nil else { return nil }
+        let base = configuration.applicationSupportBase ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("perf", isDirectory: true)
             .appendingPathComponent(sessionID, isDirectory: true)
     }
@@ -306,9 +342,9 @@ final class PerfMonitor: ObservableObject {
             startedAt: startedAt,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            configuration: PerfRuntime.configuration,
-            fixture: PerfRuntime.fixture,
-            redactPaths: PerfRuntime.redactPaths)
+            configuration: configuration.configuration,
+            fixture: configuration.fixture,
+            redactPaths: configuration.redactPaths)
     }
 
     /// Write the complete in-memory session. Flush happens only on explicit

@@ -78,30 +78,30 @@ final class AppModel: ObservableObject {
         // Login; AuthManager already ran logout().
         auth.onSessionExpired = { [weak self] in self?.sessionDidExpire() }
         if Self.measurementUtilitiesAllowed() {
-        // `BOOKQ_TEST_TOKEN` env or `-testToken <jwt>` argv seeds a dummy
-        // pair for simulator/dev runs against BOOKQ_TEST_MODE servers,
-        // which accept any Bearer — only the JWT `sub` claim is decoded
-        // client-side to build AuthUser. Seeded after restore() so it
-        // wins over a stale Keychain pair. Debug-only: a release build
-        // must never accept an injected credential; performance harnesses
-        // explicitly opt into the same TEST_MODE-only path in Release.
-        if let token = Self.injectedTestToken() {
-            print("[bookq] test token injected")
-            auth.testSeed(TokenPair(TokenPairResponse(
-                access_token: token, token_type: "Bearer",
-                expires_in: 3600,
-                refresh_token: Self.injectedTestRefreshToken() ?? "")))
-        }
-        // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
-        // every launch starts from clean persisted state. Local keys are
-        // wiped here, before configureAPI() lazily initialises the
-        // stores that read them; server-side positions are deleted in
-        // boot() ahead of the first syncWithServer().
-        if Self.uitestResetRequested() {
-            Self.wipeUITestState()
-            Self.wipeUITestOfflineDownloads()
-            print("[bookq] uitest reset: local state wiped")
-        }
+            // `BOOKQ_TEST_TOKEN` env or `-testToken <jwt>` argv seeds a dummy
+            // pair for simulator/dev runs against BOOKQ_TEST_MODE servers,
+            // which accept any Bearer — only the JWT `sub` claim is decoded
+            // client-side to build AuthUser. Seeded after restore() so it
+            // wins over a stale Keychain pair. Debug-only: a release build
+            // must never accept an injected credential; performance harnesses
+            // explicitly opt into the same TEST_MODE-only path in Release.
+            if let token = Self.injectedTestToken() {
+                print("[bookq] test token injected")
+                auth.testSeed(TokenPair(TokenPairResponse(
+                    access_token: token, token_type: "Bearer",
+                    expires_in: 3600,
+                    refresh_token: Self.injectedTestRefreshToken() ?? "")))
+            }
+            // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
+            // every launch starts from clean persisted state. Local keys are
+            // wiped here, before configureAPI() lazily initialises the
+            // stores that read them; server-side positions are deleted in
+            // boot() ahead of the first syncWithServer().
+            if Self.uitestResetRequested() {
+                Self.wipeUITestState()
+                Self.wipeUITestOfflineDownloads()
+                print("[bookq] uitest reset: local state wiped")
+            }
         }
         if let token = PerfMonitor.shared.begin(
             "bookq.ux.initialGrid", animation: true) {
