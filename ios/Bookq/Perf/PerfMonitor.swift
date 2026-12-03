@@ -317,34 +317,27 @@ final class PerfMonitor: ObservableObject {
         guard enabled, let dir = sessionDir() else { return }
         flushRequestEpoch += 1
         let epoch = flushRequestEpoch
-        let eventsCopy = events
-        let framesCopy = frames
-        let meta = sessionMeta()
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            do {
-                let fm = FileManager.default
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                let encoder = JSONEncoder()
-                func jsonLines<T: Encodable>(_ rows: [T]) throws -> String {
-                    try rows.map { row -> String in
-                        let data = try encoder.encode(row)
-                        return String(decoding: data, as: UTF8.self)
-                    }.joined(separator: "\n") + (rows.isEmpty ? "" : "\n")
-                }
-                try jsonLines(eventsCopy).write(
-                    to: dir.appendingPathComponent("events.jsonl"),
-                    atomically: true, encoding: .utf8)
-                try jsonLines(framesCopy).write(
-                    to: dir.appendingPathComponent("frames.jsonl"),
-                    atomically: true, encoding: .utf8)
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                try encoder.encode(meta).write(
-                    to: dir.appendingPathComponent("session.json"),
-                    options: .atomic)
-                Task { @MainActor in self?.flushCompleted(epoch: epoch) }
-            } catch {
-                Task { @MainActor in self?.flushFailed(epoch: epoch, error: error.localizedDescription) }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            func jsonLines<T: Encodable>(_ rows: [T]) throws -> String {
+                try rows.map { row -> String in
+                    let data = try encoder.encode(row)
+                    return String(decoding: data, as: UTF8.self)
+                }.joined(separator: "\n") + (rows.isEmpty ? "" : "\n")
             }
+            try jsonLines(events).write(
+                to: dir.appendingPathComponent("events.jsonl"),
+                atomically: true, encoding: .utf8)
+            try jsonLines(frames).write(
+                to: dir.appendingPathComponent("frames.jsonl"),
+                atomically: true, encoding: .utf8)
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(sessionMeta()).write(
+                to: dir.appendingPathComponent("session.json"), options: .atomic)
+            flushCompleted(epoch: epoch)
+        } catch {
+            flushFailed(epoch: epoch, error: error.localizedDescription)
         }
     }
 
