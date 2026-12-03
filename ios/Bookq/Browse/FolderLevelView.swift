@@ -77,11 +77,6 @@ struct FolderLevelView: View {
             PerfMonitor.shared.endDeferred(
                 key: "drilldown|\(path)",
                 meta: ["outcome": "firstAppear"])
-            if path.isEmpty {
-                PerfMonitor.shared.endDeferred(
-                    key: "initialGrid",
-                    meta: ["outcome": "firstAppear"])
-            }
         }
     }
 
@@ -160,6 +155,13 @@ struct FolderLevelView: View {
             }
             .accessibilityIdentifier("browseScroll")
             .modifier(PerfScrollTracking())
+            .onAppear {
+                if path.isEmpty && !items.isEmpty {
+                    PerfMonitor.shared.endDeferred(
+                        key: "initialGrid",
+                        meta: ["outcome": "firstNonEmptyGrid"])
+                }
+            }
         }
     }
 

@@ -101,6 +101,7 @@ final class PerfUITests: XCTestCase {
     func testColdCoverLoadPerf() throws {
         let app = launch("cover-load")
         _ = waitTile(app, "tile:\(series1)")
+        app.buttons["perfClearImageCache"].tap()
         measure(metrics: [XCTClockMetric()], options: measureOptions(3)) {
             let scroll = app.scrollViews["browseScroll"]
             XCTAssertTrue(scroll.waitForExistence(timeout: 5))
@@ -129,6 +130,7 @@ final class PerfUITests: XCTestCase {
             stopMeasuring()
             app.buttons["readerClose"].tap()
             _ = waitTile(app, "tile:\(volume1)", timeout: 5)
+            app.buttons["perfClearImageCache"].tap()
         }
         flush(app)
         app.terminate()

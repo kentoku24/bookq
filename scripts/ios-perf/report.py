@@ -100,7 +100,7 @@ def aggregate(events, frames):
         vals = [e.get("durationMs") for e in events
                 if e.get("type") == "span" and e.get("name") == name
                 and e.get("durationMs") is not None
-                and e.get("meta", {}).get("outcome") != "cancelled"]
+                and e.get("meta", {}).get("outcome") not in ("cancelled", "failed")]
         spans[name] = stats(vals)
     diagnostics = {}
     for e in events:
@@ -133,7 +133,7 @@ def flatten_metric_nodes(node, out, path):
             out.append(item)
         name = node.get("name") or node.get("testName") or node.get("displayName")
         next_path = path + ([str(name)] if name else [])
-        for key in ("children", "metrics", "tests", "testNodes", "summaries", "values"):
+        for key in ("children", "metrics", "tests", "testNodes", "summaries", "values", "testRuns"):
             val = node.get(key)
             if isinstance(val, list):
                 for child in val:

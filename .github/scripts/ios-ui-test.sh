@@ -464,7 +464,7 @@ sys.exit(0 if msgs and all(INFRA.search(m) for m in msgs) else 1)
 TEST_SELECTION=()
 PARALLEL_ARGS=()
 if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
-  TEST_SELECTION=("-only-testing:BookqUITests/PerfUITests")
+  TEST_SELECTION=("-only-testing:${IOS_PERF_TEST:-BookqUITests/PerfUITests}")
   # Perf scenarios need the app container of the destination device itself;
   # clone devices would scatter the JSONL sessions across ephemeral devices.
   PARALLEL_ARGS=("-parallel-testing-enabled" "NO")
