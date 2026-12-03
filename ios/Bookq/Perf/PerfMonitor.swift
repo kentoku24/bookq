@@ -34,6 +34,13 @@ enum PerfRuntime {
     static let fixture: String? = {
         argValue("-perfFixture") ?? envValue("BOOKQ_PERF_FIXTURE")
     }()
+    /// Physical-device smoke/manual harnesses cannot always tap the HUD.
+    /// This opt-in timer is never enabled by normal or XCUITest launches.
+    static let flushAfterSeconds: TimeInterval? = {
+        let raw = argValue("-perfFlushAfter") ?? envValue("BOOKQ_PERF_FLUSH_AFTER")
+        guard let raw, let value = TimeInterval(raw), value > 0 else { return nil }
+        return value
+    }()
     static var enabled: Bool { sessionID != nil || hudEnabled }
 
     #if DEBUG
@@ -150,6 +157,12 @@ final class PerfMonitor: ObservableObject {
         guard enabled else { return }
         startSampler()
         mark("bookq.ux.sessionStart", meta: ["fixture": configuration.fixture ?? ""])
+        if let seconds = PerfRuntime.flushAfterSeconds {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                self?.flush()
+            }
+        }
     }
 
     // CADisplayLink must be an NSObject target. The link is installed on the

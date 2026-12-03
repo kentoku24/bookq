@@ -495,8 +495,8 @@ for attempt in 1 2; do
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
-      "${TEST_SELECTION[@]}" \
-      "${PARALLEL_ARGS[@]}" \
+      ${TEST_SELECTION[@]+"${TEST_SELECTION[@]}"} \
+      ${PARALLEL_ARGS[@]+"${PARALLEL_ARGS[@]}"} \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
     perf_extract_and_report || exit $?
     exit 0
