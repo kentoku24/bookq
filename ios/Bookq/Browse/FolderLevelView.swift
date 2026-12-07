@@ -32,8 +32,17 @@ struct FolderLevelView: View {
 
     @ViewBuilder
     private func content(library: LibraryStore) -> some View {
-        let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
-        let selfTiles = query.isEmpty ? library.selfTiles(path: path) : []
+        let folders = PerfMonitor.measureSync(
+            "browse.levelQuery",
+            meta: ["path": path, "query": query.isEmpty ? "0" : "1"]
+        ) {
+            BrowseModel.filter(library.levelFolders(path: path), query: query)
+        }
+        let selfTiles = PerfMonitor.measureSync(
+            "browse.selfTiles", meta: ["path": path]
+        ) {
+            query.isEmpty ? library.selfTiles(path: path) : []
+        }
 
         // `blockedGridHtml` — never paint an unfiltered list while the
         // visibility judgment is unknown (loading/error without snapshot).
@@ -63,6 +72,11 @@ struct FolderLevelView: View {
             // parity — it never leaves the header).
             OnlineStatusBadge()
                 .padding(.leading, 12).padding(.bottom, 14)
+        }
+        .onAppear {
+            PerfMonitor.shared.endDeferred(
+                key: "drilldown|\(path)",
+                meta: ["outcome": "firstAppear"])
         }
     }
 
@@ -110,6 +124,7 @@ struct FolderLevelView: View {
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .padding(.horizontal, 12).padding(.top, 4)
+                    .background(alignment: .top) { perfScrollMarker }
                 // -16 = the LazyVStack's horizontal .padding(8) on both sides.
                 let cols = BrowseModel.gridColumns(
                     isTileLayout: model.config.layoutMode == .tile,
@@ -138,6 +153,29 @@ struct FolderLevelView: View {
                 .id(items.map(\.id))
                 .padding(8)
             }
+            .accessibilityIdentifier("browseScroll")
+            .modifier(PerfScrollTracking())
+            .onAppear {
+                if path.isEmpty && !items.isEmpty {
+                    PerfMonitor.shared.endDeferred(
+                        key: "initialGrid",
+                        meta: ["outcome": "firstNonEmptyGrid"])
+                }
+            }
+        }
+    }
+
+    /// Zero-cost-when-disabled scroll offset probe. The count label scrolls
+    /// with the content, so its minY inside the ScrollView coordinate space
+    /// is enough to detect drag/deceleration movement without changing layout.
+    @ViewBuilder
+    private var perfScrollMarker: some View {
+        if PerfRuntime.enabled {
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: BrowseScrollOffsetKey.self,
+                    value: geo.frame(in: .named("browseScroll")).minY)
+            }
         }
     }
 
@@ -153,7 +191,11 @@ struct FolderLevelView: View {
 
     private func folderCell(path: String, node: TreeNode) -> some View {
         let entry = (path: path, node: node)
-        let leaves = library.leafPaths(under: entry.path)
+        let leaves = PerfMonitor.measureSync(
+            "browse.leafPaths", meta: ["path": entry.path]
+        ) {
+            library.leafPaths(under: entry.path)
+        }
         let pres = visibility.presentation(
             entry.path, editable: visibility.isTopLevel(entry.path))
         let rowMode = model.config.layoutMode != .tile
@@ -239,6 +281,9 @@ struct FolderLevelView: View {
     /// no snapshot the refresh can't complete — open and let the
     /// download filter (levelFolders) be the gate.
     private func onFolderTap(_ entry: (path: String, node: TreeNode)) {
+        let perfToken = PerfMonitor.shared.begin(
+            "bookq.ux.browseDrilldown", key: entry.path, animation: true,
+            meta: ["path": entry.path])
         let verdict: VisibilityStore.GuardResult =
             visibility.failOpen(isOnline: online.isOnline)
                 ? .allow : visibility.guardPath(entry.path)
@@ -246,22 +291,64 @@ struct FolderLevelView: View {
         case .pending:
             Task {
                 await visibility.refresh()
-                guard visibility.guardPath(entry.path) != .hidden else { return }
-                open(entry)
+                guard visibility.guardPath(entry.path) != .hidden else {
+                    PerfMonitor.shared.cancel(perfToken, reason: "hiddenAfterRefresh")
+                    return
+                }
+                open(entry, drilldownToken: perfToken)
             }
         case .hidden:
+            PerfMonitor.shared.cancel(perfToken, reason: "hidden")
             return
         case .allow:
-            open(entry)
+            open(entry, drilldownToken: perfToken)
         }
     }
 
-    private func open(_ entry: (path: String, node: TreeNode)) {
+    private func open(_ entry: (path: String, node: TreeNode), drilldownToken: String?) {
         if BrowseModel.drillsDown(entry.node) {
+            PerfMonitor.shared.deferEnd(drilldownToken, key: "drilldown|\(entry.path)")
             model.pushLevel(entry.path)
         } else {
+            PerfMonitor.shared.cancel(drilldownToken, reason: "readerInsteadOfDrilldown")
             onOpen(entry.path)
         }
+    }
+}
+
+/// Emits scroll movement only in perf sessions; normal launches install no
+/// preference observer at all.
+private struct PerfScrollTracking: ViewModifier {
+    func body(content: Content) -> some View {
+        Group {
+            if PerfRuntime.enabled {
+                if #available(iOS 18.0, *) {
+                    content
+                        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                            geometry.contentOffset.y
+                        } action: { oldValue, newValue in
+                            if abs(newValue - oldValue) > 0.5 {
+                                PerfMonitor.shared.noteScrollOffsetChanged()
+                            }
+                        }
+                } else {
+                    content
+                        .coordinateSpace(name: "browseScroll")
+                        .onPreferenceChange(BrowseScrollOffsetKey.self) { _ in
+                            PerfMonitor.shared.noteScrollOffsetChanged()
+                        }
+                }
+            } else {
+                content
+            }
+        }
+    }
+}
+
+private struct BrowseScrollOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
 

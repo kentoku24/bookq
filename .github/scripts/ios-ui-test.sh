@@ -26,6 +26,9 @@ cd "$(dirname "$0")/../.."
 SERVER_URL="${1:-http://127.0.0.1:8080}"
 PROJECT="ios/Bookq.xcodeproj"
 SCHEME="Bookq"
+if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
+  SCHEME="BookqPerf"
+fi
 # Worktree ごとに DD を分ける (並列セッションの build.db 競合と単一 DD の肥大化を防ぐ)。
 # CI は DERIVED_DATA_PATH を明示するので従来どおり。
 WT_TAG=$(printf '%s' "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | shasum -a 256 | cut -c1-8)
@@ -398,6 +401,11 @@ for cfg in 0 1 2 3; do
       INJECTED=1
       echo "injected BOOKQ_UI_TEST_SERVER_URL=$SERVER_URL -> $bn"
     fi
+    if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
+      $PB -c "Add $envp:BOOKQ_PERF_UI string 1" "$XCTESTRUN" 2>/dev/null \
+        || $PB -c "Set $envp:BOOKQ_PERF_UI 1" "$XCTESTRUN" 2>/dev/null || true
+      echo "injected BOOKQ_PERF_UI=1 -> $bn"
+    fi
   done
 done
 if [ "$INJECTED" != 1 ]; then
@@ -453,16 +461,52 @@ sys.exit(0 if msgs and all(INFRA.search(m) for m in msgs) else 1)
 ' 2>/dev/null
 }
 
+perf_extract_and_report() {
+  [ "${IOS_PERF_ONLY:-0}" = "1" ] || return 0
+  echo "== extract perf sessions and render report"
+  PERF_CONTAINER="$(xcrun simctl get_app_container "$UDID" dev.bookq.reader data 2>/dev/null || true)"
+  rm -rf "$RESULTS/perf-sessions"
+  mkdir -p "$RESULTS/perf-sessions"
+  if [ -z "$PERF_CONTAINER" ] || [ ! -d "$PERF_CONTAINER/Library/Application Support/perf" ]; then
+    echo "ERROR: no perf session container found (container=$PERF_CONTAINER)"
+    return 1
+  fi
+  cp -R "$PERF_CONTAINER/Library/Application Support/perf/" "$RESULTS/perf-sessions/"
+  python3 scripts/perf/ios_report.py \
+    --xcresult "$BUNDLE" \
+    --app-container "$RESULTS/perf-sessions" \
+    --output "$RESULTS/perf-report/index.html" \
+    --json-output "$RESULTS/perf-report/summary.json" \
+    --baseline ios/perf/baseline.simulator.json \
+    --server-kind synthetic-test
+}
+
+TEST_SELECTION=()
+PARALLEL_ARGS=()
+if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
+  TEST_SELECTION=("-only-testing:${IOS_PERF_TEST:-BookqUITests/PerfUITests}")
+  # Perf scenarios need the app container of the destination device itself;
+  # clone devices would scatter the JSONL sessions across ephemeral devices.
+  PARALLEL_ARGS=("-parallel-testing-enabled" "NO")
+fi
+
 for attempt in 1 2; do
   log="$RESULTS/tests.attempt${attempt}.log"
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
+      ${TEST_SELECTION[@]+"${TEST_SELECTION[@]}"} \
+      ${PARALLEL_ARGS[@]+"${PARALLEL_ARGS[@]}"} \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
+    perf_extract_and_report || exit $?
     exit 0
   fi
   if ! infra_failure "$log"; then
     echo "== test failures (not infra) — no retry"
+    # Perf JSONL is often the only useful evidence for a measurement regression
+    # or flush/hit-test failure, so keep artifact extraction independent of the
+    # XCTest verdict. Extraction errors must not mask the original test failure.
+    perf_extract_and_report || echo "WARN: perf artifact extraction/reporting failed"
     exit 1
   fi
   [ "$attempt" -eq 1 ] || break
