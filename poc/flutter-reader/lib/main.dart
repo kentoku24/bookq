@@ -266,7 +266,9 @@ class _BrowsePageState extends State<BrowsePage> {
           return Semantics(
             label: 'pocGrid',
             container: true,
-            child: GridView.builder(
+            child: Stack(children: [
+              const Opacity(opacity: 0.01, child: Text('pocGrid')),
+              GridView.builder(
               padding: const EdgeInsets.all(12),
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
@@ -301,6 +303,7 @@ class _BrowsePageState extends State<BrowsePage> {
                 );
               },
             ),
+            ]),
           );
         },
       ),
@@ -430,7 +433,9 @@ class _ReaderPageState extends State<ReaderPage> {
           : Semantics(
               label: 'pocReader',
               container: true,
-              child: GestureDetector(
+              child: Stack(children: [
+                const Opacity(opacity: 0.01, child: Text('pocReader')),
+                GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTapUp: (details) => _tap(details, size),
                 child: Stack(
@@ -487,6 +492,7 @@ class _ReaderPageState extends State<ReaderPage> {
                   ],
                 ),
               ),
+              ]),
             ),
     );
   }

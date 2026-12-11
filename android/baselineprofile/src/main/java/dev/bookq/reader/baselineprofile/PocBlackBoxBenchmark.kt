@@ -94,6 +94,11 @@ class PocBlackBoxBenchmark {
     private fun MacrobenchmarkScope.launchPocReader() {
         pressHome()
         startActivityAndWait(pocLaunchIntent(serverUrl(), openReader = true))
+        if (targetPackage() == PACKAGE_NAME) {
+            // The shipping app has no PoC deep-link hook; enter through the
+            // real browse surface exactly as ReaderBenchmark does.
+            reachReader()
+        }
         if (!waitForReader(35_000)) error("reader marker never appeared")
         device.waitForIdle(1_000)
     }
