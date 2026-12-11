@@ -5,6 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Gradle needs a JDK; this machine keeps it in homebrew, not on PATH.
+export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21}"
+
 echo "== building BookqCoreKit (macosArm64) =="
 ./gradlew :linkReleaseFrameworkMacosArm64 -q 2>&1 | tail -5 || ./gradlew :linkReleaseFrameworkMacosArm64 2>&1 | tail -30
 

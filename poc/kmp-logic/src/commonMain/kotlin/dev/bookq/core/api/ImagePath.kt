@@ -25,7 +25,9 @@ object ImagePath {
      * identical to JS's per-code-point behaviour for valid strings.
      */
     fun encodeSegment(segment: String): String {
-        val bytes = segment.toByteArray(Charsets.UTF_8)
+        // KMP port: kotlin.text.Charsets is JVM-only — encodeToByteArray() is the
+        // common-stdlib UTF-8 encode (byte-identical output).
+        val bytes = segment.encodeToByteArray()
         val sb = StringBuilder(bytes.size + 8)
         for (b in bytes) {
             val u = b.toInt() and 0xFF

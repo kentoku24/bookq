@@ -162,6 +162,8 @@ object BrowseRules {
      *  `min(100, round((page+1)/total * 100))`, null when no saved position. */
     fun progressPct(page: Int?, total: Int?): Int? {
         if (page == null || total == null || total <= 0) return null
-        return minOf(100, Math.round((page + 1) / total.toFloat() * 100f))
+        // KMP port: java.lang.Math is JVM-only; Math.round(f) == floor(f + 0.5f)
+        // (kotlin.math.round would round half-to-even — NOT equivalent).
+        return minOf(100, kotlin.math.floor((page + 1) / total.toFloat() * 100f + 0.5f).toInt())
     }
 }
