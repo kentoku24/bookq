@@ -114,7 +114,7 @@ print(json.dumps({
 PY
 )"
 
-PERF_ARGS=(-perfSession "$SESSION" -perfHUD -perfFixture ios-perf-v1 -perfRedactPaths)
+PERF_ARGS=(-serverURL "$SERVER_URL" -testToken "$TOKEN" -perfSession "$SESSION" -perfHUD -perfFixture ios-perf-v1 -perfRedactPaths)
 case "$SERVER_URL" in
   http://*) PERF_ARGS+=("-perfAllowInsecureLAN") ;;
 esac
