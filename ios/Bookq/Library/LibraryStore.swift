@@ -220,6 +220,28 @@ final class LibraryStore: ObservableObject {
         BrowseModel.node(at: path, in: displayTree)
     }
 
+    /// Ancestor browse levels for a work path, resolved against the same
+    /// display tree the browse surface uses (including offline synthesis).
+    func browsePathToParent(of path: String) -> [String] {
+        BrowseModel.browsePathToParent(of: path, in: displayTree)
+    }
+
+    /// Close-time landing chain for a work: the tree-aware parent chain
+    /// trimmed by the same visibility rules the grid uses. A hidden
+    /// destination redirects to the top level (web restoreBrowse parity) —
+    /// navigating into it would render the folder title over an empty
+    /// filtered grid. Hidden roots are top-level prefixes, so a visible
+    /// destination implies visible ancestors; pending/unjudgeable states
+    /// (fail-open included) navigate rather than stranding the user.
+    func closeTargetLevels(forWork path: String) -> [String] {
+        let levels = browsePathToParent(of: path)
+        guard let dest = levels.last,
+              let vis = visibility, !vis.showAll,
+              !vis.failOpen(isOnline: !offlineMode)
+        else { return levels }
+        return vis.guardPath(dest) == .hidden ? [] : levels
+    }
+
     // MARK: - Offline predicates (spec §6 — web app.js parity)
 
     /// Any usable download record at all.

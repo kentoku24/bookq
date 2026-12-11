@@ -19,6 +19,17 @@ final class AppModel: ObservableObject {
         navPath.append(.level(path))
     }
 
+    /// Reveal the browse level containing a work before the reader cover
+    /// dismisses. Close-time lookup uses the latest display tree, including
+    /// offline-synthesized nodes, and flattened names stay unsplit. The
+    /// chain is visibility-trimmed — a hidden destination drops to the top
+    /// level instead of exposing an empty filtered grid.
+    func showContainingFolder(forWork path: String) {
+        guard let library else { return }
+        let levels = library.closeTargetLevels(forWork: path).map { BrowseRoute.level($0) }
+        if navPath != levels { navPath = levels }
+    }
+
     let config = AppConfig()
     let auth = AuthManager()
     /// Local reading positions — namespaced by host+account like
