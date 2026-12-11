@@ -7,6 +7,7 @@ the tree exercises real scan/decode paths without consuming hundreds of MB.
 No third-party dependencies.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -14,6 +15,9 @@ import random
 import shutil
 import struct
 import sys
+import time
+import urllib.parse
+import urllib.request
 import zlib
 from pathlib import Path
 
@@ -110,16 +114,116 @@ def build(root: Path, series_count: int = DEFAULT_SERIES,
     return manifest
 
 
+def sprite_rows(thumb_count: int) -> list[int] | None:
+    """Rows table mirroring `BrowseModel.multiThumbSpec` / web render.js."""
+    rows = {
+        2: [2],
+        3: [1, 2],
+        4: [2, 2],
+        5: [2, 3],
+        6: [2, 2, 2],
+        7: [2, 3, 2],
+        8: [3, 2, 3],
+        9: [3, 3, 3],
+    }
+    return rows.get(min(thumb_count, 9))
+
+
+def js_quote(value: str) -> str:
+    """JS encodeURIComponent-compatible quoting used by the iOS client."""
+    return urllib.parse.quote(value, safe="-_.!~*'()")
+
+
+def thumb_sprite_url(base_url: str, series_index: int, volumes_per_series: int) -> str | None:
+    rows = sprite_rows(volumes_per_series)
+    if rows is None:
+        return None
+    count = min(volumes_per_series, 9)
+    folder = f"性能シリーズ{series_index:03d}"
+    names = [f"第{v:02d}巻/p001.png" for v in range(1, count + 1)]
+    query = urllib.parse.urlencode({
+        "folder": folder,
+        "w": "400",
+        "v": "2",
+        "rows": ",".join(str(x) for x in rows),
+    })
+    encoded_names = ",".join(js_quote(name) for name in names)
+    return f"{base_url.rstrip('/')}/api/v1/thumb-sprite?{query}&names={encoded_names}"
+
+
+def _fetch_status(url: str, timeout: float) -> tuple[int, int]:
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        body = response.read()
+        return int(response.status), len(body)
+
+
+def prewarm(base_url: str, series_count: int, volumes_per_series: int,
+            workers: int = 4, timeout: float = 300) -> dict:
+    """Warm tree scan and all multi-cover sprite renditions before measurement.
+
+    The CI gate measures client behavior on a controlled server-cache-warm
+    population. Leaving dozens of first-hit server renders inside XCUITest made
+    scroll completion depend on the runner's cold-generation throughput.
+    """
+    base = base_url.rstrip("/")
+    deadline = time.monotonic() + timeout
+    tree_status = 0
+    while True:
+        try:
+            tree_status, _ = _fetch_status(f"{base}/api/v1/tree", timeout=30)
+            if tree_status == 200:
+                break
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"tree did not become ready at {base}/api/v1/tree")
+        time.sleep(1)
+
+    urls = [u for i in range(1, series_count + 1)
+            if (u := thumb_sprite_url(base, i, volumes_per_series))]
+    errors = []
+
+    def fetch(item):
+        index, url = item
+        try:
+            status, size = _fetch_status(url, timeout=max(60, timeout / 3))
+            if status != 200 or size == 0:
+                return f"{index}: status={status} bytes={size}"
+        except Exception as e:
+            return f"{index}: {e}"
+        return None
+
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for result in pool.map(fetch, enumerate(urls, 1)):
+            if result:
+                errors.append(result)
+    if errors:
+        raise RuntimeError("sprite prewarm failed: " + "; ".join(errors[:5]))
+    return {
+        "tree_status": tree_status,
+        "sprites": len(urls),
+        "seconds": round(time.monotonic() - started, 3),
+    }
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("target", nargs="?", default="/tmp/bookq-ios-perf/library")
     ap.add_argument("--series", type=int, default=DEFAULT_SERIES)
     ap.add_argument("--volumes", type=int, default=DEFAULT_VOLUMES)
     ap.add_argument("--pages", type=int, default=DEFAULT_PAGES)
+    ap.add_argument("--prewarm", metavar="BASE_URL",
+                    help="warm tree scan and thumb sprites on a TEST_MODE server")
+    ap.add_argument("--prewarm-workers", type=int, default=4)
     args = ap.parse_args(argv)
     manifest = build(Path(args.target), args.series, args.volumes, args.pages)
     print(f"tree built at {args.target} ({manifest['page_count']} pages, "
           f"fixture={manifest['fixture_id']} sha256={manifest['fixture_sha256'][:16]})")
+    if args.prewarm:
+        result = prewarm(args.prewarm, args.series, args.volumes,
+                         workers=args.prewarm_workers)
+        print(f"prewarmed {result['sprites']} sprites in {result['seconds']}s")
     return 0
 
 

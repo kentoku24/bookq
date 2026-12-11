@@ -437,7 +437,7 @@ BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|test runner crashed|died unexpectedly" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
@@ -514,7 +514,12 @@ for attempt in 1 2; do
     perf_extract_and_report || echo "WARN: perf artifact extraction/reporting failed"
     exit 1
   fi
-  [ "$attempt" -eq 1 ] || break
+  if [ "$attempt" -ne 1 ]; then
+    # Even a final launch/transport failure can leave useful perf JSONL from
+    # the scenarios that did run. Never let extraction mask the infra failure.
+    perf_extract_and_report || echo "WARN: perf artifact extraction/reporting failed"
+    break
+  fi
   echo "== infra error on attempt $attempt — retrying once"
   # xcodebuild refuses to reuse an existing -resultBundlePath; the
   # attempt-1 bundle holds only the infra failure, so drop it. Perf sessions

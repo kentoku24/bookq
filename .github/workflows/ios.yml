@@ -326,6 +326,12 @@ jobs:
           cat /tmp/bookq-ios-perf-server.log
           exit 1
 
+      - name: Prewarm perf tree and cover sprites
+        if: steps.sdk.outputs.ok == 'true'
+        run: |
+          python3 tests/fixtures/perf_tree.py /tmp/bookq-ios-perf-library \
+            --prewarm http://127.0.0.1:8080 --prewarm-workers 4
+
       - name: Cache Xcode DerivedData
         if: steps.sdk.outputs.ok == 'true'
         uses: actions/cache@v6
