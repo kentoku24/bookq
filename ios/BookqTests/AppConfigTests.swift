@@ -44,6 +44,21 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(config("http://[::1]:8080").baseURL?.host, "::1")
     }
 
+    func testMeasurementLANHTTPGate() {
+        XCTAssertTrue(AppConfig.measurementLANHTTPAllowed(
+            host: "Kents-Mac.local", sessionActive: true, allowFlag: true))
+        XCTAssertTrue(AppConfig.measurementLANHTTPAllowed(
+            host: "build-mac", sessionActive: true, allowFlag: true))
+        XCTAssertFalse(AppConfig.measurementLANHTTPAllowed(
+            host: "bookq.tail-x.ts.net", sessionActive: true, allowFlag: true))
+        XCTAssertFalse(AppConfig.measurementLANHTTPAllowed(
+            host: "192.168.1.10", sessionActive: true, allowFlag: true))
+        XCTAssertFalse(AppConfig.measurementLANHTTPAllowed(
+            host: "Kents-Mac.local", sessionActive: false, allowFlag: true))
+        XCTAssertFalse(AppConfig.measurementLANHTTPAllowed(
+            host: "Kents-Mac.local", sessionActive: true, allowFlag: false))
+    }
+
     func testGarbageRejected() {
         XCTAssertNil(config("").baseURL)
         XCTAssertNil(config("ftp://x").baseURL)
