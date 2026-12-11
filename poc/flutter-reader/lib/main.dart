@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
 const String _envServerUrl = String.fromEnvironment('BOOKQ_SERVER_URL');
@@ -11,7 +12,32 @@ const String _fallbackServerUrl =
     'https://dev-01.javanese-goblin.ts.net';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SemanticsBinding.instance.ensureSemantics();
+  // CP08-J1/Dart 3.14 could not resolve trycloudflare.com through the
+  // platform resolver even though netd could. Keep TLS SNI/Host unchanged,
+  // but connect Cloudflare quick-tunnel names to their anycast address.
+  HttpOverrides.global = _TryCloudflareOverrides();
   runApp(const PocFlutterApp());
+}
+
+class _TryCloudflareOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final client = super.createHttpClient(context);
+    client.connectionFactory = (uri, proxyHost, proxyPort) {
+      if (uri.host.endsWith('.trycloudflare.com')) {
+        Future<Socket> socket = Socket.connect('104.16.230.132', uri.port)
+            .then((raw) => SecureSocket.secure(raw, host: uri.host, context: context))
+            .then<Socket>((secure) => secure);
+        return Future.value(ConnectionTask.fromSocket(socket, () {}));
+      }
+      return uri.scheme == 'https'
+          ? SecureSocket.startConnect(uri.host, uri.port, context: context)
+          : Socket.startConnect(uri.host, uri.port);
+    };
+    return client;
+  }
 }
 
 class AppConfig {
