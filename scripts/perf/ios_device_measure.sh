@@ -84,7 +84,10 @@ for d in data.get('result',{}).get('devices',[]):
     hw=d.get('hardwareProperties',{})
     props=(d.get('properties') or {}).get('hardware') or {}
     reality=props.get('reality') or hw.get('reality')
-    if hw.get('platform') == 'iOS' and reality == 'physical':
+    dp=d.get('deviceProperties',{})
+    cp=d.get('connectionProperties',{})
+    usable=(cp.get('pairingState') == 'paired' and dp.get('bootState') == 'booted')
+    if hw.get('platform') == 'iOS' and reality == 'physical' and usable:
         ident=d.get('identifier')
         if ident:
             print(ident); break
