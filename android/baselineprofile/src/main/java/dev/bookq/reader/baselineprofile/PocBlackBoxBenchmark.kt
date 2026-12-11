@@ -138,7 +138,7 @@ class PocBlackBoxBenchmark {
     private fun pocLaunchIntent(url: String, openReader: Boolean): Intent =
         Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
-            setPackage(targetPackage())
+            setClassName(targetPackage(), targetPackage() + ".MainActivity")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             putExtra("serverURL", url)
             putExtra("pocStartReader", openReader)

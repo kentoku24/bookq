@@ -4,7 +4,8 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
@@ -226,8 +228,24 @@ private fun ReaderScreen(
                 .fillMaxSize()
                 .semantics { contentDescription = "pocReader" }
                 .pointerInput(spreadMode, pages) {
-                    detectTapGestures { offset ->
-                        val frac = offset.x / size.width
+                    // HorizontalPager consumes the main pointer pass for dragging. Observe the
+                    // initial pass without consuming events so taps still turn pages while swipes
+                    // continue to drive the pager.
+                    awaitEachGesture {
+                        val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                        var upPosition = down.position
+                        while (true) {
+                            val change = awaitPointerEvent(PointerEventPass.Initial).changes
+                                .firstOrNull { it.id == down.id } ?: break
+                            upPosition = change.position
+                            if (!change.pressed) break
+                        }
+                        val dx = upPosition.x - down.position.x
+                        val dy = upPosition.y - down.position.y
+                        if (dx * dx + dy * dy > viewConfiguration.touchSlop * viewConfiguration.touchSlop) {
+                            return@awaitEachGesture
+                        }
+                        val frac = down.position.x / size.width
                         when {
                             frac < 0.30f -> scope.launch {
                                 pagerState.animateScrollToPage(
