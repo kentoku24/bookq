@@ -437,7 +437,7 @@ BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|test runner crashed|died unexpectedly" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
@@ -472,13 +472,18 @@ perf_extract_and_report() {
     return 1
   fi
   cp -R "$PERF_CONTAINER/Library/Application Support/perf/" "$RESULTS/perf-sessions/"
+  FIXTURE_ARGS=()
+  if [ -n "${IOS_PERF_FIXTURE_MANIFEST:-}" ]; then
+    FIXTURE_ARGS=("--fixture-manifest" "$IOS_PERF_FIXTURE_MANIFEST")
+  fi
   python3 scripts/perf/ios_report.py \
     --xcresult "$BUNDLE" \
     --app-container "$RESULTS/perf-sessions" \
     --output "$RESULTS/perf-report/index.html" \
     --json-output "$RESULTS/perf-report/summary.json" \
     --baseline ios/perf/baseline.simulator.json \
-    --server-kind synthetic-test
+    --server-kind synthetic-test \
+    ${FIXTURE_ARGS[@]+"${FIXTURE_ARGS[@]}"}
 }
 
 TEST_SELECTION=()
@@ -509,11 +514,21 @@ for attempt in 1 2; do
     perf_extract_and_report || echo "WARN: perf artifact extraction/reporting failed"
     exit 1
   fi
-  [ "$attempt" -eq 1 ] || break
+  if [ "$attempt" -ne 1 ]; then
+    # Even a final launch/transport failure can leave useful perf JSONL from
+    # the scenarios that did run. Never let extraction mask the infra failure.
+    perf_extract_and_report || echo "WARN: perf artifact extraction/reporting failed"
+    break
+  fi
   echo "== infra error on attempt $attempt — retrying once"
   # xcodebuild refuses to reuse an existing -resultBundlePath; the
-  # attempt-1 bundle holds only the infra failure, so drop it.
+  # attempt-1 bundle holds only the infra failure, so drop it. Perf sessions
+  # live in the app data container, so remove the app too — otherwise the
+  # retry report would mix measurements from two independent test runs.
   rm -rf "$BUNDLE"
+  if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
+    xcrun simctl uninstall "$UDID" dev.bookq.reader 2>/dev/null || true
+  fi
   sleep 10
 done
 exit 1

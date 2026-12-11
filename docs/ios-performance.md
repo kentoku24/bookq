@@ -21,7 +21,7 @@
 python3 tests/fixtures/perf_tree.py /tmp/bookq-ios-perf/library
 ```
 
-fixture shape を変える場合は fixture id も変え、baseline を混ぜないでください。
+fixture shape を変える場合は fixture id も変え、baseline を混ぜないでください。CI の baseline comparison では `perf-fixture-manifest.json` の `fixture_id` / `fixture_sha256` を committed baseline と照合し、mismatch は性能 pass/fail ではなく explicit error として report を exit 2 にします。simulator fixture・physical device・live library は別母集団です。
 
 ## シミュレータ計測
 
@@ -36,6 +36,8 @@ IOS_PERF_ONLY=1 .github/scripts/ios-ui-test.sh http://127.0.0.1:8080
 ```
 
 `IOS_PERF_ONLY=1` は `BookqPerf.xcscheme`（Release test action）を使い、`BookqUITests/PerfUITests` のみを実行します。通常の functional CI はこのテストを `XCTSkip` します。
+
+perf scenario 名には実行順を示す numeric prefix が付いています。initial grid / drilldown / reader open を先に測り、その後 scroll、最後に cover load を測ります。CI では test 前に fixture generator の `--prewarm` が tree scan と全 series の multi-cover sprite rendition を温めます。したがって simulator gate は server-side cold generation throughput ではなく、client behavior の regression を測ります。cover load の意味は **client image cache cold / server thumbnail cache warm** です。server-side thumbnail generation 自体の初回コストを別途見たい場合は prewarm を外した local run 側の診断データで扱い、cover hard gate の母集団には混ぜません。cover test では先頭の cache clear を measurement boundary として一度だけ使い、iteration ごとの clear で in-flight fetch を cancel しません。これにより、cancel された長時間 sample が `failed` として除外されて母集団が軽く見える bias を避けます。
 
 成果物:
 
@@ -91,7 +93,7 @@ xcrun simctl launch booted dev.bookq.reader \
   -perfSession live-manual -perfHUD -perfRedactPaths
 ```
 
-物理実機では GitHub Actions が端末を操作できないため、正式な実機値は local scripted/manual measurement として扱います。`./scripts/ios-device-deploy.sh --release` で dev app を入れ、HUD と `-perfRedactPaths` を使って採取する運用は PR2 の対象です。
+物理実機では GitHub Actions が端末を操作できないため、正式な実機値は local scripted/manual measurement として扱います。`./scripts/ios-device-deploy.sh --release` で dev app を入れ、HUD と `-perfRedactPaths` を使って採取します。実機 report は simulator baseline と比較せず (`--no-baseline`)、truth ordering は `実機 Release > 実機 Debug > simulator Release` です。
 
 ## baseline
 
@@ -103,4 +105,8 @@ python3 scripts/perf/ios_report.py \
   --update-baseline
 ```
 
-hard gate 対象は drilldown / cold cover load / reader open に限定し、scroll/hitch metric は simulator では warning-only です。実機値と simulator 値を同じ baseline に混ぜないでください。hard-gated metric が欠損した場合は fail、warning metric が欠損した場合は warning として扱われます。
+hard gate 対象は drilldown / cold cover load / reader open に限定し、scroll/hitch metric は simulator では warning-only です。実機値と simulator 値を同じ baseline に混ぜないでください。hard-gated metric が欠損した場合は fail、warning metric が欠損した場合は warning として扱われます。reader open は parallel page prefetch を伴うため simulator 上の分散が大きく、5 measured iterations の median を使います。また iteration 終了前に page fetch の drain を待ち、cache clear が次 iteration の network measurement を cancel/perturb しないようにします。
+
+### Physical-device smoke
+
+`scripts/perf/ios_device_measure.sh --server-url http://<mac-hostname>.local:8081` deploys the Release dev app, launches it with perf recording/HUD enabled, copies only the current `Library/Application Support/perf/<session>` through `devicectl`, and renders the same HTML report without comparing the simulator baseline. Plain HTTP is limited to synthetic TEST_MODE measurement on a Bonjour/unqualified LAN hostname; use trusted HTTPS for remote servers. Raw IP literals remain rejected because modern iOS ATS does not reliably allow them. The harness does not reset the installed app: it must not delete offline books or reading positions on a development device. Each run writes an isolated output subdirectory and fails if the copied session does not contain a completed library tree load. The device must be paired, trusted, unlocked, and kept awake; launch/copy failures are hard errors rather than silent skips. Automated physical XCUITest still depends on separate provisioning/bundle-id setup, so this harness is the explicit fallback.

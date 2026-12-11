@@ -55,6 +55,18 @@ def test_cover_values_are_bounded_by_cache_clear_marks(tmp_path):
     assert ios_report.cover_values(records) == [100, 200]
 
 
+def test_cover_values_single_clear_uses_all_later_spans(tmp_path):
+    sid = "cover-load-12345678-1234-1234-1234-123456789ABC"
+    write_session(tmp_path, sid, [
+        span("bookq.ux.imageCoverLoad", 1.0, 999),
+        mark("bookq.ux.imageCacheCleared", 2.0),
+        span("bookq.ux.imageCoverLoad", 3.0, 100),
+        span("bookq.ux.imageCoverLoad", 4.0, 200),
+    ])
+    records = ios_report.load_sessions(tmp_path)
+    assert ios_report.cover_values(records) == [100, 200]
+
+
 def test_normalize_prefers_xctest_signpost_for_hard_metrics(tmp_path):
     write_session(tmp_path, "drilldown-12345678-1234-1234-1234-123456789ABC", [
         span("bookq.ux.browseDrilldown", 2.0, 80),
@@ -74,8 +86,8 @@ def test_normalize_prefers_xctest_signpost_for_hard_metrics(tmp_path):
 
 def test_baseline_hard_regression_fails_and_warning_does_not():
     normalized = {
-        "drilldown.duration_ms": {"p90": 200},
-        "scroll.hitchTimeRatio": {"p90": 0.5},
+        "drilldown.duration_ms": {"p50": 200},
+        "scroll.hitchTimeRatio": {"p50": 0.5},
     }
     baseline = {
         "hardGates": {"drilldown.duration_ms": {
@@ -100,6 +112,33 @@ def test_missing_hard_metric_fails_but_missing_warning_only_warns():
     assert by_metric["readerOpen.duration_ms"]["status"] == "fail"
     assert by_metric["readerOpen.duration_ms"]["reason"] == "missing"
     assert by_metric["scroll.hitchTimeRatio"]["status"] == "warning"
+
+
+def test_fixture_hash_mismatch_is_explicit_error_and_skips_comparison(tmp_path):
+    sessions = tmp_path / "sessions"
+    write_session(sessions, "drilldown-12345678-1234-1234-1234-123456789ABC", [
+        span("bookq.ux.browseDrilldown", 2.0, 30),
+    ])
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({
+        "fixture": {"id": "ios-perf-v1", "sha256": "0" * 64},
+        "hardGates": {"drilldown.duration_ms": {"baseline": 100}},
+    }), encoding="utf-8")
+    manifest = tmp_path / "perf-fixture-manifest.json"
+    manifest.write_text(json.dumps({
+        "fixture_id": "ios-perf-v1", "fixture_sha256": "f" * 64,
+    }), encoding="utf-8")
+    rc = ios_report.main([
+        "--app-container", str(sessions),
+        "--output", str(tmp_path / "report" / "index.html"),
+        "--json-output", str(tmp_path / "report" / "summary.json"),
+        "--baseline", str(baseline),
+        "--fixture-manifest", str(manifest),
+    ])
+    assert rc == 2
+    summary = json.loads((tmp_path / "report" / "summary.json").read_text())
+    assert summary["fixtureValidation"]["status"] == "error"
+    assert summary["baselineComparison"] == []
 
 
 def test_cli_writes_html_markdown_summary_and_sanitized_raw(tmp_path):
