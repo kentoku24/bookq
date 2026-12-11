@@ -1,0 +1,208 @@
+INSTRUMENTATION_STATUS: class=dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark
+INSTRUMENTATION_STATUS: current=1
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=3
+INSTRUMENTATION_STATUS: stream=
+dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark:
+INSTRUMENTATION_STATUS: test=coldStartup
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter002_2026-12-11-23-19-19.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter002_2026-12-11-23-19-19.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter003_2026-12-11-23-19-25.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter003_2026-12-11-23-19-25.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter004_2026-12-11-23-19-30.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter004_2026-12-11-23-19-30.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter006_2026-12-11-23-19-42.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter006_2026-12-11-23-19-42.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter007_2026-12-11-23-19-47.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter007_2026-12-11-23-19-47.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter008_2026-12-11-23-19-53.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter008_2026-12-11-23-19-53.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_coldStartup_iter009_2026-12-11-23-19-58.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_coldStartup_iter009_2026-12-11-23-19-58.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: android.studio.display.benchmark=PocBlackBoxBenchmark_coldStartup
+  timeToInitialDisplayMs   [min 398.8](file://PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace),   [median 428.5](file://PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace),   [max 446.7](file://PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace)
+    Traces: Iteration [0](file://PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace) [1](file://PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace) [2](file://PocBlackBoxBenchmark_coldStartup_iter002_2026-12-11-23-19-19.perfetto-trace) [3](file://PocBlackBoxBenchmark_coldStartup_iter003_2026-12-11-23-19-25.perfetto-trace) [4](file://PocBlackBoxBenchmark_coldStartup_iter004_2026-12-11-23-19-30.perfetto-trace) [5](file://PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace) [6](file://PocBlackBoxBenchmark_coldStartup_iter006_2026-12-11-23-19-42.perfetto-trace) [7](file://PocBlackBoxBenchmark_coldStartup_iter007_2026-12-11-23-19-47.perfetto-trace) [8](file://PocBlackBoxBenchmark_coldStartup_iter008_2026-12-11-23-19-53.perfetto-trace) [9](file://PocBlackBoxBenchmark_coldStartup_iter009_2026-12-11-23-19-58.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v2display.benchmark=PocBlackBoxBenchmark_coldStartup
+  timeToInitialDisplayMs   [min 398.8](file://PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace),   [median 428.5](file://PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace),   [max 446.7](file://PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace)
+    Traces: Iteration [0](file://PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace) [1](file://PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace) [2](file://PocBlackBoxBenchmark_coldStartup_iter002_2026-12-11-23-19-19.perfetto-trace) [3](file://PocBlackBoxBenchmark_coldStartup_iter003_2026-12-11-23-19-25.perfetto-trace) [4](file://PocBlackBoxBenchmark_coldStartup_iter004_2026-12-11-23-19-30.perfetto-trace) [5](file://PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace) [6](file://PocBlackBoxBenchmark_coldStartup_iter006_2026-12-11-23-19-42.perfetto-trace) [7](file://PocBlackBoxBenchmark_coldStartup_iter007_2026-12-11-23-19-47.perfetto-trace) [8](file://PocBlackBoxBenchmark_coldStartup_iter008_2026-12-11-23-19-53.perfetto-trace) [9](file://PocBlackBoxBenchmark_coldStartup_iter009_2026-12-11-23-19-58.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v2display.benchmark.outputDirPath=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile
+INSTRUMENTATION_STATUS: android.studio.v3display.benchmark=PocBlackBoxBenchmark_coldStartup
+  timeToInitialDisplayMs   [min 398.8](file://PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace),   [median 428.5](file://PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace),   [max 446.7](file://PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace)
+    Traces: Iteration [0](file://PocBlackBoxBenchmark_coldStartup_iter000_2026-12-11-23-18-38.perfetto-trace) [1](file://PocBlackBoxBenchmark_coldStartup_iter001_2026-12-11-23-18-44.perfetto-trace) [2](file://PocBlackBoxBenchmark_coldStartup_iter002_2026-12-11-23-19-19.perfetto-trace) [3](file://PocBlackBoxBenchmark_coldStartup_iter003_2026-12-11-23-19-25.perfetto-trace) [4](file://PocBlackBoxBenchmark_coldStartup_iter004_2026-12-11-23-19-30.perfetto-trace) [5](file://PocBlackBoxBenchmark_coldStartup_iter005_2026-12-11-23-19-36.perfetto-trace) [6](file://PocBlackBoxBenchmark_coldStartup_iter006_2026-12-11-23-19-42.perfetto-trace) [7](file://PocBlackBoxBenchmark_coldStartup_iter007_2026-12-11-23-19-47.perfetto-trace) [8](file://PocBlackBoxBenchmark_coldStartup_iter008_2026-12-11-23-19-53.perfetto-trace) [9](file://PocBlackBoxBenchmark_coldStartup_iter009_2026-12-11-23-19-58.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v3display.benchmark.outputDirPath=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile
+INSTRUMENTATION_STATUS: time_to_initial_display_millis_max=446.745653
+INSTRUMENTATION_STATUS: time_to_initial_display_millis_median=428.52898000000005
+INSTRUMENTATION_STATUS: time_to_initial_display_millis_min=398.849422
+INSTRUMENTATION_STATUS: time_to_initial_display_millis_stddev=13.565241079372843
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: class=dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark
+INSTRUMENTATION_STATUS: current=1
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=3
+INSTRUMENTATION_STATUS: stream=.
+INSTRUMENTATION_STATUS: test=coldStartup
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_STATUS: class=dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark
+INSTRUMENTATION_STATUS: current=2
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=3
+INSTRUMENTATION_STATUS: stream=
+INSTRUMENTATION_STATUS: test=tapTurn
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_tapTurn_iter000_2026-12-11-23-20-13.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_tapTurn_iter000_2026-12-11-23-20-13.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: android.studio.display.benchmark=    [Trace with processing error: Observed no renderthread slices in trace - verify...](file://PocBlackBoxBenchmark_tapTurn_iter000_2026-12-11-23-20-13.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v2display.benchmark=    [Trace with processing error: Observed no renderthread slices in trace - verify...](file://PocBlackBoxBenchmark_tapTurn_iter000_2026-12-11-23-20-13.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v2display.benchmark.outputDirPath=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile
+INSTRUMENTATION_STATUS: android.studio.v3display.benchmark=    [Trace with processing error: Observed no renderthread slices in trace - verify...](file://PocBlackBoxBenchmark_tapTurn_iter000_2026-12-11-23-20-13.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v3display.benchmark.outputDirPath=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: class=dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark
+INSTRUMENTATION_STATUS: current=2
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=3
+INSTRUMENTATION_STATUS: stack=java.lang.IllegalStateException: Observed no renderthread slices in trace - verify that your benchmark is redrawing and is hardware accelerated (which is the default).
+	at androidx.benchmark.macro.perfetto.FrameTimingQuery.getFrameData$benchmark_macro(FrameTimingQuery.kt:186)
+	at androidx.benchmark.macro.FrameTimingMetric.getMeasurements$benchmark_macro(Metric.kt:231)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.runPhase$lambda$1$3(MacrobenchmarkPhase.kt:143)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.$r8$lambda$mescrdgwZZiZ1uff-ulgVsbFp8I(MacrobenchmarkPhase.kt:0)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt$$ExternalSyntheticLambda1.invoke(D8$$SyntheticClass:0)
+	at androidx.benchmark.traceprocessor.TraceProcessor.loadTrace(TraceProcessor.kt:173)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.runPhase(MacrobenchmarkPhase.kt:135)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmark$lambda$3(Macrobenchmark.kt:304)
+	at androidx.benchmark.macro.MacrobenchmarkKt$$ExternalSyntheticLambda2.invoke(D8$$SyntheticClass:0)
+	at androidx.benchmark.TraceProcessorExtensions.runServer(TraceProcessorExtensions.kt:152)
+	at androidx.benchmark.TraceProcessorExtensions.runServer$default(TraceProcessorExtensions.kt:149)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmark(Macrobenchmark.kt:296)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmarkWithStartupMode(Macrobenchmark.kt:435)
+	at androidx.benchmark.macro.junit4.MacrobenchmarkRule.measureRepeated(MacrobenchmarkRule.kt:87)
+	at dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark.tapTurn(PocBlackBoxBenchmark.kt:49)
+
+INSTRUMENTATION_STATUS: stream=
+Error in tapTurn(dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark):
+java.lang.IllegalStateException: Observed no renderthread slices in trace - verify that your benchmark is redrawing and is hardware accelerated (which is the default).
+	at androidx.benchmark.macro.perfetto.FrameTimingQuery.getFrameData$benchmark_macro(FrameTimingQuery.kt:186)
+	at androidx.benchmark.macro.FrameTimingMetric.getMeasurements$benchmark_macro(Metric.kt:231)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.runPhase$lambda$1$3(MacrobenchmarkPhase.kt:143)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.$r8$lambda$mescrdgwZZiZ1uff-ulgVsbFp8I(MacrobenchmarkPhase.kt:0)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt$$ExternalSyntheticLambda1.invoke(D8$$SyntheticClass:0)
+	at androidx.benchmark.traceprocessor.TraceProcessor.loadTrace(TraceProcessor.kt:173)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.runPhase(MacrobenchmarkPhase.kt:135)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmark$lambda$3(Macrobenchmark.kt:304)
+	at androidx.benchmark.macro.MacrobenchmarkKt$$ExternalSyntheticLambda2.invoke(D8$$SyntheticClass:0)
+	at androidx.benchmark.TraceProcessorExtensions.runServer(TraceProcessorExtensions.kt:152)
+	at androidx.benchmark.TraceProcessorExtensions.runServer$default(TraceProcessorExtensions.kt:149)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmark(Macrobenchmark.kt:296)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmarkWithStartupMode(Macrobenchmark.kt:435)
+	at androidx.benchmark.macro.junit4.MacrobenchmarkRule.measureRepeated(MacrobenchmarkRule.kt:87)
+	at dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark.tapTurn(PocBlackBoxBenchmark.kt:49)
+
+INSTRUMENTATION_STATUS: test=tapTurn
+INSTRUMENTATION_STATUS_CODE: -2
+INSTRUMENTATION_STATUS: class=dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark
+INSTRUMENTATION_STATUS: current=3
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=3
+INSTRUMENTATION_STATUS: stream=
+INSTRUMENTATION_STATUS: test=swipeTurn
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter000_2026-12-11-23-20-23.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter000_2026-12-11-23-20-23.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter001_2026-12-11-23-20-27.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter001_2026-12-11-23-20-27.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter003_2026-12-11-23-20-35.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter003_2026-12-11-23-20-35.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter004_2026-12-11-23-20-39.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter004_2026-12-11-23-20-39.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter006_2026-12-11-23-20-50.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter006_2026-12-11-23-20-50.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter008_2026-12-11-23-21-01.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter008_2026-12-11-23-21-01.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: additionalTestOutputFile_PocBlackBoxBenchmark_swipeTurn_iter009_2026-12-11-23-21-05.perfetto-trace=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile/PocBlackBoxBenchmark_swipeTurn_iter009_2026-12-11-23-21-05.perfetto-trace
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: android.studio.display.benchmark=PocBlackBoxBenchmark_swipeTurn
+  frameCount           [min 26.0](file://PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace),   [median 35.0](file://PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace),   [max 48.0](file://PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace)
+  frameDurationCpuMs   P50  17.0,   P90  33.1,   P95  34.5,   P99  35.4
+  frameOverrunMs       P50  33.3,   P90  49.6,   P95  50.6,   P99  52.5
+    Traces: Iteration [0](file://PocBlackBoxBenchmark_swipeTurn_iter000_2026-12-11-23-20-23.perfetto-trace) [1](file://PocBlackBoxBenchmark_swipeTurn_iter001_2026-12-11-23-20-27.perfetto-trace) [2](file://PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace) [3](file://PocBlackBoxBenchmark_swipeTurn_iter003_2026-12-11-23-20-35.perfetto-trace) [4](file://PocBlackBoxBenchmark_swipeTurn_iter004_2026-12-11-23-20-39.perfetto-trace) [5](file://PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace) [6](file://PocBlackBoxBenchmark_swipeTurn_iter006_2026-12-11-23-20-50.perfetto-trace) [7](file://PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace) [8](file://PocBlackBoxBenchmark_swipeTurn_iter008_2026-12-11-23-21-01.perfetto-trace) [9](file://PocBlackBoxBenchmark_swipeTurn_iter009_2026-12-11-23-21-05.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v2display.benchmark=PocBlackBoxBenchmark_swipeTurn
+  frameCount           [min 26.0](file://PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace),   [median 35.0](file://PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace),   [max 48.0](file://PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace)
+  frameDurationCpuMs   P50  17.0,   P90  33.1,   P95  34.5,   P99  35.4
+  frameOverrunMs       P50  33.3,   P90  49.6,   P95  50.6,   P99  52.5
+    Traces: Iteration [0](file://PocBlackBoxBenchmark_swipeTurn_iter000_2026-12-11-23-20-23.perfetto-trace) [1](file://PocBlackBoxBenchmark_swipeTurn_iter001_2026-12-11-23-20-27.perfetto-trace) [2](file://PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace) [3](file://PocBlackBoxBenchmark_swipeTurn_iter003_2026-12-11-23-20-35.perfetto-trace) [4](file://PocBlackBoxBenchmark_swipeTurn_iter004_2026-12-11-23-20-39.perfetto-trace) [5](file://PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace) [6](file://PocBlackBoxBenchmark_swipeTurn_iter006_2026-12-11-23-20-50.perfetto-trace) [7](file://PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace) [8](file://PocBlackBoxBenchmark_swipeTurn_iter008_2026-12-11-23-21-01.perfetto-trace) [9](file://PocBlackBoxBenchmark_swipeTurn_iter009_2026-12-11-23-21-05.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v2display.benchmark.outputDirPath=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile
+INSTRUMENTATION_STATUS: android.studio.v3display.benchmark=PocBlackBoxBenchmark_swipeTurn
+  frameCount           [min 26.0](file://PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace),   [median 35.0](file://PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace),   [max 48.0](file://PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace)
+  frameDurationCpuMs   P50  17.0,   P90  33.1,   P95  34.5,   P99  35.4
+  frameOverrunMs       P50  33.3,   P90  49.6,   P95  50.6,   P99  52.5
+    Traces: Iteration [0](file://PocBlackBoxBenchmark_swipeTurn_iter000_2026-12-11-23-20-23.perfetto-trace) [1](file://PocBlackBoxBenchmark_swipeTurn_iter001_2026-12-11-23-20-27.perfetto-trace) [2](file://PocBlackBoxBenchmark_swipeTurn_iter002_2026-12-11-23-20-31.perfetto-trace) [3](file://PocBlackBoxBenchmark_swipeTurn_iter003_2026-12-11-23-20-35.perfetto-trace) [4](file://PocBlackBoxBenchmark_swipeTurn_iter004_2026-12-11-23-20-39.perfetto-trace) [5](file://PocBlackBoxBenchmark_swipeTurn_iter005_2026-12-11-23-20-46.perfetto-trace) [6](file://PocBlackBoxBenchmark_swipeTurn_iter006_2026-12-11-23-20-50.perfetto-trace) [7](file://PocBlackBoxBenchmark_swipeTurn_iter007_2026-12-11-23-20-54.perfetto-trace) [8](file://PocBlackBoxBenchmark_swipeTurn_iter008_2026-12-11-23-21-01.perfetto-trace) [9](file://PocBlackBoxBenchmark_swipeTurn_iter009_2026-12-11-23-21-05.perfetto-trace)
+
+INSTRUMENTATION_STATUS: android.studio.v3display.benchmark.outputDirPath=/storage/emulated/0/Android/media/dev.bookq.reader.baselineprofile
+INSTRUMENTATION_STATUS: frame_count_max=48.0
+INSTRUMENTATION_STATUS: frame_count_median=35.0
+INSTRUMENTATION_STATUS: frame_count_min=26.0
+INSTRUMENTATION_STATUS: frame_count_stddev=9.69822435065077
+INSTRUMENTATION_STATUS: frame_duration_cpu_millis_p50=16.994192
+INSTRUMENTATION_STATUS: frame_duration_cpu_millis_p90=33.131584399999994
+INSTRUMENTATION_STATUS: frame_duration_cpu_millis_p95=34.475234900000004
+INSTRUMENTATION_STATUS: frame_duration_cpu_millis_p99=35.43789016
+INSTRUMENTATION_STATUS: frame_overrun_millis_p50=33.263663
+INSTRUMENTATION_STATUS: frame_overrun_millis_p90=49.6359172
+INSTRUMENTATION_STATUS: frame_overrun_millis_p95=50.6138429
+INSTRUMENTATION_STATUS: frame_overrun_millis_p99=52.48130923999997
+INSTRUMENTATION_STATUS_CODE: 2
+INSTRUMENTATION_STATUS: class=dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark
+INSTRUMENTATION_STATUS: current=3
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=3
+INSTRUMENTATION_STATUS: stream=.
+INSTRUMENTATION_STATUS: test=swipeTurn
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_RESULT: stream=
+
+Time: 188.691
+There was 1 failure:
+1) tapTurn(dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark)
+java.lang.IllegalStateException: Observed no renderthread slices in trace - verify that your benchmark is redrawing and is hardware accelerated (which is the default).
+	at androidx.benchmark.macro.perfetto.FrameTimingQuery.getFrameData$benchmark_macro(FrameTimingQuery.kt:186)
+	at androidx.benchmark.macro.FrameTimingMetric.getMeasurements$benchmark_macro(Metric.kt:231)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.runPhase$lambda$1$3(MacrobenchmarkPhase.kt:143)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.$r8$lambda$mescrdgwZZiZ1uff-ulgVsbFp8I(MacrobenchmarkPhase.kt:0)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt$$ExternalSyntheticLambda1.invoke(D8$$SyntheticClass:0)
+	at androidx.benchmark.traceprocessor.TraceProcessor.loadTrace(TraceProcessor.kt:173)
+	at androidx.benchmark.macro.MacrobenchmarkPhaseKt.runPhase(MacrobenchmarkPhase.kt:135)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmark$lambda$3(Macrobenchmark.kt:304)
+	at androidx.benchmark.macro.MacrobenchmarkKt$$ExternalSyntheticLambda2.invoke(D8$$SyntheticClass:0)
+	at androidx.benchmark.TraceProcessorExtensions.runServer(TraceProcessorExtensions.kt:152)
+	at androidx.benchmark.TraceProcessorExtensions.runServer$default(TraceProcessorExtensions.kt:149)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmark(Macrobenchmark.kt:296)
+	at androidx.benchmark.macro.MacrobenchmarkKt.macrobenchmarkWithStartupMode(Macrobenchmark.kt:435)
+	at androidx.benchmark.macro.junit4.MacrobenchmarkRule.measureRepeated(MacrobenchmarkRule.kt:87)
+	at dev.bookq.reader.baselineprofile.PocBlackBoxBenchmark.tapTurn(PocBlackBoxBenchmark.kt:49)
+
+FAILURES!!!
+Tests run: 3,  Failures: 1
+
+
+INSTRUMENTATION_CODE: -1

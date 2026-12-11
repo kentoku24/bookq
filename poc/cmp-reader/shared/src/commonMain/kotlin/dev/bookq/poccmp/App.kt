@@ -226,7 +226,7 @@ private fun ReaderScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                .semantics { contentDescription = "pocReader" }
+                .semantics { contentDescription = if (pages.isEmpty()) "pocReaderLoading" else "pocReader" }
                 .pointerInput(spreadMode, pages) {
                     // HorizontalPager consumes the main pointer pass for dragging. Observe the
                     // initial pass without consuming events so taps still turn pages while swipes
@@ -248,10 +248,12 @@ private fun ReaderScreen(
                         val frac = down.position.x / size.width
                         when {
                             frac < 0.30f -> scope.launch {
+                                println("pocTapStart page=${pagerState.currentPage}")
                                 pagerState.animateScrollToPage(
                                     (pagerState.currentPage + 1).coerceAtMost(spreads.size - 1),
                                     animationSpec = tween(250, easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)),
                                 )
+                                println("pocTapEnd page=${pagerState.currentPage}")
                             }
                             frac > 0.70f -> scope.launch {
                                 pagerState.animateScrollToPage(

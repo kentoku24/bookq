@@ -56,12 +56,12 @@ class PocBlackBoxBenchmark {
             launchPocReader()
         },
     ) {
-        if (pocTapDir > 0) {
-            device.click(device.displayWidth * 15 / 100, device.displayHeight / 2)
-        } else {
-            device.click(device.displayWidth * 85 / 100, device.displayHeight / 2)
-        }
+        val tapX = if (pocTapDir > 0) device.displayWidth * 15 / 100 else device.displayWidth * 85 / 100
+        device.executeShellCommand("input tap $tapX ${device.displayHeight / 2}")
         pocTapDir = -pocTapDir
+        // UIAutomator idle can return before a Compose coroutine starts the
+        // animated page turn; keep the measurement window open through it.
+        android.os.SystemClock.sleep(1000)
         device.waitForIdle(450)
     }
 

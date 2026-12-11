@@ -1,0 +1,26 @@
+Building dev.bookq.pocflutter for device (ios-release)...
+Automatically signing iOS for device deployment using specified development team in Xcode project: H3643W6HXA
+Running Xcode build...                                          
+Xcode build done.                                            3.7s
+Failed to build iOS app
+Error (Xcode): No Accounts: Add a new account in Accounts settings.
+/Users/kentokumatsunami/Documents/GitHub/bookq/.worktrees/723-client-parity-matrix/poc/flutter-reader/ios/Runner.xcodeproj
+
+Error (Xcode): No profiles for 'dev.bookq.pocflutter' were found: Xcode couldn't find any iOS App Development provisioning profiles matching 'dev.bookq.pocflutter'.
+/Users/kentokumatsunami/Documents/GitHub/bookq/.worktrees/723-client-parity-matrix/poc/flutter-reader/ios/Runner.xcodeproj
+
+
+Error: could not code sign the application.
+
+To resolve this issue, try the following steps:
+  1. Open the project in Xcode:
+     open ios/Runner.xcworkspace
+  2. In Runner > Signing & Capabilities, verify:
+     - Team is set to a valid Apple Developer account
+     - Bundle Identifier is correct for your app
+     - If Automatically manage signing is enabled, Xcode manages the provisioning profile
+     - If manual signing is used, the provisioning profile matches the Bundle Identifier
+  3. In Xcode Settings > Accounts, verify the correct Apple Developer account is added
+
+  4. Run Product > Build and fix any code signing issues shown by Xcode.
+Encountered error while building for device.

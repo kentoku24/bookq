@@ -1,0 +1,3 @@
+{"label": "baseline", "totalPssKb": 56164, "hasProcess": true}
+{"label": "flutter", "totalPssKb": 142093, "hasProcess": true}
+{"label": "cmp", "totalPssKb": 39425, "hasProcess": true}

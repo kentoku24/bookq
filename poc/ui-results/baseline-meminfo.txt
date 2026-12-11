@@ -1,0 +1,60 @@
+Applications Memory Usage (in Kilobytes):
+Uptime: 34105114 Realtime: 47736875
+
+** MEMINFO in pid 9433 [dev.bookq.reader] **
+                   Pss  Private  Private  SwapPss      Rss     Heap     Heap     Heap
+                 Total    Dirty    Clean    Dirty    Total     Size    Alloc     Free
+                ------   ------   ------   ------   ------   ------   ------   ------
+  Native Heap    13165    13096       24       97    14464    22188    15978     2002
+  Dalvik Heap     5270     5192        4      280     6276    28974     4398    24576
+ Dalvik Other     7875     7808        4       46     8172                           
+        Stack     1280     1280        0        0     1284                           
+       Ashmem       50        0        0        0      716                           
+    Other dev       25        0       20        0      404                           
+     .so mmap     9138      172      416       35    57504                           
+    .jar mmap     1971        0      108        0    37532                           
+    .apk mmap     5402        0     5224        0     6724                           
+    .ttf mmap      616        0      296        0     1496                           
+    .dex mmap      241        0      220        0      944                           
+    .oat mmap      585        0        4        0    12644                           
+    .art mmap      818      328       16      207    14860                           
+   Other mmap      352        4       32        0     2620                           
+    GL mtrack     8080     8080        0        0     8080                           
+      Unknown      624      544       52        7     1180                           
+        TOTAL    56164    36504     6420      672   174900    51162    20376    26578
+ 
+ App Summary
+                       Pss(KB)                        Rss(KB)
+                        ------                         ------
+           Java Heap:     5536                          21136
+         Native Heap:    13096                          14464
+                Code:     6440                         116956
+               Stack:     1280                           1284
+            Graphics:     8080                           8080
+       Private Other:     8492
+              System:    13240
+             Unknown:                                   12980
+ 
+           TOTAL PSS:    56164            TOTAL RSS:   174900       TOTAL SWAP PSS:      672
+ 
+ Objects
+               Views:        8         ViewRootImpl:        1
+         AppContexts:        6           Activities:        1
+              Assets:       70        AssetManagers:        0
+       Local Binders:       19        Proxy Binders:       54
+       Parcel memory:        7         Parcel count:       31
+    Death Recipients:        0             WebViews:        0
+ 
+ SQL
+         MEMORY_USED:      316
+  PAGECACHE_OVERFLOW:       84          MALLOC_SIZE:       46
+ 
+ DATABASES
+      pgsz     dbsz   Lookaside(b) cache hits cache misses cache size  Dbname
+PER CONNECTION STATS
+         4      104            123    13    70    14  /data/user/0/dev.bookq.reader/no_backup/androidx.work.workdb
+         4        8                    0     0     0    (attached) temp
+         4      104             81    10    27     7  /data/user/0/dev.bookq.reader/no_backup/androidx.work.workdb (1)
+POOL STATS
+     cache hits  cache misses    cache size  Dbname
+             23           101           124  /data/user/0/dev.bookq.reader/no_backup/androidx.work.workdb

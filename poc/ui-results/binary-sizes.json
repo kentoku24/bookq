@@ -1,0 +1,17 @@
+[
+  {
+    "label": "baseline",
+    "apkBytes": 23672804,
+    "path": "android/app/build/outputs/apk/benchmarkRelease/app-arm64-v8a-benchmarkRelease.apk"
+  },
+  {
+    "label": "flutter",
+    "apkBytes": 15766187,
+    "path": "poc/flutter-reader/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+  },
+  {
+    "label": "cmp",
+    "apkBytes": 2356364,
+    "path": "poc/cmp-reader/androidApp/build/outputs/apk/release/androidApp-release.apk"
+  }
+]
