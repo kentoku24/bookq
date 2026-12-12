@@ -42,8 +42,10 @@ dev-03.your-tailnet.ts.net ──▶ viewer (例: ENV review-42 → slot 03)
 ./dev.sh up old --ref 3ebd9e9                 # 任意のコミットでも可
 ./dev.sh up review-42                         # 同じ名前は同じスロットを冪等に再利用
 
-./dev.sh list                # 一覧（ENV → SLOT → URL を表示）
+./dev.sh list                # 一覧（ENV → SLOT → URL を表示。expose 中は +expose マーカ）
 ./dev.sh url [name]          # URL だけ出力（プールスロット dev-XX ベース）
+./dev.sh expose [name]       # https://bookq-dev.mats.dpdns.org で公開（同時に 1 環境のみ）
+./dev.sh unexpose [name]     # Cloudflare 公開を停止
 ./dev.sh logs [name] [-f]    # ログ
 ./dev.sh down [name]         # 削除（ボリューム保持でスロット再利用。dev-XX の identity は残る）
 ./dev.sh down [name] --full  # 完全撤去（ボリューム・イメージまで削除。プールスロット dev-01..10 は API 削除せず再利用）
@@ -71,6 +73,40 @@ tailscale に参加せず `http://127.0.0.1:<port>` で確認する軽量モー�
 - iOS Simulator からもそのまま開ける（host network 共有）: `./scripts/open-simulator.sh http://127.0.0.1:<port>`。helper は `https://` と loopback `http://` のみ受理し、`http://<lan-ip>` は Secure Context でないため拒否する。手順は `.claude/skills/ios-simulator/references/overview.md: Local mode`。
 - 10スロットプールを共有する。ローカル環境も `find_free_slot` の割当に数えられ、10/10 枯渇時は通常環境と同じく `pool exhausted (10/10)` で失敗する（仕様として許容）。
 - `down` / `list` / `url` / `logs` はそのまま使える。`list` と `url` はローカル行に `http://<bind>:<port>` を出し、非ローカル行の `https://dev-XX` 形式は変わらない。`down` と `logs` の挙動は通常環境と同じ。
+
+### dev 環境の Cloudflare 公開（#728）
+
+tailnet に依存せず、固定 URL `https://bookq-dev.mats.dpdns.org` で dev 環境にアクセスする経路。dev 専用 Cloudflare Tunnel（remotely-managed、ingress は `http://viewer:8080` 固定）を使い、cloudflared は expose した環境の compose プロジェクト内で動くため、どの環境でも同じ ingress 設定でサービス名 `viewer` に届く。
+
+```bash
+./dev.sh up 728-cf --expose     # up と同時に公開
+./dev.sh expose 728-cf          # 起動済み環境をあとから公開
+./dev.sh unexpose 728-cf        # 公開停止
+```
+
+- **同時に expose できるのは 1 環境だけ**。同じ tunnel token で複数の cloudflared が動くと Cloudflare が replica として traffic を分散してしまうため、`expose` は他環境の cloudflaredを自動で `docker stop` してから切り替える（`docker stop` なので `restart: unless-stopped` の自動復帰は起きず、排他は Docker 再起動をまたいで保たれる）。
+- **アクセスには Cloudflare Access の認証が必須**。dev は `BOOKQ_TEST_MODE=true` で認証を bypass するため、Access が唯一の認証ゲートになる。browser は所有者メール宛 one-time PIN、API / native client は service token header で通過する:
+
+```
+CF-Access-Client-Id: <CLOUDFLARE_ACCESS_CLIENT_ID>
+CF-Access-Client-Secret: <CLOUDFLARE_ACCESS_CLIENT_SECRET>
+```
+
+- service token は `.env` の `CLOUDFLARE_ACCESS_CLIENT_ID` / `CLOUDFLARE_ACCESS_CLIENT_SECRET` に入っている（`expose` の疎通確認にも使われる）。native client の dev build はこの 2 つの header を付ければ Access を通過できる。browser 用の cookie session とは別系統なので、access token 漏洩時は Zero Trust ダッシュボードで rotate する。
+- `down` で環境を削除すると cloudflared も project ごと消える。URL は別環境が expose するまで応答しなくなる（Access の login 画面までは出るが origin に届かず 502）。
+- `--local` 環境にも expose できる — tailscale 無しの完全 Cloudflare 経路になる。
+
+#### セットアップ（1 回だけ・済）
+
+Cloudflare 側は `cf` CLI で構築済み。再構築や別ゾーンへの移植時の記録:
+
+1. tunnel 作成: `cf tunnels create --name bookq-dev --config-src cloudflare`（remotely-managed）。token を `.env` の `CLOUDFLARE_DEV_TUNNEL_TOKEN` に設定（`cf tunnels token get <id>` で再取得できる）。
+2. ingress: `cf tunnels config update <id>` で `bookq-dev.mats.dpdns.org → http://viewer:8080`、catch-all は `http_status:404`。
+3. DNS: `cf dns records create` で CNAME `bookq-dev.mats.dpdns.org → <id>.cfargotunnel.com`（proxied）。
+4. Access: `cf zero-trust access applications create` で self_hosted app `bookq-dev`（domain `bookq-dev.mats.dpdns.org`、session 168h）。policy は owner メールの allow + service token の non_identity の 2 本。IdP は one-time PIN（`cf zero-trust identity-providers create`、type `onetimepin`）。
+5. service token: `cf zero-trust access service-tokens create`。client_id / client_secret は作成時の一度だけ表示される。
+
+無料枠: tunnel はアカウントあたり 1,000 個まで無料、Zero Trust Free は 50 users まで。個人用途では課金は発生しない。
 
 ### `--ref` と作業ツリー
 
