@@ -1,0 +1,14 @@
+{
+  "baseline": {
+    "path": "android/app/build/outputs/apk/benchmarkRelease/app-arm64-v8a-benchmarkRelease.apk",
+    "bytes": 23672804
+  },
+  "flutter": {
+    "path": "poc/flutter-reader/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk",
+    "bytes": 15766187
+  },
+  "cmp": {
+    "path": "poc/cmp-reader/androidApp/build/outputs/apk/release/androidApp-release.apk",
+    "bytes": 2356364
+  }
+}

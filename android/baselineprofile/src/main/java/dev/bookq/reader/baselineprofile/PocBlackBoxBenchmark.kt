@@ -56,12 +56,9 @@ class PocBlackBoxBenchmark {
             launchPocReader()
         },
     ) {
-        val tapX = if (pocTapDir > 0) device.displayWidth * 15 / 100 else device.displayWidth * 85 / 100
-        device.executeShellCommand("input tap $tapX ${device.displayHeight / 2}")
-        pocTapDir = -pocTapDir
-        // UIAutomator idle can return before a Compose coroutine starts the
-        // animated page turn; keep the measurement window open through it.
-        android.os.SystemClock.sleep(1000)
+        device.click(device.displayWidth * 15 / 100, device.displayHeight / 2)
+        // Keep the measurement window open through the 250ms page-turn animation.
+        android.os.SystemClock.sleep(500)
         device.waitForIdle(450)
     }
 
@@ -76,18 +73,10 @@ class PocBlackBoxBenchmark {
             launchPocReader()
         },
     ) {
-        if (pocSwipeDir > 0) {
-            device.swipe(
-                device.displayWidth * 80 / 100, device.displayHeight / 2,
-                device.displayWidth * 15 / 100, device.displayHeight / 2, 24,
-            )
-        } else {
-            device.swipe(
-                device.displayWidth * 15 / 100, device.displayHeight / 2,
-                device.displayWidth * 80 / 100, device.displayHeight / 2, 24,
-            )
-        }
-        pocSwipeDir = -pocSwipeDir
+        device.swipe(
+            device.displayWidth * 15 / 100, device.displayHeight / 2,
+            device.displayWidth * 80 / 100, device.displayHeight / 2, 24,
+        )
         device.waitForIdle(650)
     }
 
@@ -106,7 +95,17 @@ class PocBlackBoxBenchmark {
     private fun MacrobenchmarkScope.waitForGrid(timeoutMs: Long): Boolean {
         val pkg = targetPackage()
         if (pkg == PACKAGE_NAME) {
-            return device.wait(Until.hasObject(By.res("browseGrid").pkg(pkg)), timeoutMs) == true
+            // The shipping client may restore directly into the reader. Either the
+            // browse grid or that restored first surface is valid for cold startup.
+            val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+            while (android.os.SystemClock.uptimeMillis() < deadline) {
+                if (device.hasObject(By.res("browseGrid").pkg(pkg)) ||
+                    device.hasObject(By.res("readerPager").pkg(pkg))) {
+                    return true
+                }
+                android.os.SystemClock.sleep(250)
+            }
+            return false
         }
         return waitForMarker(pkg, "pocGrid", timeoutMs)
     }
@@ -145,8 +144,6 @@ class PocBlackBoxBenchmark {
         }
 }
 
-private var pocTapDir = 1
-private var pocSwipeDir = 1
 
 private fun targetPackage(): String = InstrumentationRegistry.getArguments()
     .getString("targetPackage")

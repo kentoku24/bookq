@@ -1,11 +1,8 @@
 package dev.bookq.poccmp
 
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,12 +39,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
@@ -207,6 +206,7 @@ private fun ReaderScreen(
     onBack: () -> Unit,
 ) {
     var pages by remember { mutableStateOf(initialPages) }
+    var firstImageLoaded by remember { mutableStateOf(false) }
     var chrome by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
 
@@ -223,64 +223,50 @@ private fun ReaderScreen(
         val spreadIndex = pagerState.currentPage.coerceIn(0, (spreads.size - 1).coerceAtLeast(0))
         val currentPage = spreads.getOrNull(spreadIndex)?.firstOrNull() ?: 0
 
+        fun turnByTap(frac: Float) {
+            when {
+                frac < 0.30f -> scope.launch {
+                    pagerState.animateScrollToPage((pagerState.currentPage + 1).coerceAtMost(spreads.size - 1))
+                }
+                frac > 0.70f -> scope.launch {
+                    pagerState.animateScrollToPage((pagerState.currentPage - 1).coerceAtLeast(0))
+                }
+                else -> chrome = !chrome
+            }
+        }
+
         Box(
             Modifier
                 .fillMaxSize()
-                .semantics { contentDescription = if (pages.isEmpty()) "pocReaderLoading" else "pocReader" }
-                .pointerInput(spreadMode, pages) {
-                    // HorizontalPager consumes the main pointer pass for dragging. Observe the
-                    // initial pass without consuming events so taps still turn pages while swipes
-                    // continue to drive the pager.
-                    awaitEachGesture {
-                        val down = awaitFirstDown(pass = PointerEventPass.Initial)
-                        var upPosition = down.position
-                        while (true) {
-                            val change = awaitPointerEvent(PointerEventPass.Initial).changes
-                                .firstOrNull { it.id == down.id } ?: break
-                            upPosition = change.position
-                            if (!change.pressed) break
-                        }
-                        val dx = upPosition.x - down.position.x
-                        val dy = upPosition.y - down.position.y
-                        if (dx * dx + dy * dy > viewConfiguration.touchSlop * viewConfiguration.touchSlop) {
-                            return@awaitEachGesture
-                        }
-                        val frac = down.position.x / size.width
-                        when {
-                            frac < 0.30f -> scope.launch {
-                                pagerState.animateScrollToPage(
-                                    (pagerState.currentPage + 1).coerceAtMost(spreads.size - 1),
-                                    animationSpec = tween(250, easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)),
-                                )
-                            }
-                            frac > 0.70f -> scope.launch {
-                                pagerState.animateScrollToPage(
-                                    (pagerState.currentPage - 1).coerceAtLeast(0),
-                                    animationSpec = tween(250, easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)),
-                                )
-                            }
-                            else -> chrome = !chrome
-                        }
-                    }
-                },
+                .semantics { contentDescription = if (pages.isEmpty() || !firstImageLoaded) "pocReaderLoading" else "pocReader" },
         ) {
             Text("pocReader", modifier = Modifier.alpha(0.01f))
-            HorizontalPager(
-                state = pagerState,
-                reverseLayout = true,
-                modifier = Modifier.fillMaxSize(),
-            ) { index ->
-                val spread = spreads.getOrElse(index) { emptyList() }
-                Row(Modifier.fillMaxSize()) {
-                    for (pageIndex in spread.reversed()) {
-                        val page = pages[pageIndex]
-                        Box(Modifier.weight(1f).fillMaxSize().padding(horizontal = 2.dp), contentAlignment = Alignment.Center) {
-                            AsyncImage(
-                                model = api.imageUrl(page.folder, page.name),
-                                contentDescription = null,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                ) { index ->
+                    val spread = spreads.getOrElse(index) { emptyList() }
+                    Row(
+                        Modifier
+                            .fillMaxSize()
+                            .pointerInput(spreadMode, pages) {
+                                detectTapGestures { offset -> turnByTap(offset.x / size.width) }
+                            },
+                    ) {
+                        for (pageIndex in spread.reversed()) {
+                            val page = pages[pageIndex]
+                            Box(Modifier.weight(1f).fillMaxSize().padding(horizontal = 2.dp), contentAlignment = Alignment.Center) {
+                                AsyncImage(
+                                    model = api.imageUrl(page.folder, page.name),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    onSuccess = {
+                                        if (pageIndex == 0) firstImageLoaded = true
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                     }
                 }
