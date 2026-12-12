@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.androidApplication)
@@ -23,6 +24,21 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "1.0"
+        // Cloudflare Access service token (#728): 端末ホーム画面からの起動でも
+        // header が付くよう compile-time に焼き込む。値は local.properties の
+        // cfAccessClientId / cfAccessClientSecret か同名の環境変数から —
+        // いずれも commit しない (.env の CLOUDFLARE_ACCESS_CLIENT_ID/SECRET と同値)。
+        val localProps = Properties().apply {
+            val f = rootProject.file("local.properties")
+            if (f.exists()) f.inputStream().use(::load)
+        }
+        fun cfg(key: String): String =
+            System.getenv(key) ?: localProps.getProperty(key) ?: ""
+        buildConfigField("String", "CF_ACCESS_CLIENT_ID", "\"${cfg("cfAccessClientId")}\"")
+        buildConfigField("String", "CF_ACCESS_CLIENT_SECRET", "\"${cfg("cfAccessClientSecret")}\"")
+    }
+    buildFeatures {
+        buildConfig = true
     }
     buildTypes {
         release {

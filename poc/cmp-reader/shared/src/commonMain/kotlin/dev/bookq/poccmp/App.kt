@@ -47,7 +47,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.network.ktor3.KtorNetworkFetcherFactory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -57,8 +60,26 @@ private sealed interface Screen {
 }
 
 @Composable
-fun App(serverUrl: String, startReader: Boolean) {
-    val api = remember(serverUrl) { BookqApi(serverUrl) }
+fun App(
+    serverUrl: String,
+    startReader: Boolean,
+    cfAccessClientId: String = "",
+    cfAccessClientSecret: String = "",
+) {
+    val api = remember(serverUrl, cfAccessClientId, cfAccessClientSecret) {
+        BookqApi(serverUrl, cfAccessClientId, cfAccessClientSecret)
+    }
+    // coil3 の画像 fetch も同じ header 設定を通す。Cloudflare Access の
+    // service token を全画像リクエストに載せるため、api が持つ Ktor client
+    // を共有する (#728)。空なら header は付かず従来どおり。
+    remember(api) {
+        SingletonImageLoader.setSafe { context ->
+            ImageLoader.Builder(context)
+                .components { add(KtorNetworkFetcherFactory(httpClient = { api.client })) }
+                .build()
+        }
+        true
+    }
     val tree by produceState<List<TreeNode>?>(initialValue = null, api) {
         value = runCatching { api.tree() }.getOrElse { emptyList() }
     }

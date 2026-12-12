@@ -8,36 +8,24 @@ import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
 const String _envServerUrl = String.fromEnvironment('BOOKQ_SERVER_URL');
-const String _fallbackServerUrl =
-    'https://dev-01.javanese-goblin.ts.net';
+const String _cfAccessClientId = String.fromEnvironment('CF_ACCESS_CLIENT_ID');
+const String _cfAccessClientSecret = String.fromEnvironment('CF_ACCESS_CLIENT_SECRET');
+const String _fallbackServerUrl = 'https://bookq-dev.mats.dpdns.org';
+
+// Cloudflare Access service token headers for the dev tunnel (#728).
+// Null when unset — the app then only works where Access is not enforced.
+Map<String, String>? get accessHeaders =>
+    (_cfAccessClientId.isEmpty || _cfAccessClientSecret.isEmpty)
+        ? null
+        : {
+            'CF-Access-Client-Id': _cfAccessClientId,
+            'CF-Access-Client-Secret': _cfAccessClientSecret,
+          };
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SemanticsBinding.instance.ensureSemantics();
-  // CP08-J1/Dart 3.14 could not resolve trycloudflare.com through the
-  // platform resolver even though netd could. Keep TLS SNI/Host unchanged,
-  // but connect Cloudflare quick-tunnel names to their anycast address.
-  HttpOverrides.global = _TryCloudflareOverrides();
   runApp(const PocFlutterApp());
-}
-
-class _TryCloudflareOverrides extends HttpOverrides {
-  @override
-  HttpClient createHttpClient(SecurityContext? context) {
-    final client = super.createHttpClient(context);
-    client.connectionFactory = (uri, proxyHost, proxyPort) {
-      if (uri.host.endsWith('.trycloudflare.com')) {
-        Future<Socket> socket = Socket.connect('104.16.230.132', uri.port)
-            .then((raw) => SecureSocket.secure(raw, host: uri.host, context: context))
-            .then<Socket>((secure) => secure);
-        return Future.value(ConnectionTask.fromSocket(socket, () {}));
-      }
-      return uri.scheme == 'https'
-          ? SecureSocket.startConnect(uri.host, uri.port, context: context)
-          : Socket.startConnect(uri.host, uri.port);
-    };
-    return client;
-  }
 }
 
 class AppConfig {
@@ -142,8 +130,14 @@ class BookqApi {
     return text;
   }
 
+  Future<HttpClientRequest> _open(Future<HttpClientRequest> req) async {
+    final request = await req;
+    accessHeaders?.forEach((k, v) => request.headers.set(k, v));
+    return request;
+  }
+
   Future<List<TreeNode>> tree() async {
-    final request = await client.getUrl(_uri('/api/v1/tree'));
+    final request = await _open(client.getUrl(_uri('/api/v1/tree')));
     final decoded = jsonDecode(await _body(request)) as Map<String, dynamic>;
     return (decoded['nodes'] as List<dynamic>)
         .map((e) => TreeNode.fromJson(e as Map<String, dynamic>))
@@ -151,13 +145,13 @@ class BookqApi {
   }
 
   Future<List<String>> images(String folder) async {
-    final request = await client.getUrl(_uri('/api/v1/images', {'folder': folder}));
+    final request = await _open(client.getUrl(_uri('/api/v1/images', {'folder': folder})));
     final decoded = jsonDecode(await _body(request)) as Map<String, dynamic>;
     return (decoded['images'] as List<dynamic>).cast<String>();
   }
 
   Future<void> putPosition(String folder, int page, int total) async {
-    final request = await client.putUrl(_uri('/api/v1/reading-positions', {'folder': folder}));
+    final request = await _open(client.putUrl(_uri('/api/v1/reading-positions', {'folder': folder})));
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode({
       'page': page,
@@ -317,7 +311,7 @@ class _BrowsePageState extends State<BrowsePage> {
                         Expanded(
                           child: thumb == null
                               ? const ColoredBox(color: Colors.black26)
-                              : Image.network(thumb, fit: BoxFit.cover),
+                              : Image.network(thumb, fit: BoxFit.cover, headers: accessHeaders),
                         ),
                         Padding(
                           padding: const EdgeInsets.all(8),
@@ -411,7 +405,7 @@ class _ReaderPageState extends State<ReaderPage> {
         final page = _pages[pageIndex];
         final url = widget.api.imageUrl(page.folder, page.name);
         if (_prefetched.add(url)) {
-          unawaited(precacheImage(NetworkImage(url), context));
+          unawaited(precacheImage(NetworkImage(url, headers: accessHeaders), context));
         }
       }
     }
@@ -486,6 +480,7 @@ class _ReaderPageState extends State<ReaderPage> {
                                       widget.api.imageUrl(_pages[pageIndex].folder, _pages[pageIndex].name),
                                       fit: BoxFit.contain,
                                       filterQuality: FilterQuality.medium,
+                                      headers: accessHeaders,
                                     ),
                                   ),
                                 ),

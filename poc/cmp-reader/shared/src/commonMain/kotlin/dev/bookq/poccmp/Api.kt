@@ -1,6 +1,7 @@
 package dev.bookq.poccmp
 
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.DefaultRequest
 import io.ktor.client.request.get
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
@@ -10,7 +11,7 @@ import io.ktor.http.contentType
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-const val DEFAULT_SERVER_URL = "https://dev-01.javanese-goblin.ts.net"
+const val DEFAULT_SERVER_URL = "https://bookq-dev.mats.dpdns.org"
 
 @Serializable
 data class TreeNode(
@@ -56,8 +57,23 @@ fun encodeSegment(segment: String): String {
 
 fun encodePath(path: String): String = path.split('/').joinToString("/", transform = ::encodeSegment)
 
-class BookqApi(val baseUrl: String) {
-    private val client = HttpClient()
+// Cloudflare Access service token config for the dev tunnel (#728).
+// Empty means no Access headers are sent — the app then only works where
+// Access is not enforced. Values arrive at runtime (Android intent extras /
+// iOS host app config) so the secret is never committed.
+class BookqApi(
+    val baseUrl: String,
+    val cfAccessClientId: String = "",
+    val cfAccessClientSecret: String = "",
+) {
+    val client = HttpClient {
+        install(DefaultRequest) {
+            if (cfAccessClientId.isNotEmpty() && cfAccessClientSecret.isNotEmpty()) {
+                headers.append("CF-Access-Client-Id", cfAccessClientId)
+                headers.append("CF-Access-Client-Secret", cfAccessClientSecret)
+            }
+        }
+    }
     private val root = baseUrl.trimEnd('/')
 
     suspend fun tree(): List<TreeNode> {
