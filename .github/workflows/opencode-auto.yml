@@ -158,7 +158,7 @@ jobs:
 
       - name: Run opencode (official action)
         id: agent
-        uses: anomalyco/opencode/github@5b84793faccfc258d866080ae3d9bdc3586c6ae9
+        uses: anomalyco/opencode/github@d98c6c183c72d0f9aa66108721b2a27c04936df2
         env:
           OPENCODE_API_KEY: ${{ env.OPENCODE_API_KEY }}
         with:
@@ -281,7 +281,7 @@ jobs:
 
       - name: Run opencode (official action)
         id: agent
-        uses: anomalyco/opencode/github@5b84793faccfc258d866080ae3d9bdc3586c6ae9
+        uses: anomalyco/opencode/github@d98c6c183c72d0f9aa66108721b2a27c04936df2
         env:
           OPENCODE_API_KEY: ${{ env.OPENCODE_API_KEY }}
         with:
