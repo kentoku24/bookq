@@ -11,10 +11,10 @@
 
 | 領域 | 置き場 | クライアントの役割 |
 |---|---|---|
-| ドメイン規則 (作品/章/ページ順/見開き/表紙/visibility/offline 集約) | **viewer-rs** (ADR 0002) | 解決済みモデルを描画する。再解釈しない |
+| canonical content (作品/章/ページ参照/表紙/visibility-aware tree) | **viewer-rs** (ADR 0002) | 解決済みモデルを描画する。再解釈しない。単独読書の見開き grouping は T01/#518 の No-Go により server に移さない |
 | wire shape / API model | **OpenAPI + codegen** | generated type / contract に従う |
 | byte 一致が必要な reader-sync protocol | **protocol golden 1 本** | rust/js/swift/kotlin の全ポートが同じ cases を読む |
-| mobile client-resident の純粋規則 | **scoped KMP** (対象を限定) | iOS/Android で共有。OS API 依存は native 側に残す |
+| mobile client-resident の純粋規則 (tap/turn policy、solo 見開き grouping の device-independent 部分など) | **scoped KMP** (対象を限定) | iOS/Android で共有。OS API・viewport・cache inventory は native 側に残す |
 | 認証情報・Keychain/Keystore・camera・external display・background download | **native** | OS 流儀で実装。状態遷移だけ共通化を検討 |
 | UI の見た目・OS 固有操作 | **native / web 個別** | プラットフォーム適合を優先 |
 | ユーザーに見える操作挙動 | **product-behavior spec** | 個別実装だが同じ仕様表に準拠 |
@@ -67,19 +67,20 @@ R4/R6 は server migration と独立に進められる。R5 は R0 の仕様決�
 
 ## Phase R1: server domain 基盤 (work-model T02/T04/T05)
 
-**目的**: drift 型ギャップの最大の根治経路である server-resolved work model を完成させる。#518/#519 は完了済み。残りは #520 (spec), #521 (domain::work + GET /api/v1/work), #522 (domain::library + resolved tree/visibility) を中心に進める。
+**目的**: drift 型ギャップの最大の根治経路である server-resolved work model を完成させる。#518/#519 は完了済み。残りは #520 (spec), #521 (domain::work + GET /api/v1/work), #522 (domain::library + resolved tree/visibility) を中心に進める。T01/#518 は **No-Go (solo/pair は別モデル)** で確定したため、Work schema に `spreadTables` を含めず、solo-spreads / chapter-padding vectors は client conformance として維持する。
 
 ### 作業と依存
 
 | task | 内容 | 依存 | 主な exit gate |
 |---|---|---|---|
-| #520 T02 | OpenAPI に `GET /api/v1/work` を追加 | #519 済 | api-breaking/codegen-drift/schemathesis 緑 |
-| #521 T04 | `domain::work` 新設、REST/WS が同一 manifest core を使う | #520 | WS MANIFEST と REST digest/chapters 一致、reader-sync golden 無変更 |
+| #520 T02 | OpenAPI に `GET /api/v1/work` を追加 | #519 済 + #518 No-Go 反映 | api-breaking/codegen-drift/schemathesis 緑。`spreadTables` を含めない。HTTP ETag は reader-sync digest ではなく完全な REST representation から計算する。応答サイズ上限/最大作品 fixture を定義する |
+| #521 T04 | `domain::work` 新設、REST/WS が同一 content core を使う | #520 | WS MANIFEST と REST の digest/chapters が一致、reader-sync golden 無変更。reader-sync content digest と HTTP representation validator を混同しない |
 | #522 T05 | `domain::library` 新設、tree 解決済みフィールド + visibility | #519 | fail-closed、既存 tree 既定互換、Rust tests 緑 |
 
 ### 注意
 
 - server 変更は加算的に行い、旧 iOS/旧 PWA shell を壊さない
+- native は user-configured server URL を持つため、「server を先に deploy する」だけでは new client + old server を防げない。#520/#521 で capability/version 検出、minimum-server error、supported skew matrix、release gate を定義する
 - Work 取得で 1 RTT 増える trade-off は R2 の performance gate で判断する。ここで憶測最適化しない
 
 ### Rollback
@@ -93,23 +94,24 @@ R4/R6 は server migration と独立に進められる。R5 は R0 の仕様決�
 ### 順序
 
 1. **#523 T06 (web)** を最初に行う。web は viewer-rs と同時配信されるため server/client rev skew がなく、shallow tree・offline IDB・performance の影響を最も直接に測れる
-2. **#524 T07 (iOS)** と **#525 T08 (Android)** は #521 後に並行可。両者とも旧ロジック fallback を持たない
+2. **#524 T07 (iOS)** と **#525 T08 (Android)** は #521 後に並行可。server API への silent fallback は持たない。offline store migration のための legacy reconstruction は互換機構として明示的に残す
 
 ### 共通 gate
 
 - 章構成・見開き・章境界が既存 UI と一致
-- offline 済み作品は保存した Work JSON から開ける
-- vectors の `languages` から削除した言語を外し、`test_vectors_declaration.py` 緑
-- 「タップ → 1 ページ目表示」が非悪化 (各 issue の perf gate)
-- server が古い場合に黙って旧経路へ戻らない (web は同 rev、native は明示エラー)
+- offline 済み作品は保存した Work JSON から開ける。ただし既存の leaf-based offline store には Work JSON がないため、versioned migration/backfill と offline-upgrade 時の挙動を先に定義する。移行完了までは legacy reconstruction を残す
+- guest grant 経由の Work/画像は IndexedDB/Cache Storage/native offline store に永続化しない。guest revocation 後に再利用できないことをテストする
+- server 化された vector だけ `languages` から client 言語を外し、`test_vectors_declaration.py` 緑。solo-spreads / chapter-padding は #518 No-Go のため残す
+- 「タップ → 1 ページ目表示」が非悪化。T06 前に metric、cold/warm、比較条件、許容閾値/統計ルールを定義し、deterministic CI budget と実機 timing を区別する
+- server が古い場合に黙って旧経路へ戻らない (web は同 rev、native は capability/error UX と supported skew matrix に従う)
 
 ### Rollback
 
-- 各 PR を revert。server endpoint は加算的なので残してよい。旧ロジックは git history から復元する
+- source PR を revert しても installed native app は戻らない。server rollback window 中は `/api/v1/work` を互換維持するか、minimum-server policy に従って明示的に fail するかを release runbook で決める。旧ロジックは git history から復元する
 
 ## Phase R3: 解決済みツリー / visibility 消費 (T09-T11)
 
-**目的**: path 合成・lookup・cover 解決・visibility 読み取り述語を client から削除する。
+**目的**: path 合成・lookup・cover 解決・visibility 読み取り述語を client から削除する。開始前に、openapi.v1.yaml の「hidden roots はサーバ側で除外するセキュリティ契約」と reader-sync-protocol.md の「hidden roots はアクセス制御ではない」という既存矛盾を解消する。本 roadmap では hidden roots を認証/authorization ではなく UI filtering とみなすかどうかを owner decision として固定し、tree/Work/image/thumb/view の全経路で同じ意味にする。
 
 ### 順序
 
@@ -117,7 +119,8 @@ R4/R6 は server migration と独立に進められる。R5 は R0 の仕様決�
 
 ### 共通 gate
 
-- fail-closed がサーバで成立する。visibility state を読めない時に未フィルタ tree を返さない
+- fail-closed がサーバで成立する。visibility state を読めない時に未フィルタ tree を返さない。ただし fail-closed は filtering correctness の話であり、authorization boundary を意味しない
+- 通常 browse は `visibility=apply`、show-all/unhide UI は `annotate` または同等の opt-in を使う経路を定義し、hide → show all → unhide を guest/offline を含めてテストする
 - hidden roots が guest 画面に出ない既存 invariant を regression test で維持
 - path を opaque として扱い、client 側で合成・分解・再エンコードしない
 - `path-lookup` / `encode-path` の client 言語を vectors から外す
@@ -144,12 +147,12 @@ R4/R6 は server migration と独立に進められる。R5 は R0 の仕様決�
 
 1. `api/reader-sync-cases.json` に必要な関数別ケースを統合する
 2. swift/kotlin/js に同ファイルを読む harness を作る。実装の本番入口を呼び、テスト内再実装は増やさない
-3. 宣言検査を `test_vectors_declaration.py` と同じ方式で追加する
+3. 宣言検査を `test_vectors_declaration.py` と同じ方式で追加する。ただし現行の文字列参照チェックはコメントや dead code でも通るため補助扱いとし、exit にはしない
 4. iOS 側の AsyncAPI/frame 照合不足は Android の `PairSpecTest` 相当として扱い、過剰な新 infra は作らない
 
 ### Exit / rollback
 
-- exit: 4 port が同じ commit の同じ golden を読み、宣言検査が緑
+- exit: 4 port が同じ commit の同じ golden を読み、**全ケースを本番入口で実行**して skip/件数抜けがないことを assert する。宣言検査は補助として緑
 - rollback: harness PR を revert。golden ファイルの加算自体は残してよい
 
 ## Phase R5: product-behavior convergence
@@ -171,7 +174,7 @@ Track U は現行 Android baseline の positive-overrun が高いことを示し
 
 ### Exit / rollback
 
-- exit: product-behavior spec の各項目が 3 クライアントの test/検証手順で確認できる
+- exit: 「一致させる」項目ごとに共通 scenario ID と normative semantic outcome があり、3 クライアントの本番経路 test/検証がその ID/outcome に対応付けられている。client ごとの独立した期待値の寄せ集めは合格にしない
 - rollback: 見た目・入力挙動の変更は feature flag または PR revert。spec 自体は残る
 
 ## Phase R6: capability parity
@@ -185,9 +188,10 @@ Track U は現行 Android baseline の positive-overrun が高いことを示し
    - web または Android peer との data channel roundtrip
    - signaling upgrade/downgrade と fallback
    - app lifecycle (background/foreground) 時の close/resume 挙動
+   - peer remove/replace 後に旧 DataChannel からの queued frame を注入し、relayEpoch/authorization fence で reject されること
    - dependency/binary size/build コスト
 3. spike 成功時: `PairStore.swift` に webrtc-dc upgrade と UI_SYNC を実装し、protocol golden と pairing UI テストを拡張する
-4. spike 失敗時: コスト原因を 定量化し、ADR 0005 の Flutter re-evaluation trigger に入力する
+4. spike 失敗時: コスト原因を定量化し、ADR 0005 の Flutter re-evaluation trigger に入力する
 
 ### 6.2 その他 capability の仕分け
 
@@ -220,8 +224,8 @@ R2/R3 完了後に、残存重複を LOC・変更頻度・drift 履歴で棚卸�
 ### 7.2 候補順位
 
 1. **pair-sync client state machine** — 最大の残存重複候補。ただし #529 で vectors 維持 / Rust reducer / KMP を比較して決める。本 roadmap は KMP ありきで #529 を潰さない。pair-sync を候補にする場合は、pure logic の Track L では検証していない coroutine/Flow ↔ Swift async boundary を小さい spike で先に確かめる
-2. **reader interaction policy** — tap zone、chapter policy、turn target 計算など。UI/OS 非依存部分だけ。見開き・章構成など server 化対象は含めない
-3. **offline planning rules** — 保存対象の決定、容量 preflight、集約状態の意味論。ファイル I/O や WorkManager/URLSession は native に残す
+2. **reader interaction / solo spread policy** — tap zone、chapter policy、turn target 計算、solo 見開き grouping の device-independent 部分。viewport/page mode 依存の入力境界を明示し、章構成など server 化対象は含めない
+3. **offline planning rules** — server-resolved downloadable content に基づく保存対象決定と容量 preflight。cache inventory、download lifecycle、progress aggregation は device-local なので KMP に入れない。ファイル I/O や WorkManager/URLSession は native に残す
 4. **auth utilities** — PKCE/JWT claims は小さいが security-critical。最初の対象にはせず、crypto expect/actual の検証が揃ってから判断する
 
 ### 7.3 導入手順
@@ -269,25 +273,29 @@ R1-R7 の完了後、または ADR 0005 の trigger 発生時に、成功指標�
 
 | 指標 | baseline (`d4eb2030`) | 目標 / 測り方 |
 |---|---|---|
-| `api/vectors/*.json` のうち `languages` が `["rust"]` 以外のもの | **5/6** (`work-chapters`, `solo-spreads`, `chapter-padding`, `path-lookup`, `encode-path`)。`positions-cases` は rust のみ | T06-T11 完了後 0-1。vector を消す時は client 実装削除と同じ PR で `languages` を更新 |
+| `api/vectors/*.json` のうち `languages` が `["rust"]` 以外のもの | **5/6** (`work-chapters`, `solo-spreads`, `chapter-padding`, `path-lookup`, `encode-path`)。`positions-cases` は rust のみ | server 化できる `work-chapters` / `path-lookup` / `encode-path` だけを rust 側へ収束させる。#518 No-Go により `solo-spreads` / `chapter-padding` は意図的に multi-language conformance として残す。vector を消す時は実装削除と同じ PR で `languages` を更新し、件数実行 assert を維持する |
 | protocol golden の port 網羅 | rust は統合済み、swift は別形式、kotlin は定数、js はなし | 1 つの `api/reader-sync-cases.json` を rust/js/swift/kotlin が読む |
 | pair-sync client 関連 LOC | 粗い合計 **10,384 行** (web pair UI/controller/sync 6,445 / iOS Sync 1,796 / Android core sync 2,143。UI 層を含むため T12 で再計測) | #529 で正確に再計測し、vectors / Rust reducer / KMP のコスト比較に使う |
 | product-behavior の未決差異 | ページ送り視覚・章跨ぎ・double-tap zoom など | R0 で全項目が「一致 / platform-local / 意図的差異」に分類される |
 | capability gap | iOS webrtc-dc/UI_SYNC 未実装、iOS background DL 未実装。iOS QR scan は実装済み | webrtc-dc は spike→実装または明示的な Flutter 再評価。他は実装/意図的差異のどちらかに確定 |
 | 仕様変更あたり修正箇所数 | ドメイン規則は最大 4 runtime | server 解決後は Rust 1 runtime + 必要な描画調整。client-resident は scoped KMP で最大 2 runtime (KMP + web) を目指す |
-| Android frame overrun | baseline tap 88.75% / swipe 91.14% (PoC harness, shipping app) | native optimization の効果を同 harness で継続計測。目標値は behavior/性能 issue で設定し、ここでは捏造しない |
+| Android frame overrun | baseline tap 88.75% / swipe 91.14% (PoC harness, shipping app) | native optimization は workload/device/metric/許容閾値/decision owner を持つ bounded experiment とし、効果を同 harness で継続計測。目標値は behavior/性能 issue で設定し、ここでは捏造しない |
 
 ## リスク登録
 
 | リスク | 影響 | 緩和 |
 |---|---|---|
-| Work 取得の 1 RTT が作品オープンを遅くする | web の主要操作が悪化 | T06 の perf gate、1 ページ目並列取得、viewport prefetch、ETag/304 |
+| Work 取得の 1 RTT が作品オープンを遅くする | web の主要操作が悪化 | T06 前に閾値付き perf gate を定義。1 ページ目並列取得、viewport prefetch、full-representation ETag/304。大きい作品では応答サイズ/メモリ上限も測る |
+| Work response validator が digest と混同される | 変更済み Work を 304 と誤認し stale metadata を使う | REST ETag は完全な representation から計算し、reader-sync content digest は protocol identity として分離する |
+| 既存 offline store の migration 漏れ | upgrade 直後、特に offline 環境で既存 download を開けない | versioned migration/backfill、offline-upgrade fixture、移行完了まで legacy reconstruction 維持 |
+| new native client + old server | user-configured server で opening が壊れる | capability/version 検出、supported skew matrix、minimum-server error、release gate、rollback window で endpoint 維持 |
 | server-first が進みすぎて KMP 対象がほぼ消える | scoped KMP が空転 | これは成功シナリオ。#529 の残存計測で正直に判断し、KMP を無理に使わない |
 | product-behavior spec が owner 決定待ちで止まる | R5 が遅延 | R0 を最初に行い、未決項目は server/capability 作業と並行させる |
 | iOS WebRTC が zero-dependency 方針と衝突 | capability gap が残る | data channel-only spike で依存・サイズ・運用コストを定量。必要なら方針例外か Flutter trigger を owner が決める |
 | 現行 Android の高 overrun が native 維持で残る | 低性能端末の体験が悪い | shipping app 内の profiling/optimization を別 track で行い、framework 判断と混ぜない |
 | protocol golden harness がテスト内再実装を増やす | 見かけだけの conformance | ADR 0003 の「本番の入口を呼ぶ」規律を適用。新規の切り出し/逆算を認めない |
 | parity 文書の陳腐化 (iOS QR scan の例) | 誤った投資判断 | matrix/roadmap 更新 PR では pinned ref と code evidence を必須にし、能力有無は呼び出し経路まで確認する |
+| hidden roots の意味が contract 間で矛盾する | filtering を authorization と誤解、または direct media/Work で挙動が分岐 | R3 着手前に owner decision で semantics を一本化し、tree/Work/image/thumb/view 全経路の契約と tests を同じ意味に揃える |
 
 ## ロールバック原則
 

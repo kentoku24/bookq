@@ -25,7 +25,7 @@ bookq は web (vanilla JS、ビルドステップなし)、iOS (Swift/SwiftUI)�
 
 `android/core` の reader 関連閉包 (7 ファイル 1,110 行) を Kotlin Multiplatform の commonMain に載せたところ、修正は 2 行のみで、JVM と Kotlin/Native の両方でコンパイルできた。同一 conformance vectors が両ランタイムで全件合格し、Swift からの呼び出しも typed API / JSON facade の両方で 4/4 PASS だった (PR #726)。
 
-重要なのは、この PoC が「KMP の機構が使える」ことと「`android/core` の純粋規則は比較的クリーン」ことを示した点である。一方で Track L の題材 (章構成・見開き) は、ADR 0002 がサーバへ移す対象そのものでもある。したがって Track L は **KMP を却下する根拠ではないが、ReaderWork をそのまま KMP 化する根拠でもない**。
+重要なのは、この PoC が「KMP の機構が使える」ことと「`android/core` の純粋規則は比較的クリーン」ことを示した点である。一方で Track L の題材のうち章構成は ADR 0002 がサーバへ移す対象だが、見開きについては T01/#518 が **単独読書とペア読書は別モデル** という結果を出し、Work manifest に `spreadTables` を含めないことが確定している。したがって Track L は **KMP を却下する根拠ではないが、ReaderWork をそのまま KMP 化する根拠でもない**。
 
 ### Track U: UI 共有 PoC の結果
 
@@ -51,6 +51,10 @@ CP08-J1 (Android 15 / Unisoc T620 / Mali / 90Hz) で、現行 Android を baseli
 
 iPhone (Ken's 17 / iOS 27.2.1) では Flutter・CMP とも release build + install + launch + グリッド表示まで確認した。ただしこれは起動 smoke であり、長時間読書や memory pressure の検証ではない。
 
+### T01/#518 の確定結果: 見開きは server 解決しない
+
+`spreadTables` を Work に含める条件だった T01/#518 は完了済みで、solo-spreads 10 件中 3 件、chapter-padding 9 件中 2 件が `build_spread_plan` と不一致だった。分類の結果、単独読書の正規は solo 側の `rebuildSpreads` 系、ペア読書の正規は `build_spread_plan` であり、**両者は別モデル**と確定した。したがって本 ADR では、server が解決するのは作品/章/ページ参照などの canonical content までとし、viewport/page mode に依存する単独読書の見開き grouping は client-resident な product/presentation behavior として扱う。`solo-spreads` / `chapter-padding` vectors は rust-only にせず、クライアント横断 conformance として維持する。
+
 ### 入力 evidence の修正
 
 本 ADR の作成中に origin/main を再検証し、PR #724 の capability 分類に 1 箇所誤りがあることを確認した。**iOS の QR スキャンは実装済み**である (`ios/Bookq/Sync/QRScannerSheet.swift`、`PairSheet.swift` から呼び出し、VisionKit `DataScannerViewController` を使用)。したがって Flutter が構造的に解消できる残りの大きな capability ギャップは、主として **iOS の webrtc-dc / UI_SYNC** であり、QR スキャンではない。この修正は Flutter の capability 優位性を弱める。
@@ -63,18 +67,18 @@ iPhone (Ken's 17 / iOS 27.2.1) では Flutter・CMP とも release build + insta
 
 1. **web は vanilla JS を維持する。** Flutter web / CMP web / PWA-shell への置換は行わない。Playwright の振る舞いテスト資産、Service Worker オフライン契約、ビルドステップなしの運用を保全する。web は引き続き 3 クライアントの参照実装の一つであり、server 契約と product-behavior spec に準拠する。
 
-2. **ドメイン規則の統一は ADR 0002 のサーバ解決を第一優先とする。** T04/T05 の server 側に続き、保留していた **T06-T08 (Work manifest 消費) と T09-T11 (解決済みツリー/visibility 消費) を解除して進める**。これは iOS/Android だけでなく web を含む 3 クライアント全部の drift を減らす唯一の経路であり、KMP だけでは届かない。
+2. **canonical content の統一は ADR 0002 のサーバ解決を第一優先とする。** ただし T01/#518 で別モデルと確定した単独読書の見開き grouping は server に移さない。T04/T05 の server 側に続き、保留していた **T06-T08 (Work manifest 消費) と T09-T11 (解決済みツリー/visibility 消費) を解除して進める**。これは iOS/Android だけでなく web を含む 3 クライアント全部の drift を減らす唯一の経路であり、KMP だけでは届かない。
 
 3. **iOS UI は SwiftUI、Android UI は Jetpack Compose を維持する。** CMP UI 共有と Flutter 全面移行は既定経路から外す。見た目と OS 固有操作はプラットフォーム適合を優先し、単一 UI 実装による強制一致は行わない。
 
-4. **KMP は scoped adoption として採用する。** ただしこれは `android/core` の一括 KMP 化ではない。ADR 0002 でサーバに移る規則を KMP に移してはならず、server-first を適用した後に残る **client-resident で、OS API に依存せず、iOS/Android 間で同一であるべき規則**にだけ適用する。候補は reader interaction policy、offline planning、pair-sync client state machine などだが、個別対象は移行ロードマップのゲートで確定する。pair-sync 状態機械の扱いは既存の判断点 #529 で、vectors / Rust reducer / KMP を比較して決める。
+4. **KMP は scoped adoption として採用する。** ただしこれは `android/core` の一括 KMP 化ではない。ADR 0002 でサーバに移る規則を KMP に移してはならず、server-first を適用した後に残る **client-resident で、OS API に依存せず、iOS/Android 間で同一であるべき規則**にだけ適用する。候補は reader interaction policy、単独読書の見開き grouping の device-independent 部分、offline planning、pair-sync client state machine などだが、個別対象は移行ロードマップのゲートで確定する。pair-sync 状態機械の扱いは既存の判断点 #529 で、vectors / Rust reducer / KMP を比較して決める。
 
 
 KMP の scoped adoption は「恒久 shared-core を必ず作る」という意味ではない。Kotlin/Native toolchain、CI、framework size の固定コストに見合う対象が server-first 適用後に残る場合にだけ production 化し、残らなければ KMP コードを main に入れないことが正しい結果である。pair-sync 状態機械は最大候補だが、coroutine/Flow のような async stateful 境界は Track L の pure logic PoC では検証していないため、#529 で選ぶ前に小さい async interop spike を必要とする。
 
 5. **capability ギャップはフレームワーク移行ではなく、個別の native 投資で埋める。** 最大の残存ギャップは iOS の webrtc-dc / UI_SYNC である。これを理由に全 UI を書き換える前に、iOS WebRTC data channel の timeboxed spike と、その後の UI_SYNC 実装を行う。iOS QR スキャンは既に実装済みであり、追加投資は不要 (または既存実装の品質改善のみ)。background download などの機能は、プラットフォーム制約とユーザー価値を個別に判断する。
 
-6. **「挙動は同一、見た目はプラットフォーム適合」を product-behavior spec として明示する。** ADR 0003 は platform-local をクロスランタイム契約にしないと決めたが、タップゾーン、章跨ぎ、ページ送りの空間モデルなどは、単なる端末調整ではなくユーザーに見える製品挙動になり得る。本 ADR は ADR 0003 を補正し、**wire/protocol ではないが製品として一致させる挙動**を `product-behavior` という別分類で扱うことにする。byte-match golden の対象にはせず、共通の仕様表と各クライアントのテストで固定する。意図的差異 (ページ送り視覚、章跨ぎ、double-tap zoom) の個別の値はプロダクトオーナーが spec 作成時に決める。
+6. **「挙動は同一、見た目はプラットフォーム適合」を product-behavior spec として明示する。** ADR 0003 は platform-local をクロスランタイム契約にしないと決めたが、タップゾーン、章跨ぎ、ページ送りの空間モデルなどは、単なる端末調整ではなくユーザーに見える製品挙動になり得る。本 ADR は ADR 0003 を補正し、**wire/protocol ではないが製品として一致させる挙動**を `product-behavior` という別分類で扱うことにする。byte-match golden の対象にはせず、**規則の置き場 (server/protocol/KMP/native) と、観測挙動を一致させるかの分類を分けた共通シナリオ表**で固定する。「一致させる」と分類した項目は、入力/操作/観測結果を持つ同じ normative scenario を各クライアントの本番経路テストが実行しなければならない。クライアントごとに別々の期待値を書くだけでは convergence とみなさない。意図的差異 (ページ送り視覚、章跨ぎ、double-tap zoom) の個別の値はプロダクトオーナーが spec 作成時に決める。
 
 7. **Flutter は棄却ではなく fallback として保持する。** Track U の frame 結果は良好であり、将来「native 2 本の UI を本当に 1 本にする価値が、資産放棄と移行コストを上回る」と判断された場合の最有力候補とする。ただし現時点では、(a) web が残るため完全統一にならない、(b) 既存の iOS/Android 資産と platform integration を失う、(c) memory headroom と full-feature vertical slice が未検証、(d) 最大 capability ギャップを個別実装で埋めるほうが安い見込み、の 4 点から既定経路にしない。
 
@@ -126,12 +130,13 @@ KMP の scoped adoption は「恒久 shared-core を必ず作る」という意�
 - web のフレームワーク置換、PWA-shell 化、ビルドステップ導入
 - `android/core` の一括 KMP 化
 - ADR 0002 のサーバ移行対象となる ReaderWork 系規則の KMP 化
+- T01/#518 で No-Go となった `spreadTables` の Work manifest への同梱、および solo/pair 見開きモデルの強制統合
 - CMP iOS memory pressure の追加検証 (本決定では投資しない。upstream 解消後の再評価時には必須)
 
 ## #723 完了条件への回答
 
 1. **「3 クライアントの共通化対象と個別実装対象が整理されている」** — PR #724 §5 を基に、本 ADR で次の境界に確定する。ドメイン規則は server、ワイヤ byte 一致は protocol、mobile client-resident の純粋規則は scoped KMP、認証情報・Keychain/Keystore・OS API・UI/lifecycle は native 残留、見た目は platform-local、ユーザーに見える操作挙動は product-behavior spec。
-2. **「共通仕様・テストケースの管理方針が決まっている」** — OpenAPI は wire shape の正本、ADR 0002 で server 側に寄った規則は Rust 単体テストに収束、protocol 規則は 1 つの golden を全ポートが読む、product-behavior は共通仕様表 + 各クライアントのテストで固定する。新しい契約インフラは増やさない。
+2. **「共通仕様・テストケースの管理方針が決まっている」** — OpenAPI は wire shape の正本、ADR 0002 で server 側に寄った規則は Rust 単体テストに収束、protocol 規則は 1 つの golden を全ポートが読む、product-behavior は共通の normative scenario と semantic outcome を定め、各クライアントの本番経路テストがそれを実行する。byte-match golden や新しい契約インフラは増やさないが、独立したクライアントテストの寄せ集めを conformance とみなさない。
 3. **「Reader を題材にした PoC の結果から、KMP 採用可否と次の段階が判断できる」** — KMP は技術的に採用可能である。ただし ReaderWork のドメイン解決部分は server に移すため production KMP 化せず、KMP は server subtraction 後の client-resident 規則に限定して採用する。次の段階は T04-T11 の server-first migration、product-behavior spec、iOS WebRTC spike、#529 での pair-sync 状態機械判断である。
 
 ## Re-evaluation triggers
