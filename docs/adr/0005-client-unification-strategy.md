@@ -58,7 +58,7 @@ React / React Native は Track U の実機 PoC 対象ではなかったが、Flu
 - **React for web のみ**では iOS/Android の重複は減らない。既存 web は vanilla JS・ビルドステップなし・Service Worker オフライン契約を持ち、React 化は大規模書換と build pipeline 追加になる。統一効果より先に web 単体の移行コストだけが発生する。
 - **React Native for iOS/Android**は native 2 プラットフォームの UI を 1 実装に寄せられる mature な選択肢で、`react-native-webrtc` は iOS/Android の data channel をカバーする。しかし web は別実装のままで、既存 SwiftUI/Compose 資産、外部ディスプレイ、offline、認証、macrobenchmark/baseline profile を捨てる。server-first migration で canonical content の重複が縮小する前提では、追加の big-bang UI migration を正当化しにくい。
 - **React Native for Web / Expo**は multi-platform に見えるが、公式 compatibility table でも `Image` の HTTP headers 欠如、momentum scroll events 欠如、platform API の mock/未実装が残る。bookq のリーダーは画像取得・スクロール/ページング・offline cache が中心なので、最低公分母 UI ではなく platform 差し込みが多くなる。Service Worker offline と native filesystem offline は別物であり、単一 offline 実装にはならない。
-- React Native はプラットフォーム標準 component に近い利点がある一方、bookq の reader はカスタム pager/画像表示が中心で、その利点が小さい。Flutter には少なくとも CP08-J1 と iPhone smoke の bookq 固有データがあるが、React Native には現時点で同等データがない。したがって Flutter を fallback として保持し、React Native を新たな第一 fallback にしない。
+- React Native はプラットフォーム標準 component に近い利点がある一方、bookq の reader はカスタム pager/画像表示が中心で、その利点が小さい。Flutter には少なくとも CP08-J1 と iPhone smoke の bookq 固有データがあるが、React Native には現時点で同等データがない。したがって実機 PoC を今すぐ追加する根拠はないが、Flutter を第一 fallback とし RN を下位に置く根拠もない。Flutter と React Native は unranked fallback candidates とし、再評価時は同じ full-feature vertical slice gate を適用する。
 
 参考: React Native for Web compatibility (`https://necolas.github.io/react-native-web/docs/react-native-compatibility/`)、react-native-webrtc supported features / repository (`https://github.com/react-native-webrtc/react-native-webrtc`)。
 
@@ -81,7 +81,7 @@ React / React Native は Track U の実機 PoC 対象ではなかったが、Flu
 1. **web は vanilla JS を維持する。** Flutter web / CMP web / PWA-shell への置換は行わない。Playwright の振る舞いテスト資産、Service Worker オフライン契約、ビルドステップなしの運用を保全する。web は引き続き 3 クライアントの参照実装の一つであり、server 契約と semantic behavior spec に準拠する。
 
 2. **canonical content の統一は ADR 0002 のサーバ解決を第一優先とする。** ただし T01/#518 で別モデルと確定した単独読書の見開き grouping は server に移さない。Work/tree を実装する前に、expert review で見つかった次の契約修正を ADR 0002 と OpenAPI/design docs に反映する:
-   - reader-sync content digest、HTTP representation validator、offline snapshot identity を分ける。`ETag = digest` という ADR 0002 の初期記述は修正する
+   - canonical core (chapters/pageRefs)、pair manifest projection (core+offset+spreadTable+reader-sync digest)、REST representation projection (core+URLs+HTTP validator)、offline snapshot identity を分ける。REST Work digest を pair MANIFEST digest と一致させる gate は成立しないため廃止し、`ETag = digest` という ADR 0002 の初期記述は修正する
    - HTTP validator は完全な REST representation を対象にし、generation / visibility revision / schema version を含む
    - Work/tree が返す media URL は path-absolute same-origin の canonical URL とし、client は path を再エンコードしない。absolute URL、protocol-relative URL、userinfo、dot-segment traversal は拒否する
    - offline snapshot は `schemaVersion`、representation validator、取得時刻を持つ versioned envelope とし、unsupported envelope の扱いを定義する
@@ -98,7 +98,7 @@ React / React Native は Track U の実機 PoC 対象ではなかったが、Flu
 
 7. **挙動一致は semantic outcome に限定し、見た目・入力閾値は platform-local に残す。** ADR 0003 が拒否した「4 実装を契約で縛る中間層」を復活させない。`product-behavior` は規則の置き場ではなく、「観測結果の一致が製品上必要か」という obligation attribute として扱う。対象はページが進んだか、章を跨いだか、位置が保存されたかのような data-visible outcome に限定し、アニメーション、flick 閾値、タップ領域の寸法、見た目は原則 platform-local とする。owner が一致を選んだ semantic outcome だけを共通 scenario ID と normative outcome を持つ machine-readable cases にし、各クライアントの本番経路テストが実行する。byte-match golden や screenshot 一致は要求しない。
 
-8. **Flutter は棄却ではなく fallback として保持する。** ただし再評価 trigger は PoC harness の overrun 値ではなく、shipping app で再現・profiling されたユーザー可視 jank、capability 実装コスト、または product priority の明示的変更にする。再評価時は offline/pairing/image cache/auth/background lifecycle を含む full-feature vertical slice と memory/長時間読書計測を必須とする。
+8. **Flutter と React Native は棄却ではなく unranked fallback candidates として保持する。** ただし再評価 trigger は PoC harness の overrun 値ではなく、shipping app で再現・profiling されたユーザー可視 jank、capability 実装コスト、または product priority の明示的変更にする。再評価時は offline/pairing/image cache/auth/background lifecycle を含む full-feature vertical slice と memory/長時間読書計測を必須とする。
 
 9. **CMP UI 共有は却下する。** 非対称 PoC の frame 数値を直接根拠にはしない。却下理由は、Skiko/iOS の画像メモリと prefetch リスクが未検証なこと、`reverseLayout`/RTL のような framework/platform 知識コストが実際に発生したこと、KMP logic 共有の成功が CMP UI の成功を意味しないことである。Skiko の問題が upstream で解消し、必要なら再度垂直 slice で検証されない限り UI 共有候補としては使わない。
 
@@ -123,7 +123,7 @@ React / React Native は Track U の実機 PoC 対象ではなかったが、Flu
 | D | **Rust 共有ライブラリ (FFI/wasm)** | **却下** | PR #725 のデスク評価通り。server 解決で共有対象が縮小し、web のビルドステップなし運用・FFI ツールチェーン・UniFFI 生成物管理の固定コストに見合わない。protocol 限定の再評価は #529 に委ねる |
 | E | **PWA-shell** | **却下** | 既存ネイティブ実装を捨てて同等 capability を bridge で再獲得する純粋な後退。外部ディスプレイ・background download・認証で薄い殻にならない |
 | F | **React for web** | **却下** | web だけを大規模書換し build pipeline を追加しても iOS/Android の重複は減らない。vanilla JS + no-build + SW offline 契約を失うだけで、#723 の主目的に効かない |
-| G | **React Native for iOS/Android** | **現時点では却下。Flutter より上位の fallback にしない** | iOS/Android を寄せられるが web は残り、既存 SwiftUI/Compose・offline・外部ディスプレイ・認証・計測資産を放棄する。WebRTC plugin はあるが、UI_SYNC parity は server-ws で埋められるため framework 移行理由にならない。bookq 固有の実測もない |
+| G | **React Native for iOS/Android** | **既定経路では却下。Flutter と同順位の fallback candidate** | iOS/Android を寄せられるが web は残り、既存 SwiftUI/Compose・offline・外部ディスプレイ・認証・計測資産を放棄する。WebRTC plugin はあるが、UI_SYNC parity は server-ws で埋められるため framework 移行理由にならない。bookq 固有の実測もない |
 | H | **React Native for Web / Expo による 3 平台統一** | **却下** | compatibility layer では画像 HTTP header、scroll event、platform API に欠落/mock があり、bookq の中心機能で platform 差し込みが多くなる。web SW offline と native offline は統合されず、完全単一実装にならない |
 | I | **現状維持 + conformance 強化のみ** | **単独では却下、構成要素は採用** | drift を検知できても修正箇所数とリードタイムは減らない。capability ギャップも残る。ただし protocol golden 強化と bounded semantic behavior cases は本 ADR の一部として採用する |
 
@@ -172,7 +172,7 @@ React / React Native は Track U の実機 PoC 対象ではなかったが、Flu
 
 ## Re-evaluation triggers
 
-次のいずれかが起きた場合、本 ADR の UI/KMP 方針を再評価する。再評価時は CMP ではなく Flutter を第一候補とし、offline/pairing/image cache を含む full-feature vertical slice と memory/長時間読書計測を必須とする。React Native は bookq 固有の実測がなく、Flutter が trigger を満たさない、または owner が JS/TS 単一言語化を明示的に優先する場合に限り比較対象へ追加する。
+次のいずれかが起きた場合、本 ADR の UI/KMP 方針を再評価する。再評価時は CMP ではなく Flutter と React Native を同じ条件で比較し、offline/pairing/image cache/auth/external display を含む full-feature vertical slice と memory/長時間読書計測を必須とする。どちらも採用しないことを成功結果にしてよい。
 
 1. shipping app で再現・profiling されたユーザー可視 jank が native optimization の bounded experiment で解消できない
 2. server-ws UI_SYNC 実装後も、測定された latency/品質上の必要から WebRTC が必要になり、その native 実装コストが明確に過大だと判明した

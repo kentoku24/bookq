@@ -39,7 +39,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 
 重要な順序制約:
 
-- hidden roots semantics は R0 で決まるまで #521/#522/R2/R3 を開始しない
+- hidden roots semantics は R0 で決まるまで #521/#522/R2/R3 を開始しない。これは greenfield choice ではなく、tree default/search/image/view/pair/offline/guest/member/admin が既に分裂した deployed contract の migration として扱い、route × actor matrix と mixed-version behavior を必須にする
 - Work schema は first-paint / size / offline identity / capability floor を決めてから freeze する
 - solo-spreads / chapter-padding vectors は server 化しないため削除しない
 - vector から client language を外すのは、legacy reconstruction を含む実装を削除する同じ PR でのみ行う
@@ -72,7 +72,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 5. **semantic behavior spec** を作る。対象は data-visible outcome に限定する:
    - ページが進む/戻る、章を跨ぐ/跨がない、位置が保存/復元される、work が開ける等
    - アニメーション、flick 閾値、タップ領域寸法、見た目は原則 platform-local
-   - owner が一致を選んだ項目は `api/product-behavior-cases.json` (仮) のような 1 ファイルに scenario ID/input/action/normative semantic outcome を持たせる
+   - owner が一致を選んだ項目は `api/product-behavior-cases.json` (仮) のような 1 ファイルに scenario ID/input/action/normative semantic outcome/client production entry point/runner/CI command を持たせる。抽象 action のみを harness が解釈する形にせず、実際の gesture/navigation path を通す
 6. parity matrix を修正し、iOS QR scan を実装済みに直す。matrix v2 の未検証項目を pinned ref で再検証する
 7. baseline metric を記録する。vector 言語数、pair state machine LOC、未決 behavior 差異数、capability gap 数、offline store 形式を残す
 
@@ -96,7 +96,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 | task | 内容 | 依存 | 主な exit gate |
 |---|---|---|---|
 | #520 T02 | OpenAPI に `GET /api/v1/work` を追加 | #519 済 + R0 contract decisions | api-breaking/codegen-drift/schemathesis 緑。以下の Work contract gate を全て満たす |
-| #521 T04 | `domain::work` 新設、REST/WS が同一 content core を使う | #520 | WS MANIFEST と REST の digest/chapters が一致、reader-sync golden 無変更 |
+| #521 T04 | `domain::work` 新設、REST/WS が同一 content core を使う | #520 | WS MANIFEST と REST が同じ canonical core (chapters/pageRefs) を使い、pair manifest digest は pair projection 内で不変、REST validator は REST representation 内で一貫。digest 一致は要求しない。reader-sync golden 無変更 |
 | #522 T05 | `domain::library` 新設、tree 解決済みフィールド + visibility | #519 + hidden roots decision | R0 matrix と同じ semantics。fail-closed の observable meaning が tests で固定される |
 
 ### Work contract gate (#520/#521)
@@ -141,7 +141,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 - canonical URL を fetch/cache/auth に使う前に same-origin rule を client 側でも検証する。iOS の `imageData(url:)` のように Bearer を unconditional に付ける経路は修正し、cross-origin redirect では auth を落とす
 - web SW について、cache-name/version bump、旧 shell + 新 server、新 shell + cached old Work/tree、hide/unhide 後の cache invalidation を fixture/test で検証する。per-work cache bucket を canonical URL から乱暴に推測しない
 - 「タップ → 1 ページ目表示」が非悪化。T06 前に metric、cold/warm、比較条件、許容閾値/統計ルールを定義し、deterministic CI budget と実機 timing を区別する。full Work 待ちで first paint が serial化しないことを確認する
-- server が古い場合に黙って旧経路へ戻らない (web は同 rev、native は capability/error UX と support window に従う)
+- server が古い場合に黙って旧経路へ戻らない (web は同 rev、native は capability/error UX と support window に従う。ただし fail-closed で即時 brick せず、owner が定めた移行 window 中は legacy reconstruction + 明示 warning で degrade し、window 後に fail-closed へ移行する)
 - server 化された vector の client language は legacy reconstruction を含む実装削除と同じ PR で外す。solo-spreads / chapter-padding は #518 No-Go のため残す
 
 ### Rollback
@@ -228,7 +228,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 
 protocol 上、UI_SYNC は server-originated frame として server-ws で relay され、webrtc-dc は不要である。iOS は現在 inbound `UI_SYNC` を落とすため、まず server-ws 経由の send/receive を実装する。
 
-- inbound/outbound frame parse/validation を protocol どおり実装する
+- inbound/outbound frame parse/validation を protocol どおり実装し、 browseGeneration tagging capability、outbound tag、consumer fence、stale-tagged/untagged post-commit frame の golden injection test を実装する。Android 実装をそのままコピーせず web の fence/seed/unlock semantics と照合する
 - member/guest の relay 規則、browse generation、rate limit、shared browse open/close を既存 golden/contract tests に沿って確認する
 - web/Android との相互接続を dev 環境で検証する
 - WebRTC がなくても機能 parity が成立することを示す
@@ -310,7 +310,7 @@ R1-R7 の完了後、または ADR 0005 の trigger 発生時に、成功指標�
 - cold/warm startup と binary size の distribution 形式を揃えた比較
 - shipping app と同じ実運用機能での profiling
 
-再評価で Flutter を選ばない限り、CMP を再度候補にしない。CMP の再評価は Skiko の画像メモリ/prefetch 問題が upstream で解消した場合に限る。React Native は現時点で PoC 対象にしない。Flutter が trigger を満たさない場合、または owner が JS/TS 単一言語化を明示的に優先する場合だけ、同じ full-feature vertical slice 条件で比較対象に追加する。
+再評価で Flutter/React Native を選ばない限り、CMP を再度候補にしない。CMP の再評価は Skiko の画像メモリ/prefetch 問題が upstream で解消した場合に限る。Flutter と React Native は unranked candidates とし、同じ full-feature vertical slice 条件で比較する。
 
 ## 依存関係まとめ
 
