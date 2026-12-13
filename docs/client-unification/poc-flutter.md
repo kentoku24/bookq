@@ -7,7 +7,7 @@
 
 ## TL;DR
 
-**Flutter は CP08-J1 の黒箱計測で最も良い frame 結果を出した**。tap/swipe とも CPU frame time p99 は 5.4〜5.5ms、positive-overrun 率は tap 0.0% / swipe 0.12% で、少なくともこの最小リーダー負荷では Mali + Impeller リスクは表面化しなかった。一方で total PSS は 142.1MB と 3 実装中最大で、APK は 15.8MB。iPhone 実機 build/smoke は Xcode provisioning と端末接続のブロッカーで未完了であり、採用判断前に残課題として潰す必要がある。
+**Flutter は CP08-J1 の黒箱計測で最も良い frame 結果を出した**。tap/swipe とも CPU frame time p99 は 5.4〜5.5ms、positive-overrun 率は tap 0.0% / swipe 0.12% で、少なくともこの最小リーダー負荷では Mali + Impeller リスクは表面化しなかった。一方で total PSS は 142.1MB と 3 実装中最大で、APK は 15.8MB。iPhone 実機 build/smoke は完了し、`bookq-dev.mats.dpdns.org` から Cloudflare Access service token 経由でグリッド表示を確認した。
 
 ## 1. PoC 実装範囲
 
@@ -61,10 +61,15 @@ frame 指標は Macrobenchmark/Perfetto の `frameDurationCpuMs` と `frameOverr
 
 ## 5. iPhone build/smoke
 
-未完了。`dev.bookq.pocflutter` に対する iOS App Development provisioning profile が存在せず、`-allowProvisioningUpdates` でも作成されなかった。Xcode には Personal Team `H3643W6HXA` が見えるが、xcodebuild は引き続き `No Accounts` / `No profiles` を返し、物理 iPhone `Ken's 17` も Xcode から `unavailable` だった。実機を cable 接続または同一 LAN + Developer Mode で Xcode に認識させ、Xcode Settings → Accounts の account を再確認した上で再実行が必要。
+**完了** (2026-12-12)。`Ken's 17` (iOS 27.2.1) で release build → install → launch → グリッド表示まで確認した。コンテンツは `https://bookq-dev.mats.dpdns.org` から Cloudflare Access の service token header (`CF-Access-Client-Id/Secret`、dart-define 経由) 付きで取得されており、Access 越しの画像到達を含めて動作する。踏んだ罠と対処:
+
+- debug build は iOS 14+ で Flutter tooling/Xcode 以外からの起動がブロックされる interstitial が出る。実機 smoke には **release (or profile) build が必須**。
+- Personal Team 証明書は端末側で 設定 → 一般 → VPNとデバイス管理 からの**手動「信頼」が初回必須**。
+- install/launch 中に端末が lock されていると devicectl が `RequestDenied (Locked)` で失敗する。操作中は端末を unlock 維持する。
+- free developer profile は同時 install 3 アプリ上限。検証後の Flutter PoC は枠確保のため端末から削除済み (再 install はいつでも可能)。
 
 ## 6. ADR 0004 への入力
 
 - Flutter は **Android frame 性能では合格**。少なくとも K1 の CP08-J1 実測 kill criterion はクリアした。
-- 共有 UI に進む場合の主要懸念は performance ではなく、(a) iOS 実機確認の未完了、(b) WebRTC data channel 等 capability plugin の運用、(c) web を置換しない前提での 2 プラットフォーム間共有範囲、(d) メモリ余裕。
+- 共有 UI に進む場合の主要懸念は performance ではなく、(a) WebRTC data channel 等 capability plugin の運用、(b) web を置換しない前提での 2 プラットフォーム間共有範囲、(c) メモリ余裕。iOS 実機 smoke はクリア済み。
 - 次に必要な検証は、最小 PoC ではなく画像 cache/offline/pairing を含む vertical slice の memory/長時間読書計測。

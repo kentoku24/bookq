@@ -7,7 +7,7 @@
 
 ## TL;DR
 
-CMP は `HorizontalPager(reverseLayout = true)` で **programmatic page turn が視覚的にアニメーションせず、Macrobenchmark に renderthread slice が出ない**実装上の罠を踏んだ。shipping Android と同じく `CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl)` + 通常方向 pager に変えると tap/swipe 双方を計測可能になった。修正後の frame 性能は Flutter より悪く、positive-overrun 率は tap 78.7% / swipe 76.1%。memory と APK size は最も小さいが、iPhone build/smoke は provisioning/端末接続で未完了。CMP UI 共有は「不可能」ではないが、少なくとも Android pager 性能と iOS 画像メモリの両方に追加工学が必要な候補という結果になった。
+CMP は `HorizontalPager(reverseLayout = true)` で **programmatic page turn が視覚的にアニメーションせず、Macrobenchmark に renderthread slice が出ない**実装上の罠を踏んだ。shipping Android と同じく `CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl)` + 通常方向 pager に変えると tap/swipe 双方を計測可能になった。修正後の frame 性能は Flutter より悪く、positive-overrun 率は tap 78.7% / swipe 76.1%。memory と APK size は最も小さい。iPhone build/smoke は完了しグリッド表示を確認したが、画像長時間読書の memory pressure は未検証のまま残る。CMP UI 共有は「不可能」ではないが、少なくとも Android pager 性能と iOS 画像メモリの両方に追加工学が必要な候補という結果になった。
 
 ## 1. PoC 実装範囲
 
@@ -39,15 +39,19 @@ shipping Android の実装に合わせ、`LocalLayoutDirection provides LayoutDi
 ## 4. 解釈
 
 - RTL 修正後でも CMP の frame overrun は Flutter より明確に悪い。baseline に近い分布だが、baseline は shipping の複雑な実装なので「CMP が native Android 並」とは言えない。
-- CMP の memory と APK は小さい。ただし Android のみの結果であり、Track U で問題だった **CMP iOS/Skiko の画像 decode・cache・memory pressure 連携**を検証できていない。pre-screening の主要懸念は解消していない。
+- CMP の memory と APK は小さい。ただし Android のみの結果であり、Track U で問題だった **CMP iOS/Skiko の画像 decode・cache・memory pressure 連携**は iOS smoke (起動+グリッド表示) だけでは検証できていない。pre-screening の主要懸念は解消していない。
 - `reverseLayout` の問題は回避可能だが、framework 固有の pager 挙動を shipping implementation に合わせて回避する必要があった。UI 共有で platform 差を吸収するはずの層で、platform 側の知識を必要とした点は運用コストの証拠である。
 
 ## 5. iPhone build/smoke
 
-未完了。`dev.bookq.poccmp` の iOS App Development provisioning profile がなく、`-allowProvisioningUpdates` でも作成されなかった。Xcode には Personal Team `H3643W6HXA` が見えるが xcodebuild は `No Accounts` / `No profiles` を返し、物理 iPhone `Ken's 17` は `unavailable` だった。Kotlin/Native compile の通過と iOS shell の起動 smoke は未確認のまま残る。
+**完了** (2026-12-12)。`Ken's 17` (iOS 27.2.1) で release build → install → launch → グリッド表示まで確認した。コンテンツは `https://bookq-dev.mats.dpdns.org` から Cloudflare Access の service token (Info.plist 注入、`Main_ios.kt` 経由) 付きで取得されている。踏んだ罠と対処:
+
+- Personal Team の新規 bundle ID の provisioning profile は **Xcode の Apple account session が生きている必要**があり、GUI で sign-in 直後の `xcodebuild -allowProvisioningUpdates` で初めて作成された。Xcode 27 は Mac lock 中の署名処理で session を喪失し得るため、sign-in 後は lock せず即 build すること。
+- free developer profile は**同時 install 3 アプリ上限** (`dev.bookq.reader` / `dev.bookq.reader.dev` / PoC で競合)。Flutter PoC を削除して枠を空けて install した。
+- install/launch 中の端末 lock は devicectl を `RequestDenied (Locked)` で失敗させる。
 
 ## 6. ADR 0004 への入力
 
 - Track L の KMP logic 共有が実用ラインであることと、Track U の CMP UI 共有は分けて評価すべき。**logic 共有の成功は UI 共有の性能・運用性を意味しない**。
 - CMP UI 共有は Android で動くが、Flutter に frame 性能で明確に劣り、iOS 画像メモリの最大リスクを未検証のまま残す。現時点で CMP 全面 UI 移行を選ぶ根拠は弱い。
-- 次に必要な検証は iOS 実機 build/smoke、画像長時間読書での memory pressure、外部ディスプレイ/webrtc-dc の expect/actual 工数。
+- 次に必要な検証は画像長時間読書での memory pressure (iOS smoke は起動確認のみ)、外部ディスプレイ/webrtc-dc の expect/actual 工数。
