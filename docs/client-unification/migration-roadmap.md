@@ -73,7 +73,7 @@ R4/R6 は server migration と独立に進められる。R5 は R0 の仕様決�
 
 | task | 内容 | 依存 | 主な exit gate |
 |---|---|---|---|
-| #520 T02 | OpenAPI に `GET /api/v1/work` を追加 | #519 済 + #518 No-Go 反映 | api-breaking/codegen-drift/schemathesis 緑。`spreadTables` を含めない。HTTP ETag は reader-sync digest ではなく完全な REST representation から計算する。応答サイズ上限/最大作品 fixture を定義する |
+| #520 T02 | OpenAPI に `GET /api/v1/work` を追加 | #519 済 + #518 No-Go 反映 | api-breaking/codegen-drift/schemathesis 緑。`spreadTables` を含めない。各 page は server 解決済みの canonical `url` / `thumbUrl` を持ち、client は path を再エンコードして media URL を作らない。HTTP ETag は reader-sync digest ではなく完全な REST representation から計算する。応答サイズ上限/最大作品 fixture を定義する |
 | #521 T04 | `domain::work` 新設、REST/WS が同一 content core を使う | #520 | WS MANIFEST と REST の digest/chapters が一致、reader-sync golden 無変更。reader-sync content digest と HTTP representation validator を混同しない |
 | #522 T05 | `domain::library` 新設、tree 解決済みフィールド + visibility | #519 | fail-closed、既存 tree 既定互換、Rust tests 緑 |
 
@@ -122,7 +122,7 @@ R4/R6 は server migration と独立に進められる。R5 は R0 の仕様決�
 - fail-closed がサーバで成立する。visibility state を読めない時に未フィルタ tree を返さない。ただし fail-closed は filtering correctness の話であり、authorization boundary を意味しない
 - 通常 browse は `visibility=apply`、show-all/unhide UI は `annotate` または同等の opt-in を使う経路を定義し、hide → show all → unhide を guest/offline を含めてテストする
 - hidden roots が guest 画面に出ない既存 invariant を regression test で維持
-- path を opaque として扱い、client 側で合成・分解・再エンコードしない
+- path を opaque として扱い、client 側で合成・分解・再エンコードしない。media request は Work/tree が返す canonical URL を使い、offline cache key もその URL 文字列を正規化せずに使う
 - `path-lookup` / `encode-path` の client 言語を vectors から外す
 
 ### Rollback
@@ -238,7 +238,7 @@ R2/R3 完了後に、残存重複を LOC・変更頻度・drift 履歴で棚卸�
 
 ### Exit / rollback
 
-- exit: 共有対象が iOS/Android で 1 実装になり、web を除く mobile 間 drift が減ったことが tests/vectors で示せる
+- exit: 共有対象が iOS/Android で 1 実装になり、web を除く mobile 間 drift が減ったことが tests/vectors で示せる。または、棚卸しの結果ゲートを満たす対象がないことを記録し、**KMP を導入しないことを成功結果として R7 を完了**する
 - rollback: framework 参照を外し、保持していた native 実装へ戻す。KMP module を残置しても runtime 影響はない
 
 ## Phase R8: 再評価と Flutter fallback
