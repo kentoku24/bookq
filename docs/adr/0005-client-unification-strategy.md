@@ -51,6 +51,17 @@ CP08-J1 (Android 15 / Unisoc T620 / Mali / 90Hz) で、現行 Android を baseli
 
 iPhone (Ken's 17 / iOS 27.2.1) では Flutter・CMP とも release build + install + launch + グリッド表示まで確認した。ただしこれは起動 smoke であり、長時間読書や memory pressure の検証ではない。
 
+### React / React Native の追加スクリーニング
+
+React / React Native は Track U の実機 PoC 対象ではなかったが、Flutter/CMP と同じ「UI を別 framework に移す」候補としてデスク評価した。結論は、現時点で実機 PoC に進める情報価値が低いというものである。
+
+- **React for web のみ**では iOS/Android の重複は減らない。既存 web は vanilla JS・ビルドステップなし・Service Worker オフライン契約を持ち、React 化は大規模書換と build pipeline 追加になる。統一効果より先に web 単体の移行コストだけが発生する。
+- **React Native for iOS/Android**は native 2 プラットフォームの UI を 1 実装に寄せられる mature な選択肢で、`react-native-webrtc` は iOS/Android の data channel をカバーする。しかし web は別実装のままで、既存 SwiftUI/Compose 資産、外部ディスプレイ、offline、認証、macrobenchmark/baseline profile を捨てる。server-first migration で canonical content の重複が縮小する前提では、追加の big-bang UI migration を正当化しにくい。
+- **React Native for Web / Expo**は multi-platform に見えるが、公式 compatibility table でも `Image` の HTTP headers 欠如、momentum scroll events 欠如、platform API の mock/未実装が残る。bookq のリーダーは画像取得・スクロール/ページング・offline cache が中心なので、最低公分母 UI ではなく platform 差し込みが多くなる。Service Worker offline と native filesystem offline は別物であり、単一 offline 実装にはならない。
+- React Native はプラットフォーム標準 component に近い利点がある一方、bookq の reader はカスタム pager/画像表示が中心で、その利点が小さい。Flutter には少なくとも CP08-J1 と iPhone smoke の bookq 固有データがあるが、React Native には現時点で同等データがない。したがって Flutter を fallback として保持し、React Native を新たな第一 fallback にしない。
+
+参考: React Native for Web compatibility (`https://necolas.github.io/react-native-web/docs/react-native-compatibility/`)、react-native-webrtc supported features / repository (`https://github.com/react-native-webrtc/react-native-webrtc`)。
+
 ### T01/#518 の確定結果: 見開きは server 解決しない
 
 `spreadTables` を Work に含める条件だった T01/#518 は完了済みで、solo-spreads 10 件中 3 件、chapter-padding 9 件中 2 件が `build_spread_plan` と不一致だった。分類の結果、単独読書の正規は solo 側の `rebuildSpreads` 系、ペア読書の正規は `build_spread_plan` であり、**両者は別モデル**と確定した。したがって server が解決するのは作品/章/ページ参照などの canonical content までとし、viewport/page mode に依存する単独読書の見開き grouping は client-resident behavior として扱う。`solo-spreads` / `chapter-padding` vectors は rust-only にせず、クライアント横断 conformance として維持する。
@@ -111,7 +122,10 @@ iPhone (Ken's 17 / iOS 27.2.1) では Flutter・CMP とも release build + insta
 | C | **Flutter 全面統一** | **既定経路では却下、fallback として保持** | web を置換できず完全統一にならない。既存ネイティブ資産を失い、full-feature memory/vertical slice が未検証。UI_SYNC は server-ws で native 実装できるため、capability を理由に全面移行する必要はない |
 | D | **Rust 共有ライブラリ (FFI/wasm)** | **却下** | PR #725 のデスク評価通り。server 解決で共有対象が縮小し、web のビルドステップなし運用・FFI ツールチェーン・UniFFI 生成物管理の固定コストに見合わない。protocol 限定の再評価は #529 に委ねる |
 | E | **PWA-shell** | **却下** | 既存ネイティブ実装を捨てて同等 capability を bridge で再獲得する純粋な後退。外部ディスプレイ・background download・認証で薄い殻にならない |
-| F | **現状維持 + conformance 強化のみ** | **単独では却下、構成要素は採用** | drift を検知できても修正箇所数とリードタイムは減らない。capability ギャップも残る。ただし protocol golden 強化と bounded semantic behavior cases は本 ADR の一部として採用する |
+| F | **React for web** | **却下** | web だけを大規模書換し build pipeline を追加しても iOS/Android の重複は減らない。vanilla JS + no-build + SW offline 契約を失うだけで、#723 の主目的に効かない |
+| G | **React Native for iOS/Android** | **現時点では却下。Flutter より上位の fallback にしない** | iOS/Android を寄せられるが web は残り、既存 SwiftUI/Compose・offline・外部ディスプレイ・認証・計測資産を放棄する。WebRTC plugin はあるが、UI_SYNC parity は server-ws で埋められるため framework 移行理由にならない。bookq 固有の実測もない |
+| H | **React Native for Web / Expo による 3 平台統一** | **却下** | compatibility layer では画像 HTTP header、scroll event、platform API に欠落/mock があり、bookq の中心機能で platform 差し込みが多くなる。web SW offline と native offline は統合されず、完全単一実装にならない |
+| I | **現状維持 + conformance 強化のみ** | **単独では却下、構成要素は採用** | drift を検知できても修正箇所数とリードタイムは減らない。capability ギャップも残る。ただし protocol golden 強化と bounded semantic behavior cases は本 ADR の一部として採用する |
 
 ## Consequences
 
@@ -134,7 +148,7 @@ iPhone (Ken's 17 / iOS 27.2.1) では Flutter・CMP とも release build + insta
 
 ### Not Doing
 
-- Flutter/CMP への UI 全面移行
+- Flutter/CMP/React/React Native への UI 全面移行
 - web のフレームワーク置換、PWA-shell 化、ビルドステップ導入
 - `android/core` の一括 KMP 化
 - 現時点での production KMP 採用
@@ -158,7 +172,7 @@ iPhone (Ken's 17 / iOS 27.2.1) では Flutter・CMP とも release build + insta
 
 ## Re-evaluation triggers
 
-次のいずれかが起きた場合、本 ADR の UI/KMP 方針を再評価する。再評価時は CMP ではなく Flutter を第一候補とし、offline/pairing/image cache を含む full-feature vertical slice と memory/長時間読書計測を必須とする。
+次のいずれかが起きた場合、本 ADR の UI/KMP 方針を再評価する。再評価時は CMP ではなく Flutter を第一候補とし、offline/pairing/image cache を含む full-feature vertical slice と memory/長時間読書計測を必須とする。React Native は bookq 固有の実測がなく、Flutter が trigger を満たさない、または owner が JS/TS 単一言語化を明示的に優先する場合に限り比較対象へ追加する。
 
 1. shipping app で再現・profiling されたユーザー可視 jank が native optimization の bounded experiment で解消できない
 2. server-ws UI_SYNC 実装後も、測定された latency/品質上の必要から WebRTC が必要になり、その native 実装コストが明確に過大だと判明した

@@ -310,7 +310,7 @@ R1-R7 の完了後、または ADR 0005 の trigger 発生時に、成功指標�
 - cold/warm startup と binary size の distribution 形式を揃えた比較
 - shipping app と同じ実運用機能での profiling
 
-再評価で Flutter を選ばない限り、CMP を再度候補にしない。CMP の再評価は Skiko の画像メモリ/prefetch 問題が upstream で解消した場合に限る。
+再評価で Flutter を選ばない限り、CMP を再度候補にしない。CMP の再評価は Skiko の画像メモリ/prefetch 問題が upstream で解消した場合に限る。React Native は現時点で PoC 対象にしない。Flutter が trigger を満たさない場合、または owner が JS/TS 単一言語化を明示的に優先する場合だけ、同じ full-feature vertical slice 条件で比較対象に追加する。
 
 ## 依存関係まとめ
 
@@ -366,7 +366,7 @@ R1-R7 の完了後、または ADR 0005 の trigger 発生時に、成功指標�
 - client 側旧実装は、新経路が parity tests と実機/dev 検証を通るまで削除しない
 - legacy reconstruction は期限付きとし、無期限の二重経路にしない
 - capability 実装は additive にし、失敗時は server-ws/manual entry/foreground DL など既存経路へ戻す
-- Flutter fallback の再評価を行っても、full-feature vertical slice と memory 検証が完了するまでは本番移行を開始しない
+- Flutter/React Native fallback の再評価を行っても、full-feature vertical slice と memory 検証が完了するまでは本番移行を開始しない
 
 ## 最初の推奨順序 (優先度順、期限ではない)
 
