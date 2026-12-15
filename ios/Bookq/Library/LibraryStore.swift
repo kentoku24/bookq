@@ -82,8 +82,15 @@ final class LibraryStore: ObservableObject {
     /// Initial + incremental load. `force` bypasses the ETag/generation skip.
     func load(force: Bool = false) async {
         guard !loading else { return }
+        let perfToken = PerfMonitor.shared.begin(
+            "bookq.ux.libraryTreeLoad",
+            meta: ["force": String(force), "incremental": String(loadedOnce && !force)])
+        var perfOutcome = "error"
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            PerfMonitor.shared.end(perfToken, meta: ["outcome": perfOutcome])
+        }
         error = nil
         do {
             let result: TreeResult
@@ -100,8 +107,9 @@ final class LibraryStore: ObservableObject {
                 self.etag = etag
                 loadedOnce = true
                 treeChanged = true
+                perfOutcome = "loaded"
             case .notModified:
-                break
+                perfOutcome = "notModified"
             }
             republishTopLevel()
             Task { await visibility?.refresh() }
