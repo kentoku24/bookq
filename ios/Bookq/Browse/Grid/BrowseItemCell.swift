@@ -27,6 +27,7 @@ final class BrowseItemCell: UICollectionViewCell {
     private var offlineAction: (() -> Void)?
     private var visibilityAction: (() -> Void)?
     private var imageTask: Task<Void, Never>?
+    private var presentedCoverURL: URL?
     private var loadGeneration = 0
     private var modeConstraints: [NSLayoutConstraint] = []
     private var currentModel: BrowseCellModel?
@@ -51,6 +52,7 @@ final class BrowseItemCell: UICollectionViewCell {
         offlineAction = nil
         visibilityAction = nil
         coverImageView.image = nil
+        presentedCoverURL = nil
         failureBadgeView.isHidden = true
         progressView.progress = 0
         progressView.isHidden = true
@@ -355,12 +357,26 @@ final class BrowseItemCell: UICollectionViewCell {
         imageTask = nil
         loadGeneration += 1
         let generation = loadGeneration
-        coverImageView.image = nil
         failureBadgeView.isHidden = true
+
+        // Diffable reloads frequently change only progress/offline state.
+        // When the cover identity is unchanged, the pixels already on screen
+        // are the best placeholder: keep them while the pipeline revalidates
+        // or restores the same image from disk. Only a different/missing URL
+        // clears the view, avoiding one-frame placeholder flashes on
+        // back-scroll and state updates.
+        let preservedImage = model.coverURL != nil
+            && model.coverURL == presentedCoverURL
+            && coverImageView.image != nil
+        if !preservedImage {
+            coverImageView.image = nil
+            presentedCoverURL = nil
+        }
 
         guard let url = model.coverURL else { return }
         if let hit = RemoteImageLoader.shared.image(for: url, purpose: .cover) {
             coverImageView.image = hit
+            presentedCoverURL = url
             return
         }
         imageTask = Task { [weak self] in
@@ -368,8 +384,15 @@ final class BrowseItemCell: UICollectionViewCell {
             guard let self, !Task.isCancelled,
                   self.loadGeneration == generation,
                   self.currentModel?.coverURL == url else { return }
-            self.coverImageView.image = image
-            self.failureBadgeView.isHidden = image != nil
+            if let image {
+                self.coverImageView.image = image
+                self.presentedCoverURL = url
+                self.failureBadgeView.isHidden = true
+            } else if !preservedImage {
+                self.coverImageView.image = nil
+                self.presentedCoverURL = nil
+                self.failureBadgeView.isHidden = false
+            }
         }
     }
 
