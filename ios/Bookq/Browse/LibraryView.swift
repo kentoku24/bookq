@@ -379,16 +379,36 @@ struct LibraryView: View {
                     PerfMonitor.shared.cancel(perfToken, reason: "hiddenAfterRefresh")
                     return
                 }
-                PerfMonitor.shared.deferEnd(perfToken, key: "reader|\(path)")
-                model.openReader = BrowseRoute.reader(path)
+                acceptReaderOpen(path, perfToken: perfToken)
             }
         case .hidden:
             PerfMonitor.shared.cancel(perfToken, reason: "hidden")
             return
         case .allow:
-            PerfMonitor.shared.deferEnd(perfToken, key: "reader|\(path)")
-            model.openReader = BrowseRoute.reader(path)
+            acceptReaderOpen(path, perfToken: perfToken)
         }
+    }
+
+    private func acceptReaderOpen(_ path: String, perfToken: String?) {
+        PerfMonitor.shared.deferEnd(perfToken, key: "reader|\(path)")
+        preheatReaderOpen(path)
+        model.openReader = BrowseRoute.reader(path)
+    }
+
+    private func preheatReaderOpen(_ path: String) {
+        guard let api = model.api else { return }
+        var requests: [ImageRequest] = []
+        if let tree = model.library?.tree,
+           let node = BrowseModel.node(at: path, in: tree) {
+            requests = ReaderPreheater.openRequests(
+                api: api,
+                node: node,
+                folder: path,
+                savedPage: model.progress.entries[path]?.page ?? 0,
+                originalImages: model.config.originalImages)
+        }
+        ImagePipeline.shared.prefetch(
+            requests, namespace: ReaderPreheater.decodeNamespace, decode: true)
     }
 
     /// Paired-reader cover binding: opens on phase→reading once per

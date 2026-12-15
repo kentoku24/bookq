@@ -56,6 +56,9 @@ struct ReaderView: View {
     /// True while `pos` is chasing `posTarget` — hit-testing/drag-lock
     /// wait because the on-screen slide is still in flight.
     @State private var posAnimating = false
+    /// Last accepted movement direction in spread-index space. The adaptive
+    /// preheater keeps this corridor biased until a reverse turn replaces it.
+    @State private var prefetchDirection = 1
     /// Drives `pos` toward `posTarget` at a steady flip rate (see
     /// `animatePos`). `pos` stays the honest visual position — written
     /// per tick — so the pager simply renders whatever `pos` shows.
@@ -166,7 +169,7 @@ struct ReaderView: View {
         // jumps straight to that spread ("what you see is what you get");
         // otherwise edge 30% zones follow tapForward (default left =
         // forward), center toggles chrome. SpatialTap is single-tap;
-        // zoom pan/pinch live inside ZoomableScrollView.
+        // zoom pan/pinch live inside ZoomableImageView.
         .gesture(SpatialTapGesture().onEnded { ev in
             if let s = neighborSpreadAt(ev.location, work: work, size: size),
                let first = work.spreads[safe: s]?.first {
@@ -301,7 +304,7 @@ struct ReaderView: View {
             .environment(\.layoutDirection, .rightToLeft)
             .frame(width: fit.width, height: fit.height)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // Keeps the cell hittable while its ZoomableScrollView is
+            // Keeps the cell hittable while its ZoomableImageView is
             // suspended mid-turn — the pager's tap/drag gestures live on
             // the parent ZStack and need a hittable descendant.
             .contentShape(Rectangle())
@@ -321,23 +324,24 @@ struct ReaderView: View {
 
     private func pageView(work: ReaderWork, idx: Int, fast: Bool) -> some View {
         let url = imageURL(work: work, idx: idx, fast: fast)
-        return ZoomableScrollView(
-            onZoomChange: { z in
-                if z { zoomedPages.insert(idx) } else { zoomedPages.remove(idx) }
-            },
-            onPinchOut: { showOverview = true },
-            onPinchState: { active in pinchActive = active }
-        ) {
-            RemoteImageView(url: url, contentMode: .fit, retryable: true) { img in
+        return ZoomableImageView(
+            url: url,
+            fast: fast,
+            retryable: true,
+            onImageLoaded: { img in
                 let ar = img.size.width / max(img.size.height, 1)
                 if lastAR != ar { lastAR = ar }
                 if pageAR[idx] != ar { pageAR[idx] = ar }
                 PerfMonitor.shared.endDeferred(
                     key: "reader|\(path)",
                     meta: ["outcome": "firstImage", "page": String(idx)])
-            }
-            .background(Color.black)
-        }
+            },
+            onZoomChange: { z in
+                if z { zoomedPages.insert(idx) } else { zoomedPages.remove(idx) }
+            },
+            onPinchOut: { showOverview = true },
+            onPinchState: { active in pinchActive = active }
+        )
         // Scroll/zoom suspend only while the pager is mid-turn — taps
         // and the page-turn drag must stay live so rapid input keeps
         // counting (gating the whole PagerLayer killed the parent
@@ -346,6 +350,7 @@ struct ReaderView: View {
         // A destroyed cell (placeholder swap / window slide) must not
         // leave a stale zoom entry — its next mount starts at 1x.
         .onDisappear { zoomedPages.remove(idx) }
+        .id(idx)
     }
 
     // MARK: - Landscape 1-page neighbour previews (#496)
@@ -432,7 +437,8 @@ struct ReaderView: View {
         // URLs), fast tier mid-turn — same rule as the pager's tiers.
         RemoteImageView(url: imageURL(work: work, idx: preview.page,
                                       fast: !pagerSettled),
-                        contentMode: .fit)
+                        contentMode: .fit,
+                        purpose: pagerSettled ? .pageFull : .pageFast)
             .frame(width: preview.frame.width,
                    height: preview.frame.height)
             // Background BEFORE .position — afterwards it would fill the
@@ -903,6 +909,10 @@ struct ReaderView: View {
                 last = now
                 if pos == CGFloat(posTarget) {
                     posAnimating = false
+                    if let work {
+                        preheat(around: currentIdx, in: work,
+                                direction: prefetchDirection, settled: true)
+                    }
                     return
                 }
             }
@@ -931,9 +941,17 @@ struct ReaderView: View {
     /// Side effects of arriving at `idx` — runs at turn START so the
     /// counter/slider/external display move with the gesture (web parity).
     private func applyLanding(_ idx: Int, in work: ReaderWork) {
+        let previousSpread = work.spreadOf(currentIdx)
+        let landingSpread = work.spreadOf(idx)
+        if landingSpread != previousSpread {
+            prefetchDirection = landingSpread > previousSpread ? 1 : -1
+        }
         currentIdx = idx
         scheduleSave()
-        prefetch(around: idx, in: work)
+        let landingSettled = dragBase == nil && !posAnimating
+            && posTarget == landingSpread && pos == CGFloat(landingSpread)
+        preheat(around: idx, in: work,
+                direction: prefetchDirection, settled: landingSettled)
         publishExternal()
     }
 
@@ -1022,19 +1040,20 @@ struct ReaderView: View {
             }))
     }
 
-    private func prefetch(around idx: Int, in work: ReaderWork) {
-        // spread.js: ahead=8, behind=3 (ensureWindow). Routed as one
-        // generation-scoped corridor so a rapid turn replaces stale prefetch
-        // work instead of piling independent loader tasks onto the pipeline.
-        let lo = max(0, idx - 3)
-        let hi = min(work.images.count - 1, idx + 8)
-        let urls = (lo...hi).compactMap { i -> URL? in
-            guard !work.images[i].isSpacer else { return nil }
-            return model.api?.pageURL(folder: work.images[i].folder,
-                                      name: work.images[i].name,
-                                      original: model.config.originalImages)
-        }
-        RemoteImageLoader.shared.prefetch(urls, namespace: "reader", decode: true)
+    private func preheat(around idx: Int, in work: ReaderWork,
+                         direction: Int, settled: Bool) {
+        guard let api = model.api else { return }
+        let plan = ReaderPreheater.plan(
+            work: work,
+            centerSpread: work.spreadOf(idx),
+            direction: direction,
+            settled: settled,
+            originalImages: model.config.originalImages,
+            api: api)
+        ImagePipeline.shared.prefetch(
+            plan.decode, namespace: ReaderPreheater.decodeNamespace, decode: true)
+        ImagePipeline.shared.prefetch(
+            plan.warm, namespace: ReaderPreheater.warmNamespace, decode: false)
     }
 
     /// Rebuild spreads on mode/offset/orientation change (no re-pad).
@@ -1056,6 +1075,8 @@ struct ReaderView: View {
         dragBase = nil
         posAnimating = false
         chaseTask?.cancel()
+        preheat(around: currentIdx, in: w,
+                direction: prefetchDirection, settled: true)
         publishExternal()
     }
 
@@ -1149,7 +1170,8 @@ struct ReaderView: View {
             posTarget = s
             posAnimating = false
             chaseTask?.cancel()
-            prefetch(around: start, in: w)
+            preheat(around: start, in: w,
+                    direction: prefetchDirection, settled: true)
             publishExternal()
         } catch APIError.status(let s) where [404, 401, 403].contains(s) {
             error = "フォルダが見つかりません (HTTP \(s))"

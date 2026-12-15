@@ -71,10 +71,11 @@ struct PairedReaderView: View {
             if let ref = p.ref {
                 let url = model.api?.pageURL(folder: ref.folder, name: ref.name,
                                              original: model.config.originalImages)
-                ZoomableScrollView(onZoomChange: { z in zoomed = z }) {
-                    RemoteImageView(url: url, contentMode: .fit, retryable: true)
-                        .background(Color.black)
-                }
+                ZoomableImageView(
+                    url: url,
+                    fast: false,
+                    retryable: true,
+                    onZoomChange: { z in zoomed = z })
                 .id("\(ref.folder)|\(ref.name)")   // fresh zoom state per page
             } else {
                 Color(white: 0.12)
