@@ -297,6 +297,34 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
+    /// Multiple visible consumers can reopen the same expired memory entry
+    /// together. They share one conditional request; revalidation must not
+    /// fan out per cell/page.
+    func testConcurrentStaleMemoryHitsCoalesceRevalidation() async {
+        let firstData = pngData(width: 32, height: 32)
+        let stub = FetchStub { _, _ in .data(firstData, etag: "e1") }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, revalidateAfter: 0.02)
+        let req = request("a/1.png")
+        let initial = await pipeline.load(req)
+        XCTAssertNotNil(initial)
+
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        await stub.setHandler { _, validator in
+            XCTAssertEqual(validator, "e1")
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            return .notModified
+        }
+        async let first = pipeline.load(req)
+        async let second = pipeline.load(req)
+        let images = await (first, second)
+
+        XCTAssertNotNil(images.0)
+        XCTAssertNotNil(images.1)
+        let count = await stub.count
+        XCTAssertEqual(count, 2)
+    }
+
     /// A 304 proves the memory representation is still current. Validation
     /// time moves forward, so immediately reopening the same image does not
     /// turn into a conditional-request loop.
