@@ -168,7 +168,7 @@ final class BrowseItemCell: UICollectionViewCell {
             unavailableBadgeLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
 
             bookBadgeView.topAnchor.constraint(equalTo: coverImageView.topAnchor, constant: 4),
-            bookBadgeView.trailingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: -4),
+            bookBadgeView.leadingAnchor.constraint(equalTo: coverImageView.leadingAnchor, constant: 4),
             bookBadgeView.widthAnchor.constraint(equalToConstant: 22),
             bookBadgeView.heightAnchor.constraint(equalToConstant: 22),
 
@@ -233,7 +233,7 @@ final class BrowseItemCell: UICollectionViewCell {
 
         configureOfflineControl(model)
         configureVisibilityControl(model)
-        applyLayout(model.layoutMode, kind: model.kind)
+        applyLayout(model.layoutMode, kind: model.kind, showsVisibilityToggle: model.showsVisibilityToggle)
         loadCover(model)
     }
 
@@ -301,7 +301,7 @@ final class BrowseItemCell: UICollectionViewCell {
         visibilityButton.accessibilityIdentifier = "visToggle:\(model.path)"
     }
 
-    private func applyLayout(_ mode: AppConfig.LayoutMode, kind: BrowseCellModel.Kind) {
+    private func applyLayout(_ mode: AppConfig.LayoutMode, kind: BrowseCellModel.Kind, showsVisibilityToggle: Bool) {
         NSLayoutConstraint.deactivate(modeConstraints)
         modeConstraints = []
 
@@ -340,13 +340,15 @@ final class BrowseItemCell: UICollectionViewCell {
                 coverImageView.heightAnchor.constraint(equalToConstant: thumbHeight),
                 textStack.leadingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: 10),
                 textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-                textStack.trailingAnchor.constraint(equalTo: trailingIconView.leadingAnchor, constant: -8),
+                textStack.trailingAnchor.constraint(
+                    equalTo: (showsVisibilityToggle ? visibilityButton : trailingIconView).leadingAnchor,
+                    constant: -8),
                 trailingIconView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-                trailingIconView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+                trailingIconView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -44),
                 offlineButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
                 offlineButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4),
                 visibilityButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
-                visibilityButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -44),
+                visibilityButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -64),
             ]
         }
         NSLayoutConstraint.activate(modeConstraints)

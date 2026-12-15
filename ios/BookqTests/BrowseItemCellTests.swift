@@ -39,28 +39,98 @@ final class BrowseItemCellTests: XCTestCase {
         XCTAssertEqual(cover.image, firstImage)
     }
 
+    func testTileSelfBadgeDoesNotOverlapOfflineControl() {
+        let cell = BrowseItemCell(frame: CGRect(x: 0, y: 0, width: 120, height: 230))
+        let model = browseModel(
+            coverURL: nil,
+            kind: .selfTile,
+            layout: .tile,
+            showsOfflineButton: true)
+        cell.configure(model: model, onOpen: {}, onOffline: {}, onVisibility: {})
+        cell.layoutIfNeeded()
+
+        let book = try! XCTUnwrap(child(named: "bookBadgeView", in: cell, as: UIImageView.self))
+        let offline = try! XCTUnwrap(child(named: "offlineButton", in: cell, as: UIButton.self))
+        XCTAssertFalse(book.isHidden)
+        XCTAssertFalse(offline.isHidden)
+        XCTAssertFalse(
+            book.frame.intersects(offline.frame),
+            "book badge \(book.frame) must not overlap offline control \(offline.frame)")
+    }
+
+    func testListOfflineControlDoesNotOverlapTrailingIcon() {
+        let cell = BrowseItemCell(frame: CGRect(x: 0, y: 0, width: 300, height: 54))
+        let model = browseModel(
+            coverURL: nil,
+            kind: .folder,
+            layout: .list,
+            showsOfflineButton: true)
+        cell.configure(model: model, onOpen: {}, onOffline: {}, onVisibility: {})
+        cell.layoutIfNeeded()
+
+        let offline = try! XCTUnwrap(child(named: "offlineButton", in: cell, as: UIButton.self))
+        let trailing = try! XCTUnwrap(child(named: "trailingIconView", in: cell, as: UIImageView.self))
+        XCTAssertFalse(offline.isHidden)
+        XCTAssertFalse(trailing.isHidden)
+        XCTAssertFalse(
+            offline.frame.intersects(trailing.frame),
+            "offline control \(offline.frame) must not overlap trailing icon \(trailing.frame)")
+    }
+
+    func testListVisibilityControlDoesNotOverlapTrailingIcon() {
+        let cell = BrowseItemCell(frame: CGRect(x: 0, y: 0, width: 300, height: 54))
+        var model = browseModel(
+            coverURL: nil,
+            kind: .folder,
+            layout: .list,
+            showsOfflineButton: true)
+        model.showsVisibilityToggle = true
+        cell.configure(model: model, onOpen: {}, onOffline: {}, onVisibility: {})
+        cell.layoutIfNeeded()
+
+        let visibility = try! XCTUnwrap(child(named: "visibilityButton", in: cell, as: UIButton.self))
+        let trailing = try! XCTUnwrap(child(named: "trailingIconView", in: cell, as: UIImageView.self))
+        XCTAssertFalse(visibility.isHidden)
+        XCTAssertFalse(
+            visibility.frame.intersects(trailing.frame),
+            "visibility control \(visibility.frame) must not overlap trailing icon \(trailing.frame)")
+        let textStack = try! XCTUnwrap(child(named: "textStack", in: cell, as: UIStackView.self))
+        XCTAssertFalse(
+            textStack.frame.intersects(visibility.frame),
+            "text stack \(textStack.frame) must not run underneath visibility control \(visibility.frame)")
+    }
+
     private func coverImageView(in cell: BrowseItemCell) -> UIImageView? {
         cell.contentView.subviews
             .compactMap { $0 as? UIImageView }
             .first { $0.contentMode == .scaleAspectFill }
     }
 
-    private func browseModel(coverURL: URL) -> BrowseCellModel {
+    private func child<T>(named name: String, in cell: BrowseItemCell, as type: T.Type) -> T? {
+        Mirror(reflecting: cell).children.first { $0.label == name }?.value as? T
+    }
+
+    private func browseModel(
+        coverURL: URL?,
+        kind: BrowseCellModel.Kind = .folder,
+        layout: AppConfig.LayoutMode = .tile,
+        showsOfflineButton: Bool = false
+    ) -> BrowseCellModel {
         BrowseCellModel(
             id: "folder|Series",
             path: "Series",
-            kind: .folder,
+            kind: kind,
             title: "Series",
             subtitle: nil,
             coverURL: coverURL,
-            layoutRaw: AppConfig.LayoutMode.tile.rawValue,
+            layoutRaw: layout.rawValue,
             progress: 0,
             metadataText: nil,
             visibilityBadge: nil,
             visibilityHidden: false,
             showsVisibilityToggle: false,
             unavailable: false,
-            showsOfflineButton: false,
+            showsOfflineButton: showsOfflineButton,
             offlineStateRaw: OfflineStore.BtnState.idle.rawValue,
             offlineProgress: 0,
             offlineCached: 0,
