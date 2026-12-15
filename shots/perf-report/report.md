@@ -7,7 +7,7 @@
 | `readerOpen.duration_ms` | 5 | 27.3 | 36.5 | xctest-signpost |
 | `coverLoad.duration_ms` | 60 | 2.0 | 7.1 | in-app-jsonl |
 | `pageTurn.duration_ms` | 16 | 295.8 | 299.2 | in-app-jsonl |
-| `scroll.hitchTimeRatio` | 1 | 0.0 | 0.0 | in-app-jsonl |
+| `scroll.hitchTimeRatio` | 1 | 1.40% | 1.40% | in-app-jsonl |
 | `scroll.p90FrameMs` | 1 | 16.7 | 16.7 | in-app-jsonl |
 
 ## Baseline gate

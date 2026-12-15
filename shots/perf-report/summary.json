@@ -814,7 +814,7 @@
   "baselineComparison": [],
   "environment": {
     "branch": "ai/ios-reading-ux-rewrite",
-    "commit": "218f7de3cd9aefeb5fc5877025fb2d040c315b47",
+    "commit": "17f24df25fd839c403d354f9f707506211dd87a2",
     "hostOS": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
     "serverKind": "synthetic-test",
     "xcode": "Xcode 27.2"
