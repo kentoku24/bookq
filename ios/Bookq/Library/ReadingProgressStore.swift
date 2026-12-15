@@ -87,20 +87,24 @@ final class ReadingProgressStore: ObservableObject {
         // by the raw path; migrate those keys to byte-exact encoded keys.
         if let persisted = try? JSONDecoder().decode(PersistedEntries.self, from: data),
            persisted.version == 2 {
-            entries = canonicalEntries(persisted.entries)
+            entries = canonicalEntries(persisted.entries, keysAreEncoded: true)
         } else if let legacy = try? JSONDecoder().decode([String: Entry].self, from: data) {
-            entries = canonicalEntries(legacy)
+            entries = canonicalEntries(legacy, keysAreEncoded: false)
             save()
         } else {
             entries = [:]
         }
     }
 
-    private func canonicalEntries(_ input: [String: Entry]) -> [String: Entry] {
+    private func canonicalEntries(_ input: [String: Entry],
+                                  keysAreEncoded: Bool) -> [String: Entry] {
         var out: [String: Entry] = [:]
         for (key, entry) in input {
-            let path = ServerPathEncoding.path(forKey: key) ?? key
-            let canonical = ServerPathEncoding.key(for: path)
+            // v1 keys are raw server paths: encode them verbatim. Treating a
+            // literal "%20" in a folder name as a percent escape would move
+            // the position onto a different work. v2 keys are already ASCII
+            // identity keys and must not be decoded/re-encoded either.
+            let canonical = keysAreEncoded ? key : ServerPathEncoding.key(for: key)
             if let existing = out[canonical], existing.ts >= entry.ts { continue }
             out[canonical] = entry
         }

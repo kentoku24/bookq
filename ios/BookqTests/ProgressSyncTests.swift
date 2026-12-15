@@ -326,6 +326,28 @@ final class ProgressSyncTests: XCTestCase {
         XCTAssertEqual(store.entry(for: "A")?.page, 3)   // alice's, not bob's
     }
 
+
+
+    /// v1 keys are raw server paths, not percent-encoding instructions.
+    /// A literal `%20` in the folder name must remain the same bytes after
+    /// migration rather than collapsing into a space-containing work.
+    func testLegacyPercentLiteralPathMigratesByteExactly() throws {
+        let scopeKey = "bookq_progress_v1:h|percent@example.com"
+        let legacy: [String: ReadingProgressStore.Entry] = [
+            "A%20folder": .init(page: 6, total: 10, ts: 9, title: nil)]
+        UserDefaults.standard.set(try JSONEncoder().encode(legacy), forKey: scopeKey)
+
+        let store = ReadingProgressStore(
+            scopeProvider: { "h|percent@example.com" })
+        XCTAssertEqual(store.entry(for: "A%20folder")?.page, 6)
+        XCTAssertNil(store.entry(for: "A folder"))
+
+        let reloaded = ReadingProgressStore(
+            scopeProvider: { "h|percent@example.com" })
+        XCTAssertEqual(reloaded.entry(for: "A%20folder")?.page, 6)
+        XCTAssertNil(reloaded.entry(for: "A folder"))
+    }
+
     /// Legacy `bookq_progress_v1` migrates once into a concrete account
     /// scope, then the old key is gone.
     func testLegacyKeyMigratesToAccountScope() throws {
