@@ -1,0 +1,1038 @@
+{
+  "aggregate": {
+    "all": {
+      "diagnostics": {
+        "bookq.ux.imageCacheCleared": {
+          "count": 7,
+          "max": 0.0,
+          "mean": 0.0,
+          "min": 0.0,
+          "p50": 0.0,
+          "p90": 0.0
+        },
+        "browse.levelQuery": {
+          "count": 606,
+          "max": 9.877125034108758,
+          "mean": 0.2041773935134458,
+          "min": 0.0035832636058330536,
+          "p50": 0.12808316387236118,
+          "p90": 0.3703334368765354
+        },
+        "browse.selfTiles": {
+          "count": 606,
+          "max": 0.03187498077750206,
+          "mean": 0.005543656899246446,
+          "min": 0.0012915115803480148,
+          "p50": 0.004041707143187523,
+          "p90": 0.010166550055146217
+        }
+      },
+      "frames": {
+        "all": {
+          "count": 12235,
+          "max": 261.9877499528229,
+          "mean": 17.67655878286302,
+          "min": 12.576916487887502,
+          "p50": 16.666666604578495,
+          "p90": 16.66666683740914
+        },
+        "frames": 12235,
+        "scroll": {
+          "count": 3883,
+          "max": 261.9877499528229,
+          "mean": 17.294388187846767,
+          "min": 12.578958179801702,
+          "p50": 16.666666604578495,
+          "p90": 16.66666683740914
+        },
+        "scrollHitchCount": 44,
+        "scrollHitchMs": 2080.9534999772904,
+        "scrollHitchTimeRatio": 0.030987731363477728
+      },
+      "spans": {
+        "bookq.ux.bootProbe": {
+          "count": 9,
+          "max": 0.024291686713695526,
+          "mean": 0.009638904076483514,
+          "min": 0.005583511665463448,
+          "p50": 0.008041737601161003,
+          "p90": 0.024291686713695526
+        },
+        "bookq.ux.browseDrilldown": {
+          "count": 6,
+          "max": 68.56358330696821,
+          "mean": 37.968944486541055,
+          "min": 16.774041578173637,
+          "p50": 18.454166827723384,
+          "p90": 68.56358330696821
+        },
+        "bookq.ux.connectivityProbe": {
+          "count": 9,
+          "max": 113.24483342468739,
+          "mean": 53.299601862414015,
+          "min": 25.68091661669314,
+          "p50": 40.90612498112023,
+          "p90": 113.24483342468739
+        },
+        "bookq.ux.imageCoverLoad": {
+          "count": 240,
+          "max": 139.1572083812207,
+          "mean": 42.31286041904241,
+          "min": 1.6079165507107973,
+          "p50": 8.808416547253728,
+          "p90": 95.71845829486847
+        },
+        "bookq.ux.imagePageLoad": {
+          "count": 4,
+          "max": 6.809791550040245,
+          "mean": 4.903916676994413,
+          "min": 2.258791821077466,
+          "p50": 3.7893750704824924,
+          "p90": 6.809791550040245
+        },
+        "bookq.ux.initialGrid": {
+          "count": 9,
+          "max": 1735.949958441779,
+          "mean": 1035.7944259368296,
+          "min": 706.0448750853539,
+          "p50": 939.8192916996777,
+          "p90": 1735.949958441779
+        },
+        "bookq.ux.libraryTreeLoad": {
+          "count": 76,
+          "max": 92.67041669227183,
+          "mean": 18.319680916120934,
+          "min": 2.7119165752083063,
+          "p50": 11.272708419710398,
+          "p90": 41.04662500321865
+        },
+        "bookq.ux.readerOpen": {
+          "count": 7,
+          "max": 232.93650010600686,
+          "mean": 67.74950007508907,
+          "min": 21.084958454594016,
+          "p50": 32.82887511886656,
+          "p90": 232.93650010600686
+        },
+        "bookq.ux.readerPageTurn": {
+          "count": 16,
+          "max": 303.3282500691712,
+          "mean": 295.5170312488917,
+          "min": 288.8760417699814,
+          "p50": 295.7393331453204,
+          "p90": 299.68458344228566
+        },
+        "bookq.ux.visibilityRefresh": {
+          "count": 78,
+          "max": 105.5995833594352,
+          "mean": 13.744808769283386,
+          "min": 3.0002915300428867,
+          "p50": 6.332874996587634,
+          "p90": 48.23329159989953
+        }
+      }
+    },
+    "byScenario": {
+      "cover-load": {
+        "diagnostics": {
+          "bookq.ux.imageCacheCleared": {
+            "count": 1,
+            "max": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "p50": 0.0,
+            "p90": 0.0
+          },
+          "browse.levelQuery": {
+            "count": 67,
+            "max": 3.2559167593717575,
+            "mean": 0.2669477661543373,
+            "min": 0.004250090569257736,
+            "p50": 0.19445829093456268,
+            "p90": 0.5251250695437193
+          },
+          "browse.selfTiles": {
+            "count": 67,
+            "max": 0.02474989742040634,
+            "mean": 0.006532960279441591,
+            "min": 0.0016666017472743988,
+            "p50": 0.004250090569257736,
+            "p90": 0.01787487417459488
+          }
+        },
+        "frames": {
+          "all": {
+            "count": 2521,
+            "max": 199.93125018663704,
+            "mean": 17.541728051082305,
+            "min": 12.576916487887502,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "frames": 2521,
+          "scroll": {
+            "count": 1683,
+            "max": 66.6463749948889,
+            "mean": 17.044508962521792,
+            "min": 16.666666604578495,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "scrollHitchCount": 15,
+          "scrollHitchMs": 541.7564169857651,
+          "scrollHitchTimeRatio": 0.018885802950978168
+        },
+        "sessions": 1,
+        "spans": {
+          "bookq.ux.bootProbe": {
+            "count": 1,
+            "max": 0.012333272024989128,
+            "mean": 0.012333272024989128,
+            "min": 0.012333272024989128,
+            "p50": 0.012333272024989128,
+            "p90": 0.012333272024989128
+          },
+          "bookq.ux.browseDrilldown": {
+            "count": 0
+          },
+          "bookq.ux.connectivityProbe": {
+            "count": 1,
+            "max": 41.384166572242975,
+            "mean": 41.384166572242975,
+            "min": 41.384166572242975,
+            "p50": 41.384166572242975,
+            "p90": 41.384166572242975
+          },
+          "bookq.ux.imageCoverLoad": {
+            "count": 72,
+            "max": 84.39191663637757,
+            "mean": 15.250644093612209,
+            "min": 1.6222083941102028,
+            "p50": 1.995916711166501,
+            "p90": 77.48354156501591
+          },
+          "bookq.ux.imagePageLoad": {
+            "count": 0
+          },
+          "bookq.ux.initialGrid": {
+            "count": 1,
+            "max": 706.0448750853539,
+            "mean": 706.0448750853539,
+            "min": 706.0448750853539,
+            "p50": 706.0448750853539,
+            "p90": 706.0448750853539
+          },
+          "bookq.ux.libraryTreeLoad": {
+            "count": 15,
+            "max": 41.04662500321865,
+            "mean": 14.222213874260584,
+            "min": 2.7119165752083063,
+            "p50": 10.19950001500547,
+            "p90": 35.893041640520096
+          },
+          "bookq.ux.readerOpen": {
+            "count": 0
+          },
+          "bookq.ux.readerPageTurn": {
+            "count": 0
+          },
+          "bookq.ux.visibilityRefresh": {
+            "count": 15,
+            "max": 60.30041677877307,
+            "mean": 9.619152794281641,
+            "min": 3.0002915300428867,
+            "p50": 5.755000049248338,
+            "p90": 10.246249847114086
+          }
+        }
+      },
+      "drilldown": {
+        "diagnostics": {
+          "browse.levelQuery": {
+            "count": 87,
+            "max": 0.8439167868345976,
+            "mean": 0.1379425353745277,
+            "min": 0.008875038474798203,
+            "p50": 0.12491666711866856,
+            "p90": 0.2630415838211775
+          },
+          "browse.selfTiles": {
+            "count": 87,
+            "max": 0.02537504769861698,
+            "mean": 0.00515996061008552,
+            "min": 0.0014998950064182281,
+            "p50": 0.0037499703466892242,
+            "p90": 0.008416594937443733
+          }
+        },
+        "frames": {
+          "all": {
+            "count": 1439,
+            "max": 251.28029147163033,
+            "mean": 17.77326465128708,
+            "min": 12.998708290979266,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "frames": 1439,
+          "scroll": {
+            "count": 41,
+            "max": 251.28029147163033,
+            "mean": 27.642276416328258,
+            "min": 15.38637513294816,
+            "p50": 16.666666604578495,
+            "p90": 28.021374950185418
+          },
+          "scrollHitchCount": 4,
+          "scrollHitchMs": 434.89533281587063,
+          "scrollHitchTimeRatio": 0.3837311761033479
+        },
+        "sessions": 1,
+        "spans": {
+          "bookq.ux.bootProbe": {
+            "count": 1,
+            "max": 0.008041737601161003,
+            "mean": 0.008041737601161003,
+            "min": 0.008041737601161003,
+            "p50": 0.008041737601161003,
+            "p90": 0.008041737601161003
+          },
+          "bookq.ux.browseDrilldown": {
+            "count": 4,
+            "max": 68.56358330696821,
+            "mean": 30.421593750361353,
+            "min": 16.774041578173637,
+            "p50": 17.89458328858018,
+            "p90": 68.56358330696821
+          },
+          "bookq.ux.connectivityProbe": {
+            "count": 1,
+            "max": 38.09712501242757,
+            "mean": 38.09712501242757,
+            "min": 38.09712501242757,
+            "p50": 38.09712501242757,
+            "p90": 38.09712501242757
+          },
+          "bookq.ux.imageCoverLoad": {
+            "count": 16,
+            "max": 87.84191682934761,
+            "mean": 65.66414584813174,
+            "min": 11.905791703611612,
+            "p50": 79.2347916867584,
+            "p90": 87.33954187482595
+          },
+          "bookq.ux.imagePageLoad": {
+            "count": 0
+          },
+          "bookq.ux.initialGrid": {
+            "count": 1,
+            "max": 939.8192916996777,
+            "mean": 939.8192916996777,
+            "min": 939.8192916996777,
+            "p50": 939.8192916996777,
+            "p90": 939.8192916996777
+          },
+          "bookq.ux.libraryTreeLoad": {
+            "count": 9,
+            "max": 26.595291681587696,
+            "mean": 10.691837925049994,
+            "min": 3.8386667147278786,
+            "p50": 6.7784583661705256,
+            "p90": 26.595291681587696
+          },
+          "bookq.ux.readerOpen": {
+            "count": 0
+          },
+          "bookq.ux.readerPageTurn": {
+            "count": 0
+          },
+          "bookq.ux.visibilityRefresh": {
+            "count": 9,
+            "max": 28.84249994531274,
+            "mean": 8.675467585110002,
+            "min": 3.5931251477450132,
+            "p50": 7.512333337217569,
+            "p90": 28.84249994531274
+          }
+        }
+      },
+      "initial-grid": {
+        "diagnostics": {
+          "browse.levelQuery": {
+            "count": 58,
+            "max": 5.096666747704148,
+            "mean": 0.42894609063735295,
+            "min": 0.006541609764099121,
+            "p50": 0.12591667473316193,
+            "p90": 1.7317915335297585
+          },
+          "browse.selfTiles": {
+            "count": 58,
+            "max": 0.0108333770185709,
+            "mean": 0.003926018413541646,
+            "min": 0.0014165416359901428,
+            "p50": 0.0033332034945487976,
+            "p90": 0.006666639819741249
+          }
+        },
+        "frames": {
+          "all": {
+            "count": 748,
+            "max": 202.9900832567364,
+            "mean": 19.374254902010474,
+            "min": 12.845916673541069,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "frames": 748,
+          "scroll": {
+            "count": 0
+          },
+          "scrollHitchCount": 0,
+          "scrollHitchMs": 0,
+          "scrollHitchTimeRatio": null
+        },
+        "sessions": 4,
+        "spans": {
+          "bookq.ux.bootProbe": {
+            "count": 4,
+            "max": 0.024291686713695526,
+            "mean": 0.011604162864387035,
+            "min": 0.005916692316532135,
+            "p50": 0.007708324119448662,
+            "p90": 0.024291686713695526
+          },
+          "bookq.ux.browseDrilldown": {
+            "count": 0
+          },
+          "bookq.ux.connectivityProbe": {
+            "count": 4,
+            "max": 113.24483342468739,
+            "mean": 78.9701979374513,
+            "min": 40.90612498112023,
+            "p50": 74.17016662657261,
+            "p90": 113.24483342468739
+          },
+          "bookq.ux.imageCoverLoad": {
+            "count": 48,
+            "max": 107.5869167689234,
+            "mean": 88.69206944170098,
+            "min": 73.67750001139939,
+            "p50": 86.89033333212137,
+            "p90": 103.41295832768083
+          },
+          "bookq.ux.imagePageLoad": {
+            "count": 0
+          },
+          "bookq.ux.initialGrid": {
+            "count": 4,
+            "max": 1735.949958441779,
+            "mean": 1331.6474374732934,
+            "min": 984.5232914667577,
+            "p50": 1097.4034583196044,
+            "p90": 1735.949958441779
+          },
+          "bookq.ux.libraryTreeLoad": {
+            "count": 8,
+            "max": 92.67041669227183,
+            "mean": 47.77415108401328,
+            "min": 10.99166669882834,
+            "p50": 24.75429163314402,
+            "p90": 92.67041669227183
+          },
+          "bookq.ux.readerOpen": {
+            "count": 0
+          },
+          "bookq.ux.readerPageTurn": {
+            "count": 0
+          },
+          "bookq.ux.visibilityRefresh": {
+            "count": 9,
+            "max": 105.5995833594352,
+            "mean": 49.65068058421215,
+            "min": 4.3235833290964365,
+            "p50": 52.245625061914325,
+            "p90": 105.5995833594352
+          }
+        }
+      },
+      "page-turn": {
+        "diagnostics": {
+          "browse.levelQuery": {
+            "count": 150,
+            "max": 0.842750072479248,
+            "mean": 0.16383306278536716,
+            "min": 0.00400003045797348,
+            "p50": 0.09425007738173008,
+            "p90": 0.42266654781997204
+          },
+          "browse.selfTiles": {
+            "count": 150,
+            "max": 0.02295849844813347,
+            "mean": 0.006523605746527513,
+            "min": 0.0012915115803480148,
+            "p50": 0.005083391442894936,
+            "p90": 0.011625001206994057
+          }
+        },
+        "frames": {
+          "all": {
+            "count": 2243,
+            "max": 261.9877499528229,
+            "mean": 17.694734098685377,
+            "min": 12.677916558459401,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "frames": 2243,
+          "scroll": {
+            "count": 6,
+            "max": 261.9877499528229,
+            "mean": 58.333333348855376,
+            "min": 16.666666604578495,
+            "p50": 16.666666604578495,
+            "p90": 261.9877499528229
+          },
+          "scrollHitchCount": 1,
+          "scrollHitchMs": 245.28774995282294,
+          "scrollHitchTimeRatio": 0.7008221425358679
+        },
+        "sessions": 1,
+        "spans": {
+          "bookq.ux.bootProbe": {
+            "count": 1,
+            "max": 0.005708308890461922,
+            "mean": 0.005708308890461922,
+            "min": 0.005708308890461922,
+            "p50": 0.005708308890461922,
+            "p90": 0.005708308890461922
+          },
+          "bookq.ux.browseDrilldown": {
+            "count": 1,
+            "max": 61.24754180200398,
+            "mean": 61.24754180200398,
+            "min": 61.24754180200398,
+            "p50": 61.24754180200398,
+            "p90": 61.24754180200398
+          },
+          "bookq.ux.connectivityProbe": {
+            "count": 1,
+            "max": 28.906041756272316,
+            "mean": 28.906041756272316,
+            "min": 28.906041756272316,
+            "p50": 28.906041756272316,
+            "p90": 28.906041756272316
+          },
+          "bookq.ux.imageCoverLoad": {
+            "count": 16,
+            "max": 139.1572083812207,
+            "mean": 106.71397917030845,
+            "min": 24.853458162397146,
+            "p50": 131.87754177488387,
+            "p90": 138.4861667174846
+          },
+          "bookq.ux.imagePageLoad": {
+            "count": 4,
+            "max": 6.809791550040245,
+            "mean": 4.903916676994413,
+            "min": 2.258791821077466,
+            "p50": 3.7893750704824924,
+            "p90": 6.809791550040245
+          },
+          "bookq.ux.initialGrid": {
+            "count": 1,
+            "max": 869.3656250834465,
+            "mean": 869.3656250834465,
+            "min": 869.3656250834465,
+            "p50": 869.3656250834465,
+            "p90": 869.3656250834465
+          },
+          "bookq.ux.libraryTreeLoad": {
+            "count": 13,
+            "max": 29.187791515141726,
+            "mean": 12.539157052882588,
+            "min": 3.188083413988352,
+            "p50": 13.316541677340865,
+            "p90": 22.05908321775496
+          },
+          "bookq.ux.readerOpen": {
+            "count": 1,
+            "max": 80.09391673840582,
+            "mean": 80.09391673840582,
+            "min": 80.09391673840582,
+            "p50": 80.09391673840582,
+            "p90": 80.09391673840582
+          },
+          "bookq.ux.readerPageTurn": {
+            "count": 16,
+            "max": 303.3282500691712,
+            "mean": 295.5170312488917,
+            "min": 288.8760417699814,
+            "p50": 295.7393331453204,
+            "p90": 299.68458344228566
+          },
+          "bookq.ux.visibilityRefresh": {
+            "count": 13,
+            "max": 21.853625075891614,
+            "mean": 8.09315386084983,
+            "min": 4.34654182754457,
+            "p50": 7.461333181709051,
+            "p90": 9.021874982863665
+          }
+        }
+      },
+      "reader-open": {
+        "diagnostics": {
+          "bookq.ux.imageCacheCleared": {
+            "count": 6,
+            "max": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "p50": 0.0,
+            "p90": 0.0
+          },
+          "browse.levelQuery": {
+            "count": 167,
+            "max": 0.8344582747668028,
+            "mean": 0.10313946770470657,
+            "min": 0.004125060513615608,
+            "p50": 0.0335832592099905,
+            "p90": 0.2639999147504568
+          },
+          "browse.selfTiles": {
+            "count": 167,
+            "max": 0.03187498077750206,
+            "mean": 0.004559872437736945,
+            "min": 0.0014167744666337967,
+            "p50": 0.0036249402910470963,
+            "p90": 0.0073749106377363205
+          }
+        },
+        "frames": {
+          "all": {
+            "count": 2397,
+            "max": 250.978791853413,
+            "mean": 17.80273350368304,
+            "min": 12.970458250492811,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "frames": 2397,
+          "scroll": {
+            "count": 10,
+            "max": 151.32600022479892,
+            "mean": 30.000000004656613,
+            "min": 15.340666519477963,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "scrollHitchCount": 1,
+          "scrollHitchMs": 134.62600022479893,
+          "scrollHitchTimeRatio": 0.44875333401300743
+        },
+        "sessions": 1,
+        "spans": {
+          "bookq.ux.bootProbe": {
+            "count": 1,
+            "max": 0.005583511665463448,
+            "mean": 0.005583511665463448,
+            "min": 0.005583511665463448,
+            "p50": 0.005583511665463448,
+            "p90": 0.005583511665463448
+          },
+          "bookq.ux.browseDrilldown": {
+            "count": 1,
+            "max": 44.879750115796924,
+            "mean": 44.879750115796924,
+            "min": 44.879750115796924,
+            "p50": 44.879750115796924,
+            "p90": 44.879750115796924
+          },
+          "bookq.ux.connectivityProbe": {
+            "count": 1,
+            "max": 29.74737505428493,
+            "mean": 29.74737505428493,
+            "min": 29.74737505428493,
+            "p50": 29.74737505428493,
+            "p90": 29.74737505428493
+          },
+          "bookq.ux.imageCoverLoad": {
+            "count": 16,
+            "max": 71.62362500093877,
+            "mean": 51.13710934529081,
+            "min": 3.4178749192506075,
+            "p50": 64.26716665737331,
+            "p90": 70.75437507592142
+          },
+          "bookq.ux.imagePageLoad": {
+            "count": 0
+          },
+          "bookq.ux.initialGrid": {
+            "count": 1,
+            "max": 746.05687498115,
+            "mean": 746.05687498115,
+            "min": 746.05687498115,
+            "p50": 746.05687498115,
+            "p90": 746.05687498115
+          },
+          "bookq.ux.libraryTreeLoad": {
+            "count": 14,
+            "max": 71.62529183551669,
+            "mean": 14.245946425944567,
+            "min": 3.536249976605177,
+            "p50": 7.755249971523881,
+            "p90": 23.389624897390604
+          },
+          "bookq.ux.readerOpen": {
+            "count": 6,
+            "max": 232.93650010600686,
+            "mean": 65.69209729786962,
+            "min": 21.084958454594016,
+            "p50": 29.848458478227258,
+            "p90": 232.93650010600686
+          },
+          "bookq.ux.readerPageTurn": {
+            "count": 0
+          },
+          "bookq.ux.visibilityRefresh": {
+            "count": 14,
+            "max": 62.1478334069252,
+            "mean": 9.068770816416613,
+            "min": 3.224708139896393,
+            "p50": 4.978250013664365,
+            "p90": 7.342083379626274
+          }
+        }
+      },
+      "scroll": {
+        "diagnostics": {
+          "browse.levelQuery": {
+            "count": 77,
+            "max": 9.877125034108758,
+            "mean": 0.352816568542417,
+            "min": 0.0035832636058330536,
+            "p50": 0.16537494957447052,
+            "p90": 0.5128751508891582
+          },
+          "browse.selfTiles": {
+            "count": 77,
+            "max": 0.025458401069045067,
+            "mean": 0.006559513533463726,
+            "min": 0.0014167744666337967,
+            "p50": 0.004166737198829651,
+            "p90": 0.016249949112534523
+          }
+        },
+        "frames": {
+          "all": {
+            "count": 2887,
+            "max": 120.73462503030896,
+            "mean": 17.187353307920002,
+            "min": 12.578958179801702,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "frames": 2887,
+          "scroll": {
+            "count": 2143,
+            "max": 57.79074993915856,
+            "mean": 17.118463563357754,
+            "min": 12.578958179801702,
+            "p50": 16.666666604578495,
+            "p90": 16.66666683740914
+          },
+          "scrollHitchCount": 23,
+          "scrollHitchMs": 724.387999998033,
+          "scrollHitchTimeRatio": 0.01974623464705913
+        },
+        "sessions": 1,
+        "spans": {
+          "bookq.ux.bootProbe": {
+            "count": 1,
+            "max": 0.00866665504872799,
+            "mean": 0.00866665504872799,
+            "min": 0.00866665504872799,
+            "p50": 0.00866665504872799,
+            "p90": 0.00866665504872799
+          },
+          "bookq.ux.browseDrilldown": {
+            "count": 0
+          },
+          "bookq.ux.connectivityProbe": {
+            "count": 1,
+            "max": 25.68091661669314,
+            "mean": 25.68091661669314,
+            "min": 25.68091661669314,
+            "p50": 25.68091661669314,
+            "p90": 25.68091661669314
+          },
+          "bookq.ux.imageCoverLoad": {
+            "count": 72,
+            "max": 91.03470854461193,
+            "mean": 16.994125594566057,
+            "min": 1.6079165507107973,
+            "p50": 2.0681668538600206,
+            "p90": 83.67929165251553
+          },
+          "bookq.ux.imagePageLoad": {
+            "count": 0
+          },
+          "bookq.ux.initialGrid": {
+            "count": 1,
+            "max": 734.2734166886657,
+            "mean": 734.2734166886657,
+            "min": 734.2734166886657,
+            "p50": 734.2734166886657,
+            "p90": 734.2734166886657
+          },
+          "bookq.ux.libraryTreeLoad": {
+            "count": 17,
+            "max": 69.24762506969273,
+            "mean": 19.88767646253109,
+            "min": 2.8321249410510063,
+            "p50": 12.616041582077742,
+            "p90": 63.922666711732745
+          },
+          "bookq.ux.readerOpen": {
+            "count": 0
+          },
+          "bookq.ux.readerPageTurn": {
+            "count": 0
+          },
+          "bookq.ux.visibilityRefresh": {
+            "count": 18,
+            "max": 48.23329159989953,
+            "mean": 9.483259274727768,
+            "min": 3.4366250038146973,
+            "p50": 5.001208512112498,
+            "p90": 37.27012500166893
+          }
+        }
+      }
+    }
+  },
+  "baselineComparison": [],
+  "environment": {
+    "branch": "ai/ios-reading-ux-rewrite",
+    "commit": "ceef5f743b8d7d7f24656c0dcd8f0349e1c9a44f",
+    "hostOS": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "serverKind": "synthetic-test",
+    "xcode": "Xcode 27.2"
+  },
+  "fixture": "ios-perf-v1",
+  "fixtureValidation": {
+    "errors": [],
+    "status": "not-applicable",
+    "warnings": []
+  },
+  "normalized": {
+    "coverLoad.duration_ms": {
+      "appCount": 60,
+      "count": 60,
+      "label": "cold cover load",
+      "max": 8.808416547253728,
+      "mean": 2.5050784655225775,
+      "min": 1.6222083941102028,
+      "p50": 1.9592083990573883,
+      "p90": 4.050124902278185,
+      "source": "in-app-jsonl"
+    },
+    "drilldown.duration_ms": {
+      "appCount": 4,
+      "count": 3,
+      "label": "drilldown",
+      "max": 18.454792,
+      "mean": 17.70845866666667,
+      "min": 16.775250000000003,
+      "p50": 17.895334000000002,
+      "p90": 18.454792,
+      "source": "xctest-signpost"
+    },
+    "initialGrid.duration_ms": {
+      "appCount": 4,
+      "count": 4,
+      "label": "initial grid",
+      "max": 1735.949958441779,
+      "mean": 1331.6474374732934,
+      "min": 984.5232914667577,
+      "p50": 1097.4034583196044,
+      "p90": 1735.949958441779,
+      "source": "in-app-jsonl"
+    },
+    "pageTurn.duration_ms": {
+      "appCount": 16,
+      "count": 16,
+      "label": "reader page turn",
+      "max": 303.3282500691712,
+      "mean": 295.5170312488917,
+      "min": 288.8760417699814,
+      "p50": 295.7393331453204,
+      "p90": 299.68458344228566,
+      "source": "in-app-jsonl"
+    },
+    "readerOpen.duration_ms": {
+      "appCount": 6,
+      "count": 5,
+      "label": "reader open",
+      "max": 52.281291,
+      "mean": 32.2426584,
+      "min": 21.084167,
+      "p50": 29.847959,
+      "p90": 52.281291,
+      "source": "xctest-signpost"
+    },
+    "scroll.hitchTimeRatio": {
+      "count": 1,
+      "label": "scroll hitch time ratio",
+      "max": 0.01974623464705913,
+      "mean": 0.01974623464705913,
+      "min": 0.01974623464705913,
+      "p50": 0.01974623464705913,
+      "p90": 0.01974623464705913,
+      "scrollHitchCount": 23,
+      "scrollHitchMs": 724.387999998033,
+      "source": "in-app-jsonl"
+    },
+    "scroll.p90FrameMs": {
+      "count": 1,
+      "label": "scroll p90 frame interval",
+      "max": 16.66666683740914,
+      "mean": 16.66666683740914,
+      "min": 16.66666683740914,
+      "p50": 16.66666683740914,
+      "p90": 16.66666683740914,
+      "source": "in-app-jsonl"
+    }
+  },
+  "schema": 1,
+  "sessions": [
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 346,
+      "fixture": "ios-perf-v1",
+      "frameCount": 2521,
+      "redactPaths": false,
+      "scenario": "cover-load",
+      "schema": 1,
+      "sessionID": "cover-load-B0C22924-2FFD-4C76-81DD-88C25A15183D",
+      "startedAt": "2026-12-15T16:12:09Z",
+      "startedUptime": 1577813.6821208333,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 257,
+      "fixture": "ios-perf-v1",
+      "frameCount": 1439,
+      "redactPaths": false,
+      "scenario": "drilldown",
+      "schema": 1,
+      "sessionID": "drilldown-86752DD3-D288-4AEB-AB60-25E079E48E95",
+      "startedAt": "2026-12-15T16:09:09Z",
+      "startedUptime": 1577634.2282206668,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 73,
+      "fixture": "ios-perf-v1",
+      "frameCount": 185,
+      "redactPaths": false,
+      "scenario": "initial-grid",
+      "schema": 1,
+      "sessionID": "initial-grid-C896E7E2-E807-4704-98BD-5F8A591C8B25",
+      "startedAt": "2026-12-15T16:08:41Z",
+      "startedUptime": 1577605.8597499167,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 67,
+      "fixture": "ios-perf-v1",
+      "frameCount": 183,
+      "redactPaths": false,
+      "scenario": "initial-grid",
+      "schema": 1,
+      "sessionID": "initial-grid-D6296AB3-7E48-4099-8C6C-EE84E4C8BEFA",
+      "startedAt": "2026-12-15T16:08:59Z",
+      "startedUptime": 1577624.1640381252,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 67,
+      "fixture": "ios-perf-v1",
+      "frameCount": 181,
+      "redactPaths": false,
+      "scenario": "initial-grid",
+      "schema": 1,
+      "sessionID": "initial-grid-E309C0E9-ABDF-4597-A032-B9BFE29EE821",
+      "startedAt": "2026-12-15T16:08:50Z",
+      "startedUptime": 1577614.9462052085,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 67,
+      "fixture": "ios-perf-v1",
+      "frameCount": 199,
+      "redactPaths": false,
+      "scenario": "initial-grid",
+      "schema": 1,
+      "sessionID": "initial-grid-F49C5DE4-2B06-43CC-9921-C9B10CA1DA14",
+      "startedAt": "2026-12-15T16:08:31Z",
+      "startedUptime": 1577595.8264409169,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 437,
+      "fixture": "ios-perf-v1",
+      "frameCount": 2243,
+      "redactPaths": false,
+      "scenario": "page-turn",
+      "schema": 1,
+      "sessionID": "page-turn-1F90951E-AB44-4DC9-B61C-1987FC07C47B",
+      "startedAt": "2026-12-15T16:10:28Z",
+      "startedUptime": 1577713.5142503334,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 461,
+      "fixture": "ios-perf-v1",
+      "frameCount": 2397,
+      "redactPaths": false,
+      "scenario": "reader-open",
+      "schema": 1,
+      "sessionID": "reader-open-F2C0D0A6-0FE3-4FC2-BD2E-5C27CDF7DF8D",
+      "startedAt": "2026-12-15T16:09:40Z",
+      "startedUptime": 1577665.2475972918,
+      "systemVersion": "27.2"
+    },
+    {
+      "configuration": "Release",
+      "deviceModel": "iPhone",
+      "eventCount": 375,
+      "fixture": "ios-perf-v1",
+      "frameCount": 2887,
+      "redactPaths": false,
+      "scenario": "scroll",
+      "schema": 1,
+      "sessionID": "scroll-518037C8-6B53-4D14-8B01-6377E75566AE",
+      "startedAt": "2026-12-15T16:11:14Z",
+      "startedUptime": 1577758.7308627502,
+      "systemVersion": "27.2"
+    }
+  ],
+  "warnings": [],
+  "xctestMetricCount": 7
+}
