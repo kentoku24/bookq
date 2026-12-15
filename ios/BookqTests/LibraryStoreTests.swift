@@ -295,6 +295,67 @@ final class LibraryStoreTests: XCTestCase {
                        "snapshot hidden roots stay fail-closed offline")
     }
 
+
+    // MARK: - Derived browse index caching
+
+    /// Hot browse rendering asks the same lookup/leaf questions for every
+    /// tile. The derived index is lazy but then stable: repeated queries do
+    /// not rebuild or rewalk the tree.
+    func testDerivedIndexBuildsOnceForRepeatedQueries() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json(self.envelope(1)) }
+        let s = LibraryStore(api: api())
+        await s.load()
+        XCTAssertEqual(s.derivedBuildCount, 0)
+
+        _ = s.node(at: "作品A")
+        _ = s.leafPaths(under: "作品A")
+        XCTAssertEqual(s.derivedBuildCount, 1)
+
+        _ = s.node(at: "作品A")
+        _ = s.leafPaths(under: "")
+        _ = s.levelFolders(path: "")
+        XCTAssertEqual(s.derivedBuildCount, 1,
+                       "repeated browse queries must reuse the derived index")
+    }
+
+    /// A new tree invalidates the structural input lazily — the rebuild is
+    /// paid once on the next query, not once per tile/query.
+    func testTreeLoadInvalidatesDerivedIndexOnce() async {
+        var nodes = treeJSON
+        StubURLProtocol.handler = { _ in StubURLProtocol.json(self.envelope(1)) }
+        let s = LibraryStore(api: api())
+        await s.load()
+        _ = s.node(at: "作品A")
+        XCTAssertEqual(s.derivedBuildCount, 1)
+
+        nodes.append(["name": "作品B", "type": "folder", "children": [
+            ["name": "b1.png", "type": "image"]]])
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["kind": "tree", "nodes": nodes, "generation": 2])
+        }
+        await s.load()
+        XCTAssertEqual(s.derivedBuildCount, 1,
+                       "tree assignment invalidates but does not eagerly rebuild")
+        XCTAssertNotNil(s.node(at: "作品B"))
+        XCTAssertEqual(s.derivedBuildCount, 2)
+    }
+
+    /// Offline download records synthesize missing works in offline mode.
+    /// A record write must invalidate the cached merged tree/index through
+    /// the store subscription — no manual reload or app restart.
+    func testOfflineRecordWriteInvalidatesDerivedIndex() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        _ = s.levelFolders(path: "")
+        let before = s.derivedBuildCount
+        XCTAssertNil(s.node(at: "series/ep3"))
+
+        s.offline?.testPut(leafRec("series/ep3", ["e3.png"]))
+        XCTAssertNotNil(s.node(at: "series/ep3"),
+                        "synthesized record must be visible immediately")
+        XCTAssertEqual(s.derivedBuildCount, before + 1,
+                       "record write should cause exactly one lazy rebuild")
+    }
+
 }
 
 /// AppModel.initialPageRef — web `_resolveInitialPageRef`/`_pickRef`
