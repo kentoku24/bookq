@@ -544,8 +544,8 @@ def render_html(out_path, normalized, agg, metrics, metas, baseline_cmp, warning
 
     gate_rows = "".join(
         f"<tr class='{r['status']}'><td>{html.escape(r['metric'])}</td>"
-        f"<td>{'hard' if r.get('hard') else 'warning'}</td><td>{fmt(r.get('current'))}</td>"
-        f"<td>{fmt(r.get('baseline'))}</td><td>{fmt(r.get('ratio'),2)}</td>"
+        f"<td>{'hard' if r.get('hard') else 'warning'}</td><td>{metric_fmt(r['metric'], r.get('current'))}</td>"
+        f"<td>{metric_fmt(r['metric'], r.get('baseline'))}</td><td>{fmt(r.get('ratio'),2)}</td>"
         f"<td>{html.escape(r.get('status',''))}</td><td>{html.escape(r.get('reason',''))}</td></tr>"
         for r in baseline_cmp) or "<tr><td colspan=7>No committed baseline comparison</td></tr>"
 
@@ -623,7 +623,7 @@ def render_markdown(path, normalized, baseline_cmp, warnings, metas):
     lines += ["", "## Baseline gate", "", "| metric | kind | current | baseline | status |", "|---|---|---:|---:|---|"]
     if baseline_cmp:
         for r in baseline_cmp:
-            lines.append(f"| `{r['metric']}` | {'hard' if r.get('hard') else 'warning'} | {fmt(r.get('current'))} | {fmt(r.get('baseline'))} | {r.get('status')} {r.get('reason','')} |")
+            lines.append(f"| `{r['metric']}` | {'hard' if r.get('hard') else 'warning'} | {metric_fmt(r['metric'], r.get('current'))} | {metric_fmt(r['metric'], r.get('baseline'))} | {r.get('status')} {r.get('reason','')} |")
     else:
         lines.append("| — | — | — | — | no baseline |")
     lines += ["", "## Warnings", ""]
