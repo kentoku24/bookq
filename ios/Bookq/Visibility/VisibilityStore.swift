@@ -47,6 +47,8 @@ final class VisibilityStore: ObservableObject {
     private var hiddenNorm: [String: String] = [:]   // normKey → original
     private var appliedSig = ""
     private var refreshTask: Task<Void, Never>?
+    private var refreshTaskID: UUID?
+    private var queuedRefresh = false
     private var coalesceTask: Task<Void, Never>?
     private var convergenceSent = false
     /// Bumped on account/server switch — in-flight refreshes whose
@@ -127,6 +129,9 @@ final class VisibilityStore: ObservableObject {
         lastError = nil
         coalesceTask?.cancel()
         refreshTask?.cancel()
+        refreshTask = nil
+        refreshTaskID = nil
+        queuedRefresh = false
         accountEpoch += 1
         objectWillChange.send()
     }
@@ -184,21 +189,37 @@ final class VisibilityStore: ObservableObject {
 
     // MARK: - Network
 
-    /// `refresh()` — one in-flight GET; concurrent callers await the same
-    /// network pass, and queued refresh coalesces (400ms).
+    /// `refresh()` — one in-flight GET. Concurrent observers share that
+    /// pass, while a state-changing trigger during the pass sets one dirty
+    /// bit; the chain then runs exactly one follow-up so a pre-change
+    /// response is never mistaken for the post-change convergence pass.
     func refresh() async {
+        await refresh(stateChanged: false)
+    }
+
+    private func refresh(stateChanged: Bool) async {
+        if stateChanged { queuedRefresh = true }
         if let refreshTask {
             await refreshTask.value
             return
         }
+        let id = UUID()
+        let epoch = accountEpoch
+        refreshTaskID = id
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.performRefresh()
+            repeat {
+                // The pass about to start is authoritative for every change
+                // queued before this point; only later triggers re-set it.
+                self.queuedRefresh = false
+                await self.performRefresh()
+            } while self.queuedRefresh && self.accountEpoch == epoch
+            if self.refreshTaskID == id {
+                self.refreshTask = nil
+                self.refreshTaskID = nil
+            }
         }
         refreshTask = task
-        defer {
-            if refreshTask == task { refreshTask = nil }
-        }
         await task.value
     }
 
@@ -272,7 +293,7 @@ final class VisibilityStore: ObservableObject {
         coalesceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            await self?.refresh()
+            await self?.refresh(stateChanged: true)
         }
     }
 
@@ -280,7 +301,7 @@ final class VisibilityStore: ObservableObject {
     func retry() {
         lastError = nil
         objectWillChange.send()
-        Task { await refresh() }
+        Task { await refresh(stateChanged: true) }
     }
 
     // MARK: - Predicates
@@ -442,7 +463,7 @@ final class VisibilityStore: ObservableObject {
                 // Owner the page booted under is stale — pull the server's
                 // authoritative owner/snapshot instead of writing elsewhere.
                 status = .error; lastError = .owner
-                Task { await refresh() }
+                Task { await refresh(stateChanged: true) }
                 throw SaveError.conflict
             }
             lastError = .save; throw SaveError.save
