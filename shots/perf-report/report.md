@@ -2,12 +2,12 @@
 
 | metric | n | p50 | p90/value | source |
 |---|---:|---:|---:|---|
-| `initialGrid.duration_ms` | 4 | 900.3 | 1751.7 | in-app-jsonl |
-| `drilldown.duration_ms` | 3 | 22.3 | 25.7 | xctest-signpost |
-| `readerOpen.duration_ms` | 5 | 27.3 | 36.5 | xctest-signpost |
-| `coverLoad.duration_ms` | 60 | 2.0 | 7.1 | in-app-jsonl |
-| `pageTurn.duration_ms` | 16 | 295.8 | 299.2 | in-app-jsonl |
-| `scroll.hitchTimeRatio` | 1 | 1.40% | 1.40% | in-app-jsonl |
+| `initialGrid.duration_ms` | 4 | 1056.5 | 1945.2 | in-app-jsonl |
+| `drilldown.duration_ms` | 3 | 22.2 | 22.3 | xctest-signpost |
+| `readerOpen.duration_ms` | 5 | 25.3 | 27.9 | xctest-signpost |
+| `coverLoad.duration_ms` | 60 | 2.1 | 6.9 | in-app-jsonl |
+| `pageTurn.duration_ms` | 16 | 293.9 | 298.7 | in-app-jsonl |
+| `scroll.hitchTimeRatio` | 1 | 1.98% | 1.98% | in-app-jsonl |
 | `scroll.p90FrameMs` | 1 | 16.7 | 16.7 | in-app-jsonl |
 
 ## Baseline gate
@@ -22,12 +22,12 @@
 
 ## Sessions
 
-- `cover-load` `cover-load-716642F3-C97D-47BE-8CC9-E7FD3C1530EE`: 346 events, 2524 frames
-- `drilldown` `drilldown-BB7E04A7-C68F-43FA-8CCF-32DA470E6E1F`: 261 events, 1445 frames
-- `initial-grid` `initial-grid-9C8EF40A-F2B8-4BFE-8428-F388D80C2E62`: 65 events, 189 frames
-- `initial-grid` `initial-grid-A828084E-E816-4E27-B7DB-0A63EBA269B4`: 67 events, 187 frames
-- `initial-grid` `initial-grid-AF70794E-4D13-44F7-8FB7-574AEE0DDAFA`: 67 events, 190 frames
-- `initial-grid` `initial-grid-DB93756F-3367-4AC2-8014-E8840DD86A00`: 69 events, 197 frames
-- `page-turn` `page-turn-3A8493BD-0ED6-4647-B05A-39400BB9BEE6`: 445 events, 2246 frames
-- `reader-open` `reader-open-1FB2702D-CF5F-4CEA-8FF3-AE82E2CD83F7`: 509 events, 2405 frames
-- `scroll` `scroll-57B4091E-9BC3-44E6-8AC4-6985C5FFEAA9`: 365 events, 2904 frames
+- `cover-load` `cover-load-0B303052-4593-47E3-B2CA-0C644F2A661B`: 352 events, 2486 frames
+- `drilldown` `drilldown-54432F89-4920-449E-83F7-33C72970264B`: 255 events, 1444 frames
+- `initial-grid` `initial-grid-5C0BDE14-DB1C-47F3-9E4E-911CEEB4739C`: 65 events, 179 frames
+- `initial-grid` `initial-grid-8237A7BD-272B-4FB5-8C19-537534C10E0A`: 69 events, 173 frames
+- `initial-grid` `initial-grid-9577D447-C7BA-4EA9-8BB0-8F2D07CCF9BA`: 61 events, 185 frames
+- `initial-grid` `initial-grid-D9CF4DC4-7C41-4B06-9E4B-1237240E6FA9`: 79 events, 200 frames
+- `page-turn` `page-turn-361861A7-E183-4FEB-8AC2-6B42F0CE6BC6`: 463 events, 2249 frames
+- `reader-open` `reader-open-5BEC13E7-240F-4827-AD7F-247ADDF5B3BB`: 479 events, 2417 frames
+- `scroll` `scroll-C133B7E9-109E-43F6-A7BB-3079083E3603`: 373 events, 2940 frames
