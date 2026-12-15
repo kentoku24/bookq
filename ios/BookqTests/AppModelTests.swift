@@ -75,6 +75,28 @@ final class AppModelTests: XCTestCase {
                        "http://localhost:8080")
     }
 
+    /// `-uitestReset` must not leave last-known tree snapshots behind:
+    /// repeated measurement launches otherwise turn a cold-start scenario
+    /// into a mixed cold/warm population.
+    func testUITestResetWipesTreeSnapshots() throws {
+        let suite = "AppModelTests.uitestResetTree.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("uitest-app-support-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let snapshot = dir.appendingPathComponent("tree-example.test.json")
+        let unrelated = dir.appendingPathComponent("treekeeper.json")
+        try Data("{}".utf8).write(to: snapshot)
+        try Data("{}".utf8).write(to: unrelated)
+
+        AppModel.wipeUITestState(in: defaults, applicationSupport: dir)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshot.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
     /// `-uitestReset` also clears Documents/ — offline download scopes
     /// (`works.json` + files) live there, outside UserDefaults.
     func testUITestResetWipesOfflineDownloads() throws {

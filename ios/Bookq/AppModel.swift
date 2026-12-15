@@ -165,12 +165,20 @@ final class AppModel: ObservableObject {
     /// test methods — reading positions (all account scopes), pair-sync
     /// snapshots, and layout prefs. `serverURL` is kept: it is
     /// re-injected via `-serverURL` on every test launch anyway.
-    static func wipeUITestState(in defaults: UserDefaults = .standard) {
+    static func wipeUITestState(in defaults: UserDefaults = .standard,
+                                applicationSupport: URL? = nil) {
         for key in defaults.dictionaryRepresentation().keys {
             if key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq.pairSync")
                 || key == "originalImages" || key == "browseLayout" {
                 defaults.removeObject(forKey: key)
             }
+        }
+        let support = applicationSupport ?? FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        for item in (try? FileManager.default.contentsOfDirectory(
+            at: support, includingPropertiesForKeys: nil)) ?? []
+        where item.lastPathComponent.hasPrefix("tree-") && item.pathExtension == "json" {
+            try? FileManager.default.removeItem(at: item)
         }
     }
 
