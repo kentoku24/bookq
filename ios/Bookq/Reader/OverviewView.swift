@@ -99,7 +99,8 @@ struct OverviewView: View {
             ZStack(alignment: .bottomTrailing) {
                 RemoteImageView(
                     url: api.thumbURL(folder: page.folder, name: page.name, w: 400),
-                    contentMode: .fit
+                    contentMode: .fit,
+                    maxPixelSize: 512
                 )
                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
                 .frame(maxWidth: .infinity)
