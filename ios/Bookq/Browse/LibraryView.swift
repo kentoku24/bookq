@@ -319,9 +319,6 @@ struct LibraryView: View {
     }
 
     /// spec §7 online reconciliation — everything the web's
-    /// `connectivity → online` handler re-runs after a recovery: tree
-    /// reload + fill poll, visibility/facets re-fetch, a re-search when
-    /// a query is live, and reading-position sync.
     /// `guardPath` — pending judgments queue behind a refresh; positive-
     /// hidden paths never open the reader in normal mode.
     private func openWork(_ path: String) {

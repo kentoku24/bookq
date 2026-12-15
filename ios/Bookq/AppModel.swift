@@ -347,13 +347,23 @@ final class AppModel: ObservableObject {
     /// load must overlap that first render instead of waiting for it.
     private func onlineRecovered() {
         let library = self.library
+        let visibility = self.visibility
+        let search = self.search
+        let progress = self.progress
         Task {
-            await library?.load()
+            // These reconciliations read independent server resources. Keep
+            // their network legs concurrent; only the order-dependent fill
+            // poll waits for the tree pass to finish.
+            let treeTask = Task { await library?.load() }
+            let visibilityTask = Task { await visibility.refresh() }
+            let facetsTask = Task { await search.loadFacets() }
+            let progressTask = Task { await progress.syncWithServer() }
+            await treeTask.value
             library?.startPolling()
-            await visibility.refresh()
-            await search.loadFacets()
+            await visibilityTask.value
+            await facetsTask.value
             if search.active { await search.search() }
-            await progress.syncWithServer()
+            await progressTask.value
         }
     }
 
