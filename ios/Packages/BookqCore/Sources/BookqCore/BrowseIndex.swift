@@ -1,5 +1,27 @@
 import Foundation
 
+/// Byte-exact dictionary key for server paths. `String` hashing/equality is
+/// Unicode-canonical, but the library filesystem can contain both sides of a
+/// canonically equivalent pair as distinct entries. Keep the original string
+/// for output while hashing only its UTF-8 bytes.
+struct BrowsePathKey: Hashable, Sendable {
+    let path: String
+    private let bytes: [UInt8]
+
+    init(_ path: String) {
+        self.path = path
+        self.bytes = Array(path.utf8)
+    }
+
+    static func == (lhs: BrowsePathKey, rhs: BrowsePathKey) -> Bool {
+        lhs.bytes == rhs.bytes
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(bytes)
+    }
+}
+
 /// One-shot derived index for a browse tree.
 ///
 /// The server tree is hierarchical, but hot browse rendering needs repeated
@@ -13,22 +35,23 @@ import Foundation
 /// names.
 public struct BrowseIndex: Equatable {
     public let roots: [TreeNode]
-    public let nodesByPath: [String: TreeNode]
-    public let childrenByPath: [String: [TreeNode]]
-    public let leafPathsByPath: [String: [String]]
+    let nodesByPath: [BrowsePathKey: TreeNode]
+    let childrenByPath: [BrowsePathKey: [TreeNode]]
+    let leafPathsByPath: [BrowsePathKey: [String]]
 
     public init(roots: [TreeNode]) {
         self.roots = roots
 
-        var nodes: [String: TreeNode] = [:]
-        var childrenMap: [String: [TreeNode]] = ["": roots]
+        var nodes: [BrowsePathKey: TreeNode] = [:]
+        var childrenMap: [BrowsePathKey: [TreeNode]] = [BrowsePathKey(""): roots]
 
         func indexNodes(_ level: [TreeNode], parent: String) {
             for node in level where node.isFolder {
                 let path = BrowseModel.fullPath(parent, node.name)
-                nodes[path] = node
+                let key = BrowsePathKey(path)
+                nodes[key] = node
                 let children = node.children ?? []
-                childrenMap[path] = children
+                childrenMap[key] = children
                 indexNodes(children, parent: path)
             }
         }
@@ -37,33 +60,34 @@ public struct BrowseIndex: Equatable {
         // `descendantLeaves(path)` is the exact preorder produced by the
         // legacy recursive walk, excluding the queried mixed folder itself.
         // Self inclusion is added once per query path below.
-        var descendantMemo: [String: [String]] = [:]
+        var descendantMemo: [BrowsePathKey: [String]] = [:]
         func descendantLeaves(_ path: String) -> [String] {
-            if let memo = descendantMemo[path] { return memo }
+            let key = BrowsePathKey(path)
+            if let memo = descendantMemo[key] { return memo }
             var out: [String] = []
-            for child in childrenMap[path] ?? [] where child.isFolder {
+            for child in childrenMap[key] ?? [] where child.isFolder {
                 let childPath = BrowseModel.fullPath(path, child.name)
                 if BrowseModel.hasOnlyImages(child) {
                     out.append(childPath)
                 }
                 out.append(contentsOf: descendantLeaves(childPath))
             }
-            descendantMemo[path] = out
+            descendantMemo[key] = out
             return out
         }
 
-        var leaves: [String: [String]] = [:]
+        var leaves: [BrowsePathKey: [String]] = [:]
         var rootOut: [String] = roots.contains(where: { $0.isImage }) ? [""] : []
         rootOut.append(contentsOf: descendantLeaves(""))
-        leaves[""] = rootOut
+        leaves[BrowsePathKey("")] = rootOut
 
-        for (path, node) in nodes {
+        for (key, node) in nodes {
             var out: [String] = []
             if BrowseModel.hasImages(node) {
-                out.append(path)
+                out.append(key.path)
             }
-            out.append(contentsOf: descendantLeaves(path))
-            leaves[path] = out
+            out.append(contentsOf: descendantLeaves(key.path))
+            leaves[key] = out
         }
 
         nodesByPath = nodes
@@ -72,11 +96,11 @@ public struct BrowseIndex: Equatable {
     }
 
     public func node(at path: String) -> TreeNode? {
-        nodesByPath[path]
+        nodesByPath[BrowsePathKey(path)]
     }
 
     public func children(at path: String) -> [TreeNode] {
-        childrenByPath[path] ?? []
+        childrenByPath[BrowsePathKey(path)] ?? []
     }
 
     public func folders(at path: String) -> [(path: String, node: TreeNode)] {
@@ -86,6 +110,6 @@ public struct BrowseIndex: Equatable {
     }
 
     public func leafPaths(under path: String) -> [String] {
-        leafPathsByPath[path] ?? []
+        leafPathsByPath[BrowsePathKey(path)] ?? []
     }
 }

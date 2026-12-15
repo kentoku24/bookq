@@ -6,6 +6,16 @@ import XCTest
 /// identity/accessibility stability and the server-resolved-cover migration
 /// before UIKit rendering depends on them.
 final class BrowseCellModelTests: XCTestCase {
+
+    func testCellIDsAreByteExactForCanonicallyEquivalentPaths() {
+        let precomposed = "\u{30AC}"
+        let decomposed = "\u{30AB}\u{3099}"
+        XCTAssertEqual(precomposed, decomposed)
+        XCTAssertNotEqual(
+            BrowseCellModel.id(for: .folder, path: precomposed),
+            BrowseCellModel.id(for: .folder, path: decomposed))
+    }
+
     private let api = StubURLProtocol.api()
 
     func testTileAndSelfTileIdentifiersRemainDistinctAndStable() {

@@ -53,6 +53,27 @@ final class BrowseModelTests: XCTestCase {
         XCTAssertEqual(hit?.name, "wrap/x")
     }
 
+    /// Linux library filenames preserve Unicode normalization bytes, while
+    /// Swift String equality treats canonically equivalent text as equal.
+    /// Server paths are byte identities: the composed/decomposed siblings
+    /// must both remain independently addressable.
+    func testNodeAtUnicodeCanonicalEquivalentsAreByteExact() {
+        let precomposed = "\u{30AC}"          // ガ
+        let decomposed = "\u{30AB}\u{3099}"  // カ + combining dakuten
+        XCTAssertEqual(precomposed, decomposed)  // canonical equivalence remains true
+        XCTAssertNotEqual(Array(precomposed.utf8), Array(decomposed.utf8))
+
+        let tree = [
+            folder(precomposed, children: [image("precomposed.png")]),
+            folder(decomposed, children: [image("decomposed.png")]),
+        ]
+
+        XCTAssertEqual(BrowseModel.node(at: precomposed, in: tree)?
+            .children?.first?.name, "precomposed.png")
+        XCTAssertEqual(BrowseModel.node(at: decomposed, in: tree)?
+            .children?.first?.name, "decomposed.png")
+    }
+
     // MARK: level entries & self tiles
 
     func testSelfTilesMixedOnly() {

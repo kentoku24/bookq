@@ -36,6 +36,26 @@ final class BrowseIndexTests: XCTestCase {
         XCTAssertEqual(index.folders(at: "Series").map(\.node.name), ["ep2", "ep1"])
     }
 
+    /// Canonical-equivalent Unicode folder names are distinct server paths.
+    /// The index must not let Swift String key equality collapse either one.
+    func testUnicodeCanonicalEquivalentSiblingsRemainDistinct() {
+        let precomposed = "\u{30AC}"
+        let decomposed = "\u{30AB}\u{3099}"
+        let roots = [
+            folder(precomposed, children: [image("precomposed.png")]),
+            folder(decomposed, children: [image("decomposed.png")]),
+        ]
+        let index = BrowseIndex(roots: roots)
+
+        XCTAssertEqual(index.node(at: precomposed)?.children?.first?.name,
+                       "precomposed.png")
+        XCTAssertEqual(index.node(at: decomposed)?.children?.first?.name,
+                       "decomposed.png")
+        XCTAssertEqual(index.folders(at: "").map { Array($0.path.utf8) },
+                       [Array(precomposed.utf8), Array(decomposed.utf8)])
+        XCTAssertEqual(Set(index.leafPaths(under: "").map { Array($0.utf8) }).count, 2)
+    }
+
     /// Mirror LibraryStore.leafPaths semantics exactly:
     /// - querying "" prepends "" only for loose root images;
     /// - mixed self paths are included when querying that folder itself;

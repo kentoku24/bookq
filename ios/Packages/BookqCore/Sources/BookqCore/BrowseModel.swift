@@ -9,6 +9,19 @@ public enum BrowseModel {
         parent.isEmpty ? name : parent + "/" + name
     }
 
+    /// Server paths are UTF-8 byte identities. Swift `String` equality is
+    /// Unicode-canonical, so precomposed/decomposed filenames that are
+    /// distinct on the Linux library filesystem would otherwise collapse.
+    public static func pathEquals(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    /// Byte-exact path prefix companion to `pathEquals` — including the
+    /// caller-supplied separator in `prefix` keeps flattened names opaque.
+    public static func pathHasPrefix(_ path: String, _ prefix: String) -> Bool {
+        path.utf8.starts(with: prefix.utf8)
+    }
+
     /// `folderHasOnlyImages`: children exist and every child is type "image".
     public static func hasOnlyImages(_ node: TreeNode) -> Bool {
         guard let children = node.children, !children.isEmpty else { return false }
@@ -31,12 +44,12 @@ public enum BrowseModel {
     /// Node names may contain "/" and are NEVER split.
     public static func node(at path: String, in roots: [TreeNode]) -> TreeNode? {
         if path.isEmpty { return nil }
-        for node in roots where node.name == path {
+        for node in roots where pathEquals(node.name, path) {
             return node
         }
         for node in roots {
             let full = node.name
-            if path.hasPrefix(full + "/") {
+            if pathHasPrefix(path, full + "/") {
                 if let found = find(path, in: node.children ?? [], parent: full) {
                     return found
                 }
@@ -48,7 +61,7 @@ public enum BrowseModel {
     private static func find(_ path: String, in nodes: [TreeNode], parent: String) -> TreeNode? {
         for node in nodes {
             let full = parent + "/" + node.name
-            if full == path { return node }
+            if pathEquals(full, path) { return node }
             if path.hasPrefix(full + "/"),
                let found = find(path, in: node.children ?? [], parent: full) {
                 return found

@@ -40,7 +40,11 @@ struct BrowseCellModel: Hashable {
     }
 
     static func id(for kind: Kind, path: String) -> String {
-        "\(kind.rawValue)|\(path)"
+        // Diffable identity must be byte-exact. Swift String equality is
+        // Unicode-canonical, while Linux library filenames can carry both
+        // sides of a canonically equivalent pair as distinct server paths.
+        let encoded = Data(path.utf8).base64EncodedString()
+        return "\(kind.rawValue)|\(encoded)"
     }
 
     /// Build one cell from browse/search state without retaining the source
