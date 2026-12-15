@@ -12,6 +12,21 @@ private enum OfflinePathEncoding {
             ? "__root__"
             : leaf.addingPercentEncoding(withAllowedCharacters: cs) ?? "__root__"
     }
+
+    /// Strip an exact `leaf + "/"` prefix in the same UTF-8 view used for
+    /// the prefix test. `String.dropFirst` counts grapheme clusters; a page
+    /// whose name starts with a combining mark can share one cluster with
+    /// the separator and lose that mark. Byte slicing preserves the exact
+    /// server filename while remaining safe because the matched prefix ends
+    /// at a scalar boundary.
+    static func leafRelativePath(_ rel: String, leaf: String) -> String? {
+        if leaf.isEmpty { return rel }
+        let prefix = leaf + "/"
+        guard BrowseModel.pathHasPrefix(rel, prefix) else { return nil }
+        let index = rel.utf8.index(
+            rel.utf8.startIndex, offsetBy: prefix.utf8.count)
+        return String(decoding: rel.utf8[index...], as: UTF8.self)
+    }
 }
 
 /// Thread-safe snapshot of the offline path shape used by the media pipeline.
@@ -50,16 +65,17 @@ private final class OfflineMediaPathIndex: @unchecked Sendable {
     /// evaluated against the immutable snapshot rather than MainActor state.
     func localFileURL(remoteURL url: URL) -> URL? {
         let (root, leaves) = snapshot()
-        var path = url.path
+        var path = url.path(percentEncoded: true)
         for prefix in ["/view/", "/image/", "/thumb/"] where path.hasPrefix(prefix) {
             path.removeFirst(prefix.count)
+            // Decode the wire form exactly once: a literal percent in the
+            // server filename stays "%" instead of collapsing into a space.
             guard let rel = path.removingPercentEncoding else { return nil }
             var best: (leaf: String, name: String)?
-            for leaf in leaves
-            where leaf.isEmpty || BrowseModel.pathHasPrefix(rel, leaf + "/") {
-                let name = leaf.isEmpty
-                    ? rel : String(rel.dropFirst(leaf.count + 1))
-                if !name.isEmpty, (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
+            for leaf in leaves {
+                guard let name = OfflinePathEncoding.leafRelativePath(rel, leaf: leaf),
+                      !name.isEmpty else { continue }
+                if (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
                     best = (leaf, name)
                 }
             }
@@ -238,17 +254,18 @@ final class OfflineStore: ObservableObject {
     /// `sub/01.jpg` saves under `dir(work.cbz)/sub/01.jpg`, so splitting
     /// at the last "/" would look in the wrong leaf.
     func localFileURL(remoteURL url: URL) -> URL? {
-        var path = url.path
+        var path = url.path(percentEncoded: true)
         for prefix in ["/view/", "/image/", "/thumb/"] where path.hasPrefix(prefix) {
             path.removeFirst(prefix.count)
+            // Decode the wire form exactly once: a literal percent in the
+            // server filename stays "%" instead of collapsing into a space.
             guard let rel = path.removingPercentEncoding else { return nil }
             // Longest recorded leaf that prefixes the remote path.
             var best: (leaf: String, name: String)?
-            for leaf in records.values.map(\.folder)
-            where leaf.isEmpty || BrowseModel.pathHasPrefix(rel, leaf + "/") {
-                let name = leaf.isEmpty
-                    ? rel : String(rel.dropFirst(leaf.count + 1))
-                if !name.isEmpty, (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
+            for leaf in records.values.map(\.folder) {
+                guard let name = OfflinePathEncoding.leafRelativePath(rel, leaf: leaf),
+                      !name.isEmpty else { continue }
+                if (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
                     best = (leaf, name)
                 }
             }

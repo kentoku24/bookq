@@ -1,4 +1,5 @@
 import XCTest
+import BookqCore
 @testable import Bookq
 
 /// OfflineStore state-machine and path tests — mirrors storeAdapter.js
@@ -29,6 +30,15 @@ final class OfflineStoreTests: XCTestCase {
     private func wiredStore() -> OfflineStore {
         let api = StubURLProtocol.api()
         return OfflineStore(apiProvider: { api }, root: root)
+    }
+
+    /// Build URLs the same way BookqAPI does: path encoding belongs in
+    /// percentEncodedPath. URL(string:) is not a faithful test constructor
+    /// for mixed raw-Unicode/already-encoded paths.
+    private func encodedPathURL(_ encodedPath: String) -> URL {
+        var comps = URLComponents(string: "https://x.example")!
+        comps.percentEncodedPath = encodedPath
+        return comps.url!
     }
 
     // MARK: buttonState ordering (confirm > deleting > stopping >
@@ -112,10 +122,9 @@ final class OfflineStoreTests: XCTestCase {
             at: store.dirURL(for: leaf), withIntermediateDirectories: true)
         let f = store.fileURL(folder: leaf, name: "p 1.jpg")
         try Data([1]).write(to: f)
-        let base = URL(string: "https://x.example")!
+        let encoded = ImageURL.encodePath("作品B/第1話/p 1.jpg")
         for prefix in ["/view/", "/image/", "/thumb/"] {
-            let url = URL(string: prefix +
-                          "作品B/第1話/p%201.jpg", relativeTo: base)!
+            let url = encodedPathURL(prefix + encoded)
             XCTAssertEqual(store.localFileURL(remoteURL: url), f)
         }
     }
@@ -131,7 +140,8 @@ final class OfflineStoreTests: XCTestCase {
             at: nested, withIntermediateDirectories: true)
         let f = store.fileURL(folder: leaf, name: "sub/p1.jpg")
         try Data([1]).write(to: f)
-        let url = URL(string: "https://x.example/view/work.cbz/sub/p1.jpg")!
+        let url = encodedPathURL(
+            "/view/" + ImageURL.encodePath("work.cbz/sub/p1.jpg"))
         XCTAssertEqual(store.localFileURL(remoteURL: url), f)
         XCTAssertEqual(store.mediaFileURL(remoteURL: url), f,
                        "pipeline resolver must use the same longest-leaf mapping")
@@ -374,6 +384,55 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertNotNil(reloaded.record(for: de))
     }
 
+
+    /// UTF-8 prefix slicing must preserve a combining mark at the start of
+    /// the page name. Grapheme-based dropping treats the "/" plus that mark
+    /// as one cluster and would resolve the distinct plain-named sibling.
+    func testRemoteURLMappingPreservesLeadingCombiningMarkInPageName() throws {
+        let leaf = "作品"
+        let combining = "\u{0301}1.jpg"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+        let combiningFile = store.fileURL(folder: leaf, name: combining)
+        let plainFile = store.fileURL(folder: leaf, name: "1.jpg")
+        try Data([1]).write(to: combiningFile)
+        try Data([2]).write(to: plainFile)
+        putRecord(leaf, cached: 2, total: 2, names: [combining, "1.jpg"])
+
+        let combiningURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(leaf)/\(combining)"))
+        let plainURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(leaf)/1.jpg"))
+
+        XCTAssertEqual(store.localFileURL(remoteURL: combiningURL), combiningFile)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: combiningURL), combiningFile)
+        XCTAssertEqual(store.localFileURL(remoteURL: plainURL), plainFile)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: plainURL), plainFile)
+    }
+
+    /// The resolver must decode the wire path exactly once: a literal `%20`
+    /// in the server-side filename is distinct from a space.
+    func testRemoteURLMappingDoesNotDoubleDecodePercentLiteral() throws {
+        let leaf = "pct"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+        let percentFile = store.fileURL(folder: leaf, name: "a%20b.jpg")
+        let spaceFile = store.fileURL(folder: leaf, name: "a b.jpg")
+        try Data([1]).write(to: percentFile)
+        try Data([2]).write(to: spaceFile)
+        putRecord(leaf, cached: 2, total: 2, names: ["a%20b.jpg", "a b.jpg"])
+
+        let percentURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("pct/a%20b.jpg"))
+        let spaceURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("pct/a b.jpg"))
+
+        XCTAssertEqual(store.localFileURL(remoteURL: percentURL), percentFile)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: percentURL), percentFile)
+        XCTAssertEqual(store.localFileURL(remoteURL: spaceURL), spaceFile)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: spaceURL), spaceFile)
+    }
+
     /// Offline media resolution must not serve the precomposed work's bytes
     /// for a decomposed URL merely because Swift strings compare equal.
     func testRemoteURLMappingDoesNotCrossCanonicalEquivalentLeaves() throws {
@@ -385,8 +444,10 @@ final class OfflineStoreTests: XCTestCase {
         try Data([1]).write(to: file)
         putRecord(pre, cached: 1, total: 1, names: ["p1.jpg"])
 
-        let preURL = URL(string: "https://x.example/view/\(pre)/p1.jpg")!
-        let deURL = URL(string: "https://x.example/view/\(de)/p1.jpg")!
+        let preURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(pre)/p1.jpg"))
+        let deURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(de)/p1.jpg"))
 
         XCTAssertEqual(store.localFileURL(remoteURL: preURL), file)
         XCTAssertNil(store.localFileURL(remoteURL: deURL))
