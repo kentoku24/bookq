@@ -356,6 +356,25 @@ final class LibraryStoreTests: XCTestCase {
                        "record write should cause exactly one lazy rebuild")
     }
 
+    /// Offline readability follows the same byte-exact server-path identity
+    /// as the download records: a saved precomposed leaf must not make its
+    /// decomposed sibling readable.
+    func testCanonicalEquivalentOfflineDownloadDoesNotMarkSiblingReadable() async {
+        let pre = "ガ"
+        let de = "カ\u{3099}"
+        let tree: [[String: Any]] = [
+            ["name": pre, "type": "folder", "children":
+                [["name": "p1.png", "type": "image"]]],
+            ["name": de, "type": "folder", "children":
+                [["name": "p1.png", "type": "image"]]],
+        ]
+        let s = await loadedOfflineStore(tree)
+        s.offline?.testPut(leafRec(pre))
+
+        XCTAssertTrue(s.workReadable(pre))
+        XCTAssertFalse(s.workReadable(de))
+        XCTAssertFalse(s.subtreeHasDownload(de))
+    }
 }
 
 /// AppModel.initialPageRef — web `_resolveInitialPageRef`/`_pickRef`
@@ -423,6 +442,7 @@ final class InitialPageRefTests: XCTestCase {
             folder: "ghost", tree: [], images: { [] }, savedPage: nil)
         XCTAssertNil(ref)
     }
+
 
 }
 

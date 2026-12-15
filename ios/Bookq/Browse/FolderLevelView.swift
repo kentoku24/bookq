@@ -182,7 +182,7 @@ struct FolderLevelView: View {
             unavailable: unavailable,
             showsOfflineButton: !leaves.isEmpty,
             offlineState: offline.buttonState(path, leaves: leaves),
-            offlineProgress: offline.progressPct[path] ?? partial.pct,
+            offlineProgress: offline.progressFraction(for: path) ?? partial.pct,
             offlineCached: partial.cached,
             offlineTotal: partial.total)
     }
@@ -202,7 +202,7 @@ struct FolderLevelView: View {
             unavailable: library.tileUnavailable(path: path, episodeLike: true),
             showsOfflineButton: true,
             offlineState: offline.buttonState(path, leaves: leaves),
-            offlineProgress: offline.progressPct[path] ?? partial.pct,
+            offlineProgress: offline.progressFraction(for: path) ?? partial.pct,
             offlineCached: partial.cached,
             offlineTotal: partial.total)
     }

@@ -148,20 +148,20 @@ final class OfflineStoreTests: XCTestCase {
         s1.testPut(OfflineStore.LeafRecord(
             folder: "w", pageCount: 1, cachedCount: 1, bytes: 1,
             thumb: nil, names: ["p1.jpg"], addedAt: 1, lastReadAt: 1))
-        XCTAssertEqual(s1.records.count, 1)
+        XCTAssertEqual(s1.allRecords.count, 1)
         // Same root, different account → nothing visible.
         let s2 = OfflineStore(apiProvider: { nil },
                               scopeProvider: { "h1|b@x" }, root: root)
-        XCTAssertTrue(s2.records.isEmpty)
+        XCTAssertTrue(s2.allRecords.isEmpty)
         // Same account, different server → also isolated.
         let s3 = OfflineStore(apiProvider: { nil },
                               scopeProvider: { "h2|a@x" }, root: root)
-        XCTAssertTrue(s3.records.isEmpty)
+        XCTAssertTrue(s3.allRecords.isEmpty)
         // scopeChanged() on a live store drops in-memory state and
         // reloads the new scope's records.
         scope = "h1|b@x"
         s1.scopeChanged()
-        XCTAssertTrue(s1.records.isEmpty)
+        XCTAssertTrue(s1.allRecords.isEmpty)
     }
 
     // MARK: legacy migration (review fix — pre-scope data must not vanish)
@@ -190,7 +190,7 @@ final class OfflineStoreTests: XCTestCase {
 
         let s = OfflineStore(apiProvider: { nil },
                              scopeProvider: { "h1|a@x" }, root: root)
-        XCTAssertEqual(s.records[leaf]?.cachedCount, 1)
+        XCTAssertEqual(s.record(for: leaf)?.cachedCount, 1)
         XCTAssertNotNil(s.localFileURL(folder: leaf, name: "p1.jpg"))
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: root.appendingPathComponent("works.json").path))
@@ -244,7 +244,7 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dirA.path))
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: dirB.appendingPathComponent("p1.jpg").path))
-        XCTAssertNotNil(s.records[leaf])
+        XCTAssertNotNil(s.record(for: leaf))
     }
 
     // MARK: downloadedNames filters to existing files
@@ -293,7 +293,7 @@ final class OfflineStoreTests: XCTestCase {
         s.stop(path: "w")
         var rec: OfflineStore.LeafRecord?
         for _ in 0..<300 {
-            rec = s.records["w"]
+            rec = s.record(for: "w")
             if rec != nil { break }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -314,11 +314,11 @@ final class OfflineStoreTests: XCTestCase {
         }
         let s = wiredStore()
         s.download(path: "w", leaves: ["w"])
-        XCTAssertTrue(s.listing.contains("w"))
+        XCTAssertTrue(s.isListing("w"))
         s.stop(path: "w")
         try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertNil(s.records["w"])
-        XCTAssertFalse(s.listing.contains("w"))
+        XCTAssertNil(s.record(for: "w"))
+        XCTAssertFalse(s.isListing("w"))
         XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .idle)
     }
 
@@ -330,4 +330,67 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(fired, 1)
         XCTAssertEqual(store.buttonState("a", leaves: ["a"]), .idle)
     }
+
+    /// Unicode canonical equivalents are distinct server objects. Saving
+    /// only the precomposed work must not make the decomposed sibling look
+    /// downloaded, and deleting the untouched sibling must not remove the
+    /// saved work's record.
+    func testCanonicalEquivalentOfflineRecordsRemainDistinct() async throws {
+        let pre = "Works/ガ"
+        let de = "Works/カ\u{3099}"
+        putRecord(pre, cached: 1, total: 1, names: ["p1.jpg"])
+
+        XCTAssertEqual(store.buttonState(pre, leaves: [pre]), .complete)
+        XCTAssertEqual(store.buttonState(de, leaves: [de]), .idle)
+
+        store.delete(path: de, leaves: [de])
+        for _ in 0..<200 {
+            if store.buttonState(de, leaves: [de]) == .idle { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertNotNil(store.record(for: pre))
+        XCTAssertNil(store.record(for: de))
+        XCTAssertEqual(store.buttonState(pre, leaves: [pre]), .complete)
+    }
+
+    /// v2 persistence keeps byte-distinct records across a store restart;
+    /// `LeafRecord.folder` remains the exact server path while the JSON key
+    /// is only a storage encoding.
+    func testCanonicalEquivalentOfflineRecordsPersistAcrossReload() throws {
+        let pre = "Works/ガ"
+        let de = "Works/カ\u{3099}"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: pre), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: de), withIntermediateDirectories: true)
+        putRecord(pre, cached: 1, total: 1, names: ["p1.jpg"])
+        putRecord(de, cached: 1, total: 1, names: ["p1.jpg"])
+
+        let reloaded = OfflineStore(apiProvider: { nil }, root: root)
+
+        XCTAssertEqual(reloaded.allRecords.count, 2)
+        XCTAssertNotNil(reloaded.record(for: pre))
+        XCTAssertNotNil(reloaded.record(for: de))
+    }
+
+    /// Offline media resolution must not serve the precomposed work's bytes
+    /// for a decomposed URL merely because Swift strings compare equal.
+    func testRemoteURLMappingDoesNotCrossCanonicalEquivalentLeaves() throws {
+        let pre = "Works/ガ"
+        let de = "Works/カ\u{3099}"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: pre), withIntermediateDirectories: true)
+        let file = store.fileURL(folder: pre, name: "p1.jpg")
+        try Data([1]).write(to: file)
+        putRecord(pre, cached: 1, total: 1, names: ["p1.jpg"])
+
+        let preURL = URL(string: "https://x.example/view/\(pre)/p1.jpg")!
+        let deURL = URL(string: "https://x.example/view/\(de)/p1.jpg")!
+
+        XCTAssertEqual(store.localFileURL(remoteURL: preURL), file)
+        XCTAssertNil(store.localFileURL(remoteURL: deURL))
+        XCTAssertNil(store.mediaFileURL(remoteURL: deURL))
+    }
+
 }

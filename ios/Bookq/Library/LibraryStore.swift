@@ -277,19 +277,22 @@ final class LibraryStore: ObservableObject {
 
     /// Any usable download record at all.
     func hasAnyDownload() -> Bool {
-        offline?.records.values.contains { $0.cachedCount > 0 } ?? false
+        offline?.allRecords.contains { $0.cachedCount > 0 } ?? false
     }
 
     /// `path`'s subtree (incl. its own record) holds a download.
     func subtreeHasDownload(_ path: String) -> Bool {
-        guard let recs = offline?.records, !path.isEmpty else { return false }
-        return recs.contains { $0.value.cachedCount > 0
-            && ($0.key == path || $0.key.hasPrefix(path + "/")) }
+        guard let offline, !path.isEmpty else { return false }
+        return offline.allRecords.contains { rec in
+            rec.cachedCount > 0
+                && (BrowseModel.pathEquals(rec.folder, path)
+                    || BrowseModel.pathHasPrefix(rec.folder, path + "/"))
+        }
     }
 
     /// A leaf's own record is present and non-empty (web `_isReadablePath`).
     func readable(_ leaf: String) -> Bool {
-        (offline?.records[leaf]?.cachedCount ?? 0) > 0
+        (offline?.record(for: leaf)?.cachedCount ?? 0) > 0
     }
 
     /// `_offlineWorkReadable`: EVERY leaf path of the work must carry a
@@ -351,7 +354,7 @@ final class LibraryStore: ObservableObject {
         tiles = tiles.filter { $0.path.isEmpty || keep.contains($0.path) }
         if path.isEmpty, readable(""),
            !tiles.contains(where: { $0.path.isEmpty }),
-           let rec = offline?.records[""] {
+           let rec = offline?.record(for: "") {
             tiles.append(("", TreeNode(name: "", type: "folder",
                 children: rec.names.map { TreeNode(name: $0, type: "image") })))
         }

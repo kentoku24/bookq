@@ -1,3 +1,4 @@
+import BookqCore
 import Combine
 import Foundation
 import UIKit
@@ -55,10 +56,10 @@ private final class OfflineMediaPathIndex: @unchecked Sendable {
             guard let rel = path.removingPercentEncoding else { return nil }
             var best: (leaf: String, name: String)?
             for leaf in leaves
-            where leaf.isEmpty || rel.hasPrefix(leaf + "/") {
+            where leaf.isEmpty || BrowseModel.pathHasPrefix(rel, leaf + "/") {
                 let name = leaf.isEmpty
                     ? rel : String(rel.dropFirst(leaf.count + 1))
-                if !name.isEmpty, (best?.leaf.count ?? -1) < leaf.count {
+                if !name.isEmpty, (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
                     best = (leaf, name)
                 }
             }
@@ -96,11 +97,21 @@ final class OfflineStore: ObservableObject {
         case deleting, listing
     }
 
+    /// Keys are `ServerPathEncoding` ASCII keys, never raw server paths.
+    /// `LeafRecord.folder` remains the exact wire/filesystem path and is the
+    /// authoritative decode target. External callers use `record(for:)` or
+    /// `allRecords` so canonical-equivalent Unicode paths cannot collapse.
     @Published private(set) var records: [String: LeafRecord] = [:] {
         didSet {
             mediaPathIndex.update(
-                scopedRoot: scopedRoot, leaves: records.keys.sorted())
+                scopedRoot: scopedRoot,
+                leaves: records.values.map(\.folder).sorted())
         }
+    }
+
+    private struct PersistedRecords: Codable {
+        var version: Int
+        var records: [String: LeafRecord]
     }
     @Published private(set) var downloading: Set<String> = []
     @Published private(set) var stopping: Set<String> = []
@@ -233,11 +244,11 @@ final class OfflineStore: ObservableObject {
             guard let rel = path.removingPercentEncoding else { return nil }
             // Longest recorded leaf that prefixes the remote path.
             var best: (leaf: String, name: String)?
-            for leaf in records.keys
-            where leaf.isEmpty || rel.hasPrefix(leaf + "/") {
+            for leaf in records.values.map(\.folder)
+            where leaf.isEmpty || BrowseModel.pathHasPrefix(rel, leaf + "/") {
                 let name = leaf.isEmpty
                     ? rel : String(rel.dropFirst(leaf.count + 1))
-                if !name.isEmpty, (best?.leaf.count ?? -1) < leaf.count {
+                if !name.isEmpty, (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
                     best = (leaf, name)
                 }
             }
@@ -257,21 +268,67 @@ final class OfflineStore: ObservableObject {
         mediaPathIndex.localFileURL(remoteURL: url)
     }
 
+    private func key(for path: String) -> String {
+        ServerPathEncoding.key(for: path)
+    }
+
+    func record(for path: String) -> LeafRecord? {
+        records[key(for: path)]
+    }
+
+    var allRecords: [LeafRecord] {
+        records.values.sorted {
+            $0.folder.utf8.lexicographicallyPrecedes($1.folder.utf8)
+        }
+    }
+
+    func progressFraction(for path: String) -> Double? {
+        progressPct[key(for: path)]
+    }
+
+    func isDownloading(_ path: String) -> Bool {
+        downloading.contains(key(for: path))
+    }
+
+    func isListing(_ path: String) -> Bool {
+        listing.contains(key(for: path))
+    }
+
     // MARK: - Records / persistence
 
     private var recordsURL: URL { scopedRoot.appendingPathComponent("works.json") }
 
     private func load() {
-        guard let data = try? Data(contentsOf: recordsURL),
-              let decoded = try? JSONDecoder().decode([String: LeafRecord].self, from: data) else {
+        guard let data = try? Data(contentsOf: recordsURL) else {
             records = [:]; return
         }
-        records = decoded
+        // v2 wraps the map explicitly. v1 files were bare dictionaries keyed
+        // by raw paths; migrate each authoritative `folder` into a byte-exact
+        // encoded key. Existing canonical collisions cannot be recovered, but
+        // new writes no longer create them.
+        if let persisted = try? JSONDecoder().decode(PersistedRecords.self, from: data),
+           persisted.version == 2 {
+            records = canonicalRecords(persisted.records)
+        } else if let legacy = try? JSONDecoder().decode([String: LeafRecord].self, from: data) {
+            records = canonicalRecords(legacy)
+            persist()
+        } else {
+            records = [:]
+        }
+    }
+
+    private func canonicalRecords(_ input: [String: LeafRecord]) -> [String: LeafRecord] {
+        var out: [String: LeafRecord] = [:]
+        for (_, rec) in input {
+            out[key(for: rec.folder)] = rec
+        }
+        return out
     }
 
     private func persist() {
         try? fm.createDirectory(at: scopedRoot, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(records) {
+        let payload = PersistedRecords(version: 2, records: records)
+        if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: recordsURL, options: .atomic)
         }
     }
@@ -279,9 +336,9 @@ final class OfflineStore: ObservableObject {
     /// Drop records whose directory vanished (files deleted externally).
     private func pruneOrphans() {
         var dirty = false
-        for (k, rec) in records where !fm.fileExists(atPath: dirURL(for: k).path)
+        for (k, rec) in records where !fm.fileExists(atPath: dirURL(for: rec.folder).path)
             || rec.cachedCount <= 0 {
-            if fm.fileExists(atPath: dirURL(for: k).path) && rec.cachedCount > 0 {
+            if fm.fileExists(atPath: dirURL(for: rec.folder).path) && rec.cachedCount > 0 {
                 continue
             }
             records.removeValue(forKey: k); dirty = true
@@ -296,7 +353,7 @@ final class OfflineStore: ObservableObject {
 
     /// Test hook — inject a record without a download.
     func testPut(_ rec: LeafRecord) {
-        records[rec.folder] = rec
+        records[key(for: rec.folder)] = rec
         persist()
     }
 
@@ -309,17 +366,17 @@ final class OfflineStore: ObservableObject {
         for lp in leaves {
             var from = lp.startIndex
             while let i = lp[from...].firstIndex(of: "/") {
-                ancestors.insert(String(lp[lp.startIndex..<i]))
+                ancestors.insert(key(for: String(lp[lp.startIndex..<i])))
                 from = lp.index(after: i)
             }
         }
-        return leaves.filter { !ancestors.contains($0) }
+        return leaves.filter { !ancestors.contains(key(for: $0)) }
     }
 
     func partialProgress(leaves: [String]) -> (cached: Int, total: Int, pct: Double) {
         var cached = 0, total = 0, cachedLeaves = 0
         for lp in leafMost(leaves) {
-            if let rec = records[lp] {
+            if let rec = record(for: lp) {
                 cached += rec.cachedCount
                 total += rec.pageCount
                 if rec.cachedCount > 0 { cachedLeaves += 1 }
@@ -333,19 +390,20 @@ final class OfflineStore: ObservableObject {
     }
 
     func isFolderOffline(_ path: String, leaves: [String]) -> Bool {
-        if records[path] != nil { return true }
-        if leaves.count > 1 || (leaves.count == 1 && leaves[0] != path) {
-            return !leaves.isEmpty && leaves.allSatisfy { records[$0] != nil }
+        if record(for: path) != nil { return true }
+        if leaves.count > 1 || (leaves.count == 1 && !BrowseModel.pathEquals(leaves[0], path)) {
+            return !leaves.isEmpty && leaves.allSatisfy { record(for: $0) != nil }
         }
         return false
     }
 
     func buttonState(_ path: String, leaves: [String]) -> BtnState {
-        if confirming.contains(path) { return .confirmDelete }
-        if deleting.contains(path) { return .deleting }
-        if stopping.contains(path) { return .stopping }
-        if downloading.contains(path) {
-            return listing.contains(path) ? .listing : .downloading
+        let k = key(for: path)
+        if confirming.contains(k) { return .confirmDelete }
+        if deleting.contains(k) { return .deleting }
+        if stopping.contains(k) { return .stopping }
+        if downloading.contains(k) {
+            return listing.contains(k) ? .listing : .downloading
         }
         let p = partialProgress(leaves: leaves)
         if p.pct > 0 && p.pct < 1 { return .partial }
@@ -362,20 +420,22 @@ final class OfflineStore: ObservableObject {
         guard onlineProvider() else {
             showToast("オフラインのため開始できません"); return
         }
-        guard tasks[path] == nil, api != nil else { return }
-        downloading.insert(path)
-        listing.insert(path)
-        stopRequested.remove(path)
+        let k = key(for: path)
+        guard tasks[k] == nil, api != nil else { return }
+        downloading.insert(k)
+        listing.insert(k)
+        stopRequested.remove(k)
         showToast(nil)
-        tasks[path] = Task { await self.runDownload(path: path, leaves: leaves) }
+        tasks[k] = Task { await self.runDownload(path: path, operationKey: k, leaves: leaves) }
     }
 
     /// Tap while downloading → abort, keep partial (web single-tap stop).
     func stop(path: String) {
-        guard downloading.contains(path) else { return }
-        stopping.insert(path)
-        stopRequested.insert(path)
-        tasks[path]?.cancel()
+        let k = key(for: path)
+        guard downloading.contains(k) else { return }
+        stopping.insert(k)
+        stopRequested.insert(k)
+        tasks[k]?.cancel()
     }
 
     private func checkAbort(_ path: String) throws {
@@ -393,38 +453,38 @@ final class OfflineStore: ObservableObject {
         return n.domain == NSURLErrorDomain && n.code == NSURLErrorCancelled
     }
 
-    private func runDownload(path: String, leaves: [String]) async {
+    private func runDownload(path: String, operationKey: String, leaves: [String]) async {
         defer {
-            tasks[path] = nil
-            downloading.remove(path)
-            stopping.remove(path)
-            listing.remove(path)
-            progressPct[path] = nil
+            tasks[operationKey] = nil
+            downloading.remove(operationKey)
+            stopping.remove(operationKey)
+            listing.remove(operationKey)
+            progressPct[operationKey] = nil
         }
         var leafFiles: [String: [String]] = [:]
         var totalFiles = 0
         do {
             // Listing phase
             for leaf in leaves {
-                try checkAbort(path)
+                try checkAbort(operationKey)
                 guard let api else { throw CancellationError() }
                 let names = try await api.images(folder: leaf)
-                leafFiles[leaf] = names
+                leafFiles[key(for: leaf)] = names
                 totalFiles += names.count
             }
-            listing.remove(path)
+            listing.remove(operationKey)
             if totalFiles == 0 { showToast("DL失敗: 画像が見つかりません"); return }
 
             var done = 0
             for leaf in leaves {
-                guard let names = leafFiles[leaf], !names.isEmpty else { continue }
+                guard let names = leafFiles[key(for: leaf)], !names.isEmpty else { continue }
                 try fm.createDirectory(at: dirURL(for: leaf),
                                        withIntermediateDirectories: true)
                 var bytes: Int64 = 0
                 var cached = 0
                 do {
                     for (i, name) in names.enumerated() {
-                        try checkAbort(path)
+                        try checkAbort(operationKey)
                         let dest = fileURL(folder: leaf, name: name)
                         if fm.fileExists(atPath: dest.path) {
                             bytes += (try? dest.resourceValues(forKeys: [.fileSizeKey])
@@ -444,9 +504,9 @@ final class OfflineStore: ObservableObject {
                         }
                         cached += 1
                         done += 1
-                        progressPct[path] = Double(done) / Double(totalFiles)
-                        if leaf != path {
-                            progressPct[leaf] = Double(i + 1) / Double(names.count)
+                        progressPct[operationKey] = Double(done) / Double(totalFiles)
+                        if !BrowseModel.pathEquals(leaf, path) {
+                            progressPct[key(for: leaf)] = Double(i + 1) / Double(names.count)
                         }
                     }
                     putRecord(leaf: leaf, pageCount: names.count, cached: cached,
@@ -475,8 +535,9 @@ final class OfflineStore: ObservableObject {
 
     private func putRecord(leaf: String, pageCount: Int, cached: Int,
                            bytes: Int64, thumb: String?, names: [String]) {
-        let old = records[leaf]
-        records[leaf] = LeafRecord(
+        let k = key(for: leaf)
+        let old = records[k]
+        records[k] = LeafRecord(
             folder: leaf, pageCount: pageCount, cachedCount: cached,
             bytes: bytes, thumb: thumb, names: names,
             addedAt: old?.addedAt ?? nowMs(), lastReadAt: nowMs())
@@ -485,10 +546,14 @@ final class OfflineStore: ObservableObject {
 
     /// `deleteWork` equivalent — every leaf record + the folder key itself.
     func delete(path: String, leaves: [String]) {
-        guard !deleting.contains(path) else { return }
-        deleting.insert(path)
-        confirming.remove(path)
-        let targets = Array(Set(leaves + [path]))
+        let pathKey = key(for: path)
+        guard !deleting.contains(pathKey) else { return }
+        deleting.insert(pathKey)
+        confirming.remove(pathKey)
+        var seen: Set<String> = []
+        let targets = (leaves + [path]).filter {
+            seen.insert(key(for: $0)).inserted
+        }
         // Bind to THIS scope's dirs now — dirURL() re-reads scopeProvider,
         // so resolving inside the Task could hit the next scope's dirs and
         // wipe a same-named work there. The stale-scope record is left
@@ -496,9 +561,9 @@ final class OfflineStore: ObservableObject {
         let dirs = targets.map { dirURL(for: $0) }
         let scope = lastScope
         Task {
-            defer { deleting.remove(path); showToast("削除しました") }
+            defer { deleting.remove(pathKey); showToast("削除しました") }
             for (i, t) in targets.enumerated() {
-                if lastScope == scope { records[t] = nil }
+                if lastScope == scope { records[key(for: t)] = nil }
                 try? fm.removeItem(at: dirs[i])
             }
             if lastScope == scope { persist() }
@@ -507,7 +572,7 @@ final class OfflineStore: ObservableObject {
 
     /// Cached image names for offline reading — listing ∩ existing files.
     func downloadedNames(leaf: String) -> [String]? {
-        guard let rec = records[leaf] else { return nil }
+        guard let rec = record(for: leaf) else { return nil }
         let present = rec.names.filter {
             fm.fileExists(atPath: fileURL(folder: leaf, name: $0).path)
         }
@@ -516,9 +581,10 @@ final class OfflineStore: ObservableObject {
 
     /// Reader entry — bump lastReadAt for LRU ordering (getOldest parity).
     func touchRead(leaf: String) {
-        guard var rec = records[leaf] else { return }
+        let k = key(for: leaf)
+        guard var rec = records[k] else { return }
         rec.lastReadAt = nowMs()
-        records[leaf] = rec
+        records[k] = rec
         persist()
     }
 
@@ -527,15 +593,16 @@ final class OfflineStore: ObservableObject {
     /// Tap on a COMPLETE button → arm confirm; second tap within 3s deletes.
     /// Mirrors `_confirmMap` + outside-click reset.
     func armConfirm(_ path: String, onSecond: () -> Void) {
-        if confirming.contains(path) {
-            confirming.remove(path)
+        let k = key(for: path)
+        if confirming.contains(k) {
+            confirming.remove(k)
             onSecond()
             return
         }
-        confirming.insert(path)
+        confirming.insert(k)
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            _ = await MainActor.run { self?.confirming.remove(path) }
+            _ = await MainActor.run { self?.confirming.remove(k) }
         }
     }
 

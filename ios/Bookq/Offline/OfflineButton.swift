@@ -15,7 +15,7 @@ struct OfflineButton: View {
     }
 
     private var pct: Double {
-        if let p = store.progressPct[path] { return p }
+        if let p = store.progressFraction(for: path) { return p }
         return store.partialProgress(leaves: leaves).pct
     }
 

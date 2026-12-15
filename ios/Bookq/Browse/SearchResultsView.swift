@@ -103,7 +103,7 @@ struct SearchResultsView: View {
             unavailable: false,
             showsOfflineButton: !leaves.isEmpty,
             offlineState: offline.buttonState(path, leaves: leaves),
-            offlineProgress: offline.progressPct[path] ?? partial.pct,
+            offlineProgress: offline.progressFraction(for: path) ?? partial.pct,
             offlineCached: partial.cached,
             offlineTotal: partial.total)
     }
