@@ -131,6 +131,24 @@ final class PerfMonitorTests: XCTestCase {
             atPath: base.appendingPathComponent("perf").path))
     }
 
+    func testCompactSummaryReportsActiveImageLoadSpans() throws {
+        let monitor = makeMonitor()
+        let cover = monitor.begin("bookq.ux.imageCoverLoad")
+        let page = monitor.begin("bookq.ux.imagePageLoad")
+
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(monitor.compactSummaryJSON().utf8)) as? [String: Any])
+        XCTAssertEqual(object["activeCoverLoads"] as? Int, 1)
+        XCTAssertEqual(object["activePageLoads"] as? Int, 1)
+
+        monitor.end(cover)
+        object = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(monitor.compactSummaryJSON().utf8)) as? [String: Any])
+        XCTAssertEqual(object["activeCoverLoads"] as? Int, 0)
+        XCTAssertEqual(object["activePageLoads"] as? Int, 1)
+        monitor.end(page)
+    }
+
     func testCompactSummaryContainsNoRawPathMetadata() {
         let monitor = makeMonitor(redact: true)
         monitor.mark("bookq.test.summary", meta: ["path": "秘密の場所"])
