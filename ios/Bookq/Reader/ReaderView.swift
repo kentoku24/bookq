@@ -56,6 +56,11 @@ struct ReaderView: View {
     /// True while `pos` is chasing `posTarget` — hit-testing/drag-lock
     /// wait because the on-screen slide is still in flight.
     @State private var posAnimating = false
+    /// Measurement-only signpost token for the currently accepted page turn.
+    /// A faster superseding turn cancels the previous span; paced turns end
+    /// when the chase actually settles, making repeated-turn latency visible
+    /// without changing production behavior when perf mode is off.
+    @State private var activePageTurnToken: String?
     /// Last accepted movement direction in spread-index space. The adaptive
     /// preheater keeps this corridor biased until a reverse turn replaces it.
     @State private var prefetchDirection = 1
@@ -97,6 +102,7 @@ struct ReaderView: View {
         .overlay(alignment: .top) { if showChrome { chrome } }
         .onDisappear {
             chaseTask?.cancel()
+            cancelActivePageTurn(reason: "readerClosed")
             saveCurrentPosition()
             progress.sync?.flush()          // pagehide → flush pending PUT
             ext.endPresentation()           // external display → back to mirroring
@@ -837,6 +843,30 @@ struct ReaderView: View {
 
     // MARK: - Navigation
 
+    private func beginPageTurn(direction: Int, targetSpread: Int) {
+        cancelActivePageTurn(reason: "superseded")
+        activePageTurnToken = PerfMonitor.shared.begin(
+            "bookq.ux.readerPageTurn",
+            key: "\(path)#\(targetSpread)",
+            animation: true,
+            meta: [
+                "direction": direction > 0 ? "forward" : "backward",
+                "targetSpread": String(targetSpread),
+            ])
+    }
+
+    private func finishActivePageTurn() {
+        guard let token = activePageTurnToken else { return }
+        PerfMonitor.shared.end(token, meta: ["outcome": "settled"])
+        activePageTurnToken = nil
+    }
+
+    private func cancelActivePageTurn(reason: String) {
+        guard let token = activePageTurnToken else { return }
+        PerfMonitor.shared.cancel(token, reason: reason)
+        activePageTurnToken = nil
+    }
+
     /// Spread-granularity turn — web navTurn/goNext/goPrev. Every turn
     /// path crosses chapters at the edges (taps, arrow keys; swipes
     /// cross via the book-wide drag clamp) — episode changes only ever
@@ -855,14 +885,16 @@ struct ReaderView: View {
         }
         guard work.spreads.indices.contains(t),
               let first = work.spreads[t].first else { return }
-        snapTo(first, in: work)
+        snapTo(first, in: work, measuredTurnDirection: dir)
     }
 
     /// Navigate to `idx` (any page — the spread it belongs to is the turn
     /// unit). `currentIdx` lands immediately; `pos` animates to the target
     /// spread unless `animated` is false (Home key, mode rebuilds).
-    private func snapTo(_ idx: Int, in work: ReaderWork, animated: Bool = true) {
+    private func snapTo(_ idx: Int, in work: ReaderWork, animated: Bool = true,
+                        measuredTurnDirection: Int? = nil) {
         guard idx >= 0 && idx < work.images.count else { return }
+        cancelActivePageTurn(reason: "superseded")
         // Programmatic navigation owns `pos` now — drop any in-flight
         // drag so chase ticks and finger deltas can't fight over it.
         dragBase = nil
@@ -872,6 +904,9 @@ struct ReaderView: View {
             return
         }
         if target != posTarget {
+            if let direction = measuredTurnDirection {
+                beginPageTurn(direction: direction, targetSpread: target)
+            }
             if animated {
                 animatePos(to: target)
             } else {
@@ -879,6 +914,7 @@ struct ReaderView: View {
                 posAnimating = false
                 posTarget = target
                 pos = CGFloat(target)
+                finishActivePageTurn()
             }
         }
         applyLanding(idx, in: work)
@@ -909,6 +945,7 @@ struct ReaderView: View {
                 last = now
                 if pos == CGFloat(posTarget) {
                     posAnimating = false
+                    finishActivePageTurn()
                     if let work {
                         preheat(around: currentIdx, in: work,
                                 direction: prefetchDirection, settled: true)
@@ -1022,6 +1059,7 @@ struct ReaderView: View {
             target = min(max(t, 0), n - 1)
         }
         if target != posTarget, let landing = work.spreads[safe: target]?.first {
+            beginPageTurn(direction: target > posTarget ? 1 : -1, targetSpread: target)
             applyLanding(landing, in: work)
         }
         animatePos(to: target)
