@@ -102,6 +102,41 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Reader/` | リーダー（`ReaderModel`=spread/chapter 組立、`ReaderView`=UI、`ZoomableScrollView`=ズーム、`ProgressSync`=進捗同期、`OverviewView`=複数ページグリッド） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 
+## ネイティブ描画 / パフォーマンス設計
+
+スクロールやページ送りの引っかかりを無くすため、ブラウズとリーダーの描画ホットパスを
+UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigation のみ）。
+
+- **画像パイプライン (`Browse/RemoteImageView.swift`)**: `RemoteImageLoader` は
+  URL + rendition (`maxPixelSize`) 単位で in-flight dedupe、`NSCache`（cost = 実
+  ピクセル × 4）でキャッシュ。デコード・ダウンサンプルは `CGImageSource` を
+  detached task 上で実行し、main actor では一切デコードしない。サムネイルはセル
+  の表示サイズから `pixelSize` を決めてダウンサンプルし、リーダーのフル解像度
+  はフルデコードする。prefetch は単一の直列・低優先度ランナーに 50ms の合流
+  遅延を付けて実行し、可視画像のデコードやページ送りを圧迫しない。
+- **ブラウズ (`Browse/BrowseCollectionView.swift`, `BrowseCell.swift`,
+  `BrowseItem.swift`)**: SwiftUI `LazyVStack` + `.id(items)` の再構築を廃止し、
+  `UICollectionView` + diffable data source の再利用セルへ。セルは純 UIKit
+  （AutoLayout なし）で、オフラインボタン・不可視トグル・進捗バーもネイティブ
+  描画。アイテム ID が安定している限り進捗/オフライン/可視性/ポーリング更新は
+  可視セルの in-place 再設定だけで済み、スクロール位置やデコード済みカバーを
+  破棄しない。`UICollectionViewDataSourcePrefetching` で画面外カバーを先読みし、
+  レベルごとのスクロール位置を `BrowseScrollMemory` に保存して戻り時復元する。
+  `LibraryStore` はツリー変更ごとにパスインデックスと `leafPaths` をメモ化し、
+  セルごとの O(tree) 走査を除去。引っ張って更新（pull-to-refresh）対応。
+- **リーダー (`Reader/ReaderPagerView.swift`)**: SwiftUI の `Animatable` pager を
+  廃止し、UIKit の `ReaderPagerUIView` + `CADisplayLink`（最大 120Hz）で連続値
+  `pos` を駆動。`pos` の毎フレーム更新で SwiftUI body を再評価しない。ページは
+  `UIScrollView` + `UIImageView` の `ZoomablePageView`（`UIHostingController`
+  なし）で、自作ピンチレコグナイザでアンカー保持ズームを実装。高速フリップ中は
+  `/view/?w=1600` の fast rendition、静止後はフル解像度へ昇格し、既にフル解像度
+  を表示済みなら降格再取得しない。現在±1 スプレッドをフル、先読みは fast を
+  直列 prefetch。ランドスケープ 1 ページの左右余白プレビューとタップジャンプ、
+  RTL、章跨ぎ、見開き、スライダー、キーボード、外部ディスプレイ投影は維持。
+- **テスト**: `RemoteImageLoaderTests` でダウンサンプル上限・rendition キー分離・
+  in-flight 合流・prefetch ヒットを検証。既存の `BookqTests` / `BookqUITests` は
+  そのまま通過する。
+
 ## リーダー仕様（web parity）
 
 - 縦=1ページ / 横=spread（spreadOffset 0=通常ペア、1=表紙単独、spread 離脱で 0 に
