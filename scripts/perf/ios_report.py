@@ -28,6 +28,7 @@ SPANS = [
     "bookq.ux.readerOpen",
     "bookq.ux.readerPageTurn",
     "bookq.ux.imageCoverLoad",
+    "bookq.ux.imagePageLoad",
     "bookq.ux.libraryTreeLoad",
     "bookq.ux.visibilityRefresh",
 ]

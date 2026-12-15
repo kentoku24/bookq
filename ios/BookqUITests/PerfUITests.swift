@@ -144,7 +144,7 @@ final class PerfUITests: XCTestCase {
         let app = launch("scroll")
         _ = waitTile(app, "tile:\(series1)")
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric, XCTClockMetric()], options: measureOptions(3)) {
-            let scroll = app.scrollViews["browseScroll"]
+            let scroll = app.collectionViews["browseScroll"]
             XCTAssertTrue(scroll.waitForExistence(timeout: 5))
             for _ in 0..<6 {
                 scroll.swipeUp()
@@ -167,7 +167,7 @@ final class PerfUITests: XCTestCase {
         waitForCoverLoadsToSettle(app)
         app.buttons["perfClearImageCache"].tap()
         measure(metrics: [XCTClockMetric()], options: measureOptions(3)) {
-            let scroll = app.scrollViews["browseScroll"]
+            let scroll = app.collectionViews["browseScroll"]
             XCTAssertTrue(scroll.waitForExistence(timeout: 5))
             for _ in 0..<4 {
                 scroll.swipeUp()
@@ -230,6 +230,11 @@ final class PerfUITests: XCTestCase {
             }
             stopMeasuring()
         }
+        // The perf flush control lives on the root overlay underneath the
+        // full-screen reader. Close the reader before flushing, exactly as
+        // the reader-open scenario does after each iteration.
+        app.buttons["readerClose"].tap()
+        _ = waitTile(app, "tile:\(volume1)", timeout: 5)
         flush(app)
         app.terminate()
     }
