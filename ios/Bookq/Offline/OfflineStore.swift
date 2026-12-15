@@ -27,6 +27,23 @@ private enum OfflinePathEncoding {
             rel.utf8.startIndex, offsetBy: prefix.utf8.count)
         return String(decoding: rel.utf8[index...], as: UTF8.self)
     }
+
+    /// Storage form for one server-side page-relative path. Archive inner
+    /// "/" remains a directory separator, but every segment is UTF-8
+    /// percent-encoded like the wire form. This keeps canonically equivalent
+    /// page names distinct on normalization-insensitive filesystems and
+    /// prevents "." / ".." archive entries from becoming path traversal.
+    static func pageRelativePath(for name: String) -> String {
+        name.components(separatedBy: "/").map { segment in
+            if segment == "." { return "%2E" }
+            if segment == ".." { return "%2E%2E" }
+            return ImageURL.encodeSegment(segment)
+        }.joined(separator: "/")
+    }
+
+    static func containsDotSegments(_ name: String) -> Bool {
+        name.components(separatedBy: "/").contains { $0 == "." || $0 == ".." }
+    }
 }
 
 /// Thread-safe snapshot of the offline path shape used by the media pipeline.
@@ -53,12 +70,23 @@ private final class OfflineMediaPathIndex: @unchecked Sendable {
 
     private func fileURL(root: URL, folder: String, name: String) -> URL {
         root.appendingPathComponent(OfflinePathEncoding.component(for: folder), isDirectory: true)
+            .appendingPathComponent(OfflinePathEncoding.pageRelativePath(for: name))
+    }
+
+    private func legacyFileURL(root: URL, folder: String, name: String) -> URL {
+        root.appendingPathComponent(OfflinePathEncoding.component(for: folder), isDirectory: true)
             .appendingPathComponent(name)
     }
 
     private func localFileURL(root: URL, folder: String, name: String) -> URL? {
         let f = fileURL(root: root, folder: folder, name: name)
-        return FileManager.default.fileExists(atPath: f.path) ? f : nil
+        if FileManager.default.fileExists(atPath: f.path) { return f }
+        // Downloads written before storage encoding keep working. They are
+        // inherently ambiguous for canonically equivalent names, but the
+        // fallback is the only way to preserve those legacy bytes.
+        guard !OfflinePathEncoding.containsDotSegments(name) else { return nil }
+        let legacy = legacyFileURL(root: root, folder: folder, name: name)
+        return FileManager.default.fileExists(atPath: legacy.path) ? legacy : nil
     }
 
     /// Same longest-recorded-leaf rule as OfflineStore.localFileURL(remoteURL:),
@@ -239,13 +267,21 @@ final class OfflineStore: ObservableObject {
     }
 
     func fileURL(folder: String, name: String) -> URL {
+        dirURL(for: folder).appendingPathComponent(
+            OfflinePathEncoding.pageRelativePath(for: name))
+    }
+
+    private func legacyFileURL(folder: String, name: String) -> URL {
         dirURL(for: folder).appendingPathComponent(name)
     }
 
     /// On-disk copy for a downloaded page, if present.
     func localFileURL(folder: String, name: String) -> URL? {
         let f = fileURL(folder: folder, name: name)
-        return fm.fileExists(atPath: f.path) ? f : nil
+        if fm.fileExists(atPath: f.path) { return f }
+        guard !OfflinePathEncoding.containsDotSegments(name) else { return nil }
+        let legacy = legacyFileURL(folder: folder, name: name)
+        return fm.fileExists(atPath: legacy.path) ? legacy : nil
     }
 
     /// Map any remote image URL (`/image/`, `/view/`, `/thumb/`) back to a
@@ -503,8 +539,8 @@ final class OfflineStore: ObservableObject {
                     for (i, name) in names.enumerated() {
                         try checkAbort(operationKey)
                         let dest = fileURL(folder: leaf, name: name)
-                        if fm.fileExists(atPath: dest.path) {
-                            bytes += (try? dest.resourceValues(forKeys: [.fileSizeKey])
+                        if let existing = localFileURL(folder: leaf, name: name) {
+                            bytes += (try? existing.resourceValues(forKeys: [.fileSizeKey])
                                         .fileSize).map(Int64.init) ?? 0
                         } else {
                             guard let api else { throw CancellationError() }
@@ -591,7 +627,7 @@ final class OfflineStore: ObservableObject {
     func downloadedNames(leaf: String) -> [String]? {
         guard let rec = record(for: leaf) else { return nil }
         let present = rec.names.filter {
-            fm.fileExists(atPath: fileURL(folder: leaf, name: $0).path)
+            localFileURL(folder: leaf, name: $0) != nil
         }
         return present.isEmpty ? nil : present
     }

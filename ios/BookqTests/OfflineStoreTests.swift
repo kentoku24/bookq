@@ -433,6 +433,64 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(store.mediaFileURL(remoteURL: spaceURL), spaceFile)
     }
 
+
+    /// Local filesystems may treat canonically equivalent Unicode names as
+    /// one file. Offline storage therefore uses the same UTF-8 percent form
+    /// as the wire path, keeping both server pages byte-exactly distinct.
+    func testOfflineStorageKeepsCanonicalEquivalentPageNamesDistinct() throws {
+        let leaf = "作品"
+        let pre = "ガ.jpg"
+        let de = "カ\u{3099}.jpg"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+        let preFile = store.fileURL(folder: leaf, name: pre)
+        let deFile = store.fileURL(folder: leaf, name: de)
+        XCTAssertNotEqual(preFile.path, deFile.path)
+        try Data([1]).write(to: preFile)
+        try Data([2]).write(to: deFile)
+        putRecord(leaf, cached: 2, total: 2, names: [pre, de])
+
+        let preURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(leaf)/\(pre)"))
+        let deURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(leaf)/\(de)"))
+
+        XCTAssertEqual(store.localFileURL(remoteURL: preURL), preFile)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: preURL), preFile)
+        XCTAssertEqual(store.localFileURL(remoteURL: deURL), deFile)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: deURL), deFile)
+        XCTAssertEqual(try Data(contentsOf: store.localFileURL(remoteURL: preURL)!), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: store.localFileURL(remoteURL: deURL)!), Data([2]))
+    }
+
+    /// Downloads written before page-name storage encoding remain readable;
+    /// only new writes prefer the encoded location.
+    func testLegacyUnencodedOfflineFileRemainsReadable() throws {
+        let leaf = "legacy"
+        let name = "ガ.jpg"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+        let legacy = store.dirURL(for: leaf).appendingPathComponent(name)
+        XCTAssertNotEqual(legacy.path, store.fileURL(folder: leaf, name: name).path)
+        try Data([7]).write(to: legacy)
+        putRecord(leaf, cached: 1, total: 1, names: [name])
+
+        let url = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(leaf)/\(name)"))
+        XCTAssertEqual(store.localFileURL(remoteURL: url), legacy)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: url), legacy)
+        XCTAssertEqual(store.downloadedNames(leaf: leaf), [name])
+    }
+
+    /// Archive member paths are server data, not filesystem instructions:
+    /// dot segments must stay inside the encoded leaf directory.
+    func testOfflineStorageEncodesDotSegmentsInArchiveInnerPath() {
+        let file = store.fileURL(folder: "work.cbz", name: "sub/../p1.jpg")
+        XCTAssertTrue(file.path.contains("%2E%2E"))
+        XCTAssertFalse(file.path.contains("/../"))
+        XCTAssertNil(store.localFileURL(folder: "work.cbz", name: "sub/../p1.jpg"))
+    }
+
     /// Offline media resolution must not serve the precomposed work's bytes
     /// for a decomposed URL merely because Swift strings compare equal.
     func testRemoteURLMappingDoesNotCrossCanonicalEquivalentLeaves() throws {
