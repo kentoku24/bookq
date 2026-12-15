@@ -88,7 +88,7 @@ React / React Native は Track U の実機 PoC 対象ではなかったが、Flu
    - full Work 応答で first paint が遅れる場合は pagination / first-chapter bootstrap / 既存 images endpoint との関係を #520 の schema freeze 前に決める
    - capability/version 検出は version 文字列の推測ではなく、additive な capability declaration によって行い、不足時は fail-closed にする
 
-3. **hidden roots の semantics は server/client 実装より先に owner decision で固定する。** 現行 contract は、openapi.v1.yaml の「server-side exclusion の security contract」と reader-sync-protocol.md / ADR 0004 の「access control ではなく UI 利便性」が矛盾している。R1/R2/R3 のどれも、この矛盾を抱えたまま進めない。tree/search/Work/image/thumb/view/pair manifest/offline/cache/guest を含む route-by-route matrix を作り、hidden roots を authorization とするか UI filtering とするか、fail-closed の observable meaning、cache/declassification 扱いを先に決める。
+3. **hidden roots の semantics は server/client 実装より先に owner decision で固定する。** 現行 contract は、openapi.v1.yaml の「server-side exclusion の security contract」と reader-sync-protocol.md / ADR 0004 の「access control ではなく UI 利便性」が矛盾している。R1/R2/R3 のどれも、この矛盾を抱えたまま進めない。tree/search/Work/image/thumb/view/pair manifest/offline/cache/guest を含む route-by-route matrix を作り、hidden roots は owner decision により **UI filtering** とする。authorization boundary とみなさず、openapi.v1.yaml の security contract 表現は修正する。fail-closed は filtering correctness/availability の意味に限定し、cache/declassification 扱いを先に決める。
 
 4. **iOS UI は SwiftUI、Android UI は Jetpack Compose を維持する。** CMP UI 共有と Flutter 全面移行は既定経路から外す。見た目と OS 固有操作はプラットフォーム適合を優先し、単一 UI 実装による強制一致は行わない。
 
@@ -165,10 +165,10 @@ React / React Native は Track U の実機 PoC 対象ではなかったが、Flu
 
 ## Product-owner decision points
 
-1. **hidden roots は authorization か UI filtering か。** authorization にするなら guest/member/route ごとの 404/403、cache purge、offline/deep-link、annotate/include_hidden の意味を定義する。UI filtering にするなら「security contract」表現と fail-closed の意味を修正する。
+1. **hidden roots は UI filtering と決定。** authorization boundary ではないため、「security contract」表現を削除し、tree/search/Work/media/pair/offline/cache/guest で filtering correctness と直接アクセス許容の意味を揃える。
 2. **semantic behavior の一致範囲。** data-visible outcome だけを一致対象にし、ページ送り視覚・flick 閾値・アニメーションを platform-local / 意図的差異として残すか。個別に例外を昇格するか。
 3. **client/server compatibility policy。** user-configured server に対し、単一バージョン support window、minimum-server error、migration removal deadline をどう設定するか。
-4. **WebRTC transport optimization を行うか。** server-ws の実測 latency/品質で必要性が示された場合だけ行う。UI_SYNC parity とは切り離す。
+4. **WebRTC は optional transport optimization として扱う。** server-ws の実測 latency/品質で必要性が示された場合だけ行う。UI_SYNC parity とは切り離す。
 
 ## Re-evaluation triggers
 

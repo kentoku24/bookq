@@ -39,7 +39,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 
 重要な順序制約:
 
-- hidden roots semantics は R0 で決まるまで #521/#522/R2/R3 を開始しない。これは greenfield choice ではなく、tree default/search/image/view/pair/offline/guest/member/admin が既に分裂した deployed contract の migration として扱い、route × actor matrix と mixed-version behavior を必須にする
+- hidden roots は **UI filtering** と owner decision 済みだが、deployed split contract migration として扱う。#521/#522/R2/R3 前に、tree default/search/image/view/pair/offline/guest/member/admin の route × actor matrix と mixed-version behavior を必須にする
 - Work schema は first-paint / size / offline identity / capability floor を決めてから freeze する
 - solo-spreads / chapter-padding vectors は server 化しないため削除しない
 - vector から client language を外すのは、legacy reconstruction を含む実装を削除する同じ PR でのみ行う
@@ -53,10 +53,10 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 1. **hidden roots owner decision** を行い、route-by-route matrix を作る。少なくとも次を埋める:
    - tree / search / Work / image / thumb / view / pair manifest / offline / cache / guest
    - `visibility=apply` / `annotate` / `include_hidden` の意味
-   - hidden roots を authorization とするか UI filtering とするか
-   - fail-closed はどの observable behavior (status/body/cache invalidation) を意味するか
+   - hidden roots は UI filtering と決定済み。authorization ではないことを route ごとに明文化する
+   - fail-closed は filtering correctness/availability のどの observable behavior (status/body/cache invalidation) を意味するか
    - hide 後の既存 cache/offline copy の purge/declassification 方針
-   - openapi.v1.yaml、reader-sync-protocol.md、ADR 0004 の矛盾した記述をどう修正するか
+   - openapi.v1.yaml の security contract 表現を削除し、reader-sync-protocol.md/ADR 0004 と UI filtering  semantics を揃える
 2. **ADR 0002 の修正**を spec に反映する:
    - reader-sync content digest、HTTP representation validator、offline snapshot identity の 3 者を分ける
    - `ETag = digest` をやめ、完全な REST representation に対応する validator を使う
@@ -78,7 +78,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 
 ### Exit criteria
 
-- hidden roots matrix が owner 承認済みで、route ごとの意味が矛盾していない
+- hidden roots UI filtering matrix が owner 承認済みで、route ごとの意味が矛盾していない
 - ADR 0002/0003 への修正案が spec レベルで確定している
 - capability declaration と support window が定義されている
 - semantic behavior cases がある場合、各項目に scenario ID/input/action/normative outcome と、web/iOS/Android どの test が実行するかの acceptance matrix がある
@@ -351,7 +351,7 @@ R1-R7 の完了後、または ADR 0005 の trigger 発生時に、成功指標�
 | web offline store が account/server unscoped | shared browser profile や logout 後に別ユーザーへ漏れる | migration 時に scope/quarantine/purge。account switch test |
 | canonical URL が外部 origin を指す | Bearer token / cache poisoning | same-origin path-absolute のみ許可。client でも auth/cache 前に検証。cross-origin redirect で auth を落とす |
 | new native client + old server | user-configured server で opening/filtering が壊れる | explicit capability declaration、response echo、minimum-server error、support window、rollback window |
-| hidden roots semantics が矛盾したまま実装される | filtering/authorization の誤解、cache/offline 漏洩 | R0 で owner decision と route-by-route matrix。matrix 承認前に R1-R3 を進めない |
+| hidden roots semantics が矛盾したまま実装される | filtering/authorization の誤解、cache/offline の過剰/不足制御 | UI filtering decision を route-by-route matrix に落とす。matrix 承認前に R1-R3 を進めない |
 | server-first が進みすぎて共有対象がほぼ消える | scoped sharing が空転 | これは成功シナリオ。#529/residual inventory で正直に判断し、KMP/Rust reducer を無理に使わない |
 | semantic behavior spec が visual bikeshedding に拡大する | R5 が止まり platform 適合を壊す | data-visible outcome のみ対象化。visual/threshold は platform-local。個別 bug で昇格判断 |
 | iOS WebRTC を UI_SYNC parity と混同する | 不要な依存と trigger を導入 | UI_SYNC over server-ws を先に実装。WebRTC は latency 実測に基づく optional optimization |
