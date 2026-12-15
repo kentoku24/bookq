@@ -956,23 +956,12 @@ struct ReaderView: View {
         }
     }
 
-    /// One chase tick. Speed scales with remaining distance (long
-    /// overview/slider jumps blur through quickly) and eases off inside
-    /// the last ~0.12 spread so single turns keep a soft landing.
+    /// One chase tick. The pure core math keeps long overview/slider
+    /// jumps fast while landing a single spread close to the web's 300ms
+    /// transition cadence.
     private func stepPos(dt: TimeInterval) {
-        let diff = CGFloat(posTarget) - pos
-        let dist = abs(diff)
-        if dist < 0.02 {
-            pos = CGFloat(posTarget)
-            return
-        }
-        let scaled = PageTurnMath.chaseSpreadsPerSecond
-            * min(max(dist / 3, 1), 10)
-        let speed = min(scaled, dist / 0.12)
-        // Clamp the step to the remaining distance: a stalled main thread
-        // (dt up to 0.2s) would otherwise overshoot posTarget and bounce
-        // around it for several ticks before the dist<0.02 snap.
-        pos += (diff > 0 ? 1 : -1) * min(speed * CGFloat(dt), dist)
+        pos = PageTurnMath.chaseStep(
+            pos: pos, target: CGFloat(posTarget), dt: dt)
     }
 
     /// Side effects of arriving at `idx` — runs at turn START so the

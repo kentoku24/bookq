@@ -74,15 +74,36 @@ public enum PageTurnMath {
     public static let overshootDamping: CGFloat = 0.3
     /// Base flip-through rate (spreads/sec) when `pos` chases
     /// `posTarget` — must exceed a ~10 taps/s input burst or `pos`
-    /// falls behind permanently; the per-target ease (`dist/0.12`)
-    /// still lands single turns gently. Long jumps scale up ×(dist/3),
-    /// capped ×10.
+    /// falls behind permanently; the terminal ease still lands single
+    /// turns gently. Long jumps scale up ×(dist/3), capped ×10.
     public static let chaseSpreadsPerSecond: CGFloat = 12
+    /// Terminal exponential ease time constant. 0.075s lands a single
+    /// spread in roughly the web track's 300ms transition; the older
+    /// 0.12s constant measured ~470ms because the last 2% dominated the
+    /// settle time even though the visible motion was nearly finished.
+    public static let chaseTerminalEaseSeconds: CGFloat = 0.075
     /// `/view/?w=` width for in-flight pages — ~1.3× an iPhone's 3×
     /// viewport, so fast-tier bitmaps decode ~4× cheaper than the
     /// 2560px default while flip-through stays sharp enough to read
     /// motion. Settled spreads upgrade to the full rendition.
     public static let fastPageWidth = 1600
+
+    /// One chase tick toward `target`, clamped so a large/hitchy `dt`
+    /// cannot overshoot and bounce around the destination. Speed scales
+    /// with remaining distance for long jumps and eases exponentially in
+    /// the terminal part of a single turn.
+    public static func chaseStep(pos: CGFloat, target: CGFloat,
+                                 dt: TimeInterval) -> CGFloat {
+        let diff = target - pos
+        let dist = abs(diff)
+        if dist < 0.02 { return target }
+        guard dt > 0 else { return pos }
+        let scaled = chaseSpreadsPerSecond
+            * min(max(dist / 3, 1), 10)
+        let speed = min(scaled, dist / chaseTerminalEaseSeconds)
+        let step = min(speed * CGFloat(dt), dist)
+        return pos + (diff > 0 ? 1 : -1) * step
+    }
 
     /// Direction verdict: nil until the drag is clearly horizontal
     /// (|dx| > decideDistance and |dx| > |dy|). +1 = forward (drag right),

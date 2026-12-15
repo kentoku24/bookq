@@ -461,6 +461,27 @@ final class ReaderModelTests: XCTestCase {
                                                   viewWidth: 0))
     }
 
+    /// Measured reader baseline: the old terminal ease took ~470ms for one
+    /// spread, well past the web track's 300ms transition. The chase must
+    /// remain continuous for rapid taps but settle one tap inside the web
+    /// cadence rather than asymptoting for several extra frames.
+    func testChaseStepSettlesSingleSpreadNearWebTransition() {
+        var pos: CGFloat = 0
+        var elapsed: TimeInterval = 0
+        while pos != 1 && elapsed < 1 {
+            pos = PageTurnMath.chaseStep(pos: pos, target: 1, dt: 0.008)
+            elapsed += 0.008
+        }
+        XCTAssertEqual(pos, 1)
+        XCTAssertGreaterThan(elapsed, 0.24)
+        XCTAssertLessThan(elapsed, 0.34)
+    }
+
+    func testChaseStepNeverOvershootsEitherDirection() {
+        XCTAssertEqual(PageTurnMath.chaseStep(pos: 0.99, target: 1, dt: 1), 1)
+        XCTAssertEqual(PageTurnMath.chaseStep(pos: 0.01, target: 0, dt: 1), 0)
+    }
+
     // MARK: - landscape 1-page neighbour previews (#496)
 
     func testNeighborSpreadsAtRest() {
