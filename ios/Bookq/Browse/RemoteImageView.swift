@@ -133,6 +133,14 @@ final class RemoteImageLoader: ObservableObject {
             decode: decode)
     }
 
+    /// Fire-and-forget compressed-byte warmup used by collection prefetching.
+    /// Unlike a namespace corridor this does not replace sibling browse work;
+    /// the pipeline's URL/data dedupe keeps repeated prefetch delegate calls cheap.
+    func warm(_ url: URL, purpose: ImageRequest.Purpose? = nil) {
+        let request = Self.request(for: url, purpose: purpose)
+        Task { await pipeline.warm(request) }
+    }
+
     /// Memory + in-flight epoch invalidation. Scoped disk bytes survive by
     /// design; a server/account switch changes scope instead of deleting them.
     func clear() {
