@@ -69,20 +69,9 @@ struct LibraryView: View {
         }
         .task {
             // spec §7: the tree already renders from its snapshot — start
-            // ONE connection cycle and let the state machine own every
-            // subsequent online transition (onChange below). A dead
-            // server never blocks this first paint.
+            // ONE connection cycle. AppModel owns the online-recovery edge
+            // so an already-proven boot probe is never thrown away here.
             online.start()
-            // Already online (view remount): onChange only fires on
-            // transitions, so prime the same reconciliation directly.
-            if online.isOnline { onlineRecovered() }
-        }
-        .onChange(of: online.state) { _, st in
-            // spec §3/§7: online recovery re-syncs and resumes polling;
-            // leaving online suspends the fill poll (no offline
-            // auto-retry — the next cycle is explicit/foreground only).
-            if st == .online { onlineRecovered() }
-            else { model.library?.stopPolling() }
         }
         .overlay {
             // Error overlay only when there is nothing to show — a failed
@@ -333,17 +322,6 @@ struct LibraryView: View {
     /// `connectivity → online` handler re-runs after a recovery: tree
     /// reload + fill poll, visibility/facets re-fetch, a re-search when
     /// a query is live, and reading-position sync.
-    private func onlineRecovered() {
-        Task {
-            await model.library?.load()
-            model.library?.startPolling()
-            await visibility.refresh()
-            await search.loadFacets()
-            if search.active { await search.search() }
-            await model.progress.syncWithServer()
-        }
-    }
-
     /// `guardPath` — pending judgments queue behind a refresh; positive-
     /// hidden paths never open the reader in normal mode.
     private func openWork(_ path: String) {

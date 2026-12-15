@@ -126,6 +126,9 @@ final class AppModel: ObservableObject {
         // spec §6 gate: a download may only START while online — deletion
         // stays a local operation in every state.
         offline.onlineProvider = { [weak self] in self?.online.isOnline ?? false }
+        online.onStateChange = { [weak self] state in
+            self?.handleOnlineStateChange(state)
+        }
     }
 
     /// `BOOKQ_SERVER_URL` env var or `-serverURL <url>` argv pair, or nil.
@@ -332,6 +335,26 @@ final class AppModel: ObservableObject {
         guard let names, !names.isEmpty else { return nil }
         let idx = min(max(savedPage ?? 0, 0), names.count - 1)
         return PairPageRef(folder: folder, name: names[idx])
+    }
+
+    private func handleOnlineStateChange(_ state: OnlineStatusStore.State) {
+        if state == .online { onlineRecovered() }
+        else { library?.stopPolling() }
+    }
+
+    /// Online recovery is model-owned, not view-owned: a boot/foreground
+    /// probe can prove reachability before LibraryView exists, and the tree
+    /// load must overlap that first render instead of waiting for it.
+    private func onlineRecovered() {
+        let library = self.library
+        Task {
+            await library?.load()
+            library?.startPolling()
+            await visibility.refresh()
+            await search.loadFacets()
+            if search.active { await search.search() }
+            await progress.syncWithServer()
+        }
     }
 
     /// spec §7 offline-first boot: never gate the UI on a probe — the
