@@ -22,6 +22,7 @@ actor ImageDiskCache {
     private let root: URL
     private let capacityBytes: Int64
     private let fileManager: FileManager
+    private var closed = false
 
     init(root: URL,
          capacityBytes: Int64 = 1_000_000_000,
@@ -62,6 +63,7 @@ actor ImageDiskCache {
     }
 
     func entry(forKey key: String) -> DiskImageEntry? {
+        guard !closed else { return nil }
         let dataURL = dataURL(for: key)
         let metaURL = metadataURL(for: key)
         guard let meta = readMetadata(metaURL),
@@ -79,6 +81,7 @@ actor ImageDiskCache {
     }
 
     func store(_ data: Data, etag: String?, forKey key: String) throws {
+        guard !closed else { return }
         try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         try data.write(to: dataURL(for: key), options: .atomic)
         let now = Date().timeIntervalSince1970
@@ -94,6 +97,7 @@ actor ImageDiskCache {
     /// A 304 still proves freshness. Move validation/access time forward so
     /// every browse scroll does not turn into a conditional-request storm.
     func markValidated(forKey key: String) {
+        guard !closed else { return }
         let metaURL = metadataURL(for: key)
         guard var meta = readMetadata(metaURL) else { return }
         let now = Date().timeIntervalSince1970
@@ -106,6 +110,15 @@ actor ImageDiskCache {
         if fileManager.fileExists(atPath: root.path) {
             try fileManager.removeItem(at: root)
         }
+    }
+
+    /// Retire this namespace before deletion. Actor serialization plus the
+    /// closed flag gives a total ordering with any already-enqueued write:
+    /// a write either completes before deletion or becomes a no-op, but can
+    /// never recreate the retired directory afterwards.
+    func closeAndRemoveAll() throws {
+        closed = true
+        try removeAll()
     }
 
     private func trimIfNeeded() {

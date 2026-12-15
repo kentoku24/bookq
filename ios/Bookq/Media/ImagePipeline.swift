@@ -71,6 +71,7 @@ final class ImagePipeline: @unchecked Sendable {
     private let lock = NSLock()
     private var scope: String?
     private var diskScope: String?
+    private var measurementDiskEpoch = 0
     private var diskCache: ImageDiskCache?
     private var fetcher: Fetcher?
     private var offlineResolver: OfflineResolver?
@@ -111,6 +112,20 @@ final class ImagePipeline: @unchecked Sendable {
             .prefix(24))
     }
 
+    private static func effectiveDiskScope(_ scope: String,
+                                           measurementEpoch: Int) -> String {
+        measurementEpoch == 0 ? scope : "\(scope)#measurement-\(measurementEpoch)"
+    }
+
+    private func makeDiskCache(effectiveScope: String) -> ImageDiskCache? {
+        diskRoot.map {
+            ImageDiskCache(
+                root: $0.appendingPathComponent(
+                    Self.scopedDirectoryName(effectiveScope), isDirectory: true),
+                capacityBytes: diskCapacityBytes)
+        }
+    }
+
     @discardableResult
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -129,15 +144,13 @@ final class ImagePipeline: @unchecked Sendable {
             if changed {
                 invalidateLocked()
                 self.scope = scope
+                measurementDiskEpoch = 0
             }
-            if diskScope != scope {
-                diskScope = scope
-                diskCache = diskRoot.map {
-                    ImageDiskCache(
-                        root: $0.appendingPathComponent(
-                            Self.scopedDirectoryName(scope), isDirectory: true),
-                        capacityBytes: diskCapacityBytes)
-                }
+            let effectiveScope = Self.effectiveDiskScope(
+                scope, measurementEpoch: measurementDiskEpoch)
+            if diskScope != effectiveScope {
+                diskScope = effectiveScope
+                diskCache = makeDiskCache(effectiveScope: effectiveScope)
             }
             self.fetcher = fetcher
             self.offlineResolver = offlineResolver
@@ -158,6 +171,28 @@ final class ImagePipeline: @unchecked Sendable {
 
     func clearMemoryAndInFlight() {
         locked { invalidateLocked() }
+    }
+
+    /// Cold-cache escape hatch for measurement/manual diagnostics. Normal
+    /// clear() deliberately preserves warm scoped disk bytes; this variant
+    /// synchronously switches future lookups to a fresh namespace, then
+    /// closes/deletes the retired namespace in the background. Measurement
+    /// correctness therefore never depends on deletion timing.
+    func clearMemoryInFlightAndScopedDisk() {
+        let retired = locked { () -> ImageDiskCache? in
+            invalidateLocked()
+            measurementDiskEpoch += 1
+            guard let scope else { return nil }
+            let effectiveScope = Self.effectiveDiskScope(
+                scope, measurementEpoch: measurementDiskEpoch)
+            let old = diskCache
+            diskScope = effectiveScope
+            diskCache = makeDiskCache(effectiveScope: effectiveScope)
+            return old
+        }
+        if let retired {
+            Task { try? await retired.closeAndRemoveAll() }
+        }
     }
 
     func cachedImage(for request: ImageRequest) -> UIImage? {

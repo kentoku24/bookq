@@ -347,10 +347,14 @@ struct LibraryView: View {
     /// `guardPath` — pending judgments queue behind a refresh; positive-
     /// hidden paths never open the reader in normal mode.
     private func openWork(_ path: String) {
+        let perfToken = PerfMonitor.shared.begin(
+            "bookq.ux.readerOpen", key: path, animation: true,
+            meta: ["path": path])
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse.
         if pair.role == .leader && pair.paired {
+            PerfMonitor.shared.cancel(perfToken, reason: "pairedLeaderPick")
             Task { _ = await pair.pickWork(folder: path) }
             return
         }
@@ -359,6 +363,7 @@ struct LibraryView: View {
         if !online.isOnline,
            model.library?.workReadable(path) != true {
             visNotice = "オフラインのため読めません"
+            PerfMonitor.shared.cancel(perfToken, reason: "offlineUnreadable")
             return
         }
         // spec §9 fail-open: offline with no snapshot, pending can never
@@ -370,12 +375,18 @@ struct LibraryView: View {
         case .pending:
             Task {
                 await visibility.refresh()
-                guard visibility.guardPath(path) != .hidden else { return }
+                guard visibility.guardPath(path) != .hidden else {
+                    PerfMonitor.shared.cancel(perfToken, reason: "hiddenAfterRefresh")
+                    return
+                }
+                PerfMonitor.shared.deferEnd(perfToken, key: "reader|\(path)")
                 model.openReader = BrowseRoute.reader(path)
             }
         case .hidden:
+            PerfMonitor.shared.cancel(perfToken, reason: "hidden")
             return
         case .allow:
+            PerfMonitor.shared.deferEnd(perfToken, key: "reader|\(path)")
             model.openReader = BrowseRoute.reader(path)
         }
     }

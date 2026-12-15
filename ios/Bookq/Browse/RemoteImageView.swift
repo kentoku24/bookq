@@ -100,7 +100,28 @@ final class RemoteImageLoader: ObservableObject {
     }
 
     func load(_ url: URL, purpose: ImageRequest.Purpose? = nil) async -> UIImage? {
-        await pipeline.load(Self.request(for: url, purpose: purpose))
+        let request = Self.request(for: url, purpose: purpose)
+        let urlString = url.absoluteString
+        let isCover = request.purpose == .cover
+        if let hit = pipeline.cachedImage(for: request) {
+            PerfMonitor.shared.mark(
+                isCover ? "bookq.ux.coverCacheHit" : "bookq.ux.pageCacheHit",
+                meta: ["url": urlString])
+            return hit
+        }
+        let perfToken = PerfMonitor.shared.begin(
+            isCover ? "bookq.ux.imageCoverLoad" : "bookq.ux.imagePageLoad",
+            key: urlString,
+            meta: [
+                "url": urlString,
+                "kind": isCover ? "cover" : "page",
+                "purpose": String(describing: request.purpose),
+            ])
+        let image = await pipeline.load(request)
+        PerfMonitor.shared.end(perfToken, meta: [
+            "outcome": image == nil ? "failed" : "loaded",
+        ])
+        return image
     }
 
     /// Byte/decode prefetch compatibility API. The namespace generation lets
@@ -116,6 +137,13 @@ final class RemoteImageLoader: ObservableObject {
     /// design; a server/account switch changes scope instead of deleting them.
     func clear() {
         pipeline.clearMemoryAndInFlight()
+    }
+
+    /// Perf-harness cold-cache control. Unlike clear(), this also retires the
+    /// current scoped compressed-byte namespace so cover/reader measurements
+    /// are not silently warm from disk.
+    func clearForMeasurement() {
+        pipeline.clearMemoryInFlightAndScopedDisk()
     }
 }
 

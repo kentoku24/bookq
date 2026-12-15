@@ -159,6 +159,28 @@ final class ImagePipelineTests: XCTestCase {
     }
 
 
+
+    /// Measurement/manual cache clearing must be cold immediately, not merely
+    /// after the old directory removal eventually finishes. The pipeline can
+    /// switch to a fresh scoped disk namespace synchronously and retire the
+    /// old one in the background.
+    func testScopedDiskClearForcesRefetchImmediately() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+        let first = await pipeline.load(req)
+        XCTAssertNotNil(first)
+
+        pipeline.clearMemoryInFlightAndScopedDisk()
+        let second = await pipeline.load(req)
+
+        XCTAssertNotNil(second)
+        let count = await stub.count
+        XCTAssertEqual(count, 2,
+                       "memory+disk measurement clear must make the next load cold")
+    }
+
     func testDiskStoreFailureStillReturnsNetworkImage() async throws {
         let png = self.png
         let parent = tempRoot()
