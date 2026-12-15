@@ -1,14 +1,29 @@
 import Foundation
 import UIKit
 
+/// Prepared image plus the byte-validation provenance that produced it.
+/// The image itself remains display-ready memory only; ETag/fetch time let
+/// the pipeline revalidate long-lived memory hits without consulting disk.
+final class ImageMemoryEntry: NSObject, @unchecked Sendable {
+    let image: UIImage
+    let etag: String?
+    let fetchedAt: Date?
+
+    init(image: UIImage, etag: String?, fetchedAt: Date?) {
+        self.image = image
+        self.etag = etag
+        self.fetchedAt = fetchedAt
+    }
+}
+
 /// Prepared-image memory cache. Compressed bytes belong to ImageDiskCache;
 /// this store holds only display-ready UIImages and therefore uses decoded
 /// pixel bytes as cost. Covers and pages have separate budgets so large
 /// reader pages cannot silently evict every browse cover.
 final class ImageMemoryCache: @unchecked Sendable {
     private let lock = NSLock()
-    private let coverCache = NSCache<NSString, UIImage>()
-    private let pageCache = NSCache<NSString, UIImage>()
+    private let coverCache = NSCache<NSString, ImageMemoryEntry>()
+    private let pageCache = NSCache<NSString, ImageMemoryEntry>()
     private var keysByURL: [String: Set<String>] = [:]
 
     init(coverCostLimit: Int = 96 * 1024 * 1024,
@@ -19,7 +34,7 @@ final class ImageMemoryCache: @unchecked Sendable {
         pageCache.totalCostLimit = pageCostLimit
     }
 
-    private func cache(for purpose: ImageRequest.Purpose) -> NSCache<NSString, UIImage> {
+    private func cache(for purpose: ImageRequest.Purpose) -> NSCache<NSString, ImageMemoryEntry> {
         purpose == .cover ? coverCache : pageCache
     }
 
@@ -32,21 +47,52 @@ final class ImageMemoryCache: @unchecked Sendable {
         return max(1, w * h * 4)
     }
 
-    func image(forKey key: String, purpose: ImageRequest.Purpose) -> UIImage? {
+    func entry(forKey key: String, purpose: ImageRequest.Purpose) -> ImageMemoryEntry? {
         lock.lock()
         defer { lock.unlock() }
         return cache(for: purpose).object(forKey: key as NSString)
     }
 
+    func image(forKey key: String, purpose: ImageRequest.Purpose) -> UIImage? {
+        entry(forKey: key, purpose: purpose)?.image
+    }
+
     func set(_ image: UIImage,
              forKey key: String,
              url: URL,
-             purpose: ImageRequest.Purpose) {
+             purpose: ImageRequest.Purpose,
+             etag: String? = nil,
+             fetchedAt: Date? = nil) {
         lock.lock()
         defer { lock.unlock() }
         cache(for: purpose).setObject(
-            image, forKey: key as NSString, cost: cost(of: image))
+            ImageMemoryEntry(image: image, etag: etag, fetchedAt: fetchedAt),
+            forKey: key as NSString,
+            cost: cost(of: image))
         keysByURL[url.absoluteString, default: []].insert(key)
+    }
+
+    /// Move validation freshness forward after a 304 without replacing the
+    /// prepared bitmap. Both rendition buckets are updated because the reverse
+    /// index is URL-scoped rather than purpose-scoped.
+    func markValidated(forURL url: URL, at date: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let keys = keysByURL[url.absoluteString] else { return }
+        for key in keys {
+            markValidated(in: coverCache, key: key, at: date)
+            markValidated(in: pageCache, key: key, at: date)
+        }
+    }
+
+    private func markValidated(in cache: NSCache<NSString, ImageMemoryEntry>,
+                               key: String,
+                               at date: Date) {
+        guard let old = cache.object(forKey: key as NSString) else { return }
+        cache.setObject(
+            ImageMemoryEntry(image: old.image, etag: old.etag, fetchedAt: date),
+            forKey: key as NSString,
+            cost: cost(of: old.image))
     }
 
     /// Revalidated/changed bytes invalidate every rendition derived from the

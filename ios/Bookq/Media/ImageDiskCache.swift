@@ -106,6 +106,32 @@ actor ImageDiskCache {
         try? writeMetadata(meta, to: metaURL)
     }
 
+    /// Compressed-byte payload plus metadata size for this scoped cache.
+    /// File I/O stays inside the actor, keeping the settings surface off the
+    /// main thread while preserving serialization with writes/trims.
+    func usageBytes() -> Int64 {
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]) else { return 0 }
+        return files.reduce(0) { total, url in
+            total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    /// Remove one entry only when the on-disk payload is still byte-identical
+    /// to the caller's corrupt copy. Decode can race a revalidation that has
+    /// already repaired the entry; the byte comparison prevents deleting that
+    /// newer valid replacement.
+    func remove(forKey key: String, expectedData: Data) {
+        guard !closed else { return }
+        let dataURL = dataURL(for: key)
+        guard let current = try? Data(contentsOf: dataURL),
+              current == expectedData else { return }
+        try? fileManager.removeItem(at: dataURL)
+        try? fileManager.removeItem(at: metadataURL(for: key))
+    }
+
     func removeAll() throws {
         if fileManager.fileExists(atPath: root.path) {
             try fileManager.removeItem(at: root)

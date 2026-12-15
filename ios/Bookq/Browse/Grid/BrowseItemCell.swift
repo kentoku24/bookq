@@ -379,8 +379,13 @@ final class BrowseItemCell: UICollectionViewCell {
         if let hit = RemoteImageLoader.shared.image(for: url, purpose: .cover) {
             coverImageView.image = hit
             presentedCoverURL = url
-            return
+            if !RemoteImageLoader.shared.needsRevalidation(for: url, purpose: .cover) {
+                return
+            }
         }
+        // Fresh memory hits stay on the zero-task hot path. Expired ETag
+        // hits keep their pixels as placeholders and continue through the
+        // async pipeline so changed server bytes can replace them in-place.
         imageTask = Task { [weak self] in
             let image = await RemoteImageLoader.shared.load(url, purpose: .cover)
             guard let self, !Task.isCancelled,

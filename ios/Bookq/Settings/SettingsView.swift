@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var version: String = ""
     @State private var urlDraft = ""
+    @State private var mediaCacheBytes: Int64?
 
     var body: some View {
         NavigationStack {
@@ -43,8 +44,9 @@ struct SettingsView: View {
                     LabeledContent("画像キャッシュ", value: cacheText)
                     LabeledContent("オフライン保存", value: offlineText)
                     Button("画像キャッシュをクリア") {
-                        RemoteImageLoader.shared.clear()
+                        RemoteImageLoader.shared.clearMemoryAndDisk()
                         URLCache.shared.removeAllCachedResponses()
+                        Task { await refreshMediaCacheUsage() }
                     }
                 }
             }
@@ -61,12 +63,20 @@ struct SettingsView: View {
             Task {
                 version = (try? await model.api?.version().version) ?? "不明"
             }
+            Task { await refreshMediaCacheUsage() }
         }
     }
 
     private var cacheText: String {
-        let m = URLCache.shared
-        return "\(m.currentDiskUsage / 1024 / 1024) MB"
+        guard let mediaCacheBytes else { return "計測中…" }
+        let mb = Double(mediaCacheBytes) / 1_000_000
+        return mb >= 1000
+            ? String(format: "%.1f GB", mb / 1000)
+            : String(format: "%.0f MB", mb)
+    }
+
+    private func refreshMediaCacheUsage() async {
+        mediaCacheBytes = await RemoteImageLoader.shared.diskUsageBytes()
     }
 
     private var offlineText: String {

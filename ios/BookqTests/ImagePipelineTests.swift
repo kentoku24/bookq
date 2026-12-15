@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import Bookq
 
 /// Media pipeline behavior: memory reuse, byte warming, persistent disk
@@ -49,6 +50,17 @@ final class ImagePipelineTests: XCTestCase {
             fetcher: { url, validator in try await stub.fetch(url, validator: validator) },
             offlineResolver: offlineResolver)
         return pipeline
+    }
+
+    private func pngData(width: Int, height: Int) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(
+            size: CGSize(width: width, height: height), format: format
+        ).pngData { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        }
     }
 
     private func request(_ path: String,
@@ -181,6 +193,63 @@ final class ImagePipelineTests: XCTestCase {
                        "memory+disk measurement clear must make the next load cold")
     }
 
+    func testScopedDiskUsageDropsToZeroAfterUserCacheClear() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+        let loaded = await pipeline.load(req)
+        XCTAssertNotNil(loaded)
+        let populated = await pipeline.scopedDiskUsageBytes()
+        XCTAssertGreaterThan(populated, 0)
+
+        pipeline.clearMemoryInFlightAndScopedDisk()
+        let cleared = await pipeline.scopedDiskUsageBytes()
+        XCTAssertEqual(cleared, 0)
+    }
+
+    /// A byte-perfect HTTP 200 can still be undecodable (truncated/corrupt
+    /// library file). Persisting it must not poison later retries: once
+    /// decode fails, the same cached bytes are removed and the next load is
+    /// allowed to reach the repaired server response.
+    func testUndecodableCachedBytesAreEvictedAndRefetched() async {
+        let png = self.png
+        let corrupt = Data("not an image".utf8)
+        let stub = FetchStub { _, _ in .data(corrupt, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+
+        let first = await pipeline.load(req)
+        XCTAssertNil(first)
+        await stub.setHandler { _, _ in .data(png, etag: nil) }
+        let second = await pipeline.load(req)
+
+        XCTAssertNotNil(second)
+        let count = await stub.count
+        XCTAssertEqual(count, 2, "repaired bytes must be refetched instead of reusing the corrupt disk entry")
+    }
+
+    /// Prefetch is byte-only, so corruption is often discovered only when a
+    /// visible page decodes. The same eviction rule applies to bytes a
+    /// corridor warming pass placed on disk.
+    func testPrefetchedUndecodableBytesAreEvictedAndRefetched() async {
+        let png = self.png
+        let corrupt = Data([0, 1, 2, 3])
+        let stub = FetchStub { _, _ in .data(corrupt, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+
+        await pipeline.warm(req)
+        await stub.setHandler { _, _ in .data(png, etag: nil) }
+        let first = await pipeline.load(req)
+        XCTAssertNil(first)
+        let second = await pipeline.load(req)
+
+        XCTAssertNotNil(second)
+        let count = await stub.count
+        XCTAssertEqual(count, 2)
+    }
+
     func testDiskStoreFailureStillReturnsNetworkImage() async throws {
         let png = self.png
         let parent = tempRoot()
@@ -200,6 +269,58 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertNotNil(second)
         let count = await stub.count
         XCTAssertEqual(count, 1)
+    }
+
+    /// Memory hits are immediate, but an expired validated entry must still
+    /// revalidate in the background-awaited load path. A changed server object
+    /// is decoded and returned to the visible caller rather than leaving the
+    /// old prepared image in memory indefinitely.
+    func testStaleMemoryHitRevalidatesAndReturnsReplacedImage() async {
+        let firstData = pngData(width: 32, height: 32)
+        let secondData = pngData(width: 64, height: 32)
+        let stub = FetchStub { _, _ in .data(firstData, etag: "e1") }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, revalidateAfter: 0.02)
+        let req = request("a/1.png")
+        let first = await pipeline.load(req)
+        XCTAssertEqual(first?.size.width, 32)
+
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        await stub.setHandler { _, validator in
+            XCTAssertEqual(validator, "e1")
+            return .data(secondData, etag: "e2")
+        }
+        let second = await pipeline.load(req)
+
+        XCTAssertEqual(second?.size.width, 64)
+        let count = await stub.count
+        XCTAssertEqual(count, 2)
+    }
+
+    /// A 304 proves the memory representation is still current. Validation
+    /// time moves forward, so immediately reopening the same image does not
+    /// turn into a conditional-request loop.
+    func testStaleMemoryHitNotModifiedRefreshesValidationTime() async {
+        let firstData = pngData(width: 32, height: 32)
+        let stub = FetchStub { _, _ in .data(firstData, etag: "e1") }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, revalidateAfter: 0.2)
+        let req = request("a/1.png")
+        let initial = await pipeline.load(req)
+        XCTAssertNotNil(initial)
+
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        await stub.setHandler { _, validator in
+            XCTAssertEqual(validator, "e1")
+            return .notModified
+        }
+        let second = await pipeline.load(req)
+        XCTAssertEqual(second?.size.width, 32)
+        let third = await pipeline.load(req)
+        XCTAssertEqual(third?.size.width, 32)
+
+        let count = await stub.count
+        XCTAssertEqual(count, 2)
     }
 
     func testOfflineResolverWinsBeforeNetwork() async throws {

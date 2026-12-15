@@ -103,7 +103,8 @@ final class RemoteImageLoader: ObservableObject {
         let request = Self.request(for: url, purpose: purpose)
         let urlString = url.absoluteString
         let isCover = request.purpose == .cover
-        if let hit = pipeline.cachedImage(for: request) {
+        if let hit = pipeline.cachedImage(for: request),
+           !pipeline.cachedImageNeedsRevalidation(for: request) {
             PerfMonitor.shared.mark(
                 isCover ? "bookq.ux.coverCacheHit" : "bookq.ux.pageCacheHit",
                 meta: ["url": urlString])
@@ -122,6 +123,13 @@ final class RemoteImageLoader: ObservableObject {
             "outcome": image == nil ? "failed" : "loaded",
         ])
         return image
+    }
+
+    /// True when the cached representation is older than the validation
+    /// interval and therefore needs the async load path even though it can
+    /// already be used as on-screen pixels.
+    func needsRevalidation(for url: URL, purpose: ImageRequest.Purpose? = nil) -> Bool {
+        pipeline.cachedImageNeedsRevalidation(for: Self.request(for: url, purpose: purpose))
     }
 
     /// Byte/decode prefetch compatibility API. The namespace generation lets
@@ -152,6 +160,18 @@ final class RemoteImageLoader: ObservableObject {
     /// are not silently warm from disk.
     func clearForMeasurement() {
         pipeline.clearMemoryInFlightAndScopedDisk()
+    }
+
+    /// User-facing cache clear used by Settings. Offline downloads are not
+    /// cache and are never touched; the active compressed-byte namespace is
+    /// retired synchronously so the next image load is cold immediately.
+    func clearMemoryAndDisk() {
+        pipeline.clearMemoryInFlightAndScopedDisk()
+    }
+
+    /// Active scoped compressed-byte cache usage for Settings.
+    func diskUsageBytes() async -> Int64 {
+        await pipeline.scopedDiskUsageBytes()
     }
 }
 

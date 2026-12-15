@@ -5,6 +5,15 @@ import UIKit
 private struct ImageDataPayload: Sendable {
     var data: Data
     var revision: Int
+    var cacheBacked = false
+    var etag: String?
+    var fetchedAt: Date?
+}
+
+private enum ImageRevalidationOutcome: Sendable {
+    case notModified
+    case changed(Data, etag: String?, revision: Int)
+    case failed
 }
 
 /// Priority-aware network concurrency gate. Lower priority numbers run first;
@@ -81,7 +90,7 @@ final class ImagePipeline: @unchecked Sendable {
     private var imageTasks: [String: (id: UUID, task: Task<UIImage?, Never>)] = [:]
     private var prefetchGenerations: [String: Int] = [:]
     private var prefetchTasks: [String: (generation: Int, task: Task<Void, Never>)] = [:]
-    private var revalidating: Set<String> = []
+    private var revalidationTasks: [String: (id: UUID, task: Task<ImageRevalidationOutcome, Never>)] = [:]
 
     init(diskRoot: URL?,
          memory: ImageMemoryCache = ImageMemoryCache(),
@@ -166,7 +175,8 @@ final class ImagePipeline: @unchecked Sendable {
         dataTasks.removeAll()     // network tasks finish but epoch-check before writes
         prefetchTasks.values.forEach { $0.task.cancel() }
         prefetchTasks.removeAll()
-        revalidating.removeAll()
+        revalidationTasks.values.forEach { $0.task.cancel() }
+        revalidationTasks.removeAll()
     }
 
     func clearMemoryAndInFlight() {
@@ -195,8 +205,24 @@ final class ImagePipeline: @unchecked Sendable {
         }
     }
 
+    /// Size of the active scoped compressed-byte namespace. Offline download
+    /// bytes are deliberately excluded; they are user-managed works, not cache.
+    func scopedDiskUsageBytes() async -> Int64 {
+        let disk = locked { diskCache }
+        return await disk?.usageBytes() ?? 0
+    }
+
     func cachedImage(for request: ImageRequest) -> UIImage? {
         memory.image(forKey: request.cacheKey, purpose: request.purpose)
+    }
+
+    /// Whether a visible memory hit still needs an async validation pass.
+    /// Callers use this to keep fresh hits on the zero-task hot path while
+    /// retaining their pixels as placeholders for expired entries.
+    func cachedImageNeedsRevalidation(for request: ImageRequest) -> Bool {
+        guard let entry = memory.entry(forKey: request.cacheKey,
+                                       purpose: request.purpose) else { return false }
+        return shouldRevalidateMemory(entry)
     }
 
     func load(_ request: ImageRequest) async -> UIImage? {
@@ -204,9 +230,56 @@ final class ImagePipeline: @unchecked Sendable {
     }
 
     private func load(_ request: ImageRequest, priority: Int) async -> UIImage? {
-        if let hit = cachedImage(for: request) { return hit }
+        if let hit = memory.entry(forKey: request.cacheKey, purpose: request.purpose) {
+            guard shouldRevalidateMemory(hit) else { return hit.image }
+            return await loadMemoryHitWithRevalidation(
+                request, entry: hit, priority: priority)
+        }
         let task = imageTask(for: request, priority: priority)
         return await task.value
+    }
+
+    private func shouldRevalidateMemory(_ entry: ImageMemoryEntry) -> Bool {
+        guard entry.etag != nil, let fetchedAt = entry.fetchedAt else { return false }
+        return Date().timeIntervalSince(fetchedAt) >= revalidateAfter
+    }
+
+    /// The synchronous memory hit has already painted. This awaited path can
+    /// afford one conditional request: 304 returns the same bitmap after
+    /// refreshing its validation time, while changed bytes are decoded and
+    /// delivered back to the still-visible cell/page.
+    private func loadMemoryHitWithRevalidation(
+        _ request: ImageRequest,
+        entry: ImageMemoryEntry,
+        priority: Int
+    ) async -> UIImage? {
+        guard let etag = entry.etag else { return entry.image }
+        let ticket = currentEpoch()
+        let disk = locked { diskCache }
+        let task = revalidationTask(
+            for: request.url,
+            etag: etag,
+            disk: disk,
+            epoch: ticket)
+        let outcome = await task.value
+        guard currentEpoch() == ticket, !Task.isCancelled else { return nil }
+        switch outcome {
+        case .notModified:
+            return entry.image
+        case .failed:
+            return entry.image
+        case .changed(let data, let newETag, let revision):
+            return await decodeAndStore(
+                request,
+                payload: ImageDataPayload(
+                    data: data,
+                    revision: revision,
+                    cacheBacked: true,
+                    etag: newETag,
+                    fetchedAt: Date()),
+                priority: priority,
+                epoch: ticket)
+        }
     }
 
     /// Atomic check-or-insert for decoded-image tasks. Keeping the lock use in
@@ -243,8 +316,27 @@ final class ImagePipeline: @unchecked Sendable {
         guard let payload = await data(
             for: request, priority: priority, epoch: ticket),
               currentEpoch() == ticket,
-              !Task.isCancelled,
-              let raw = UIImage(data: payload.data, scale: 1) else { return nil }
+              !Task.isCancelled else { return nil }
+        return await decodeAndStore(
+            request,
+            payload: payload,
+            priority: priority,
+            epoch: ticket)
+    }
+
+    /// Decode compressed bytes off the main thread and store the prepared
+    /// image only when its byte revision is still current. The revision check
+    /// and memory insertion are one pipeline-lock critical section so a
+    /// revalidation cannot remove the old rendition and then be overwritten
+    /// by a slower decode of those same old bytes.
+    private func decodeAndStore(_ request: ImageRequest,
+                                payload: ImageDataPayload,
+                                priority: Int,
+                                epoch ticket: Int) async -> UIImage? {
+        guard let raw = UIImage(data: payload.data, scale: 1) else {
+            await evictUndecodableBytes(for: request, payload: payload)
+            return nil
+        }
 
         let prepared = await withDecodePermit(priority: priority) {
             await raw.byPreparingForDisplay()
@@ -252,15 +344,33 @@ final class ImagePipeline: @unchecked Sendable {
         guard let prepared,
               currentEpoch() == ticket,
               !Task.isCancelled else { return nil }
-        // Stale-while-revalidate: a disk hit must remain usable even if the
-        // conditional request lands while decoding. The caller receives the
-        // old representation immediately, but only a still-current revision
-        // may enter memory; changed bytes will be decoded by the next load.
-        if currentRevision(for: request.url) == payload.revision {
-            memory.set(prepared, forKey: request.cacheKey,
-                       url: request.url, purpose: request.purpose)
+        _ = locked {
+            guard (dataRevisions[request.url.absoluteString] ?? 0) == payload.revision
+            else { return false }
+            memory.set(
+                prepared,
+                forKey: request.cacheKey,
+                url: request.url,
+                purpose: request.purpose,
+                etag: payload.etag,
+                fetchedAt: payload.fetchedAt)
+            return true
         }
         return prepared
+    }
+
+    /// Decode failure after a 200 means the compressed bytes themselves are
+    /// not a usable image. Keep offline downloads untouched, but evict a
+    /// byte-identical pipeline-cache entry so the next user retry can reach a
+    /// repaired server object instead of poisoning the disk cache forever.
+    private func evictUndecodableBytes(for request: ImageRequest,
+                                       payload: ImageDataPayload) async {
+        guard payload.cacheBacked,
+              currentRevision(for: request.url) == payload.revision else { return }
+        let disk = locked { diskCache }
+        await disk?.remove(
+            forKey: request.url.absoluteString,
+            expectedData: payload.data)
     }
 
     /// Fetch compressed bytes only. Useful for warming the reader corridor or
@@ -327,7 +437,11 @@ final class ImagePipeline: @unchecked Sendable {
                 for: request.url, key: urlKey, entry: entry,
                 disk: disk, epoch: ticket)
             return ImageDataPayload(
-                data: entry.data, revision: currentRevision(for: request.url))
+                data: entry.data,
+                revision: currentRevision(for: request.url),
+                cacheBacked: true,
+                etag: entry.etag,
+                fetchedAt: entry.fetchedAt)
         }
 
         return await withNetworkPermit(priority: priority) {
@@ -337,7 +451,11 @@ final class ImagePipeline: @unchecked Sendable {
                     for: request.url, key: urlKey, entry: entry,
                     disk: disk, epoch: ticket)
                 return ImageDataPayload(
-                    data: entry.data, revision: currentRevision(for: request.url))
+                    data: entry.data,
+                    revision: currentRevision(for: request.url),
+                    cacheBacked: true,
+                    etag: entry.etag,
+                    fetchedAt: entry.fetchedAt)
             }
 
             guard currentEpoch() == ticket,
@@ -353,7 +471,12 @@ final class ImagePipeline: @unchecked Sendable {
                     // into an image-load failure.
                     try? await disk?.store(data, etag: etag, forKey: urlKey)
                     let revision = bumpRevision(for: request.url)
-                    return ImageDataPayload(data: data, revision: revision)
+                    return ImageDataPayload(
+                        data: data,
+                        revision: revision,
+                        cacheBacked: true,
+                        etag: etag,
+                        fetchedAt: Date())
                 case .notModified:
                     return nil
                 }
@@ -392,46 +515,75 @@ final class ImagePipeline: @unchecked Sendable {
                                               epoch ticket: Int) {
         guard let etag = entry.etag,
               Date().timeIntervalSince(entry.fetchedAt) >= revalidateAfter else { return }
-        let shouldStart = locked {
-            if revalidating.contains(key) { return false }
-            revalidating.insert(key)
-            return true
-        }
-        guard shouldStart else { return }
-        Task {
-            await self.revalidate(
-                url: url, key: key, etag: etag, disk: disk, epoch: ticket)
-            self.finishRevalidation(key: key)
+        _ = revalidationTask(
+            for: url, key: key, etag: etag, disk: disk, epoch: ticket)
+    }
+
+    /// Atomic check-or-insert for conditional requests. Disk hits share the
+    /// same task with stale memory hits, while the epoch prefix prevents a
+    /// replaced server/account scope from joining the old scope's validation.
+    private func revalidationTask(for url: URL,
+                                  key: String? = nil,
+                                  etag: String,
+                                  disk: ImageDiskCache?,
+                                  epoch ticket: Int) -> Task<ImageRevalidationOutcome, Never> {
+        let urlKey = key ?? url.absoluteString
+        let taskKey = "\(ticket)|\(urlKey)"
+        return locked {
+            if let existing = revalidationTasks[taskKey] {
+                return existing.task
+            }
+            let id = UUID()
+            let task = Task<ImageRevalidationOutcome, Never> {
+                let outcome = await self.performRevalidation(
+                    url: url,
+                    key: urlKey,
+                    etag: etag,
+                    disk: disk,
+                    epoch: ticket)
+                self.finishRevalidation(key: taskKey, id: id)
+                return outcome
+            }
+            revalidationTasks[taskKey] = (id, task)
+            return task
         }
     }
 
-    private func revalidate(url: URL,
-                            key: String,
-                            etag: String,
-                            disk: ImageDiskCache?,
-                            epoch ticket: Int) async {
+    private func performRevalidation(url: URL,
+                                     key: String,
+                                     etag: String,
+                                     disk: ImageDiskCache?,
+                                     epoch ticket: Int) async -> ImageRevalidationOutcome {
         await withNetworkPermit(priority: 2) {
             guard currentEpoch() == ticket,
-                  let fetcher = locked({ fetcher }) else { return }
+                  !Task.isCancelled,
+                  let fetcher = locked({ fetcher }) else { return .failed }
             do {
                 let result = try await fetcher(url, etag)
-                guard currentEpoch() == ticket else { return }
+                guard currentEpoch() == ticket, !Task.isCancelled else { return .failed }
                 switch result {
                 case .notModified:
                     await disk?.markValidated(forKey: key)
+                    memory.markValidated(forURL: url, at: Date())
+                    return .notModified
                 case .data(let data, let newETag):
                     try? await disk?.store(data, etag: newETag, forKey: key)
-                    _ = bumpRevision(for: url)
-                    memory.removeAll(forURL: url)
+                    let revision = bumpRevisionAndRemoveMemory(for: url)
+                    return .changed(data, etag: newETag, revision: revision)
                 }
             } catch {
                 // Validation failure never invalidates the usable cached bytes.
+                return .failed
             }
         }
     }
 
-    private func finishRevalidation(key: String) {
-        locked { revalidating.remove(key) }
+    private func finishRevalidation(key: String, id: UUID) {
+        locked {
+            if revalidationTasks[key]?.id == id {
+                revalidationTasks.removeValue(forKey: key)
+            }
+        }
     }
 
     /// Generation-scoped byte/decode prefetch. A new corridor logically
@@ -489,6 +641,18 @@ final class ImagePipeline: @unchecked Sendable {
         locked {
             let next = (dataRevisions[url.absoluteString] ?? 0) + 1
             dataRevisions[url.absoluteString] = next
+            return next
+        }
+    }
+
+    /// Revalidated replacement bytes invalidate every old decoded rendition
+    /// atomically with their revision bump. A slow decode of the previous
+    /// bytes then fails its still-current check instead of reinserting them.
+    private func bumpRevisionAndRemoveMemory(for url: URL) -> Int {
+        locked {
+            let next = (dataRevisions[url.absoluteString] ?? 0) + 1
+            dataRevisions[url.absoluteString] = next
+            memory.removeAll(forURL: url)
             return next
         }
     }

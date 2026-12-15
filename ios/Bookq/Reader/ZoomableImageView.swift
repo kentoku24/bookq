@@ -240,8 +240,13 @@ struct ZoomableImageView: UIViewRepresentable {
                 for: request.url, purpose: request.purpose) {
                 view.setImage(cached)
                 notify(cached)
-                return
+                if !RemoteImageLoader.shared.needsRevalidation(
+                    for: request.url, purpose: request.purpose) {
+                    return
+                }
             }
+            // Fresh memory hits stay synchronous. Expired entries revalidate
+            // asynchronously and can replace the pixels already painted.
             task = Task { @MainActor [weak self, weak view] in
                 guard let self else { return }
                 let image = await RemoteImageLoader.shared.load(

@@ -54,6 +54,47 @@ final class ImageDiskCacheTests: XCTestCase {
         XCTAssertNil(corruptEntry)
     }
 
+    func testUsageBytesReflectsStoredFilesAndDeletion() async throws {
+        let root = tempRoot()
+        let cache = ImageDiskCache(root: root, capacityBytes: 1024)
+        let emptyUsage = await cache.usageBytes()
+        XCTAssertEqual(emptyUsage, 0)
+
+        try await cache.store(Data(repeating: 1, count: 32), etag: "e", forKey: "key")
+        let populated = await cache.usageBytes()
+        XCTAssertGreaterThanOrEqual(populated, 32)
+
+        try await cache.removeAll()
+        let clearedUsage = await cache.usageBytes()
+        XCTAssertEqual(clearedUsage, 0)
+    }
+
+    func testRemoveExpectedDataDoesNotDeleteReplacedEntry() async throws {
+        let root = tempRoot()
+        let cache = ImageDiskCache(root: root, capacityBytes: 1024)
+        let corrupt = Data([1, 2, 3])
+        let repaired = Data([4, 5, 6])
+        try await cache.store(corrupt, etag: nil, forKey: "key")
+        try await cache.store(repaired, etag: nil, forKey: "key")
+
+        await cache.remove(forKey: "key", expectedData: corrupt)
+
+        let entry = await cache.entry(forKey: "key")
+        XCTAssertEqual(entry?.data, repaired)
+    }
+
+    func testRemoveExpectedDataDeletesMatchingEntry() async throws {
+        let root = tempRoot()
+        let cache = ImageDiskCache(root: root, capacityBytes: 1024)
+        let corrupt = Data([1, 2, 3])
+        try await cache.store(corrupt, etag: nil, forKey: "key")
+
+        await cache.remove(forKey: "key", expectedData: corrupt)
+
+        let entry = await cache.entry(forKey: "key")
+        XCTAssertNil(entry)
+    }
+
     func testRemoveAllDeletesOnlyScopedRoot() async throws {
         let parent = tempRoot()
         let root = parent.appendingPathComponent("scope", isDirectory: true)
