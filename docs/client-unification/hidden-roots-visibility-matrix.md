@@ -24,7 +24,7 @@ hidden roots は browse/search UI から見えにくくする利便性機能で�
 | guest | grant/capability で限定アクセスするユーザー | hidden roots は revoke 机制ではない。grant scope と expiry が authorization。browse UI では filtering する |
 | unauthenticated | 未ログイン | 既存認証基盤に従う。hidden roots とは独立 |
 
-**Decision:** hidden set write は移行当初は member-writable を維持するが、admin-only へ段階的に変更する。UI filtering でも library-wide shared state なので、最終的には管理操作として扱う。
+**Decision:** hidden set write は admin-only とし、member には許さない。guest は share 元ユーザの権限を継承する。UI filtering でも library-wide shared state なので、最終的には管理操作として扱う。
 
 ## 2. Route × behavior matrix
 
@@ -32,16 +32,16 @@ hidden roots は browse/search UI から見えにくくする利便性機能で�
 |---|---|---|---|---|
 | `GET /api/v1/tree` visibility omitted | all authenticated clients | **unfiltered legacy default** を恒久維持 | hidden を返しても authorization 違反ではない | frozen old client 互換。新 client は省略せず mode を送る |
 | `GET /api/v1/tree?visibility=apply` | member/admin/guest UI | hidden roots 配下を tree から除外 | visibility store が読めない場合は unfiltered に黙って落とさず `503 visibility_unavailable` を返す | authorization ではなく filtering correctness の fail-fast。UI は error/retry を表示 |
-| `GET /api/v1/tree?visibility=annotate` | member/admin | hidden marker 付きで返す | guest には許さない | show-all/unhide UI 用。直接アクセス許可とは別 |
+| `GET /api/v1/tree?visibility=annotate` | admin / inherited guest | hidden marker 付きで返す | member には許さない。guest は share 元ユーザがこの権限を持つ場合だけ利用可 | show-all/unhide UI 用。直接アクセス許可とは別 |
 | search default | member/admin/guest UI | browse と同じく hidden roots 配下を結果から除外 | `include_hidden` があっても authorization ではなく UI 上の include 指示 | 現行 search filtering と方向を揃える |
-| search `include_hidden` | member/admin | hidden を含めてよい | guest には許さない | self-service bypass は authorization ではなく UI filtering の明示切替 |
+| search `include_hidden` | admin / inherited guest | hidden を含めてよい | member には許さない。guest は share 元ユーザがこの権限を持つ場合だけ利用可 | self-service bypass は authorization ではなく UI filtering の明示切替 |
 | `GET /api/v1/work` | member/admin/guest | hidden root 配下でも direct open を拒否しない | response に visibility state/revision を含め、browse UI 側は非表示にできる | Work は content access API であり filtering boundary ではない |
 | `/image` `/thumb` `/view` | member/admin/guest | hidden root を理由に 403/404 へ変えない | 既存 auth/guest grant/folder scope のみで判定 | offline/deep link を壊さない。authorization を名乗らない |
 | pair manifest / reader-sync | member/guest pair participants | hidden root を理由に manifest  access を変えない | pairing/invite/grant の trust modelだけで判定する | hidden roots は pair access control ではない |
 | offline download/store | member/admin | hidden 後も既存 download を purge しない | visibility revision を metadata に保持し、UI の列挙では隠す。direct open は許可 | UI filtering なので cache purge は不要。ユーザーが期待するなら別機能として「delete download」を提供 |
 | web SW/browser cache | member/admin/guest | hidden stateで cache authorization を変えない | account/server scoped cache は別途必須。visibility revisionは freshness/ETag用 | hidden だけを理由に purge しない |
 | guest grant | guest | hidden/unhide は grant を revoke しない | expiry/revocation/folder scope で制御 | hidden roots をアクセス制御に使えないことを明記 |
-| hidden set write API | member/admin | 当初 member-writable、最終 admin-only | write は library-wide stateのため audit/confirmation UX を検討 | mixed-version 移行期間を定義する |
+| hidden set write API | member/admin | admin-only。guest は share 元ユーザの権限を継承 | write は library-wide stateのため audit/confirmation UX を検討 | mixed-version 移行期間を定義する |
 
 ## 3. Response/cache contract
 
@@ -60,6 +60,6 @@ hidden roots は browse/search UI から見えにくくする利便性機能で�
 
 ## 5. Decisions
 
-1. hidden set write は移行当初 member-writable を維持し、最終的に admin-only へ移行する。移行期間と UI/server enforcement の順序は R3 で定義する
+1. hidden set write は admin-only とし、member には許さない。guest は share 元ユーザ (admin/member) の権限を継承する。member 由来 share の guest は write/show-all 権限を持たず、admin 由来 share の guest は継承する。移行期間と UI/server enforcement の順序は R3 で定義する
 2. visibility store unavailable 時に `apply` は unfiltered に degrade せず、`503 visibility_unavailable` で fail-fast にする。全フォルダが突然見えることを防ぐ。これは authorization ではなく filtering correctness/availability の選択である
-3. guest に `annotate/include_hidden` 相当は許さない。guest は限定された閲覧者であり、hidden roots の管理/show-all は member/admin の操作とする
+3. `annotate/include_hidden` は admin 権限とし、member には許さない。guest は share 元ユーザの権限を継承し、admin 由来 share の場合だけ利用できる
