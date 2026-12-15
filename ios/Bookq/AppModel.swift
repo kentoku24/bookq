@@ -60,6 +60,13 @@ final class AppModel: ObservableObject {
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
     private(set) var api: BookqAPI?
     private(set) var library: LibraryStore?
+    /// Recovery is normally edge-driven (offline/connecting → online), but a
+    /// successful boot/login probe can prove reachability while the machine is
+    /// already online — then no fresh edge exists. Scope numbering coalesces
+    /// that direct probe-driven trigger with the edge for one API scope while
+    /// still forcing a new pass after configureAPI replaces the library.
+    private var recoveryScope = 0
+    private var recoveryLaunchedScope: Int?
 
     /// Network-leg result of the background boot probe. Keeping this as a
     /// small Sendable value lets the `/version` request start off the main
@@ -232,6 +239,7 @@ final class AppModel: ObservableObject {
 
     /// (Re)build the API client after a server URL change or login.
     func configureAPI() {
+        recoveryScope += 1
         guard let base = config.baseURL else {
             api = nil
             library = nil
@@ -338,14 +346,29 @@ final class AppModel: ObservableObject {
     }
 
     private func handleOnlineStateChange(_ state: OnlineStatusStore.State) {
-        if state == .online { onlineRecovered() }
-        else { library?.stopPolling() }
+        if state == .online {
+            // A login response can prove reachability while the login screen
+            // is still presented. That edge belongs to the old API scope;
+            // didLogin() primes recovery after the replacement library exists.
+            if phase == .ready { onlineRecovered() }
+        } else {
+            // A later recovery edge in the same API scope is a fresh episode
+            // and must be allowed to reconcile again.
+            if recoveryLaunchedScope == recoveryScope {
+                recoveryLaunchedScope = nil
+            }
+            library?.stopPolling()
+        }
     }
 
     /// Online recovery is model-owned, not view-owned: a boot/foreground
     /// probe can prove reachability before LibraryView exists, and the tree
-    /// load must overlap that first render instead of waiting for it.
+    /// load must overlap that first render instead of waiting for it. Repeat
+    /// triggers for the same online episode/API scope share one pass; direct
+    /// boot/login triggers therefore do not duplicate the edge-driven pass.
     private func onlineRecovered() {
+        guard recoveryLaunchedScope != recoveryScope else { return }
+        recoveryLaunchedScope = recoveryScope
         let library = self.library
         let visibility = self.visibility
         let search = self.search
@@ -455,6 +478,12 @@ final class AppModel: ObservableObject {
                 // below repopulates local entries from remote.
                 try? await api.deleteReadingPosition()
             }
+            // `/version` itself proved reachability even when its reporter
+            // callback has not reached the MainActor yet (or no transition
+            // exists because the machine was already online). The scope
+            // coalescer makes this a no-op when the edge already started the
+            // same pass, while a server switch/login still gets recovery.
+            onlineRecovered()
             Task { await progress.syncWithServer() }
             pair.bootResume()
             print("[bookq] boot: probe ok")
@@ -542,6 +571,11 @@ final class AppModel: ObservableObject {
         offline.scopeChanged()
         progress.scopeChanged()
         phase = .ready
+        // Login itself is a successful network exchange and often arrives
+        // while OnlineStatusStore is still `.online` from before the login
+        // sheet. No fresh edge will fire for the rebuilt library, so prime
+        // the same model-owned recovery pass here.
+        onlineRecovered()
     }
 
     func logout() {

@@ -8,7 +8,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-15-ios-reading-ux-rewrite-design.md`
 
-**Worktree/branch:** `/Users/kentokumatsunami/Documents/GitHub/bookq/.worktrees/ios-reading-ux-rewrite` on `ai/ios-reading-ux-rewrite` (merge-base `65b0a521`).
+**Worktree/branch:** `.worktrees/ios-reading-ux-rewrite` on `ai/ios-reading-ux-rewrite` (merge-base `65b0a521`).
 
 **Tech Stack:** Swift 6/Xcode 27.2, SwiftUI, UIKit (`UICollectionView`, diffable data source, prefetching), Swift Concurrency, ImageIO/UIKit image preparation, XCTest/XCUITest, SwiftPM `BookqCore`.
 

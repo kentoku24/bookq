@@ -117,6 +117,33 @@ final class AppModelTests: XCTestCase {
             atPath: dir.path), [])
     }
 
+    /// Re-login can happen while the connectivity machine is still online:
+    /// the login response itself proved reachability, so there is no fresh
+    /// offline→online edge after `didLogin()` rebuilds the API/LibraryStore.
+    /// The rebuilt library must still enter its recovery load; otherwise the
+    /// user returns to a snapshot that never reconciles with the server.
+    func testDidLoginWhileOnlineStartsRecoveryForRebuiltLibrary() async {
+        let model = AppModel()
+        let oldServer = model.config.serverURLString
+        defer { model.config.serverURLString = oldServer }
+        model.config.serverURLString = "http://127.0.0.1:9"
+        model.configureAPI()
+        model.online.reportSuccess()
+
+        model.didLogin()
+
+        var observedLoad = false
+        for _ in 0..<100 {
+            if model.library?.loading == true || model.library?.error != nil {
+                observedLoad = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(observedLoad,
+                      "rebuilt library never started online recovery after re-login")
+    }
+
     /// Boot probe classification — the detached startup network leg must
     /// preserve the same three-way routing as the previous inline probe:
     /// a good version response continues boot, 401 routes to login, and a
