@@ -21,11 +21,11 @@ conformance vectors は drift の**検知**には有効だが、コストは規�
 
 **ドメイン解決は viewer-rs だけが行い、クライアントは解決済みモデルを描画する投影にする。**
 
-1. `build_manifest_core` を `viewer-rs/src/domain/work.rs` に移す。WS の MANIFEST と新しい REST `GET /api/v1/work?folder=` (ETag = 同じ digest) の両方がこれを使う。
-2. `/api/v1/tree` のノードに `path` / `coverUrl(s)` / `kind` / `work` を optional で足す。可視性はオプトインの `visibility=apply|annotate` で扱い、フェイルクローズ (fail-closed) をサーバ側で成立させる。
+1. `build_manifest_core` を `viewer-rs/src/domain/work.rs` に移す。WS の MANIFEST と新しい REST `GET /api/v1/work?folder=` の両方がこれを使う。2026-12-13 修正: HTTP の `ETag` は reader-sync digest とは別に、完全な REST representation (generation / visibility revision / schema version を含む) に対応する validator とする。reader-sync digest は protocol identity、offline snapshot identity は versioned envelope として分離する。
+2. `/api/v1/tree` のノードに `path` / `coverUrl(s)` / `kind` / `work` を optional で足す。可視性はオプトインの `visibility=apply|annotate` を軸に設計するが、hidden roots が authorization か UI filtering か、route ごとの meaning、fail-closed の observable behavior は既存 contract 間で矛盾しているため、実装前に owner decision の route-by-route matrix で固定する。
 3. クライアントは path を合成・分解・エンコードせず、サーバが返す `path` / URL / `digest` をそのまま使う。
 4. ワイヤの変更はすべて v1 への加算的変更とする (`api-breaking` を通す)。v2 は切らない。
-5. 見開き表 (`spreadTables`) を Work に含めるのは、単独読書の見開き vectors が `build_spread_plan` と全件一致した場合に限る (現時点では未検証の仮説)。
+5. 見開き表 (`spreadTables`) は Work に含めない。T01/#518 の判定は完了し、solo-spreads 10 件中 3 件、chapter-padding 9 件中 2 件が `build_spread_plan` と不一致だったため、単独読書とペア読書は別モデルと確定した。単独読書の viewport/page mode に依存する見開き grouping は client-resident のまま扱う。
 
 移行は Phase 0 (契約) → 1 (サーバドメイン層) → 2 (web) → 3 (iOS/Android) → 4 (解決済みツリー + 可視性) → 5 (ペアのリデューサーの扱いを判断) の順で進める。各 Phase は単独でマージ・切り戻しできる。
 
@@ -43,15 +43,15 @@ conformance vectors は drift の**検知**には有効だが、コストは規�
 
 ### 良い影響
 
-- ドメイン規則の変更が 1 ランタイム (Rust) で完結する。クロスランタイムの vectors は 5 本から 0〜1 本に減る。
-- 単独読書 / オフライン / ペアが同じ digest の同じ Work を使うので、「単独読書とペアで見開きが違う」種類の不整合が構造的に起きなくなる。
+- ドメイン規則の変更が 1 ランタイム (Rust) で完結する。server に移せる canonical content の vectors は減るが、T01/#518 で別モデルと確定した solo spread vectors は残る。
+- 単独読書 / オフライン / ペアが同じ canonical content (作品/章/ページ参照) を使うので、章構成やページ順の不整合が構造的に起きなくなる。見開きは単独読書とペア読書で別モデルである。
 - web の浅いツリー (shallow) モードで完全なツリーを待たずに作品を開ける。オフライン保存が leaf ごとの列挙から Work 1 回の取得になる。
 - 契約固定のなかった表紙・可視性・オフライン集約の規則が、サーバの単体テストで固定される。
 
 ### 悪い影響・コスト
 
-- 作品を開く時に直列の 1 RTT が増える (現在 web は tree からリクエスト 0 回で組み立てている)。1 ページ目の並行取得とビューポート内の Work 先読みで緩和し、`perf-measurement` で非悪化を Phase 2 の進行条件にする。
-- ダウンロード済み作品の Work JSON を、各クライアントのオフラインストアに明示的に保存する必要がある。
+- 作品を開く時に直列の 1 RTT が増える (現在 web は tree からリクエスト 0 回で組み立てている)。client が URL を合成しない場合、full Work 応答が来るまで 1 ページ目 URL を得られないため、schema freeze 前に response size / first-paint budget / pagination または first-chapter bootstrap を決める。`perf-measurement` で非悪化を Phase 2 の進行条件にする。
+- ダウンロード済み作品の Work JSON を、各クライアントのオフラインストアに明示的に保存する必要がある。snapshot は `schemaVersion` / representation validator / `fetchedAt` を持ち、legacy leaf store からの versioned migration/backfill と unsupported envelope の扱いを定義する。
 - 旧クライアント (App Store に残る iOS バイナリ、キャッシュ済み PWA シェル) のために、tree の既定挙動と `/api/v1/images` を当面残す。
 
 ### 影響なし・範囲外
