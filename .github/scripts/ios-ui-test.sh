@@ -374,9 +374,13 @@ for bid in dev.bookq.reader dev.bookq.reader.tests dev.bookq.reader.uitests \
   fi
 done
 
-XCTESTRUN="$(ls "$DD"/Build/Products/*.xctestrun 2>/dev/null | head -1)"
+# Pick the xctestrun for the scheme this script just built. A worktree-local
+# DerivedData dir legitimately contains both Bookq and BookqPerf artifacts
+# after measurement runs; a bare glob sorts BookqPerf first and would run the
+# normal suite against the Release/perf xctestrun instead.
+XCTESTRUN="$(ls "$DD"/Build/Products/"$SCHEME"_*.xctestrun 2>/dev/null | head -1)"
 if [ -z "$XCTESTRUN" ]; then
-  echo "ERROR: no .xctestrun under $DD/Build/Products"
+  echo "ERROR: no $SCHEME .xctestrun under $DD/Build/Products"
   exit 1
 fi
 echo "xctestrun: $XCTESTRUN"
