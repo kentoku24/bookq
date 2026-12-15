@@ -230,13 +230,25 @@ final class AppModel: ObservableObject {
         self.library?.visibility = visibility
         self.library?.offline = offline
         self.library?.online = online
-        RemoteImageLoader.shared.api = api
-        RemoteImageLoader.shared.clear()  // server switch: stale images must not resolve
-        RemoteImageLoader.shared.offlineResolver = { [weak offline] in
-            offline?.localFileURL(remoteURL: $0)
-        }
+        RemoteImageLoader.shared.configure(
+            scope: Self.mediaScope(baseURL: base, email: auth.user?.email),
+            api: api,
+            offlineResolver: { [weak offline] in
+                offline?.mediaFileURL(remoteURL: $0)
+            })
         progress.attach(ProgressSync(api: api))
         configurePair()
+    }
+
+
+    /// Stable media-cache scope: scheme/host/port plus account identity.
+    /// Access-token rotation must not reset warm media; a server/account
+    /// change must never share it.
+    static func mediaScope(baseURL: URL, email: String?) -> String {
+        let scheme = baseURL.scheme ?? "unknown"
+        let host = baseURL.host ?? baseURL.absoluteString
+        let port = baseURL.port.map(String.init) ?? "default"
+        return "\(scheme)|\(host)|\(port)|\(email ?? "anon")"
     }
 
     /// PairStore providers — injected per API rebuild so a server switch

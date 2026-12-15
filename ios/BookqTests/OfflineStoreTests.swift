@@ -133,6 +133,8 @@ final class OfflineStoreTests: XCTestCase {
         try Data([1]).write(to: f)
         let url = URL(string: "https://x.example/view/work.cbz/sub/p1.jpg")!
         XCTAssertEqual(store.localFileURL(remoteURL: url), f)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: url), f,
+                       "pipeline resolver must use the same longest-leaf mapping")
         // And the naive split must NOT accidentally resolve elsewhere.
         XCTAssertNil(store.localFileURL(folder: "work.cbz/sub", name: "p1.jpg"))
     }

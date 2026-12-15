@@ -306,20 +306,36 @@ final class BookqAPI: Sendable {
         encodedURL(encodedPath, query: query)
     }
 
-    /// Authenticated image fetch used by `RemoteImageView` and the
-    /// offline downloader. Reader pages and archive entries can be tens of
-    /// MB, and solid-RAR page extraction decompresses every preceding entry
-    /// server-side — far beyond the 60s default request timeout.
-    func imageData(url: URL) async throws -> Data {
+    /// Authenticated conditional image fetch for the media pipeline.
+    /// `.reloadIgnoringLocalCacheData` remains deliberate: URLCache must not
+    /// bypass or duplicate the scoped compressed-byte cache. Reader pages and
+    /// archive entries can be tens of MB, and solid-RAR page extraction
+    /// decompresses every preceding entry server-side — far beyond the 60s
+    /// default request timeout.
+    func imageFetch(url: URL, validator: String?) async throws -> ImageFetchResult {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 300
         if let token = tokenProvider() {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
+        if let validator {
+            req.setValue(validator, forHTTPHeaderField: "If-None-Match")
+        }
         let (data, resp) = try await send(req)
+        if resp.statusCode == 304 { return .notModified }
         guard resp.statusCode == 200 else {
             throw APIError.status(resp.statusCode)
+        }
+        return .data(data, etag: resp.value(forHTTPHeaderField: "ETag"))
+    }
+
+    /// Compatibility byte fetch used by the offline downloader. New image
+    /// rendering should go through the conditional media fetch above.
+    func imageData(url: URL) async throws -> Data {
+        let result = try await imageFetch(url: url, validator: nil)
+        guard case .data(let data, _) = result else {
+            throw APIError.protocolError
         }
         return data
     }

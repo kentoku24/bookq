@@ -1,78 +1,121 @@
 import SwiftUI
 import UIKit
 
-/// In-memory image cache + deduplicated fetcher. `AsyncImage` cannot send
-/// Authorization headers, so all remote art goes through this loader.
+/// Compatibility facade over ImagePipeline. Existing view call sites keep
+/// the small URL-based API while the pipeline owns memory/disk separation,
+/// background preparation, dedupe, prefetch generations, and scoped epochs.
 @MainActor
 final class RemoteImageLoader: ObservableObject {
-    static let shared = RemoteImageLoader()
+    static let shared = RemoteImageLoader(pipeline: .shared)
 
-    private let cache = NSCache<NSString, UIImage>()
-    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
-    var api: BookqAPI?
+    private struct MissingImageFetcher: Error {}
+
+    private let pipeline: ImagePipeline
+    private var explicitScope: String?
+    private var batchingConfiguration = false
+
+    var api: BookqAPI? {
+        didSet { configurePipelineIfNeeded() }
+    }
     /// SW cache-first equivalent: resolve a remote URL to a downloaded
     /// offline file before hitting the network.
-    var offlineResolver: ((URL) -> URL?)?
+    var offlineResolver: (@Sendable (URL) -> URL?)? {
+        didSet { configurePipelineIfNeeded() }
+    }
     /// Network fetch seam — tests inject a stub to hold a fetch in-flight.
-    var fetcher: ((URL) async throws -> Data)?
-    /// Bumped by clear() — an in-flight fetch that outlives a server /
-    /// account switch must not write the old scope's image back into the
-    /// cache.
-    private var cacheEpoch = 0
-
-    init() {
-        cache.countLimit = 400
-        // A decoded 2560px reader page costs ~150MB+ as RGBA — the old
-        // 128MB cap meant full-res pages could never stay cached and
-        // every revisit paid a refetch+redecode. 512MB holds a few
-        // spreads; NSCache still evicts under real memory pressure.
-        cache.totalCostLimit = 512 * 1024 * 1024
+    /// The legacy closure cannot represent validators, so its bytes are
+    /// treated as unvalidated fresh data.
+    var fetcher: (@Sendable (URL) async throws -> Data)? {
+        didSet { configurePipelineIfNeeded() }
     }
 
-    func image(for url: URL) -> UIImage? {
-        cache.object(forKey: url.absoluteString as NSString)
+    init(pipeline: ImagePipeline? = nil) {
+        // Isolated test loaders intentionally have no disk root. The shared
+        // production facade uses ImagePipeline.shared's scoped persistent cache.
+        self.pipeline = pipeline ?? ImagePipeline(diskRoot: nil)
     }
 
-    func load(_ url: URL) async -> UIImage? {
-        if let hit = image(for: url) { return hit }
-        if let existing = inFlight[url] { return await existing.value }
-        let epoch = cacheEpoch
-        let task = Task<UIImage?, Never> { [api, offlineResolver, fetcher] in
-            if let local = offlineResolver?(url),
-               let img = UIImage(contentsOfFile: local.path) {
-                guard self.cacheEpoch == epoch else { return nil }
-                let cost = Int(img.size.width * img.size.height * 4)
-                self.cache.setObject(img, forKey: url.absoluteString as NSString, cost: cost)
-                return img
-            }
-            do {
-                let data: Data
-                if let fetcher {
-                    data = try await fetcher(url)
-                } else {
-                    guard let api else { return nil }
-                    data = try await api.imageData(url: url)
+    /// Production configuration from AppModel. Scope is stable across token
+    /// refreshes but changes across server/account boundaries.
+    func configure(scope: String,
+                   api: BookqAPI,
+                   offlineResolver: (@Sendable (URL) -> URL?)?) {
+        explicitScope = scope
+        batchingConfiguration = true
+        self.api = api
+        self.offlineResolver = offlineResolver
+        batchingConfiguration = false
+        configurePipeline()
+    }
+
+    private func configurePipelineIfNeeded() {
+        guard !batchingConfiguration else { return }
+        configurePipeline()
+    }
+
+    private func configurePipeline() {
+        let api = self.api
+        let legacyFetcher = self.fetcher
+        let offlineResolver = self.offlineResolver
+        let scope = explicitScope ?? api?.baseURL.absoluteString ?? "isolated"
+        pipeline.configure(
+            scope: scope,
+            fetcher: { url, validator in
+                if let legacyFetcher {
+                    return .data(try await legacyFetcher(url), etag: nil)
                 }
-                guard let img = UIImage(data: data, scale: 1) else { return nil }
-                guard self.cacheEpoch == epoch else { return nil }
-                let cost = Int(img.size.width * img.size.height * 4)
-                self.cache.setObject(img, forKey: url.absoluteString as NSString, cost: cost)
-                return img
-            } catch {
-                return nil
-            }
-        }
-        inFlight[url] = task
-        let result = await task.value
-        inFlight[url] = nil
-        return result
+                guard let api else { throw MissingImageFetcher() }
+                return try await api.imageFetch(url: url, validator: validator)
+            },
+            offlineResolver: offlineResolver)
     }
 
+    /// Build the pipeline request for a legacy URL-only call. `w` is part of
+    /// the URL and therefore the byte identity already; retaining it in the
+    /// request makes fast/full rendition identity explicit for diagnostics
+    /// and future call-site-supplied purposes.
+    static func request(for url: URL,
+                        purpose: ImageRequest.Purpose? = nil) -> ImageRequest {
+        let width = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first { $0.name == "w" }?
+            .value
+            .flatMap(Int.init)
+        return ImageRequest(
+            url: url,
+            purpose: purpose ?? inferredPurpose(for: url),
+            variantWidth: width)
+    }
+
+    static func inferredPurpose(for url: URL) -> ImageRequest.Purpose {
+        let path = url.path
+        if path.contains("/thumb/") || path.contains("/thumb-sprite") {
+            return .cover
+        }
+        return .pageFull
+    }
+
+    func image(for url: URL, purpose: ImageRequest.Purpose? = nil) -> UIImage? {
+        pipeline.cachedImage(for: Self.request(for: url, purpose: purpose))
+    }
+
+    func load(_ url: URL, purpose: ImageRequest.Purpose? = nil) async -> UIImage? {
+        await pipeline.load(Self.request(for: url, purpose: purpose))
+    }
+
+    /// Byte/decode prefetch compatibility API. The namespace generation lets
+    /// a new reader corridor replace stale work instead of competing with it.
+    func prefetch(_ urls: [URL], namespace: String = "reader", decode: Bool = true) {
+        pipeline.prefetch(
+            urls.map { Self.request(for: $0) },
+            namespace: namespace,
+            decode: decode)
+    }
+
+    /// Memory + in-flight epoch invalidation. Scoped disk bytes survive by
+    /// design; a server/account switch changes scope instead of deleting them.
     func clear() {
-        cacheEpoch += 1
-        cache.removeAllObjects()
-        inFlight.values.forEach { $0.cancel() }
-        inFlight.removeAll()
+        pipeline.clearMemoryAndInFlight()
     }
 }
 
@@ -85,6 +128,8 @@ struct RemoteImageView: View {
     /// Buttons, where a nested control can't live.
     var retryable: Bool = false
     var onImageLoaded: ((UIImage) -> Void)? = nil
+    /// Optional richer memory-budget context. Nil keeps legacy URL inference.
+    var purpose: ImageRequest.Purpose? = nil
     @State private var image: UIImage?
     @State private var failed = false
     /// Bumped by retry() — `.task(id:)` refires and load() runs again.
@@ -112,7 +157,9 @@ struct RemoteImageView: View {
         // Read the cache synchronously so a warm image renders on the FIRST
         // pass — an async nil→image swap mid-layout is what left grid-cell
         // Buttons with stale hit-test frames.
-        let cached = url.flatMap { RemoteImageLoader.shared.image(for: $0) }
+        let cached = url.flatMap {
+            RemoteImageLoader.shared.image(for: $0, purpose: purpose)
+        }
         return Image(uiImage: image ?? cached ?? Self.placeholderImage)
             .resizable()
             .aspectRatio(contentMode: contentMode)
@@ -155,7 +202,7 @@ struct RemoteImageView: View {
         // No cover URL = absent thumb (web shows the neutral placeholder);
         // ⚠️ is reserved for a fetch that actually failed.
         guard let url else { return }
-        let img = await RemoteImageLoader.shared.load(url)
+        let img = await RemoteImageLoader.shared.load(url, purpose: purpose)
         // `.task(id: url)` cancels this task when the url changes (tier
         // flip, spread regroup). The awaited loader call still returns —
         // without this guard a slow stale fetch would overwrite the newer

@@ -2,6 +2,77 @@ import Combine
 import Foundation
 import UIKit
 
+
+private enum OfflinePathEncoding {
+    static func component(for leaf: String) -> String {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-_.")
+        return leaf.isEmpty
+            ? "__root__"
+            : leaf.addingPercentEncoding(withAllowedCharacters: cs) ?? "__root__"
+    }
+}
+
+/// Thread-safe snapshot of the offline path shape used by the media pipeline.
+/// OfflineStore itself is MainActor for UI state; copying only the small set
+/// of leaf keys lets background image loads resolve local bytes without
+/// hopping to — or doing file-exists syscalls on — the main actor.
+private final class OfflineMediaPathIndex: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scopedRoot = URL(fileURLWithPath: "/")
+    private var leaves: [String] = []
+
+    func update(scopedRoot: URL, leaves: [String]) {
+        lock.lock()
+        self.scopedRoot = scopedRoot
+        self.leaves = leaves.sorted()
+        lock.unlock()
+    }
+
+    private func snapshot() -> (root: URL, leaves: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (scopedRoot, leaves)
+    }
+
+    private func fileURL(root: URL, folder: String, name: String) -> URL {
+        root.appendingPathComponent(OfflinePathEncoding.component(for: folder), isDirectory: true)
+            .appendingPathComponent(name)
+    }
+
+    private func localFileURL(root: URL, folder: String, name: String) -> URL? {
+        let f = fileURL(root: root, folder: folder, name: name)
+        return FileManager.default.fileExists(atPath: f.path) ? f : nil
+    }
+
+    /// Same longest-recorded-leaf rule as OfflineStore.localFileURL(remoteURL:),
+    /// evaluated against the immutable snapshot rather than MainActor state.
+    func localFileURL(remoteURL url: URL) -> URL? {
+        let (root, leaves) = snapshot()
+        var path = url.path
+        for prefix in ["/view/", "/image/", "/thumb/"] where path.hasPrefix(prefix) {
+            path.removeFirst(prefix.count)
+            guard let rel = path.removingPercentEncoding else { return nil }
+            var best: (leaf: String, name: String)?
+            for leaf in leaves
+            where leaf.isEmpty || rel.hasPrefix(leaf + "/") {
+                let name = leaf.isEmpty
+                    ? rel : String(rel.dropFirst(leaf.count + 1))
+                if !name.isEmpty, (best?.leaf.count ?? -1) < leaf.count {
+                    best = (leaf, name)
+                }
+            }
+            if let best {
+                return localFileURL(root: root, folder: best.leaf, name: best.name)
+            }
+            let name = (rel as NSString).lastPathComponent
+            let folder = (rel as NSString).deletingLastPathComponent
+            return localFileURL(root: root, folder: folder, name: name)
+        }
+        return nil
+    }
+}
+
 /// Per-work offline download store — `offline-core.js` + `storeAdapter.js`
 /// equivalent. One record per leaf folder; page files live under
 /// `Documents/BookqOffline/<enc(folder)>/<name>`.
@@ -25,7 +96,12 @@ final class OfflineStore: ObservableObject {
         case deleting, listing
     }
 
-    @Published private(set) var records: [String: LeafRecord] = [:]
+    @Published private(set) var records: [String: LeafRecord] = [:] {
+        didSet {
+            mediaPathIndex.update(
+                scopedRoot: scopedRoot, leaves: records.keys.sorted())
+        }
+    }
     @Published private(set) var downloading: Set<String> = []
     @Published private(set) var stopping: Set<String> = []
     @Published private(set) var listing: Set<String> = []
@@ -60,6 +136,8 @@ final class OfflineStore: ObservableObject {
         let enc = s.addingPercentEncoding(withAllowedCharacters: cs) ?? "anon"
         return root.appendingPathComponent(enc, isDirectory: true)
     }
+
+    private let mediaPathIndex = OfflineMediaPathIndex()
 
     /// `apiProvider`/`scopeProvider` are resolved per call so the store
     /// survives API-client rebuilds (server URL change / re-login).
@@ -129,12 +207,8 @@ final class OfflineStore: ObservableObject {
 
     /// Deterministic per-leaf directory. "" (root loose images) → "__root__".
     func dirURL(for leaf: String) -> URL {
-        var cs = CharacterSet.alphanumerics
-        cs.insert(charactersIn: "-_.")
-        let enc = leaf.isEmpty
-            ? "__root__"
-            : leaf.addingPercentEncoding(withAllowedCharacters: cs) ?? "__root__"
-        return scopedRoot.appendingPathComponent(enc, isDirectory: true)
+        scopedRoot.appendingPathComponent(
+            OfflinePathEncoding.component(for: leaf), isDirectory: true)
     }
 
     func fileURL(folder: String, name: String) -> URL {
@@ -174,6 +248,13 @@ final class OfflineStore: ObservableObject {
             return localFileURL(folder: folder, name: name)
         }
         return nil
+    }
+
+
+    /// Nonisolated media-pipeline resolver. It reads only the lock-protected
+    /// leaf/root snapshot, never the MainActor-published records dictionary.
+    nonisolated func mediaFileURL(remoteURL url: URL) -> URL? {
+        mediaPathIndex.localFileURL(remoteURL: url)
     }
 
     // MARK: - Records / persistence

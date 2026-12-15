@@ -35,6 +35,24 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.phase, .login)
     }
 
+
+    /// Media namespaces key on endpoint+account, never on the rotating
+    /// credential itself. The explicit port is significant: two dev servers
+    /// on one host must not share compressed bytes.
+    func testMediaScopeUsesEndpointAndAccount() {
+        let a = AppModel.mediaScope(
+            baseURL: URL(string: "http://example.com:8080")!, email: "u@x")
+        let same = AppModel.mediaScope(
+            baseURL: URL(string: "http://example.com:8080")!, email: "u@x")
+        let otherPort = AppModel.mediaScope(
+            baseURL: URL(string: "http://example.com:8081")!, email: "u@x")
+        let otherUser = AppModel.mediaScope(
+            baseURL: URL(string: "http://example.com:8080")!, email: "v@x")
+        XCTAssertEqual(a, same)
+        XCTAssertNotEqual(a, otherPort)
+        XCTAssertNotEqual(a, otherUser)
+    }
+
     /// `-uitestReset` wipe — progress (all scopes), pair-sync snapshots
     /// and layout prefs go; `serverURL` (re-injected per launch) stays.
     func testUITestResetWipesPersistedKeys() {

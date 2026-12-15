@@ -1020,16 +1020,18 @@ struct ReaderView: View {
     }
 
     private func prefetch(around idx: Int, in work: ReaderWork) {
-        // spread.js: ahead=8, behind=3 (ensureWindow)
+        // spread.js: ahead=8, behind=3 (ensureWindow). Routed as one
+        // generation-scoped corridor so a rapid turn replaces stale prefetch
+        // work instead of piling independent loader tasks onto the pipeline.
         let lo = max(0, idx - 3)
         let hi = min(work.images.count - 1, idx + 8)
-        for i in lo...hi where !work.images[i].isSpacer {
-            if let url = model.api?.pageURL(folder: work.images[i].folder,
-                                            name: work.images[i].name,
-                                            original: model.config.originalImages) {
-                Task { _ = await RemoteImageLoader.shared.load(url) }
-            }
+        let urls = (lo...hi).compactMap { i -> URL? in
+            guard !work.images[i].isSpacer else { return nil }
+            return model.api?.pageURL(folder: work.images[i].folder,
+                                      name: work.images[i].name,
+                                      original: model.config.originalImages)
         }
+        RemoteImageLoader.shared.prefetch(urls, namespace: "reader", decode: true)
     }
 
     /// Rebuild spreads on mode/offset/orientation change (no re-pad).
