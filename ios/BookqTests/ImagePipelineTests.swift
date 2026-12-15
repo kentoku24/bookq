@@ -1,0 +1,314 @@
+import XCTest
+@testable import Bookq
+
+/// Media pipeline behavior: memory reuse, byte warming, persistent disk
+/// reuse, offline precedence, prefetch replacement, and cache validation.
+@MainActor
+final class ImagePipelineTests: XCTestCase {
+    /// 32x32 opaque PNG — large enough for UIKit's display preparation path
+    /// to exercise a real decode in simulator tests.
+    private let png = Data(base64Encoded:
+        "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAOUlEQVR4nO3RQQ0AQAjEwOXU4D8IPAnlw68jYElKTXcuvdP1eGDBHyATIRMhEyETIRMhEyETIROFfN/nAUTFOdz1AAAAAElFTkSuQmCC")!
+
+    private actor FetchStub {
+        typealias Handler = @Sendable (URL, String?) async throws -> ImageFetchResult
+        private var handler: Handler
+        private var recorded: [(url: String, validator: String?)] = []
+
+        init(handler: @escaping Handler) { self.handler = handler }
+
+        func setHandler(_ handler: @escaping Handler) { self.handler = handler }
+
+        func fetch(_ url: URL, validator: String?) async throws -> ImageFetchResult {
+            recorded.append((url.absoluteString, validator))
+            return try await handler(url, validator)
+        }
+
+        var count: Int { recorded.count }
+        var calls: [(url: String, validator: String?)] { recorded }
+    }
+
+    private func tempRoot(_ name: String = UUID().uuidString) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("bookq-image-pipeline-tests-\(name)", isDirectory: true)
+    }
+
+    private func makePipeline(
+        root: URL,
+        stub: FetchStub,
+        revalidateAfter: TimeInterval = 24 * 60 * 60,
+        networkLimit: Int = 4,
+        offlineResolver: (@Sendable (URL) -> URL?)? = nil
+    ) -> ImagePipeline {
+        let pipeline = ImagePipeline(
+            diskRoot: root,
+            revalidateAfter: revalidateAfter,
+            networkLimit: networkLimit)
+        pipeline.configure(
+            scope: "test-scope",
+            fetcher: { url, validator in try await stub.fetch(url, validator: validator) },
+            offlineResolver: offlineResolver)
+        return pipeline
+    }
+
+    private func request(_ path: String,
+                         purpose: ImageRequest.Purpose = .pageFull) -> ImageRequest {
+        ImageRequest(url: URL(string: "https://example.test/view/\(path)")!,
+                     purpose: purpose)
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 1.5,
+        _ condition: @escaping () async -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return await condition()
+    }
+
+    func testMemoryReuseFetchesOnce() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+
+        let first = await pipeline.load(req)
+        let second = await pipeline.load(req)
+
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(second)
+        let count = await stub.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testConcurrentLoadsDeduplicateNetworkFetch() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+
+        async let first = pipeline.load(req)
+        async let second = pipeline.load(req)
+        let (img1, img2) = await (first, second)
+
+        XCTAssertNotNil(img1)
+        XCTAssertNotNil(img2)
+        let count = await stub.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testWarmStoresBytesWithoutDecodedMemoryImage() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+
+        await pipeline.warm(req)
+        XCTAssertNil(pipeline.cachedImage(for: req),
+                     "byte-only warmup must not allocate decoded page memory")
+        let img = await pipeline.load(req)
+
+        XCTAssertNotNil(img)
+        let count = await stub.count
+        XCTAssertEqual(count, 1, "warm bytes should satisfy the later decode")
+    }
+
+    func testDiskReuseAcrossPipelineInstances() async {
+        let png = self.png
+        let root = tempRoot()
+        let firstStub = FetchStub { _, _ in .data(png, etag: nil) }
+        let first = makePipeline(root: root, stub: firstStub)
+        let req = request("a/1.png")
+        let firstImage = await first.load(req)
+        XCTAssertNotNil(firstImage)
+
+        let secondStub = FetchStub { _, _ in
+            XCTFail("second pipeline must not refetch warm disk bytes")
+            return .data(png, etag: nil)
+        }
+        let second = makePipeline(root: root, stub: secondStub)
+        let img = await second.load(req)
+
+        XCTAssertNotNil(img)
+        let count = await secondStub.count
+        XCTAssertEqual(count, 0)
+    }
+
+    func testClearInvalidatesInFlightEpoch() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let req = request("a/1.png")
+
+        async let pending = pipeline.load(req)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        pipeline.clearMemoryAndInFlight()
+        let stale = await pending
+
+        XCTAssertNil(stale, "stale fetch must not become the new epoch's image")
+        XCTAssertNil(pipeline.cachedImage(for: req))
+    }
+
+
+    func testDiskStoreFailureStillReturnsNetworkImage() async throws {
+        let png = self.png
+        let parent = tempRoot()
+        try FileManager.default.createDirectory(
+            at: parent, withIntermediateDirectories: true)
+        let fileBackedRoot = parent.appendingPathComponent("not-a-directory")
+        try Data([0]).write(to: fileBackedRoot)
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: fileBackedRoot, stub: stub)
+        let req = request("a/1.png")
+
+        let img = await pipeline.load(req)
+
+        XCTAssertNotNil(img,
+                        "disk persistence is an optimization, never a read failure")
+        let second = await pipeline.load(req)
+        XCTAssertNotNil(second)
+        let count = await stub.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testOfflineResolverWinsBeforeNetwork() async throws {
+        let png = self.png
+        let root = tempRoot()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let local = root.appendingPathComponent("offline.png")
+        try png.write(to: local)
+        let stub = FetchStub { _, _ in
+            XCTFail("offline file must satisfy the load without network")
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(
+            root: root.appendingPathComponent("cache", isDirectory: true),
+            stub: stub,
+            offlineResolver: { _ in local })
+        let req = request("a/1.png")
+
+        let img = await pipeline.load(req)
+
+        XCTAssertNotNil(img)
+        let count = await stub.count
+        XCTAssertEqual(count, 0)
+    }
+
+    func testPrefetchReplacementDoesNotStartStaleCorridor() async {
+        let png = self.png
+        let stub = FetchStub { url, _ in
+            if url.absoluteString.contains("slow") {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let slow = request("slow/1.png")
+        let staleNext = request("slow/2.png")
+        let replacement = request("new/1.png")
+
+        pipeline.prefetch([slow, staleNext], namespace: "reader", decode: false)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        pipeline.prefetch([replacement], namespace: "reader", decode: false)
+        try? await Task.sleep(nanoseconds: 350_000_000)
+
+        let calls = await stub.calls
+        XCTAssertTrue(calls.contains { $0.url == slow.url.absoluteString })
+        XCTAssertTrue(calls.contains { $0.url == replacement.url.absoluteString })
+        XCTAssertFalse(calls.contains { $0.url == staleNext.url.absoluteString },
+                       "the replaced generation must not start later queued URLs")
+    }
+
+
+    func testVisibleLoadPriorityOvertakesQueuedPrefetch() async {
+        let png = self.png
+        let stub = FetchStub { url, _ in
+            if url.absoluteString.contains("blocker") {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, networkLimit: 1)
+        let blocker = request("blocker.png")
+        let low = request("low.png")
+        let visible = request("visible.png")
+
+        let blockerTask = Task { await pipeline.warm(blocker) }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let lowTask = Task { await pipeline.warm(low) }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let visibleTask = Task { await pipeline.load(visible) }
+
+        _ = await visibleTask.value
+        await lowTask.value
+        await blockerTask.value
+
+        let calls = await stub.calls.map(\.url)
+        XCTAssertEqual(calls, [
+            blocker.url.absoluteString,
+            visible.url.absoluteString,
+            low.url.absoluteString,
+        ], "visible priority must pass an already queued byte prefetch")
+    }
+
+    func testDiskHitRevalidatesWithETagAndNotModifiedKeepsBytes() async throws {
+        let png = self.png
+        let stub = FetchStub { _, validator in
+            validator == nil ? .data(png, etag: "E1") : .notModified
+        }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, revalidateAfter: 0)
+        let req = request("a/1.png")
+        let initialImage = await pipeline.load(req)
+        XCTAssertNotNil(initialImage)
+
+        pipeline.clearMemoryAndInFlight()
+        let diskImage = await pipeline.load(req)
+        XCTAssertNotNil(diskImage)
+        let revalidated = await waitUntil { await stub.count >= 2 }
+        XCTAssertTrue(revalidated)
+
+        let calls = await stub.calls
+        let firstCall = try XCTUnwrap(calls.first)
+        let secondCall = try XCTUnwrap(calls.dropFirst().first)
+        XCTAssertNil(firstCall.validator)
+        XCTAssertEqual(secondCall.validator, "E1")
+    }
+
+    func testChangedRevalidationInvalidatesMemoryForURL() async throws {
+        let png = self.png
+        let stub = FetchStub { _, validator in
+            // Even identical bytes count as a changed representation when the
+            // server supplies a new validator — the memory entry must die.
+            validator == nil ? .data(png, etag: "E1") : .data(png, etag: "E2")
+        }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, revalidateAfter: 0)
+        let req = request("a/1.png")
+        let initialImage = await pipeline.load(req)
+        XCTAssertNotNil(initialImage)
+
+        pipeline.clearMemoryAndInFlight()
+        let diskImage = await pipeline.load(req)
+        XCTAssertNotNil(diskImage)
+        let invalidated = await waitUntil {
+            await stub.count >= 2 && pipeline.cachedImage(for: req) == nil
+        }
+
+        XCTAssertTrue(invalidated,
+                      "changed bytes must invalidate all prepared renditions for the URL")
+        let calls = await stub.calls
+        let secondCall = try XCTUnwrap(calls.dropFirst().first)
+        XCTAssertEqual(secondCall.validator, "E1")
+    }
+}
