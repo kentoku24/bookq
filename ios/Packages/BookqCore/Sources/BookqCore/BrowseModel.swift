@@ -62,7 +62,7 @@ public enum BrowseModel {
         for node in nodes {
             let full = parent + "/" + node.name
             if pathEquals(full, path) { return node }
-            if path.hasPrefix(full + "/"),
+            if pathHasPrefix(path, full + "/"),
                let found = find(path, in: node.children ?? [], parent: full) {
                 return found
             }

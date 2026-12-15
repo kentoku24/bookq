@@ -182,7 +182,7 @@ public struct ReaderWork: Equatable {
             for n in nodes where n.isFolder {
                 let full = parent.isEmpty ? n.name : parent + "/" + n.name
                 for c in n.children ?? [] {
-                    if full + "/" + c.name == path {
+                    if BrowseModel.pathEquals(full + "/" + c.name, path) {
                         return (n.children ?? []).map { ($0, full + "/" + $0.name) }
                     }
                 }

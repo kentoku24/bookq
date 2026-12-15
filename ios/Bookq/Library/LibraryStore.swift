@@ -231,7 +231,8 @@ final class LibraryStore: ObservableObject {
             guard i < segs.count else { return }
             let full = acc.isEmpty ? segs[i] : acc + "/" + segs[i]
             var idx = level.firstIndex {
-                $0.isFolder && BrowseModel.fullPath(acc, $0.name) == full
+                $0.isFolder && BrowseModel.pathEquals(
+                    BrowseModel.fullPath(acc, $0.name), full)
             }
             if idx == nil {
                 var n = TreeNode(name: segs[i], type: "folder", children: [])

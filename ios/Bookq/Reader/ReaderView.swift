@@ -1184,7 +1184,9 @@ struct ReaderView: View {
                                       pageMode: openMode, spreadOffset: spreadOffset)
             // Resume: saved.page is chapter-local (web semantics). The saved
             // entry lives on the LEAF path (chapter or folder).
-            let clickedChapterIdx = chapters.firstIndex(where: { $0.fullPath == path }) ?? 0
+            let clickedChapterIdx = chapters.firstIndex(where: {
+                BrowseModel.pathEquals($0.fullPath, path)
+            }) ?? 0
             let resumePath = chapters.indices.contains(clickedChapterIdx)
                 ? chapters[clickedChapterIdx].fullPath : path
             let saved = progress.entries[resumePath] ?? progress.entries[path]

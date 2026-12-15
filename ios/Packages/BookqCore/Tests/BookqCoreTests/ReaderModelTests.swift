@@ -57,6 +57,28 @@ final class ReaderModelTests: XCTestCase {
     }
 
 
+    /// Sibling autoload receives server paths as UTF-8 identities. A
+    /// precomposed sibling must not capture a decomposed path merely because
+    /// Swift String equality treats them as canonically equivalent.
+    func testSiblingLeavesUnicodeCanonicalEquivalentsAreByteExact() {
+        let precomposed = "\u{30AC}"
+        let decomposed = "\u{30AB}\u{3099}"
+        let tree = [
+            node("root", [
+                node(precomposed, [node("sub", [img("precomposed.png")])]),
+                node(decomposed, [node("sub", [img("decomposed.png")])]),
+            ]),
+        ]
+
+        let siblings = ReaderWork.siblingLeaves(
+            of: "root/\(decomposed)/sub", in: tree)
+
+        XCTAssertEqual(siblings?.count, 1)
+        XCTAssertEqual(siblings?.first?.path, "root/\(decomposed)/sub")
+        XCTAssertEqual(siblings?.first?.node.children?.first?.name,
+                       "decomposed.png")
+    }
+
     // MARK: - chapters + spacers
 
     func testCrossChapterBoundariesEvenNoSpacers() {

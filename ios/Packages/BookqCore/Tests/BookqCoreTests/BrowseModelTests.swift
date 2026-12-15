@@ -74,6 +74,27 @@ final class BrowseModelTests: XCTestCase {
             .children?.first?.name, "decomposed.png")
     }
 
+    /// Nested canonical-equivalent branches must not capture each other's
+    /// descendants either: byte equality at the root is insufficient if a
+    /// recursive prefix test falls back to Unicode-canonical comparison.
+    func testNodeAtNestedUnicodeCanonicalEquivalentsAreByteExact() {
+        let precomposed = "\u{30AC}"
+        let decomposed = "\u{30AB}\u{3099}"
+        let tree = [
+            folder("root", children: [
+                folder(precomposed, children: [
+                    folder("sub", children: [image("precomposed.png")]),
+                ]),
+                folder(decomposed, children: [
+                    folder("sub", children: [image("decomposed.png")]),
+                ]),
+            ]),
+        ]
+
+        let hit = BrowseModel.node(at: "root/\(decomposed)/sub", in: tree)
+        XCTAssertEqual(hit?.children?.first?.name, "decomposed.png")
+    }
+
     // MARK: level entries & self tiles
 
     func testSelfTilesMixedOnly() {
