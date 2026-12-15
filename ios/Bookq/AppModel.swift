@@ -347,7 +347,7 @@ final class AppModel: ObservableObject {
         await Self.initialPageRef(
             folder: folder, tree: library?.tree ?? [],
             images: { try? await self.api?.images(folder: folder) },
-            savedPage: progress.entries[folder]?.page)
+            savedPage: progress.entry(for: folder)?.page)
     }
 
     /// Pure core of `resolveInitialPageRef` — extracted for tests (web

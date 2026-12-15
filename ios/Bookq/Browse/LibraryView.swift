@@ -379,7 +379,7 @@ struct LibraryView: View {
                 api: api,
                 node: node,
                 folder: path,
-                savedPage: model.progress.entries[path]?.page ?? 0,
+                savedPage: model.progress.entry(for: path)?.page ?? 0,
                 originalImages: model.config.originalImages)
         }
         ImagePipeline.shared.prefetch(

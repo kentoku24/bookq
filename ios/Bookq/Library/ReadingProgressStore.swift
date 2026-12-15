@@ -1,3 +1,4 @@
+import BookqCore
 import Combine
 import Foundation
 
@@ -20,7 +21,15 @@ final class ReadingProgressStore: ObservableObject {
         var title: String?     // UI-only label (not on the wire)
     }
 
+    /// Keys are `ServerPathEncoding` ASCII keys, never raw server paths.
+    /// Use `entry(for:)` for path lookup; iterating code must decode the key
+    /// before displaying or transmitting it.
     @Published private(set) var entries: [String: Entry] = [:]
+
+    private struct PersistedEntries: Codable {
+        var version: Int
+        var entries: [String: Entry]
+    }
 
     private let legacyKey = "bookq_progress_v1"
     private let scopeProvider: () -> String
@@ -69,18 +78,44 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     func load() {
-        guard let data = UserDefaults.standard.data(forKey: scopedKey),
-              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+        guard let data = UserDefaults.standard.data(forKey: scopedKey) else {
             entries = [:]
             return
         }
-        entries = decoded
+        // v2 wraps the map explicitly so a raw legacy path can never be
+        // mistaken for an encoded key. v1 files were bare dictionaries keyed
+        // by the raw path; migrate those keys to byte-exact encoded keys.
+        if let persisted = try? JSONDecoder().decode(PersistedEntries.self, from: data),
+           persisted.version == 2 {
+            entries = canonicalEntries(persisted.entries)
+        } else if let legacy = try? JSONDecoder().decode([String: Entry].self, from: data) {
+            entries = canonicalEntries(legacy)
+            save()
+        } else {
+            entries = [:]
+        }
+    }
+
+    private func canonicalEntries(_ input: [String: Entry]) -> [String: Entry] {
+        var out: [String: Entry] = [:]
+        for (key, entry) in input {
+            let path = ServerPathEncoding.path(forKey: key) ?? key
+            let canonical = ServerPathEncoding.key(for: path)
+            if let existing = out[canonical], existing.ts >= entry.ts { continue }
+            out[canonical] = entry
+        }
+        return out
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(entries) {
+        let payload = PersistedEntries(version: 2, entries: entries)
+        if let data = try? JSONEncoder().encode(payload) {
             UserDefaults.standard.set(data, forKey: scopedKey)
         }
+    }
+
+    func entry(for path: String) -> Entry? {
+        entries[ServerPathEncoding.key(for: path)]
     }
 
     private var nowMs: Int { Int(Date().timeIntervalSince1970 * 1000) }
@@ -91,9 +126,10 @@ final class ReadingProgressStore: ObservableObject {
     /// are no-ops — a fresh ts on a stale page would clobber a newer
     /// remote position from another device.
     func record(path: String, page: Int, total: Int, title: String? = nil) {
-        if let cur = entries[path], cur.page == page, cur.total == total {
+        let key = ServerPathEncoding.key(for: path)
+        if let cur = entries[key], cur.page == page, cur.total == total {
             if let title, title != cur.title {
-                entries[path]?.title = title
+                entries[key]?.title = title
                 save()
             }
             return
@@ -110,7 +146,8 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?) {
-        entries[path] = Entry(page: page, total: total, ts: ts, title: title)
+        entries[ServerPathEncoding.key(for: path)] = Entry(
+            page: page, total: total, ts: ts, title: title)
         // cap 50 newest by ts (web behavior)
         if entries.count > 50 {
             let sorted = entries.keys.sorted { (entries[$0]?.ts ?? 0) > (entries[$1]?.ts ?? 0) }
@@ -122,7 +159,9 @@ final class ReadingProgressStore: ObservableObject {
     /// Most recently read entry — drives the 続きから pill.
     var lastRead: (path: String, entry: Entry)? {
         entries.max(by: { $0.value.ts < $1.value.ts })
-            .map { ($0.key, $0.value) }
+            .flatMap { key, entry in
+                ServerPathEncoding.path(forKey: key).map { ($0, entry) }
+            }
     }
 
     /// Progress ratio for a work: considers the work itself and any leaf
@@ -130,7 +169,7 @@ final class ReadingProgressStore: ObservableObject {
     func progress(for path: String, leaves: [String]) -> Double {
         var best = 0.0
         for leaf in leaves {
-            guard let e = entries[leaf], e.total > 0 else { continue }
+            guard let e = entry(for: leaf), e.total > 0 else { continue }
             best = max(best, Double(e.page + 1) / Double(e.total))
         }
         return best
@@ -144,15 +183,16 @@ final class ReadingProgressStore: ObservableObject {
         let (ok, pos) = await sync.pull()
         guard ok else { return }
         if let pos {
-            let local = entries[pos.folder]
+            let local = entry(for: pos.folder)
             if local == nil || local!.ts < pos.ts {
                 mergeRemote(path: pos.folder, page: pos.page,
                             total: pos.total, ts: pos.ts)
             }
         }
         if let newest = entries.max(by: { $0.value.ts < $1.value.ts }),
-           newest.value.ts > (pos?.ts ?? 0) {
-            sync.push(.init(folder: newest.key, page: newest.value.page,
+           newest.value.ts > (pos?.ts ?? 0),
+           let folder = ServerPathEncoding.path(forKey: newest.key) {
+            sync.push(.init(folder: folder, page: newest.value.page,
                             total: newest.value.total, ts: newest.value.ts))
         }
     }

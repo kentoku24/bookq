@@ -1189,7 +1189,7 @@ struct ReaderView: View {
             }) ?? 0
             let resumePath = chapters.indices.contains(clickedChapterIdx)
                 ? chapters[clickedChapterIdx].fullPath : path
-            let saved = progress.entries[resumePath] ?? progress.entries[path]
+            let saved = progress.entry(for: resumePath) ?? progress.entry(for: path)
             let local = saved?.page ?? 0
             let start = w.resumeGlobalIndex(chapterIdx: clickedChapterIdx, localIdx: local)
             currentIdx = start
