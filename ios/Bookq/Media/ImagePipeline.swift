@@ -80,7 +80,8 @@ final class ImagePipeline: @unchecked Sendable {
     private let lock = NSLock()
     private var scope: String?
     private var diskScope: String?
-    private var diskMutationGeneration = 0
+    private var diskMutationGenerations: [String: Int] = [:]
+    private var diskCaches: [String: ImageDiskCache] = [:]
     private var diskCache: ImageDiskCache?
     private var fetcher: Fetcher?
     private var offlineResolver: OfflineResolver?
@@ -148,11 +149,16 @@ final class ImagePipeline: @unchecked Sendable {
             if changed {
                 invalidateLocked()
                 self.scope = scope
-                diskMutationGeneration = 0
             }
             if diskScope != scope {
                 diskScope = scope
-                diskCache = makeDiskCache(scope: scope)
+                if let existing = diskCaches[scope] {
+                    diskCache = existing
+                } else {
+                    let created = makeDiskCache(scope: scope)
+                    diskCache = created
+                    if let created { diskCaches[scope] = created }
+                }
             }
             self.fetcher = fetcher
             self.offlineResolver = offlineResolver
@@ -182,8 +188,20 @@ final class ImagePipeline: @unchecked Sendable {
     private func prepareDiskClear() -> ImageDiskCache? {
         locked {
             invalidateLocked()
-            diskMutationGeneration += 1
+            guard let scope else { return nil }
+            let next = (diskMutationGenerations[scope] ?? 0) + 1
+            diskMutationGenerations[scope] = next
             return diskCache
+        }
+    }
+
+    /// Active cache plus its scope-local clear generation. Generations are
+    /// per scope so clearing one account/server never makes another scope's
+    /// warm bytes permanently unreadable.
+    private func activeDiskState() -> (disk: ImageDiskCache?, generation: Int) {
+        locked {
+            let generation = diskScope.flatMap { diskMutationGenerations[$0] } ?? 0
+            return (diskCache, generation)
         }
     }
 
@@ -252,7 +270,7 @@ final class ImagePipeline: @unchecked Sendable {
     ) async -> UIImage? {
         guard let etag = entry.etag else { return entry.image }
         let ticket = currentEpoch()
-        let (disk, diskGeneration) = locked { (diskCache, diskMutationGeneration) }
+        let (disk, diskGeneration) = activeDiskState()
         let task = revalidationTask(
             for: request.url,
             etag: etag,
@@ -429,7 +447,7 @@ final class ImagePipeline: @unchecked Sendable {
                              priority: Int,
                              epoch ticket: Int) async -> ImageDataPayload? {
         let urlKey = request.url.absoluteString
-        let (disk, diskGeneration) = locked { (diskCache, diskMutationGeneration) }
+        let (disk, diskGeneration) = activeDiskState()
         if let diskRead = await disk?.entryWithMutationGeneration(forKey: urlKey),
            diskRead.generation == diskGeneration,
            let entry = diskRead.entry {

@@ -193,6 +193,43 @@ final class ImagePipelineTests: XCTestCase {
                        "memory+disk measurement clear must make the next load cold")
     }
 
+
+    /// Cache generations are scoped like the directories themselves. Clearing
+    /// one account/server must neither delete nor permanently mask another
+    /// scope's warm bytes when the user switches back.
+    func testScopedDiskClearDoesNotMaskOtherScope() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let reqA = request("a/1.png")
+        let reqB = request("b/1.png")
+        let reconfigure: (String) -> Void = { scope in
+            pipeline.configure(
+                scope: scope,
+                fetcher: { url, validator in try await stub.fetch(url, validator: validator) },
+                offlineResolver: nil)
+        }
+
+        let initialA = await pipeline.load(reqA)
+        XCTAssertNotNil(initialA)
+        reconfigure("other-scope")
+        let initialB = await pipeline.load(reqB)
+        XCTAssertNotNil(initialB)
+
+        reconfigure("test-scope")
+        await pipeline.clearMemoryInFlightAndScopedDiskAndWait()
+        let clearedA = await pipeline.load(reqA)
+        XCTAssertNotNil(clearedA)
+
+        reconfigure("other-scope")
+        let warmB = await pipeline.load(reqB)
+        XCTAssertNotNil(warmB)
+        let calls = await stub.calls
+        XCTAssertEqual(calls.filter { $0.url == reqA.url.absoluteString }.count, 2)
+        XCTAssertEqual(calls.filter { $0.url == reqB.url.absoluteString }.count, 1,
+                       "clearing scope A must not mask scope B's disk entry")
+    }
+
     func testScopedDiskUsageDropsToZeroAfterUserCacheClear() async {
         let png = self.png
         let stub = FetchStub { _, _ in .data(png, etag: nil) }
