@@ -336,8 +336,14 @@ final class AppModel: ObservableObject {
         bootError = nil
         phase = .ready
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
+        let perfToken = PerfMonitor.shared.begin("bookq.ux.bootProbe")
+        var probeOutcome = "error"
+        defer {
+            PerfMonitor.shared.end(perfToken, meta: ["outcome": probeOutcome])
+        }
         do {
             _ = try await Self.withTimeout(seconds: 15) { try await api.version() }
+            probeOutcome = "loaded"
             // Account switch — the previous user's per-account state
             // (visibility, offline records) must not bleed through. The
             // store itself knows the previous owner (auth.user is nil
@@ -355,6 +361,7 @@ final class AppModel: ObservableObject {
             pair.bootResume()
             print("[bookq] boot: probe ok")
         } catch APIError.unauthorized {
+            probeOutcome = "unauthorized"
             phase = .login
             print("[bookq] boot: unauthorized → login")
         } catch {

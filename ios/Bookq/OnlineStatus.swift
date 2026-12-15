@@ -123,10 +123,16 @@ final class OnlineStatusStore: ObservableObject {
     /// the flip to offline.
     private func probe() async -> Bool {
         guard let api = apiProvider() else { return false }
+        let perfToken = PerfMonitor.shared.begin("bookq.ux.connectivityProbe")
+        var outcome = "error"
+        defer {
+            PerfMonitor.shared.end(perfToken, meta: ["outcome": outcome])
+        }
         do {
             try await Self.withTimeout(seconds: probeTimeout) {
                 try await api.health(onlineCheck: true)
             }
+            outcome = "online"
             return true
         } catch {
             return false

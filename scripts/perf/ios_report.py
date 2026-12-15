@@ -31,6 +31,8 @@ SPANS = [
     "bookq.ux.imagePageLoad",
     "bookq.ux.libraryTreeLoad",
     "bookq.ux.visibilityRefresh",
+    "bookq.ux.bootProbe",
+    "bookq.ux.connectivityProbe",
 ]
 DIAGNOSTIC_PREFIXES = ("browse.levelQuery", "browse.selfTiles", "browse.leafPaths")
 FIXTURE = "ios-perf-v1"
@@ -587,7 +589,7 @@ canvas{{width:100%;height:230px;border:1px solid #8884;border-radius:8px}}select
 <script>
 const data=JSON.parse(document.getElementById('perf-data').textContent);
 const frameCanvas=document.getElementById('frames'),waterfall=document.getElementById('waterfall'),select=document.getElementById('scenario');
-const palette={{'bookq.ux.initialGrid':'#7c3aed','bookq.ux.browseDrilldown':'#2563eb','bookq.ux.readerOpen':'#059669','bookq.ux.readerPageTurn':'#0891b2','bookq.ux.imageCoverLoad':'#ea580c','bookq.ux.libraryTreeLoad':'#9333ea','bookq.ux.visibilityRefresh':'#16a34a','bookq.ux.imagePageLoad':'#ca8a04'}};
+const palette={{'bookq.ux.initialGrid':'#7c3aed','bookq.ux.browseDrilldown':'#2563eb','bookq.ux.readerOpen':'#059669','bookq.ux.readerPageTurn':'#0891b2','bookq.ux.imageCoverLoad':'#ea580c','bookq.ux.libraryTreeLoad':'#9333ea','bookq.ux.visibilityRefresh':'#16a34a','bookq.ux.bootProbe':'#db2777','bookq.ux.connectivityProbe':'#65a30d','bookq.ux.imagePageLoad':'#ca8a04'}};
 function draw(){{const sc=select.value,t=data.timeline[sc]||{{frames:[],spans:[],marks:[]}};drawFrames(t);drawSpans(t)}}
 function setup(c){{const x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);x.font='11px system-ui';return x}}
 function drawFrames(t){{const x=setup(frameCanvas),W=frameCanvas.width,H=frameCanvas.height,pad=34;if(!t.frames.length){{x.fillText('no frame samples',pad,30);return}}const maxT=Math.max(...t.frames.map(f=>f[0]),1),maxV=Math.min(500,Math.max(40,...t.frames.map(f=>f[1])));x.strokeStyle='#888';x.beginPath();x.moveTo(pad,10);x.lineTo(pad,H-24);x.lineTo(W-8,H-24);x.stroke();const y33=H-24-33.4/maxV*(H-40);x.strokeStyle='#dc2626';x.beginPath();x.moveTo(pad,y33);x.lineTo(W-8,y33);x.stroke();x.fillStyle='#888';x.fillText('33.4ms',pad+4,y33-3);for(const f of t.frames){{const px=pad+f[0]/maxT*(W-pad-14),py=H-24-Math.min(f[1],maxV)/maxV*(H-40);x.fillStyle=f[2]?'#ea580c':'#2563eb';x.globalAlpha=f[2]?.9:.35;x.fillRect(px,py,1.6,1.6)}}x.globalAlpha=1;for(const m of t.marks){{const px=pad+m[0]/maxT*(W-pad-14);x.fillStyle=m[1].includes('Tree')?'#9333ea':'#16a34a';x.fillRect(px,H-20,2,12)}}
