@@ -283,6 +283,37 @@ final class ImagePipelineTests: XCTestCase {
         ], "visible priority must pass an already queued byte prefetch")
     }
 
+    func testByteWarmPrefetchYieldsToDecodePrefetch() async {
+        let png = self.png
+        let stub = FetchStub { url, _ in
+            if url.absoluteString.contains("blocker") {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, networkLimit: 1)
+        let blocker = request("blocker.png")
+        let warm = request("warm.png")
+        let decode = request("decode.png")
+
+        let blockerTask = Task { await pipeline.warm(blocker) }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        pipeline.prefetch([warm], namespace: "reader-warm", decode: false)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        pipeline.prefetch([decode], namespace: "reader-decode", decode: true)
+
+        let startedAll = await waitUntil { await stub.count >= 3 }
+        await blockerTask.value
+        XCTAssertTrue(startedAll)
+        let calls = await stub.calls.map(\.url)
+        XCTAssertEqual(calls, [
+            blocker.url.absoluteString,
+            decode.url.absoluteString,
+            warm.url.absoluteString,
+        ], "compressed-byte corridor warmup must not overtake page decode prefetch")
+    }
+
     func testDiskHitRevalidatesWithETagAndNotModifiedKeepsBytes() async throws {
         let png = self.png
         let stub = FetchStub { _, validator in

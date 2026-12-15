@@ -445,14 +445,15 @@ final class ImagePipeline: @unchecked Sendable {
             return next
         }
         let ticket = currentEpoch()
+        let priority = decode ? 1 : 3
         let task = Task<Void, Never> {
             for request in requests {
                 if Task.isCancelled { break }
                 guard self.prefetchGeneration(for: namespace) == generation else { break }
                 if decode {
-                    _ = await self.load(request, priority: 1)
+                    _ = await self.load(request, priority: priority)
                 } else {
-                    _ = await self.data(for: request, priority: 1, epoch: ticket)
+                    _ = await self.data(for: request, priority: priority, epoch: ticket)
                 }
                 if Task.isCancelled { break }
                 guard self.prefetchGeneration(for: namespace) == generation else { break }
