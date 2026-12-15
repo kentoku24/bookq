@@ -375,6 +375,31 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(s.workReadable(de))
         XCTAssertFalse(s.subtreeHasDownload(de))
     }
+
+    /// Mixed self tiles are filtered through byte-exact path identity too:
+    /// a download below the precomposed mixed folder must not keep the
+    /// decomposed sibling's self tile visible while offline.
+    func testOfflineMixedSelfTileDoesNotCrossCanonicalEquivalentFolders() async {
+        let pre = "ガ"
+        let de = "カ\u{3099}"
+        func mixed(_ name: String) -> [String: Any] {
+            ["name": name, "type": "folder", "children": [
+                ["name": "cover.png", "type": "image"],
+                ["name": "sub", "type": "folder", "children": [
+                    ["name": "p1.png", "type": "image"]]]]]
+        }
+        let tree: [[String: Any]] = [
+            ["name": "parent", "type": "folder", "children": [mixed(pre), mixed(de)]]
+        ]
+        let s = await loadedOfflineStore(tree)
+        s.offline?.testPut(leafRec("parent/\(pre)/sub"))
+
+        let tiles = s.selfTiles(path: "parent").map(\.path)
+
+        XCTAssertTrue(tiles.contains { BrowseModel.pathEquals($0, "parent/\(pre)") })
+        XCTAssertFalse(tiles.contains { BrowseModel.pathEquals($0, "parent/\(de)") })
+    }
+
 }
 
 /// AppModel.initialPageRef — web `_resolveInitialPageRef`/`_pickRef`

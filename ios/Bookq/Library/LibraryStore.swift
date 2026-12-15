@@ -350,8 +350,12 @@ final class LibraryStore: ObservableObject {
             tiles = tiles.filter { $0.path.isEmpty || vis.isVisible($0.path) }
         }
         guard offlineMode else { return tiles }
-        let keep = Set(levelFolders(path: path).map(\.path))
-        tiles = tiles.filter { $0.path.isEmpty || keep.contains($0.path) }
+        let keep = Set(levelFolders(path: path).map {
+            ServerPathEncoding.key(for: $0.path)
+        })
+        tiles = tiles.filter {
+            $0.path.isEmpty || keep.contains(ServerPathEncoding.key(for: $0.path))
+        }
         if path.isEmpty, readable(""),
            !tiles.contains(where: { $0.path.isEmpty }),
            let rec = offline?.record(for: "") {
