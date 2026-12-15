@@ -1,5 +1,6 @@
 import BookqCore
 import Combine
+import CryptoKit
 import Foundation
 import UIKit
 
@@ -28,17 +29,69 @@ private enum OfflinePathEncoding {
         return String(decoding: rel.utf8[index...], as: UTF8.self)
     }
 
-    /// Storage form for one server-side page-relative path. Archive inner
-    /// "/" remains a directory separator, but every segment is UTF-8
-    /// percent-encoded like the wire form. This keeps canonically equivalent
-    /// page names distinct on normalization-insensitive filesystems and
-    /// prevents "." / ".." archive entries from becoming path traversal.
-    static func pageRelativePath(for name: String) -> String {
-        name.components(separatedBy: "/").map { segment in
-            if segment == "." { return "%2E" }
-            if segment == ".." { return "%2E%2E" }
-            return ImageURL.encodeSegment(segment)
-        }.joined(separator: "/")
+    /// Fixed-length ASCII key for v2 page storage. Hashing the exact UTF-8
+    /// server path keeps Unicode-normalization variants distinct without
+    /// expanding long Japanese names beyond filesystem filename limits.
+    static func hashKey(for value: String) -> String {
+        SHA256.hash(data: Data(value.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    /// "+" is deliberately impossible in legacy encoded leaf directories:
+    /// component(for:) always stores a raw plus as "%2B". That makes this
+    /// root disjoint from every legacy leaf shape, even for a server folder
+    /// literally named "pages-v2+sha256".
+    static let pageStoreDirectoryName = "pages-v2+sha256"
+
+    static func pageLeafURL(pageScopeRoot: URL, leaf: String) -> URL {
+        pageScopeRoot.appendingPathComponent(hashKey(for: leaf), isDirectory: true)
+    }
+
+    static func pageFileURL(pageScopeRoot: URL, folder: String, name: String) -> URL {
+        pageLeafURL(pageScopeRoot: pageScopeRoot, leaf: folder)
+            .appendingPathComponent(hashKey(for: name))
+    }
+
+    static func legacyLeafURL(scopedRoot: URL, leaf: String) -> URL {
+        scopedRoot.appendingPathComponent(component(for: leaf), isDirectory: true)
+    }
+
+    static func legacyFileURL(scopedRoot: URL, folder: String, name: String) -> URL {
+        legacyLeafURL(scopedRoot: scopedRoot, leaf: folder)
+            .appendingPathComponent(name)
+    }
+
+    /// Shared placement/fallback rule for downloads and both media resolvers.
+    /// v2 hash storage wins; exact raw legacy files remain readable. Dot
+    /// segments never fall back because legacy lookup would interpret them
+    /// as filesystem traversal rather than server data.
+    static func localFileURL(scopedRoot: URL, pageScopeRoot: URL,
+                             folder: String, name: String) -> URL? {
+        let v2 = pageFileURL(pageScopeRoot: pageScopeRoot, folder: folder, name: name)
+        if FileManager.default.fileExists(atPath: v2.path) { return v2 }
+        guard !containsDotSegments(name) else { return nil }
+        let legacy = legacyFileURL(scopedRoot: scopedRoot, folder: folder, name: name)
+        return FileManager.default.fileExists(atPath: legacy.path) ? legacy : nil
+    }
+
+    /// Resolve a decoded `/view|image|thumb/` relative path to the exact
+    /// recorded leaf and page-relative name. Longest leaf wins for archive
+    /// inner paths; unrecorded paths retain the historical last-component
+    /// fallback used by root loose images.
+    static func pageReference(relativePath rel: String,
+                              leaves: [String]) -> (folder: String, name: String) {
+        var best: (leaf: String, name: String)?
+        for leaf in leaves {
+            guard let name = leafRelativePath(rel, leaf: leaf),
+                  !name.isEmpty else { continue }
+            if (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
+                best = (leaf, name)
+            }
+        }
+        if let best { return (best.leaf, best.name) }
+        return ((rel as NSString).deletingLastPathComponent,
+                (rel as NSString).lastPathComponent)
     }
 
     static func containsDotSegments(_ name: String) -> Bool {
@@ -53,74 +106,50 @@ private enum OfflinePathEncoding {
 private final class OfflineMediaPathIndex: @unchecked Sendable {
     private let lock = NSLock()
     private var scopedRoot = URL(fileURLWithPath: "/")
+    private var pageScopeRoot = URL(fileURLWithPath: "/")
     private var leaves: [String] = []
 
-    func update(scopedRoot: URL, leaves: [String]) {
+    func update(scopedRoot: URL, pageScopeRoot: URL, leaves: [String]) {
         lock.lock()
         self.scopedRoot = scopedRoot
+        self.pageScopeRoot = pageScopeRoot
         self.leaves = leaves.sorted()
         lock.unlock()
     }
 
-    private func snapshot() -> (root: URL, leaves: [String]) {
+    private func snapshot() -> (root: URL, pageRoot: URL, leaves: [String]) {
         lock.lock()
         defer { lock.unlock() }
-        return (scopedRoot, leaves)
+        return (scopedRoot, pageScopeRoot, leaves)
     }
 
-    private func fileURL(root: URL, folder: String, name: String) -> URL {
-        root.appendingPathComponent(OfflinePathEncoding.component(for: folder), isDirectory: true)
-            .appendingPathComponent(OfflinePathEncoding.pageRelativePath(for: name))
-    }
-
-    private func legacyFileURL(root: URL, folder: String, name: String) -> URL {
-        root.appendingPathComponent(OfflinePathEncoding.component(for: folder), isDirectory: true)
-            .appendingPathComponent(name)
-    }
-
-    private func localFileURL(root: URL, folder: String, name: String) -> URL? {
-        let f = fileURL(root: root, folder: folder, name: name)
-        if FileManager.default.fileExists(atPath: f.path) { return f }
-        // Downloads written before storage encoding keep working. They are
-        // inherently ambiguous for canonically equivalent names, but the
-        // fallback is the only way to preserve those legacy bytes.
-        guard !OfflinePathEncoding.containsDotSegments(name) else { return nil }
-        let legacy = legacyFileURL(root: root, folder: folder, name: name)
-        return FileManager.default.fileExists(atPath: legacy.path) ? legacy : nil
+    private func localFileURL(root: URL, pageRoot: URL, folder: String, name: String) -> URL? {
+        OfflinePathEncoding.localFileURL(
+            scopedRoot: root, pageScopeRoot: pageRoot, folder: folder, name: name)
     }
 
     /// Same longest-recorded-leaf rule as OfflineStore.localFileURL(remoteURL:),
     /// evaluated against the immutable snapshot rather than MainActor state.
     func localFileURL(remoteURL url: URL) -> URL? {
-        let (root, leaves) = snapshot()
+        let (root, pageRoot, leaves) = snapshot()
         var path = url.path(percentEncoded: true)
         for prefix in ["/view/", "/image/", "/thumb/"] where path.hasPrefix(prefix) {
             path.removeFirst(prefix.count)
             // Decode the wire form exactly once: a literal percent in the
             // server filename stays "%" instead of collapsing into a space.
             guard let rel = path.removingPercentEncoding else { return nil }
-            var best: (leaf: String, name: String)?
-            for leaf in leaves {
-                guard let name = OfflinePathEncoding.leafRelativePath(rel, leaf: leaf),
-                      !name.isEmpty else { continue }
-                if (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
-                    best = (leaf, name)
-                }
-            }
-            if let best {
-                return localFileURL(root: root, folder: best.leaf, name: best.name)
-            }
-            let name = (rel as NSString).lastPathComponent
-            let folder = (rel as NSString).deletingLastPathComponent
-            return localFileURL(root: root, folder: folder, name: name)
+            let ref = OfflinePathEncoding.pageReference(relativePath: rel, leaves: leaves)
+            return localFileURL(root: root, pageRoot: pageRoot,
+                                folder: ref.folder, name: ref.name)
         }
         return nil
     }
 }
 
 /// Per-work offline download store — `offline-core.js` + `storeAdapter.js`
-/// equivalent. One record per leaf folder; page files live under
-/// `Documents/BookqOffline/<enc(folder)>/<name>`.
+/// equivalent. One record per leaf folder. v2 page bytes live under
+/// `BookqOffline/pages-v2+sha256/<sha256(scope)>/<sha256(leaf)>/<sha256(page)>`;
+/// raw leaf directories remain only as the legacy compatibility shape.
 @MainActor
 final class OfflineStore: ObservableObject {
     struct LeafRecord: Codable, Equatable {
@@ -149,6 +178,7 @@ final class OfflineStore: ObservableObject {
         didSet {
             mediaPathIndex.update(
                 scopedRoot: scopedRoot,
+                pageScopeRoot: pageScopeRoot,
                 leaves: records.values.map(\.folder).sorted())
         }
     }
@@ -192,6 +222,20 @@ final class OfflineStore: ObservableObject {
         return root.appendingPathComponent(enc, isDirectory: true)
     }
 
+    /// v2 page storage lives outside every legacy scope/leaf directory. A
+    /// legacy page or archive member can therefore never collide with a
+    /// fixed-length v2 filename, no matter what bytes its server name uses.
+    private var pageScopeRoot: URL {
+        let scope = lastScope ?? scopeProvider()
+        return root.appendingPathComponent(
+            OfflinePathEncoding.pageStoreDirectoryName, isDirectory: true)
+            .appendingPathComponent(OfflinePathEncoding.hashKey(for: scope), isDirectory: true)
+    }
+
+    private func pageLeafURL(for leaf: String) -> URL {
+        OfflinePathEncoding.pageLeafURL(pageScopeRoot: pageScopeRoot, leaf: leaf)
+    }
+
     private let mediaPathIndex = OfflineMediaPathIndex()
 
     /// `apiProvider`/`scopeProvider` are resolved per call so the store
@@ -226,9 +270,11 @@ final class OfflineStore: ObservableObject {
         let legacy = root.appendingPathComponent("works.json")
         try? fm.moveItem(at: legacy, to: recordsURL)
         for name in items
-        // Skip the active scope, other scopes ("<enc>%7C<enc>"), and the
-        // anonymous scope — legacy leaf dirs never contain "%7C".
-        where name != dst.lastPathComponent && !name.contains("%7C") && name != "anon" {
+        // Skip the active scope, other scopes ("<enc>%7C<enc>"), the
+        // anonymous scope, and the v2 page store. Legacy leaf encoding never
+        // emits raw "+", so that store root cannot be a legacy leaf dir.
+        where name != dst.lastPathComponent && !name.contains("%7C")
+            && name != "anon" && name != OfflinePathEncoding.pageStoreDirectoryName {
             let src = root.appendingPathComponent(name, isDirectory: true)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: src.path, isDirectory: &isDir),
@@ -260,35 +306,29 @@ final class OfflineStore: ObservableObject {
 
     // MARK: - Paths
 
-    /// Deterministic per-leaf directory. "" (root loose images) → "__root__".
+    /// Deterministic legacy per-leaf directory. "" (root loose images) →
+    /// "__root__". New v2 page bytes do not live here.
     func dirURL(for leaf: String) -> URL {
-        scopedRoot.appendingPathComponent(
-            OfflinePathEncoding.component(for: leaf), isDirectory: true)
+        OfflinePathEncoding.legacyLeafURL(scopedRoot: scopedRoot, leaf: leaf)
     }
 
     func fileURL(folder: String, name: String) -> URL {
-        dirURL(for: folder).appendingPathComponent(
-            OfflinePathEncoding.pageRelativePath(for: name))
-    }
-
-    private func legacyFileURL(folder: String, name: String) -> URL {
-        dirURL(for: folder).appendingPathComponent(name)
+        OfflinePathEncoding.pageFileURL(
+            pageScopeRoot: pageScopeRoot, folder: folder, name: name)
     }
 
     /// On-disk copy for a downloaded page, if present.
     func localFileURL(folder: String, name: String) -> URL? {
-        let f = fileURL(folder: folder, name: name)
-        if fm.fileExists(atPath: f.path) { return f }
-        guard !OfflinePathEncoding.containsDotSegments(name) else { return nil }
-        let legacy = legacyFileURL(folder: folder, name: name)
-        return fm.fileExists(atPath: legacy.path) ? legacy : nil
+        OfflinePathEncoding.localFileURL(
+            scopedRoot: scopedRoot, pageScopeRoot: pageScopeRoot,
+            folder: folder, name: name)
     }
 
     /// Map any remote image URL (`/image/`, `/view/`, `/thumb/`) back to a
     /// downloaded page file — the SW cache-first equivalent. Archive
     /// inner paths need the longest leaf-prefix match: `work.cbz` +
-    /// `sub/01.jpg` saves under `dir(work.cbz)/sub/01.jpg`, so splitting
-    /// at the last "/" would look in the wrong leaf.
+    /// `sub/01.jpg` belongs to leaf `work.cbz`, so splitting at the last
+    /// "/" would look in the wrong leaf.
     func localFileURL(remoteURL url: URL) -> URL? {
         var path = url.path(percentEncoded: true)
         for prefix in ["/view/", "/image/", "/thumb/"] where path.hasPrefix(prefix) {
@@ -296,20 +336,9 @@ final class OfflineStore: ObservableObject {
             // Decode the wire form exactly once: a literal percent in the
             // server filename stays "%" instead of collapsing into a space.
             guard let rel = path.removingPercentEncoding else { return nil }
-            // Longest recorded leaf that prefixes the remote path.
-            var best: (leaf: String, name: String)?
-            for leaf in records.values.map(\.folder) {
-                guard let name = OfflinePathEncoding.leafRelativePath(rel, leaf: leaf),
-                      !name.isEmpty else { continue }
-                if (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
-                    best = (leaf, name)
-                }
-            }
-            if let best { return localFileURL(folder: best.leaf, name: best.name) }
-            // No recorded leaf — last-component split fallback.
-            let name = (rel as NSString).lastPathComponent
-            let folder = (rel as NSString).deletingLastPathComponent
-            return localFileURL(folder: folder, name: name)
+            let ref = OfflinePathEncoding.pageReference(
+                relativePath: rel, leaves: records.values.map(\.folder))
+            return localFileURL(folder: ref.folder, name: ref.name)
         }
         return nil
     }
@@ -386,15 +415,17 @@ final class OfflineStore: ObservableObject {
         }
     }
 
-    /// Drop records whose directory vanished (files deleted externally).
+    /// Drop records whose page storage vanished (files deleted externally).
+    /// v2 downloads use the hashed page root; pre-v2 downloads only have the
+    /// legacy raw leaf directory, so either shape keeps the record alive.
     private func pruneOrphans() {
         var dirty = false
-        for (k, rec) in records where !fm.fileExists(atPath: dirURL(for: rec.folder).path)
-            || rec.cachedCount <= 0 {
-            if fm.fileExists(atPath: dirURL(for: rec.folder).path) && rec.cachedCount > 0 {
-                continue
+        for (k, rec) in records {
+            let hasV2 = fm.fileExists(atPath: pageLeafURL(for: rec.folder).path)
+            let hasLegacy = fm.fileExists(atPath: dirURL(for: rec.folder).path)
+            if (!hasV2 && !hasLegacy) || rec.cachedCount <= 0 {
+                records.removeValue(forKey: k); dirty = true
             }
-            records.removeValue(forKey: k); dirty = true
         }
         if dirty { persist() }
     }
@@ -531,7 +562,7 @@ final class OfflineStore: ObservableObject {
             var done = 0
             for leaf in leaves {
                 guard let names = leafFiles[key(for: leaf)], !names.isEmpty else { continue }
-                try fm.createDirectory(at: dirURL(for: leaf),
+                try fm.createDirectory(at: pageLeafURL(for: leaf),
                                        withIntermediateDirectories: true)
                 var bytes: Int64 = 0
                 var cached = 0
@@ -547,8 +578,9 @@ final class OfflineStore: ObservableObject {
                             let url = api.pageURL(folder: leaf, name: name,
                                                   original: originalImages())
                             let data = try await api.imageData(url: url)
-                            // Archive inner dirs (name = "sub/p1.jpg") —
-                            // leaf dir alone doesn't cover them.
+                            // v2 storage is flat below the hashed leaf dir;
+                            // archive inner "/" is part of the hash input,
+                            // not a filesystem path.
                             try fm.createDirectory(
                                 at: dest.deletingLastPathComponent(),
                                 withIntermediateDirectories: true)
@@ -612,12 +644,14 @@ final class OfflineStore: ObservableObject {
         // wipe a same-named work there. The stale-scope record is left
         // behind on purpose: pruneOrphans() drops it on the next visit.
         let dirs = targets.map { dirURL(for: $0) }
+        let pageDirs = targets.map { pageLeafURL(for: $0) }
         let scope = lastScope
         Task {
             defer { deleting.remove(pathKey); showToast("削除しました") }
             for (i, t) in targets.enumerated() {
                 if lastScope == scope { records[key(for: t)] = nil }
                 try? fm.removeItem(at: dirs[i])
+                try? fm.removeItem(at: pageDirs[i])
             }
             if lastScope == scope { persist() }
         }

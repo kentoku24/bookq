@@ -41,6 +41,12 @@ final class OfflineStoreTests: XCTestCase {
         return comps.url!
     }
 
+    private func writeTestFile(_ data: Data, to url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+
     // MARK: buttonState ordering (confirm > deleting > stopping >
     // downloading > partial > complete > idle)
 
@@ -109,7 +115,7 @@ final class OfflineStoreTests: XCTestCase {
         try FileManager.default.createDirectory(
             at: store.dirURL(for: leaf), withIntermediateDirectories: true)
         let f = store.fileURL(folder: leaf, name: "p1.jpg")
-        try Data([1, 2, 3]).write(to: f)
+        try writeTestFile(Data([1, 2, 3]), to: f)
         XCTAssertEqual(store.localFileURL(folder: leaf, name: "p1.jpg"), f)
         XCTAssertNil(store.localFileURL(folder: leaf, name: "p9.jpg"))
     }
@@ -121,7 +127,7 @@ final class OfflineStoreTests: XCTestCase {
         try FileManager.default.createDirectory(
             at: store.dirURL(for: leaf), withIntermediateDirectories: true)
         let f = store.fileURL(folder: leaf, name: "p 1.jpg")
-        try Data([1]).write(to: f)
+        try writeTestFile(Data([1]), to: f)
         let encoded = ImageURL.encodePath("作品B/第1話/p 1.jpg")
         for prefix in ["/view/", "/image/", "/thumb/"] {
             let url = encodedPathURL(prefix + encoded)
@@ -135,11 +141,8 @@ final class OfflineStoreTests: XCTestCase {
     func testRemoteURLNestedInnerPath() throws {
         let leaf = "work.cbz"
         putRecord(leaf, cached: 1, total: 1, names: ["sub/p1.jpg"])
-        let nested = store.dirURL(for: leaf).appendingPathComponent("sub")
-        try FileManager.default.createDirectory(
-            at: nested, withIntermediateDirectories: true)
         let f = store.fileURL(folder: leaf, name: "sub/p1.jpg")
-        try Data([1]).write(to: f)
+        try writeTestFile(Data([1]), to: f)
         let url = encodedPathURL(
             "/view/" + ImageURL.encodePath("work.cbz/sub/p1.jpg"))
         XCTAssertEqual(store.localFileURL(remoteURL: url), f)
@@ -224,6 +227,22 @@ final class OfflineStoreTests: XCTestCase {
             atPath: root.appendingPathComponent("works.json").path))
     }
 
+
+
+    /// The shared v2 page store is scope-indexed internally and must never be
+    /// claimed as one account's pre-scoping legacy leaf directory.
+    func testPagesV2StoreIsNotClaimedByAccountMigration() throws {
+        let shared = root.appendingPathComponent("pages-v2+sha256", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: shared, withIntermediateDirectories: true)
+        _ = OfflineStore(apiProvider: { nil },
+                         scopeProvider: { "h1|a@x" }, root: root)
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: shared.path, isDirectory: &isDir))
+        XCTAssertTrue(isDir.boolValue)
+    }
+
     /// Review fix — a delete issued just before a scope switch must
     /// remove THIS scope's files only; the next scope's same-named work
     /// and its record survive.
@@ -234,26 +253,25 @@ final class OfflineStoreTests: XCTestCase {
         let leaf = "w"
         try FileManager.default.createDirectory(
             at: s.dirURL(for: leaf), withIntermediateDirectories: true)
-        try Data([1]).write(to: s.fileURL(folder: leaf, name: "p1.jpg"))
+        try writeTestFile(Data([1]), to: s.fileURL(folder: leaf, name: "p1.jpg"))
         s.testPut(OfflineStore.LeafRecord(
             folder: leaf, pageCount: 1, cachedCount: 1, bytes: 1,
             thumb: nil, names: ["p1.jpg"], addedAt: 1, lastReadAt: 1))
         let dirA = s.dirURL(for: leaf)
+        let fileA = s.fileURL(folder: leaf, name: "p1.jpg")
         s.delete(path: leaf, leaves: [leaf])
         // Switch before the delete task's filesystem pass runs.
         scope = "h|b@x"
         s.scopeChanged()
-        let dirB = s.dirURL(for: leaf)
-        try FileManager.default.createDirectory(
-            at: dirB, withIntermediateDirectories: true)
-        try Data([2]).write(to: dirB.appendingPathComponent("p1.jpg"))
+        let fileB = s.fileURL(folder: leaf, name: "p1.jpg")
+        try writeTestFile(Data([2]), to: fileB)
         s.testPut(OfflineStore.LeafRecord(
             folder: leaf, pageCount: 1, cachedCount: 1, bytes: 1,
             thumb: nil, names: ["p1.jpg"], addedAt: 1, lastReadAt: 1))
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dirA.path))
-        XCTAssertTrue(FileManager.default.fileExists(
-            atPath: dirB.appendingPathComponent("p1.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileA.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileB.path))
         XCTAssertNotNil(s.record(for: leaf))
     }
 
@@ -263,7 +281,7 @@ final class OfflineStoreTests: XCTestCase {
         let leaf = "w/ch1"
         try FileManager.default.createDirectory(
             at: store.dirURL(for: leaf), withIntermediateDirectories: true)
-        try Data([1]).write(to: store.fileURL(folder: leaf, name: "a.jpg"))
+        try writeTestFile(Data([1]), to: store.fileURL(folder: leaf, name: "a.jpg"))
         putRecord(leaf, cached: 1, total: 2, names: ["a.jpg", "b.jpg"])
         XCTAssertEqual(store.downloadedNames(leaf: leaf), ["a.jpg"])
         XCTAssertNil(store.downloadedNames(leaf: "w/ch2"))
@@ -395,8 +413,8 @@ final class OfflineStoreTests: XCTestCase {
             at: store.dirURL(for: leaf), withIntermediateDirectories: true)
         let combiningFile = store.fileURL(folder: leaf, name: combining)
         let plainFile = store.fileURL(folder: leaf, name: "1.jpg")
-        try Data([1]).write(to: combiningFile)
-        try Data([2]).write(to: plainFile)
+        try writeTestFile(Data([1]), to: combiningFile)
+        try writeTestFile(Data([2]), to: plainFile)
         putRecord(leaf, cached: 2, total: 2, names: [combining, "1.jpg"])
 
         let combiningURL = encodedPathURL(
@@ -418,8 +436,8 @@ final class OfflineStoreTests: XCTestCase {
             at: store.dirURL(for: leaf), withIntermediateDirectories: true)
         let percentFile = store.fileURL(folder: leaf, name: "a%20b.jpg")
         let spaceFile = store.fileURL(folder: leaf, name: "a b.jpg")
-        try Data([1]).write(to: percentFile)
-        try Data([2]).write(to: spaceFile)
+        try writeTestFile(Data([1]), to: percentFile)
+        try writeTestFile(Data([2]), to: spaceFile)
         putRecord(leaf, cached: 2, total: 2, names: ["a%20b.jpg", "a b.jpg"])
 
         let percentURL = encodedPathURL(
@@ -431,12 +449,13 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(store.mediaFileURL(remoteURL: percentURL), percentFile)
         XCTAssertEqual(store.localFileURL(remoteURL: spaceURL), spaceFile)
         XCTAssertEqual(store.mediaFileURL(remoteURL: spaceURL), spaceFile)
+        XCTAssertEqual(try Data(contentsOf: store.localFileURL(remoteURL: percentURL)!), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: store.localFileURL(remoteURL: spaceURL)!), Data([2]))
     }
 
-
     /// Local filesystems may treat canonically equivalent Unicode names as
-    /// one file. Offline storage therefore uses the same UTF-8 percent form
-    /// as the wire path, keeping both server pages byte-exactly distinct.
+    /// one file. Offline storage therefore hashes the exact UTF-8 server
+    /// path into a fixed-length key, keeping both pages byte-exactly distinct.
     func testOfflineStorageKeepsCanonicalEquivalentPageNamesDistinct() throws {
         let leaf = "作品"
         let pre = "ガ.jpg"
@@ -446,8 +465,8 @@ final class OfflineStoreTests: XCTestCase {
         let preFile = store.fileURL(folder: leaf, name: pre)
         let deFile = store.fileURL(folder: leaf, name: de)
         XCTAssertNotEqual(preFile.path, deFile.path)
-        try Data([1]).write(to: preFile)
-        try Data([2]).write(to: deFile)
+        try writeTestFile(Data([1]), to: preFile)
+        try writeTestFile(Data([2]), to: deFile)
         putRecord(leaf, cached: 2, total: 2, names: [pre, de])
 
         let preURL = encodedPathURL(
@@ -484,11 +503,75 @@ final class OfflineStoreTests: XCTestCase {
 
     /// Archive member paths are server data, not filesystem instructions:
     /// dot segments must stay inside the encoded leaf directory.
-    func testOfflineStorageEncodesDotSegmentsInArchiveInnerPath() {
+    func testOfflineStorageUsesFixedLengthKeyForArchiveInnerPath() {
         let file = store.fileURL(folder: "work.cbz", name: "sub/../p1.jpg")
-        XCTAssertTrue(file.path.contains("%2E%2E"))
+        XCTAssertEqual(file.lastPathComponent.count, 64)
+        XCTAssertTrue(file.lastPathComponent.allSatisfy { $0.isHexDigit })
         XCTAssertFalse(file.path.contains("/../"))
         XCTAssertNil(store.localFileURL(folder: "work.cbz", name: "sub/../p1.jpg"))
+    }
+
+
+    /// Legacy raw files keep their exact names, so even a space/percent pair
+    /// that would collide with percent-encoding expansion remains distinct.
+    func testLegacySpaceAndPercentLiteralFilesRemainDistinct() throws {
+        let leaf = "pct"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+        let percentLegacy = store.dirURL(for: leaf).appendingPathComponent("a%20b.jpg")
+        let spaceLegacy = store.dirURL(for: leaf).appendingPathComponent("a b.jpg")
+        try Data([1]).write(to: percentLegacy)
+        try Data([2]).write(to: spaceLegacy)
+        putRecord(leaf, cached: 2, total: 2, names: ["a%20b.jpg", "a b.jpg"])
+
+        let percentURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("pct/a%20b.jpg"))
+        let spaceURL = encodedPathURL(
+            "/view/" + ImageURL.encodePath("pct/a b.jpg"))
+
+        XCTAssertEqual(store.localFileURL(remoteURL: percentURL), percentLegacy)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: percentURL), percentLegacy)
+        XCTAssertEqual(store.localFileURL(remoteURL: spaceURL), spaceLegacy)
+        XCTAssertEqual(store.mediaFileURL(remoteURL: spaceURL), spaceLegacy)
+        XCTAssertEqual(try Data(contentsOf: store.localFileURL(remoteURL: percentURL)!), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: store.localFileURL(remoteURL: spaceURL)!), Data([2]))
+    }
+
+    /// A long non-ASCII page name still downloads into a fixed-length v2 key
+    /// and resolves back through both local-media paths.
+    func testLongJapanesePageNameDownloadUsesFixedLengthStorage() async throws {
+        let leaf = "long"
+        let name = String(repeating: "漢", count: 30) + ".jpg"
+        XCTAssertGreaterThan(name.utf8.count * 3, 255,
+                             "fixture must exceed the filename limit after percent expansion")
+        let payload = Data([9, 8, 7])
+        StubURLProtocol.handler = { req in
+            if req.url?.path == "/api/v1/images" {
+                return StubURLProtocol.json(["folder": leaf, "images": [name]])
+            }
+            return .init(status: 200, body: payload)
+        }
+        let s = wiredStore()
+        s.download(path: leaf, leaves: [leaf])
+
+        var rec: OfflineStore.LeafRecord?
+        for _ in 0..<300 {
+            if let current = s.record(for: leaf), current.cachedCount == 1 {
+                rec = current
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(rec)
+
+        let file = s.fileURL(folder: leaf, name: name)
+        XCTAssertEqual(file.lastPathComponent.count, 64)
+        XCTAssertTrue(file.lastPathComponent.allSatisfy { $0.isHexDigit })
+        XCTAssertEqual(try Data(contentsOf: file), payload)
+        let url = encodedPathURL(
+            "/view/" + ImageURL.encodePath("\(leaf)/\(name)"))
+        XCTAssertEqual(s.localFileURL(remoteURL: url), file)
+        XCTAssertEqual(s.mediaFileURL(remoteURL: url), file)
     }
 
     /// Offline media resolution must not serve the precomposed work's bytes
@@ -499,7 +582,7 @@ final class OfflineStoreTests: XCTestCase {
         try FileManager.default.createDirectory(
             at: store.dirURL(for: pre), withIntermediateDirectories: true)
         let file = store.fileURL(folder: pre, name: "p1.jpg")
-        try Data([1]).write(to: file)
+        try writeTestFile(Data([1]), to: file)
         putRecord(pre, cached: 1, total: 1, names: ["p1.jpg"])
 
         let preURL = encodedPathURL(
