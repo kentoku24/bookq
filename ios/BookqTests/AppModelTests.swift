@@ -116,4 +116,33 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
             atPath: dir.path), [])
     }
+
+    /// Boot probe classification — the detached startup network leg must
+    /// preserve the same three-way routing as the previous inline probe:
+    /// a good version response continues boot, 401 routes to login, and a
+    /// transport failure leaves the offline-first ready screen intact.
+    func testBootProbeClassifiesLoadedUnauthorizedAndFailure() async {
+        StubURLProtocol.reset()
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["version": "test", "sha": "abc"])
+        }
+        var result = await AppModel.probeBootVersion(api: StubURLProtocol.api())
+        XCTAssertEqual(result, .loaded)
+
+        StubURLProtocol.reset()
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 401) }
+        result = await AppModel.probeBootVersion(api: StubURLProtocol.api())
+        XCTAssertEqual(result, .unauthorized)
+
+        StubURLProtocol.reset()
+        StubURLProtocol.failWith = .cannotConnectToHost
+        result = await AppModel.probeBootVersion(api: StubURLProtocol.api())
+        if case .failed(let message) = result {
+            XCTAssertFalse(message.isEmpty)
+        } else {
+            XCTFail("expected transport failure, got \(result)")
+        }
+        StubURLProtocol.reset()
+    }
+
 }

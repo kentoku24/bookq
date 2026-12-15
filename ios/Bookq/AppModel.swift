@@ -61,6 +61,15 @@ final class AppModel: ObservableObject {
     private(set) var api: BookqAPI?
     private(set) var library: LibraryStore?
 
+    /// Network-leg result of the background boot probe. Keeping this as a
+    /// small Sendable value lets the `/version` request start off the main
+    /// actor while all phase/state mutations remain MainActor-owned.
+    enum BootProbeResult: Equatable, Sendable {
+        case loaded
+        case unauthorized
+        case failed(String)
+    }
+
     init() {
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
@@ -109,7 +118,10 @@ final class AppModel: ObservableObject {
         }
         if config.baseURL != nil {
             configureAPI()
-            Task { await boot() }
+            // Offline-first means the library phase is not gated on even
+            // the first hop to the main actor's boot task.
+            phase = .ready
+            scheduleBoot()
         }
         // spec §6 gate: a download may only START while online — deletion
         // stays a local operation in every state.
@@ -333,17 +345,70 @@ final class AppModel: ObservableObject {
     /// default ~75 s connection timeout).
     func boot() async {
         guard let api else { phase = .onboarding; return }
+        await performBoot(api: api, probe: Self.startBootProbe(api: api))
+    }
+
+    /// Start the cold boot's version probe immediately, without waiting for
+    /// the main actor's first layout pass. The network leg is actor-free;
+    /// `performBoot` below remains the sole state-mutation boundary.
+    private func scheduleBoot() {
+        guard let api else { phase = .onboarding; return }
+        let probe = Self.startBootProbe(api: api)
+        Task { await performBoot(api: api, probe: probe) }
+    }
+
+    /// Run only the `/api/v1/version` network leg off-actor. Its 2xx still
+    /// flows through `BookqAPI`'s connectivity reporter, so a fast boot
+    /// probe can prove reachability before the health cycle finishes.
+    nonisolated static func probeBootVersion(api: BookqAPI) async -> BootProbeResult {
+        do {
+            _ = try await withTimeout(seconds: 15) { try await api.version() }
+            return .loaded
+        } catch APIError.unauthorized {
+            return .unauthorized
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// Detached probe task used at process launch: URLSession setup and the
+    /// first TCP/TLS handshake overlap SpringBoard/SwiftUI startup instead
+    /// of queuing behind them.
+    nonisolated static func startBootProbe(api: BookqAPI) -> Task<BootProbeResult, Never> {
+        Task.detached(priority: .userInitiated) {
+            await probeBootVersion(api: api)
+        }
+    }
+
+    /// Await a boot probe while recording exactly that wait. Post-probe
+    /// account/download reconciliation is deliberately outside the span.
+    private func awaitBootProbe(
+        _ probe: Task<BootProbeResult, Never>, token: String?
+    ) async -> BootProbeResult {
+        var outcome = "error"
+        defer { PerfMonitor.shared.end(token, meta: ["outcome": outcome]) }
+        let result = await probe.value
+        switch result {
+        case .loaded: outcome = "loaded"
+        case .unauthorized: outcome = "unauthorized"
+        case .failed: outcome = "error"
+        }
+        return result
+    }
+
+    /// MainActor boundary for boot-probe state mutations. The API instance
+    /// is identity-checked so a server switch cannot let an older probe
+    /// reconcile downloads/progress into the replacement scope.
+    private func performBoot(
+        api: BookqAPI, probe: Task<BootProbeResult, Never>
+    ) async {
+        guard self.api === api else { return }
         bootError = nil
         phase = .ready
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
         let perfToken = PerfMonitor.shared.begin("bookq.ux.bootProbe")
-        var probeOutcome = "error"
-        defer {
-            PerfMonitor.shared.end(perfToken, meta: ["outcome": probeOutcome])
-        }
-        do {
-            _ = try await Self.withTimeout(seconds: 15) { try await api.version() }
-            probeOutcome = "loaded"
+        switch await awaitBootProbe(probe, token: perfToken) {
+        case .loaded:
             // Account switch — the previous user's per-account state
             // (visibility, offline records) must not bleed through. The
             // store itself knows the previous owner (auth.user is nil
@@ -360,13 +425,12 @@ final class AppModel: ObservableObject {
             Task { await progress.syncWithServer() }
             pair.bootResume()
             print("[bookq] boot: probe ok")
-        } catch APIError.unauthorized {
-            probeOutcome = "unauthorized"
+        case .unauthorized:
             phase = .login
             print("[bookq] boot: unauthorized → login")
-        } catch {
-            bootError = error.localizedDescription
-            print("[bookq] boot: probe failed → stays ready (offline): \(error)")
+        case .failed(let message):
+            bootError = message
+            print("[bookq] boot: probe failed → stays ready (offline): \(message)")
         }
     }
 
@@ -374,7 +438,7 @@ final class AppModel: ObservableObject {
     private struct BootTimeout: Error {}
 
     /// Race `work` against a deadline; the loser is cancelled.
-    private static func withTimeout<T: Sendable>(
+    nonisolated private static func withTimeout<T: Sendable>(
         seconds: UInt64,
         work: @escaping @Sendable () async throws -> T
     ) async throws -> T {
@@ -415,7 +479,7 @@ final class AppModel: ObservableObject {
         configureAPI()
         offline.scopeChanged()
         progress.scopeChanged()
-        Task { await boot() }
+        scheduleBoot()
     }
 
     /// Definitive session death — only a live Ready session drops to
