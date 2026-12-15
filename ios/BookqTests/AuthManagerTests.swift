@@ -196,6 +196,33 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertNotNil(auth.user)
     }
 
+    /// The refresh exchange is bound to the server/credential pair that
+    /// existed when refresh was requested. If the app is repointed before
+    /// the MainActor task gets its first turn, the old refresh token must
+    /// still go only to the old host — never to the replacement host.
+    func testRefreshBindsBaseURLAtRequestTime() async throws {
+        let auth = manager()
+        var host = "old.test"
+        auth.baseURLProvider = { URL(string: "http://\(host)")! }
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json([
+                "access_token": self.jwt(), "token_type": "Bearer",
+                "expires_in": 3600, "refresh_token": "r2"])
+        }
+        auth.testSeed(TokenPair(.init(access_token: jwt(), token_type: "Bearer",
+                                      expires_in: 3600, refresh_token: "r1")))
+        async let pending = auth.refreshAccessToken()
+        // Let the outer MainActor refresh function start (it captures the
+        // host before spawning its exchange task), then resume this test
+        // before that inner exchange task gets its first MainActor turn.
+        await Task.yield()
+        host = "new.test"
+        _ = await pending
+        let rec = StubURLProtocol.last(path: "api/v1/auth/token")
+        XCTAssertEqual(rec?.request.url?.host, "old.test")
+        XCTAssertEqual(StubURLProtocol.decodedBody(rec)?["refresh_token"] as? String, "r1")
+    }
+
     /// An empty refresh (e.g. -testToken seeds "") can never succeed —
     /// skip the exchange entirely so its 400 can't read as session death.
     func testRefreshEmptyRefreshTokenSkipsExchange() async {

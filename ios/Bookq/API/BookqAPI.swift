@@ -21,16 +21,23 @@ final class BookqAPI: Sendable {
     private let tokenRefresher: (@Sendable () async -> String?)?
     /// Verdict sink — nil in tests/harnesses that don't own a state machine.
     private let reporter: ConnectivityReporter?
+    /// Synchronous scope guard evaluated immediately before every network
+    /// leg and again before a 401 retry. AppModel increments the scope when
+    /// the API client is replaced; a stale client must never attach the
+    /// replacement server/account's credentials to its old base URL.
+    private let credentialScopeValidator: (@Sendable () -> Bool)?
 
     init(baseURL: URL, session: URLSession = .shared,
          tokenProvider: @escaping @Sendable () -> String?,
          tokenRefresher: (@Sendable () async -> String?)? = nil,
-         reporter: ConnectivityReporter? = nil) {
+         reporter: ConnectivityReporter? = nil,
+         credentialScopeValidator: (@Sendable () -> Bool)? = nil) {
         self.baseURL = baseURL
         self.session = session
         self.tokenProvider = tokenProvider
         self.tokenRefresher = tokenRefresher
         self.reporter = reporter
+        self.credentialScopeValidator = credentialScopeValidator
     }
 
     /// `ws(s)://<host>/ws/reader-sync` — the dual-reader sync endpoint.
@@ -97,6 +104,7 @@ final class BookqAPI: Sendable {
     }
 
     private func send(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try validateCredentialScope()
         var (data, resp) = try await sendOnce(req)
         guard var http = resp as? HTTPURLResponse else {
             throw APIError.protocolError
@@ -104,17 +112,30 @@ final class BookqAPI: Sendable {
         // RFC 6750: an expired access token answers 401 — refresh once and
         // replay the request with the rotated Bearer (refresh rotation is
         // serialized inside AuthManager, so parallel 401s coalesce).
-        if http.statusCode == 401, let tokenRefresher,
-           let fresh = await tokenRefresher() {
-            var retry = req
-            retry.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
-            (data, resp) = try await sendOnce(retry)
-            guard let h2 = resp as? HTTPURLResponse else {
-                throw APIError.protocolError
+        if http.statusCode == 401, let tokenRefresher {
+            // The first leg may have completed after a server/account switch.
+            // Do not even start the refresh exchange for a stale scope, and
+            // re-check after the exchange because that suspension is another
+            // point where replacement credentials must not leak backwards.
+            try validateCredentialScope()
+            if let fresh = await tokenRefresher() {
+                try validateCredentialScope()
+                var retry = req
+                retry.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+                (data, resp) = try await sendOnce(retry)
+                guard let h2 = resp as? HTTPURLResponse else {
+                    throw APIError.protocolError
+                }
+                http = h2
             }
-            http = h2
         }
         return (data, http)
+    }
+
+    private func validateCredentialScope() throws {
+        if let credentialScopeValidator, !credentialScopeValidator() {
+            throw APIError.staleCredentialScope
+        }
     }
 
     /// One network leg + spec §5 verdict reporting. The classification is
@@ -470,6 +491,7 @@ enum APIError: LocalizedError {
     case status(Int)
     case decode(Error)
     case protocolError
+    case staleCredentialScope
 
     var errorDescription: String? {
         switch self {
@@ -477,6 +499,7 @@ enum APIError: LocalizedError {
         case .status(let s): return "サーバーエラー (HTTP \(s))"
         case .decode(let e): return "レスポンス解析エラー: \(e.localizedDescription)"
         case .protocolError: return "不正なレスポンス"
+        case .staleCredentialScope: return "接続先が変更されました"
         }
     }
 }

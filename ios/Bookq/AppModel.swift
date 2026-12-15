@@ -1,6 +1,29 @@
 import BookqCore
 import SwiftUI
 
+/// Lock-protected API scope counter readable from arbitrary network tasks.
+/// Incrementing is atomic with invalidating the previous scope; the scoped
+/// BookqAPI captures the generation and refuses later credential-bearing
+/// network legs after replacement.
+private final class APIScopeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation = 0
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        generation += 1
+        return generation
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+}
+
 /// Top-level app state machine: configure server → authenticate → browse.
 @MainActor
 final class AppModel: ObservableObject {
@@ -67,6 +90,7 @@ final class AppModel: ObservableObject {
     /// still forcing a new pass after configureAPI replaces the library.
     private var recoveryScope = 0
     private var recoveryLaunchedScope: Int?
+    private let apiScopeBox = APIScopeBox()
 
     /// Network-leg result of the background boot probe. Keeping this as a
     /// small Sendable value lets the `/version` request start off the main
@@ -239,7 +263,8 @@ final class AppModel: ObservableObject {
 
     /// (Re)build the API client after a server URL change or login.
     func configureAPI() {
-        recoveryScope += 1
+        let apiScope = apiScopeBox.increment()
+        recoveryScope = apiScope
         guard let base = config.baseURL else {
             api = nil
             library = nil
@@ -268,7 +293,10 @@ final class AppModel: ObservableObject {
                                },
                                unreachable: { [weak self] in
                                    Task { @MainActor in self?.online.reportFail() }
-                               }))
+                               }),
+                           credentialScopeValidator: { [box = apiScopeBox] in
+                               box.value == apiScope
+                           })
         self.api = api
         self.library = LibraryStore(api: api)
         self.library?.visibility = visibility

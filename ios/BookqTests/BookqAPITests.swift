@@ -74,6 +74,75 @@ final class BookqAPITests: XCTestCase {
         XCTAssertEqual(refreshCalls.n, 1)
     }
 
+    /// A credential scope invalidated before a delayed request starts must
+    /// prevent that request from ever attaching the replacement session's
+    /// Bearer token to the old server.
+    func testInvalidatedCredentialScopeDoesNotStartRequest() async throws {
+        let api = BookqAPI(baseURL: URL(string: "http://unit.test")!,
+                           session: StubURLProtocol.session(),
+                           tokenProvider: { "replacement-token" },
+                           credentialScopeValidator: { false })
+        do {
+            _ = try await api.tree()
+            XCTFail("expected stale credential scope")
+        } catch APIError.staleCredentialScope { }
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+    }
+
+    /// If the scope dies while the first request is in flight, the 401
+    /// recovery path must neither refresh nor retry. Otherwise the old
+    /// server can receive credentials minted for the replacement scope.
+    func testInvalidatedCredentialScopeDoesNotRefreshOrRetry() async throws {
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var v = true
+            var valid: Bool {
+                get { lock.lock(); defer { lock.unlock() }; return v }
+                set { lock.lock(); defer { lock.unlock() }; v = newValue }
+            }
+        }
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var v = 0
+            var value: Int { lock.lock(); defer { lock.unlock() }; return v }
+            func inc() { lock.lock(); v += 1; lock.unlock() }
+        }
+        final class FirstFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var v = true
+            func takeFirst() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                defer { v = false }
+                return v
+            }
+        }
+        let valid = Box()
+        let refreshCalls = Counter()
+        let first = FirstFlag()
+        StubURLProtocol.asyncHandler = { _ in
+            if first.takeFirst() {
+                valid.valid = false
+                return StubURLProtocol.json([:], status: 401)
+            }
+            return StubURLProtocol.json([:])
+        }
+        let api = BookqAPI(baseURL: URL(string: "http://unit.test")!,
+                           session: StubURLProtocol.session(),
+                           tokenProvider: { "t1" },
+                           tokenRefresher: {
+                               refreshCalls.inc()
+                               return "replacement-token"
+                           },
+                           credentialScopeValidator: { valid.valid })
+        do {
+            _ = try await api.tree()
+            XCTFail("expected stale credential scope")
+        } catch APIError.staleCredentialScope { }
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 1)
+        XCTAssertEqual(refreshCalls.value, 0)
+    }
+
     /// Refresh failure → the 401 propagates as unauthorized (→ re-login).
     func test401RefreshFailsPropagates() async throws {
         StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 401) }
