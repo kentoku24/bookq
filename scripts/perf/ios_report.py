@@ -470,13 +470,24 @@ def fmt(v, digits=1):
     return "—" if v is None else f"{v:.{digits}f}"
 
 
+def metric_fmt(metric_id, v, digits=1):
+    """Human display units for normalized metrics.
+
+    Hitch ratio is stored as a unitless fraction for machine comparison, but
+    one decimal place in the report turns meaningful 1–2% values into 0.0.
+    """
+    if metric_id == "scroll.hitchTimeRatio":
+        return "—" if v is None else f"{v * 100:.2f}%"
+    return fmt(v, digits)
+
+
 def metric_rows(normalized):
     rows = []
     for metric_id, m in normalized.items():
         rows.append(
             f"<tr><td>{html.escape(metric_id)}</td><td>{html.escape(m.get('label',''))}</td>"
-            f"<td>{m.get('count',0)}</td><td>{fmt(m.get('mean'))}</td><td>{fmt(m.get('p50'))}</td>"
-            f"<td>{fmt(m.get('p90'))}</td><td>{fmt(m.get('max'))}</td>"
+            f"<td>{m.get('count',0)}</td><td>{metric_fmt(metric_id, m.get('mean'))}</td><td>{metric_fmt(metric_id, m.get('p50'))}</td>"
+            f"<td>{metric_fmt(metric_id, m.get('p90'))}</td><td>{metric_fmt(metric_id, m.get('max'))}</td>"
             f"<td>{html.escape(m.get('source',''))}</td></tr>")
     return "\n".join(rows)
 
@@ -608,7 +619,7 @@ def render_markdown(path, normalized, baseline_cmp, warnings, metas):
         "| metric | n | p50 | p90/value | source |", "|---|---:|---:|---:|---|",
     ]
     for metric_id, m in normalized.items():
-        lines.append(f"| `{metric_id}` | {m.get('count',0)} | {fmt(m.get('p50'))} | {fmt(m.get('p90'))} | {m.get('source','')} |")
+        lines.append(f"| `{metric_id}` | {m.get('count',0)} | {metric_fmt(metric_id, m.get('p50'))} | {metric_fmt(metric_id, m.get('p90'))} | {m.get('source','')} |")
     lines += ["", "## Baseline gate", "", "| metric | kind | current | baseline | status |", "|---|---|---:|---:|---|"]
     if baseline_cmp:
         for r in baseline_cmp:
