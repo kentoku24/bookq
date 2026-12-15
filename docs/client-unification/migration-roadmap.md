@@ -69,7 +69,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
    - user-configured server を前提に、additive な capability declaration を設ける
    - version 文字列から capability を推測しない
    - minimum-server error、support window、legacy migration removal deadline を owner が決める
-5. **semantic behavior spec** を作る。対象は data-visible outcome に限定する:
+5. **semantic behavior spec** を作る。対象は data-visible outcome に限定する。scope 草案は `docs/client-unification/semantic-behavior-scope.md` とする:
    - ページが進む/戻る、章を跨ぐ/跨がない、位置が保存/復元される、work が開ける等
    - アニメーション、flick 閾値、タップ領域寸法、見た目は原則 platform-local
    - owner が一致を選んだ項目は `api/product-behavior-cases.json` (仮) のような 1 ファイルに scenario ID/input/action/normative semantic outcome/client production entry point/runner/CI command を持たせる。抽象 action のみを harness が解釈する形にせず、実際の gesture/navigation path を通す
