@@ -172,4 +172,28 @@ final class VisibilityStoreTests: XCTestCase {
         XCTAssertTrue(s2.isHidden("x"))
         XCTAssertTrue(s2.hasSnapshot)
     }
+
+    /// Startup can race `.task` priming with the online-transition observer.
+    /// Those overlapping recovery paths must share one GET — the store
+    /// contract says refresh is one-in-flight plus a coalesced queued pass.
+    func testConcurrentRefreshCoalescesToOneGET() async {
+        StubURLProtocol.reset()
+        StubURLProtocol.asyncHandler = { _ in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            return StubURLProtocol.json([
+                "owner": "o1", "revision": 1, "hiddenRoots": [],
+            ])
+        }
+        defer { StubURLProtocol.reset() }
+        let api = StubURLProtocol.api()
+        let s = VisibilityStore(apiProvider: { api }, cacheDir: dir)
+
+        async let first: Void = s.refresh()
+        async let second: Void = s.refresh()
+        await first
+        await second
+
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/folder-visibility"), 1)
+    }
+
 }

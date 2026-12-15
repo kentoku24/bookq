@@ -126,6 +126,7 @@ final class VisibilityStore: ObservableObject {
         status = .loading
         lastError = nil
         coalesceTask?.cancel()
+        refreshTask?.cancel()
         accountEpoch += 1
         objectWillChange.send()
     }
@@ -183,8 +184,25 @@ final class VisibilityStore: ObservableObject {
 
     // MARK: - Network
 
-    /// `refresh()` — one in-flight GET; queued refresh coalesces (400ms).
+    /// `refresh()` — one in-flight GET; concurrent callers await the same
+    /// network pass, and queued refresh coalesces (400ms).
     func refresh() async {
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.performRefresh()
+        }
+        refreshTask = task
+        defer {
+            if refreshTask == task { refreshTask = nil }
+        }
+        await task.value
+    }
+
+    private func performRefresh() async {
         guard let api = apiProvider() else { status = .error; lastError = .fetch; return }
         let perfToken = PerfMonitor.shared.begin("bookq.ux.visibilityRefresh")
         defer {
