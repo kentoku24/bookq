@@ -50,7 +50,7 @@ R2/R3 後の残存棚卸し ─→ R7 optional sharing decision (#529/KMP/Rust/v
 
 ### 作業
 
-1. **hidden roots owner decision** を行い、route-by-route matrix を作る。少なくとも次を埋める:
+1. **hidden roots owner decision** は UI filtering と決定済み。route-by-route matrix 草案は `docs/client-unification/hidden-roots-visibility-matrix.md` とし、残 open decision を詰める。少なくとも次を埋める:
    - tree / search / Work / image / thumb / view / pair manifest / offline / cache / guest
    - `visibility=apply` / `annotate` / `include_hidden` の意味
    - hidden roots は UI filtering と決定済み。authorization ではないことを route ごとに明文化する
