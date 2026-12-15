@@ -214,23 +214,31 @@ final class OfflineStore: ObservableObject {
     private let scopeProvider: () -> String
     private var lastScope: String?
 
-    private var scopedRoot: URL {
-        let s = scopeProvider()
+    private var activeScope: String { lastScope ?? scopeProvider() }
+
+    private static func scopeDirectoryName(for scope: String) -> String {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-_.")
-        let enc = s.addingPercentEncoding(withAllowedCharacters: cs) ?? "anon"
-        return root.appendingPathComponent(enc, isDirectory: true)
+        return scope.addingPercentEncoding(withAllowedCharacters: cs) ?? "anon"
     }
+
+    private func scopedRoot(for scope: String) -> URL {
+        root.appendingPathComponent(
+            Self.scopeDirectoryName(for: scope), isDirectory: true)
+    }
+
+    private var scopedRoot: URL { scopedRoot(for: activeScope) }
 
     /// v2 page storage lives outside every legacy scope/leaf directory. A
     /// legacy page or archive member can therefore never collide with a
     /// fixed-length v2 filename, no matter what bytes its server name uses.
-    private var pageScopeRoot: URL {
-        let scope = lastScope ?? scopeProvider()
-        return root.appendingPathComponent(
+    private func pageScopeRoot(for scope: String) -> URL {
+        root.appendingPathComponent(
             OfflinePathEncoding.pageStoreDirectoryName, isDirectory: true)
             .appendingPathComponent(OfflinePathEncoding.hashKey(for: scope), isDirectory: true)
     }
+
+    private var pageScopeRoot: URL { pageScopeRoot(for: activeScope) }
 
     private func pageLeafURL(for leaf: String) -> URL {
         OfflinePathEncoding.pageLeafURL(pageScopeRoot: pageScopeRoot, leaf: leaf)
@@ -378,11 +386,15 @@ final class OfflineStore: ObservableObject {
 
     // MARK: - Records / persistence
 
-    private var recordsURL: URL { scopedRoot.appendingPathComponent("works.json") }
+    private func recordsURL(for scope: String) -> URL {
+        scopedRoot(for: scope).appendingPathComponent("works.json")
+    }
 
-    private func load() {
-        guard let data = try? Data(contentsOf: recordsURL) else {
-            records = [:]; return
+    private var recordsURL: URL { recordsURL(for: activeScope) }
+
+    private func readRecords(for scope: String) -> (records: [String: LeafRecord], needsRewrite: Bool) {
+        guard let data = try? Data(contentsOf: recordsURL(for: scope)) else {
+            return ([:], false)
         }
         // v2 wraps the map explicitly. v1 files were bare dictionaries keyed
         // by raw paths; migrate each authoritative `folder` into a byte-exact
@@ -390,13 +402,18 @@ final class OfflineStore: ObservableObject {
         // new writes no longer create them.
         if let persisted = try? JSONDecoder().decode(PersistedRecords.self, from: data),
            persisted.version == 2 {
-            records = canonicalRecords(persisted.records)
-        } else if let legacy = try? JSONDecoder().decode([String: LeafRecord].self, from: data) {
-            records = canonicalRecords(legacy)
-            persist()
-        } else {
-            records = [:]
+            return (canonicalRecords(persisted.records), false)
         }
+        if let legacy = try? JSONDecoder().decode([String: LeafRecord].self, from: data) {
+            return (canonicalRecords(legacy), true)
+        }
+        return ([:], false)
+    }
+
+    private func load() {
+        let stored = readRecords(for: activeScope)
+        records = stored.records
+        if stored.needsRewrite { persist() }
     }
 
     private func canonicalRecords(_ input: [String: LeafRecord]) -> [String: LeafRecord] {
@@ -407,12 +424,16 @@ final class OfflineStore: ObservableObject {
         return out
     }
 
-    private func persist() {
-        try? fm.createDirectory(at: scopedRoot, withIntermediateDirectories: true)
+    private func persistRecords(_ records: [String: LeafRecord], forScope scope: String) {
+        try? fm.createDirectory(at: scopedRoot(for: scope), withIntermediateDirectories: true)
         let payload = PersistedRecords(version: 2, records: records)
         if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: recordsURL, options: .atomic)
+            try? data.write(to: recordsURL(for: scope), options: .atomic)
         }
+    }
+
+    private func persist() {
+        persistRecords(records, forScope: activeScope)
     }
 
     /// Drop records whose page storage vanished (files deleted externally).
@@ -510,7 +531,11 @@ final class OfflineStore: ObservableObject {
         listing.insert(k)
         stopRequested.remove(k)
         showToast(nil)
-        tasks[k] = Task { await self.runDownload(path: path, operationKey: k, leaves: leaves) }
+        let downloadScope = activeScope
+        tasks[k] = Task {
+            await self.runDownload(
+                path: path, operationKey: k, leaves: leaves, downloadScope: downloadScope)
+        }
     }
 
     /// Tap while downloading → abort, keep partial (web single-tap stop).
@@ -537,7 +562,8 @@ final class OfflineStore: ObservableObject {
         return n.domain == NSURLErrorDomain && n.code == NSURLErrorCancelled
     }
 
-    private func runDownload(path: String, operationKey: String, leaves: [String]) async {
+    private func runDownload(path: String, operationKey: String, leaves: [String],
+                             downloadScope: String) async {
         defer {
             tasks[operationKey] = nil
             downloading.remove(operationKey)
@@ -559,18 +585,30 @@ final class OfflineStore: ObservableObject {
             listing.remove(operationKey)
             if totalFiles == 0 { showToast("DL失敗: 画像が見つかりません"); return }
 
+            // Bind filesystem placement to the scope that started the
+            // download. scopeChanged() cancels this task, but cancellation
+            // delivery is asynchronous; writes must never follow the
+            // replacement account's dynamic scope.
+            let downloadPageRoot = pageScopeRoot(for: downloadScope)
+            let downloadLegacyRoot = scopedRoot(for: downloadScope)
             var done = 0
             for leaf in leaves {
                 guard let names = leafFiles[key(for: leaf)], !names.isEmpty else { continue }
-                try fm.createDirectory(at: pageLeafURL(for: leaf),
-                                       withIntermediateDirectories: true)
+                try fm.createDirectory(
+                    at: OfflinePathEncoding.pageLeafURL(
+                        pageScopeRoot: downloadPageRoot, leaf: leaf),
+                    withIntermediateDirectories: true)
                 var bytes: Int64 = 0
                 var cached = 0
                 do {
                     for (i, name) in names.enumerated() {
                         try checkAbort(operationKey)
-                        let dest = fileURL(folder: leaf, name: name)
-                        if let existing = localFileURL(folder: leaf, name: name) {
+                        let dest = OfflinePathEncoding.pageFileURL(
+                            pageScopeRoot: downloadPageRoot, folder: leaf, name: name)
+                        if let existing = OfflinePathEncoding.localFileURL(
+                            scopedRoot: downloadLegacyRoot,
+                            pageScopeRoot: downloadPageRoot,
+                            folder: leaf, name: name) {
                             bytes += (try? existing.resourceValues(forKeys: [.fileSizeKey])
                                         .fileSize).map(Int64.init) ?? 0
                         } else {
@@ -595,12 +633,14 @@ final class OfflineStore: ObservableObject {
                         }
                     }
                     putRecord(leaf: leaf, pageCount: names.count, cached: cached,
-                              bytes: bytes, thumb: names.first, names: names)
+                              bytes: bytes, thumb: names.first, names: names,
+                              scope: downloadScope)
                 } catch {
                     if isAbort(error) {
                         if cached > 0 {
                             putRecord(leaf: leaf, pageCount: names.count, cached: cached,
-                                      bytes: bytes, thumb: names.first, names: names)
+                                      bytes: bytes, thumb: names.first, names: names,
+                                      scope: downloadScope)
                         }
                         throw CancellationError()
                     }
@@ -619,14 +659,31 @@ final class OfflineStore: ObservableObject {
     }
 
     private func putRecord(leaf: String, pageCount: Int, cached: Int,
-                           bytes: Int64, thumb: String?, names: [String]) {
+                           bytes: Int64, thumb: String?, names: [String],
+                           scope explicitScope: String? = nil) {
         let k = key(for: leaf)
-        let old = records[k]
-        records[k] = LeafRecord(
+        let targetScope = explicitScope ?? activeScope
+        if targetScope == activeScope {
+            let old = records[k]
+            records[k] = LeafRecord(
+                folder: leaf, pageCount: pageCount, cachedCount: cached,
+                bytes: bytes, thumb: thumb, names: names,
+                addedAt: old?.addedAt ?? nowMs(), lastReadAt: nowMs())
+            persist()
+            return
+        }
+        // Scope switches cancel in-flight downloads, but URLSession can
+        // deliver the cancellation after the replacement scope is active.
+        // The partial result still belongs to the account that started it;
+        // write that account's works.json without exposing the record in
+        // the replacement account's in-memory store.
+        var stored = readRecords(for: targetScope).records
+        let old = stored[k]
+        stored[k] = LeafRecord(
             folder: leaf, pageCount: pageCount, cachedCount: cached,
             bytes: bytes, thumb: thumb, names: names,
             addedAt: old?.addedAt ?? nowMs(), lastReadAt: nowMs())
-        persist()
+        persistRecords(stored, forScope: targetScope)
     }
 
     /// `deleteWork` equivalent — every leaf record + the folder key itself.

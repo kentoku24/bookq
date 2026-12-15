@@ -275,6 +275,65 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertNotNil(s.record(for: leaf))
     }
 
+
+    /// Cancellation caused by an account switch belongs to the scope that
+    /// started the download. Its partial record must neither appear in the
+    /// replacement account nor strand the original account's partial state.
+    func testScopeSwitchCancelKeepsPartialRecordInOriginalScopeOnly() async throws {
+        var scope = "h|a@x"
+        let leaf = "w"
+        StubURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v1/images" {
+                return StubURLProtocol.json(["folder": leaf, "images": ["p1.jpg", "p2.jpg"]])
+            }
+            if path.contains("p1.jpg") {
+                return .init(status: 200, body: Data([1]))
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+            return .init(status: 200, body: Data([2]))
+        }
+        let api = StubURLProtocol.api()
+        let s = OfflineStore(apiProvider: { api },
+                             scopeProvider: { scope }, root: root)
+        s.download(path: leaf, leaves: [leaf])
+
+        let fileA = s.fileURL(folder: leaf, name: "p1.jpg")
+        var firstLanded = false
+        for _ in 0..<200 {
+            if FileManager.default.fileExists(atPath: fileA.path) {
+                firstLanded = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(firstLanded)
+
+        scope = "h|b@x"
+        s.scopeChanged()
+        // scopeChanged clears the public downloading flags synchronously,
+        // so they cannot observe the cancelled URLSession continuation.
+        // Stay in scope B long enough for that continuation to settle; a
+        // regression writes the foreign partial record here.
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertNil(s.record(for: leaf),
+                     "cancelled scope-A download must not write into scope B")
+
+        scope = "h|a@x"
+        s.scopeChanged()
+        var restored: OfflineStore.LeafRecord?
+        for _ in 0..<300 {
+            if let rec = s.record(for: leaf) {
+                restored = rec
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(restored?.cachedCount, 1,
+                       "partial download should remain with the account that started it")
+        XCTAssertEqual(restored?.pageCount, 2)
+    }
+
     // MARK: downloadedNames filters to existing files
 
     func testDownloadedNamesIntersection() throws {
