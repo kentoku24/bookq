@@ -155,18 +155,18 @@ final class RemoteImageLoader: ObservableObject {
         pipeline.clearMemoryAndInFlight()
     }
 
-    /// Perf-harness cold-cache control. Unlike clear(), this also retires the
-    /// current scoped compressed-byte namespace so cover/reader measurements
-    /// are not silently warm from disk.
+    /// Perf-harness cold-cache control. Unlike clear(), this also empties the
+    /// active scoped compressed-byte cache so cover/reader measurements are
+    /// not silently warm from disk.
     func clearForMeasurement() {
         pipeline.clearMemoryInFlightAndScopedDisk()
     }
 
     /// User-facing cache clear used by Settings. Offline downloads are not
-    /// cache and are never touched; the active compressed-byte namespace is
-    /// retired synchronously so the next image load is cold immediately.
-    func clearMemoryAndDisk() {
-        pipeline.clearMemoryInFlightAndScopedDisk()
+    /// cache and are never touched. The active compressed-byte directory is
+    /// emptied in place and the wait lets Settings report the post-clear size.
+    func clearMemoryAndDisk() async {
+        await pipeline.clearMemoryInFlightAndScopedDiskAndWait()
     }
 
     /// Active scoped compressed-byte cache usage for Settings.

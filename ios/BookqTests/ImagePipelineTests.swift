@@ -173,9 +173,9 @@ final class ImagePipelineTests: XCTestCase {
 
 
     /// Measurement/manual cache clearing must be cold immediately, not merely
-    /// after the old directory removal eventually finishes. The pipeline can
-    /// switch to a fresh scoped disk namespace synchronously and retire the
-    /// old one in the background.
+    /// after physical directory removal eventually finishes. The pipeline's
+    /// synchronous disk-generation bump makes pre-clear bytes unreadable while
+    /// the actor empties the same scoped directory.
     func testScopedDiskClearForcesRefetchImmediately() async {
         let png = self.png
         let stub = FetchStub { _, _ in .data(png, etag: nil) }
@@ -203,7 +203,7 @@ final class ImagePipelineTests: XCTestCase {
         let populated = await pipeline.scopedDiskUsageBytes()
         XCTAssertGreaterThan(populated, 0)
 
-        pipeline.clearMemoryInFlightAndScopedDisk()
+        await pipeline.clearMemoryInFlightAndScopedDiskAndWait()
         let cleared = await pipeline.scopedDiskUsageBytes()
         XCTAssertEqual(cleared, 0)
     }
@@ -513,4 +513,33 @@ final class ImagePipelineTests: XCTestCase {
         let secondCall = try XCTUnwrap(calls.dropFirst().first)
         XCTAssertEqual(secondCall.validator, "E1")
     }
+
+    /// Regression for the restart leak: clear, refill the cache, recreate a
+    /// pipeline at the same root (the app-restart equivalent), then clear
+    /// once more. The pre-restart bytes must not become visible again.
+    func testUserDiskClearDoesNotResurrectBytesAcrossPipelineRestart() async {
+        let png = self.png
+        let root = tempRoot()
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let first = makePipeline(root: root, stub: stub)
+        let req = request("a/1.png")
+
+        let initial = await first.load(req)
+        XCTAssertNotNil(initial)
+        await first.clearMemoryInFlightAndScopedDiskAndWait()
+        let refilled = await first.load(req)
+        XCTAssertNotNil(refilled)
+        let beforeRestart = await stub.count
+        XCTAssertEqual(beforeRestart, 2)
+
+        let restarted = makePipeline(root: root, stub: stub)
+        await restarted.clearMemoryInFlightAndScopedDiskAndWait()
+        let reloaded = await restarted.load(req)
+        XCTAssertNotNil(reloaded)
+
+        let count = await stub.count
+        XCTAssertEqual(count, 3,
+                       "the second clear must empty the active cache instead of resurrecting the pre-restart namespace")
+    }
+
 }

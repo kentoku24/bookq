@@ -22,7 +22,12 @@ actor ImageDiskCache {
     private let root: URL
     private let capacityBytes: Int64
     private let fileManager: FileManager
-    private var closed = false
+    private(set) var mutationGeneration = 0
+
+    private var clearingMarkerURL: URL {
+        root.deletingLastPathComponent()
+            .appendingPathComponent(".\(root.lastPathComponent).clearing")
+    }
 
     init(root: URL,
          capacityBytes: Int64 = 1_000_000_000,
@@ -62,8 +67,22 @@ actor ImageDiskCache {
         try data.write(to: url, options: .atomic)
     }
 
+    /// If the process died between writing the clear marker and finishing
+    /// directory removal, complete that removal inside the actor before any
+    /// read/write. The marker is tiny and is written before deletion starts,
+    /// so an interrupted clear cannot resurrect stale bytes on next launch.
+    private func recoverInterruptedClearIfNeeded() {
+        guard fileManager.fileExists(atPath: clearingMarkerURL.path) else { return }
+        try? removeAll()
+    }
+
+    private var interruptedClearActive: Bool {
+        fileManager.fileExists(atPath: clearingMarkerURL.path)
+    }
+
     func entry(forKey key: String) -> DiskImageEntry? {
-        guard !closed else { return nil }
+        recoverInterruptedClearIfNeeded()
+        guard !interruptedClearActive else { return nil }
         let dataURL = dataURL(for: key)
         let metaURL = metadataURL(for: key)
         guard let meta = readMetadata(metaURL),
@@ -80,8 +99,20 @@ actor ImageDiskCache {
             accessedAt: Date(timeIntervalSince1970: touched.accessedAt))
     }
 
-    func store(_ data: Data, etag: String?, forKey key: String) throws {
-        guard !closed else { return }
+    /// Read plus the actor mutation generation that produced it. Pipeline
+    /// callers compare this with their synchronous clear generation so bytes
+    /// read before a pending clear cannot be used as post-clear cache hits.
+    func entryWithMutationGeneration(
+        forKey key: String
+    ) -> (entry: DiskImageEntry?, generation: Int) {
+        (entry(forKey: key), mutationGeneration)
+    }
+
+    func store(_ data: Data, etag: String?, forKey key: String,
+               expectedGeneration: Int? = nil) throws {
+        guard expectedGeneration == nil || expectedGeneration == mutationGeneration else { return }
+        recoverInterruptedClearIfNeeded()
+        guard !interruptedClearActive else { return }
         try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         try data.write(to: dataURL(for: key), options: .atomic)
         let now = Date().timeIntervalSince1970
@@ -96,8 +127,10 @@ actor ImageDiskCache {
 
     /// A 304 still proves freshness. Move validation/access time forward so
     /// every browse scroll does not turn into a conditional-request storm.
-    func markValidated(forKey key: String) {
-        guard !closed else { return }
+    func markValidated(forKey key: String, expectedGeneration: Int? = nil) {
+        guard expectedGeneration == nil || expectedGeneration == mutationGeneration else { return }
+        recoverInterruptedClearIfNeeded()
+        guard !interruptedClearActive else { return }
         let metaURL = metadataURL(for: key)
         guard var meta = readMetadata(metaURL) else { return }
         let now = Date().timeIntervalSince1970
@@ -110,6 +143,7 @@ actor ImageDiskCache {
     /// File I/O stays inside the actor, keeping the settings surface off the
     /// main thread while preserving serialization with writes/trims.
     func usageBytes() -> Int64 {
+        recoverInterruptedClearIfNeeded()
         guard let files = try? fileManager.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.fileSizeKey],
@@ -123,8 +157,10 @@ actor ImageDiskCache {
     /// to the caller's corrupt copy. Decode can race a revalidation that has
     /// already repaired the entry; the byte comparison prevents deleting that
     /// newer valid replacement.
-    func remove(forKey key: String, expectedData: Data) {
-        guard !closed else { return }
+    func remove(forKey key: String, expectedData: Data, expectedGeneration: Int? = nil) {
+        guard expectedGeneration == nil || expectedGeneration == mutationGeneration else { return }
+        recoverInterruptedClearIfNeeded()
+        guard !interruptedClearActive else { return }
         let dataURL = dataURL(for: key)
         guard let current = try? Data(contentsOf: dataURL),
               current == expectedData else { return }
@@ -136,14 +172,19 @@ actor ImageDiskCache {
         if fileManager.fileExists(atPath: root.path) {
             try fileManager.removeItem(at: root)
         }
+        if fileManager.fileExists(atPath: clearingMarkerURL.path) {
+            try fileManager.removeItem(at: clearingMarkerURL)
+        }
     }
 
-    /// Retire this namespace before deletion. Actor serialization plus the
-    /// closed flag gives a total ordering with any already-enqueued write:
-    /// a write either completes before deletion or becomes a no-op, but can
-    /// never recreate the retired directory afterwards.
-    func closeAndRemoveAll() throws {
-        closed = true
+    /// Empty this active cache in place. The marker makes an interrupted
+    /// deletion recoverable on the next launch; bumping the generation makes
+    /// already-enqueued pre-clear writes no-ops once they reach the actor.
+    func clear() throws {
+        mutationGeneration += 1
+        try fileManager.createDirectory(
+            at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: clearingMarkerURL, options: .atomic)
         try removeAll()
     }
 

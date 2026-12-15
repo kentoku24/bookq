@@ -44,9 +44,11 @@ struct SettingsView: View {
                     LabeledContent("画像キャッシュ", value: cacheText)
                     LabeledContent("オフライン保存", value: offlineText)
                     Button("画像キャッシュをクリア") {
-                        RemoteImageLoader.shared.clearMemoryAndDisk()
-                        URLCache.shared.removeAllCachedResponses()
-                        Task { await refreshMediaCacheUsage() }
+                        Task {
+                            await RemoteImageLoader.shared.clearMemoryAndDisk()
+                            URLCache.shared.removeAllCachedResponses()
+                            await refreshMediaCacheUsage()
+                        }
                     }
                 }
             }

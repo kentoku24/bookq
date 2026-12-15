@@ -109,4 +109,70 @@ final class ImageDiskCacheTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
     }
+
+    /// User-facing clear must empty the SAME scoped directory and still
+    /// allow that directory to accept new writes. Unlike measurement's old
+    /// namespace hop, a later pipeline restart must never resurrect bytes by
+    /// reselecting a previously retired generation.
+    func testClearEmptiesSameRootAndAllowsRewrite() async throws {
+        let root = tempRoot()
+        let cache = ImageDiskCache(root: root, capacityBytes: 1024)
+        let first = Data([1, 2, 3])
+        let second = Data([4, 5, 6])
+        try await cache.store(first, etag: "e1", forKey: "key")
+
+        try await cache.clear()
+        let clearedEntry = await cache.entry(forKey: "key")
+        let clearedUsage = await cache.usageBytes()
+        XCTAssertNil(clearedEntry)
+        XCTAssertEqual(clearedUsage, 0)
+
+        try await cache.store(second, etag: "e2", forKey: "key")
+        let rewritten = await cache.entry(forKey: "key")
+        XCTAssertEqual(rewritten?.data, second)
+        XCTAssertEqual(rewritten?.etag, "e2")
+    }
+
+    /// Writes that belonged to the pre-clear generation are ordered by the
+    /// actor and then rejected by generation, so they cannot repopulate the
+    /// cache after the user cleared it.
+    func testStaleGenerationWriteDoesNotRepopulateAfterClear() async throws {
+        let root = tempRoot()
+        let cache = ImageDiskCache(root: root, capacityBytes: 1024)
+        let generation = await cache.mutationGeneration
+
+        try await cache.clear()
+        try await cache.store(
+            Data([1, 2, 3]), etag: nil, forKey: "key",
+            expectedGeneration: generation)
+
+        let entry = await cache.entry(forKey: "key")
+        let usage = await cache.usageBytes()
+        XCTAssertNil(entry)
+        XCTAssertEqual(usage, 0)
+    }
+
+    /// A process can die after the clear marker is written but before the
+    /// recursive directory removal finishes. On the next cache instance the
+    /// sibling marker must suppress those stale bytes, complete the removal,
+    /// and then allow the same scoped directory to be reused.
+    func testInterruptedClearMarkerSuppressesStaleBytesAndRecovers() async throws {
+        let root = tempRoot()
+        let first = ImageDiskCache(root: root, capacityBytes: 1024)
+        try await first.store(Data([1, 2, 3]), etag: nil, forKey: "key")
+        let marker = root.deletingLastPathComponent()
+            .appendingPathComponent(".\(root.lastPathComponent).clearing")
+        try Data().write(to: marker)
+
+        let restarted = ImageDiskCache(root: root, capacityBytes: 1024)
+        let staleEntry = await restarted.entry(forKey: "key")
+        XCTAssertNil(staleEntry)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+
+        try await restarted.store(Data([4, 5, 6]), etag: nil, forKey: "key")
+        let rewritten = await restarted.entry(forKey: "key")
+        XCTAssertEqual(rewritten?.data, Data([4, 5, 6]))
+    }
+
 }

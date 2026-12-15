@@ -80,7 +80,7 @@ final class ImagePipeline: @unchecked Sendable {
     private let lock = NSLock()
     private var scope: String?
     private var diskScope: String?
-    private var measurementDiskEpoch = 0
+    private var diskMutationGeneration = 0
     private var diskCache: ImageDiskCache?
     private var fetcher: Fetcher?
     private var offlineResolver: OfflineResolver?
@@ -121,16 +121,11 @@ final class ImagePipeline: @unchecked Sendable {
             .prefix(24))
     }
 
-    private static func effectiveDiskScope(_ scope: String,
-                                           measurementEpoch: Int) -> String {
-        measurementEpoch == 0 ? scope : "\(scope)#measurement-\(measurementEpoch)"
-    }
-
-    private func makeDiskCache(effectiveScope: String) -> ImageDiskCache? {
+    private func makeDiskCache(scope: String) -> ImageDiskCache? {
         diskRoot.map {
             ImageDiskCache(
                 root: $0.appendingPathComponent(
-                    Self.scopedDirectoryName(effectiveScope), isDirectory: true),
+                    Self.scopedDirectoryName(scope), isDirectory: true),
                 capacityBytes: diskCapacityBytes)
         }
     }
@@ -153,13 +148,11 @@ final class ImagePipeline: @unchecked Sendable {
             if changed {
                 invalidateLocked()
                 self.scope = scope
-                measurementDiskEpoch = 0
+                diskMutationGeneration = 0
             }
-            let effectiveScope = Self.effectiveDiskScope(
-                scope, measurementEpoch: measurementDiskEpoch)
-            if diskScope != effectiveScope {
-                diskScope = effectiveScope
-                diskCache = makeDiskCache(effectiveScope: effectiveScope)
+            if diskScope != scope {
+                diskScope = scope
+                diskCache = makeDiskCache(scope: scope)
             }
             self.fetcher = fetcher
             self.offlineResolver = offlineResolver
@@ -183,26 +176,30 @@ final class ImagePipeline: @unchecked Sendable {
         locked { invalidateLocked() }
     }
 
-    /// Cold-cache escape hatch for measurement/manual diagnostics. Normal
-    /// clear() deliberately preserves warm scoped disk bytes; this variant
-    /// synchronously switches future lookups to a fresh namespace, then
-    /// closes/deletes the retired namespace in the background. Measurement
-    /// correctness therefore never depends on deletion timing.
-    func clearMemoryInFlightAndScopedDisk() {
-        let retired = locked { () -> ImageDiskCache? in
+    /// Synchronously make the active disk generation cold, returning the
+    /// actor that must physically delete it. The generation check makes the
+    /// clear immediate for readers/writers even while deletion is queued.
+    private func prepareDiskClear() -> ImageDiskCache? {
+        locked {
             invalidateLocked()
-            measurementDiskEpoch += 1
-            guard let scope else { return nil }
-            let effectiveScope = Self.effectiveDiskScope(
-                scope, measurementEpoch: measurementDiskEpoch)
-            let old = diskCache
-            diskScope = effectiveScope
-            diskCache = makeDiskCache(effectiveScope: effectiveScope)
-            return old
+            diskMutationGeneration += 1
+            return diskCache
         }
-        if let retired {
-            Task { try? await retired.closeAndRemoveAll() }
-        }
+    }
+
+    /// Cold-cache escape hatch for measurement/manual diagnostics. The same
+    /// scoped directory is cleared in place; no measurement generation is
+    /// reselected after an app restart.
+    func clearMemoryInFlightAndScopedDisk() {
+        guard let disk = prepareDiskClear() else { return }
+        Task { try? await disk.clear() }
+    }
+
+    /// User-facing variant used when the caller needs the physical deletion
+    /// to have completed before reporting usage or continuing.
+    func clearMemoryInFlightAndScopedDiskAndWait() async {
+        guard let disk = prepareDiskClear() else { return }
+        try? await disk.clear()
     }
 
     /// Size of the active scoped compressed-byte namespace. Offline download
@@ -255,11 +252,12 @@ final class ImagePipeline: @unchecked Sendable {
     ) async -> UIImage? {
         guard let etag = entry.etag else { return entry.image }
         let ticket = currentEpoch()
-        let disk = locked { diskCache }
+        let (disk, diskGeneration) = locked { (diskCache, diskMutationGeneration) }
         let task = revalidationTask(
             for: request.url,
             etag: etag,
             disk: disk,
+            diskGeneration: diskGeneration,
             epoch: ticket)
         let outcome = await task.value
         guard currentEpoch() == ticket, !Task.isCancelled else { return nil }
@@ -431,11 +429,13 @@ final class ImagePipeline: @unchecked Sendable {
                              priority: Int,
                              epoch ticket: Int) async -> ImageDataPayload? {
         let urlKey = request.url.absoluteString
-        let disk = locked { diskCache }
-        if let entry = await disk?.entry(forKey: urlKey) {
+        let (disk, diskGeneration) = locked { (diskCache, diskMutationGeneration) }
+        if let diskRead = await disk?.entryWithMutationGeneration(forKey: urlKey),
+           diskRead.generation == diskGeneration,
+           let entry = diskRead.entry {
             scheduleRevalidationIfNeeded(
                 for: request.url, key: urlKey, entry: entry,
-                disk: disk, epoch: ticket)
+                disk: disk, diskGeneration: diskGeneration, epoch: ticket)
             return ImageDataPayload(
                 data: entry.data,
                 revision: currentRevision(for: request.url),
@@ -446,10 +446,12 @@ final class ImagePipeline: @unchecked Sendable {
 
         return await withNetworkPermit(priority: priority) {
             // A queued request can be satisfied by another fetch while waiting.
-            if let entry = await disk?.entry(forKey: urlKey) {
+            if let diskRead = await disk?.entryWithMutationGeneration(forKey: urlKey),
+               diskRead.generation == diskGeneration,
+               let entry = diskRead.entry {
                 scheduleRevalidationIfNeeded(
                     for: request.url, key: urlKey, entry: entry,
-                    disk: disk, epoch: ticket)
+                    disk: disk, diskGeneration: diskGeneration, epoch: ticket)
                 return ImageDataPayload(
                     data: entry.data,
                     revision: currentRevision(for: request.url),
@@ -469,7 +471,9 @@ final class ImagePipeline: @unchecked Sendable {
                     // Disk persistence is an optimization. A full/broken cache
                     // directory must never turn otherwise valid network bytes
                     // into an image-load failure.
-                    try? await disk?.store(data, etag: etag, forKey: urlKey)
+                    try? await disk?.store(
+                        data, etag: etag, forKey: urlKey,
+                        expectedGeneration: diskGeneration)
                     let revision = bumpRevision(for: request.url)
                     return ImageDataPayload(
                         data: data,
@@ -512,11 +516,13 @@ final class ImagePipeline: @unchecked Sendable {
                                               key: String,
                                               entry: DiskImageEntry,
                                               disk: ImageDiskCache?,
+                                              diskGeneration: Int,
                                               epoch ticket: Int) {
         guard let etag = entry.etag,
               Date().timeIntervalSince(entry.fetchedAt) >= revalidateAfter else { return }
         _ = revalidationTask(
-            for: url, key: key, etag: etag, disk: disk, epoch: ticket)
+            for: url, key: key, etag: etag, disk: disk,
+            diskGeneration: diskGeneration, epoch: ticket)
     }
 
     /// Atomic check-or-insert for conditional requests. Disk hits share the
@@ -526,6 +532,7 @@ final class ImagePipeline: @unchecked Sendable {
                                   key: String? = nil,
                                   etag: String,
                                   disk: ImageDiskCache?,
+                                  diskGeneration: Int,
                                   epoch ticket: Int) -> Task<ImageRevalidationOutcome, Never> {
         let urlKey = key ?? url.absoluteString
         let taskKey = "\(ticket)|\(urlKey)"
@@ -540,6 +547,7 @@ final class ImagePipeline: @unchecked Sendable {
                     key: urlKey,
                     etag: etag,
                     disk: disk,
+                    diskGeneration: diskGeneration,
                     epoch: ticket)
                 self.finishRevalidation(key: taskKey, id: id)
                 return outcome
@@ -553,6 +561,7 @@ final class ImagePipeline: @unchecked Sendable {
                                      key: String,
                                      etag: String,
                                      disk: ImageDiskCache?,
+                                     diskGeneration: Int,
                                      epoch ticket: Int) async -> ImageRevalidationOutcome {
         await withNetworkPermit(priority: 2) {
             guard currentEpoch() == ticket,
@@ -563,11 +572,14 @@ final class ImagePipeline: @unchecked Sendable {
                 guard currentEpoch() == ticket, !Task.isCancelled else { return .failed }
                 switch result {
                 case .notModified:
-                    await disk?.markValidated(forKey: key)
+                    await disk?.markValidated(
+                        forKey: key, expectedGeneration: diskGeneration)
                     memory.markValidated(forURL: url, at: Date())
                     return .notModified
                 case .data(let data, let newETag):
-                    try? await disk?.store(data, etag: newETag, forKey: key)
+                    try? await disk?.store(
+                        data, etag: newETag, forKey: key,
+                        expectedGeneration: diskGeneration)
                     let revision = bumpRevisionAndRemoveMemory(for: url)
                     return .changed(data, etag: newETag, revision: revision)
                 }
