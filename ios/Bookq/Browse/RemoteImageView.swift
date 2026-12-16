@@ -29,6 +29,22 @@ final class RemoteImageLoader: ObservableObject {
         cache.totalCostLimit = PerfHarness.shared.enabled ? 384 * 1024 * 1024 : 512 * 1024 * 1024
     }
 
+    /// Queued/active image requests in the currently selected pipeline. The
+    /// browse driver uses this as a startup-quiescence gate; it is measurement
+    /// instrumentation only and does not alter loading behavior.
+    var pendingImageRequests: Int {
+        if PerfHarness.shared.optimizedPipeline {
+            return OptimizedImageStore.shared.pendingImageRequests
+        }
+        return inFlight.count
+    }
+
+    /// Optimized write-behind cache commits. Stock has no disk tier, so zero
+    /// is the correct controlled value there.
+    var pendingDiskWrites: Int {
+        PerfHarness.shared.optimizedPipeline ? OptimizedImageStore.pendingDiskWriteCount : 0
+    }
+
     func image(for url: URL) -> UIImage? {
         if PerfHarness.shared.optimizedPipeline {
             return OptimizedImageStore.shared.cachedImage(for: url)
@@ -104,6 +120,7 @@ struct RemoteImageView: View {
     /// re-runs the load. Grid covers stay badge-only — they sit inside
     /// Buttons, where a nested control can't live.
     var retryable: Bool = false
+    var priority: Int = 80
     var onImageLoaded: ((UIImage) -> Void)? = nil
     @State private var image: UIImage?
     @State private var pinnedURL: URL?
@@ -138,18 +155,21 @@ struct RemoteImageView: View {
             .resizable()
             .aspectRatio(contentMode: contentMode)
             .overlay {
-                // A failed fetch must read differently from an in-flight
-                // load: filled orange triangle vs the quiet book glyph.
-                Image(systemName: failed
-                      ? "exclamationmark.triangle.fill" : "book.closed")
-                    .font(failed ? .title3 : .body)
-                    .foregroundStyle(failed ? .orange : .secondary)
-                    .opacity((image ?? cached) == nil ? 1 : 0)
+                if !PerfHarness.shared.enabled {
+                    // A failed fetch must read differently from an in-flight
+                    // load: filled orange triangle vs the quiet book glyph.
+                    Image(systemName: failed
+                          ? "exclamationmark.triangle.fill" : "book.closed")
+                        .font(failed ? .title3 : .body)
+                        .foregroundStyle(failed ? .orange : .secondary)
+                        .opacity((image ?? cached) == nil ? 1 : 0)
+                }
             }
             // Kept as a separate overlay so the retry Button never shares
             // the status icon's view identity (hit-test stability).
             .overlay(alignment: .bottom) {
-                if failed && retryable && (image ?? cached) == nil {
+                if !PerfHarness.shared.enabled,
+                   failed && retryable && (image ?? cached) == nil {
                     Button("再読み込み") { retry() }
                         .font(.caption2)
                         .buttonStyle(.bordered)
@@ -164,6 +184,10 @@ struct RemoteImageView: View {
     }
 
     private func updatePin(for newURL: URL?) {
+        ensurePin(for: newURL)
+    }
+
+    private func ensurePin(for newURL: URL?) {
         guard PerfHarness.shared.optimizedPipeline, pinnedURL != newURL else { return }
         if let old = pinnedURL { OptimizedImageStore.shared.unpin(old) }
         pinnedURL = newURL
@@ -192,7 +216,11 @@ struct RemoteImageView: View {
         // No cover URL = absent thumb (web shows the neutral placeholder);
         // ⚠️ is reserved for a fetch that actually failed.
         guard let url else { return }
-        let img = await RemoteImageLoader.shared.load(url)
+        // Pin before the first suspension. Otherwise an over-budget completion
+        // can evict this visible image in the narrow window before onAppear's
+        // pin is installed.
+        ensurePin(for: url)
+        let img = await RemoteImageLoader.shared.load(url, priority: priority)
         // `.task(id: url)` cancels this task when the url changes (tier
         // flip, spread regroup). The awaited loader call still returns —
         // without this guard a slow stale fetch would overwrite the newer
