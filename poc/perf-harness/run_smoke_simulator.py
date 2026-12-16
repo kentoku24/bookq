@@ -12,7 +12,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -20,7 +22,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_TOKEN = "e30.eyJzdWIiOiJwZXJmQGV4YW1wbGUuY29tIiwibmFtZSI6IlBlcmYiLCJleHAiOjk5OTk5OTk5OTl9.sig"
-SWIFT_BUNDLE = "dev.bookq.reader.dev"
+SWIFT_BUNDLE = "dev.bookq.reader.perf"
 
 def validate_unity_framebuffer_patch(xcode_out: Path) -> None:
     """Fail closed if the exported Unity player kept a readable Metal backbuffer.
@@ -67,6 +69,23 @@ def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
     return result
 
 
+def bundle_identifier(app_path: Path) -> str | None:
+    with (app_path / "Info.plist").open("rb") as fh:
+        value = plistlib.load(fh).get("CFBundleIdentifier")
+    return str(value) if value is not None else None
+
+
+def require_bundle_identifier(app_path: Path, expected: str) -> None:
+    try:
+        actual = bundle_identifier(app_path)
+    except Exception as exc:
+        raise RuntimeError(f"cannot read bundle identifier from {app_path}: {exc}") from exc
+    if actual != expected:
+        raise RuntimeError(
+            f"bundle identifier mismatch for {app_path}: expected {expected}, got {actual}; "
+            "refusing to uninstall or launch the wrong app container")
+
+
 def artifact_files(out_dir: Path) -> set[Path]:
     return {p for p in out_dir.glob("*.json") if "__run" in p.name}
 
@@ -96,7 +115,8 @@ class SmokeRunner:
         self.out_dir = args.out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.collector_port = free_port()
-        self.upload_url = f"http://127.0.0.1:{self.collector_port}/upload"
+        self.upload_token = secrets.token_urlsafe(24)
+        self.upload_url = f"http://127.0.0.1:{self.collector_port}/upload/{self.upload_token}"
         self.collector: subprocess.Popen | None = None
         self.run_index = args.run_start
 
@@ -110,6 +130,7 @@ class SmokeRunner:
         self.collector = subprocess.Popen([
             sys.executable, str(Path(__file__).with_name("collector_server.py")),
             "--out", str(self.out_dir), "--host", "127.0.0.1", "--port", str(self.collector_port),
+            "--token", self.upload_token,
         ], cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT)
         time.sleep(0.4)
         if self.collector.poll() is not None:
@@ -217,7 +238,7 @@ class SmokeRunner:
             cases.append((client, pipeline, artifact_arm, "reader-swipe", "cold", 17))
         # Browse validates virtualized tile pairing, wall-clock scroll extent,
         # hot priming, and cache-state counters.
-        for cache_state, duration in (("cold", 24), ("hot", 32)):
+        for cache_state, duration in (("cold", 32), ("hot", 40)):
             for client, pipeline, artifact_arm in optimized:
                 cases.append((client, pipeline, artifact_arm, "browse-scroll", cache_state, duration))
         # A single soak per renderer validates long-run completion and memory
@@ -256,8 +277,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--udid", default=os.environ.get("BOOKQ_PERF_SIM_UDID", "F6D0F0D4-A9C4-42C3-8495-702B68DFE350"))
     parser.add_argument("--server-url", default=os.environ.get("BOOKQ_PERF_SERVER", "http://127.0.0.1:8095"))
-    parser.add_argument("--swift-app", type=Path, default=Path("/Volumes/Sabrent2T/bookq-derived/unity-poc-release-sim/Build/Products/Release-iphonesimulator/BookqDev.app"))
-    parser.add_argument("--unity-app", type=Path, default=Path("/Volumes/Sabrent2T/bookq-derived/unity-ios-validation-sim/Build/Products/Release-iphonesimulator/BookqPoc.app"))
+    parser.add_argument("--swift-app", type=Path, default=Path("/Volumes/Sabrent2T/bookq-derived/unity-poc-release-sim/Build/Products/Release-iphonesimulator/BookqPerf.app"))
+    parser.add_argument("--unity-app", type=Path, default=Path("/Volumes/Sabrent2T/bookq-derived/unity-ios-sim-validation/Build/Products/Release-iphonesimulator/BookqPoc.app"))
     parser.add_argument("--unity-xcode-project", type=Path, default=Path("/Volumes/Sabrent2T/bookq-unity-builds/ios-xcode-sim-validation"))
     parser.add_argument("--out-dir", type=Path, default=Path(time.strftime("/tmp/bookq-perf-smoke-artifacts-%Y%m%d-%H%M%S")))
     parser.add_argument("--run-start", type=int, default=300)
@@ -269,7 +290,12 @@ def main() -> int:
     for app in (args.swift_app, args.unity_app):
         if not app.is_dir():
             raise SystemExit(f"missing app bundle: {app}")
-    validate_unity_framebuffer_patch(args.unity_xcode_project)
+    try:
+        require_bundle_identifier(args.swift_app, SWIFT_BUNDLE)
+        require_bundle_identifier(args.unity_app, UNITY_BUNDLE)
+        validate_unity_framebuffer_patch(args.unity_xcode_project)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
     prepare = run([sys.executable, "poc/perf-harness/prepare_perf_server.py", args.server_url], check=False)
     if prepare.returncode != 0:
         raise SystemExit(f"perf fixture server is not ready:\n{prepare.stdout}")

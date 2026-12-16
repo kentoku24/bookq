@@ -2,14 +2,15 @@
 """Receive PoC perf JSON uploads from physical devices and store sanitized artifacts.
 
 Stdlib-only so it can run beside dev.sh without creating another service:
-  uv run python poc/perf-harness/collector_server.py --out output/unity-poc-runs/run-001 --port 8765
+  uv run python poc/perf-harness/collector_server.py --out output/unity-poc-runs/run-001 --port 8765 --token <run-token>
 """
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hmac
 import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import re
 import threading
@@ -17,6 +18,10 @@ from typing import Any
 
 REDACT_KEYS = {"url", "urls", "path", "folder", "coverUrl", "coverUrls", "baseUrl", "serverUrl"}
 SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
+# Large enough for the worst current frame/event artifact (~1 MiB) with headroom,
+# small enough that a LAN peer cannot turn the throwaway collector into a memory sink.
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+UPLOAD_TIMEOUT_SEC = 10
 
 
 def sanitize(value: Any) -> Any:
@@ -46,8 +51,9 @@ def safe_component(value: Any, default: str = "unknown") -> str:
 
 
 class CollectorState:
-    def __init__(self, out: Path):
+    def __init__(self, out: Path, token: str):
         self.out = out
+        self.token = token
         self.out.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.received: list[Path] = []
@@ -73,12 +79,36 @@ def make_handler(state: CollectorState):
         def log_message(self, fmt: str, *args: Any) -> None:
             print("[collector] " + fmt % args, flush=True)
 
+        def setup(self) -> None:  # noqa: N802 - stdlib hook
+            super().setup()
+            self.connection.settimeout(UPLOAD_TIMEOUT_SEC)
+
         def do_POST(self) -> None:  # noqa: N802 - stdlib hook
-            if self.path.split("?", 1)[0] not in {"/", "/upload"}:
+            # The collector must be LAN-reachable for a physical phone, so the
+            # upload path itself carries a per-run unguessable token. Without
+            # it, any peer on the network could fabricate an artifact whose
+            # filename the matrix would accept as the device result.
+            expected_path = f"/upload/{state.token}"
+            if not hmac.compare_digest(self.path.split("?", 1)[0], expected_path):
                 self.send_error(404)
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.send_error(400)
+                return
+            if length <= 0:
+                self.send_error(411)
+                self.close_connection = True
+                return
+            if length > MAX_UPLOAD_BYTES:
+                self.send_response(413)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": "upload too large"}).encode())
+                self.close_connection = True
+                return
+            try:
                 body = self.rfile.read(length)
                 payload = json.loads(body.decode("utf-8"))
                 if not isinstance(payload, dict) or "client" not in payload or "frames" not in payload:
@@ -113,9 +143,13 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--token", required=True)
     args = parser.parse_args()
-    state = CollectorState(args.out)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    state = CollectorState(args.out, args.token)
+    # Runs upload one artifact at a time. A plain sequential server plus the
+    # socket timeout avoids unbounded thread/memory growth from LAN peers while
+    # keeping the throwaway harness dependency-free.
+    server = HTTPServer((args.host, args.port), make_handler(state))
     print(f"collector listening on http://{args.host}:{args.port}/upload out={args.out}", flush=True)
     try:
         server.serve_forever()

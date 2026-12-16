@@ -18,7 +18,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -27,7 +29,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_TOKEN = "e30.eyJzdWIiOiJwZXJmQGV4YW1wbGUuY29tIiwibmFtZSI6IlBlcmYiLCJleHAiOjk5OTk5OTk5OTl9.sig"
-SWIFT_BUNDLE = "dev.bookq.reader.dev"
+SWIFT_BUNDLE = "dev.bookq.reader.perf"
 UNITY_BUNDLE = "dev.bookq.unitypoc"
 
 def validate_unity_framebuffer_patch(xcode_out: Path) -> None:
@@ -52,6 +54,23 @@ def validate_unity_framebuffer_patch(xcode_out: Path) -> None:
             raise RuntimeError(f"Unity export retained readable Metal framebuffer path in {path}")
         if write_only_count < minimum_write_only_sites:
             raise RuntimeError(f"Unity export write-only framebuffer patch incomplete in {path}")
+
+
+def bundle_identifier(app_path: Path) -> str | None:
+    with (app_path / "Info.plist").open("rb") as fh:
+        value = plistlib.load(fh).get("CFBundleIdentifier")
+    return str(value) if value is not None else None
+
+
+def require_bundle_identifier(app_path: Path, expected: str) -> None:
+    try:
+        actual = bundle_identifier(app_path)
+    except Exception as exc:
+        raise RuntimeError(f"cannot read bundle identifier from {app_path}: {exc}") from exc
+    if actual != expected:
+        raise RuntimeError(
+            f"bundle identifier mismatch for {app_path}: expected {expected}, got {actual}; "
+            "refusing to uninstall or launch the wrong app container")
 
 
 def artifact_arm_for(client: str, pipeline: str) -> str:
@@ -133,7 +152,7 @@ def duration_for(scenario: str, cache_state: str) -> int:
     if scenario == "memory-soak":
         return 45
     if scenario == "browse-scroll":
-        return 32 if cache_state == "hot" else 24
+        return 40 if cache_state == "hot" else 32
     return 14
 
 
@@ -234,7 +253,7 @@ class MatrixRunner:
     def __init__(self, args: argparse.Namespace):
         self.server_url = args.server_url.rstrip("/")
         self.udid = args.udid
-        self.out_dir = args.out_dir
+        self.out_dir = args.out_dir.resolve()
         self.runs = args.runs
         self.cache_state = args.cache_state
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -243,7 +262,8 @@ class MatrixRunner:
         self.proxy_port = int(os.environ.get("PERF_PROXY_PORT", "8096"))
         self.lan = lan_ip()
         self.device_server_url = f"http://{self.lan}:{self.proxy_port}"
-        self.upload_url = os.environ.get("PERF_UPLOAD_URL") or f"http://{self.lan}:{self.collector_port}/upload"
+        self.upload_token = secrets.token_urlsafe(24)
+        self.upload_url = f"http://{self.lan}:{self.collector_port}/upload/{self.upload_token}"
         self.collector: subprocess.Popen | None = None
         self.forwarder: subprocess.Popen | None = None
         self.apps: dict[str, DeviceApp] = {}
@@ -271,7 +291,8 @@ class MatrixRunner:
         collector_log = (self.out_dir / "collector.log").open("ab")
         forwarder_log = (self.out_dir / "tcp-forward.log").open("ab")
         self.collector = subprocess.Popen(
-            ["python3", "poc/perf-harness/collector_server.py", "--out", str(self.out_dir), "--port", str(self.collector_port)],
+            ["python3", "poc/perf-harness/collector_server.py", "--out", str(self.out_dir),
+             "--host", self.lan, "--port", str(self.collector_port), "--token", self.upload_token],
             cwd=ROOT, stdout=collector_log, stderr=subprocess.STDOUT)
         self.forwarder = subprocess.Popen(
             ["python3", "poc/perf-harness/tcp_forward.py", "--listen-port", str(self.proxy_port), "--target-url", self.server_url],
@@ -302,6 +323,7 @@ class MatrixRunner:
         app_path = Path(path_file.read_text().strip())
         if not app_path.is_dir():
             raise RuntimeError(f"missing built SwiftUI app: {app_path}")
+        require_bundle_identifier(app_path, SWIFT_BUNDLE)
         self.apps["swiftui"] = DeviceApp("swiftui", SWIFT_BUNDLE, app_path)
 
     def build_unity(self) -> None:
@@ -349,6 +371,7 @@ class MatrixRunner:
         if not app_path.is_dir():
             raise RuntimeError(f"missing built Unity app: {app_path} (see {self.out_dir / 'unity-xcodebuild.log'})")
         validate_unity_framebuffer_patch(xcode_out)
+        require_bundle_identifier(app_path, UNITY_BUNDLE)
         self.apps["unity"] = DeviceApp("unity", UNITY_BUNDLE, app_path)
 
     def install_fresh(self, app: DeviceApp) -> None:

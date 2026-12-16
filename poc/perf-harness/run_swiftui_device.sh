@@ -35,11 +35,8 @@ fi
 PORT="${PERF_COLLECTOR_PORT:-8765}"
 PROXY_PORT="${PERF_PROXY_PORT:-8096}"
 DEVICE_SERVER_URL="http://$LAN_IP:$PROXY_PORT"
-if [ -n "${PERF_UPLOAD_URL:-}" ]; then
-  UPLOAD_URL="$PERF_UPLOAD_URL"
-else
-  UPLOAD_URL="http://$LAN_IP:$PORT/upload"
-fi
+UPLOAD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+UPLOAD_URL="http://$LAN_IP:$PORT/upload/$UPLOAD_TOKEN"
 
 if ! command -v python3 >/dev/null || ! command -v xcrun >/dev/null; then
   echo "python3 and xcrun are required" >&2; exit 1
@@ -67,7 +64,7 @@ PYEOF
 
 COLLECTOR_LOG="$OUT_DIR/collector.log"
 FORWARDER_LOG="$OUT_DIR/tcp-forward.log"
-python3 poc/perf-harness/collector_server.py --out "$OUT_DIR" --port "$PORT" >"$COLLECTOR_LOG" 2>&1 &
+python3 poc/perf-harness/collector_server.py --out "$OUT_DIR" --host "$LAN_IP" --port "$PORT" --token "$UPLOAD_TOKEN" >"$COLLECTOR_LOG" 2>&1 &
 COLLECTOR_PID=$!
 python3 poc/perf-harness/tcp_forward.py --listen-port "$PROXY_PORT" --target-url "$SERVER_URL" >"$FORWARDER_LOG" 2>&1 &
 FORWARDER_PID=$!
@@ -86,11 +83,11 @@ with urllib.request.urlopen(f"http://{lan}:{port}/health", timeout=3) as r:
     assert r.status == 200
 with urllib.request.urlopen(f"{server}/api/v1/version", timeout=3) as r:
     assert r.status == 200
-print(f"device endpoints ready: server={server} upload=http://{lan}:{port}/upload")
+print(f"device endpoints ready: server={server} upload=http://{lan}:{port}/upload/<run-token>")
 PY
 
 PERF_TEST_TOKEN="e30.eyJzdWIiOiJwZXJmQGV4YW1wbGUuY29tIiwibmFtZSI6IlBlcmYiLCJleHAiOjk5OTk5OTk5OTl9.sig"
-BUNDLE_ID=dev.bookq.reader.dev
+BUNDLE_ID=dev.bookq.reader.perf
 APP_PATH_FILE="$OUT_DIR/swiftui-app-path.txt"
 if [ "${SKIP_DEPLOY:-0}" != "1" ]; then
   echo "== build/install SwiftUI control app once (physical device)"
@@ -101,6 +98,15 @@ if [ "${SKIP_DEPLOY:-0}" != "1" ]; then
 fi
 [ -s "$APP_PATH_FILE" ] || { echo "missing $APP_PATH_FILE; run without SKIP_DEPLOY first" >&2; exit 1; }
 APP_PATH="$(cat "$APP_PATH_FILE")"
+[ -d "$APP_PATH" ] || { echo "missing built SwiftUI app: $APP_PATH" >&2; exit 1; }
+python3 - "$APP_PATH" "$BUNDLE_ID" <<'PYCHECK'
+import plistlib, sys
+app, expected = sys.argv[1:]
+with open(f"{app}/Info.plist", "rb") as fh:
+    actual = plistlib.load(fh).get("CFBundleIdentifier")
+if actual != expected:
+    raise SystemExit(f"bundle identifier mismatch: expected {expected}, got {actual}; refusing to replace the wrong app container")
+PYCHECK
 
 duration_for() {
   case "$1" in
@@ -108,7 +114,7 @@ duration_for() {
     reader-tap) [ "$CACHE_STATE" = hot ] && echo 24 || echo 15 ;;
     reader-swipe) [ "$CACHE_STATE" = hot ] && echo 25 || echo 17 ;;
     memory-soak) echo 45 ;;
-    browse-scroll) [ "$CACHE_STATE" = hot ] && echo 32 || echo 24 ;;
+    browse-scroll) [ "$CACHE_STATE" = hot ] && echo 40 || echo 32 ;;
     *) echo 14 ;;
   esac
 }
