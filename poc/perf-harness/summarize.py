@@ -71,53 +71,94 @@ def frame_stats(dts: list[float], hz: float, prefix: str = "") -> dict[str, Any]
     }
 
 
+def input_window_bounds(payload: dict[str, Any]) -> tuple[float | None, float | None]:
+    evts = sorted(events(payload), key=lambda e: float(e.get("t", 0)))
+    inputs = [e for e in evts if e.get("type") == "input"]
+    scenario = str(payload.get("scenario") or "")
+    if not inputs:
+        return None, None
+    if scenario == "reader-open":
+        preferred = {"open-reader"}
+    elif scenario == "browse-scroll":
+        preferred = {"programmatic-scroll-sweeps"}
+    elif scenario == "reader-swipe":
+        preferred = {"programmatic-swipe-burst", "programmatic-drag-forward-begin"}
+    elif scenario in {"reader-tap", "memory-soak"}:
+        preferred = {"programmatic-tap-burst", "tap-forward", "tap-backward"}
+    else:
+        preferred = set()
+    start = None
+    if preferred:
+        for e in inputs:
+            if e.get("name") in preferred:
+                start = float(e.get("t", 0))
+                break
+    if start is None:
+        start = float(inputs[0].get("t", 0))
+    if scenario == "browse-scroll":
+        end = start + 20.5
+    elif scenario == "reader-open":
+        end = start + 4.0
+    else:
+        end = max(float(e.get("t", 0)) for e in inputs if float(e.get("t", 0)) >= start) + 1.0
+    return start, end
+
+
 def frame_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     frames = [f for f in payload.get("frames", []) if isinstance(f, dict)]
     dts = [float(f.get("dtMs", 0)) for f in frames if float(f.get("dtMs", 0) or 0) > 0]
-    hz = float((payload.get("device") or {}).get("refreshHz") or 0)
+    receipt_order_violations = 0
+    frame_clock_order_violations = 0
+    last_receipt = None
+    last_frame_clock = None
+    for frame in frames:
+        try:
+            receipt = float(frame.get("t"))
+        except Exception:
+            receipt = None
+        try:
+            frame_clock = float(frame.get("frameT") or frame.get("t"))
+        except Exception:
+            frame_clock = None
+        if receipt is not None and last_receipt is not None and receipt < last_receipt - 0.000001:
+            receipt_order_violations += 1
+        if frame_clock is not None and last_frame_clock is not None and frame_clock < last_frame_clock - 0.000001:
+            frame_clock_order_violations += 1
+        if receipt is not None:
+            last_receipt = receipt
+        if frame_clock is not None:
+            last_frame_clock = frame_clock
+    # The pre-registered deadline is the fixed 120Hz target, not the display's
+    # opportunistic/dynamic current mode. device.refreshHz remains informational;
+    # using it as the denominator would let a renderer look clean merely because
+    # the system dropped to 60Hz under the workload being measured.
+    hz = float((payload.get("config") or {}).get("targetFrameRate") or 0)
     if hz <= 0:
-        hz = float((payload.get("config") or {}).get("targetFrameRate") or 60)
+        hz = float((payload.get("device") or {}).get("refreshHz") or 60)
     out = frame_stats(dts, hz)
+    out["receiptOrderViolations"] = receipt_order_violations
+    out["frameClockOrderViolations"] = frame_clock_order_violations
 
     # Decision metrics are scoped to the deterministic input window rather
     # than diluted by launch/idle frames. Window end uses the last discrete
     # input when present; browse has one burst-start event for a fixed 20s
     # sweep sequence, so its window is scenario-derived.
-    evts = sorted(events(payload), key=lambda e: float(e.get("t", 0)))
-    inputs = [e for e in evts if e.get("type") == "input"]
     scenario = str(payload.get("scenario") or "")
-
-    def input_start() -> float | None:
-        if not inputs:
-            return None
-        if scenario == "reader-open":
-            preferred = {"open-reader"}
-        elif scenario == "browse-scroll":
-            preferred = {"programmatic-scroll-sweeps"}
-        elif scenario == "reader-swipe":
-            preferred = {"programmatic-swipe-burst", "programmatic-drag-forward-begin"}
-        elif scenario in {"reader-tap", "memory-soak"}:
-            preferred = {"programmatic-tap-burst", "tap-forward", "tap-backward"}
-        else:
-            preferred = set()
-        if preferred:
-            for e in inputs:
-                if e.get("name") in preferred:
-                    return float(e.get("t", 0))
-        return float(inputs[0].get("t", 0))
-
-    start = input_start()
-    if start is not None:
-        if scenario == "browse-scroll":
-            end = start + 20.5
-        elif scenario == "reader-open":
-            end = start + 4.0
-        else:
-            end = max(float(e.get("t", 0)) for e in inputs if float(e.get("t", 0)) >= start) + 1.0
-        window_dts = [
-            float(f.get("dtMs", 0)) for f in frames
-            if float(f.get("dtMs", 0) or 0) > 0 and start <= float(f.get("t", -1)) <= end
-        ]
+    start, end = input_window_bounds(payload)
+    if start is not None and end is not None:
+        window_dts = []
+        for f in frames:
+            dt_ms = float(f.get("dtMs", 0) or 0)
+            if dt_ms <= 0:
+                continue
+            frame_end = float(f.get("frameT") or f.get("t", -1))
+            frame_start = float(f.get("startT", frame_end - dt_ms / 1000.0))
+            # A main-thread hitch suppresses the very callbacks that would
+            # measure it. Attribute any interval overlapping the input window,
+            # including one whose delayed callback lands just after the end;
+            # filtering only by callback end would censor the worst frames.
+            if frame_start <= end and frame_end >= start:
+                window_dts.append(dt_ms)
         out.update(frame_stats(window_dts, hz, prefix="inputWindow"))
         out["inputWindowStart"] = rnd(start, 4)
         out["inputWindowEnd"] = rnd(end, 4)
@@ -142,6 +183,7 @@ def paired_mark_after(
     name: str,
     input_name: str,
     input_index: Any,
+    input_target: Any = None,
     within: float = 4.0,
 ) -> dict[str, Any] | None:
     """Pair an input with the closest plausible target-page mark.
@@ -169,6 +211,19 @@ def paired_mark_after(
             indexed.append((int(e.get("index")), e))
         except Exception:
             pass
+    exact_target = None
+    try:
+        exact_target = int(input_target)
+    except Exception:
+        pass
+    if exact_target is not None:
+        # Once the driver supplies a resolved landing page, adjacent/stale tier
+        # completions are not acceptable substitutes. Omit the sample rather
+        # than assigning another page's visibility latency to this input.
+        exact = [(idx, e) for idx, e in indexed if idx == exact_target]
+        if exact:
+            return sorted((e for _, e in exact), key=lambda e: float(e.get("t", 0)))[0]
+        return None
     forward = "forward" in input_name or input_name == "tap-neighbor"
     backward = "backward" in input_name
     if indexed and base >= 0 and forward:
@@ -189,6 +244,7 @@ def paired_settled_after(
     t: float,
     input_name: str,
     input_index: Any,
+    input_target: Any = None,
     within: float = 4.0,
 ) -> dict[str, Any] | None:
     """Pair settle only with the input's actual target page when inferable.
@@ -204,14 +260,20 @@ def paired_settled_after(
         base = int(input_index)
     except Exception:
         return None
-    if "forward" in input_name:
-        target = base + 1
-    elif "backward" in input_name:
-        target = base - 1
-    elif input_name == "tap-neighbor":
-        target = base
-    else:
-        return None
+    target = None
+    try:
+        target = int(input_target)
+    except Exception:
+        target = None
+    if target is None:
+        if "forward" in input_name:
+            target = base + 1
+        elif "backward" in input_name:
+            target = base - 1
+        elif input_name == "tap-neighbor":
+            target = base
+        else:
+            return None
     candidates = [
         e for e in evts
         if e.get("type") == "mark" and e.get("name") == "reader-settled"
@@ -238,6 +300,8 @@ def browse_tile_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         return {"browseTileVisibleCount": 0}
     start = float(starts[0].get("t", 0))
     latencies = []
+    needed_indices = set()
+    visible_needed_indices = set()
     for need in evts:
         if need.get("type") != "mark" or need.get("name") != "tile-needed":
             continue
@@ -248,6 +312,7 @@ def browse_tile_metrics(payload: dict[str, Any]) -> dict[str, Any]:
             idx = int(need.get("index"))
         except Exception:
             continue
+        needed_indices.add(idx)
         candidates = [
             e for e in evts
             if e.get("type") == "mark" and e.get("name") == "page-visible"
@@ -261,12 +326,17 @@ def browse_tile_metrics(payload: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 pass
         if exact:
+            visible_needed_indices.add(idx)
             first = sorted(exact, key=lambda e: float(e.get("t", 0)))[0]
             latencies.append((float(first.get("t", 0)) - tn) * 1000)
+    coverage = len(visible_needed_indices) / len(needed_indices) if needed_indices else 0
     return {
         "browseTileVisibleMedianMs": rnd(median(latencies)),
         "browseTileVisibleP95Ms": rnd(percentile(latencies, 95)),
         "browseTileVisibleCount": len(latencies),
+        "browseTileNeededUniqueCount": len(needed_indices),
+        "browseTileVisibleUniqueCount": len(visible_needed_indices),
+        "browseTileVisibilityCoverage": rnd(coverage, 4),
     }
 
 
@@ -275,17 +345,26 @@ def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     input_names = {"tap-forward", "tap-backward", "drag-commit", "programmatic-drag-forward-commit", "programmatic-drag-backward-commit", "programmatic-drag-commit", "tap-neighbor", "tap-tile"}
     visible = []
     settled = []
+    eligible_inputs = 0
+    negative_latency_count = 0
     for e in evts:
         if e.get("type") != "input" or e.get("name") not in input_names:
             continue
+        eligible_inputs += 1
         t = float(e["t"])
         input_name = str(e.get("name") or "")
-        pv = paired_mark_after(evts, t, "page-visible", input_name, e.get("index"))
-        ps = paired_settled_after(evts, t, input_name, e.get("index"))
+        pv = paired_mark_after(evts, t, "page-visible", input_name, e.get("index"), e.get("target"))
+        ps = paired_settled_after(evts, t, input_name, e.get("index"), e.get("target"))
         if pv:
-            visible.append((float(pv["t"]) - t) * 1000)
+            visible_ms = (float(pv["t"]) - t) * 1000
+            if visible_ms < 0:
+                negative_latency_count += 1
+            visible.append(visible_ms)
         if ps:
-            settled.append((float(ps["t"]) - t) * 1000)
+            settled_ms = (float(ps["t"]) - t) * 1000
+            if settled_ms < 0:
+                negative_latency_count += 1
+            settled.append(settled_ms)
     marks: dict[str, float] = {}
     for e in evts:
         if e.get("type") == "mark" and e.get("name") not in marks:
@@ -303,6 +382,8 @@ def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "inputToVisibleMedianMs": rnd(median(visible)),
         "inputToVisibleP95Ms": rnd(percentile(visible, 95)),
         "inputToVisibleCount": len(visible),
+        "inputLatencyEligibleCount": eligible_inputs,
+        "negativeInputLatencyCount": negative_latency_count,
         "inputToSettledMedianMs": rnd(median(settled)),
         "inputToSettledP95Ms": rnd(percentile(settled, 95)),
         "inputToSettledCount": len(settled),
@@ -312,21 +393,53 @@ def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
 
 def counter_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     counters = payload.get("counters") or {}
-    numeric = {k: float(v) for k, v in counters.items() if isinstance(v, (int, float))}
-    disk = numeric.get("imageDiskHits", 0)
-    memory = numeric.get("imageMemoryHits", 0)
-    failures = numeric.get("networkFailures", 0) + numeric.get("imageDecodeFailures", 0) + numeric.get("diskWriteFailures", 0) + numeric.get("diskFailures", 0)
-    # Total demand is not directly logged for stock loads, so expose raw counts
-    # rather than inventing a false hit-rate denominator.
+    raw = {k: float(v) for k, v in counters.items() if isinstance(v, (int, float))}
+    measured_payload = payload.get("measuredCounters")
+    measured = {
+        k: float(v) for k, v in (measured_payload or {}).items() if isinstance(v, (int, float))
+    } if isinstance(measured_payload, dict) else raw
+
+    # Hot-cache priming happens in the same process before the measured input
+    # burst. Workload counters therefore use a post-input-burst baseline when
+    # the artifact provides one; otherwise hot runs would report priming traffic
+    # as if it were caused by the measured interaction. Correctness/integrity
+    # failures remain process-wide: a decode/transport/cache-write failure before
+    # the burst can still invalidate or distort the measured state.
+    input_window_keys = {
+        "imageNetworkBytes", "imageDiskHits", "imageMemoryHits", "cancelledRequests",
+        "orphanedDecodes", "textureEvictions", "pinBlockedEvictions", "diskEvictions",
+        "diskKeyCollisions", "networkImageLoadMsTotal", "unityNetworkDecodeMsTotal",
+        "unityDiskDecodeMsTotal", "swiftuiDecodeMsTotal", "diskWriteMsTotal", "imageBytesBound",
+    }
+    correctness_keys = {"networkFailures", "imageDecodeFailures", "diskFailures", "diskWriteFailures"}
     keys = [
         "imageNetworkBytes", "imageDiskHits", "imageMemoryHits", "imageDecodeFailures",
         "networkFailures", "cancelledRequests", "orphanedDecodes", "textureEvictions",
-        "pinBlockedEvictions", "diskEvictions", "diskFailures", "diskWriteFailures", "unityDecodeMsTotal", "swiftuiDecodeMsTotal",
+        "pinBlockedEvictions", "diskEvictions", "diskFailures", "diskWriteFailures", "diskWriteDrainTimeouts", "diskKeyCollisions", "diskEntriesAtStart",
+        "networkImageLoadMsTotal", "unityNetworkDecodeMsTotal", "unityDiskDecodeMsTotal", "swiftuiDecodeMsTotal",
         "diskWriteMsTotal", "physFootprintBytes", "imageBytesBound",
+        "configuredDurationSec", "elapsedSinceHarnessStartSec", "elapsedSinceEngineReadySec",
+        "managedLaunchArgCount", "nativeLaunchArgCount", "launchArgSourceNative",
+        "viewportWidthPoints", "viewportHeightPoints",
+        "browseColumns", "browseCellWidthPoints", "browseRowPitchPoints", "browseOverdrawRows",
     ]
-    return {k: rnd(numeric.get(k, 0), 3) for k in keys if k in numeric or k.startswith("image")} | {
+
+    def selected(key: str) -> float:
+        source = measured if key in input_window_keys and key not in correctness_keys else raw
+        return source.get(key, 0)
+
+    numeric = {k: selected(k) for k in keys}
+    disk = numeric.get("imageDiskHits", 0)
+    memory = numeric.get("imageMemoryHits", 0)
+    failures = (raw.get("networkFailures", 0) + raw.get("imageDecodeFailures", 0)
+        + raw.get("diskWriteFailures", 0) + raw.get("diskFailures", 0)
+        + raw.get("diskWriteDrainTimeouts", 0))
+    # Total demand is not directly logged for stock loads, so expose raw counts
+    # rather than inventing a false hit-rate denominator.
+    return {k: rnd(v, 3) for k, v in numeric.items() if k in raw or k in measured or k.startswith("image")} | {
         "cacheHitObservations": disk + memory,
         "failureObservations": failures,
+        "counterWindowMeasured": isinstance(measured_payload, dict),
     }
 
 
@@ -344,26 +457,85 @@ def summarize_run(path: Path) -> dict[str, Any]:
     }
     if isinstance(row.get("run"), int) and row["run"] < 0:
         row["seed"] = True
+    config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+    row["cacheState"] = payload.get("cacheState") or config.get("cacheState") or "unspecified"
     row.update(frame_metrics(payload))
     row.update(latency_metrics(payload))
     row.update(browse_tile_metrics(payload))
     row["counters"] = counter_metrics(payload)
+    raw_counter_payload = payload.get("counters") or {}
+    row["rawCounters"] = {
+        k: float(v) for k, v in raw_counter_payload.items() if isinstance(v, (int, float))
+    } if isinstance(raw_counter_payload, dict) else {}
 
     event_names = {str(e.get("name")) for e in events(payload)}
     input_names = {str(e.get("name")) for e in events(payload) if e.get("type") == "input"}
     invalid = []
     if "boot-failed" in event_names or "fixture-validation-failed" in event_names:
         invalid.append("boot-or-fixture-validation-failed")
+    if "browse-image-quiescence-timeout" in event_names:
+        invalid.append("browse-image-quiescence-timeout")
+    if "reader-image-quiescence-timeout" in event_names:
+        invalid.append("reader-image-quiescence-timeout")
+    if int(row.get("negativeInputLatencyCount") or 0) > 0:
+        invalid.append("negative-input-latency")
+    if int(row.get("receiptOrderViolations") or 0) > 0 or int(row.get("frameClockOrderViolations") or 0) > 0:
+        invalid.append("frame-clock-ordering-violation")
+    if "fixture-validation-ok" not in event_names:
+        invalid.append("fixture-validation-missing")
     if int(row.get("frameCount") or 0) < 10:
         invalid.append("too-few-frame-samples")
     if int(row.get("inputWindowFrameCount") or 0) < 5:
         invalid.append("too-few-input-window-frame-samples")
+    duration_sec = config.get("durationSec")
+    if not isinstance(duration_sec, (int, float)) or float(duration_sec) <= 0:
+        invalid.append("duration-config-missing")
+    else:
+        raw_for_duration = payload.get("counters") or {}
+        elapsed = None
+        if isinstance(raw_for_duration, dict):
+            for key in ("elapsedSinceHarnessStartSec", "elapsedSinceEngineReadySec"):
+                value = raw_for_duration.get(key)
+                if isinstance(value, (int, float)):
+                    elapsed = float(value)
+                    break
+        if elapsed is None:
+            invalid.append("duration-elapsed-missing")
+        elif elapsed < float(duration_sec) - 0.25:
+            # A short artifact can end before the post-input settle/cache tail
+            # that latency pairing and frame attribution depend on. Late
+            # finalization is less harmful because input-window metrics are
+            # explicitly scoped, so only premature truncation is invalid here.
+            invalid.append("artifact-truncated-before-configured-duration")
     scenario = str(row.get("scenario") or "")
     if scenario.startswith("reader") or scenario == "memory-soak":
         if "reader-opened" not in event_names:
             invalid.append("reader-never-opened")
     if scenario == "browse-scroll" and "browse-content-ready" not in event_names:
         invalid.append("browse-content-never-ready")
+    if scenario == "browse-scroll" and "browse-scroll-sweeps-complete" not in event_names:
+        invalid.append("browse-scroll-sweeps-incomplete")
+    cache_state_for_priming = str(row.get("cacheState") or "")
+    if cache_state_for_priming == "hot":
+        if scenario in {"reader-tap", "reader-swipe"} and "reader-hot-priming-complete" not in event_names:
+            invalid.append("reader-hot-priming-incomplete")
+        if scenario == "browse-scroll" and "browse-hot-priming-complete" not in event_names:
+            invalid.append("browse-hot-priming-incomplete")
+    elif "reader-hot-priming-complete" in event_names or "browse-hot-priming-complete" in event_names:
+        invalid.append("unexpected-hot-priming-for-cache-state")
+    if scenario == "browse-scroll":
+        needed_unique = int(row.get("browseTileNeededUniqueCount") or 0)
+        visible_unique = int(row.get("browseTileVisibleUniqueCount") or 0)
+        if needed_unique <= 0:
+            invalid.append("browse-tiles-never-needed-after-input")
+        elif visible_unique < needed_unique:
+            invalid.append(f"browse-tile-visibility-incomplete-{visible_unique}-of-{needed_unique}")
+        sweep_input = next((e for e in events(payload) if e.get("type") == "input" and e.get("name") == "programmatic-scroll-sweeps"), None)
+        sweep_complete = next((e for e in events(payload) if e.get("type") == "mark" and e.get("name") == "browse-scroll-sweeps-complete"), None)
+        if sweep_input is not None and sweep_complete is not None:
+            sweep_elapsed = float(sweep_complete.get("t", 0)) - float(sweep_input.get("t", 0))
+            if abs(sweep_elapsed - 19.8) > 0.5:
+                invalid.append(f"browse-scroll-sweep-duration-{sweep_elapsed:.3f}")
     if scenario == "reader-open":
         required_inputs = {"open-reader"}
     elif scenario == "browse-scroll":
@@ -376,32 +548,234 @@ def summarize_run(path: Path) -> dict[str, Any]:
         required_inputs = set()
     if required_inputs and not (input_names & required_inputs):
         invalid.append("scenario-input-missing")
+    input_list = [e for e in events(payload) if e.get("type") == "input"]
+
+    def input_count(name: str) -> int:
+        return sum(1 for e in input_list if e.get("name") == name)
+
+    # The deterministic fixture is large enough for the complete programmed
+    # workload. A short/truncated input sequence is not a comparable sample,
+    # and exact-target pairing is part of the measurement schema rather than
+    # an optional convenience.
+    expected_counts = {
+        "reader-open": {"open-reader": 1},
+        "browse-scroll": {"programmatic-scroll-sweeps": 1},
+        "reader-swipe": {"programmatic-swipe-burst": 1, "programmatic-drag-forward-begin": 10, "programmatic-drag-forward-commit": 10},
+        "reader-tap": {"programmatic-tap-burst": 1, "tap-forward": 20},
+        "memory-soak": {"programmatic-tap-burst": 1, "tap-forward": 100},
+    }.get(scenario, {})
+    for name, expected in expected_counts.items():
+        if input_count(name) != expected:
+            invalid.append(f"scenario-input-count-{name}-{input_count(name)}-expected-{expected}")
+    if scenario in {"reader-tap", "memory-soak"}:
+        if any(e.get("name") == "tap-forward" and e.get("target") is None for e in input_list):
+            invalid.append("reader-input-target-missing")
+    if scenario == "reader-swipe":
+        if any(e.get("name") == "programmatic-drag-forward-commit" and e.get("target") is None for e in input_list):
+            invalid.append("reader-input-target-missing")
+    ordered_input_times = [float(e.get("t", 0)) for e in input_list]
+    if any(b < a - 0.000001 for a, b in zip(ordered_input_times, ordered_input_times[1:])):
+        invalid.append("input-event-ordering-violation")
+    if scenario in {"reader-tap", "memory-soak"}:
+        tap_times = [float(e.get("t", 0)) for e in input_list if e.get("name") == "tap-forward"]
+        burst_times = [float(e.get("t", 0)) for e in input_list if e.get("name") == "programmatic-tap-burst"]
+        tap_diffs = [b - a for a, b in zip(tap_times, tap_times[1:])]
+        if burst_times and tap_times:
+            tap_diffs.insert(0, tap_times[0] - burst_times[0])
+        if any(abs(diff - 0.337) > 0.002 for diff in tap_diffs):
+            invalid.append("tap-cadence-contract-violation")
+    if scenario == "reader-swipe":
+        begins = [e for e in input_list if e.get("name") == "programmatic-drag-forward-begin"]
+        commits = [e for e in input_list if e.get("name") == "programmatic-drag-forward-commit"]
+        drag_durations = []
+        for begin, commit in zip(begins, commits):
+            drag_durations.append(float(commit.get("t", 0)) - float(begin.get("t", 0)))
+        if len(drag_durations) != 10 or any(abs(diff - 0.293) > 0.002 for diff in drag_durations):
+            invalid.append("swipe-drag-cadence-contract-violation")
+        post_commit_diffs = []
+        for previous_commit, begin in zip(commits, begins[1:]):
+            post_commit_diffs.append(float(begin.get("t", 0)) - float(previous_commit.get("t", 0)))
+        if len(post_commit_diffs) != 9 or any(abs(diff - 0.517) > 0.002 for diff in post_commit_diffs):
+            invalid.append("swipe-post-commit-cadence-contract-violation")
+    input_start, input_end = input_window_bounds(payload)
+    if input_start is not None and input_end is not None:
+        tail_covered = False
+        for frame in payload.get("frames", []):
+            if not isinstance(frame, dict):
+                continue
+            try:
+                frame_end = float(frame.get("frameT") or frame.get("t", -1))
+                dt_sec = float(frame.get("dtMs", 0) or 0) / 1000.0
+                explicit_start = frame.get("startT")
+                frame_start = float(explicit_start) if explicit_start is not None else frame_end - dt_sec
+            except Exception:
+                continue
+            if frame_start <= input_end and frame_end >= input_end - 0.05:
+                tail_covered = True
+                break
+        if not tail_covered:
+            invalid.append("input-window-tail-not-covered")
+    cache_state = str(row.get("cacheState") or "")
+    if cache_state not in {"cold", "warm", "hot"}:
+        invalid.append("cache-state-missing-or-unknown")
+    arm = str(row.get("arm") or "")
+    valid_arms = {"swiftui-stock", "swiftui-optimized", "unity-parity", "unity-optimized"}
+    if arm not in valid_arms:
+        invalid.append("arm-missing-or-unknown")
+    if scenario not in {"reader-open", "reader-tap", "reader-swipe", "browse-scroll", "memory-soak"}:
+        invalid.append("scenario-missing-or-unknown")
+    run_value = row.get("run")
+    if not isinstance(run_value, int) or run_value == 0:
+        invalid.append("run-index-missing-or-zero")
+    client = str(row.get("client") or "")
+    if client == "swiftui" and not arm.startswith("swiftui-"):
+        invalid.append("client-arm-mismatch")
+    if client == "unity" and not arm.startswith("unity-"):
+        invalid.append("client-arm-mismatch")
+
+    # The arm/config tuple is the pre-registered measurement contract, not
+    # informational metadata. A launch-argument regression must invalidate the
+    # artifact rather than silently measuring a different workload.
+    numeric_contract = {
+        "targetFrameRate": 120,
+        "readerWidth": 1600,
+        "thumbWidth": 400,
+        "prefetchAhead": 8,
+        "prefetchBehind": 3,
+        "textureBudgetMiB": 384,
+    }
+    for key, expected in numeric_contract.items():
+        if float(config.get(key) or -1) != float(expected):
+            invalid.append(f"config-contract-{key}")
+    expected_concurrency = 0 if arm in {"swiftui-stock", "unity-parity"} else 4
+    concurrency_value = config.get("concurrency") if "concurrency" in config else -1
+    if int(concurrency_value) != expected_concurrency:
+        invalid.append("config-contract-concurrency")
+    expected_disk = "optimized" in arm
+    if bool(config.get("diskCache")) != expected_disk:
+        invalid.append("config-contract-disk-cache")
+    if bool(config.get("nativeVsync")) is not True or bool((row.get("device") or {}).get("nativeVsync")) is not True:
+        invalid.append("native-vsync-clock-missing")
+    if client == "unity":
+        managed_args = float((raw_counter_payload.get("managedLaunchArgCount") if isinstance(raw_counter_payload, dict) else 0) or 0)
+        native_args = float((raw_counter_payload.get("nativeLaunchArgCount") if isinstance(raw_counter_payload, dict) else 0) or 0)
+        if max(managed_args, native_args) <= 1:
+            invalid.append("unity-launch-arguments-missing")
+    counters = row.get("counters") if isinstance(row.get("counters"), dict) else {}
+    raw_counters = row.get("rawCounters") if isinstance(row.get("rawCounters"), dict) else {}
+    viewport_width = float(counters.get("viewportWidthPoints") or 0)
+    viewport_height = float(counters.get("viewportHeightPoints") or 0)
+    if viewport_width <= 0 or viewport_height <= 0:
+        invalid.append("viewport-geometry-missing")
+    if scenario == "browse-scroll":
+        columns = float(counters.get("browseColumns") or 0)
+        cell_width = float(counters.get("browseCellWidthPoints") or 0)
+        row_pitch = float(counters.get("browseRowPitchPoints") or 0)
+        if columns != 3 or cell_width <= 0:
+            invalid.append("browse-grid-geometry-contract-violation")
+        elif abs(row_pitch - (cell_width * 1.5 + 8.0)) > 0.05:
+            invalid.append("browse-row-pitch-contract-violation")
+    disk_hits = float(counters.get("imageDiskHits") or 0)
+    memory_hits = float(counters.get("imageMemoryHits") or 0)
+    disk_entries_at_start = float(counters.get("diskEntriesAtStart") or 0)
+    if not bool(counters.get("counterWindowMeasured")):
+        # Especially for hot runs, cumulative process counters include the
+        # unmeasured priming pass. Without a measured-input baseline the raw
+        # network/cache numbers are causally unattributable.
+        invalid.append("measured-counter-window-missing")
+    network_failures = float(raw_counters.get("networkFailures") or 0)
+    if network_failures > 0:
+        # The controlled server/fixture is part of the measurement apparatus;
+        # image traffic that failed to reach it is not a valid renderer sample.
+        invalid.append("network-failures-present")
+    decode_failures = float(raw_counters.get("imageDecodeFailures") or 0)
+    if "optimized" in arm and decode_failures > 0:
+        # The optimized contract receives normalized JPEG/PNG renditions. A
+        # decode failure means the format boundary or disk-cache bytes were
+        # wrong; treating the run as a clean UX/performance sample would hide
+        # exactly the correctness regression the gate is meant to catch.
+        invalid.append("optimized-decode-failures")
+    disk_io_failures = (float(raw_counters.get("diskFailures") or 0)
+        + float(raw_counters.get("diskWriteFailures") or 0)
+        + float(raw_counters.get("diskWriteDrainTimeouts") or 0)
+        + float(raw_counters.get("diskKeyCollisions") or 0))
+    if "optimized" in arm and disk_io_failures > 0:
+        invalid.append("optimized-disk-cache-io-failures")
+    if not row.get("seed"):
+        # Within-run hits cannot prove initial coldness: a cold browse pass may
+        # legitimately write and then reuse its own compressed entries. Initial
+        # occupancy is the cache-state signal; warm behavior still needs hits.
+        if cache_state in {"cold", "hot"} and "optimized" in arm and disk_entries_at_start != 0:
+            invalid.append("fresh-cache-state-contained-persisted-entries")
+        if cache_state == "warm" and "optimized" in arm:
+            if disk_entries_at_start <= 0:
+                invalid.append("warm-cache-started-without-persisted-entries")
+            if disk_hits <= 0:
+                invalid.append("warm-cache-produced-no-disk-hits")
+        if cache_state == "hot" and memory_hits <= 0:
+            invalid.append("hot-cache-produced-no-memory-hits")
     row["valid"] = not invalid
     if invalid:
         row["invalidReasons"] = invalid
     return row
 
 
+def validate_cross_artifact_consistency(rows: list[dict[str, Any]]) -> None:
+    """Fail closed when arms did not measure the same logical viewport/grid.
+
+    Geometry is controlled by the same physical device posture, not by a
+    per-renderer constant. Per-artifact checks can prove presence, but only a
+    cross-artifact check catches one arm drifting into landscape/safe-area or
+    logical-unit geometry that differs from the control.
+    """
+    measured = [r for r in rows if not r.get("seed")]
+    viewports = set()
+    for row in measured:
+        counters = row.get("counters") if isinstance(row.get("counters"), dict) else {}
+        width = counters.get("viewportWidthPoints")
+        height = counters.get("viewportHeightPoints")
+        if isinstance(width, (int, float)) and isinstance(height, (int, float)) and width > 0 and height > 0:
+            viewports.add((round(float(width), 2), round(float(height), 2)))
+    if len(viewports) > 1:
+        for row in measured:
+            row["valid"] = False
+            row.setdefault("invalidReasons", []).append("viewport-geometry-mismatch-across-arms")
+
+    browse = [r for r in measured if r.get("scenario") == "browse-scroll"]
+    browse_geometry = set()
+    for row in browse:
+        counters = row.get("counters") if isinstance(row.get("counters"), dict) else {}
+        width = counters.get("browseCellWidthPoints")
+        pitch = counters.get("browseRowPitchPoints")
+        columns = counters.get("browseColumns")
+        if all(isinstance(v, (int, float)) for v in (width, pitch, columns)):
+            browse_geometry.add((round(float(columns), 3), round(float(width), 2), round(float(pitch), 2)))
+    if len(browse_geometry) > 1:
+        for row in browse:
+            row["valid"] = False
+            row.setdefault("invalidReasons", []).append("browse-grid-geometry-mismatch-across-arms")
+
+
 def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    groups: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+    groups: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
     for row in rows:
         if row.get("seed") or not row.get("valid", True):
             continue
-        groups.setdefault((row.get("arm"), row.get("scenario")), []).append(row)
+        groups.setdefault((row.get("arm"), row.get("scenario"), row.get("cacheState")), []).append(row)
 
-    def values(key: str) -> list[float]:
+    def values(rows_for_group: list[dict[str, Any]], key: str) -> list[float]:
         return [float(r[key]) for r in rows_for_group if isinstance(r.get(key), (int, float))]
 
     out = []
-    for (arm, scenario), rows_for_group in sorted(groups.items(), key=lambda x: (str(x[0][0]), str(x[0][1]))):
-        item: dict[str, Any] = {"arm": arm, "scenario": scenario, "runs": len(rows_for_group)}
+    for (arm, scenario, cache_state), rows_for_group in sorted(groups.items(), key=lambda x: (str(x[0][0]), str(x[0][1]), str(x[0][2]))):
+        item: dict[str, Any] = {"arm": arm, "scenario": scenario, "cacheState": cache_state, "runs": len(rows_for_group)}
         for key in [
             "p50Ms", "p95Ms", "p99Ms", "maxMs", "missedVsyncEquivalents", "deadlineOverrunRate",
             "inputToVisibleMedianMs", "inputToVisibleP95Ms", "inputToSettledMedianMs", "inputToSettledP95Ms",
             "browseTileVisibleMedianMs", "browseTileVisibleP95Ms",
             "inputWindowP95Ms", "inputWindowP99Ms", "inputWindowMissedVsyncEquivalents", "inputWindowMissedVsyncRate", "inputWindowDeadlineOverrunRate",
         ]:
-            item[key + "MedianOfRuns"] = rnd(median(values(key)))
+            item[key + "MedianOfRuns"] = rnd(median(values(rows_for_group, key)))
         for ckey in ["imageNetworkBytes", "imageDiskHits", "imageMemoryHits", "imageDecodeFailures", "networkFailures", "orphanedDecodes", "physFootprintBytes"]:
             item[ckey + "MedianOfRuns"] = rnd(median(float(r["counters"].get(ckey, 0)) for r in rows_for_group))
         out.append(item)
@@ -416,19 +790,20 @@ def markdown(rows: list[dict[str, Any]], agg: list[dict[str, Any]]) -> str:
         "",
         "## Aggregate by arm/scenario (median of runs)",
         "",
-        "| arm | scenario | runs | input-frame p95 ms | input-frame p99 ms | input missed-vsync rate | input→visible med ms | network bytes | disk hits | memory hits | decode failures |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| arm | scenario | cache | runs | input-frame p95 ms | input-frame p99 ms | input missed-vsync rate | input→visible med ms | network bytes | disk hits | memory hits | decode failures |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in agg:
         lines.append(
-            f"| {r.get('arm')} | {r.get('scenario')} | {r.get('runs')} | {r.get('inputWindowP95MsMedianOfRuns')} | {r.get('inputWindowP99MsMedianOfRuns')} | "
+            f"| {r.get('arm')} | {r.get('scenario')} | {r.get('cacheState')} | {r.get('runs')} | {r.get('inputWindowP95MsMedianOfRuns')} | {r.get('inputWindowP99MsMedianOfRuns')} | "
             f"{r.get('inputWindowMissedVsyncRateMedianOfRuns')} | {r.get('inputToVisibleMedianMsMedianOfRuns')} | "
             f"{r.get('imageNetworkBytesMedianOfRuns')} | {r.get('imageDiskHitsMedianOfRuns')} | {r.get('imageMemoryHitsMedianOfRuns')} | {r.get('imageDecodeFailuresMedianOfRuns')} |"
         )
-    lines += ["", "## Runs", "", "| file | arm | scenario | valid | frames | p95 ms | p99 ms | input→visible med ms |", "|---|---|---|---:|---:|---:|---:|---:|"]
+    lines += ["", "## Runs", "", "| file | arm | scenario | cache | valid | invalid reasons | frames | p95 ms | p99 ms | input→visible med ms |", "|---|---|---|---|---:|---|---:|---:|---:|---:|"]
     for r in rows:
+        reasons = ",".join(str(x) for x in r.get("invalidReasons", [])) or ""
         lines.append(
-            f"| {r.get('file')} | {r.get('arm')} | {r.get('scenario')} | {r.get('valid')} | {r.get('frameCount')} | {r.get('p95Ms')} | {r.get('p99Ms')} | {r.get('inputToVisibleMedianMs')} |"
+            f"| {r.get('file')} | {r.get('arm')} | {r.get('scenario')} | {r.get('cacheState')} | {r.get('valid')} | {reasons} | {r.get('frameCount')} | {r.get('p95Ms')} | {r.get('p99Ms')} | {r.get('inputToVisibleMedianMs')} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -452,6 +827,7 @@ def main() -> None:
             rows.append(summarize_run(path))
         except Exception as exc:
             skipped.append({"file": path.name, "error": str(exc)})
+    validate_cross_artifact_consistency(rows)
     agg = aggregate(rows)
     result = {"runs": rows, "aggregate": agg, "skipped": skipped}
     (args.directory / "summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")

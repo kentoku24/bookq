@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import socket
 import subprocess
@@ -28,6 +29,36 @@ ROOT = Path(__file__).resolve().parents[2]
 TEST_TOKEN = "e30.eyJzdWIiOiJwZXJmQGV4YW1wbGUuY29tIiwibmFtZSI6IlBlcmYiLCJleHAiOjk5OTk5OTk5OTl9.sig"
 SWIFT_BUNDLE = "dev.bookq.reader.dev"
 UNITY_BUNDLE = "dev.bookq.unitypoc"
+
+def validate_unity_framebuffer_patch(xcode_out: Path) -> None:
+    """Fail closed if the exported Unity player kept a readable Metal backbuffer.
+
+    The throwaway PoC patches generated Unity bootstrap sources because Unity
+    6000.3 does not expose metalFramebufferOnly as stable public API. A silent
+    template drift must invalidate measurement rather than handicap exactly the
+    renderer under evaluation.
+    """
+    expectations = {
+        xcode_out / "Classes/UI/UnityView.mm": 1,
+        xcode_out / "Classes/Unity/DisplayManager.mm": 2,
+    }
+    for path, minimum_write_only_sites in expectations.items():
+        if not path.exists():
+            raise RuntimeError(f"Unity export missing framebuffer source: {path}")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        readable_assignment = re.search(r"\.metalFramebufferOnly\s*=\s*0\s*,", text)
+        write_only_count = len(re.findall(r"\.metalFramebufferOnly\s*=\s*1\s*,", text))
+        if "UnityMetalFramebufferOnly()" in text or readable_assignment:
+            raise RuntimeError(f"Unity export retained readable Metal framebuffer path in {path}")
+        if write_only_count < minimum_write_only_sites:
+            raise RuntimeError(f"Unity export write-only framebuffer patch incomplete in {path}")
+
+
+def artifact_arm_for(client: str, pipeline: str) -> str:
+    if client == "unity" and pipeline == "stock":
+        return "unity-parity"
+    return f"{client}-{pipeline}"
+
 
 ARMS = [
     ("swiftui", "stock"),
@@ -107,10 +138,14 @@ def duration_for(scenario: str, cache_state: str) -> int:
 
 
 def scenarios_for(cache_state: str) -> list[str]:
+    # Keep the authoritative matrix on the pre-registered cells. Cold reader
+    # interaction runs would causally mix the initial reader-open corridor with
+    # tap/swipe input traffic; the design reserves interaction latency for
+    # warm/hot cache states and uses cold reader-open as its own scenario.
     if cache_state == "cold":
-        return ["reader-open", "reader-tap", "reader-swipe", "browse-scroll", "memory-soak"]
+        return ["reader-open", "browse-scroll", "memory-soak"]
     if cache_state == "warm":
-        return ["reader-tap", "reader-swipe", "browse-scroll", "memory-soak"]
+        return ["reader-tap", "reader-swipe", "browse-scroll"]
     return ["reader-tap", "reader-swipe", "browse-scroll"]
 
 
@@ -256,8 +291,12 @@ class MatrixRunner:
             env["BOOKQ_DERIVED_DATA"] = os.environ.get("BOOKQ_DERIVED_DATA", "/Volumes/Sabrent2T/bookq-derived/device-perf")
             env["BOOKQ_APP_PATH_FILE"] = str(path_file)
             env["BOOKQ_PERF_INFOPLIST"] = "1"
+            env["BOOKQ_PERF_COMPILE"] = "1"
             log("== build/install SwiftUI control app once (physical device)")
-            run_cmd(["./scripts/ios-device-deploy.sh", "--dev", "--no-launch", "--udid", self.udid], env=env)
+            # Debug/-Onone frame data cannot support an adoption decision.
+            # The authoritative matrix uses Release optimization with the
+            # narrowly-scoped BOOKQ_PERF compilation flag for harness hooks.
+            run_cmd(["./scripts/ios-device-deploy.sh", "--release", "--dev", "--no-launch", "--udid", self.udid], env=env)
         if not path_file.exists():
             raise RuntimeError(f"missing {path_file}; run without SKIP_DEPLOY first")
         app_path = Path(path_file.read_text().strip())
@@ -269,26 +308,35 @@ class MatrixRunner:
         xcode_out = Path(os.environ.get("UNITY_XCODE_OUT", "/Volumes/Sabrent2T/bookq-unity-builds/ios-xcode"))
         derived = Path(os.environ.get("BOOKQ_UNITY_DERIVED_DATA", "/Volumes/Sabrent2T/bookq-derived/unity-ios-poc-device"))
         project = xcode_out / "Unity-iPhone.xcodeproj"
-        if not project.is_dir() or os.environ.get("REGENERATE_UNITY") == "1":
+        # The exported Xcode project is a snapshot of the C#/plugin sources.
+        # Reusing it merely because the directory exists can silently measure
+        # stale IL2CPP output; script-only regeneration is cheap after the
+        # first import, so refresh it for every authoritative matrix unless
+        # explicitly skipped for debugging.
+        if os.environ.get("SKIP_UNITY_REGENERATE") != "1":
             log("== generate Unity iOS Xcode project")
             xcode_out.parent.mkdir(parents=True, exist_ok=True)
+            unity_env = os.environ.copy()
+            # A simulator-only shell export must never leak into the physical
+            # matrix and silently produce a SimulatorSDK Xcode project.
+            unity_env.pop("BOOKQ_UNITY_IOS_SDK", None)
             run_cmd([
                 "unity", "build", "poc/unity-reader", "--target", "iOS",
                 "--execute-method", "PocBuild.BuildIos", "--output", str(xcode_out),
                 "--timeout", "1800", "--allow-dirty-build", "--no-banner",
-            ], log_file=self.out_dir / "unity-project-generation.log")
+            ], env=unity_env, log_file=self.out_dir / "unity-project-generation.log")
         if os.environ.get("SKIP_XCODE_BUILD") != "1":
             log("== xcodebuild Unity-iPhone (physical device)")
             run_cmd([
                 "xcodebuild", "-project", str(project), "-scheme", "Unity-iPhone",
-                "-configuration", "Debug", "-destination", f"id={self.udid}",
+                "-configuration", "Release", "-destination", f"id={self.udid}",
                 "-derivedDataPath", str(derived), "-allowProvisioningUpdates", "build",
             ], log_file=self.out_dir / "unity-xcodebuild.log")
 
         def setting(name: str) -> str:
             out = subprocess.check_output([
                 "xcodebuild", "-project", str(project), "-scheme", "Unity-iPhone",
-                "-configuration", "Debug", "-destination", f"id={self.udid}",
+                "-configuration", "Release", "-destination", f"id={self.udid}",
                 "-derivedDataPath", str(derived), "-showBuildSettings",
             ], cwd=ROOT, text=True)
             prefix = "    " + name + " = "
@@ -300,6 +348,7 @@ class MatrixRunner:
         app_path = Path(setting("TARGET_BUILD_DIR")) / setting("FULL_PRODUCT_NAME")
         if not app_path.is_dir():
             raise RuntimeError(f"missing built Unity app: {app_path} (see {self.out_dir / 'unity-xcodebuild.log'})")
+        validate_unity_framebuffer_patch(xcode_out)
         self.apps["unity"] = DeviceApp("unity", UNITY_BUNDLE, app_path)
 
     def install_fresh(self, app: DeviceApp) -> None:
@@ -348,11 +397,22 @@ class MatrixRunner:
     def launch_and_wait(self, app: DeviceApp, pipeline: str, scenario: str, run_index: int) -> None:
         before = artifact_files(self.out_dir)
         duration = self.launch(app, pipeline, scenario, run_index)
-        deadline = time.monotonic() + duration + 8
+        expected_prefix = f"{artifact_arm_for(app.client, pipeline)}__{scenario}__run{run_index}__"
+        deadline = time.monotonic() + duration + 15
         while time.monotonic() < deadline:
             new = artifact_files(self.out_dir) - before
-            if new:
-                log(f"== artifact received: {sorted(p.name for p in new)[-1]}")
+            matches = [p for p in new if p.name.startswith(expected_prefix)]
+            if matches:
+                log(f"== artifact received: {sorted(p.name for p in matches)[-1]}")
+                if run_index < 0:
+                    # Seed artifacts finish after the nominal input window, but
+                    # compressed-cache persistence is intentionally write-behind.
+                    # Give those detached writes a short drain window before
+                    # killing the seed process; the measured warm run must not
+                    # depend on whether the kill happened to win that race.
+                    grace = float(os.environ.get("SEED_WRITE_DRAIN_SEC", "2"))
+                    if grace > 0:
+                        time.sleep(grace)
                 self.terminate(app)
                 return
             time.sleep(0.5)
@@ -364,7 +424,10 @@ class MatrixRunner:
         log(f"\n== matrix {client}-{pipeline} / {scenario} / run {run_index} / {self.cache_state}")
         self.install_fresh(app)
         if self.cache_state == "warm":
-            self.launch_and_wait(app, pipeline, scenario, -1)
+            # Negative run indices are excluded from aggregation. Mirror the
+            # measured run number so repeated warm cells leave uniquely named,
+            # auditable seed artifacts instead of a stream of ambiguous run-1 files.
+            self.launch_and_wait(app, pipeline, scenario, -run_index)
         self.launch_and_wait(app, pipeline, scenario, run_index)
 
     def run_matrix(self) -> None:
@@ -386,7 +449,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("server_url")
     parser.add_argument("udid")
     parser.add_argument("out_dir", type=Path)
-    parser.add_argument("runs", type=int, nargs="?", default=1)
+    parser.add_argument("runs", type=int, nargs="?", default=5)
     parser.add_argument("cache_state", choices=["cold", "warm", "hot"], nargs="?", default="warm")
     args = parser.parse_args()
     if args.runs < 1:
@@ -405,6 +468,18 @@ def main() -> int:
         for app in runner.apps.values():
             runner.terminate(app)
         run_cmd(["python3", "poc/perf-harness/summarize.py", str(runner.out_dir)])
+        summary_path = runner.out_dir / "summary.json"
+        summary = json.loads(summary_path.read_text())
+        measured = [r for r in summary.get("runs", []) if not r.get("seed")]
+        invalid = [r for r in measured if not r.get("valid")]
+        if invalid:
+            reasons = "; ".join(
+                f"{r.get('file')}: {','.join(r.get('invalidReasons', []))}" for r in invalid[:8]
+            )
+            raise RuntimeError(
+                f"perf matrix produced {len(invalid)}/{len(measured)} invalid measured artifacts; "
+                "refusing to present a partial matrix as authoritative evidence. "
+                + reasons)
         log(f"✅ perf matrix complete: {runner.out_dir / 'summary.md'}")
         return 0
     finally:

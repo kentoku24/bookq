@@ -15,8 +15,9 @@ The tree is synthetic and safe to publish in logs:
   sibling-concatenation rule is active.
 - format_work: mixed jpg/png/webp/gif pages so the normalized `/view?w=`
   tier proves that Unity never has to decode the original formats itself.
-- archive_work.zip: a flat deterministic zip archive so server archive
-  extraction latency is represented rather than tuned away.
+- archive_work.zip: a flat deterministic zip archive so archive pathing and
+  cover resolution are represented. Server rendition cache warming keeps zip
+  extraction latency itself out of the renderer-comparison variable set.
 - grid_work_001..grid_work_120: root-level leaf works for browse-grid scrolling.
 
 Images are generated, not copied from any real library. They combine smooth

@@ -41,7 +41,7 @@ def sanitize(value: Any) -> Any:
 
 def safe_component(value: Any, default: str = "unknown") -> str:
     text = str(value or default)
-    text = SAFE_NAME.sub("-", text).strip(".-")
+    text = SAFE_NAME.sub("-", text).strip(".")
     return text[:80] or default
 
 

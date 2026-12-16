@@ -28,8 +28,6 @@ FIXTURE_HASH_VECTORS = {
 }
 
 
-
-
 def count_images(node: dict) -> int:
     if node.get("type") == "image":
         return 1
@@ -84,16 +82,22 @@ def main() -> int:
     with urlopen(req, timeout=90) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     names = [n.get("name", "") for n in payload.get("nodes", [])]
-    bad = [n for n in names if not (n.startswith(VALID_PREFIXES) or n in VALID_EXACT or n.startswith("reader_stress"))]
+    bad = [n for n in names if not (n.startswith(VALID_PREFIXES) or n in VALID_EXACT or n == "reader_stress")]
     if bad:
         print(f"fixture validation failed: unexpected roots present ({len(bad)})", file=sys.stderr)
         return 2
-    if not any(n.startswith("reader_stress") for n in names) or "format_work" not in names:
-        print("fixture validation failed: required synthetic roots missing", file=sys.stderr)
+    grid_count = sum(1 for n in names if n.startswith(VALID_PREFIXES))
+    required = {"reader_stress", "format_work", "archive_work.zip"}
+    if len(names) != 123 or grid_count != 120 or not required.issubset(names):
+        print(
+            "fixture validation failed: expected exactly 123 roots "
+            f"(120 grid_work_* plus reader_stress/format_work/archive_work.zip), got {len(names)} roots/{grid_count} grid roots",
+            file=sys.stderr,
+        )
         return 2
     reader_images = sum(
         count_images(n) for n in payload.get("nodes", [])
-        if n.get("name", "").startswith("reader_stress")
+        if n.get("name", "") == "reader_stress"
     )
     if reader_images != 108:
         print(
@@ -115,6 +119,11 @@ def main() -> int:
     for idx, ext in enumerate(["jpg", "png", "webp", "gif", "jpg", "png", "webp", "gif"], start=1):
         rel = f"format_work/p{idx:03d}.{ext}"
         urls.append((f"/view/{encoded(rel)}?w=1600", "format"))
+        # Stock/parity arms upgrade settled pages to the no-width tier. For
+        # passthrough types this is cheap, but webp enters the server's
+        # normalized full-rendition cache; warm that cache too rather than
+        # assigning first-generation latency to whichever arm runs first.
+        urls.append((f"/view/{encoded(rel)}", "format-full"))
     for work in range(1, args.thumbs + 1):
         rel = f"grid_work_{work:03d}/p001.jpg"
         urls.append((f"/thumb/{encoded(rel)}?w=400", "thumb"))

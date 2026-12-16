@@ -90,6 +90,12 @@ OVERRIDES=(PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" PRODUCT_NAME=BookqDev)
 # Bookq/Info.plist unchanged.
 if [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
   OVERRIDES+=(INFOPLIST_FILE=Bookq/Info-Perf.plist)
+  if [ "${BOOKQ_PERF_COMPILE:-0}" = "1" ]; then
+    # Authoritative perf measurements use Release optimization but still need
+    # the launch-arg harness and TEST_MODE token injection. BOOKQ_PERF gates
+    # only those hooks; ordinary Release builds do not define it.
+    OVERRIDES+=(SWIFT_ACTIVE_COMPILATION_CONDITIONS=BOOKQ_PERF)
+  fi
   # Reader spread mode and tile aspect depend on orientation. The perf matrix
   # fixes the device to portrait single-page mode so renderer comparisons do
   # not depend on how the phone happened to be held. Landscape/spread remains
