@@ -28,6 +28,13 @@ FIXTURE_HASH_VECTORS = {
 }
 
 
+
+
+def count_images(node: dict) -> int:
+    if node.get("type") == "image":
+        return 1
+    return sum(count_images(child) for child in (node.get("children") or []))
+
 def encoded(path: str) -> str:
     # Synthetic fixture paths are ASCII, but keep the same per-segment slash
     # preservation contract as encode-path vectors.
@@ -83,6 +90,17 @@ def main() -> int:
         return 2
     if not any(n.startswith("reader_stress") for n in names) or "format_work" not in names:
         print("fixture validation failed: required synthetic roots missing", file=sys.stderr)
+        return 2
+    reader_images = sum(
+        count_images(n) for n in payload.get("nodes", [])
+        if n.get("name", "").startswith("reader_stress")
+    )
+    if reader_images != 108:
+        print(
+            f"fixture validation failed: reader_stress has {reader_images} images, expected 108; "
+            "the server is probably holding a stale pre-100-turn tree cache",
+            file=sys.stderr,
+        )
         return 2
     identity_error = verify_fixture_identity(base)
     if identity_error:
