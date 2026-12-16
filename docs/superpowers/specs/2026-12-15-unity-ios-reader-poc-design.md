@@ -119,8 +119,15 @@ SwiftUI runtime が共存し、runtime unload/memory lifecycle の制約もあ�
   立てる plain HTTP経路を使ってよい。対象は synthetic fixtureと dummy tokenだけであり、
   real library/credentialを載せたserverへ向けてはいけない。Unity/SwiftUI perf buildには
   `NSAllowsArbitraryLoads` ではなく local-networking限定の ATS例外だけを入れ、collector /
-  forwarder processは matrix終了時に停止する。iOS Local Network privacyは unicast LAN
-  accessにも適用され、MDM/devicectlから事前付与できない。matrix開始前に両dev appの初回
+  forwarder processは matrix終了時に停止する。artifact collectorは runごとの unguessable
+  upload-token pathを要求し、8MiB上限・socket timeout付きの sequential serverとして動かす。
+  これは認証済みLANを作るためではなく、同一LAN上の無関係な送信が artifact filename待機へ
+  混入するのを防ぐ measurement-integrity 対策である。SwiftUI perf buildは通常の開発版とは
+  別の `dev.bookq.reader.perf` / `BookqPerf.app` とする。fresh-installで cacheを隔離しても
+  `dev.bookq.reader.dev` の offline downloadや local stateを消さないためであり、runnerは
+  install/uninstall前に built `.app` の `CFBundleIdentifier` を検証して不一致なら停止する。
+  iOS Local Network privacyは unicast LAN
+  accessにも適用され、MDM/devicectlから事前付与できない。matrix開始前に両計測app（perf SwiftUI / Unity PoC）の初回
   promptを人間が承認し、runnerの endpoint preflightで到達性を確認する。再installで
   permissionが消える端末挙動が確認された場合は、network blocked artifactを性能データと
   混同せず、cache-reset方式または manual approval手順を先に修正するまで matrixを停止する。
@@ -317,6 +324,13 @@ idle -> dragging -> settling -> idle
 - drag 方向は右 drag forward（RTL）、release commit は既存 `PageTurnMath` を参考にする
 - settled 時は high tier、motion 中は fast tier。ただし `optimized` では両者同一 URLを
   使い、tier flip による二重 fetch を起こさない
+- pooled viewは中心からの相対位置ではなく spread identityに安定対応させる
+  （Unityでは candidate window幅と同じ pool sizeの modulo ring）。page turnのたびに
+  全 resident viewが隣 slotへ付け替わる実装は、prefetch済みの正しい画像まで
+  破棄して flickerと測定汚染を起こす。それでも別ページへ再割当てするときは
+  旧 texture/pin/loadを即時 unbindし、placeholderへ戻す。旧画像を残せるのは
+  同一ページ内の tier upgrade中だけである。別ページ画像を進行中ページとして
+  描画するのは latency zero化ではなく correctness bugである。
 
 ## Browse grid controller
 
@@ -380,7 +394,12 @@ idle -> dragging -> settling -> idle
   image-quiescence timeoutを検査し、欠けた artifact を aggregateへ混入させない。
   viewport logical sizeと browse column/cell/row-pitchは artifact単体の contractに加え、
   全 arm間でも一致を検査する。orientation/safe-area/logical-unit driftを renderer差と
-  混同しないためである。
+  混同しないためである。scenario durationは input後の tailだけでなく startupと
+  cache-state primingのばらつきも吸収する必要がある。browseの固定 20.5s input
+  windowに対し、coldは startup遅延を吸収する 32s、hotはそこへ priming時間を
+  加えた 40sを使い、多少遅れても artifact final boundaryが window tailを削らない
+  ようにする。余分な idle tailは fixed input window外なので renderer比較の主指標を
+  歪めない。
 
 ### visibility
 
