@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Run the Unity PoC perf matrix on a paired physical iPhone.
+#
+# Usage:
+#   ./poc/perf-harness/run_unity_device.sh <mac-http-backend-url> <udid> <out-dir> [runs] [cold|warm|hot]
+set -euo pipefail
+
+if [ $# -lt 3 ]; then
+  echo "Usage: $0 <mac-http-backend-url> <udid> <out-dir> [runs] [cold|warm|hot]" >&2
+  exit 2
+fi
+SERVER_URL="${1%/}"
+UDID="$2"
+OUT_DIR="$3"
+RUNS="${4:-1}"
+CACHE_STATE="${5:-warm}"
+case "$CACHE_STATE" in cold|warm|hot) ;; *) echo "cache state must be cold, warm, or hot" >&2; exit 2 ;; esac
+mkdir -p "$OUT_DIR"
+
+# The fixture server is normally published only on the Mac's loopback by the
+# dev container. A physical iPhone cannot use that address, and ts.net names do
+# not resolve unless the phone itself is on Tailscale. Instead the runner starts
+# a temporary raw-TCP reverse forwarder on the Mac's LAN interface. ATS permits
+# this RFC1918 HTTP endpoint because both apps carry NSAllowsLocalNetworking;
+# this path is synthetic-fixture-only and never used for a real library.
+LAN_IP="${PERF_LAN_IP:-$(ipconfig getifaddr en0 2>/dev/null || true)}"
+if [ -z "$LAN_IP" ]; then
+  echo "could not determine Mac LAN IPv4 on en0; set PERF_LAN_IP manually" >&2
+  exit 1
+fi
+PORT="${PERF_COLLECTOR_PORT:-8765}"
+PROXY_PORT="${PERF_PROXY_PORT:-8096}"
+DEVICE_SERVER_URL="http://$LAN_IP:$PROXY_PORT"
+if [ -n "${PERF_UPLOAD_URL:-}" ]; then
+  UPLOAD_URL="$PERF_UPLOAD_URL"
+else
+  UPLOAD_URL="http://$LAN_IP:$PORT/upload"
+fi
+
+case "$SERVER_URL" in
+  http://*) ;;
+  *) echo "server-url must be a plain http URL reachable from the Mac (the raw forwarder does not terminate TLS)" >&2; exit 2 ;;
+esac
+python3 poc/perf-harness/prepare_perf_server.py "$SERVER_URL"
+
+COLLECTOR_LOG="$OUT_DIR/collector.log"
+FORWARDER_LOG="$OUT_DIR/tcp-forward.log"
+python3 poc/perf-harness/collector_server.py --out "$OUT_DIR" --port "$PORT" >"$COLLECTOR_LOG" 2>&1 &
+COLLECTOR_PID=$!
+python3 poc/perf-harness/tcp_forward.py --listen-port "$PROXY_PORT" --target-url "$SERVER_URL" >"$FORWARDER_LOG" 2>&1 &
+FORWARDER_PID=$!
+cleanup() {
+  kill "$COLLECTOR_PID" "$FORWARDER_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+sleep 0.5
+python3 - "$LAN_IP" "$PORT" "$DEVICE_SERVER_URL" <<'PY'
+import sys, urllib.request
+lan, port, server = sys.argv[1:]
+with urllib.request.urlopen(f"http://{lan}:{port}/health", timeout=3) as r:
+    assert r.status == 200
+with urllib.request.urlopen(f"{server}/api/v1/version", timeout=3) as r:
+    assert r.status == 200
+print(f"device endpoints ready: server={server} upload=http://{lan}:{port}/upload")
+PY
+
+XCODE_OUT="${UNITY_XCODE_OUT:-/Volumes/Sabrent2T/bookq-unity-builds/ios-xcode}"
+DERIVED="${BOOKQ_UNITY_DERIVED_DATA:-/Volumes/Sabrent2T/bookq-derived/unity-ios-poc-device}"
+PROJECT="$XCODE_OUT/Unity-iPhone.xcodeproj"
+PERF_TEST_TOKEN="e30.eyJzdWIiOiJwZXJmQGV4YW1wbGUuY29tIiwibmFtZSI6IlBlcmYiLCJleHAiOjk5OTk5OTk5OTl9.sig"
+BUNDLE_ID=dev.bookq.unitypoc
+
+if [ ! -d "$PROJECT" ] || [ "${REGENERATE_UNITY:-0}" = "1" ]; then
+  echo "== generate Unity iOS Xcode project"
+  mkdir -p "$(dirname "$XCODE_OUT")"
+  unity build poc/unity-reader --target iOS --execute-method PocBuild.BuildIos \
+    --output "$XCODE_OUT" --timeout 1200 --allow-dirty-build --no-banner
+fi
+
+APP_PATH_FILE="$OUT_DIR/unity-app-path.txt"
+if [ "${SKIP_XCODE_BUILD:-0}" != "1" ]; then
+  echo "== xcodebuild Unity-iPhone (physical device)"
+  xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Debug \
+    -destination "id=$UDID" -derivedDataPath "$DERIVED" \
+    -allowProvisioningUpdates build >"$OUT_DIR/xcodebuild.log" 2>&1
+fi
+BUILD_DIR=$(xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Debug \
+  -destination "id=$UDID" -derivedDataPath "$DERIVED" -showBuildSettings 2>/dev/null \
+  | awk -F' = ' '/^ +TARGET_BUILD_DIR/ {print $2; exit}')
+PRODUCT=$(xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Debug \
+  -destination "id=$UDID" -derivedDataPath "$DERIVED" -showBuildSettings 2>/dev/null \
+  | awk -F' = ' '/^ +FULL_PRODUCT_NAME/ {print $2; exit}')
+APP_PATH="$BUILD_DIR/$PRODUCT"
+[ -d "$APP_PATH" ] || { echo "missing built app: $APP_PATH (see $OUT_DIR/xcodebuild.log)" >&2; exit 1; }
+printf '%s' "$APP_PATH" >"$APP_PATH_FILE"
+echo "== app: $APP_PATH"
+
+duration_for() {
+  case "$1" in
+    reader-open) echo 10 ;;
+    reader-tap) [ "$CACHE_STATE" = hot ] && echo 24 || echo 15 ;;
+    reader-swipe) [ "$CACHE_STATE" = hot ] && echo 25 || echo 17 ;;
+    memory-soak) echo 45 ;;
+    browse-scroll) [ "$CACHE_STATE" = hot ] && echo 32 || echo 24 ;;
+    *) echo 14 ;;
+  esac
+}
+
+default_scenarios() {
+  case "$CACHE_STATE" in
+    cold) echo "reader-open reader-tap reader-swipe browse-scroll memory-soak" ;;
+    warm) echo "reader-tap reader-swipe browse-scroll memory-soak" ;;
+    hot) echo "reader-tap reader-swipe browse-scroll" ;;
+  esac
+}
+
+reader_path_for() {
+  case "$1" in
+    reader-open) echo "format_work" ;;
+    *) echo "reader_stress/series/ch-01" ;;
+  esac
+}
+
+launch_run() {
+  local pipeline="$1" scenario="$2" run="$3" measured="$4"
+  local duration
+  duration="$(duration_for "$scenario")"
+  echo "== launch unity-$pipeline scenario=$scenario run=$run measured=$measured"
+  xcrun devicectl device process launch \
+    --device "$UDID" \
+    --terminate-existing \
+    "$BUNDLE_ID" -- \
+    -perfPipeline "$pipeline" \
+    -perfScenario "$scenario" \
+    -perfRun "$run" \
+    -perfCacheState "$CACHE_STATE" \
+    -perfDuration "$duration" \
+    -perfUploadURL "$UPLOAD_URL" \
+    -perfReaderPath "$(reader_path_for "$scenario")" \
+    -testToken "$PERF_TEST_TOKEN" \
+    -serverURL "$DEVICE_SERVER_URL" >/dev/null
+  sleep $((duration + 7))
+}
+
+reinstall_fresh() {
+  echo "== fresh container: reinstall $BUNDLE_ID"
+  xcrun devicectl device uninstall app --device "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+  xcrun devicectl device install app --device "$UDID" "$APP_PATH" >/dev/null
+}
+
+for run in $(seq 1 "$RUNS"); do
+  for scenario in ${SCENARIOS:-$(default_scenarios)}; do
+    for pipeline in ${PIPELINES:-stock optimized}; do
+      echo "\n== matrix unity-$pipeline / $scenario / run $run / $CACHE_STATE"
+      reinstall_fresh
+      if [ "$CACHE_STATE" = warm ]; then
+        launch_run "$pipeline" "$scenario" -1 seed
+      fi
+      launch_run "$pipeline" "$scenario" "$run" measured
+      cooldown="${COOLDOWN_SEC:-3}"
+      [ "$cooldown" = 0 ] || { echo "== cooldown ${cooldown}s"; sleep "$cooldown"; }
+    done
+  done
+done
+
+python3 poc/perf-harness/summarize.py "$OUT_DIR"
+echo "✅ Unity perf matrix complete: $OUT_DIR/summary.md"
