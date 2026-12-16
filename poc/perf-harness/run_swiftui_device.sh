@@ -50,6 +50,21 @@ case "$SERVER_URL" in
 esac
 python3 poc/perf-harness/prepare_perf_server.py "$SERVER_URL"
 
+# Never let a stale collector/forwarder impersonate this run endpoint: the
+# health probe would still pass while artifacts were written to the wrong
+# directory. Fail loudly instead of silently mixing matrices.
+python3 - "$PORT" "$PROXY_PORT" <<'PYEOF'
+import socket, sys
+for port in (int(sys.argv[1]), int(sys.argv[2])):
+    probe = socket.socket()
+    probe.settimeout(0.3)
+    try:
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            raise SystemExit(f"port {port} is already in use; kill the stale perf collector/forwarder first")
+    finally:
+        probe.close()
+PYEOF
+
 COLLECTOR_LOG="$OUT_DIR/collector.log"
 FORWARDER_LOG="$OUT_DIR/tcp-forward.log"
 python3 poc/perf-harness/collector_server.py --out "$OUT_DIR" --port "$PORT" >"$COLLECTOR_LOG" 2>&1 &
@@ -57,10 +72,13 @@ COLLECTOR_PID=$!
 python3 poc/perf-harness/tcp_forward.py --listen-port "$PROXY_PORT" --target-url "$SERVER_URL" >"$FORWARDER_LOG" 2>&1 &
 FORWARDER_PID=$!
 cleanup() {
+  terminate_last_app
   kill "$COLLECTOR_PID" "$FORWARDER_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
 sleep 0.5
+kill -0 "$COLLECTOR_PID" 2>/dev/null || { echo "collector failed to start; see $COLLECTOR_LOG" >&2; cat "$COLLECTOR_LOG" >&2; exit 1; }
+kill -0 "$FORWARDER_PID" 2>/dev/null || { echo "tcp forwarder failed to start; see $FORWARDER_LOG" >&2; cat "$FORWARDER_LOG" >&2; exit 1; }
 python3 - "$LAN_IP" "$PORT" "$DEVICE_SERVER_URL" <<'PY'
 import sys, urllib.request
 lan, port, server = sys.argv[1:]
@@ -110,14 +128,51 @@ reader_path_for() {
   esac
 }
 
+launch_pid_from_json() {
+  python3 - "$1" <<'PYEOF'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(0)
+found = []
+def walk(x):
+    if isinstance(x, dict):
+        for k, v in x.items():
+            lk = str(k).lower()
+            if lk in {"pid", "processid", "processidentifier"}:
+                if isinstance(v, int) or (isinstance(v, str) and v.isdigit()):
+                    found.append(int(v))
+            else:
+                walk(v)
+    elif isinstance(x, list):
+        for v in x:
+            walk(v)
+walk(data)
+print(found[-1] if found else "")
+PYEOF
+}
+
+LAST_PID=""
+LAST_LAUNCH_JSON=""
+
+terminate_last_app() {
+  if [ -n "$LAST_PID" ]; then
+    xcrun devicectl device process terminate --device "$UDID" --pid "$LAST_PID" --kill >/dev/null 2>&1 || true
+    LAST_PID=""
+  fi
+}
+
 launch_run() {
   local pipeline="$1" scenario="$2" run="$3" measured="$4"
   local duration
   duration="$(duration_for "$scenario")"
   echo "== launch swiftui-$pipeline scenario=$scenario run=$run measured=$measured"
+  LAST_LAUNCH_JSON="$OUT_DIR/launch-$pipeline-$scenario-$run.json"
   xcrun devicectl device process launch \
     --device "$UDID" \
     --terminate-existing \
+    --json-output "$LAST_LAUNCH_JSON" \
     "$BUNDLE_ID" -- \
     -perfHarness \
     -perfPipeline "$pipeline" \
@@ -129,8 +184,9 @@ launch_run() {
     -perfReaderPath "$(reader_path_for "$scenario")" \
     -testToken "$PERF_TEST_TOKEN" \
     -serverURL "$DEVICE_SERVER_URL" >/dev/null
-  # Finish + upload + tailscale jitter. The next launch also uses
-  # --terminate-existing, so no PID bookkeeping is needed here.
+  LAST_PID="$(launch_pid_from_json "$LAST_LAUNCH_JSON")"
+  # Finish + upload + network jitter. The next launch terminates the prior
+  # process explicitly; the final one is cleaned up before summarization.
   sleep $((duration + 7))
 }
 
@@ -159,5 +215,6 @@ for run in $(seq 1 "$RUNS"); do
   done
 done
 
+terminate_last_app
 python3 poc/perf-harness/summarize.py "$OUT_DIR"
 echo "✅ SwiftUI perf matrix complete: $OUT_DIR/summary.md"
