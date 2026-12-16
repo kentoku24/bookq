@@ -93,11 +93,6 @@ final class ZoomableImageContainerView: UIView, UIScrollViewDelegate {
         updateZoomState()
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        updateZoomState()
-    }
-
     func beginLoading() {
         retryButton.isHidden = true
         if imageView.image == nil {
@@ -156,11 +151,21 @@ final class ZoomableImageContainerView: UIView, UIScrollViewDelegate {
     }
 
     private func updateZoomState() {
-        let dx = max(0, (scrollView.bounds.width - scrollView.contentSize.width) / 2)
-        let dy = max(0, (scrollView.bounds.height - scrollView.contentSize.height) / 2)
-        let inset = UIEdgeInsets(top: dy, left: dx, bottom: dy, right: dx)
-        if scrollView.contentInset != inset {
-            scrollView.contentInset = inset
+        // A rotation lays out fresh containers with an empty AutoLayout
+        // contentSize before the page frame settles. Centering against that
+        // transient zero size would set a half-frame contentInset/contentOffset
+        // (and shift the page into the bottom-right quadrant). Only center
+        // once both bounds and content have real geometry.
+        let bounds = scrollView.bounds.size
+        let content = scrollView.contentSize
+        if bounds.width > 0, bounds.height > 0,
+           content.width > 0, content.height > 0 {
+            let dx = max(0, (bounds.width - content.width) / 2)
+            let dy = max(0, (bounds.height - content.height) / 2)
+            let inset = UIEdgeInsets(top: dy, left: dx, bottom: dy, right: dx)
+            if scrollView.contentInset != inset {
+                scrollView.contentInset = inset
+            }
         }
         let nowZoomed = scrollView.zoomScale > 1.05
         if nowZoomed != zoomed {
