@@ -121,6 +121,7 @@ SwiftUI runtime が共存し、runtime unload/memory lifecycle の制約もあ�
   `NSAllowsArbitraryLoads` ではなく local-networking限定の ATS例外だけを入れ、collector /
   forwarder processは matrix終了時に停止する。artifact collectorは runごとの unguessable
   upload-token pathを要求し、8MiB上限・socket timeout付きの sequential serverとして動かす。
+  tokenは runner/collector log、devicectl launch JSON、保存artifactへ平文で残さず、`<run-token>` にredactする。
   これは認証済みLANを作るためではなく、同一LAN上の無関係な送信が artifact filename待機へ
   混入するのを防ぐ measurement-integrity 対策である。SwiftUI perf buildは通常の開発版とは
   別の `dev.bookq.reader.perf` / `BookqPerf.app` とする。fresh-installで cacheを隔離しても
@@ -319,7 +320,9 @@ idle -> dragging -> settling -> idle
 - spread index は rebuild 後は無効な識別子なので、prefetch/cancelは page identity
   (`folder` + `name`) に紐付ける
 - orientation/spread rebuild 時は既存 SwiftUI と同じく snapし、stale indexに紐付く
-  visual-position workをcancelする
+  visual-position workをcancelする。pooled slotは通常のページ送りでは stable identityを
+  維持するが、mode rebuildで同じ spread番号のページ構成が変わる時だけ一旦 deactivateし、
+  新しいページ構成へ必ず再bindする
 - tap は edge 30% / center 40%。default は左 tap forward
 - drag 方向は右 drag forward（RTL）、release commit は既存 `PageTurnMath` を参考にする
 - settled 時は high tier、motion 中は fast tier。ただし `optimized` では両者同一 URLを
