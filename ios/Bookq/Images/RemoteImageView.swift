@@ -11,13 +11,20 @@ struct RemoteImageView: View {
     /// re-runs the load. Grid covers stay badge-only — they sit inside
     /// Buttons, where a nested control can't live.
     var retryable: Bool
+    /// Multiplies the decode box. A zoom container that magnifies this
+    /// view by transform keeps its layout size at 1×, so without this the
+    /// page would stay a screen-size bitmap stretched under the zoom. The
+    /// paired reader passes `DecodeMath.zoomResolutionFactor` here.
+    var resolutionScale: CGFloat
     var onImageLoaded: ((UIImage) -> Void)?
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
+         resolutionScale: CGFloat = 1,
          onImageLoaded: ((UIImage) -> Void)? = nil) {
         self.url = url
         self.contentMode = contentMode
         self.retryable = retryable
+        self.resolutionScale = resolutionScale
         self.onImageLoaded = onImageLoaded
     }
 
@@ -121,15 +128,30 @@ struct RemoteImageView: View {
 
     /// Decode box in pixels for the measured size; nil until laid out.
     private func imageRequest(for url: URL) -> ImageRequest? {
-        guard size.width >= 1, size.height >= 1,
-              size.width.isFinite, size.height.isFinite else { return nil }
-        let scale = max(displayScale, 1)
-        var box = CGSize(width: size.width * scale, height: size.height * scale)
+        Self.imageRequest(
+            for: url, layoutSize: size, displayScale: displayScale,
+            contentMode: contentMode, resolutionScale: resolutionScale,
+            aspectRatio: contentMode == .fill
+                ? ImagePipeline.shared.aspectRatio(for: url) : nil)
+    }
+
+    /// The request for a view laid out at `layoutSize` points: the box is
+    /// layout × display scale × `resolutionScale` (never below 1×), widened
+    /// to cover the frame for aspect-fill, then quantized. nil until the
+    /// view has a usable size.
+    static func imageRequest(for url: URL, layoutSize: CGSize, displayScale: CGFloat,
+                             contentMode: ContentMode, resolutionScale: CGFloat,
+                             aspectRatio: CGFloat?) -> ImageRequest? {
+        guard layoutSize.width >= 1, layoutSize.height >= 1,
+              layoutSize.width.isFinite, layoutSize.height.isFinite else { return nil }
+        let zoom = resolutionScale.isFinite ? max(resolutionScale, 1) : 1
+        let scale = max(displayScale, 1) * zoom
+        var box = CGSize(width: layoutSize.width * scale, height: layoutSize.height * scale)
         if contentMode == .fill {
-            box = Self.fillBox(box, aspectRatio: ImagePipeline.shared.aspectRatio(for: url))
+            box = fillBox(box, aspectRatio: aspectRatio)
         }
-        return ImageRequest(url: url, target: .fit(width: Self.quantize(box.width),
-                                                   height: Self.quantize(box.height)))
+        return ImageRequest(url: url, target: .fit(width: quantize(box.width),
+                                                   height: quantize(box.height)))
     }
 
     /// Aspect-fill crops, so the decode must cover the box on both axes —

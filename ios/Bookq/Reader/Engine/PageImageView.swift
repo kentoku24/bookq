@@ -1,3 +1,4 @@
+import BookqCore
 import UIKit
 
 /// One page of a spread: the bitmap, a quiet frame while it loads, and a
@@ -16,7 +17,7 @@ final class PageImageView: UIView {
     nonisolated static let spinnerDelay: Duration = .milliseconds(300)
     nonisolated static let fadeDuration: TimeInterval = 0.15
     /// Zoomed re-decodes are capped at this multiple of the normal box.
-    nonisolated static let maxResolutionFactor: CGFloat = 3
+    nonisolated static let maxResolutionFactor = DecodeMath.maxZoomResolutionFactor
 
     /// Real aspect ratio (w/h) of the page once a bitmap is known.
     var onAspectRatio: ((CGFloat) -> Void)?

@@ -573,7 +573,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomScrollView.zoom(to: rect, animated: animate)
         if !animate {
             syncZoomState()
-            setResolutionFactor(min(scale, PageImageView.maxResolutionFactor))
+            setResolutionFactor(DecodeMath.zoomResolutionFactor(forZoomScale: scale))
         }
     }
 
@@ -964,7 +964,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
                                  atScale scale: CGFloat) {
         guard scrollView === zoomScrollView else { return }
         syncZoomState()
-        setResolutionFactor(scale >= 1.5 ? min(scale, PageImageView.maxResolutionFactor) : 1)
+        setResolutionFactor(DecodeMath.zoomResolutionFactor(forZoomScale: scale))
     }
 }
 

@@ -306,7 +306,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   PairedReaderView が `MainTabView` の同じ cover に全画面表示（solo リーダー
   表示中は閉じた後）、手動 dismiss は workEpoch 毎に `AppModel` が記憶し
   「同期中」バナーから再入室。ペアリーダーは従来の `ZoomableScrollView` を使い、
-  新エンジンへの統合は後続。
+  新エンジンへの統合は後続。`ZoomableScrollView` は transform で拡大するため、
+  拡大が止まった倍率を `onZoomSettled` で受け取り、ソロリーダーと同じ規則
+  （`DecodeMath.zoomResolutionFactor`: 1.5 倍以上で box × min(倍率, 3)）で
+  `RemoteImageView(resolutionScale:)` に再デコードさせる。拡大状態はページごとに
+  持ち、そのページの拡大コンテナが消えたら捨てる（`PairedPageZoom`）。
 
 ## 外部ディスプレイ投影（USB-C → モニタ）
 

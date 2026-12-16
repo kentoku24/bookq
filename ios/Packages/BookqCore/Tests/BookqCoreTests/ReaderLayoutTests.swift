@@ -252,6 +252,27 @@ final class ReaderLayoutTests: XCTestCase {
                        1)
     }
 
+    func testZoomResolutionFactorStaysAtOneBelowThreshold() {
+        for scale: CGFloat in [0.5, 1, 1.2, 1.49] {
+            XCTAssertEqual(DecodeMath.zoomResolutionFactor(forZoomScale: scale), 1,
+                           "scale \(scale)")
+        }
+    }
+
+    func testZoomResolutionFactorFollowsZoomUpToCap() {
+        XCTAssertEqual(DecodeMath.zoomResolutionFactor(forZoomScale: 1.5), 1.5)
+        XCTAssertEqual(DecodeMath.zoomResolutionFactor(forZoomScale: 2.5), 2.5)
+        XCTAssertEqual(DecodeMath.zoomResolutionFactor(forZoomScale: 3), 3)
+        // Both readers allow zooming past the cap (solo 4×, paired 5×).
+        XCTAssertEqual(DecodeMath.zoomResolutionFactor(forZoomScale: 5),
+                       DecodeMath.maxZoomResolutionFactor)
+    }
+
+    func testZoomResolutionFactorRejectsNonFiniteScale() {
+        XCTAssertEqual(DecodeMath.zoomResolutionFactor(forZoomScale: .nan), 1)
+        XCTAssertEqual(DecodeMath.zoomResolutionFactor(forZoomScale: .infinity), 1)
+    }
+
     // MARK: - PrefetchPlan
 
     func testPrefetchOrderSingleMode() {

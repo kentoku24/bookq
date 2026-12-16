@@ -11,6 +11,10 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
     /// Fired on pinch-gesture state transitions (true = pinch in flight).
     /// Lets the outer pager suspend page drags while a second finger is down.
     var onPinchState: ((Bool) -> Void)? = nil
+    /// Fired when a zoom gesture or animation comes to rest, with the
+    /// scale it settled at. The content is magnified by transform, so a
+    /// view that wants more pixels when zoomed has to ask for them here.
+    var onZoomSettled: ((CGFloat) -> Void)? = nil
     @ViewBuilder var content: () -> Content
 
     func makeUIView(context: Context) -> UIScrollView {
@@ -57,6 +61,7 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
         context.coordinator.onZoomChange = onZoomChange
         context.coordinator.onPinchOut = onPinchOut
         context.coordinator.onPinchState = onPinchState
+        context.coordinator.onZoomSettled = onZoomSettled
     }
 
     func makeCoordinator() -> Coordinator {
@@ -69,6 +74,7 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
         var onZoomChange: ((Bool) -> Void)?
         var onPinchOut: (() -> Void)?
         var onPinchState: ((Bool) -> Void)?
+        var onZoomSettled: ((CGFloat) -> Void)?
         private var zoomed = false
         private var pinchActive = false
 
@@ -93,6 +99,11 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             updateZoomState()
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?,
+                                     atScale scale: CGFloat) {
+            onZoomSettled?(scale)
         }
 
         func updateZoomState() {

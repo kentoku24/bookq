@@ -147,6 +147,19 @@ public enum DecodeMath {
         // Int conversion so it degrades instead of trapping.
         return Int(min(longest, CGFloat(Int32.max)))
     }
+
+    /// Largest multiple of the display-size decode box used while zoomed.
+    /// Past 3× the extra pixels cost far more memory than the eye gains.
+    public static let maxZoomResolutionFactor: CGFloat = 3
+
+    /// Decode-box multiplier for a page held at `zoomScale`: a page settled
+    /// at 1.5× or more is decoded again at box × min(zoom, 3) so detail
+    /// holds up; below that the display-size decode is sharp enough. Both
+    /// readers (solo engine and paired view) use this one rule.
+    public static func zoomResolutionFactor(forZoomScale zoomScale: CGFloat) -> CGFloat {
+        guard zoomScale.isFinite, zoomScale >= 1.5 else { return 1 }
+        return min(zoomScale, maxZoomResolutionFactor)
+    }
 }
 
 /// Which pages to warm around the spread being read.

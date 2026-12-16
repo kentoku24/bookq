@@ -11,7 +11,9 @@ struct PairedReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showChrome = true
-    @State private var zoomed = false
+    /// Zoom of the page on screen, tagged with that page so a new page
+    /// never inherits it.
+    @State private var zoom = PairedPageZoom()
 
     var body: some View {
         GeometryReader { geo in
@@ -67,15 +69,25 @@ struct PairedReaderView: View {
     /// One side of the committed spread. `ref == nil` renders the blank
     /// partner side — web shows an empty half, never back-fills.
     private func page(_ p: PairProjection, in size: CGSize) -> some View {
-        ZStack {
-            if let ref = p.ref {
+        let key = p.ref.map(Self.pageKey)
+        return ZStack {
+            if let ref = p.ref, let key {
                 let url = model.api?.pageURL(folder: ref.folder, name: ref.name,
                                              original: model.config.originalImages)
-                ZoomableScrollView(onZoomChange: { z in zoomed = z }) {
-                    RemoteImageView(url: url, contentMode: .fit, retryable: true)
+                ZoomableScrollView(
+                    onZoomChange: { z in zoom.zoomChanged(z, on: key) },
+                    onZoomSettled: { scale in zoom.settled(at: scale, on: key) }) {
+                    RemoteImageView(url: url, contentMode: .fit, retryable: true,
+                                    resolutionScale: zoom.resolutionScale(for: key))
                         .background(Color.black)
                 }
-                .id("\(ref.folder)|\(ref.name)")   // fresh zoom state per page
+                .id(key)   // fresh zoom state per page
+                // A container torn down while zoomed never reports its way
+                // back to 1×, so its page's state is dropped here — else the
+                // same page coming back (A→B→A, swap sides twice, a phase
+                // change) would open at 1× with swipes blocked and a
+                // zoomed-size decode.
+                .onDisappear { zoom.containerRemoved(on: key) }
             } else {
                 Color(white: 0.12)
                     .overlay { Text("空白").foregroundStyle(.secondary) }
@@ -91,13 +103,18 @@ struct PairedReaderView: View {
         // iOS divergence (solo reader parity): keys/swipes cross chapters
         // too — every page-turn op may cross, jumps never do.
         .gesture(DragGesture(minimumDistance: 40).onEnded { ev in
-            guard !zoomed else { return }
+            guard !zoom.isZoomed(on: key) else { return }
             if ev.translation.width > 0 { turn(-1) }
             else { turn(1) }
         })
         .focusable().focusEffectDisabled()
         .onKeyPress(.rightArrow) { turn(1); return .handled }
         .onKeyPress(.leftArrow) { turn(-1); return .handled }
+    }
+
+    /// Identity of one page side — keys the zoom container and its state.
+    private static func pageKey(_ ref: PairPageRef) -> String {
+        "\(ref.folder)|\(ref.name)"
     }
 
     private func turn(_ delta: Int, cross: Bool = true) {
@@ -216,5 +233,51 @@ struct PairedReaderView: View {
         .padding(.horizontal, 20)
         .padding(.bottom, 30)
         .tint(.white)
+    }
+}
+
+/// Zoom of the paired reader's page, tied to the page it was made on.
+/// The zoom container is recreated per page (`.id`) and a fresh 1× one
+/// never reports a change, so state that was not tagged would outlive its
+/// page: swipes would stay blocked after an edge tap turned a zoomed page,
+/// and the next page would be decoded at the zoomed size. The tag covers
+/// the new page's first frame; `containerRemoved` clears the old page so
+/// it does not come back zoomed.
+struct PairedPageZoom {
+    /// Page key while that page is zoomed past 1×.
+    private(set) var zoomedPage: String?
+    /// Page key and decode-box multiplier from its last settled zoom.
+    private(set) var resolution: (page: String, factor: CGFloat)?
+
+    func isZoomed(on page: String?) -> Bool {
+        page != nil && zoomedPage == page
+    }
+
+    func resolutionScale(for page: String) -> CGFloat {
+        resolution?.page == page ? resolution?.factor ?? 1 : 1
+    }
+
+    /// The container crossed 1× (zoom in) or came back to it.
+    mutating func zoomChanged(_ zoomed: Bool, on page: String) {
+        if zoomed {
+            zoomedPage = page
+        } else {
+            // A late report from a page already replaced must not unzoom
+            // the one on screen.
+            if zoomedPage == page { zoomedPage = nil }
+            if resolution?.page == page { resolution = nil }
+        }
+    }
+
+    /// The page's zoom container left the screen (page turned, side
+    /// swapped, phase changed). It comes back at 1×, so forget its zoom.
+    mutating func containerRemoved(on page: String) {
+        zoomChanged(false, on: page)
+    }
+
+    /// A pinch or zoom animation came to rest at `scale`.
+    mutating func settled(at scale: CGFloat, on page: String) {
+        let factor = DecodeMath.zoomResolutionFactor(forZoomScale: scale)
+        resolution = factor > 1 ? (page, factor) : nil
     }
 }
