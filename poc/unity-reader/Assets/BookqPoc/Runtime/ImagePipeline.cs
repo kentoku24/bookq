@@ -38,9 +38,11 @@ public sealed class ImagePipeline {
     private readonly Dictionary<string, SharedRequest> inflight = new();
     private readonly List<SharedRequest> queued = new();
     private readonly object gate = new();
+    private readonly object diskWriteGate = new();
     private readonly string diskRoot;
     private readonly string diskKey;
     private int active;
+    private int pendingDiskWrites;
     private long useClock;
     private long memoryBytes;
 
@@ -49,11 +51,39 @@ public sealed class ImagePipeline {
         this.perf = perf;
         this.bearerToken = bearerToken ?? "";
         diskRoot = Path.Combine(Application.persistentDataPath, "imgcache");
+        if (config.DiskCacheEnabled) {
+            perf.SetCounter("diskEntriesAtStart", CountPersistedDiskEntries());
+        }
         diskKey = LoadOrCreateDiskKey();
+    }
+
+    private int CountPersistedDiskEntries() {
+        try {
+            return Directory.Exists(diskRoot) ? new DirectoryInfo(diskRoot).GetFiles("*.bin").Length : 0;
+        } catch {
+            return 0;
+        }
     }
 
     public long ResidentBytes {
         get { lock (gate) return memoryBytes; }
+    }
+
+    // Queued plus active image requests. Browse uses this only as a startup
+    // quiescence gate so pre-input cover traffic cannot leak across the
+    // measured-input counter baseline merely because its completion raced it.
+    public int PendingRequests {
+        // Include detached active generations whose final waiter cancelled.
+        // Zero/nonzero is what the quiescence gates need; max avoids
+        // double-counting normal active requests that remain in inflight.
+        get { lock (gate) return Math.Max(inflight.Count, active + queued.Count); }
+    }
+
+    // Detached write-behind commits. They are outside display latency, but a
+    // measured counter baseline may not be taken while startup/priming writes
+    // are still causally open.
+    public int PendingDiskWrites {
+        get { lock (gate) return pendingDiskWrites; }
     }
 
     public Texture2D TryGetMemory(string url) {
@@ -89,7 +119,7 @@ public sealed class ImagePipeline {
     }
 
     public async Task<Texture2D> LoadAsync(string url, int priority, CancellationToken cancellationToken) {
-        if (string.IsNullOrEmpty(url)) return null;
+        if (string.IsNullOrEmpty(url) || cancellationToken.IsCancellationRequested) return null;
         var hit = TryGetMemory(url);
         if (hit != null) return hit;
 
@@ -114,6 +144,13 @@ public sealed class ImagePipeline {
                 req.waiters = Math.Max(0, req.waiters - 1);
                 if (req.waiters == 0 && !req.completion.Task.IsCompleted) {
                     req.abortRequested = true;
+                    // A zero-waiter generation is dead even when it has started
+                    // but not yet reached the UnityWebRequest assignment (for
+                    // example while probing/decoding the disk tier). Detach it
+                    // immediately so a visible re-entry cannot join a generation
+                    // whose abort flag suppresses the network fallback; the old
+                    // generation may finish only as an explicitly counted orphan.
+                    inflight.Remove(req.url);
                     if (req.webRequest != null) {
                         toAbort = req;
                     } else if (!req.started) {
@@ -121,7 +158,6 @@ public sealed class ImagePipeline {
                         // remove them before a slot opens so scrolling away cannot
                         // create orphaned network/decode work with zero waiters.
                         queued.Remove(req);
-                        inflight.Remove(req.url);
                         req.completion.TrySetCanceled();
                         perf.Count("cancelledRequests");
                     }
@@ -129,7 +165,6 @@ public sealed class ImagePipeline {
             }
             if (toAbort != null) {
                 try {
-                    if (toAbort.webRequest.downloadedBytes > 0) perf.Count("orphanedDecodes");
                     toAbort.webRequest.Abort();
                 } catch { }
             }
@@ -157,7 +192,8 @@ public sealed class ImagePipeline {
     }
 
     private void PumpLocked() {
-        while (active < config.concurrency) {
+        var concurrencyLimit = config.concurrency > 0 ? config.concurrency : int.MaxValue;
+        while (active < concurrencyLimit) {
             SharedRequest next = null;
             foreach (var req in queued) {
                 if (!req.started && (next == null || req.priority > next.priority)) next = req;
@@ -173,7 +209,9 @@ public sealed class ImagePipeline {
     private void FinishRequest(SharedRequest req) {
         lock (gate) {
             active = Math.Max(0, active - 1);
-            inflight.Remove(req.url);
+            if (inflight.TryGetValue(req.url, out var current) && ReferenceEquals(current, req)) {
+                inflight.Remove(req.url);
+            }
             PumpLocked();
         }
     }
@@ -190,7 +228,12 @@ public sealed class ImagePipeline {
                 // network fetch merely because its cache-file decode was aborted.
                 texture = await LoadNetwork(req);
             }
-            if (texture != null) AddMemory(req.url, texture);
+            if (texture != null) {
+                AddMemory(req.url, texture);
+                bool orphaned;
+                lock (gate) orphaned = req.waiters == 0;
+                if (orphaned) perf.Count("orphanedDecodes");
+            }
         } catch (Exception e) {
             failure = e;
         }
@@ -205,8 +248,7 @@ public sealed class ImagePipeline {
         // which includes a mip chain. Mip generation adds decode/upload cost and
         // ~33% memory that SwiftUI does not pay for these full-screen quads. The
         // pages are never sampled from C#, so leave Readable off as well; that
-        // avoids a second CPU-side texture copy; the cache then estimates cost
-        // from the actual TextureFormat rather than assuming RGBA32.
+        // avoids a second CPU-side texture copy.
         var parameters = new DownloadedTextureParams {
             flags = DownloadedTextureFlags.None,
             mipmapCount = -1,
@@ -226,38 +268,60 @@ public sealed class ImagePipeline {
         while (!op.isDone) await Task.Yield();
         sw.Stop();
 
-        if (uwr.result != UnityWebRequest.Result.Success) {
-            perf.Count(req.abortRequested ? "cancelledRequests" : "networkFailures");
-            return null;
-        }
         var handler = (DownloadHandlerTexture)uwr.downloadHandler;
         // DownloadHandlerTexture.data can be null in modern Unity versions even
         // after a successful texture decode. nativeData is the supported
         // allocation-free view of the compressed response; copy it only when the
-        // disk-cache arm needs persistence.
+        // disk-cache arm needs persistence. Extract the byte count before the
+        // result branch: unsupported original GIF/WebP bytes are still network
+        // workload in the parity arm even though their decode must fail closed.
         var nativeData = handler.nativeData;
-        var compressedLength = nativeData.IsCreated ? nativeData.Length : 0;
-        if (compressedLength > 0) perf.Count("imageNetworkBytes", compressedLength);
+        byte[] compressedBytes = null;
+        var compressedLength = 0;
+        if (nativeData.IsCreated && nativeData.Length > 0) {
+            compressedLength = nativeData.Length;
+            if (config.DiskCacheEnabled) compressedBytes = nativeData.ToArray();
+        } else if (handler.data != null && handler.data.Length > 0) {
+            compressedBytes = handler.data;
+            compressedLength = handler.data.Length;
+        } else if (uwr.downloadedBytes > 0) {
+            // Never silently report a zero-byte network workload on a Unity
+            // version whose texture handler hides the compressed buffer.
+            compressedLength = (int)Math.Min(int.MaxValue, uwr.downloadedBytes);
+        }
+        if (compressedLength > 0
+            && (uwr.result == UnityWebRequest.Result.Success || uwr.result == UnityWebRequest.Result.DataProcessingError)) {
+            perf.Count("imageNetworkBytes", compressedLength);
+        }
+        if (uwr.result != UnityWebRequest.Result.Success) {
+            // DownloadHandlerTexture reports unsupported/corrupt image data as
+            // DataProcessingError. That is a decode boundary, not a transport
+            // failure; conflating it would invalidate the parity arm for the
+            // exact GIF/WebP passthrough behavior the fixture is meant to expose.
+            if (req.abortRequested) perf.Count("cancelledRequests");
+            else if (uwr.result == UnityWebRequest.Result.DataProcessingError) perf.Count("imageDecodeFailures");
+            else perf.Count("networkFailures");
+            return null;
+        }
         var texture = handler.texture;
         if (texture == null) {
             perf.Count("imageDecodeFailures");
             return null;
         }
-        perf.Count("networkImageLoadMsTotal", sw.Elapsed.TotalMilliseconds);
-        if (config.DiskCacheEnabled && compressedLength > 0) {
-            _ = WriteDisk(req.url, nativeData.ToArray());
+        perf.Count("unityNetworkDecodeMsTotal", sw.Elapsed.TotalMilliseconds);
+        if (config.DiskCacheEnabled && compressedBytes != null && compressedBytes.Length > 0) {
+            lock (gate) pendingDiskWrites++;
+            _ = WriteDiskTracked(req.url, compressedBytes);
         }
         return texture;
     }
 
     private static long EstimatedTextureBytes(Texture2D texture) {
-        var pixels = (long)texture.width * texture.height;
-        return texture.format switch {
-            TextureFormat.Alpha8 => pixels,
-            TextureFormat.RGB24 => pixels * 3,
-            TextureFormat.RGB565 => pixels * 2,
-            _ => pixels * 4,
-        };
+        // Cache capacity is a cross-renderer control variable, not a claim
+        // about Unity's opaque backing-store format. Use the same canonical
+        // RGBA texel cost as the SwiftUI arms; phys_footprint remains the
+        // actual memory measurement.
+        return (long)texture.width * texture.height * 4;
     }
 
     private void AddMemory(string url, Texture2D texture) {
@@ -305,7 +369,9 @@ public sealed class ImagePipeline {
     private string LoadOrCreateDiskKey() {
         try {
             Directory.CreateDirectory(diskRoot);
-            var path = Path.Combine(diskRoot, "key.bin");
+            // Keep the keyed-hash material outside the *.bin cache-entry
+            // namespace; PruneDisk must never mistake it for an evictable image.
+            var path = Path.Combine(diskRoot, "cache.key");
             if (File.Exists(path)) return HexString(File.ReadAllBytes(path));
             var bytes = new byte[32];
             using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
@@ -329,19 +395,23 @@ public sealed class ImagePipeline {
 
     private async Task<Texture2D> TryLoadDisk(string url, SharedRequest req) {
         var (bin, urlPath) = DiskPaths(url);
-        try {
-            if (!File.Exists(bin) || !File.Exists(urlPath)) return null;
-            var storedUrl = File.ReadAllText(urlPath);
-            if (storedUrl != url) {
-                perf.Count("diskKeyCollisions");
-                return null;
+        var diskState = await Task.Run(() => {
+            try {
+                if (!File.Exists(bin) || !File.Exists(urlPath)) return (exists: false, storedUrl: (string)null, collision: false);
+                var storedUrl = File.ReadAllText(urlPath);
+                return (exists: true, storedUrl, collision: storedUrl != url);
+            } catch {
+                return (exists: false, storedUrl: (string)null, collision: false);
             }
-            // Count the compressed-byte hit before decode so a corrupt cache
-            // entry is visible as both a hit and a decode/disk failure.
-            perf.Count("imageDiskHits");
-        } catch {
+        });
+        if (!diskState.exists) return null;
+        if (diskState.collision) {
+            perf.Count("diskKeyCollisions");
             return null;
         }
+        // Count the compressed-byte hit before decode so a corrupt cache
+        // entry is visible as both a hit and a decode/disk failure.
+        perf.Count("imageDiskHits");
 
         // Route the cached compressed bytes back through DownloadHandlerTexture
         // by file URL. This preserves the same worker-thread decode path as the
@@ -362,25 +432,76 @@ public sealed class ImagePipeline {
             perf.Count("imageDecodeFailures");
             return null;
         }
-        perf.Count("unityDecodeMsTotal", sw.Elapsed.TotalMilliseconds);
+        perf.Count("unityDiskDecodeMsTotal", sw.Elapsed.TotalMilliseconds);
         // Pruning is LRU, not FIFO: a successful disk hit renews recency.
         try { File.SetLastWriteTimeUtc(bin, DateTime.UtcNow); } catch { }
         return texture;
     }
 
+    // Write-behind persistence must stay off the input→visible critical path,
+    // but seed-process termination still needs a deterministic drain point.
+    // The counter is process-local bookkeeping only; writes themselves remain
+    // detached from the request completion path.
+    private async Task WriteDiskTracked(string url, byte[] data) {
+        try {
+            await WriteDisk(url, data);
+        } finally {
+            lock (gate) pendingDiskWrites = Math.Max(0, pendingDiskWrites - 1);
+        }
+    }
+
+    public async Task DrainDiskWritesAsync(double timeoutSec = 5) {
+        var started = DateTime.UtcNow;
+        var stableMs = 0.0;
+        while (true) {
+            int writes;
+            int requests;
+            lock (gate) {
+                writes = pendingDiskWrites;
+                requests = Math.Max(inflight.Count, active + queued.Count);
+            }
+            // A response landing after a write-only drain can create a new
+            // cache write. For warm seeds, wait until request traffic and its
+            // write-behind tail are simultaneously stable.
+            if (writes == 0 && requests == 0) {
+                stableMs += 10;
+                if (stableMs >= 100) return;
+            } else {
+                stableMs = 0;
+            }
+            if ((DateTime.UtcNow - started).TotalSeconds >= timeoutSec) {
+                perf.Count("diskWriteDrainTimeouts");
+                return;
+            }
+            await Task.Delay(10);
+        }
+    }
+
     private async Task WriteDisk(string url, byte[] data) {
         var sw = Stopwatch.StartNew();
         try {
-            Directory.CreateDirectory(diskRoot);
             var (bin, urlPath) = DiskPaths(url);
-            var tmp = bin + ".tmp";
+            // Concurrent re-fetches of the same URL can happen after an
+            // abort/re-entry. A fixed tmp name would make those write-behind
+            // tasks delete or move each other's partial file.
+            var tmp = bin + "." + Guid.NewGuid().ToString("N") + ".tmp";
             await Task.Run(() => {
-                File.WriteAllBytes(tmp, data);
-                if (File.Exists(bin)) File.Delete(bin);
-                File.Move(tmp, bin);
-                File.WriteAllText(urlPath, url);
+                // write-behind tasks are intentionally concurrent for latency,
+                // but destination replacement for one key must be atomic with
+                // respect to another generation of the same key. Serialize the
+                // short critical section instead of letting Exists/Delete/Move
+                // probes interleave into spurious cache-write failures.
+                lock (diskWriteGate) {
+                    Directory.CreateDirectory(diskRoot);
+                    File.WriteAllBytes(tmp, data);
+                    if (File.Exists(bin)) File.Delete(bin);
+                    File.Move(tmp, bin);
+                    File.WriteAllText(urlPath, url);
+                    // Directory enumeration/eviction is disk IO too. Keep it off
+                    // Unity's main thread just as the SwiftUI optimized store does.
+                    PruneDisk();
+                }
             });
-            PruneDisk();
         } catch (Exception e) {
             perf.Count("diskWriteFailures");
             Debug.LogWarning($"disk cache write failed: {e.Message}");

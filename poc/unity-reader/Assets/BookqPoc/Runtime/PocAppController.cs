@@ -16,10 +16,12 @@ public sealed class PocAppController : MonoBehaviour {
     private ReaderController reader;
     private TreeResponse tree;
     private readonly float[] frameDts = new float[512];
-    private readonly double[] frameTimestamps = new double[512];
+    private readonly double[] frameReceiptTimestamps = new double[512];
+    private readonly double[] frameDisplayTimestamps = new double[512];
     private float finishTimer;
     private bool finishStarted;
     private bool bootMarked;
+    private double engineReadyAt;
 
     private async void Start() {
         config = PocConfig.FromCommandLine();
@@ -30,7 +32,14 @@ public sealed class PocAppController : MonoBehaviour {
         vsync = new VsyncBridge();
         vsync.Start();
         perf.NativeVsyncActive = vsync.UsingNativeVsync;
+        perf.SetCounter("managedLaunchArgCount", config.managedLaunchArgCount);
+        perf.SetCounter("nativeLaunchArgCount", config.nativeLaunchArgCount);
+        perf.SetCounter("launchArgSourceNative", config.launchArgSource == "native" ? 1 : 0);
+        perf.SetCounter("viewportWidthPoints", LogicalUnits.ScreenWidthPoints);
+        perf.SetCounter("viewportHeightPoints", LogicalUnits.ScreenHeightPoints);
+        engineReadyAt = NativeClock.Now();
         perf.Mark("engine-ready");
+        perf.SetCounter("configuredDurationSec", config.perfDurationSec);
         bootMarked = true;
 
         api = new BookqApi(config.serverUrl, config.testToken);
@@ -67,11 +76,13 @@ public sealed class PocAppController : MonoBehaviour {
 
     private void ValidateFixtureTree() {
         var roots = tree?.nodes ?? new List<TreeNode>();
-        var ok = roots.All(n =>
+        var allowed = roots.All(n =>
             n.name.StartsWith("grid_work_", StringComparison.Ordinal)
             || n.name == "format_work"
             || n.name == "archive_work.zip"
-            || n.name.StartsWith("reader_stress", StringComparison.Ordinal));
+            || n.name == "reader_stress");
+        var readerRoot = roots.FirstOrDefault(n => n.name == "reader_stress");
+        var ok = allowed && roots.Count == 123 && CountImages(readerRoot) == 108;
         if (!ok) {
             perf.Mark("fixture-validation-failed");
             throw new InvalidOperationException("server tree is not the synthetic perf fixture");
@@ -79,12 +90,24 @@ public sealed class PocAppController : MonoBehaviour {
         perf.Mark("fixture-validation-ok");
     }
 
+    private static int CountImages(TreeNode node) {
+        if (node == null) return 0;
+        var count = node.IsImage ? 1 : 0;
+        foreach (var child in node.children ?? new List<TreeNode>()) count += CountImages(child);
+        return count;
+    }
+
     private void BuildControllers() {
-        var browseGo = new GameObject("BrowseGrid");
-        browseGo.transform.SetParent(transform, false);
-        browse = browseGo.AddComponent<BrowseGridController>();
-        var entries = RootEntries(tree.nodes);
-        browse.Init(entries, api, pipeline, perf, config, path => _ = OpenReader(path));
+        var readerDriven = config.autoOpenReader
+            || config.scenario.StartsWith("reader", StringComparison.Ordinal)
+            || config.scenario == "memory-soak";
+        if (!readerDriven) {
+            var browseGo = new GameObject("BrowseGrid");
+            browseGo.transform.SetParent(transform, false);
+            browse = browseGo.AddComponent<BrowseGridController>();
+            var entries = RootEntries(tree.nodes);
+            browse.Init(entries, api, pipeline, perf, config, path => _ = OpenReader(path));
+        }
 
         var readerGo = new GameObject("Reader");
         readerGo.transform.SetParent(transform, false);
@@ -130,22 +153,37 @@ public sealed class PocAppController : MonoBehaviour {
 
     private void Update() {
         if (vsync != null) {
-            var n = vsync.Read(frameDts, frameTimestamps);
-            for (var i = 0; i < n; i++) perf?.Frame(frameDts[i], frameTimestamps[i]);
+            var n = vsync.Read(frameDts, frameReceiptTimestamps, frameDisplayTimestamps);
+            for (var i = 0; i < n; i++) perf?.Frame(frameDts[i], frameReceiptTimestamps[i], frameDisplayTimestamps[i]);
         }
         if (!bootMarked || perf == null) return;
         // Do not serialize periodic snapshots during the measured window.
         // JSON serialization and file IO run on Unity's main thread here and
         // would contaminate the very frame pacing being measured; the final
         // write happens after the configured input window.
-        finishTimer += Time.unscaledDeltaTime;
+        // The measurement deadline is wall-clock time, not accumulated frame
+        // delta. Unity may coalesce, clamp, or batch update/render callbacks
+        // differently under load; using frame deltas here would silently move
+        // the artifact-final boundary and change how much post-input tail was
+        // captured. NativeClock shares the event/frame clock epoch on-device
+        // and the realtime-since-startup epoch in the editor fallback.
+        finishTimer = (float)(NativeClock.Now() - engineReadyAt);
         if (!finishStarted && finishTimer >= config.perfDurationSec) {
             finishStarted = true;
+            perf.SetCounter("elapsedSinceEngineReadySec", finishTimer);
+            // Freeze measurement before draining write-behind persistence. The
+            // drain is a cache-state correctness step, not additional measured
+            // input/rendering time.
+            perf.Freeze();
             _ = FinishPerf();
         }
     }
 
     private async Task FinishPerf() {
+        // The duration boundary has already been recorded. A short drain here
+        // makes warm-seed disk occupancy deterministic without moving cache
+        // persistence into the measured input/rendering critical path.
+        if (pipeline != null) await pipeline.DrainDiskWritesAsync();
         var path = await perf.FinishAndWriteAsync();
         if (!string.IsNullOrEmpty(path)) Debug.Log($"perf written: {path}");
     }

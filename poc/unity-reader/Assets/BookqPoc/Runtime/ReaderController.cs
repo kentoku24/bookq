@@ -11,10 +11,10 @@ public sealed class ReaderController : MonoBehaviour {
         public GameObject go;
         public MeshRenderer renderer;
         public string url;
-        public string boundUrl;
+        public readonly HashSet<string> pinnedUrls = new();
         public int generation;
         public CancellationTokenSource cts;
-        public float aspect = 2f / 3f;
+        public float aspect = DefaultAspect;
         public int pageIndex = -1;
     }
 
@@ -27,8 +27,10 @@ public sealed class ReaderController : MonoBehaviour {
 
     private const float WorldHeight = 10f;
     private const int PoolRadius = 3;
-    private static readonly float DefaultAspect = 2f / 3f;
+    private static readonly float DefaultAspect = 0.7f;
 
+    private float fallbackAspect = DefaultAspect;
+    private readonly Dictionary<int, float> pageAspects = new();
     private ReaderWork work;
     private BookqApi api;
     private ImagePipeline pipeline;
@@ -47,7 +49,12 @@ public sealed class ReaderController : MonoBehaviour {
     private float dragBase;
     private float dragTransBase;
     private bool dragLocked;
-    private CancellationTokenSource prefetchCts;
+    private readonly Dictionary<string, CancellationTokenSource> prefetchTokens = new();
+    // Failed prefetches stay failed for the run (the PoC has no implicit retry
+    // storms), but successful completions must not mean "resident forever":
+    // once the token is removed a later corridor pass re-checks memory and can
+    // repair an eviction.
+    private readonly HashSet<string> prefetchFailed = new();
     private float autoTimer;
     private int autoTurns;
     private int autoPhase = 2;
@@ -55,7 +62,10 @@ public sealed class ReaderController : MonoBehaviour {
     private bool swipeActive;
     private float swipeStart;
     private float swipeTarget;
-    private float swipeElapsed;
+    private double swipeBeganAt;
+    private double swipeCommitAt;
+    private double nextTapAt;
+    private double nextSwipeBeginAt;
     private ReaderPageMode activeMode;
 
     private float Aspect => Mathf.Max(0.1f, (float)Screen.width / Mathf.Max(1, Screen.height));
@@ -87,7 +97,9 @@ public sealed class ReaderController : MonoBehaviour {
                 go.name = $"page-{p}";
                 go.transform.SetParent(root.transform, false);
                 var renderer = go.GetComponent<MeshRenderer>();
-                renderer.sharedMaterial = new Material(Shader.Find("Unlit/Texture"));
+                var shader = Shader.Find("Unlit/Texture");
+                if (shader == null) throw new InvalidOperationException("Unlit/Texture shader stripped from player build");
+                renderer.sharedMaterial = new Material(shader);
                 renderer.sharedMaterial.mainTexture = placeholder;
                 sv.pages[p] = new PageView { go = go, renderer = renderer };
             }
@@ -212,18 +224,18 @@ public sealed class ReaderController : MonoBehaviour {
         else if (frac > 0.70f) Turn(-1, "tap-backward");
     }
 
-    private void Turn(int dir, string inputName) {
+    private void Turn(int dir, string inputName, double? inputTimestamp = null) {
         var s = work.SpreadOf(currentIdx);
         var target = Mathf.Clamp(s + dir, 0, work.spreads.Count - 1);
         if (target == s) return;
-        perf.Input(inputName, currentIdx);
+        perf.Input(inputName, currentIdx, work.spreads[target][0], inputTimestamp);
         SnapToSpread(target, inputName: null);
     }
 
     private void SnapToSpread(int target, string inputName, bool instant = false) {
         if (work.spreads.Count == 0) return;
         target = Mathf.Clamp(target, 0, work.spreads.Count - 1);
-        if (!string.IsNullOrEmpty(inputName)) perf.Input(inputName, currentIdx);
+        if (!string.IsNullOrEmpty(inputName)) perf.Input(inputName, currentIdx, work.spreads[target][0]);
         posTarget = target;
         posAnimating = !instant;
         if (instant) pos = target;
@@ -297,6 +309,7 @@ public sealed class ReaderController : MonoBehaviour {
                 SilentTurn(-1);
             }
             if (autoTurns >= 20) {
+                perf.Mark("reader-hot-priming-complete");
                 autoPhase = 1;
                 autoTimer = 0;
                 autoTurns = 0;
@@ -305,6 +318,13 @@ public sealed class ReaderController : MonoBehaviour {
         }
         if (autoPhase == 1) {
             if (posAnimating) return;
+            if (pipeline.PendingRequests != 0 || pipeline.PendingDiskWrites != 0) {
+                // Do not let tail traffic from the silent hot-priming pass
+                // cross the measured counter baseline. Restart the idle lead-in
+                // only once the corridor is quiescent.
+                autoTimer = 0;
+                return;
+            }
             autoTimer += Time.deltaTime;
             if (autoTimer < 1f) return;
             autoPhase = 2;
@@ -315,13 +335,19 @@ public sealed class ReaderController : MonoBehaviour {
             if (!autoInputMarked) {
                 perf.Input("programmatic-tap-burst");
                 autoInputMarked = true;
+                nextTapAt = NativeClock.Now() + 0.337;
             }
-            autoTimer += Time.deltaTime;
             var maxTurns = config.scenario == "memory-soak" ? 100 : 20;
-            if (autoTimer >= 0.35f && autoTurns < maxTurns) {
-                autoTimer = 0;
+            // 337ms (and the 293/517ms swipe timings below) deliberately do
+            // not divide the 8.33/16.67ms frame grid. The input event is
+            // timestamped at that scheduled user-input time even when Unity
+            // only processes it in a later Update; engine backlog is latency,
+            // not something the harness may hide by postdating the input.
+            if (autoTurns < maxTurns && NativeClock.Now() >= nextTapAt) {
+                var scheduledTapAt = nextTapAt;
+                nextTapAt += 0.337;
                 autoTurns++;
-                Turn(1, "tap-forward");
+                Turn(1, "tap-forward", scheduledTapAt);
             }
             return;
         }
@@ -329,22 +355,22 @@ public sealed class ReaderController : MonoBehaviour {
         if (!autoInputMarked) {
             perf.Input("programmatic-swipe-burst");
             autoInputMarked = true;
+            nextSwipeBeginAt = NativeClock.Now();
         }
         if (swipeActive) {
-            swipeElapsed += Time.deltaTime;
-            var alpha = Mathf.Min(1f, swipeElapsed / 0.28f);
+            var now = NativeClock.Now();
+            var alpha = Mathf.Min(1f, (float)((now - swipeBeganAt) / 0.293));
             pos = Mathf.Lerp(swipeStart, swipeTarget, alpha);
             if (alpha < 1f) return;
             swipeActive = false;
             var target = Mathf.Clamp(Mathf.RoundToInt(swipeTarget), 0, work.spreads.Count - 1);
             pos = target;
-            perf.Input("programmatic-drag-forward-commit", currentIdx);
+            perf.Input("programmatic-drag-forward-commit", currentIdx, work.spreads[target][0], swipeCommitAt);
             SnapToSpread(target, inputName: null);
-            autoTimer = 0;
+            nextSwipeBeginAt = swipeCommitAt + 0.517;
             return;
         }
-        autoTimer += Time.deltaTime;
-        if (autoTimer < 0.5f || autoTurns >= 10 || posAnimating) return;
+        if (NativeClock.Now() < nextSwipeBeginAt || autoTurns >= 10 || posAnimating) return;
         var startSpread = work.SpreadOf(currentIdx);
         var nextSpread = Mathf.Min(startSpread + 1, work.spreads.Count - 1);
         if (nextSpread == startSpread) {
@@ -352,20 +378,31 @@ public sealed class ReaderController : MonoBehaviour {
             return;
         }
         autoTurns++;
-        perf.Input("programmatic-drag-forward-begin", currentIdx);
+        // Keep the virtual finger on the absolute schedule even when Unity
+        // reaches this Update late. Rebasing swipeBeganAt to the processing
+        // time would postdate user input and hide the very frame backlog the
+        // latency/window metrics are supposed to expose.
+        swipeBeganAt = nextSwipeBeginAt;
+        swipeCommitAt = swipeBeganAt + 0.293;
+        perf.Input("programmatic-drag-forward-begin", currentIdx, timestamp: swipeBeganAt);
         swipeActive = true;
         swipeStart = pos;
         swipeTarget = nextSpread;
-        swipeElapsed = 0;
     }
 
     private void AssignSpreads() {
         if (work == null || work.spreads.Count == 0) return;
         var center = Mathf.RoundToInt(pos);
         var slotOffset = 0;
+        var activeRadius = posAnimating ? PoolRadius : 1;
         for (var spread = center - PoolRadius; spread <= center + PoolRadius; spread++, slotOffset++) {
             var sv = pool[slotOffset];
-            if (spread < 0 || spread >= work.spreads.Count) {
+            // Match the SwiftUI pager's continuous distance test. Rounding
+            // the centre first would activate the leading edge up to half a
+            // spread early and change fetch timing independently of renderer
+            // cost.
+            if (spread < 0 || spread >= work.spreads.Count
+                || Mathf.Abs(spread - pos) > activeRadius + 0.0001f) {
                 if (sv.root.activeSelf) DeactivateSpread(sv);
                 continue;
             }
@@ -396,6 +433,7 @@ public sealed class ReaderController : MonoBehaviour {
             if (i < pages.Count) {
                 pv.go.SetActive(true);
                 pv.pageIndex = pages[i];
+                pv.aspect = pageAspects.TryGetValue(pv.pageIndex, out var knownAspect) ? knownAspect : fallbackAspect;
                 LoadPage(pv, work.images[pages[i]], generation, spreadIndex);
             } else {
                 pv.go.SetActive(false);
@@ -416,13 +454,11 @@ public sealed class ReaderController : MonoBehaviour {
     private void UnbindPage(PageView pv) {
         pv.generation++;
         pv.cts?.Cancel();
-        if (!string.IsNullOrEmpty(pv.boundUrl)) {
-            pipeline.Unpin(pv.boundUrl);
-            pv.boundUrl = null;
-        }
+        ReleasePagePins(pv, except: null);
         pv.url = null;
         pv.renderer.sharedMaterial.mainTexture = placeholder;
-        pv.aspect = DefaultAspect;
+        pv.aspect = pv.pageIndex >= 0 && pageAspects.TryGetValue(pv.pageIndex, out var knownAspect)
+            ? knownAspect : fallbackAspect;
     }
 
     private string UrlFor(PageRef page, bool settled) {
@@ -443,20 +479,27 @@ public sealed class ReaderController : MonoBehaviour {
         var generation = pv.generation;
         pv.cts?.Cancel();
         pv.cts = new CancellationTokenSource();
-        // Pin while the fetch is still in flight. Otherwise an over-budget
-        // completion can be evicted inside AddMemory before the visible cell
-        // has its first chance to protect the texture.
-        if (pv.boundUrl != url) {
-            if (!string.IsNullOrEmpty(pv.boundUrl)) pipeline.Unpin(pv.boundUrl);
-            pipeline.Pin(url);
-            pv.boundUrl = url;
-        }
+        // Pin the requested URL before the first suspension, and keep the old
+        // tier pinned until its replacement actually binds. The material may
+        // still be displaying that texture while the full-tier fetch is in
+        // flight; unpinning it here would let LRU eviction destroy the visible
+        // placeholder upgrade source. This mirrors SwiftUI, where the
+        // already-bound UIImage is retained by view state independent of cache
+        // eviction.
+        PinPageUrl(pv, url);
         try {
             var priority = Mathf.Abs(spreadIndex - Mathf.RoundToInt(pos)) == 0 ? 100 : 80;
-            var texture = await pipeline.LoadAsync(url, priority, pv.cts.Token);
+            // Stock/parity models the incumbent loader: view destruction can
+            // prevent binding, but it does not abort the underlying fetch or
+            // decode. Cancellation is part of the optimized-pipeline ablation.
+            var effectiveToken = config.pipeline == PerfPipelineMode.Optimized ? pv.cts.Token : CancellationToken.None;
+            var texture = await pipeline.LoadAsync(url, priority, effectiveToken);
             if (pv.cts.IsCancellationRequested || generation != pv.generation || texture == null) return;
             pv.renderer.sharedMaterial.mainTexture = texture;
+            ReleasePagePins(pv, except: url);
             pv.aspect = Mathf.Max(0.05f, (float)texture.width / Mathf.Max(1, texture.height));
+            pageAspects[pv.pageIndex] = pv.aspect;
+            fallbackAspect = pv.aspect;
             perf.ImageBound(pv.pageIndex);
             var parent = pv.go.transform.parent;
             var sv = pool.Find(x => x.root == parent.gameObject);
@@ -467,22 +510,42 @@ public sealed class ReaderController : MonoBehaviour {
         }
     }
 
+    private void PinPageUrl(PageView pv, string url) {
+        if (!string.IsNullOrEmpty(url) && pv.pinnedUrls.Add(url)) pipeline.Pin(url);
+    }
+
+    private void ReleasePagePins(PageView pv, string except) {
+        if (pv.pinnedUrls.Count == 0) return;
+        var release = new List<string>();
+        foreach (var pinned in pv.pinnedUrls) {
+            if (pinned != except) release.Add(pinned);
+        }
+        foreach (var pinned in release) {
+            if (pv.pinnedUrls.Remove(pinned)) pipeline.Unpin(pinned);
+        }
+    }
+
     private void LayoutSpread(SpreadView sv) {
         if (sv.spreadIndex < 0) return;
         var active = new List<PageView>();
         foreach (var pv in sv.pages) if (pv.go.activeSelf) active.Add(pv);
         if (active.Count == 0) return;
-        const float gap = 0.08f;
-        var height = WorldHeight * 0.96f;
+        var gap = LogicalUnits.PointsToWorld(5f, WorldHeight);
+        // ReaderWork.spreadFit parity: first try full viewport height, then
+        // scale down only when the summed page width plus the 5pt inter-page
+        // gap exceeds viewport width. Do not invent PoC-only margins; even a
+        // few percent of width changes rendered texel count and page-turn cost.
+        var height = WorldHeight;
         var widths = new float[active.Count];
+        var aspectSum = 0f;
+        for (var i = 0; i < active.Count; i++) aspectSum += active[i].aspect;
         var total = gap * (active.Count - 1);
         for (var i = 0; i < active.Count; i++) {
             widths[i] = active[i].aspect * height;
             total += widths[i];
         }
-        if (total > WorldWidth * 0.98f) {
-            var scale = WorldWidth * 0.98f / total;
-            height *= scale;
+        if (total > WorldWidth) {
+            height = Mathf.Max(0.01f, (WorldWidth - gap * (active.Count - 1)) / Mathf.Max(0.001f, aspectSum));
             total = gap * (active.Count - 1);
             for (var i = 0; i < active.Count; i++) {
                 widths[i] = active[i].aspect * height;
@@ -505,27 +568,76 @@ public sealed class ReaderController : MonoBehaviour {
     }
 
     private void PrefetchAround(int idx) {
-        prefetchCts?.Cancel();
-        prefetchCts = new CancellationTokenSource();
-        var token = prefetchCts.Token;
+        if (work == null) return;
+        var wanted = new HashSet<string>();
+        var pending = new List<(string url, int priority)>();
         var lo = Mathf.Max(0, idx - config.prefetchBehind);
         var hi = Mathf.Min(work.images.Count - 1, idx + config.prefetchAhead);
         for (var i = lo; i <= hi; i++) {
             var page = work.images[i];
             if (page.isSpacer) continue;
             var url = UrlFor(page, settled: true);
-            var priority = i >= idx ? 30 : 20;
-            pipeline.Prefetch(url, priority, token);
+            wanted.Add(url);
+            pending.Add((url, i >= idx ? 30 : 20));
+        }
+
+        if (config.pipeline != PerfPipelineMode.Optimized) {
+            foreach (var item in pending) {
+                pipeline.Prefetch(item.url, item.priority, CancellationToken.None);
+            }
+            return;
+        }
+
+        // Cancel only requests that fell outside the new corridor. Keeping
+        // overlapping requests alive avoids abort/restart churn on rapid taps;
+        // cancellation exists to suppress obsolete work, not shared progress.
+        var obsolete = new List<string>();
+        foreach (var kv in prefetchTokens) {
+            if (!wanted.Contains(kv.Key)) {
+                // Do not dispose here: the asynchronous load may still have a
+                // registration on this token. The owner task disposes it in
+                // finally after cancellation has unwound.
+                kv.Value.Cancel();
+                obsolete.Add(kv.Key);
+            }
+        }
+        foreach (var url in obsolete) prefetchTokens.Remove(url);
+        foreach (var item in pending) {
+            if (prefetchTokens.ContainsKey(item.url) || prefetchFailed.Contains(item.url)) continue;
+            var cts = new CancellationTokenSource();
+            prefetchTokens[item.url] = cts;
+            _ = PrefetchPage(item.url, item.priority, cts);
+        }
+    }
+
+    private async System.Threading.Tasks.Task PrefetchPage(string url, int priority, CancellationTokenSource cts) {
+        try {
+            var texture = await pipeline.LoadAsync(url, priority, cts.Token);
+            if (texture == null && !cts.IsCancellationRequested) prefetchFailed.Add(url);
+        } catch (OperationCanceledException) {
+        } catch (Exception e) {
+            if (!cts.IsCancellationRequested) {
+                prefetchFailed.Add(url);
+                Debug.LogWarning($"prefetch failed: {e.Message}");
+            }
+        } finally {
+            if (prefetchTokens.TryGetValue(url, out var current) && ReferenceEquals(current, cts)) {
+                prefetchTokens.Remove(url);
+            }
+            cts.Dispose();
         }
     }
 
     private void OnDestroy() {
-        prefetchCts?.Cancel();
+        foreach (var kv in prefetchTokens) {
+            kv.Value.Cancel();
+        }
+        prefetchTokens.Clear();
         foreach (var sv in pool) {
             sv.generation++;
             foreach (var pv in sv.pages) {
                 pv.cts?.Cancel();
-                if (!string.IsNullOrEmpty(pv.boundUrl)) pipeline?.Unpin(pv.boundUrl);
+                if (pipeline != null) ReleasePagePins(pv, except: null);
             }
         }
         if (placeholder != null) Destroy(placeholder);

@@ -25,7 +25,13 @@ public sealed class BrowseGridController : MonoBehaviour {
 
     private const float WorldHeight = 10f;
     private const int Columns = 3;
-    private const float GapWorld = 0.22f;
+
+    // SwiftUI lays the control grid out in logical points with 8pt padding
+    // and row gaps. Keep the gap in that same logical-unit space instead of
+    // hardcoding a world-size constant that would make Unity cells
+    // systematically smaller on the target phone.
+    private static float PointWorld => LogicalUnits.PointsToWorld(1f, WorldHeight);
+    private static float GapWorld => LogicalUnits.PointsToWorld(8f, WorldHeight);
 
     private readonly List<Cell> cells = new();
     private List<BrowseEntry> entries = new();
@@ -40,8 +46,11 @@ public sealed class BrowseGridController : MonoBehaviour {
     private bool dragging;
     private Vector2 pointerStart;
     private Vector2 pointerLast;
-    private float autoTime;
+    private int autoPhase;
+    private double autoPhaseStartAt = -1;
     private bool autoInputMarked;
+    private bool imageQuiescenceTimeoutMarked;
+    private bool scrollSweepsCompleteMarked;
 
     private float Aspect => Mathf.Max(0.1f, (float)Screen.width / Mathf.Max(1, Screen.height));
     private float WorldWidth => WorldHeight * Aspect;
@@ -62,6 +71,10 @@ public sealed class BrowseGridController : MonoBehaviour {
         placeholder.Apply();
         CreateCells();
         LayoutAndActivate();
+        perf.SetCounter("browseColumns", Columns);
+        perf.SetCounter("browseCellWidthPoints", LogicalUnits.WorldToPoints(CellWidth, WorldHeight));
+        perf.SetCounter("browseRowPitchPoints", LogicalUnits.WorldToPoints(RowHeight, WorldHeight));
+        perf.SetCounter("browseOverdrawRows", 1);
         perf.Mark("browse-content-ready");
     }
 
@@ -74,7 +87,9 @@ public sealed class BrowseGridController : MonoBehaviour {
             go.name = $"tile-{i}";
             go.transform.SetParent(transform, false);
             var renderer = go.GetComponent<MeshRenderer>();
-            renderer.sharedMaterial = new Material(Shader.Find("Unlit/Texture"));
+            var shader = Shader.Find("Unlit/Texture");
+            if (shader == null) throw new InvalidOperationException("Unlit/Texture shader stripped from player build");
+            renderer.sharedMaterial = new Material(shader);
             renderer.sharedMaterial.mainTexture = placeholder;
             go.SetActive(false);
             cells.Add(new Cell { index = i, go = go, renderer = renderer, generation = 0 });
@@ -88,7 +103,10 @@ public sealed class BrowseGridController : MonoBehaviour {
     private void LayoutAndActivate() {
         if (entries.Count == 0) return;
         var rows = (entries.Count + Columns - 1) / Columns;
-        var contentHeight = rows * RowHeight + GapWorld;
+        // SwiftUI's perf workload has 8pt LazyVStack padding at both ends
+        // plus a 1pt bottom scroll sentinel. Rows themselves use the same
+        // 8pt inter-row spacing modeled by RowHeight.
+        var contentHeight = rows * CellHeight + (rows + 1) * GapWorld + PointWorld;
         maxScroll = Mathf.Max(0, contentHeight - WorldHeight);
         scrollPos = Mathf.Clamp(scrollPos, 0, maxScroll);
 
@@ -143,7 +161,12 @@ public sealed class BrowseGridController : MonoBehaviour {
 
     private async System.Threading.Tasks.Task LoadCover(Cell cell, string url, int generation, CancellationToken token) {
         try {
-            var texture = await pipeline.LoadAsync(url, priority: 50, token);
+            // Stock/parity preserves incumbent weak cancellation semantics:
+            // a recycled cell cannot be bound by the stale completion, but
+            // the underlying fetch/decode continues. Optimized cancellation
+            // is the ablation being measured.
+            var effectiveToken = config.pipeline == PerfPipelineMode.Optimized ? token : CancellationToken.None;
+            var texture = await pipeline.LoadAsync(url, priority: 50, effectiveToken);
             if (token.IsCancellationRequested || generation != cell.generation || texture == null) return;
             cell.renderer.sharedMaterial.mainTexture = texture;
             perf.ImageBound(cell.index);
@@ -160,37 +183,82 @@ public sealed class BrowseGridController : MonoBehaviour {
     }
 
     private static float RoundTripProgress(float t) {
-        // One cycle: 3.0s down, 0.22s hold, 3.0s up, 0.22s hold — the same
-        // timing as the SwiftUI control driver's programmatic animation.
-        if (t >= 19.32f) return 0f;
-        var local = t % 6.44f;
+        // One cycle: 3.0s down, 0.3s hold, 3.0s up, 0.3s hold — the same
+        // nominal timing as the SwiftUI control driver's programmatic animation.
+        if (t >= 19.8f) return 0f;
+        var local = t % 6.6f;
         if (local < 3.0f) return local / 3.0f;
-        if (local < 3.22f) return 1f;
-        if (local < 6.22f) return 1f - (local - 3.22f) / 3.0f;
+        if (local < 3.3f) return 1f;
+        if (local < 6.3f) return 1f - (local - 3.3f) / 3.0f;
         return 0f;
+    }
+
+    private void AdvanceAutoPhase(int phase) {
+        autoPhase = phase;
+        autoPhaseStartAt = NativeClock.Now();
+    }
+
+    private bool ImageQueueDrained() {
+        if (pipeline.PendingRequests == 0 && pipeline.PendingDiskWrites == 0) return true;
+        if (!imageQuiescenceTimeoutMarked && NativeClock.Now() - autoPhaseStartAt > 10.0) {
+            perf.Mark("browse-image-quiescence-timeout");
+            imageQuiescenceTimeoutMarked = true;
+        }
+        return false;
     }
 
     private void AutoScroll() {
         if (maxScroll <= 0) return;
-        autoTime += Time.deltaTime;
-        // Match the SwiftUI control driver: after a 1s idle lead-in, perform
-        // three down+up full-content round trips. In hot state one silent
-        // round trip first seeds the memory tier; no input event is emitted
-        // until the measured revisit starts.
-        if (autoTime < 1f) return;
-        var t = autoTime - 1f;
-        if (config.cacheState == "hot") {
-            if (t < 6.44f) {
-                scrollPos = RoundTripProgress(t) * maxScroll;
+        if (autoPhaseStartAt < 0) AdvanceAutoPhase(0);
+        var now = NativeClock.Now();
+        if (autoPhase == 0) {
+            // The first viewport/overdraw covers are startup traffic, not part
+            // of the scroll interaction. Wait for them before starting even the
+            // nominal lead-in; otherwise whichever renderer happens to complete
+            // those requests after the input baseline reports startup bytes as
+            // scroll-measured bytes.
+            if (ImageQueueDrained()) AdvanceAutoPhase(1);
+            return;
+        }
+        if (autoPhase == 1) {
+            if (now - autoPhaseStartAt < 1.0) return;
+            AdvanceAutoPhase(config.cacheState == "hot" ? 2 : 4);
+        }
+        if (autoPhase == 2) {
+            // Same-process memory-revisit seed. This silent round trip is not
+            // part of the measured input window.
+            var primeT = (float)(now - autoPhaseStartAt);
+            if (primeT < 6.6f) {
+                scrollPos = RoundTripProgress(primeT) * maxScroll;
                 return;
             }
-            t -= 6.44f;
+            scrollPos = 0;
+            perf.Mark("browse-hot-priming-complete");
+            AdvanceAutoPhase(3);
+            return;
         }
+        if (autoPhase == 3) {
+            // Hot priming must also be causally closed: cover fetches still in
+            // flight when priming ends cannot be allowed to complete after the
+            // measured baseline and masquerade as measured scroll traffic.
+            if (!ImageQueueDrained()) return;
+            AdvanceAutoPhase(4);
+        }
+
+        // Measured phase. Use wall-clock time rather than accumulated frame
+        // delta: a long hitch must compress/skip motion just as it does for a
+        // user-visible animation clock, not stretch the deterministic workload
+        // beyond the artifact boundary.
+        var t = (float)(now - autoPhaseStartAt);
         if (!autoInputMarked) {
             perf.Input("programmatic-scroll-sweeps");
             autoInputMarked = true;
         }
         scrollPos = RoundTripProgress(t) * maxScroll;
+        if (!scrollSweepsCompleteMarked && t >= 19.8f) {
+            perf.Mark("browse-scroll-sweeps-complete");
+            scrollSweepsCompleteMarked = true;
+        }
     }
 
     private void HandleInput() {
