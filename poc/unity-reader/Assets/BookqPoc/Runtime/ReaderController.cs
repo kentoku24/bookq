@@ -151,11 +151,17 @@ public sealed class ReaderController : MonoBehaviour {
     }
 
     private void HandleModeChange() {
-        var desired = DesiredMode;
+        HandleModeChange(DesiredMode);
+    }
+
+    private void HandleModeChange(ReaderPageMode desired) {
         if (desired == activeMode) return;
         activeMode = desired;
         work.pageMode = desired;
         work.RebuildSpreads(spreadOffset);
+        foreach (var sv in pool) {
+            if (sv.root.activeSelf) DeactivateSpread(sv);
+        }
         var target = work.SpreadOf(currentIdx);
         pos = posTarget = target;
         posAnimating = false;

@@ -72,6 +72,40 @@ public sealed class ReaderPageBindingTests {
         }
     }
 
+    [Test]
+    public async Task ModeChangeRebindsPooledSpreadToRebuiltPages() {
+        var fixture = CreateFixture();
+        try {
+            BlockImageNetwork(fixture.pipeline);
+            SetControllerValue(fixture.controller, "currentIdx", 2);
+            SetControllerValue(fixture.controller, "pos", 2f);
+            SetControllerValue(fixture.controller, "posTarget", 2);
+            Invoke(fixture.controller, "AssignSpreads");
+
+            var pool = Pool(fixture.controller);
+            var singleModeNeighbour = FindSpread(pool, 1);
+            Assert.NotNull(singleModeNeighbour, "single-page neighbour spread was not mounted");
+            Assert.AreEqual(1, (int)Field(PageAt(singleModeNeighbour, 0), "pageIndex"));
+
+            typeof(ReaderController).GetMethod("HandleModeChange", InstanceFlags, null,
+                new[] { typeof(ReaderPageMode) }, null).Invoke(fixture.controller, new object[] { ReaderPageMode.Spread });
+            Invoke(fixture.controller, "AssignSpreads");
+
+            var spreadIndex = (int)Field(fixture.controller, "posTarget");
+            Assert.AreEqual(1, spreadIndex);
+            var spread = FindSpread(pool, spreadIndex);
+            Assert.NotNull(spread, "rebuilt landscape spread was not mounted");
+            Assert.AreEqual(2, (int)Field(PageAt(spread, 0), "pageIndex"));
+            Assert.AreEqual(3, (int)Field(PageAt(spread, 1), "pageIndex"),
+                "mode change reused the stale single-page binding instead of the rebuilt spread");
+
+            CancelAllPageLoads(pool);
+            await Task.Delay(50);
+        } finally {
+            UnityEngine.Object.DestroyImmediate(fixture.root);
+        }
+    }
+
     private sealed class Fixture {
         public GameObject root;
         public ReaderController controller;
@@ -95,6 +129,9 @@ public sealed class ReaderPageBindingTests {
             new("001.jpg", "fixture"),
             new("002.jpg", "fixture"),
             new("003.jpg", "fixture"),
+            new("004.jpg", "fixture"),
+            new("005.jpg", "fixture"),
+            new("006.jpg", "fixture"),
         };
         var work = ReaderWork.Assemble(
             "fixture",
@@ -117,7 +154,8 @@ public sealed class ReaderPageBindingTests {
     }
 
     private static object Field(object target, string name) {
-        return target.GetType().GetField(name).GetValue(target);
+        return target.GetType().GetField(name,
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).GetValue(target);
     }
 
     private static object PageAt(object spread, int index) {
