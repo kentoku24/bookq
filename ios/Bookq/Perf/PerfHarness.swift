@@ -1,6 +1,32 @@
+import BookqCore
 import Foundation
 import QuartzCore
 import UIKit
+
+/// Shape check for the synthetic measurement fixture. This is intentionally
+/// weaker than the matrix pre-flight byte/hash validation, but strong enough
+/// to prevent a swapped real library or stale fixture tree from being browsed
+/// by a measurement run.
+enum PerfFixtureValidator {
+    static func shapeIsValid(_ roots: [TreeNode]) -> Bool {
+        func imageCount(_ node: TreeNode) -> Int {
+            (node.isImage ? 1 : 0) + (node.children ?? []).reduce(0) { $0 + imageCount($1) }
+        }
+        let allowed = roots.allSatisfy {
+            $0.name.hasPrefix("grid_work_") || $0.name == "format_work"
+                || $0.name == "archive_work.zip" || $0.name == "reader_stress"
+        }
+        let readerCount = roots.first(where: { $0.name == "reader_stress" }).map(imageCount) ?? 0
+        return allowed && roots.count == 123 && readerCount == 108
+    }
+
+    @discardableResult
+    static func validateAndMark(_ roots: [TreeNode]) -> Bool {
+        let ok = shapeIsValid(roots)
+        PerfHarness.shared.mark(ok ? "fixture-validation-ok" : "fixture-validation-failed")
+        return ok
+    }
+}
 
 /// DEBUG/launch-arg opt-in performance recorder for the Unity comparison
 /// harness. It is intentionally inert in normal launches; measurement state
@@ -14,10 +40,20 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var type: String
         var name: String
         var index: Int
+        /// Resolved landing page for directional turn inputs when known.
+        /// `index` remains the pre-turn page used for causality/direction
+        /// diagnostics; target preserves exact pairing across spacer pages.
+        var target: Int? = nil
     }
 
     struct FrameSample: Codable {
+        /// Receipt-clock end of this callback (useful for batching/backlog
+        /// diagnostics). `frameT` is CADisplayLink's display-clock endpoint;
+        /// `startT` is derived from that monotonic clock so a delayed callback
+        /// cannot make adjacent long intervals overlap backwards in time.
         var t: CFTimeInterval
+        var startT: CFTimeInterval
+        var frameT: CFTimeInterval
         var dtMs: Double
     }
 
@@ -25,6 +61,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var model: String
         var os: String
         var refreshHz: Int
+        var nativeVsync: Bool
     }
 
     struct ConfigInfo: Codable {
@@ -38,6 +75,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var concurrency: Int
         var nativeVsync: Bool
         var cacheState: String
+        var durationSec: Double
     }
 
     struct Payload: Codable {
@@ -45,11 +83,13 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var arm: String
         var scenario: String
         var run: Int
+        var cacheState: String
         var device: DeviceInfo
         var config: ConfigInfo
         var events: [Event]
         var frames: [FrameSample]
         var counters: [String: Double]
+        var measuredCounters: [String: Double]?
         var final: Bool
     }
 
@@ -71,6 +111,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     private var events: [Event] = []
     private var frames: [FrameSample] = []
     private var counters: [String: Double] = [:]
+    private var counterBaseline: [String: Double]?
     private var pendingVisible: Set<Int> = []
     private var pendingSettled: [Int] = []
     private var claimedDrivers: Set<String> = []
@@ -81,6 +122,16 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     private var finished = false
     private var finishWorkItem: DispatchWorkItem?
     private var refreshHz = 60
+    private var harnessStartedAt: CFTimeInterval = 0
+    /// Correctness failures are process-wide integrity signals even when an
+    /// in-flight request/decode/write unwinds just after the frozen duration
+    /// boundary. Workload counters (bytes, hits, timings, evictions) do not
+    /// get that exception; otherwise the post-boundary drain would silently
+    /// extend the measured window.
+    private let postFreezeIntegrityCounters: Set<String> = [
+        "networkFailures", "imageDecodeFailures", "diskFailures",
+        "diskWriteFailures", "diskWriteDrainTimeouts", "diskKeyCollisions",
+    ]
 
     static func argValue(_ key: String, in args: [String] = ProcessInfo.processInfo.arguments) -> String? {
         guard let idx = args.firstIndex(of: "-\(key)"), idx + 1 < args.count else { return nil }
@@ -88,7 +139,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     }
 
     private override init() {
-        #if DEBUG
+        #if DEBUG || BOOKQ_PERF
         enabled = ProcessInfo.processInfo.arguments.contains("-perfHarness")
         #else
         enabled = false
@@ -119,6 +170,10 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         link.add(to: .main, forMode: .common)
         displayProxy = proxy
         displayLink = link
+        if optimizedPipeline {
+            setCounter("diskEntriesAtStart", amount: Double(OptimizedImageStore.persistedEntryCount()))
+        }
+        harnessStartedAt = now()
         mark("harness-start")
         let work = DispatchWorkItem { [weak self] in
             Task { await self?.finishAndWrite() }
@@ -135,13 +190,28 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         lock.unlock()
     }
 
-    func input(_ name: String, index: Int = -1) {
-        guard enabled else { return }
-        appendEvent(Event(t: now(), type: "input", name: name, index: index))
+    private func isMeasuredWindowStart(_ name: String) -> Bool {
+        switch scenario {
+        case "reader-open": return name == "open-reader"
+        case "browse-scroll": return name == "programmatic-scroll-sweeps"
+        case "reader-swipe": return name == "programmatic-swipe-burst"
+        case "reader-tap", "memory-soak": return name == "programmatic-tap-burst"
+        default: return false
+        }
+    }
+
+    func input(_ name: String, index: Int = -1, target: Int? = nil, at explicitTime: CFTimeInterval? = nil) {
+        guard enabled, !finished else { return }
+        if isMeasuredWindowStart(name) {
+            lock.lock()
+            if counterBaseline == nil { counterBaseline = counters }
+            lock.unlock()
+        }
+        appendEvent(Event(t: explicitTime ?? now(), type: "input", name: name, index: index, target: target))
     }
 
     func mark(_ name: String, index: Int = -1) {
-        guard enabled else { return }
+        guard enabled, !finished else { return }
         if name == "reader-settled" {
             // Definition: first display callback after the reader state reaches
             // idle, not the state-machine mutation itself.
@@ -154,7 +224,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     }
 
     func imageBound(index: Int = -1) {
-        guard enabled else { return }
+        guard enabled, !finished else { return }
         lock.lock()
         events.append(Event(t: now(), type: "mark", name: "image-bound", index: index))
         pendingVisible.insert(index)
@@ -167,7 +237,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     /// latency pairing would mistake a much later tier upgrade for the first
     /// visible response.
     func pageRenderable(index: Int) {
-        guard enabled else { return }
+        guard enabled, !finished else { return }
         lock.lock()
         pendingVisible.insert(index)
         lock.unlock()
@@ -187,13 +257,21 @@ final class PerfHarness: NSObject, @unchecked Sendable {
 
     func count(_ name: String, amount: Double = 1) {
         guard enabled else { return }
+        if finished && !postFreezeIntegrityCounters.contains(name) { return }
         lock.lock()
         counters[name, default: 0] += amount
         lock.unlock()
     }
 
+    func setCounter(_ name: String, amount: Double) {
+        guard enabled, !finished else { return }
+        lock.lock()
+        counters[name] = amount
+        lock.unlock()
+    }
+
     private func displayTick(_ timestamp: CFTimeInterval) {
-        guard enabled else { return }
+        guard enabled, !finished else { return }
         // CADisplayLink.timestamp is the frame clock, not the callback receipt
         // clock; it can precede work performed immediately before this callback.
         // Use receipt time for event causality while retaining timestamp deltas
@@ -203,7 +281,11 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var settled: [Int] = []
         lock.lock()
         if let last = lastTimestamp {
-            frames.append(FrameSample(t: observedAt, dtMs: (timestamp - last) * 1000))
+            let dtMs = (timestamp - last) * 1000
+            frames.append(FrameSample(t: observedAt,
+                                      startT: timestamp - dtMs / 1000,
+                                      frameT: timestamp,
+                                      dtMs: dtMs))
         }
         lastTimestamp = timestamp
         if !pendingVisible.isEmpty {
@@ -232,31 +314,50 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         let eventsCopy = events
         let framesCopy = frames
         var countersCopy = counters
+        let baselineCopy = counterBaseline
         lock.unlock()
-        countersCopy["physFootprintBytes"] = Double(physFootprint())
+        if countersCopy["physFootprintBytes"] == nil {
+            countersCopy["physFootprintBytes"] = Double(physFootprint())
+        }
+        var measuredCopy: [String: Double]?
+        if let baselineCopy {
+            var deltas: [String: Double] = [:]
+            for (key, value) in countersCopy {
+                deltas[key] = max(0, value - (baselineCopy[key] ?? 0))
+            }
+            measuredCopy = deltas
+        }
         return Payload(
             client: "swiftui",
             arm: optimizedPipeline ? "swiftui-optimized" : "swiftui-stock",
             scenario: scenario,
             run: run,
+            cacheState: Self.argValue("perfCacheState") ?? "unspecified",
             device: DeviceInfo(
                 model: UIDevice.current.model,
                 os: UIDevice.current.systemName + " " + UIDevice.current.systemVersion,
-                refreshHz: refreshHz),
+                refreshHz: refreshHz,
+                nativeVsync: true),
             config: ConfigInfo(
-                targetFrameRate: refreshHz,
+                // Fixed measurement contract. device.refreshHz separately
+                // records what the current display actually exposes.
+                targetFrameRate: 120,
                 readerWidth: 1600,
                 thumbWidth: 400,
                 prefetchAhead: 8,
                 prefetchBehind: 3,
                 textureBudgetMiB: 384,
                 diskCache: optimizedPipeline,
-                concurrency: 4,
+                // 0 means the stock control's incumbent URLSession/task scheduling
+                // rather than the optimized pipeline's explicit four-slot queue.
+                concurrency: optimizedPipeline ? 4 : 0,
                 nativeVsync: true,
-                cacheState: Self.argValue("perfCacheState") ?? "unspecified"),
+                cacheState: Self.argValue("perfCacheState") ?? "unspecified",
+                durationSec: duration),
             events: eventsCopy,
             frames: framesCopy,
             counters: countersCopy,
+            measuredCounters: measuredCopy,
             final: final)
     }
 
@@ -280,10 +381,17 @@ final class PerfHarness: NSObject, @unchecked Sendable {
 
     func finishAndWrite() async {
         guard enabled, !finished else { return }
-        finished = true
         finishWorkItem?.cancel()
+        // Freeze workload measurement at the configured wall-clock boundary
+        // before draining write-behind persistence. Drain is required for warm
+        // cache-state determinism, but it must not extend the counter/frame
+        // window by whatever time the detached writes happen to need.
+        setCounter("elapsedSinceHarnessStartSec", amount: now() - harnessStartedAt)
+        setCounter("physFootprintBytes", amount: Double(physFootprint()))
+        finished = true
         displayLink?.invalidate()
         displayLink = nil
+        await OptimizedImageStore.drainDiskWrites()
         guard let url = writeSnapshot(final: true), let uploadURL else { return }
         do {
             var request = URLRequest(url: uploadURL)

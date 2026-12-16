@@ -1,5 +1,61 @@
 import BookqCore
+import QuartzCore
 import SwiftUI
+
+/// Bare harness tile used to make the controlled browse workload visually
+/// equivalent to the Unity quad grid: fixed 2:3 cover, no production badges,
+/// progress, download controls, typography, or placeholder iconography.
+private struct PerfBrowseTileView: View {
+    let node: TreeNode
+    let path: String
+    let perfIndex: Int
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .overlay {
+                RemoteImageView(url: coverURL, contentMode: .fill) { _ in
+                    PerfHarness.shared.imageBound(index: perfIndex)
+                }
+                .clipped()
+            }
+            .clipped()
+            .onAppear {
+                // A hot recycled row can already be renderable. If SwiftUI
+                // preserves the row's image state there is no new image-bound
+                // callback after tile-needed, so pair that input-independent
+                // need with the next display callback explicitly.
+                if let url = coverURL, RemoteImageLoader.shared.image(for: url) != nil {
+                    PerfHarness.shared.pageRenderable(index: perfIndex)
+                }
+            }
+    }
+
+    private var coverURL: URL? {
+        guard let api = model.api else { return nil }
+        if let raw = node.coverUrl, !raw.isEmpty,
+           let direct = URL(string: raw),
+           let resolved = direct.scheme == nil
+               ? URL(string: raw, relativeTo: api.baseURL)
+               : direct,
+           var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: true) {
+            // Unity's comparison helper appends the controlled width to the
+            // server-resolved cover URL. The synthetic fixture normally takes
+            // the thumb branch below; this branch exists to keep the URL
+            // precedence identical if the server starts emitting coverUrl.
+            comps.query = (comps.query.map { $0 + "&" } ?? "") + "w=400"
+            return comps.url
+        }
+        if let thumb = node.thumb, !thumb.isEmpty {
+            return api.thumbURL(folder: path, name: thumb, w: 400)
+        }
+        if let first = node.children?.first(where: { $0.isImage }) {
+            return api.thumbURL(folder: path, name: first.name, w: 400)
+        }
+        return nil
+    }
+}
 
 /// One browse level: grid/list/card of folder tiles + "read self" tiles for
 /// mixed children. Mirrors `render.js` tile ordering (folders, then images).
@@ -44,7 +100,7 @@ struct FolderLevelView: View {
         // is already the stricter gate, so open the grid instead of
         // hanging on a judgment that cannot complete.
         Group {
-            switch online.isOnline ? visibility.blockedState : .none {
+            switch PerfHarness.shared.enabled ? .none : (online.isOnline ? visibility.blockedState : .none) {
             case .loading:
                 VStack { Spacer(); ProgressView("読込中…"); Spacer() }
             case .error:
@@ -60,11 +116,13 @@ struct FolderLevelView: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            // #offline-status — persistent connectivity pill on every
-            // browse level including loading/error (web sidebar-header
-            // parity — it never leaves the header).
-            OnlineStatusBadge()
-                .padding(.leading, 12).padding(.bottom, 14)
+            if !PerfHarness.shared.enabled {
+                // #offline-status — persistent connectivity pill on every
+                // browse level including loading/error (web sidebar-header
+                // parity — it never leaves the header).
+                OnlineStatusBadge()
+                    .padding(.leading, 12).padding(.bottom, 14)
+            }
         }
     }
 
@@ -84,7 +142,7 @@ struct FolderLevelView: View {
             // is still showing an empty/visibility-blocked grid, or browse
             // scroll would measure a race against startup rather than images.
             var waitMs = 0
-            while library.tree.isEmpty || (online.isOnline && visibility.blockedState != .none) {
+            while library.tree.isEmpty {
                 guard waitMs < 10_000 else {
                     PerfHarness.shared.mark("browse-content-missing")
                     return
@@ -93,38 +151,103 @@ struct FolderLevelView: View {
                 waitMs += 100
                 if Task.isCancelled { return }
             }
+            // Never turn a swapped real library or stale fixture into image
+            // traffic. LibraryView records fixture-validation-failed; this
+            // driver simply refuses to run and the artifact stays invalid.
+            guard PerfFixtureValidator.shapeIsValid(library.tree) else { return }
             PerfHarness.shared.mark("browse-content-ready")
+            // Initial viewport/overdraw covers are startup traffic. If their
+            // completions race the programmatic-scroll baseline, measured cold
+            // network bytes become timing-dependent rather than attributable
+            // to the scroll workload. Fail closed when the controlled local
+            // fixture cannot quiesce; a slow/dead server is harness failure,
+            // not renderer evidence.
+            var imageWaitMs = 0
+            var sawImageTraffic = false
+            var quiescentMs = 0
+            while true {
+                let pending = RemoteImageLoader.shared.pendingImageRequests + RemoteImageLoader.shared.pendingDiskWrites
+                if pending > 0 {
+                    sawImageTraffic = true
+                    quiescentMs = 0
+                } else if sawImageTraffic {
+                    // LazyVStack may materialize the first few rows across more
+                    // than one layout pass. Require a short stable-zero window so
+                    // the lead-in cannot slip between the first row completing
+                    // and the framework's next initial preload batch starting.
+                    quiescentMs += 100
+                    if quiescentMs >= 300 { break }
+                }
+                guard imageWaitMs < 10_000 else {
+                    PerfHarness.shared.mark("browse-image-quiescence-timeout")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                imageWaitMs += 100
+                if Task.isCancelled { return }
+            }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             if Task.isCancelled { return }
+
+            // Program the sweeps against absolute wall-clock deadlines. If the
+            // main actor resumes late, shorten the next animation instead of
+            // stretching the whole workload; Unity's driver uses the same
+            // compress-after-hitch rule.
+            let sleepUntil: (CFTimeInterval) async -> Bool = { deadline in
+                let remaining = deadline - CACurrentMediaTime()
+                if remaining > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                }
+                return !Task.isCancelled
+            }
+            let runSweeps: (CFTimeInterval, Int) async -> Bool = { sequenceStart, cycles in
+                for cycle in 0..<cycles {
+                    let cycleStart = sequenceStart + Double(cycle) * 6.6
+                    let downEnd = cycleStart + 3.0
+                    withAnimation(.linear(duration: max(0.001, downEnd - CACurrentMediaTime()))) {
+                        proxy.scrollTo("bookqPerfBottom", anchor: .bottom)
+                    }
+                    guard await sleepUntil(cycleStart + 3.3) else { return false }
+                    let upEnd = cycleStart + 6.3
+                    withAnimation(.linear(duration: max(0.001, upEnd - CACurrentMediaTime()))) {
+                        proxy.scrollTo("bookqPerfTop", anchor: .top)
+                    }
+                    guard await sleepUntil(cycleStart + 6.6) else { return false }
+                }
+                return true
+            }
+
             let hot = PerfHarness.argValue("perfCacheState") == "hot"
             if hot {
                 // Same-process revisit seed: one silent down/up pass populates
                 // the memory tier before the measured sweeps. No input event is
                 // emitted here, so the report's input window starts afterwards.
-                withAnimation(.linear(duration: 3.0)) {
-                    proxy.scrollTo("bookqPerfBottom", anchor: .bottom)
+                guard await runSweeps(CACurrentMediaTime(), 1) else { return }
+                PerfHarness.shared.mark("browse-hot-priming-complete")
+                // Close the priming phase causally as well as visually. Cover
+                // fetches still in flight here must not complete after the
+                // measured baseline and be attributed to the measured sweeps.
+                var postPrimeWaitMs = 0
+                var postPrimeQuiescentMs = 0
+                while true {
+                    if RemoteImageLoader.shared.pendingImageRequests + RemoteImageLoader.shared.pendingDiskWrites > 0 {
+                        postPrimeQuiescentMs = 0
+                    } else {
+                        postPrimeQuiescentMs += 100
+                        if postPrimeQuiescentMs >= 300 { break }
+                    }
+                    guard postPrimeWaitMs < 10_000 else {
+                        PerfHarness.shared.mark("browse-image-quiescence-timeout")
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    postPrimeWaitMs += 100
+                    if Task.isCancelled { return }
                 }
-                try? await Task.sleep(nanoseconds: 3_300_000_000)
-                if Task.isCancelled { return }
-                withAnimation(.linear(duration: 3.0)) {
-                    proxy.scrollTo("bookqPerfTop", anchor: .top)
-                }
-                try? await Task.sleep(nanoseconds: 3_300_000_000)
-                if Task.isCancelled { return }
             }
             PerfHarness.shared.input("programmatic-scroll-sweeps")
-            for _ in 0..<3 {
-                if Task.isCancelled { return }
-                withAnimation(.linear(duration: 3.0)) {
-                    proxy.scrollTo("bookqPerfBottom", anchor: .bottom)
-                }
-                try? await Task.sleep(nanoseconds: 3_300_000_000)
-                if Task.isCancelled { return }
-                withAnimation(.linear(duration: 3.0)) {
-                    proxy.scrollTo("bookqPerfTop", anchor: .top)
-                }
-                try? await Task.sleep(nanoseconds: 3_300_000_000)
-            }
+            guard await runSweeps(CACurrentMediaTime(), 3) else { return }
+            PerfHarness.shared.mark("browse-scroll-sweeps-complete")
         }
     }
 
@@ -168,60 +291,112 @@ struct FolderLevelView: View {
         GeometryReader { geo in
             ScrollViewReader { scrollProxy in
             ScrollView {
-                Color.clear.frame(height: 0).id("bookqPerfTop")
-                // #folder-count equivalent
-                Text("\(items.count) 件")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, 12).padding(.top, 4)
-                // -16 = the LazyVStack's horizontal .padding(8) on both sides.
-                let cols = BrowseModel.gridColumns(
-                    isTileLayout: model.config.layoutMode == .tile,
-                    minimum: hSize == .regular ? 150 : 110,
-                    availableWidth: geo.size.width - 16)
-                let w = (geo.size.width - 16 - 8 * CGFloat(cols - 1)) / CGFloat(cols)
-                LazyVStack(spacing: 8) {
-                    ForEach(Array(stride(from: 0, to: items.count, by: cols)),
-                            id: \.self) { start in
-                        HStack(alignment: .top, spacing: 8) {
-                            let end = min(start + cols, items.count)
-                            ForEach(Array(items[start..<end].enumerated()), id: \.element.id) { pair in
-                                let perfIndex = start + pair.offset
-                                tileCell(pair.element, perfIndex: perfIndex)
-                                    .frame(width: w, alignment: .top)
-                                    .onAppear {
-                                        if PerfHarness.shared.enabled {
-                                            PerfHarness.shared.mark("tile-needed", index: perfIndex)
-                                        }
-                                    }
-                            }
-                            ForEach(0..<max(0, start + cols - items.count),
-                                    id: \.self) { _ in
-                                Color.clear.frame(width: w, height: 0)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if PerfHarness.shared.enabled {
+                    // The controlled workload must know its content height
+                    // exactly. A single VStack(spacing: 0) avoids the implicit
+                    // inter-child spacing a multi-view ScrollView builder may
+                    // insert around zero-height sentinels.
+                    VStack(spacing: 0) {
+                        Color.clear.frame(height: 0).id("bookqPerfTop")
+                        gridRows(items: items, width: geo.size.width)
+                        Color.clear.frame(height: 1).id("bookqPerfBottom")
                     }
+                } else {
+                    Color.clear.frame(height: 0).id("bookqPerfTop")
+                    // #folder-count equivalent
+                    Text("\(items.count) 件")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.horizontal, 12).padding(.top, 4)
+                    gridRows(items: items, width: geo.size.width)
+                    Color.clear.frame(height: 1).id("bookqPerfBottom")
                 }
-                .scrollTargetLayout()
-                // Recreate on membership/order changes — the same guard
-                // the LazyVGrid version carried.
-                .id(items.map(\.id))
-                .padding(8)
-                Color.clear.frame(height: 1).id("bookqPerfBottom")
             }
             .task { startPerfScrollDriverIfNeeded(proxy: scrollProxy) }
+            .onAppear {
+                recordBrowseGeometry(width: geo.size.width, height: geo.size.height)
+            }
+            .onChange(of: geo.size) { _, size in
+                recordBrowseGeometry(width: size.width, height: size.height)
+            }
             }
         }
+    }
+
+    private func recordBrowseGeometry(width: CGFloat, height: CGFloat) {
+        PerfHarness.shared.setCounter("viewportWidthPoints", amount: Double(width))
+        PerfHarness.shared.setCounter("viewportHeightPoints", amount: Double(height))
+        let columns: CGFloat = 3
+        let cellWidth = (width - 16 - 8 * (columns - 1)) / columns
+        PerfHarness.shared.setCounter("browseColumns", amount: Double(columns))
+        PerfHarness.shared.setCounter("browseCellWidthPoints", amount: Double(cellWidth))
+        PerfHarness.shared.setCounter("browseRowPitchPoints", amount: Double(cellWidth * 1.5 + 8))
+        // LazyVStack's exact preload distance is framework-internal. -1 means
+        // unknown rather than falsely claiming the same one-row overdraw as Unity.
+        PerfHarness.shared.setCounter("browseOverdrawRows", amount: -1)
+    }
+
+    @ViewBuilder
+    private func gridRows(items: [BrowseTile], width: CGFloat) -> some View {
+        // -16 = the LazyVStack's horizontal .padding(8) on both sides.
+        // The Unity PoC fixture uses a fixed three-column grid. Pin the
+        // perf workload to the same logical column count instead of letting
+        // the comparison depend on the test handset's exact point width.
+        let cols = PerfHarness.shared.enabled ? 3 : BrowseModel.gridColumns(
+            isTileLayout: model.config.layoutMode == .tile,
+            minimum: hSize == .regular ? 150 : 110,
+            availableWidth: width - 16)
+        let w = (width - 16 - 8 * CGFloat(cols - 1)) / CGFloat(cols)
+        LazyVStack(spacing: 8) {
+            ForEach(Array(stride(from: 0, to: items.count, by: cols)),
+                    id: \.self) { start in
+                HStack(alignment: .top, spacing: 8) {
+                    let end = min(start + cols, items.count)
+                    ForEach(Array(items[start..<end].enumerated()), id: \.element.id) { pair in
+                        let perfIndex = start + pair.offset
+                        tileCell(pair.element, perfIndex: perfIndex)
+                            .frame(width: w, alignment: .top)
+                            .onAppear {
+                                if PerfHarness.shared.enabled {
+                                    PerfHarness.shared.mark("tile-needed", index: perfIndex)
+                                }
+                            }
+                    }
+                    ForEach(0..<max(0, start + cols - items.count),
+                            id: \.self) { _ in
+                        Color.clear.frame(width: w, height: 0)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .scrollTargetLayout()
+        // Recreate on membership/order changes — the same guard
+        // the LazyVGrid version carried.
+        .id(items.map(\.id))
+        .padding(8)
     }
 
     @ViewBuilder
     private func tileCell(_ entry: BrowseTile, perfIndex: Int) -> some View {
         switch entry {
         case .folder(let path, let node):
-            folderCell(path: path, node: node, perfIndex: perfIndex)
+            if PerfHarness.shared.enabled {
+                // Bare measurement surface: the Unity quad has no button
+                // view/control wrapper, and the deterministic scroll driver
+                // never taps tiles.
+                PerfBrowseTileView(node: node, path: path, perfIndex: perfIndex)
+                    .id(path)
+            } else {
+                folderCell(path: path, node: node, perfIndex: perfIndex)
+            }
         case .selfTile(let path, let node):
-            selfCell(path: path, node: node, perfIndex: perfIndex)
+            if PerfHarness.shared.enabled {
+                PerfBrowseTileView(node: node, path: path, perfIndex: perfIndex)
+                    .id("self-\(path)")
+            } else {
+                selfCell(path: path, node: node, perfIndex: perfIndex)
+            }
         }
     }
 

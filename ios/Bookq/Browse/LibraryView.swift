@@ -25,12 +25,16 @@ struct LibraryView: View {
     /// DEBUG perf harness automation — a reader scenario auto-opens once,
     /// after the first tree load, so launch timing excludes manual taps.
     @State private var perfAutoOpened = false
+    /// Browse image traffic must not start until the synthetic fixture shape
+    /// has been validated. SwiftUI otherwise materializes the first grid rows
+    /// as soon as LibraryStore publishes the tree, before validation returns.
+    @State private var perfFixtureValid = false
 
     var body: some View {
         // spec §6: global search is an online-only action — the field is
         // not even offered while offline/connecting.
         Group {
-            if online.isOnline {
+            if online.isOnline && !PerfHarness.shared.enabled {
                 navStack.searchable(text: $search.query, prompt: "作品を検索")
             } else {
                 navStack
@@ -75,10 +79,19 @@ struct LibraryView: View {
             // ONE connection cycle and let the state machine own every
             // subsequent online transition (onChange below). A dead
             // server never blocks this first paint.
-            online.start()
-            // Already online (view remount): onChange only fires on
-            // transitions, so prime the same reconciliation directly.
-            if online.isOnline { onlineRecovered() }
+            if PerfHarness.shared.enabled {
+                // Do not run the health-probe state machine in perf launches;
+                // the tree endpoint itself is sufficient proof of reachability
+                // and the Unity side has no parallel probe traffic. SwiftUI may
+                // recreate this .task when the reader full-screen cover appears;
+                // the claim prevents a duplicate tree fetch/boot marker.
+                onlineRecovered()
+            } else {
+                online.start()
+                // Already online (view remount): onChange only fires on
+                // transitions, so prime the same reconciliation directly.
+                if online.isOnline { onlineRecovered() }
+            }
         }
         .onChange(of: online.state) { _, st in
             // spec §3/§7: online recovery re-syncs and resumes polling;
@@ -120,6 +133,7 @@ struct LibraryView: View {
             levelStack
                 .navigationTitle("bookq")
                 .navigationBarTitleDisplayMode(.inline)
+                .navigationBarHidden(PerfHarness.shared.enabled)
                 .toolbar { toolbar }
                 .navigationDestination(for: BrowseRoute.self) { route in
                     switch route {
@@ -143,13 +157,31 @@ struct LibraryView: View {
 
     private var levelStack: some View {
         VStack(spacing: 0) {
-            resumePill
-            pairBanner
-            filterChipsRow
+            if !PerfHarness.shared.enabled {
+                resumePill
+                pairBanner
+                filterChipsRow
+            }
             if let library = model.library {
-                if search.active && online.isOnline {
+                if PerfHarness.shared.enabled
+                    && (PerfHarness.shared.scenario.hasPrefix("reader") || PerfHarness.shared.scenario == "memory-soak") {
+                    // Reader scenarios are isolated from browse-cover traffic.
+                    // The auto-open path only needs the loaded tree; leaving a
+                    // live grid behind the full-screen reader would fetch 120+
+                    // unrelated covers and contaminate reader network/cache data.
+                    Color.black
+                } else if PerfHarness.shared.enabled && !perfFixtureValid {
+                    // Hold the browse grid black until fixture validation has
+                    // explicitly passed; a wrong/real server must never receive
+                    // measurement cover traffic merely because a tree decoded.
+                    Color.black
+                } else if search.active && online.isOnline && !PerfHarness.shared.enabled {
                     SearchResultsView(search: search, library: library,
                                       onOpen: openWork)
+                } else if PerfHarness.shared.enabled {
+                    FolderLevelView(path: "", library: library,
+                                    onOpen: openWork, searchExternal: true)
+                        .ignoresSafeArea()
                 } else {
                     FolderLevelView(path: "", library: library,
                                     onOpen: openWork, searchExternal: true)
@@ -337,13 +369,20 @@ struct LibraryView: View {
     /// reload + fill poll, visibility/facets re-fetch, a re-search when
     /// a query is live, and reading-position sync.
     private func onlineRecovered() {
+        // API connectivity reporters can flip OnlineStatusStore to `.online`
+        // as a consequence of the first tree fetch itself. In perf mode that
+        // transition must not schedule a second tree load behind the reader
+        // cover; the run is fail-fast if the single boot fetch cannot validate.
+        if PerfHarness.shared.enabled
+            && !PerfHarness.shared.claimDriver("boot-tree-load") { return }
         Task {
             await model.library?.load()
             if PerfHarness.shared.enabled {
                 PerfHarness.shared.mark("tree-loaded")
+                perfFixtureValid = PerfFixtureValidator.validateAndMark(model.library?.tree ?? [])
             }
             if !PerfHarness.shared.enabled { model.library?.startPolling() }
-            await visibility.refresh()
+            if !PerfHarness.shared.enabled { await visibility.refresh() }
             // Facet/search/progress synchronization is production chrome outside
             // the renderer/image-pipeline comparison surface. Keep it out of perf
             // runs so it cannot contend with the first measured reader input.
@@ -362,6 +401,7 @@ struct LibraryView: View {
     private func maybeAutoOpenPerfReader() {
         guard PerfHarness.shared.enabled, !perfAutoOpened,
               (PerfHarness.shared.scenario.hasPrefix("reader") || PerfHarness.shared.scenario == "memory-soak"),
+              PerfFixtureValidator.shapeIsValid(model.library?.tree ?? []),
               let path = PerfHarness.argValue("perfReaderPath"), !path.isEmpty,
               PerfHarness.shared.claimDriver("auto-open-reader") else { return }
         perfAutoOpened = true
@@ -377,6 +417,13 @@ struct LibraryView: View {
         // follower's tap stays local — the pair survives its own browse.
         if pair.role == .leader && pair.paired {
             Task { _ = await pair.pickWork(folder: path) }
+            return
+        }
+        if PerfHarness.shared.enabled {
+            // The synthetic fixture has no hidden/offline works. Bypassing
+            // visibility judgment here keeps that unrelated service traffic
+            // out of the controlled renderer/pipeline measurement.
+            model.openReader = BrowseRoute.reader(path)
             return
         }
         // spec §6: an unreadable work never opens while offline/connecting
