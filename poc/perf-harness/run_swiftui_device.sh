@@ -190,6 +190,12 @@ launch_run() {
     -perfReaderPath "$(reader_path_for "$scenario")" \
     -testToken "$PERF_TEST_TOKEN" \
     -serverURL "$DEVICE_SERVER_URL" >/dev/null
+  python3 - "$LAST_LAUNCH_JSON" "$UPLOAD_TOKEN" <<'PYREDACT'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+token = sys.argv[2]
+path.write_text(path.read_text().replace(token, "<run-token>"))
+PYREDACT
   LAST_PID="$(launch_pid_from_json "$LAST_LAUNCH_JSON")"
   # Finish + upload + network jitter. The next launch terminates the prior
   # process explicitly; the final one is cleaned up before summarization.

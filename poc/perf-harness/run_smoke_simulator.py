@@ -135,7 +135,7 @@ class SmokeRunner:
         time.sleep(0.4)
         if self.collector.poll() is not None:
             raise RuntimeError(f"collector failed to start; see {log_path}")
-        log(f"collector: {self.upload_url} out={self.out_dir}")
+        log(f"collector: http://127.0.0.1:{self.collector_port}/upload/<run-token> out={self.out_dir}")
 
     def stop_collector(self) -> None:
         if self.collector and self.collector.poll() is None:

@@ -91,11 +91,36 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+def redacted_command(cmd: list[str], redactions: list[str] | tuple[str, ...] = ()) -> list[str]:
+    out = []
+    for part in [str(c) for c in cmd]:
+        for secret in redactions:
+            if secret:
+                part = part.replace(secret, "<run-token>")
+        out.append(part)
+    return out
+
+
 def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None,
-            log_file: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+            log_file: Path | None = None, check: bool = True,
+            redactions: list[str] | tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     cmd = [str(c) for c in cmd]
-    log("+ " + shlex.join(cmd))
-    if log_file:
+    display_cmd = redacted_command(cmd, redactions)
+    log("+ " + shlex.join(display_cmd))
+    if redactions:
+        result = subprocess.run(cmd, cwd=ROOT, env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = result.stdout or ""
+        for secret in redactions:
+            if secret:
+                output = output.replace(secret, "<run-token>")
+        if log_file:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(output)
+        elif output:
+            print(output, end="", flush=True)
+    elif log_file:
         log_file.parent.mkdir(parents=True, exist_ok=True)
         with log_file.open("ab") as fh:
             result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT)
@@ -103,7 +128,7 @@ def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None,
         result = subprocess.run(cmd, cwd=ROOT, env=env)
     if check and result.returncode != 0:
         detail = f" (see {log_file})" if log_file else ""
-        raise RuntimeError(f"command failed with exit {result.returncode}: {shlex.join(cmd)}{detail}")
+        raise RuntimeError(f"command failed with exit {result.returncode}: {shlex.join(display_cmd)}{detail}")
     return result
 
 
@@ -303,7 +328,7 @@ class MatrixRunner:
                 raise RuntimeError(f"{name} failed to start")
         url_ok(f"http://{self.lan}:{self.collector_port}/health")
         url_ok(f"{self.device_server_url}/api/v1/version")
-        log(f"device endpoints ready: server={self.device_server_url} upload={self.upload_url}")
+        log(f"device endpoints ready: server={self.device_server_url} upload=http://{self.lan}:{self.collector_port}/upload/<run-token>")
 
     def build_swift(self) -> None:
         path_file = self.out_dir / "swiftui-app-path.txt"
@@ -413,7 +438,9 @@ class MatrixRunner:
             "-testToken", TEST_TOKEN,
             "-serverURL", self.device_server_url,
         ]
-        run_cmd(cmd)
+        run_cmd(cmd, redactions=[self.upload_token])
+        if launch_json.is_file():
+            launch_json.write_text(launch_json.read_text().replace(self.upload_token, "<run-token>"))
         app.pid = pid_from_launch_json(launch_json)
         return duration
 

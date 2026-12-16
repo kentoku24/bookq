@@ -16,7 +16,7 @@ import re
 import threading
 from typing import Any
 
-REDACT_KEYS = {"url", "urls", "path", "folder", "coverUrl", "coverUrls", "baseUrl", "serverUrl"}
+REDACT_KEYS = {"url", "urls", "path", "folder", "coverUrl", "coverUrls", "baseUrl", "serverUrl", "uploadUrl", "uploadURL", "perfUploadURL"}
 SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 # Large enough for the worst current frame/event artifact (~1 MiB) with headroom,
 # small enough that a LAN peer cannot turn the throwaway collector into a memory sink.
@@ -66,6 +66,8 @@ class CollectorState:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         path = self.out / f"{arm}__{scenario}__run{run}__{stamp}.json"
         data = json.dumps(clean, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if self.token:
+            data = data.replace(self.token, "<run-token>")
         with self.lock:
             path.write_text(data, encoding="utf-8")
             self.received.append(path)
@@ -77,7 +79,10 @@ def make_handler(state: CollectorState):
         server_version = "bookq-perf-collector/1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            print("[collector] " + fmt % args, flush=True)
+            text = fmt % args
+            if state.token:
+                text = text.replace(state.token, "<run-token>")
+            print("[collector] " + text, flush=True)
 
         def setup(self) -> None:  # noqa: N802 - stdlib hook
             super().setup()
