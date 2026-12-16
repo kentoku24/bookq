@@ -84,8 +84,16 @@ public sealed class ReaderController : MonoBehaviour {
         CreatePool();
     }
 
+    private static void DestroyUnityObject(UnityEngine.Object target) {
+        // EditMode regression tests construct the same pooled view hierarchy as
+        // the player. Unity requires DestroyImmediate outside play mode; the
+        // runtime path keeps ordinary deferred destruction.
+        if (Application.isPlaying) Destroy(target);
+        else DestroyImmediate(target);
+    }
+
     private void CreatePool() {
-        foreach (Transform child in transform) Destroy(child.gameObject);
+        foreach (Transform child in transform) DestroyUnityObject(child.gameObject);
         pool.Clear();
         for (var i = 0; i < PoolRadius * 2 + 1; i++) {
             var root = new GameObject($"spread-slot-{i}");
@@ -93,7 +101,7 @@ public sealed class ReaderController : MonoBehaviour {
             var sv = new SpreadView { root = root, pages = new PageView[2] };
             for (var p = 0; p < 2; p++) {
                 var go = GameObject.CreatePrimitive(PrimitiveType.Quad);
-                Destroy(go.GetComponent<Collider>());
+                DestroyUnityObject(go.GetComponent<Collider>());
                 go.name = $"page-{p}";
                 go.transform.SetParent(root.transform, false);
                 var renderer = go.GetComponent<MeshRenderer>();
@@ -390,13 +398,24 @@ public sealed class ReaderController : MonoBehaviour {
         swipeTarget = nextSpread;
     }
 
+    private static int PositiveModulo(int value, int modulus) {
+        var result = value % modulus;
+        return result < 0 ? result + modulus : result;
+    }
+
     private void AssignSpreads() {
         if (work == null || work.spreads.Count == 0) return;
         var center = Mathf.RoundToInt(pos);
-        var slotOffset = 0;
         var activeRadius = posAnimating ? PoolRadius : 1;
-        for (var spread = center - PoolRadius; spread <= center + PoolRadius; spread++, slotOffset++) {
-            var sv = pool[slotOffset];
+        for (var spread = center - PoolRadius; spread <= center + PoolRadius; spread++) {
+            // Spread identity, not distance from the current centre, selects the
+            // pooled slot. The candidate window has exactly pool.Count entries,
+            // so this modulo map is bijective; advancing one spread does not
+            // rebind every resident page into the neighbouring slot the way a
+            // positional slot assignment would. SwiftUI keys its pager views by
+            // spread index, so stable identity is also required for renderer
+            // parity rather than being a Unity-only optimization.
+            var sv = pool[PositiveModulo(spread, pool.Count)];
             // Match the SwiftUI pager's continuous distance test. Rounding
             // the centre first would activate the leading edge up to half a
             // spread early and change fetch timing independently of renderer
@@ -432,6 +451,11 @@ public sealed class ReaderController : MonoBehaviour {
             var pv = sv.pages[i];
             if (i < pages.Count) {
                 pv.go.SetActive(true);
+                // A pooled view may previously have belonged to a different
+                // page. Keeping that texture while the new fetch is pending
+                // would show the wrong page outright; only same-page tier
+                // replacement is allowed to use the old image as a placeholder.
+                if (pv.pageIndex != pages[i]) UnbindPage(pv);
                 pv.pageIndex = pages[i];
                 pv.aspect = pageAspects.TryGetValue(pv.pageIndex, out var knownAspect) ? knownAspect : fallbackAspect;
                 LoadPage(pv, work.images[pages[i]], generation, spreadIndex);
