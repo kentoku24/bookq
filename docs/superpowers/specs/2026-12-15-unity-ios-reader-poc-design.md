@@ -286,6 +286,10 @@ idle -> dragging -> settling -> idle
   ring bufferに入れる。C# はそれを読み、editor fallbackでのみ `Time.unscaledDeltaTime`
   を使う。reportではこれを「display callback interval」と呼び、Metal present の
   厳密な真値ではないことを明記する。
+- frame sample の `dtMs` は `CADisplayLink.timestamp` 差を使うが、event と frame sample
+  の causal ordering 用 `t` は callback receipt time (`CACurrentMediaTime` / native equivalent)
+  を使う。`timestamp` は frame clock であり、直前に記録された input/image-bound より
+  過去になり得るため、混ぜると page-visible が image-bound より先に見える。
 - input timestampは各アプリ内 callback 時刻。gesture recognizer latencyを含む近似値
   なので、cross-runtimeの絶対比較は secondary metricとする。
 - run JSON には refresh rate、targetFrameRate、device、OS、arm、pipeline、tier widths、
@@ -295,8 +299,15 @@ idle -> dragging -> settling -> idle
 
 - `image-bound`: texture/UIImage が renderable object/stateに入った時点。
 - `page-visible`: `image-bound` 後最初の display callback。texture readyではない。
+  ただし input 時点で対象ページが既に memory-residentな場合は新しい `image-bound`
+  が発生しないため、harnessは input/landing 時に visibility markだけを queueし、
+  cache-hit latency を後続の tier upgradeと誤 pairingさせない。
 - `page-settled`: reader stateが idle に戻り、対象 spreadが integer positionに落ちた後の
-  最初の display callback。
+  最初の display callback。rapid burstで途中入力が次入力により interruptされた場合、
+  その target は settleしない。summarizerは unrelated final settleへ pairingせず、
+  targetが inferできる settled sampleだけを input→settled に使う。
+- browse-scroll では tileが viewport/overdraw windowに入った時点を `tile-needed`
+  として記録し、同じ tile index の次の `page-visible` までを tile visible latencyとする。
 
 ### cache states
 

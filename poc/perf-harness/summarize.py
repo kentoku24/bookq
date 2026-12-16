@@ -52,16 +52,22 @@ def frame_stats(dts: list[float], hz: float, prefix: str = "") -> dict[str, Any]
     interval = 1000.0 / max(hz, 1.0)
     missed = sum(max(0.0, dt / interval - 1.0) for dt in dts)
     over = sum(1 for dt in dts if dt > interval * 1.5)
+
+    def key(base: str) -> str:
+        if not prefix:
+            return base
+        return prefix + base[0].upper() + base[1:]
+
     return {
-        prefix + "frameCount": len(dts),
-        prefix + "assumedFrameIntervalMs": rnd(interval, 3),
-        prefix + "p50Ms": rnd(percentile(dts, 50)),
-        prefix + "p95Ms": rnd(percentile(dts, 95)),
-        prefix + "p99Ms": rnd(percentile(dts, 99)),
-        prefix + "maxMs": rnd(max(dts) if dts else None),
-        prefix + "missedVsyncEquivalents": rnd(missed, 2),
-        prefix + "missedVsyncRate": rnd(missed / len(dts), 4) if dts else None,
-        prefix + "deadlineOverrunRate": rnd(over / len(dts), 4) if dts else None,
+        key("frameCount"): len(dts),
+        key("assumedFrameIntervalMs"): rnd(interval, 3),
+        key("p50Ms"): rnd(percentile(dts, 50)),
+        key("p95Ms"): rnd(percentile(dts, 95)),
+        key("p99Ms"): rnd(percentile(dts, 99)),
+        key("maxMs"): rnd(max(dts) if dts else None),
+        key("missedVsyncEquivalents"): rnd(missed, 2),
+        key("missedVsyncRate"): rnd(missed / len(dts), 4) if dts else None,
+        key("deadlineOverrunRate"): rnd(over / len(dts), 4) if dts else None,
     }
 
 
@@ -178,6 +184,92 @@ def paired_mark_after(
     return sorted(candidates, key=lambda e: float(e.get("t", 0)))[0]
 
 
+def paired_settled_after(
+    evts: list[dict[str, Any]],
+    t: float,
+    input_name: str,
+    input_index: Any,
+    within: float = 4.0,
+) -> dict[str, Any] | None:
+    """Pair settle only with the input's actual target page when inferable.
+
+    Rapid taps intentionally interrupt earlier turn animations, so most input
+    targets never reach `pos == posTarget` idle. Pairing those inputs to the
+    final unrelated settle would fabricate multi-second latencies. In single
+    page mode forward/back targets are adjacent page indices; when spread
+    grouping makes that inference impossible, omitting the sample is safer
+    than reporting a false one.
+    """
+    try:
+        base = int(input_index)
+    except Exception:
+        return None
+    if "forward" in input_name:
+        target = base + 1
+    elif "backward" in input_name:
+        target = base - 1
+    elif input_name == "tap-neighbor":
+        target = base
+    else:
+        return None
+    candidates = [
+        e for e in evts
+        if e.get("type") == "mark" and e.get("name") == "reader-settled"
+        and t <= float(e.get("t", 0)) <= t + within
+    ]
+    exact = []
+    for e in candidates:
+        try:
+            if int(e.get("index")) == target:
+                exact.append(e)
+        except Exception:
+            pass
+    if not exact:
+        return None
+    return sorted(exact, key=lambda e: float(e.get("t", 0)))[0]
+
+
+def browse_tile_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    if str(payload.get("scenario") or "") != "browse-scroll":
+        return {}
+    evts = sorted(events(payload), key=lambda e: float(e.get("t", 0)))
+    starts = [e for e in evts if e.get("type") == "input" and e.get("name") == "programmatic-scroll-sweeps"]
+    if not starts:
+        return {"browseTileVisibleCount": 0}
+    start = float(starts[0].get("t", 0))
+    latencies = []
+    for need in evts:
+        if need.get("type") != "mark" or need.get("name") != "tile-needed":
+            continue
+        tn = float(need.get("t", 0))
+        if tn < start:
+            continue
+        try:
+            idx = int(need.get("index"))
+        except Exception:
+            continue
+        candidates = [
+            e for e in evts
+            if e.get("type") == "mark" and e.get("name") == "page-visible"
+            and tn <= float(e.get("t", 0)) <= tn + 4.0
+        ]
+        exact = []
+        for e in candidates:
+            try:
+                if int(e.get("index")) == idx:
+                    exact.append(e)
+            except Exception:
+                pass
+        if exact:
+            first = sorted(exact, key=lambda e: float(e.get("t", 0)))[0]
+            latencies.append((float(first.get("t", 0)) - tn) * 1000)
+    return {
+        "browseTileVisibleMedianMs": rnd(median(latencies)),
+        "browseTileVisibleP95Ms": rnd(percentile(latencies, 95)),
+        "browseTileVisibleCount": len(latencies),
+    }
+
+
 def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     evts = sorted(events(payload), key=lambda e: float(e.get("t", 0)))
     input_names = {"tap-forward", "tap-backward", "drag-commit", "programmatic-drag-forward-commit", "programmatic-drag-backward-commit", "programmatic-drag-commit", "tap-neighbor", "tap-tile"}
@@ -189,7 +281,7 @@ def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         t = float(e["t"])
         input_name = str(e.get("name") or "")
         pv = paired_mark_after(evts, t, "page-visible", input_name, e.get("index"))
-        ps = paired_mark_after(evts, t, "reader-settled", input_name, e.get("index"))
+        ps = paired_settled_after(evts, t, input_name, e.get("index"))
         if pv:
             visible.append((float(pv["t"]) - t) * 1000)
         if ps:
@@ -254,6 +346,7 @@ def summarize_run(path: Path) -> dict[str, Any]:
         row["seed"] = True
     row.update(frame_metrics(payload))
     row.update(latency_metrics(payload))
+    row.update(browse_tile_metrics(payload))
     row["counters"] = counter_metrics(payload)
 
     event_names = {str(e.get("name")) for e in events(payload)}
@@ -263,6 +356,8 @@ def summarize_run(path: Path) -> dict[str, Any]:
         invalid.append("boot-or-fixture-validation-failed")
     if int(row.get("frameCount") or 0) < 10:
         invalid.append("too-few-frame-samples")
+    if int(row.get("inputWindowFrameCount") or 0) < 5:
+        invalid.append("too-few-input-window-frame-samples")
     scenario = str(row.get("scenario") or "")
     if scenario.startswith("reader") or scenario == "memory-soak":
         if "reader-opened" not in event_names:
@@ -303,6 +398,7 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for key in [
             "p50Ms", "p95Ms", "p99Ms", "maxMs", "missedVsyncEquivalents", "deadlineOverrunRate",
             "inputToVisibleMedianMs", "inputToVisibleP95Ms", "inputToSettledMedianMs", "inputToSettledP95Ms",
+            "browseTileVisibleMedianMs", "browseTileVisibleP95Ms",
             "inputWindowP95Ms", "inputWindowP99Ms", "inputWindowMissedVsyncEquivalents", "inputWindowMissedVsyncRate", "inputWindowDeadlineOverrunRate",
         ]:
             item[key + "MedianOfRuns"] = rnd(median(values(key)))

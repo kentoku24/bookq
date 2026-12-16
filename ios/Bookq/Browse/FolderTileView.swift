@@ -20,6 +20,8 @@ struct FolderTileView: View {
     /// spec §6 `.off-unavail` — offline/connecting + no download record:
     /// greyscale + dimmed + "オフライン" badge (tap rejected upstream).
     var unavailable: Bool = false
+    /// DEBUG perf-harness tile ordinal (-1 in ordinary use).
+    var perfIndex: Int = -1
 
     @EnvironmentObject private var model: AppModel
 
@@ -95,8 +97,10 @@ struct FolderTileView: View {
     }
 
     private var cover: some View {
-        RemoteImageView(url: coverURL, contentMode: .fill)
-            .clipped()
+        RemoteImageView(url: coverURL, contentMode: .fill) { _ in
+            if perfIndex >= 0 { PerfHarness.shared.imageBound(index: perfIndex) }
+        }
+        .clipped()
     }
 
     private var coverURL: URL? {

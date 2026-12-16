@@ -362,7 +362,8 @@ struct LibraryView: View {
     private func maybeAutoOpenPerfReader() {
         guard PerfHarness.shared.enabled, !perfAutoOpened,
               (PerfHarness.shared.scenario.hasPrefix("reader") || PerfHarness.shared.scenario == "memory-soak"),
-              let path = PerfHarness.argValue("perfReaderPath"), !path.isEmpty else { return }
+              let path = PerfHarness.argValue("perfReaderPath"), !path.isEmpty,
+              PerfHarness.shared.claimDriver("auto-open-reader") else { return }
         perfAutoOpened = true
         PerfHarness.shared.input("open-reader")
         openWork(path)

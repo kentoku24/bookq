@@ -73,6 +73,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     private var counters: [String: Double] = [:]
     private var pendingVisible: Set<Int> = []
     private var pendingSettled: [Int] = []
+    private var claimedDrivers: Set<String> = []
     private var displayLink: CADisplayLink?
     private var displayProxy: DisplayLinkProxy?
     private var lastTimestamp: CFTimeInterval?
@@ -160,6 +161,30 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Queue the visibility half of the image-bound → next-display-callback
+    /// pair when the target was already renderable at input time. Without this,
+    /// cache hits would never produce a post-input page-visible event and the
+    /// latency pairing would mistake a much later tier upgrade for the first
+    /// visible response.
+    func pageRenderable(index: Int) {
+        guard enabled else { return }
+        lock.lock()
+        pendingVisible.insert(index)
+        lock.unlock()
+    }
+
+    /// Process-wide one-shot guard for deterministic scenario drivers. SwiftUI
+    /// can duplicate a view task during the first tree/layout invalidation;
+    /// @State is not a reliable cross-instance automation mutex.
+    func claimDriver(_ name: String) -> Bool {
+        guard enabled else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if claimedDrivers.contains(name) { return false }
+        claimedDrivers.insert(name)
+        return true
+    }
+
     func count(_ name: String, amount: Double = 1) {
         guard enabled else { return }
         lock.lock()
@@ -169,11 +194,16 @@ final class PerfHarness: NSObject, @unchecked Sendable {
 
     private func displayTick(_ timestamp: CFTimeInterval) {
         guard enabled else { return }
+        // CADisplayLink.timestamp is the frame clock, not the callback receipt
+        // clock; it can precede work performed immediately before this callback.
+        // Use receipt time for event causality while retaining timestamp deltas
+        // as the display-interval measurement.
+        let observedAt = CACurrentMediaTime()
         var visible: [Int] = []
         var settled: [Int] = []
         lock.lock()
         if let last = lastTimestamp {
-            frames.append(FrameSample(t: timestamp, dtMs: (timestamp - last) * 1000))
+            frames.append(FrameSample(t: observedAt, dtMs: (timestamp - last) * 1000))
         }
         lastTimestamp = timestamp
         if !pendingVisible.isEmpty {
@@ -185,10 +215,10 @@ final class PerfHarness: NSObject, @unchecked Sendable {
             pendingSettled.removeAll()
         }
         for idx in visible {
-            events.append(Event(t: timestamp, type: "mark", name: "page-visible", index: idx))
+            events.append(Event(t: observedAt, type: "mark", name: "page-visible", index: idx))
         }
         for idx in settled {
-            events.append(Event(t: timestamp, type: "mark", name: "reader-settled", index: idx))
+            events.append(Event(t: observedAt, type: "mark", name: "reader-settled", index: idx))
         }
         lock.unlock()
         // Do not serialize periodic snapshots from the display callback. JSON

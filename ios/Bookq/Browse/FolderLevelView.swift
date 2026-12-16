@@ -76,7 +76,8 @@ struct FolderLevelView: View {
         guard PerfHarness.shared.enabled,
               PerfHarness.shared.scenario == "browse-scroll",
               path.isEmpty,
-              perfScrollTask == nil else { return }
+              perfScrollTask == nil,
+              PerfHarness.shared.claimDriver("browse-scroll") else { return }
         perfScrollTask = Task { @MainActor in
             // The Unity driver only exists after its tree load and fixture
             // validation. Do not begin the nominal 1s lead-in while SwiftUI
@@ -183,9 +184,16 @@ struct FolderLevelView: View {
                     ForEach(Array(stride(from: 0, to: items.count, by: cols)),
                             id: \.self) { start in
                         HStack(alignment: .top, spacing: 8) {
-                            ForEach(items[start..<min(start + cols, items.count)]) { entry in
-                                tileCell(entry)
+                            let end = min(start + cols, items.count)
+                            ForEach(Array(items[start..<end].enumerated()), id: \.element.id) { pair in
+                                let perfIndex = start + pair.offset
+                                tileCell(pair.element, perfIndex: perfIndex)
                                     .frame(width: w, alignment: .top)
+                                    .onAppear {
+                                        if PerfHarness.shared.enabled {
+                                            PerfHarness.shared.mark("tile-needed", index: perfIndex)
+                                        }
+                                    }
                             }
                             ForEach(0..<max(0, start + cols - items.count),
                                     id: \.self) { _ in
@@ -208,16 +216,16 @@ struct FolderLevelView: View {
     }
 
     @ViewBuilder
-    private func tileCell(_ entry: BrowseTile) -> some View {
+    private func tileCell(_ entry: BrowseTile, perfIndex: Int) -> some View {
         switch entry {
         case .folder(let path, let node):
-            folderCell(path: path, node: node)
+            folderCell(path: path, node: node, perfIndex: perfIndex)
         case .selfTile(let path, let node):
-            selfCell(path: path, node: node)
+            selfCell(path: path, node: node, perfIndex: perfIndex)
         }
     }
 
-    private func folderCell(path: String, node: TreeNode) -> some View {
+    private func folderCell(path: String, node: TreeNode, perfIndex: Int) -> some View {
         let entry = (path: path, node: node)
         let leaves = library.leafPaths(under: entry.path)
         let pres = visibility.presentation(
@@ -246,7 +254,8 @@ struct FolderLevelView: View {
                         leaves: leaves,
                         meta: entry.node.metadata,
                         vis: pres,
-                        unavailable: unavail
+                        unavailable: unavail,
+                        perfIndex: perfIndex
                     )
                     .contentShape(Rectangle())
                 }
@@ -272,7 +281,7 @@ struct FolderLevelView: View {
         .id(entry.path)
     }
 
-    private func selfCell(path: String, node: TreeNode) -> some View {
+    private func selfCell(path: String, node: TreeNode, perfIndex: Int) -> some View {
         let entry = (path: path, node: node)
         // spec §6: a self tile is always episode-like — grey unless its
         // own record is downloaded.
@@ -284,7 +293,8 @@ struct FolderLevelView: View {
             Button { onOpen(entry.path) } label: {
                 SelfTileView(node: entry.node, path: entry.path,
                              layout: model.config.layoutMode,
-                             unavailable: unavail)
+                             unavailable: unavail,
+                             perfIndex: perfIndex)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -385,6 +395,8 @@ struct SelfTileView: View {
     /// spec §6 `.off-unavail` — same offline badge treatment as
     /// FolderTileView.
     var unavailable: Bool = false
+    /// DEBUG perf-harness tile ordinal (-1 in ordinary use).
+    var perfIndex: Int = -1
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
@@ -421,7 +433,9 @@ struct SelfTileView: View {
     }
 
     private var cover: some View {
-        RemoteImageView(url: coverURL, contentMode: .fill)
+        RemoteImageView(url: coverURL, contentMode: .fill) { _ in
+            if perfIndex >= 0 { PerfHarness.shared.imageBound(index: perfIndex) }
+        }
             .frame(maxWidth: .infinity)
             .aspectRatio(layout == .tile ? 2.0 / 3.0 : 1, contentMode: .fill)
             .clipped()

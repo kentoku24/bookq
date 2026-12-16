@@ -947,9 +947,22 @@ struct ReaderView: View {
     /// counter/slider/external display move with the gesture (web parity).
     private func applyLanding(_ idx: Int, in work: ReaderWork) {
         currentIdx = idx
+        markPerfTargetIfAlreadyRenderable(idx, in: work)
         scheduleSave()
         prefetch(around: idx, in: work)
         publishExternal()
+    }
+
+    /// Input→visible latency must account for cache hits. A prefetched target
+    /// often has no new image-bound callback after the input because its image
+    /// is already memory-resident; in that case the first post-input display
+    /// callback is the correct visible mark.
+    private func markPerfTargetIfAlreadyRenderable(_ idx: Int, in work: ReaderWork) {
+        guard PerfHarness.shared.enabled,
+              work.images.indices.contains(idx), !work.images[idx].isSpacer,
+              let url = imageURL(work: work, idx: idx, fast: true),
+              RemoteImageLoader.shared.image(for: url) != nil else { return }
+        PerfHarness.shared.pageRenderable(index: idx)
     }
 
     // MARK: - Page-turn drag
@@ -1098,7 +1111,8 @@ struct ReaderView: View {
     private func startPerfTapDriverIfNeeded(work w: ReaderWork) {
         guard PerfHarness.shared.enabled, perfTapTask == nil else { return }
         let scenario = PerfHarness.shared.scenario
-        guard scenario == "reader-tap" || scenario == "memory-soak" || scenario == "reader-swipe" else { return }
+        guard scenario == "reader-tap" || scenario == "memory-soak" || scenario == "reader-swipe",
+              PerfHarness.shared.claimDriver("reader-input:" + scenario) else { return }
         perfTapTask = Task { @MainActor in
             let hot = PerfHarness.argValue("perfCacheState") == "hot" && scenario != "memory-soak"
             if hot {

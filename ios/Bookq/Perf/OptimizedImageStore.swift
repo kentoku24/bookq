@@ -52,7 +52,6 @@ final class OptimizedImageStore {
         guard let entry = memory[url] else { return nil }
         useClock += 1
         memory[url]?.lastUse = useClock
-        PerfHarness.shared.count("imageMemoryHits")
         return entry.image
     }
 
@@ -72,7 +71,10 @@ final class OptimizedImageStore {
     }
 
     func load(_ url: URL, priority: Int) async -> UIImage? {
-        if let hit = cachedImage(for: url) { return hit }
+        if let hit = cachedImage(for: url) {
+            PerfHarness.shared.count("imageMemoryHits")
+            return hit
+        }
         let waiterID = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -95,6 +97,7 @@ final class OptimizedImageStore {
     private func register(url: URL, priority: Int, waiterID: UUID,
                           continuation: CheckedContinuation<UIImage?, Never>) {
         if let hit = cachedImage(for: url) {
+            PerfHarness.shared.count("imageMemoryHits")
             continuation.resume(returning: hit)
             return
         }
@@ -148,6 +151,9 @@ final class OptimizedImageStore {
         }
         let continuations = request.continuations.values
         request.continuations.removeAll()
+        if continuations.isEmpty && image != nil {
+            PerfHarness.shared.count("orphanedDecodes")
+        }
         for continuation in continuations {
             continuation.resume(returning: image)
         }
@@ -160,6 +166,7 @@ final class OptimizedImageStore {
         if let old = memory.removeValue(forKey: url) { memoryBytes -= old.bytes }
         memory[url] = MemoryEntry(image: image, bytes: cost, lastUse: useClock)
         memoryBytes += cost
+        PerfHarness.shared.count("imageBytesBound", amount: Double(cost))
         while memoryBytes > memoryBudget {
             let victim = memory
                 .filter { (pinCounts[$0.key] ?? 0) == 0 }

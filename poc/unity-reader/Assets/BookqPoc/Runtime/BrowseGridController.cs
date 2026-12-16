@@ -110,6 +110,7 @@ public sealed class BrowseGridController : MonoBehaviour {
 
     private void Activate(Cell cell) {
         cell.go.SetActive(true);
+        perf.Mark("tile-needed", cell.index);
         var entry = entries[cell.index];
         var url = api.CoverUrl(entry.node, entry.path, config.thumbWidth);
         if (url == cell.boundUrl) return;
@@ -118,6 +119,14 @@ public sealed class BrowseGridController : MonoBehaviour {
         var generation = cell.generation;
         cell.cts?.Cancel();
         cell.cts = new CancellationTokenSource();
+        // Visible cells own a pin for the whole load lifecycle, not only after
+        // decode completion; otherwise an over-budget insert can evict the
+        // visible texture before this controller ever protects it.
+        if (!string.IsNullOrEmpty(url) && cell.boundUrl != url) {
+            if (!string.IsNullOrEmpty(cell.boundUrl)) pipeline.Unpin(cell.boundUrl);
+            pipeline.Pin(url);
+            cell.boundUrl = url;
+        }
         if (!string.IsNullOrEmpty(url)) _ = LoadCover(cell, url, generation, cell.cts.Token);
     }
 
@@ -136,9 +145,6 @@ public sealed class BrowseGridController : MonoBehaviour {
         try {
             var texture = await pipeline.LoadAsync(url, priority: 50, token);
             if (token.IsCancellationRequested || generation != cell.generation || texture == null) return;
-            pipeline.Pin(url);
-            if (!string.IsNullOrEmpty(cell.boundUrl) && cell.boundUrl != url) pipeline.Unpin(cell.boundUrl);
-            cell.boundUrl = url;
             cell.renderer.sharedMaterial.mainTexture = texture;
             perf.ImageBound(cell.index);
         } catch (OperationCanceledException) {

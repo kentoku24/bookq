@@ -64,6 +64,12 @@ public sealed class PerfRecorder {
         }
     }
 
+    // Cache-hit counterpart to ImageBound: queue only the next-display-callback
+    // visibility mark when no new image binding is needed after an input.
+    public void PageRenderable(int index) {
+        lock (gate) pendingVisible.Add(index);
+    }
+
     public void AddEvent(string type, string name, int index = -1) {
         lock (gate) {
             events.Add(new PerfEvent { t = Now, type = type, name = name, index = index });

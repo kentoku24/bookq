@@ -32,7 +32,9 @@ static double gLastTimestamp = 0;
         gVsyncRead = (gVsyncRead + 1) % kVsyncCapacity;
     }
     gVsyncIntervals[gVsyncWrite] = dt;
-    gVsyncTimestamps[gVsyncWrite] = link.timestamp;
+    // Event ordering needs callback receipt time. link.timestamp is the frame
+    // clock and can precede image-bound/input marks made just before this tick.
+    gVsyncTimestamps[gVsyncWrite] = CACurrentMediaTime();
     gVsyncWrite = next;
     os_unfair_lock_unlock(&gVsyncLock);
 }

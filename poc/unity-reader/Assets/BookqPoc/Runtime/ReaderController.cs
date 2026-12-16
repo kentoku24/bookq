@@ -229,7 +229,18 @@ public sealed class ReaderController : MonoBehaviour {
         if (instant) pos = target;
         var first = work.spreads[target][0];
         currentIdx = first;
+        MarkPerfTargetIfAlreadyRenderable(currentIdx);
         PrefetchAround(currentIdx);
+    }
+
+    // A memory-resident target produces no new image-bound event after the
+    // input. Queue its next-display-callback visible mark directly so cache-hit
+    // input latency is measured as a frame response rather than being paired
+    // with a much later unrelated tier upgrade.
+    private void MarkPerfTargetIfAlreadyRenderable(int idx) {
+        if (idx < 0 || idx >= work.images.Count || work.images[idx].isSpacer) return;
+        var url = UrlFor(work.images[idx], settled: false);
+        if (pipeline.HasMemory(url)) perf.PageRenderable(idx);
     }
 
     private void UpdateChase() {
@@ -432,13 +443,18 @@ public sealed class ReaderController : MonoBehaviour {
         var generation = pv.generation;
         pv.cts?.Cancel();
         pv.cts = new CancellationTokenSource();
+        // Pin while the fetch is still in flight. Otherwise an over-budget
+        // completion can be evicted inside AddMemory before the visible cell
+        // has its first chance to protect the texture.
+        if (pv.boundUrl != url) {
+            if (!string.IsNullOrEmpty(pv.boundUrl)) pipeline.Unpin(pv.boundUrl);
+            pipeline.Pin(url);
+            pv.boundUrl = url;
+        }
         try {
             var priority = Mathf.Abs(spreadIndex - Mathf.RoundToInt(pos)) == 0 ? 100 : 80;
             var texture = await pipeline.LoadAsync(url, priority, pv.cts.Token);
             if (pv.cts.IsCancellationRequested || generation != pv.generation || texture == null) return;
-            pipeline.Pin(url);
-            if (!string.IsNullOrEmpty(pv.boundUrl) && pv.boundUrl != url) pipeline.Unpin(pv.boundUrl);
-            pv.boundUrl = url;
             pv.renderer.sharedMaterial.mainTexture = texture;
             pv.aspect = Mathf.Max(0.05f, (float)texture.width / Mathf.Max(1, texture.height));
             perf.ImageBound(pv.pageIndex);

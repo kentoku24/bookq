@@ -34,7 +34,6 @@ final class RemoteImageLoader: ObservableObject {
             return OptimizedImageStore.shared.cachedImage(for: url)
         }
         guard let hit = cache.object(forKey: url.absoluteString as NSString) else { return nil }
-        PerfHarness.shared.count("imageMemoryHits")
         return hit
     }
 
@@ -42,7 +41,10 @@ final class RemoteImageLoader: ObservableObject {
         if PerfHarness.shared.optimizedPipeline {
             return await OptimizedImageStore.shared.load(url, priority: priority)
         }
-        if let hit = image(for: url) { return hit }
+        if let hit = image(for: url) {
+            PerfHarness.shared.count("imageMemoryHits")
+            return hit
+        }
         if let existing = inFlight[url] { return await existing.value }
         let epoch = cacheEpoch
         let task = Task<UIImage?, Never> { [api, offlineResolver, fetcher] in
@@ -50,6 +52,7 @@ final class RemoteImageLoader: ObservableObject {
                let img = UIImage(contentsOfFile: local.path) {
                 guard self.cacheEpoch == epoch else { return nil }
                 let cost = Int(img.size.width * img.size.height * 4)
+                PerfHarness.shared.count("imageBytesBound", amount: Double(cost))
                 self.cache.setObject(img, forKey: url.absoluteString as NSString, cost: cost)
                 return img
             }
@@ -70,6 +73,7 @@ final class RemoteImageLoader: ObservableObject {
                 }
                 guard self.cacheEpoch == epoch else { return nil }
                 let cost = Int(img.size.width * img.size.height * 4)
+                PerfHarness.shared.count("imageBytesBound", amount: Double(cost))
                 self.cache.setObject(img, forKey: url.absoluteString as NSString, cost: cost)
                 return img
             } catch {
@@ -189,10 +193,6 @@ struct RemoteImageView: View {
         // ⚠️ is reserved for a fetch that actually failed.
         guard let url else { return }
         let img = await RemoteImageLoader.shared.load(url)
-        if let img, PerfHarness.shared.optimizedPipeline {
-            PerfHarness.shared.count("imageBytesBound", amount: Double(
-                Int(img.size.width * img.scale) * Int(img.size.height * img.scale) * 4))
-        }
         // `.task(id: url)` cancels this task when the url changes (tier
         // flip, spread regroup). The awaited loader call still returns —
         // without this guard a slow stale fetch would overwrite the newer

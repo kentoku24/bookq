@@ -17,7 +17,6 @@ public sealed class ImagePipeline {
     private sealed class CacheEntry {
         public Texture2D texture;
         public long bytes;
-        public int pins;
         public long lastUse;
     }
 
@@ -35,6 +34,7 @@ public sealed class ImagePipeline {
     private readonly PerfRecorder perf;
     private readonly string bearerToken;
     private readonly Dictionary<string, CacheEntry> memory = new();
+    private readonly Dictionary<string, int> pinCounts = new();
     private readonly Dictionary<string, SharedRequest> inflight = new();
     private readonly List<SharedRequest> queued = new();
     private readonly object gate = new();
@@ -67,15 +67,24 @@ public sealed class ImagePipeline {
         return null;
     }
 
+    // Measurement-only residency probe. Unlike TryGetMemory this does not count
+    // a cache hit merely because the harness is deciding whether the target was
+    // already renderable at input time.
+    public bool HasMemory(string url) {
+        lock (gate) return memory.ContainsKey(url);
+    }
+
     public void Pin(string url) {
         lock (gate) {
-            if (memory.TryGetValue(url, out var entry)) entry.pins++;
+            pinCounts[url] = pinCounts.TryGetValue(url, out var count) ? count + 1 : 1;
         }
     }
 
     public void Unpin(string url) {
         lock (gate) {
-            if (memory.TryGetValue(url, out var entry)) entry.pins = Math.Max(0, entry.pins - 1);
+            if (!pinCounts.TryGetValue(url, out var count)) return;
+            if (count <= 1) pinCounts.Remove(url);
+            else pinCounts[url] = count - 1;
         }
     }
 
@@ -261,6 +270,7 @@ public sealed class ImagePipeline {
             }
             memory[url] = new CacheEntry { texture = texture, bytes = cost, lastUse = ++useClock };
             memoryBytes += cost;
+            perf.Count("imageBytesBound", cost);
             EvictLocked();
         }
     }
@@ -269,7 +279,7 @@ public sealed class ImagePipeline {
         var budget = (long)config.textureBudgetMiB * 1024 * 1024;
         while (memoryBytes > budget) {
             var candidate = memory
-                .Where(kv => kv.Value.pins == 0)
+                .Where(kv => !pinCounts.ContainsKey(kv.Key))
                 .OrderBy(kv => kv.Value.lastUse)
                 .Select(kv => kv.Key)
                 .FirstOrDefault();

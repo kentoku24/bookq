@@ -320,7 +320,12 @@ final class AppModel: ObservableObject {
                 try? await api.deleteReadingPosition()
             }
             #endif
-            Task { await progress.syncWithServer() }
+            // Reading-position sync is production state outside the renderer/
+            // pipeline comparison surface and can otherwise overlap the first
+            // measured input window in perf launches.
+            if !PerfHarness.shared.enabled {
+                Task { await progress.syncWithServer() }
+            }
             pair.bootResume()
             print("[bookq] boot: probe ok")
         } catch APIError.unauthorized {
