@@ -27,6 +27,7 @@ mod assetlinks;
 mod auth;
 #[cfg(test)]
 mod conformance_vectors;
+mod dims;
 mod folders;
 mod guest;
 // #573: `--healthcheck` — the image has no shell for a compose probe.

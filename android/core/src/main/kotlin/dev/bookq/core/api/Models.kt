@@ -74,11 +74,21 @@ data class Facets(
     val tags: List<String> = emptyList(),
 )
 
-/** `/api/v1/images` — direct children only, non-recursive. */
+/** `/api/v1/images` — direct children only, non-recursive. `sizes`
+ *  (optional) is aligned with `images`: each page's displayed pixel size
+ *  read from its header, null where unknown. Absent for archives/PDF. */
 @Serializable
 data class ImagesResponse(
     val folder: String,
     val images: List<String>,
+    val sizes: List<PagePixelSize?>? = null,
+)
+
+/** One page's displayed pixel size (EXIF orientation already applied). */
+@Serializable
+data class PagePixelSize(
+    val w: Int,
+    val h: Int,
 )
 
 /** `/api/v1/reading-positions` record — per-folder LWW, opaque folder. */

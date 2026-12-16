@@ -1703,7 +1703,7 @@
     },
     "/api/v1/images": {
       "get": {
-        "description": "`folder` が通常ディレクトリなら直下の画像名、書庫ファイルなら\n書庫内エントリ名、書庫内プレフィックスならその配下の相対名を返す。\n再帰しない（直下のみ）。順序は natural sort（漢数字正規化含む）。\n",
+        "description": "`folder` が通常ディレクトリなら直下の画像名、書庫ファイルなら\n書庫内エントリ名、書庫内プレフィックスならその配下の相対名を返す。\n再帰しない（直下のみ）。順序は natural sort（漢数字正規化含む）。\n\n通常ディレクトリでは任意の `sizes` が付くことがある。各ページの\n画像ヘッダだけを読んだ表示上のピクセル寸法で、画像本体を取得する前に\n見開きを配置するためのもの。クライアントは `sizes` が無くても\n動かなければならない（従来どおり画像ヘッダから学習する）。\n",
         "operationId": "listImages",
         "parameters": [
           {
@@ -1737,6 +1737,28 @@
                       "folder": "Series/empty",
                       "images": []
                     }
+                  },
+                  "sized": {
+                    "summary": "ページ寸法つき（p02 は SVG など寸法なし）",
+                    "value": {
+                      "folder": "Series/vol2",
+                      "images": [
+                        "p00.jpg",
+                        "p01.jpg",
+                        "p02.svg"
+                      ],
+                      "sizes": [
+                        {
+                          "h": 1700,
+                          "w": 1200
+                        },
+                        {
+                          "h": 1700,
+                          "w": 2400
+                        },
+                        null
+                      ]
+                    }
                   }
                 },
                 "schema": {
@@ -1747,6 +1769,34 @@
                     "images": {
                       "items": {
                         "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "sizes": {
+                      "description": "`images` と同じ長さ・同じ順のページ寸法（optional）。\n画像ヘッダだけから読む（JPEG SOF / PNG IHDR / GIF / BMP /\nWebP VP8・VP8L・VP8X / AVIF ispe）。値は表示上の寸法で、\nJPEG の EXIF orientation 5〜8 と AVIF の irot 90°/270° は\nw と h を入れ替えて返す（`<img>.naturalWidth` /\n`UIImage.size` と一致）。\n\n要素が `null` のページは寸法が分からない（SVG、ヘッダが\n読めない、まだ測っていない）。そのページは従来どおり\n画像ヘッダから学習する。\n\nキー自体が無いのは次のとき: 書庫・書庫内プレフィックス・\nPDF（エントリのヘッダは展開の先にあり、PDF のページ寸法は\n描画時に決まる）、空フォルダ、全ページが `null` のとき。\n\nサーバはフォルダ単位で寸法をキャッシュする（フォルダの\nmtime がキー）。初めて開くフォルダでは一覧の応答を\n遅らせないよう待ち時間に上限があり、間に合わなかった\nページは `null` で返る。測定は裏で続くので、同じフォルダを\n次に一覧したときは揃っている。\n",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "properties": {
+                              "h": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "w": {
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "w",
+                              "h"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "type": "array"
                     }

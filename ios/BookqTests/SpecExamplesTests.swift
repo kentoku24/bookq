@@ -43,6 +43,10 @@ final class SpecExamplesTests: XCTestCase {
         let images: ImagesResponse = try decode(ImagesResponse.self, "listImages")
         XCTAssertEqual(images.folder, "Series/vol1")
         XCTAssertEqual(images.images, ["p00.jpg", "p01.jpg", "p02.jpg"])
+        XCTAssertNil(images.sizes)
+
+        let sized: ImagesResponse = try decode(ImagesResponse.self, "listImages", "sized")
+        XCTAssertEqual(sized.sizes, [PagePixelSize(w: 1200, h: 1700), PagePixelSize(w: 2400, h: 1700), nil])
 
         let search: SearchResponse = try decode(SearchResponse.self, "search")
         XCTAssertEqual(search.total, 1)

@@ -86,6 +86,11 @@ export interface paths {
          * @description `folder` が通常ディレクトリなら直下の画像名、書庫ファイルなら
          *     書庫内エントリ名、書庫内プレフィックスならその配下の相対名を返す。
          *     再帰しない（直下のみ）。順序は natural sort（漢数字正規化含む）。
+         *
+         *     通常ディレクトリでは任意の `sizes` が付くことがある。各ページの
+         *     画像ヘッダだけを読んだ表示上のピクセル寸法で、画像本体を取得する前に
+         *     見開きを配置するためのもの。クライアントは `sizes` が無くても
+         *     動かなければならない（従来どおり画像ヘッダから学習する）。
          */
         get: operations["listImages"];
         put?: never;
@@ -1005,6 +1010,32 @@ export interface operations {
                     "application/json": {
                         folder: string;
                         images: string[];
+                        /**
+                         * @description `images` と同じ長さ・同じ順のページ寸法（optional）。
+                         *     画像ヘッダだけから読む（JPEG SOF / PNG IHDR / GIF / BMP /
+                         *     WebP VP8・VP8L・VP8X / AVIF ispe）。値は表示上の寸法で、
+                         *     JPEG の EXIF orientation 5〜8 と AVIF の irot 90°/270° は
+                         *     w と h を入れ替えて返す（`<img>.naturalWidth` /
+                         *     `UIImage.size` と一致）。
+                         *
+                         *     要素が `null` のページは寸法が分からない（SVG、ヘッダが
+                         *     読めない、まだ測っていない）。そのページは従来どおり
+                         *     画像ヘッダから学習する。
+                         *
+                         *     キー自体が無いのは次のとき: 書庫・書庫内プレフィックス・
+                         *     PDF（エントリのヘッダは展開の先にあり、PDF のページ寸法は
+                         *     描画時に決まる）、空フォルダ、全ページが `null` のとき。
+                         *
+                         *     サーバはフォルダ単位で寸法をキャッシュする（フォルダの
+                         *     mtime がキー）。初めて開くフォルダでは一覧の応答を
+                         *     遅らせないよう待ち時間に上限があり、間に合わなかった
+                         *     ページは `null` で返る。測定は裏で続くので、同じフォルダを
+                         *     次に一覧したときは揃っている。
+                         */
+                        sizes?: ({
+                            w: number;
+                            h: number;
+                        } | null)[];
                     };
                 };
             };
