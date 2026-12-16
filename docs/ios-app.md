@@ -1,7 +1,9 @@
 # iOS ネイティブクライアント (`ios/`)
 
-SwiftUI 製の iOS/iPadOS クライアント。iOS 17+、依存ゼロ（URLSession/Keychain/
-CryptoKit/Vision のみ）。認証 + ブラウズ + 本リーダー（spread/chapter/進捗同期）。
+SwiftUI + UIKit 製の iOS/iPadOS クライアント。iOS 18+、依存ゼロ（URLSession/
+Keychain/CryptoKit/ImageIO/Vision のみ）。認証 + ブラウズ + 本リーダー
+（spread/chapter/進捗同期）。2026-12 にリーダー・画像パイプライン・シェルを
+全面的に書き直した（設計: `docs/superpowers/specs/2026-12-15-ios-reader-rewrite-design.md`）。
 
 ## ビルド
 
@@ -93,116 +95,165 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 
 | パス | 役割 |
 |------|------|
-| `Bookq/BookqApp.swift`, `AppModel.swift` | ルーティング（onboarding→login→library） |
+| `Bookq/BookqApp.swift`, `AppModel.swift` | ルーティング（onboarding→login→library）、リーダー表示の一本化（`openWork`）、画像パイプラインのスコープ管理 |
+| `Onboarding/MainTabView.swift` | `TabView`（ライブラリ / ダウンロード、`.sidebarAdaptable`）+ リーダー用の唯一の `fullScreenCover` |
 | `Config/AppConfig.swift` | serverURL・原本/正規化切替（UserDefaults） |
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
-| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗 |
-| `Browse/` | タイル/リスト/カードグリッド・認証付き画像ローダ |
-| `Reader/` | リーダー（`ReaderModel`=spread/chapter 組立、`ReaderView`=UI、`ZoomableScrollView`=ズーム、`ProgressSync`=進捗同期、`OverviewView`=複数ページグリッド） |
+| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗・フォルダ名検索 |
+| `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面 |
+| `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
+| `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 
-## リーダー仕様（web parity）
+## リーダー
 
-- 縦=1ページ / 横=spread（spreadOffset 0=通常ペア、1=表紙単独、spread 離脱で 0 に
-  リセット）を `spread.js` 通りに再現。
-  RTL: 右端=最初のページ。タップゾーンは端30%=送り / 反対端30%=戻し /
-  中央=UI トグルで、`tapForward` 相当の方向切替ボタンあり
-  （セッション限定・デフォルト左=次）。
-- ページ送りは TabView ではなく自前の ZStack ページャ。視覚状態は連続値
-  `pos`（spread 単位、小数=めくり途中）で、**全スプレッドが
-  `(pos - index) * 幅` で一様に並進するスライド式**（web strip の
-  translate と同じモデル）— pos 上昇で現在 spread が右へ出て次が
-  左から入ってきて中央へ、pos 下降で前 spread が右から入って現在が
-  左へ出る。旧スタック式（floor のみ移動・ceil 静止+scrim の
-  ページめくり風）は「めくったページがどこへ行ったか分かりにくい」
-  とのユーザ報告で置き換え。1 つの式で両方向を表現するため、ドラッグ中
-  の指の反転は向きの再判定なしに `pos` が原点を通って戻るだけで
-  処理できる。`PageTurnMath` 純粋関数がドラッグデルタ・端ラバーバンド・
-  コミット方向判定を担当。
-  ドラッグと ←/→ キーは**章をまたぐ**（本全体 `[0, spreads.count-1]`
-  にクランプ、両端のみラバーバンド→バウンスバック）。タップゾーン・
-  スワイプ・矢印キーの全ページ送り操作が章跨ぎ可 — エピソード間の
-  移動は「最後のページでの送り」「最初のページでの戻し」でのみ起きる
-  （**web/Android はスワイプ・キーを章内 clamp するが、iOS はユーザ
-  要望で意図的に全操作を章跨ぎにしている差異**）。コミット閾値は
-  web touchend と同じ `min(10%幅, 70pt)` + flick 予測 50%。
-  `currentIdx` はコミット開始時点で着地し、カウンタ/スライダー/外部
-  ディスプレイはアニメーションと同時に動く（web の strip 追従と同じ）。
-- **landscape 1ページモードの隣ページプレビュー (#496)**: 横画面で
-  見開きOFF のとき、現在ページを中央に維持したまま左右の余白に
-  前ページ（右）・次ページ（左）を表示する。隣は自身が current の
-  時と同じ contain-fit サイズを保ち、現在ページとの間に固定 gap
-  （10pt）を空けて画面端方向へ置く — はみ出す分は画面端でクリップ
-  （web strip の overflow と同じ振る舞い）。選択は `pos` 駆動の
-  「アクティブペアの外側」ルール（`ReaderWork.neighborSpreads`）で、
-  めくり中にスライド面とマージンへ同じページが二重に出ない。
-  フレーム計算は `ReaderWork.neighborFrames`（`spreadFit` 再利用）。
-  プレビューは pager 最背面・hit-test/VoiceOver 無効の装飾レイヤで、
-  タップは `SpatialTapGesture` がプレビューフレームとの交差を先に
-  判定して `snapTo` で直接ジャンプ（「見えているページをタップ」）。
-  本の端では存在しない側は黒のまま。外部ディスプレイ投影も同じ
-  レイアウトを settled ±1 で適用（非対話なので視覚のみ）。
-  **web parity との差異**: web は `gapBefore()` が隣を覗かせない
-  仕様のまま — `app/` frozen (#410) のため Web 側は #473 の
-  frontend 移設後にフォローアップ予定。
-- ページスライダーは**現在エピソード (章) のみにスコープ**
-  （web `syncChapterSlider`/`idxToChapterSlider`/`chapterSliderToIdx`
-  相当の `chapterSliderMax`/`idxToChapterSlider`/`chapterSliderToIdx`
-  を `ReaderWork` に実装）。RTL: 右端=章の最初のページ、左端=最後の
-  ページ。章をまたいだ時点で範囲が新しい章に追従する。スライダーから
-  他エピソードへは飛べない（ジャンプはページ送りのみ）。
-- 連打は合流しない: タップ毎に `posTarget` が 1 spread 進み、`pos` が
-  定速チェイスで追従する。10 taps/s 程度でも各タップが 1 ページ送りとして
-  計上され、ページは連続値を通って高速にめくれる（アニメーションの
-  キューイングは発生しない）。
-- 章結合: 兄弟 leaf を一続きで読み、各章境の前にスペーサーを挿入して
-  spread ペア境界に揃える（app.js と同一式 `(startIdx-spreadOff+2)%2`）。
-- 進捗は常に「leaf パス + 章ローカル page」で保存・同期（`sync.js`
-  と同じワイヤ {folder,page,total,ts}、2s デバウンス+バックオフ）。
-- ズームは UIScrollView ベース（pinch/pan のみ、double-tap 拡大なし）。
-  1x 時は pan ジェスチャを無効化して外側ページングにスワイプを渡す。
-  ピンチ中は `onPinchState` でページドラッグを停止する。
-- 複数ページ（`overview.js` 相当）: 右上グリッドボタン or ピンチインで
-  `OverviewView` を開く。章見出し・章ローカルページ番号・現ページ
-  ハイライト・現ページへ 1/3 位置スクロール・タップジャンプ
-  （ページャと同じアニメーションで遷移）。
-- キーボード（iPad/外付け）: ←=次 / →=前（章跨ぎ可、両端で no-op）/
-  Home=即時で章頭・End=章末 spread 先頭ページへアニメーション遷移
-  （web `spreads[r.hi].pages[0]` と同じ着地）/ G=複数ページ
-  （web・Android と同じ RTL 規約）。
-- chrome 配置は向きで分岐: **縦=従来の上部バー+下部スライダー**、
-  **横=左右分割レール+下部コーナーのタップ方向ボタン**。見開きは
-  高さ制約 fit で上下に余裕がなく左右に大きな余白ができるため、
-  iPhone Duo HIG の "vertical controls" 指針（側面レールで
-  コンテンツ縦幅を確保）に倣いつつ、Web クライアントの
-  `#tapmode-controls`（画面下部左右のタップ方向ボタン）にも準拠する。
-  - **左レール**（leading・上→下・上寄せ）: 閉じる / 見開き on/off /
-    見開きずらし（spread 時のみ）
-  - **右レール**（trailing）: カウンタ / 複数ページ / ⋯メニュー /
-    縦章スライダー（`VerticalSlider`、上=章先頭・下=章末・下ドラッグ
-    で進む）
-  - **下部コーナー**: ◀=左タップで次へ（`tapForwardLeft`）を
-    bottom-left、▶=右タップで次へを bottom-right に分割配置
-    （web `#tapmode-controls` と同じ左右分割。アクティブ方向は
-    accent 強調）
-  - ⋯メニューには外部ディスプレイ切替+診断のみ残る（表示条件を
-    満たさない時はボタン自体を非表示）
-  画像は `spreadFit`/`spreadCell` 無変更で最大サイズのまま中央配置
-  — 広い AR の見開きでレールが画像端に重なり得るが、レール背後の
-  スクリムで可読性を担保する。`PairedReaderView` は対象外。
-  Android は上部バー+overflow の構成で、iOS の横置きレールとは意図的に
-  異なる。
+### 構成
 
-## ブラウズ仕様（web parity）
+```
+ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
+ ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
+ ├ ReaderChrome     SwiftUI クローム (縦: 上バー+下スクラバー / 横: 左右レール)
+ ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
+ └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
+ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主。
+                    エンジンへは ReaderEngine プロトコルで命令する
+ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
+```
 
-- タイル/リスト/カード切替（永続化）、マルチサムネスプライト、
-  単一子 flatten、self-tile（直下画像・混合フォルダの「このフォルダを読む」）、
-  `N 件` カウンタ、`続きから: <name> p.<page>` ピル。
-- ツリー自動更新: web の fill-poll 相当（3s 間隔・active 時のみ、
-  `?since=<gen>` 差分）。手動「再読み込み」は /api/v1/index/refresh + 強制再取得。
-- 隠しルート: GET で読み取り、トップレベルでフィルタ +
-  「隠しルートを表示」トグル（web の 全表示 相当）。hide/unhide 操作 UI は Phase 5。
+純粋ロジック（`PagerStrip` の RTL/LTR スロット計算、`tapIntent` の 30/40/30
+ゾーン判定、`DecodeMath`、`PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift`
+にあり、`swift test` で検証する。
+
+### ページ送り
+
+- ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
+  OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 16`（写真アプリと同じ
+  spread 間の溝）。spread s のスロットは `PagerStrip.slot(of:)`（RTL では右端が 0）。
+- タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリングで動かす。
+  連打は 1 回ごとに目標 spread を 1 つ進め、走っているスプリングの目標を差し替える
+  （止まってから動き直さない）。3 spread 以上の跳躍は目標の隣まで瞬間移動してから
+  動かす。Reduce Motion と `pageTurnAnimation=false` では即時切り替え。
+- タップ判定: 端は指を離した瞬間にめくる。中央は `doubleTapZoom` 有効時のみ 0.25 秒
+  待ってクローム切替（2 回目が来たらダブルタップズームに譲る）。`tapForwardLeft`
+  で左右の意味を入れ替える。指で内容を 8pt 以上動かしたタッチ、または離した瞬間の
+  横速度が 200pt/s を超えるタッチはスワイプとみなし、タップとしては数えない
+  （短いフリックでスワイプとタップが二重に、時に逆方向へめくれるのを防ぐ）。
+  減速中の帯を止めるだけのタップは数える。
+- 最後の spread での「次へ」で読了カード（`readerEndCard`、最初から読む / 閉じる）、
+  最初の spread での「前へ」はハプティクスのみ。章をまたぐと章名バナーを 1.5 秒出す。
+- クロームは開いた直後だけ表示し、最初のページ送りで隠す。ステータスバーと
+  ホームインジケータも連動して隠す。
+- キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
+  Home/End=章頭・章末、G=一覧、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
+- 縦=1 ページ、横=見開き（`landscapeSpread`）。見開きずらし（表紙単独）は
+  `spreadOffset`。モード切替・回転でも現在ページを保つ。章は兄弟 leaf を連結し、
+  章境にスペーサーを入れて右ページ始まりに揃える（app.js と同じ式）。
+- 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
+  「現在ページの fit 幅 + 10pt」にし、ページング用 scroll view を中央に置いて
+  `clipsToBounds=false` にする。左右の余白に前後ページが見え、スワイプで帯ごと動く。
+
+### ズーム・一覧
+
+- spread 全体をズームする（見開きの両ページをまたいでパンできる）。最大 4 倍。
+  中央ダブルタップで 2.5 倍 / 1 倍。めくると必ず 1 倍に戻る。
+- ズーム中に内容の端を 60pt 越えて離すとその方向へめくる。
+- 1.5 倍以上で止まると表示中のページを箱 × min(倍率, 3) で再デコードする。
+- 1 倍からのピンチイン（開始倍率 × 指の比率 ≤ 0.6）で一覧を開く。一覧は章見出し付き、
+  章ローカル番号、現在ページを枠で強調、タップでアニメーションなしに着地。
+
+### 画像と先読み
+
+- ページは `ReaderSession.pageRequest(_:)` が唯一の組み立て場所。箱は
+  viewport × displayScale を 128px 単位に切り上げ（回転・微小なサイズ差で別デコードを
+  作らない）。
+- 先読みは着地ごとに `PrefetchPlan.pages(around:)`（s, s+1, s-1, s+2, s-2, s+3, s+4）
+  を `ImagePipeline.prefetch` へ。表示中 spread は `.high`、保持中の隣接は `.normal`、
+  現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
+- 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
+  届いたら 0.15 秒フェードイン。
+- ページの縦横比: `/api/v1/images` の任意フィールド `sizes`（画像ヘッダから読んだ
+  ページ寸法、#735）を `AspectRatioStore` に入れ、画像が届く前から正しい形で並べる。
+  ツリーから組み立てた章は名前しか持たないため、開いた直後に現在の章と前後の章の
+  一覧をバックグラウンドで 1 回ずつ取得する。寸法が欠けた返答（サーバーが計測中の
+  フォルダ）は、その章に入ったときに 1 回だけ取り直す。`sizes` が無いサーバー・書庫・
+  PDF では従来どおりデコード時に学習し、デコードした比率がセルの配置と食い違うときだけ
+  現在 spread を保ったまま再配置する。
+
+### 進捗
+
+- 保存は従来と同じ意味: 複数章なら leaf パス + 章ローカル page、単章なら開いた
+  パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
+  非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
+  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。401/403 は再送せず捨てる。
+- 外部ディスプレイへは着地・アスペクト比判明・再構成のたびに
+  `ExternalDisplayStore.Presentation`（読む方向を含む）を公開する。
+
+### 読書設定（`ReaderPreferences`）
+
+| キー（`bookq.reader.` + ） | 既定 | 意味 |
+|---|---|---|
+| direction | rtl | 読む方向。切り替えると tapForwardLeft も追従 |
+| landscapeSpread | true | 横向きで見開き |
+| tapForwardLeft | true | 左タップで次へ |
+| pageTurnAnimation | true | タップ・キーのめくりをアニメーションする |
+| doubleTapZoom | true | 中央ダブルタップでズーム |
+| keepScreenOn | true | 読書中は消灯しない |
+| landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
+| background | black | black / gray / white |
+| haptics | true | 章移動・本の端のハプティクス |
+
+リーダー内の設定シート（`readerSettingsBtn`）とアプリの設定画面が同じ
+`ReaderPreferencesSections` を使う。
+
+## ライブラリ・シェル
+
+- ルートは `TabView`（ライブラリ / ダウンロード、iPad ではサイドバーに切替可）。
+  設定は従来どおりツールバーの `settingsBtn` からシート。
+- リーダーの表示は `MainTabView` の `fullScreenCover(item:)` 1 か所に統一
+  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。作品を開く経路は全て
+  `AppModel.openWork` を通る（ペア leader の OPEN_WORK、オフライン可読判定、
+  非表示ルートの判定）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
+  で拡大遷移する（Reduce Motion では通常の遷移）。
+- リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
+  画像スコープ確認 → `progress.syncWithServer()`（single-flight）。
+- ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
+  新しい順に最大 12 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
+  作品は親フォルダが同じでも別カード。非表示ルートとツリーに無いものは除外）→
+  「すべての作品」`N 件` → グリッド。
+- タイル: 2:3 カバー + 下端の進捗バー、題名、親名、44pt のダウンロードボタン。
+  長押しメニューは 読む / 最初から読む / ダウンロード・削除・停止 / 非表示・表示。
+  タイル/リスト/カード切替（永続化）、マルチサムネ、単一子 flatten、self-tile は従来どおり。
+- シリーズヘッダ（`seriesHeader`）: 直下に作品がある階層の先頭。「N 冊」/「全 N 話」、
+  読了数、主ボタン（`seriesPrimaryBtn`）は「続きから読む (<leaf> p.N)」または
+  「最初から読む」。
+- 検索: サーバーのメタデータ検索（作品）に、ツリーのフォルダ名一致（NFC・大文字小文字
+  無視・最大 100 件、「フォルダ名で一致」節）を加える。フォルダ名一致はオフラインでも
+  使える（ダウンロード済みの枝のみ）。
+- ダウンロード画面: 作品単位にまとめ、カバー・ページ数・サイズ・状態（完了 / 一部 N% /
+  ダウンロード中 N%）。タップで開く、スワイプで削除（確認付き。ダウンロード中の
+  作品は削除の代わりに停止）、上部に合計容量。
+- ツリー自動更新: web の fill-poll 相当（3s 間隔・active 時のみ、`?since=<gen>` 差分）。
+  手動「再読み込み」は /api/v1/index/refresh + 強制再取得。
+- 隠しルート: トップレベルでフィルタ + 「隠しルートを表示」トグル（web の 全表示 相当）。
+
+## 画像パイプライン（`Images/`）
+
+- `ImagePipeline`（actor）。読み順はメモリ → オフライン保存ファイル → ディスク
+  キャッシュ → ネットワーク。main スレッドではデコードもファイル I/O もしない。
+- 同じ URL の取得、同じ `ImageRequest` のデコードはそれぞれ 1 本にまとめる。
+  待っている全員がキャンセルし prefetch でもないときだけ下のジョブを取り消す。
+  並列上限はネットワーク 6・デコード 3、priority の高い順。
+- ImageIO で表示サイズに縮小デコード（`CGImageSourceCreateThumbnailAtIndex`）。
+  デコード前にヘッダから画素寸法を読み、`AspectRatioStore`
+  （`Application Support/bookq-aspect-ratios.json`、キーは `url.path` なので
+  `/view` と `/image` を同一視）に記録する。
+- メモリは `NSCache`（上限 min(物理メモリ/8, 384MB)、メモリ警告で破棄）。ディスクは
+  `Caches/BookqImages/<sha256(scope) 先頭16>/<sha256(url)>`、1.5GB 超で 80% まで
+  古い順に削る。scope は `host|email` — アカウント・サーバーごとに分かれる。
+- `configure`/`reset` で epoch を進め、それ以前に始まったジョブの結果はキャッシュに
+  書かない。設定画面に画像キャッシュの容量と消去がある。
+- `?w=1600` の「速い層」は廃止（`/view` は jpg/png では原本を返すため二重取得になっていた）。
 
 ## オフラインDL（web parity: `offline-core.js` + `storeAdapter.js`）
 
@@ -215,9 +266,12 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   各 leaf を `/api/v1/images?folder=` で listing → `/view/`（原本設定時 `/image/`）で
   `Documents/BookqOffline/<enc(folder)>/<name>` へ逐次保存。
   records は leaf 毎に works.json へ永続化 {pageCount,cachedCount,bytes,names,…}。
-- 読み出し: `RemoteImageLoader` が remote URL (`/view/`,`/image/`,`/thumb/`) を
-  folder+name に戻してローカル優先（SW cache-first 相当）。Reader の leaf
-  listing も `/api/v1/images` 失敗時は record の names ∩ 実在ファイルで代替。
+- 読み出し: `ImagePipeline` が remote URL (`/view/`,`/image/`,`/thumb/`) を
+  `OfflineStore.localFileURL(remoteURL:)` で folder+name に戻してローカル優先
+  （SW cache-first 相当。パスは `percentEncodedPath` を 1 回だけデコードするので
+  `%` を含むファイル名も一致する）。Reader の leaf listing も `/api/v1/images`
+  失敗時は record の names ∩ 実在ファイルで代替し、オフラインのダウンロード済み
+  作品は listing を 4 秒で打ち切って開く。
 - オフライン起動: ツリーは最終成功取得を Application Support に snapshot
   (`tree-<host>.json`)。boot probe（`/api/v1/version`）失敗でも snapshot があれば `.ready` で
   ライブラリを開き、ダウンロード済み作品を読める（web の SW cache parity）。
@@ -247,15 +301,17 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   （`PairModel.chapterRange` で現在 chapterFolder の spread 範囲に
   スコープ）、offset/入替トグル。leader が閉じると
   SET_ACTIVITY selecting。
-- `LibraryView` — leader+paired の作品タップは OPEN_WORK intent に
+- `AppModel.openWork` — leader+paired の作品タップは OPEN_WORK intent に
   ルーティング（solo リーダーは開かない）。phase→reading で
-  PairedReaderView が全画面自動表示、手動 dismiss は workEpoch 毎に
-  記憶され「同期中」バナーから再入室。
+  PairedReaderView が `MainTabView` の同じ cover に全画面表示（solo リーダー
+  表示中は閉じた後）、手動 dismiss は workEpoch 毎に `AppModel` が記憶し
+  「同期中」バナーから再入室。ペアリーダーは従来の `ZoomableScrollView` を使い、
+  新エンジンへの統合は後続。
 
 ## 外部ディスプレイ投影（USB-C → モニタ）
 
 - iOS 27+ の `ExternalNonInteractiveAccessory`（SwiftUI `.sceneAccessory`）
-  を `ReaderView` に宣言。システムが接続ディスプレイに accessory シーンを
+  を `ReaderScreen` に宣言。システムが接続ディスプレイに accessory シーンを
   作成して投影（ミラーリング解除）。非対話のため操作は端末側のみ。
 - 発動: リーダー表示中にディスプレイ接続すると自動投影（accessory の
   `isEnabled` = `userEnabled` 既定 ON）。リーダー内クロームの tv ボタンで
@@ -271,12 +327,13 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   残るため（TV では端クリップの可能性あり）。
 - `ExternalDisplayRootView`/`ExternalReaderView` は端末リーダーと同じ
   規則で描画（外部 geometry から pageMode 決定、`work.withMode` で
-  spread 再構成、`ReaderWork.spreadFit` 共有、RTL、chrome/gesture なし）。
-  画像は `RemoteImageLoader.shared` のキャッシュをそのまま共用。
+  spread 再構成、`ReaderWork.spreadFit` 共有、読む方向は `Presentation.direction`、
+  chrome/gesture なし）。画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。
-- `ReaderView` が `Presentation`（work/currentIdx/pageAR/spreadOffset/
-  landscapeSpread/urlFor）を `ExternalDisplayStore.shared` に公開。
+- `ReaderSession` が `Presentation`（work/currentIdx/pageAR/spreadOffset/
+  landscapeSpread/direction/urlFor）を `ExternalDisplayStore.shared` に公開。
+  リーダー本体は `ExternalDisplayStore` を observe しない（tv ボタンだけが observe）。
   paired（dual-reader）中は投影しない（solo リーダーのみ）。
 - iOS <27 では accessory API が無いため外部投影は無効（tv ボタン非表示）。
 
@@ -288,6 +345,10 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 - idb の HID 注入では swipe/pinch が成立しないため実機 QA が必要
 - 外部ディスプレイはシミュレータで生成できないため投影経路は実機 QA のみ
   （単体テストは state machine/レイアウト helper のみカバー）
+- ページ寸法の `sizes` は #735 のサーバーが返す。それより前のサーバー、書庫・PDF、
+  寸法が取れなかったページは、直前の実測値（既定 0.7）で仮配置してデコード時に直す
+- 縦スクロール（webtoon）モード、バックグラウンドダウンロード、ペアリーダーの
+  新エンジン統合は未対応
 
 ## テスト
 
@@ -298,13 +359,21 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   `-testToken` 起動引数で TEST_MODE サーバーへ直接接続する（fixture は
   android.yml と同じ合成木: Series/vol1+vol2, Other）。`-uitestReset`
   （または `BOOKQ_UI_TEST_RESET`）で起動毎に永続状態を初期化する —
-  ローカルの読書位置・pair-sync・レイアウト設定を init で wipe し、
-  Documents/ 配下のオフラインダウンロードとサーバー側の
+  ローカルの読書位置・pair-sync・レイアウト設定・読書設定（`bookq.reader.*`）を
+  init で wipe し、Documents/ 配下のオフラインダウンロード、画像キャッシュ
+  （`Caches/BookqImages`・アスペクト比ストア）とサーバー側の
   reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
   テスト間の状態持ち越しによるフレーク防止（#551）。タップ対象は
-  `tile:<path>` / `selfTile:<path>` / `readerClose` / `readerCounter` /
-  `layoutMenuBtn` / `offlineBtn:<path>` 等の accessibilityIdentifier
-  （Android の testTag 相当。Browse/Search/Reader/Offline の主要操作をカバー）。
+  `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
+  `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
+  `readerOverviewBtn` / `overviewCell:<idx>` / `layoutMenuBtn` /
+  `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
+  リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に
+  中央をタップして表示させる。
+- 単体テストのホストはシミュレータの `UserDefaults.standard` を共有する。
+  アプリを `-serverURL` 付きで起動したことのあるシミュレータでは値が残るため、
+  `AppModelTests` は setUp で `serverURL` を消す（CI はスクリプトが専用シミュレータを
+  毎回掃除する）。
 - CI: `.github/workflows/ios.yml`（`xcode-27` イメージ = Xcode 27 /
   iOS 27 SDK 搭載の arm64 runner。2026-10-15 に GA、ベース OS は
   macOS 27。GitHub は Xcode メジャーバージョン軸のイメージ体系に
