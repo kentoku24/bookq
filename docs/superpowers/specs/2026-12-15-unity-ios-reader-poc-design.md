@@ -114,16 +114,32 @@ SwiftUI runtime が共存し、runtime unload/memory lifecycle の制約もあ�
 
 - 計測 server は専用インスタンスとし、`LIBRARY_DIR` は合成 fixture だけを指す。
   実ライブラリをマウントした dev pool 環境では計測しない。
-- cloudflared/Funnel は使わない。simulator は loopback、実機は tailscale serve の
-  HTTPS URL のみを使う。Unity PoC に `NSAllowsArbitraryLoads` を入れない。
+- cloudflared/Funnel は使わない。simulator は loopbackを使う。physical matrixでは
+  dev containerの loopback publishへ到達するため、測定中だけ Mac LAN上の一時 TCP forwarderを
+  立てる plain HTTP経路を使ってよい。対象は synthetic fixtureと dummy tokenだけであり、
+  real library/credentialを載せたserverへ向けてはいけない。Unity/SwiftUI perf buildには
+  `NSAllowsArbitraryLoads` ではなく local-networking限定の ATS例外だけを入れ、collector /
+  forwarder processは matrix終了時に停止する。iOS Local Network privacyは unicast LAN
+  accessにも適用され、MDM/devicectlから事前付与できない。matrix開始前に両dev appの初回
+  promptを人間が承認し、runnerの endpoint preflightで到達性を確認する。再installで
+  permissionが消える端末挙動が確認された場合は、network blocked artifactを性能データと
+  混同せず、cache-reset方式または manual approval手順を先に修正するまで matrixを停止する。
 - TEST_MODE では server 側 auth は bypass され、credential自体は不要。dummy tokenは
   既存 iOS app を Ready state に入れるための client-side 都合であり、秘密ではない。
   Unity側は parityのため同じ decorative headerを付けてよいが、auth実装の対象ではない。
   非 TEST_MODE serverでは real PKCE flowが必要であり、この PoC の API layerを reuse
   してはいけない。
-- run 前に harness が `/api/v1/tree` を検査し、root が synthetic fixture の
-  allowlist（`reader_stress`, `format_work`, `archive_work.zip`, `grid_work_*`）
-  だけであることを確認する。違ったら測定しない。
+- perf launch では version/auth probe、health probe、visibility fetch/filter/judgment、
+  reading-position sync、facet/search warm-up、pair resume などの production service
+  traffic を両側とも measured workload から外す。tree/images/thumb/view 以外の API
+  traffic は renderer比較の対象ではなく、Unity vertical slice に対応実装がない
+  serviceを片側だけ走らせない。synthetic fixtureには hidden/offline workがないため、
+  perf browseでは visibility/offline filteringそのものも bypassして entry集合を固定する。
+- run 前に harness が `/api/v1/tree` を検査し、root が exactly 123個（`grid_work_001..120`
+  120個 + `reader_stress` + `format_work` + `archive_work.zip`）、`reader_stress` の image数が
+  108であることを確認する。allowlist外 rootや partial fixtureでも測定しない。加えて pinned
+  manifestから選んだ sample fileの byte size/SHA256を `/image` original fetchで検証し、
+  normalized `/view?w=1600` が JPEG/PNGを返すことを server preflightで確認する。
 - summarizer は URL/path を出さない。event schema には path ではなく synthetic
   index/page number を入れる。
 - disk cache key は per-install random key を混ぜた keyed hash とし、teardown では
@@ -134,7 +150,12 @@ SwiftUI runtime が共存し、runtime unload/memory lifecycle の制約もあ�
 - `poc/unity-reader/` — Unity project（throwaway）
 - `poc/perf-fixture/` — deterministic stress library generator
 - `poc/perf-harness/` — scenario driver / result collector / summarizer
-- `ios/Bookq/Perf/` — SwiftUI control app の DEBUG-only measurement hooks
+- `ios/Bookq/Perf/` — SwiftUI control app の measurement hooks。simulator sanity では
+  DEBUG buildを使ってよいが、authoritative physical matrix は Release optimizationを
+  必須とし、狭い `BOOKQ_PERF` compilation conditionだけで harness/token injectionを
+  有効化する。-Onone buildの frame dataを採用判断に使わない。`BOOKQ_PERF` は
+  throwaway measurement build専用の compile flagであり、production/release distribution
+  buildへ残してはならない。
 - `docs/reports/2026-12-15-unity-ios-reader-poc.md` — 最終比較レポート
 
 Unity の `Library/`, `Temp/`, `Logs/`, `obj/`, build output は commit しない。
@@ -147,12 +168,20 @@ Unity の `Library/`, `Temp/`, `Logs/`, `obj/`, build output は commit しな�
   ProMotion では 120 を狙う。`CADisableMinimumFrameDurationOnPhone` を Info.plist
   に入れ、configured rate を JSON export に記録する。
 - rendering は UGUI ScrollRect に依存しない。browse/reader とも pooled quad /
-  mesh tile で構成し、visible window だけを描画する。
+  mesh tile で構成し、visible window だけを描画する。PoCは backbuffer readbackを
+  行わないため、Metal write-only backbufferを有効化する。Unityの保守的なdefaultを
+  そのまま採用して renderer比較を不利にしない。
 - chrome/debug text は最小限。UX 評価は画像 motion が対象で、text layout は
   評価しない。
-- Input System enhanced touch を第一候補にし、touch timestamp が取れない場合は
-  callback 時刻を使う。input latency は gesture recognizer を含む近似値として
-  報告し、frame pacing を primary metric とする。
+- physical matrixの deterministic workloadは programmatic input driverを使う。event名は
+  `programmatic-*` または `tap-forward` 等の harness eventであり、生の touch timestampを
+  主指標にしない。manual touch補助入力では Unity legacy touch / SwiftUI gesture callback時刻を
+  使い、input latency は gesture recognizerを含む近似値として報告する。frame pacing を
+  primary metricとする。
+- iOS実機で Unity managed `Environment.GetCommandLineArgs()` は devicectl launch argumentsを
+  受け取れないことがある。Unity PoCは `NSProcessInfo.processInfo.arguments` を返す native
+  bridgeを持ち、managed argvより多い場合にそちらを使う。物理 matrix前に少なくとも simulator
+  で scenario/pipeline/cacheState/run/upload URLが artifactへ反映されることを確認する。
 
 ## API / domain model
 
@@ -202,14 +231,19 @@ missing -> queued -> downloading -> decoding -> ready
                        failed
 ```
 
-必須 invariant:
+必須 invariant（`optimized` arm。`stock` armは incumbent semanticsの controlであり、
+cell generationによる stale-bind防止だけを両側で保つ。stockでは view/cell消失後の
+network/decodeを abortしない挙動も比較対象に含める）:
 
 1. cancellation domainを分離する。network byte read は abort できるが、
    `DownloadHandlerTexture` の worker-thread decode は abort できない可能性がある。
    decode中の cancel は bind 禁止であり、orphaned decode として count する。
 2. coalesced request は refcount を持つ。1人の consumer が cancel しても、他の
    waiter が残る限り fetch/decode は継続する。waiter が全員居なくなった時だけ
-   network abort を試みる。
+   network abort を試みる。reader prefetch corridor が更新されたときは corridor
+   外になった URL だけを cancelし、corridor内に残る in-flight request は継続する。
+   全 corridor を毎ターン abort/restart すると、有用な cancellation ではなく
+   churn を測ることになる。
 3. cell/spread には generation を付ける。completion が来た時に
    `request.generation != cell.generation` なら texture を bind してはいけない。
    cache への保存は許可する。
@@ -218,7 +252,11 @@ missing -> queued -> downloading -> decoding -> ready
 5. visible または adjacent quad に bind されている texture は eviction できない。
    pin/refcount を持ち、pin-blocked eviction を count する。
 6. disk write が commit されるまで、その entry を disk-hit source として数えない。
-   disk write 時間は read path の時間と分けて記録する。
+   disk write は write-behindとし、input→visible critical pathで commit を待たない。
+   disk write 時間は read path の時間と分けて記録する。ただし warm seed runでは
+   process終了による commit raceを seed状態に混ぜないため、configured duration boundaryを
+   記録した後・artifact finalize前に detached disk writeを短時間 drainする。drain timeoutは
+   optimized runの disk-cache integrity failureとして invalidにする。
 7. disk cache key は keyed hash + stored URL verification で collision を検出する。
 
 Memory budget（固定値・run JSON に記録）:
@@ -226,7 +264,10 @@ Memory budget（固定値・run JSON に記録）:
 - decoded texture total: 384 MiB
 - reader prefetch: ahead 8 pages / behind 3 pages（既存仕様と同じ）
 - compressed disk cache: 512 MiB
-- network concurrency: 4
+- network concurrency: 4（`optimized` armsの explicit queue。`swiftui-stock` / `unity-parity` は
+  incumbentに近い unstructured schedulingを再現するため explicit capを付けず、artifactでは
+  concurrency=0として記録する。Unity parity側は実装上も request coalescing/pumpを通るが、
+  capが無限大なので queueing delay自体は除去される。残る implementation-shape confoundは reportへ明記する）
 - browse thumb width: 400
 - reader normalized width: 1600（既存 fast tier `PageTurnMath.fastPageWidth` と同じ）
 
@@ -249,6 +290,11 @@ skipして得をするためではない。
 
 ## Reader controller state machine
 
+perf harness では reader も page image 自体に注目し、control arm の production-only
+chrome / zoom wrapper / retry UI / external-display publish を measured surface から
+外す。これらの機能自体は重要だが、この PoC が分離したいのは renderer + image pipeline
+であり、Unity vertical slice に未実装の機能コストを framework差として数えないためである。
+
 reader visual state は少なくとも次を区別する。
 
 ```
@@ -257,6 +303,10 @@ idle -> dragging -> settling -> idle
 ```
 
 - continuous spread position `pos` を single visual truth とする
+- mounted image window も control と合わせる。settled では現位置±1 spread、
+  chase中は±3 spreadだけ実画像を active/load対象にし、それ以外は placeholder
+  または inactive にする。offscreen でも texture fetch/pin が走る幅が renderer間で
+  違うと cache pressure と frame cost を workload差で汚すためである。
 - `posTarget`・drag state・animation/chase stateを分けて記録する
 - settled は `dragging == false && pos == posTarget` の時だけ
 - spread index は rebuild 後は無効な識別子なので、prefetch/cancelは page identity
@@ -270,9 +320,24 @@ idle -> dragging -> settling -> idle
 
 ## Browse grid controller
 
-- flattened leaf entries を固定高 cell の virtualized gridで描画する
+- flattened leaf entries を固定高 cell の virtualized gridで描画する。
+  perf harness では両側とも production browse chrome・badge・progress・download
+  control・typography を除き、fixed 2:3 cover のみを描画する。cell pitch/gapは
+  SwiftUI control と同じ 8pt logical spacingに合わせ、renderer差を装飾差や
+  scroll距離差と混ぜない。
 - visible rows + small overdraw だけ GameObject を active にし、 scroll position
-  に応じて pool を recycle する
+  に応じて reuse する。fixture が固定 123 entriesの throwaway PoCでは、Unity側は
+  entry数ぶんの低コスト quad objectを事前生成して inactive化する実装でよい。
+  rendering/binding/fetch は active windowに限定することが要件であり、無制限
+  production library向けの本実装では固定サイズ pool recycleに戻す。Unityの overdraw
+  は1 rowに固定する。
+- SwiftUI perf gridも列数を固定3に揃える。端末幅による responsive column countは
+  production UXの一部だが、この synthetic comparisonでは scroll distance/visible rows/
+  fetch timingを左右する外生変数なので制御変数として固定する。LazyVStack の正確な
+  preload distance は framework-internalで固定できないため、run JSONには unknown を
+  示す `-1` を記録し、Unityの explicit 1-row overdrawとの residual confoundとして
+  reportへ明記する。cell width / row pitch / viewport logical sizeは両側の run JSONに
+  記録し、意図しない geometry driftを検出できるようにする。
 - cover は `/thumb?w=400` を使う。multi-thumb spriteやcell croppingは行わない
 - tile textは省略または最小 debug label。scroll 性能と image lifecycle が対象なので、
   production 相当の日本語 typography は扱わない
@@ -281,19 +346,41 @@ idle -> dragging -> settling -> idle
 
 ### clock / frame source
 
-- SwiftUI: DEBUG-only `PerfHarness` が `CADisplayLink` timestamp差を記録する。
+- SwiftUI: harness opt-in時の `PerfHarness` が `CADisplayLink` timestamp差を記録する。
+  simulator sanity では DEBUG を使ってよいが、physical matrix では Release + `BOOKQ_PERF`
+  buildであることを前提にする。
 - Unity: iOS native pluginが `CADisplayLink` を main runloopに登録し、timestamp差を
   ring bufferに入れる。C# はそれを読み、editor fallbackでのみ `Time.unscaledDeltaTime`
   を使う。reportではこれを「display callback interval」と呼び、Metal present の
   厳密な真値ではないことを明記する。
-- frame sample の `dtMs` は `CADisplayLink.timestamp` 差を使うが、event と frame sample
-  の causal ordering 用 `t` は callback receipt time (`CACurrentMediaTime` / native equivalent)
-  を使う。`timestamp` は frame clock であり、直前に記録された input/image-bound より
-  過去になり得るため、混ぜると page-visible が image-bound より先に見える。
-- input timestampは各アプリ内 callback 時刻。gesture recognizer latencyを含む近似値
-  なので、cross-runtimeの絶対比較は secondary metricとする。
+- frame sample の `dtMs` は `CADisplayLink.timestamp` 差を使う。frame sampleには
+  callback receipt time `t` と display frame clock `frameT` を分けて保存し、
+  `startT = frameT - dt` も記録する。event の causal ordering には receipt timeを使い、
+  frame intervalが input windowと重なるかの判定には display frame clockを使う。
+  `timestamp` は frame clockであり、直前に記録された input/image-bound より過去に
+  なり得るため、混ぜると page-visible が image-bound より先に見える。逆に delayed
+  callback receiptだけで window attributionすると、windowをまたいだ長い frameを
+  censorしてしまう。
+- input window frame attribution は `frame_start <= window_end && frame_end >= window_start`
+  の overlap判定とする。p99/deadlineの denominatorは deviceが実際に露出した refreshHz
+  ではなく、事前固定の targetFrameRate=120 を使う。ProMotionが熱/電力状態で60Hzへ落ちた
+  こと自体を悪化として隠さないためである。
+- manual input timestampは各アプリ内 callback 時刻。gesture recognizer latencyを含む近似値
+  なので、cross-runtimeの絶対比較は secondary metricとする。deterministic workloadでは
+  input event timestampを「scheduled user-input time」とし、driver task / engine Updateが
+  実際に mutationを処理した時刻へ postdateしない。main-thread backlogや次フレームまでの
+  待ちはユーザー応答性の一部なので latencyに含める。
 - run JSON には refresh rate、targetFrameRate、device、OS、arm、pipeline、tier widths、
-  prefetch radius、memory budgetを必ず含める。
+  prefetch radius、memory budget、configured durationを必ず含める。artifact final boundaryは
+  frame delta積算ではなく event/frame clockと同じ wall clockで判定する。負荷時に update batchingや
+  frame pacing差が測定窓そのものをずらすことを防ぐためである。summarizerは arm/scenario/run/
+  cache-state/client整合、fixed config値、native display clock、launch argument presence、
+  measured counter window、duration未到達、input-window tail coverage、frame clock ordering、
+  exact input count/target、browse sweep completion/duration、browse tile visibility coverage、
+  image-quiescence timeoutを検査し、欠けた artifact を aggregateへ混入させない。
+  viewport logical sizeと browse column/cell/row-pitchは artifact単体の contractに加え、
+  全 arm間でも一致を検査する。orientation/safe-area/logical-unit driftを renderer差と
+  混同しないためである。
 
 ### visibility
 
@@ -302,12 +389,26 @@ idle -> dragging -> settling -> idle
   ただし input 時点で対象ページが既に memory-residentな場合は新しい `image-bound`
   が発生しないため、harnessは input/landing 時に visibility markだけを queueし、
   cache-hit latency を後続の tier upgradeと誤 pairingさせない。
-- `page-settled`: reader stateが idle に戻り、対象 spreadが integer positionに落ちた後の
-  最初の display callback。rapid burstで途中入力が次入力により interruptされた場合、
-  その target は settleしない。summarizerは unrelated final settleへ pairingせず、
-  targetが inferできる settled sampleだけを input→settled に使う。
+- `page-settled`（artifact上のevent名は `reader-settled`）: reader stateが idle に
+  戻り、対象 spreadが integer positionに落ちた後の最初の display callback。rapid burstで
+  途中入力が次入力により interruptされた場合、その target は settleしない。summarizerは
+  unrelated final settleへ pairingせず、targetが inferできる settled sampleだけを
+  input→settled に使う。
+- programmatic turn inputは pre-turn pageを `index`、解決済み landing pageを `target`
+  に持つ。targetが存在する input→visible pairingは exact targetだけを使い、隣接ページや
+  stale tier upgradeの完了を代用しない。targetが無い legacy/manual inputだけ direction-based
+  fallbackを使う。spacerをまたぐ chapter境界で方向だけから landing pageを誤推定しない
+  ためである。
 - browse-scroll では tileが viewport/overdraw windowに入った時点を `tile-needed`
   として記録し、同じ tile index の次の `page-visible` までを tile visible latencyとする。
+
+### Unity texture creation defaults
+
+`DownloadHandlerTexture` の default は readable + mip chainであり、upload costと
+memoryを SwiftUI側より約33%増やす。PoCの page/cover textureは C# から pixel readback
+せず、mipmap chainも利用しないため、`DownloadedTextureFlags.None` で作成する。
+canonical memory accountingは width × height × 4のまま両平台共通とし、実メモリは
+phys_footprintで観測する。
 
 ### fixed device posture
 
@@ -321,11 +422,38 @@ landscapeでは spread modeになり、browse cell aspect/column数も変わる�
 
 - `cold`: fresh app process + cleared app container。server rendition cacheは両 arm共通で
   事前に warm する。
-- `warm`: 同一 install の second launch。disk cacheの効果を測る。
-- `hot`: 同一 process内 revisit。memory cacheの効果を測る。
+- `warm`: 同一 install の second launch。disk cacheの効果を測る。authoritative runnerは
+  measured cellの直前に同じ scenarioを負数 run indexの seedとして実行し、seed artifactをsummary集計から
+  除外する。seed indexは対応する measured runの符号反転にし、複数cellのseed artifactを区別できるようにする。
+  write-behind disk commitの競合で warm runの成否が変わらないよう、seed終了後に短い
+  drain windowを置く。measured optimized artifactは `diskEntriesAtStart > 0` と少なくとも1件の
+  disk hitを持たなければ invalidとする。image disk cache以外の persisted state
+  （tree snapshot、reading position、visibility/offline state）は cache-state変数に含めず、
+  perf modeでは復元・書込みを行わない。
+- `hot`: 同一 process内 revisit。memory cacheの効果を測る。測定 inputを送る前に、readerでは
+  20 forward + 20 backward turnsを input eventなしで行って初期ページへ戻り、browseでは1回の
+  down/up sweepを input eventなしで行う。この priming自体は input windowに入れない。priming終了時に
+  in-flight image requestまたは write-behind disk writeが残っている場合は image queueと disk writeが quiescentに
+  なるまで待ってから measured inputへ進み、priming由来の completion/cache-writeを measured counterへ混入させない。readerではこの後に1sのidle lead-inを置く。
+  measured artifactは少なくとも1件の memory hitを持たなければ invalidとする。
+- `cold`/`hot` は fresh installまたは fresh processから始めるため、optimized artifactの
+  `diskEntriesAtStart` は0でなければ invalidとする。cold browse run内で populateしたcacheを
+  同じrun内で再利用すること自体は legitimateなので、hit countではなく初期 occupancyを見る。
 
 これらを混ぜない。特に SwiftUI stock には disk cacheが無いので、`warm` で劣るのは
 予想される asymmetry であり、それ自体が「disk cache追加の価値」のデータになる。
+
+hot priming は測定 inputと同じ processで行われるため、network bytes/cache hit/eviction/
+decode時間などの workload counterを run累積のまま解釈してはいけない。両 harnessは
+scenario固有の measured input burst開始時（reader-openでは `open-reader`、tap系では
+`programmatic-tap-burst`、swipe系では `programmatic-swipe-burst`、browseでは
+`programmatic-scroll-sweeps`）に counter baselineを取り、configured durationの wall-clock
+boundaryで freezeした cumulative `counters` との差分 `measuredCounters` を artifactへ書く。
+warm seed determinismのための write-behind drainや artifact uploadは freeze後に行い、measurement windowを延長しない。
+summarizerの network bytes/cache hit/eviction/pipeline timingは measuredCountersを使い、
+transport/decode/disk-write failureは priming中の失敗も測定状態を汚し得るため cumulative countersで validity判定する。
+freeze境界をまたいで unwindした correctness failureだけは post-freezeでも累積counterへ記録する。
+measuredCountersが無いartifactは invalidとする。
 
 ### Event schema
 
@@ -333,9 +461,10 @@ landscapeでは spread modeになり、browse cell aspect/column数も変わる�
 {
   "client": "swiftui|unity",
   "arm": "swiftui-stock|swiftui-optimized|unity-parity|unity-optimized",
-  "scenario": "reader-tap|reader-swipe|browse-scroll|reader-open",
+  "scenario": "reader-open|reader-tap|reader-swipe|browse-scroll|memory-soak",
   "run": 3,
-  "device": {"model": "unknown", "os": "unknown", "refreshHz": 120},
+  "cacheState": "cold|warm|hot",
+  "device": {"model": "unknown", "os": "unknown", "refreshHz": 120, "nativeVsync": true},
   "config": {
     "targetFrameRate": 120,
     "readerWidth": 1600,
@@ -344,12 +473,15 @@ landscapeでは spread modeになり、browse cell aspect/column数も変わる�
     "prefetchBehind": 3,
     "textureBudgetMiB": 384,
     "diskCache": true,
-    "concurrency": 4
+    "concurrency": 4,
+    "cacheState": "cold|warm|hot"
   },
   "events": [
-    {"t": 123.456, "type": "input", "name": "tap-forward"},
-    {"t": 123.470, "type": "frame", "dtMs": 8.3},
+    {"t": 123.456, "type": "input", "name": "tap-forward", "index": 3, "target": 4},
     {"t": 123.482, "type": "mark", "name": "page-visible", "index": 4}
+  ],
+  "frames": [
+    {"t": 123.470, "startT": 123.4617, "frameT": 123.470, "dtMs": 8.3}
   ],
   "counters": {
     "imageNetworkBytes": 0,
@@ -357,17 +489,41 @@ landscapeでは spread modeになり、browse cell aspect/column数も変わる�
     "imageMemoryHits": 0,
     "imageDecodeFailures": 0,
     "networkFailures": 0,
+    "cancelledRequests": 0,
     "orphanedDecodes": 0,
+    "textureEvictions": 0,
     "pinBlockedEvictions": 0,
-    "unityDecodeMsTotal": 0.0,
-    "diskWriteMsTotal": 0.0
+    "diskEvictions": 0,
+    "diskWriteFailures": 0,
+    "diskKeyCollisions": 0,
+    "diskEntriesAtStart": 0,
+    "networkImageLoadMsTotal": 0.0,
+    "unityNetworkDecodeMsTotal": 0.0,
+    "unityDiskDecodeMsTotal": 0.0,
+    "swiftuiDecodeMsTotal": 0.0,
+    "diskWriteMsTotal": 0.0,
+    "physFootprintBytes": 0,
+    "viewportWidthPoints": 0,
+    "viewportHeightPoints": 0,
+    "browseColumns": 0,
+    "browseCellWidthPoints": 0,
+    "browseRowPitchPoints": 0,
+    "browseOverdrawRows": 0
   }
 }
 ```
 
-`unityDecodeMsTotal` は explicit decode APIがある armだけの per-arm metricとする。
-SwiftUI の `UIImage(data:)` は lazy decodeなので、同じ decode-ms counterを作らない。
-SwiftUI側の decode costは frame impactとして解釈する。
+frame sampleは semantic eventと同じ `events` arrayへ混ぜず `frames` arrayへ保存する。
+`frames[].t` は callback receipt time、`frameT` は display frame clock endpoint、`startT` は
+`frameT - dt` である。`page-visible` / `reader-settled` の event timestampは最初の display
+callback receipt timeなので frame clockそのものではない。display callbackは Metal presentの
+厳密な真値ではなく、input→visibleは recognizer/callback latency込みの近似値として扱う。
+
+`unityNetworkDecodeMsTotal` / `unityDiskDecodeMsTotal` は Unityでは network/file read完了と
+worker-thread decode完了を分離できないため、厳密な decode-only時間ではない。`swiftuiDecodeMsTotal`
+は optimized armが explicit eager decodeに使った時間で、stockの lazy decodeとは対称ではない。
+これらは採用 gateの主指標にせず、frame impactと raw counterの補助 evidenceとして解釈する。
+`physFootprintBytes` は process-wideで、memory-soak後の feasibility signalに使う。
 
 ## Stress fixture
 
@@ -380,8 +536,9 @@ SwiftUI側の decode costは frame impactとして解釈する。
   large page number。原作は reader width 1600 より大きくし、fast/full tier の
   ピクセルコスト差が実在しない fixture にならないようにする。
 - `format_work`: jpg/png/webp/gif mixed pages。normalized `/view?w=` boundaryを検査する。
-- `archive_work.zip`: deterministic flat zip。server archive extraction latencyを
-  workloadに含める。
+- `archive_work.zip`: deterministic flat zip。archive pathing/cover resolutionが
+  workload treeに混入することを確認する。server rendition cacheは事前に共有 warmingするため、
+  この matrixでは zip extraction latencyそのものは renderer差の変数にしない。
 - `grid_work_001..grid_work_120`: browse scroll用。root-level leaf works。
 - `fixture-manifest.json`: path, byte size, sha256 を記録し、run前に harness が
   fixture identityを検証できるようにする。
@@ -399,14 +556,34 @@ SwiftUI/Unityをまたいで arm順を deterministic rotationさせる。client�
 
 1. **reader-open cold**: app launch → fixed chapter open。engine-ready / tree-loaded /
    first-image-bound / first-page-visible を分け、launch-to-visible だけで判断しない。
+   reader系scenarioでは背後の browse grid を両側とも非活性な黒背景にし、cover fetchを
+   起こさない。reader計測へ browse画像の network/cache pressureを混入させないためである。
 2. **reader-tap hot/warm**: 20 forward taps。display callback interval、input→page-visible、
-   input→settled、cache hit率を取る。
+   input→settled、cache hit raw countsを取る。
 3. **reader-swipe hot/warm**: 10 RTL forward swipes。drag追従中の frame intervalと
    画像欠け率を取る。
-4. **browse-scroll cold/warm/hot**: grid を一定速度で 3 回 fling。frame interval、
+4. **browse-scroll cold/warm/hot**: grid を一定速度で 3 回 down/up round trip。frame interval、
    tile画像の visible latency、network bytes、cache miss、再表示時の再 fetch 有無を取る。
+   初期 viewport/overdraw cover fetchは startup trafficなので、両側とも image queueと write-behind disk writeが
+   quiescentになってから1s lead-inを開始する。scroll driverは frame delta積算ではなく wall-clock deadlineを使い、
+   hitch後は workloadを引き延ばさず次 motionを圧縮する。3 round trip完了 markerが無い artifactは
+   truncated inputとして invalidにする。
 5. **memory soak**: reader を 100 page turns した後の `phys_footprint`、eviction数、
    pin-blocked eviction数を取る。
+
+Programmatic input cadenceは両側で同一にし、かつ frame gridと非整数倍にする。
+tap間隔は337ms、swipe dragは293ms、次のswipeまでのpost-commit間隔は517msとする。
+350/280/500msのような丸い間隔は60Hz/120Hzの表示周期と位相固定し、input直後に
+display callbackが来る（または常に来ない）偏ったlatency分布を作るため禁止する。
+さらに両側とも tap/drag commit eventには scheduled user-input timeを記録する。
+UnityはUpdate境界でしか入力処理できず、SwiftUIもTask/main-actor scheduling遅延を
+受けるため、mutation時刻へ postdateすると idle engineの擬似的な sub-millisecond
+latencyや負荷中backlogの隠蔽が起きる。scheduled timeとの差を含めて測ることで、
+物理タッチに近い因果関係を近似する。programmatic swipeの仮想 finger位置も
+絶対 scheduleに固定し、driver resumeが遅れた場合は次motionを引き延ばさず
+圧縮/欠落させる。input timestampだけを予定時刻へ戻し、描画中の指位置だけを
+実処理時刻へ rebaseするとbacklogを隠蔽するため、summarizerは293ms dragと
+517ms post-commit spacingの両方を検査する。
 
 指標:
 
@@ -414,7 +591,9 @@ SwiftUI/Unityをまたいで arm順を deterministic rotationさせる。client�
   (`max(0, dt/frameInterval - 1)`) と deadline超過率
 - input→page-visible / input→page-settled（secondary、recognizer latency込み）
 - cold open decomposition（engine-ready, tree-loaded, first image, first visible）
-- network bytes、memory/disk cache hit ratio、decode failures、orphaned decodes
+- network bytes、memory/disk cache hit raw counts、decode failures、orphaned decodes
+  （request cancellation/coalescingと measurement probeで denominatorが一意に定まらないため、
+   疑似 hit-rate を計算せず raw countと scenariosで比較する）
 - `phys_footprint` after soak
 
 simulator は開発用の sanity check、採用判断は physical iPhone が接続できた場合の
@@ -445,15 +624,25 @@ PoC だけで全面移行を決めない。次を事前に固定する。
 
 ## 既知のリスク
 
-- Unity license activation が未完了。`unity auth login` はユーザーのサインインが必要。
-- physical iPhone が offline。provisioning/profile も過去の PoC では blocker になった。
+- Unity license activation は完了したが、physical iPhone への install/launch/計測は
+  ユーザー再開指示まで保留中。provisioning/profile も過去の PoC では blocker になった。
 - `DownloadHandlerTexture` が decode 後の GPU upload まで worker thread に逃がせるかは
-  ドキュメントだけでは確定できない。実測で確認する。
-- compressed disk cache hitを `Texture2D.LoadImage` で処理すると main-thread jank
-  になり得る。native ImageIO decode + `CreateExternalTexture` の実験 armが必要に
-  なる可能性が高い。
+  ドキュメントだけでは確定できない。実測で確認する。Unity 6000.3.30f1の
+  `DownloadHandlerTexture` は original GIF/WebPを decodeできないことを PlayMode boundary testで
+  固定した。optimized armは normalized JPEG/PNGだけを受け取るためこの制限を隠さず、parity armの
+  no-width passthrough failureは `imageDecodeFailures` に残す。
+- compressed disk cache hitは `Texture2D.LoadImage` ではなく file URL経由の
+  `DownloadHandlerTexture` に寄せたが、iOS実機で同じ worker-thread decode semanticsに
+  なるかは未検証。native ImageIO decode + `CreateExternalTexture` の実験 armが必要に
+  なる可能性は残る。
 - SwiftUI optimized armは UIImage lazy decodeを変えられないため、Unity optimizedと
-  完全に同じ pipelineではない。この residual confoundは報告する。
+  完全に同じ pipelineではない。Unity optimizedは `DownloadHandlerTexture.nativeData`
+  を display path 上で managed byte arrayへコピーしてから write-behindへ渡す必要があり、
+  Swift側の既存 `Data` にはない小さな追加コストになる。この residual confoundは報告する。
+- `phys_footprint` は process-wideで、SwiftUI controlは production object graphを持つ一方、
+  Unity PoCは auth/offline/search/dual-reader等を持たない。memory feasibility gateは
+  image workloadの総量を見る信号にはなるが、full production parity後の絶対メモリを
+  意味しない。採用判断では cache/pin/eviction countersと併せて解釈する。
 - Unity の text/accessibility 周りを省略するため、PoC の見た目は production UXを
   示さない。performance signalのみを見る。
 
