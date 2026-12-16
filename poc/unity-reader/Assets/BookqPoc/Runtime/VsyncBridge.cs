@@ -8,13 +8,14 @@ using UnityEngine;
 public sealed class VsyncBridge : IDisposable {
 #if UNITY_IOS && !UNITY_EDITOR
     [DllImport("__Internal")] private static extern void UnityVsyncStart();
-    [DllImport("__Internal")] private static extern int UnityVsyncRead([Out] double[] outIntervals, [Out] double[] outTimestamps, int capacity);
+    [DllImport("__Internal")] private static extern int UnityVsyncRead([Out] double[] outIntervals, [Out] double[] outTimestamps, [Out] double[] outFrameTimestamps, int capacity);
     [DllImport("__Internal")] private static extern void UnityVsyncStop();
     [DllImport("__Internal")] private static extern ulong UnityPerfPhysFootprintBytes();
 #endif
 
     private readonly double[] buffer = new double[512];
     private readonly double[] timestamps = new double[512];
+    private readonly double[] frameTimestampsBuffer = new double[512];
     private bool started;
     private double lastFallbackTime;
 
@@ -32,13 +33,15 @@ public sealed class VsyncBridge : IDisposable {
     }
 
     /// Poll newly observed display intervals. dt values are seconds.
-    public int Read(Span<float> destination, Span<double> timestampDestination) {
-        if (!started || destination.Length == 0 || timestampDestination.Length == 0) return 0;
+    public int Read(Span<float> destination, Span<double> timestampDestination, Span<double> frameTimestampDestination) {
+        if (!started || destination.Length == 0 || timestampDestination.Length == 0 || frameTimestampDestination.Length == 0) return 0;
 #if UNITY_IOS && !UNITY_EDITOR
-        var n = UnityVsyncRead(buffer, timestamps, Math.Min(buffer.Length, Math.Min(destination.Length, timestampDestination.Length)));
+        var n = UnityVsyncRead(buffer, timestamps, frameTimestampsBuffer,
+            Math.Min(buffer.Length, Math.Min(destination.Length, Math.Min(timestampDestination.Length, frameTimestampDestination.Length))));
         for (var i = 0; i < n; i++) {
             destination[i] = (float)buffer[i];
             timestampDestination[i] = timestamps[i];
+            frameTimestampDestination[i] = frameTimestampsBuffer[i];
         }
         return n;
 #else
@@ -48,6 +51,7 @@ public sealed class VsyncBridge : IDisposable {
         if (dt <= 0) return 0;
         destination[0] = (float)dt;
         timestampDestination[0] = now;
+        frameTimestampDestination[0] = now;
         return 1;
 #endif
     }

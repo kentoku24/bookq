@@ -3,11 +3,15 @@
 #import <Foundation/Foundation.h>
 #import <os/lock.h>
 #import <mach/mach.h>
+#import <UIKit/UIScreen.h>
 #import <stdint.h>
+#import <stdlib.h>
+#import <string.h>
 
 static const int kVsyncCapacity = 4096;
 static double gVsyncIntervals[kVsyncCapacity];
 static double gVsyncTimestamps[kVsyncCapacity];
+static double gVsyncFrameTimestamps[kVsyncCapacity];
 static int gVsyncWrite = 0;
 static int gVsyncRead = 0;
 static os_unfair_lock gVsyncLock = OS_UNFAIR_LOCK_INIT;
@@ -32,9 +36,12 @@ static double gLastTimestamp = 0;
         gVsyncRead = (gVsyncRead + 1) % kVsyncCapacity;
     }
     gVsyncIntervals[gVsyncWrite] = dt;
-    // Event ordering needs callback receipt time. link.timestamp is the frame
-    // clock and can precede image-bound/input marks made just before this tick.
+    // Event ordering needs callback receipt time, while interval placement
+    // needs the monotonic frame clock. They are related but not interchangeable:
+    // a backlog callback can be receipt-delayed across the input whose missed
+    // frame it is reporting.
     gVsyncTimestamps[gVsyncWrite] = CACurrentMediaTime();
+    gVsyncFrameTimestamps[gVsyncWrite] = link.timestamp;
     gVsyncWrite = next;
     os_unfair_lock_unlock(&gVsyncLock);
 }
@@ -42,29 +49,52 @@ static double gLastTimestamp = 0;
 
 static BookqVsyncTarget *gTarget = nil;
 
-extern "C" void UnityVsyncStart() {
-    if (gDisplayLink != nil) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gDisplayLink != nil) return;
-        gTarget = [BookqVsyncTarget new];
-        gDisplayLink = [CADisplayLink displayLinkWithTarget:gTarget selector:@selector(tick:)];
-        if (@available(iOS 15.0, *)) {
-            // The comparison contract fixes the requested ceiling at 120Hz;
-            // Core Animation clamps this hint to what the current display and
-            // power/thermal state can actually provide.
-            gDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 120.0f, 120.0f);
-        }
-        [gDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    });
+
+extern "C" char *UnityLaunchArgsJoined() {
+    // .NET/Unity iOS does not reliably forward argv into
+    // Environment.GetCommandLineArgs(). NSProcessInfo still carries the real
+    // devicectl launch arguments, so expose them through the native plugin.
+    // Newline is a safe separator for the harness's ASCII key/value arguments.
+    NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+    NSString *joined = [args componentsJoinedByString:@"\n"];
+    const char *utf8 = [joined UTF8String];
+    return utf8 ? strdup(utf8) : nullptr;
 }
 
-extern "C" int UnityVsyncRead(double *outIntervals, double *outTimestamps, int capacity) {
-    if (!outIntervals || !outTimestamps || capacity <= 0) return 0;
+extern "C" void UnityLaunchArgsFree(char *ptr) {
+    free(ptr);
+}
+
+static void UnityVsyncStartOnMain() {
+    if (gDisplayLink != nil) return;
+    gTarget = [BookqVsyncTarget new];
+    gDisplayLink = [CADisplayLink displayLinkWithTarget:gTarget selector:@selector(tick:)];
+    if (@available(iOS 15.0, *)) {
+        // The comparison contract fixes the requested ceiling at 120Hz;
+        // Core Animation clamps this hint to what the current display and
+        // power/thermal state can actually provide.
+        gDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 120.0f, 120.0f);
+    }
+    [gDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+extern "C" void UnityVsyncStart() {
+    if (gDisplayLink != nil) return;
+    if ([NSThread isMainThread]) {
+        UnityVsyncStartOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ UnityVsyncStartOnMain(); });
+    }
+}
+
+extern "C" int UnityVsyncRead(double *outIntervals, double *outTimestamps, double *outFrameTimestamps, int capacity) {
+    if (!outIntervals || !outTimestamps || !outFrameTimestamps || capacity <= 0) return 0;
     int count = 0;
     os_unfair_lock_lock(&gVsyncLock);
     while (gVsyncRead != gVsyncWrite && count < capacity) {
         outIntervals[count] = gVsyncIntervals[gVsyncRead];
         outTimestamps[count] = gVsyncTimestamps[gVsyncRead];
+        outFrameTimestamps[count] = gVsyncFrameTimestamps[gVsyncRead];
         count++;
         gVsyncRead = (gVsyncRead + 1) % kVsyncCapacity;
     }
@@ -88,6 +118,17 @@ extern "C" void UnityVsyncStop() {
     dispatch_async(dispatch_get_main_queue(), ^{
         [link invalidate];
     });
+}
+
+extern "C" float UnityScreenLogicalHeight() {
+    // Unity Screen.height is in physical pixels, while SwiftUI layout uses
+    // logical points. Browse geometry parity must be specified in the same
+    // logical unit space as the control app.
+    return (float)UIScreen.mainScreen.bounds.size.height;
+}
+
+extern "C" float UnityScreenLogicalWidth() {
+    return (float)UIScreen.mainScreen.bounds.size.width;
 }
 
 extern "C" uint64_t UnityPerfPhysFootprintBytes() {
