@@ -31,6 +31,7 @@ import io
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -226,11 +227,23 @@ def _v1_images(server: str, folder: str):
 
 @pytest.mark.parametrize("filetype,kind,folder,inner", MATRIX, ids=[m[0] for m in MATRIX])
 def test_matrix_enumeration(matrix_server, filetype, kind, folder, inner):
-    """Cell 1: v1 enumeration ``{folder, images}`` lists exactly the expected entry."""
+    """Cell 1: v1 enumeration ``{folder, images}`` lists exactly the expected entry.
+
+    Raster folders also carry the header-only ``sizes`` (40x60 here); SVG,
+    archives and PDF carry none. A cold listing may answer before the
+    background header read lands, so re-list briefly until it does.
+    """
     _skip_if_unmeasurable(filetype)
     status, body = _v1_images(matrix_server, folder)
     assert status == 200
+    sized = kind == "image" and filetype != "svg"
+    deadline = time.monotonic() + 5
+    while sized and "sizes" not in body and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status, body = _v1_images(matrix_server, folder)
+    sizes = body.pop("sizes", None)
     assert body == {"folder": folder, "images": [inner]}
+    assert sizes == ([{"w": 40, "h": 60}] if sized else None)
 
 
 @pytest.mark.parametrize("filetype,kind,folder,inner", MATRIX, ids=[m[0] for m in MATRIX])

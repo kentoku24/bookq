@@ -558,14 +558,17 @@ pub fn api_images(library: &Path, folder: &str) -> Response {
         Ok(p) => p,
         Err(_) => return detail(StatusCode::FORBIDDEN, "Forbidden"),
     };
+    // Archives and PDFs carry no `sizes`: an entry's header sits behind a
+    // decompression (or an external extractor for compressed RAR), and a
+    // PDF page's pixel size is decided at render time.
     if is_archive_file(&resolved) {
         let names = list_archive_entries(&resolved);
-        return json_list(folder, names);
+        return json_list(folder, names, None);
     }
     if is_pdf_file(&resolved) {
         let count = bookq_core::pdf_page_count(&resolved);
         let names = (0..count).map(bookq_core::pdf_page_name).collect();
-        return json_list(folder, names);
+        return json_list(folder, names, None);
     }
     if let Some((archive, inner)) = resolve_archive(library, folder) {
         if !is_within(library, &archive) {
@@ -585,7 +588,7 @@ pub fn api_images(library: &Path, folder: &str) -> Response {
                 &format!("Folder not found: {folder}"),
             );
         }
-        return json_list(folder, scoped);
+        return json_list(folder, scoped, None);
     }
     if !resolved.is_dir() {
         return detail(
@@ -593,7 +596,13 @@ pub fn api_images(library: &Path, folder: &str) -> Response {
             &format!("Folder not found: {folder}"),
         );
     }
-    json_list(folder, dir_images_cached(&resolved))
+    let (key, names) = dir_images_cached(&resolved);
+    // Header-only page sizes, bounded by LISTING_BUDGET on a cold folder
+    // (see dims.rs). No dir mtime → no cache key → no sizes.
+    let sizes = key.and_then(|key| {
+        crate::dims::PAGE_SIZES.sizes(library, &resolved, key, &names, crate::dims::LISTING_BUDGET)
+    });
+    json_list(folder, names, sizes)
 }
 
 /// Directory image-listing memo keyed on dir mtime — a readdir of a large
@@ -621,13 +630,15 @@ fn dir_mtime_key(dir: &Path) -> Option<u128> {
         .map(|d| d.as_nanos())
 }
 
-fn dir_images_cached(dir: &Path) -> Vec<String> {
+/// `(dir mtime, image names)` — the mtime is returned so the page-size
+/// memo keys on the same snapshot the names came from.
+fn dir_images_cached(dir: &Path) -> (Option<u128>, Vec<String>) {
     let mt = dir_mtime_key(dir);
     if let Some(mt) = mt {
         if let Ok(g) = DIR_IMAGES_MEMO.lock() {
             if let Some((k, names)) = g.map.get(dir) {
                 if *k == mt {
-                    return names.clone();
+                    return (Some(mt), names.clone());
                 }
             }
         }
@@ -644,13 +655,25 @@ fn dir_images_cached(dir: &Path) -> Vec<String> {
             }
         }
     }
-    names
+    (mt, names)
 }
 
 /// Compact JSON list matching Starlette's `json.dumps(..., separators=(",",":"))`.
-/// v1 images envelope — `{"folder": folder, "images": [...]}` compact JSON.
-fn json_list(folder: &str, names: Vec<String>) -> Response {
-    let body = serde_json::json!({"folder": folder, "images": names});
+/// v1 images envelope — `{"folder": folder, "images": [...]}` compact JSON,
+/// plus `"sizes": [{"w","h"} | null, ...]` aligned with `images` when at
+/// least one page's size is known (omitted otherwise, so archive/PDF and
+/// all-unknown listings keep the original two-key shape).
+fn json_list(folder: &str, names: Vec<String>, sizes: Option<crate::dims::Sizes>) -> Response {
+    let mut body = serde_json::json!({"folder": folder, "images": names});
+    if let Some(sizes) = sizes.filter(|s| s.iter().any(Option::is_some)) {
+        body["sizes"] = sizes
+            .iter()
+            .map(|d| match d {
+                Some(d) => serde_json::json!({"w": d.w, "h": d.h}),
+                None => serde_json::Value::Null,
+            })
+            .collect();
+    }
     let mut r = response(
         StatusCode::OK,
         Body::from(serde_json::to_string(&body).unwrap()),
@@ -1348,6 +1371,53 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["folder"], "doc.pdf");
         assert_eq!(v["images"], serde_json::json!(["p001.png", "p002.png"]));
+        // PDF pages are sized at render time: no `sizes` key at all.
+        assert!(v.get("sizes").is_none(), "{v}");
+        std::fs::remove_dir_all(&dl).ok();
+    }
+
+    /// Plain folders carry header-only `sizes` aligned with `images`
+    /// (`null` where a page has no pixel size, e.g. SVG). A cold first
+    /// listing may answer before every header is read, so re-list until
+    /// the background measure has landed.
+    #[test]
+    fn plain_folder_listing_carries_page_sizes() {
+        let dl = pdf_library("sizes");
+        let book = dl.join("book");
+        std::fs::create_dir(&book).unwrap();
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::new(w, h))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        std::fs::write(book.join("p1.png"), png(40, 60)).unwrap();
+        std::fs::write(book.join("p2.png"), png(120, 60)).unwrap();
+        std::fs::write(book.join("p3.svg"), "<svg/>").unwrap();
+        let want = serde_json::json!([{"w": 40, "h": 60}, {"w": 120, "h": 60}, null]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let v: serde_json::Value =
+                serde_json::from_slice(&body_bytes(api_images(&dl, "book"))).unwrap();
+            assert_eq!(
+                v["images"],
+                serde_json::json!(["p1.png", "p2.png", "p3.svg"])
+            );
+            if v["sizes"] == want {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sizes never landed: {v}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // An empty folder keeps the original two-key envelope.
+        std::fs::create_dir(dl.join("empty")).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&body_bytes(api_images(&dl, "empty"))).unwrap();
+        assert_eq!(v, serde_json::json!({"folder": "empty", "images": []}));
         std::fs::remove_dir_all(&dl).ok();
     }
 

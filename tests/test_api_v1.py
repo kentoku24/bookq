@@ -8,6 +8,7 @@ stale/tombstone contract is preserved).
 
 import json
 import os
+import time
 import urllib.error
 import zipfile
 import urllib.request
@@ -378,6 +379,26 @@ def test_images_envelope(server):
     assert body["folder"] == "long"
     assert len(body["images"]) == 30
     assert body["images"][0] == "p001.png" and body["images"][-1] == "p030.png"
+
+
+def test_images_sizes_from_headers(server):
+    """Plain folders carry header-only page sizes aligned with ``images``.
+
+    A cold folder may answer before every header is read (the listing waits
+    only a short budget and the measure finishes in the background), so
+    re-list until every page has its size.
+    """
+    deadline = time.monotonic() + 5
+    while True:
+        status, body, _ = _get(server, "/api/v1/images?folder=long")
+        assert status == 200
+        sizes = body.get("sizes")
+        if sizes and None not in sizes:
+            break
+        assert time.monotonic() < deadline, f"sizes never complete: {body}"
+        time.sleep(0.05)
+    assert len(sizes) == len(body["images"]) == 30
+    assert sizes == [{"w": 40, "h": 60}] * 30
 
 
 def test_images_404(server):

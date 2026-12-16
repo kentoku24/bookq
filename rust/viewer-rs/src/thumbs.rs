@@ -358,8 +358,9 @@ static GEN_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::Laz
 
 /// `Image.open` + `ImageOps.exif_transpose`: format-sniffed decode with
 /// the EXIF orientation applied. Animated formats decode to their first
-/// frame, like Pillow's thumbnail path.
-fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
+/// frame, like Pillow's thumbnail path. `dims.rs` pins `sizes[]` of
+/// `/api/v1/images` to the dimensions this returns.
+pub(crate) fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
     let mut rd = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .ok()?;

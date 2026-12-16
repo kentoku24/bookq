@@ -330,6 +330,35 @@
       "status": "200",
       "section": "response",
       "media": "application/json",
+      "name": "sized",
+      "summary": "ページ寸法つき（p02 は SVG など寸法なし）",
+      "value": {
+        "folder": "Series/vol2",
+        "images": [
+          "p00.jpg",
+          "p01.jpg",
+          "p02.svg"
+        ],
+        "sizes": [
+          {
+            "w": 1200,
+            "h": 1700
+          },
+          {
+            "w": 2400,
+            "h": 1700
+          },
+          null
+        ]
+      }
+    },
+    {
+      "operationId": "listImages",
+      "method": "get",
+      "path": "/api/v1/images",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
       "name": "empty",
       "summary": "画像なしフォルダ",
       "value": {
