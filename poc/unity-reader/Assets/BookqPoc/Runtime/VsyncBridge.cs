@@ -1,0 +1,69 @@
+using System;
+using System.Runtime.InteropServices;
+using UnityEngine;
+
+/// Reads CADisplayLink intervals on iOS so the Unity arm uses the same
+/// measurement kernel as the SwiftUI control arm. Editor/player fallbacks
+/// use Unity frame deltas and are marked as such in the report.
+public sealed class VsyncBridge : IDisposable {
+#if UNITY_IOS && !UNITY_EDITOR
+    [DllImport("__Internal")] private static extern void UnityVsyncStart();
+    [DllImport("__Internal")] private static extern int UnityVsyncRead([Out] double[] outIntervals, [Out] double[] outTimestamps, int capacity);
+    [DllImport("__Internal")] private static extern void UnityVsyncStop();
+    [DllImport("__Internal")] private static extern ulong UnityPerfPhysFootprintBytes();
+#endif
+
+    private readonly double[] buffer = new double[512];
+    private readonly double[] timestamps = new double[512];
+    private bool started;
+    private double lastFallbackTime;
+
+    public bool UsingNativeVsync { get; private set; }
+
+    public void Start() {
+#if UNITY_IOS && !UNITY_EDITOR
+        UnityVsyncStart();
+        UsingNativeVsync = true;
+#else
+        UsingNativeVsync = false;
+#endif
+        started = true;
+        lastFallbackTime = Time.realtimeSinceStartupAsDouble;
+    }
+
+    /// Poll newly observed display intervals. dt values are seconds.
+    public int Read(Span<float> destination, Span<double> timestampDestination) {
+        if (!started || destination.Length == 0 || timestampDestination.Length == 0) return 0;
+#if UNITY_IOS && !UNITY_EDITOR
+        var n = UnityVsyncRead(buffer, timestamps, Math.Min(buffer.Length, Math.Min(destination.Length, timestampDestination.Length)));
+        for (var i = 0; i < n; i++) {
+            destination[i] = (float)buffer[i];
+            timestampDestination[i] = timestamps[i];
+        }
+        return n;
+#else
+        var now = Time.realtimeSinceStartupAsDouble;
+        var dt = now - lastFallbackTime;
+        lastFallbackTime = now;
+        if (dt <= 0) return 0;
+        destination[0] = (float)dt;
+        timestampDestination[0] = now;
+        return 1;
+#endif
+    }
+
+    public void Dispose() {
+#if UNITY_IOS && !UNITY_EDITOR
+        if (started) UnityVsyncStop();
+#endif
+        started = false;
+    }
+
+    public static ulong PhysFootprintBytes() {
+#if UNITY_IOS && !UNITY_EDITOR
+        return UnityPerfPhysFootprintBytes();
+#else
+        return 0;
+#endif
+    }
+}
