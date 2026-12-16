@@ -175,6 +175,7 @@ launch_run() {
   duration="$(duration_for "$scenario")"
   echo "== launch swiftui-$pipeline scenario=$scenario run=$run measured=$measured"
   LAST_LAUNCH_JSON="$OUT_DIR/devicectl/launch-$pipeline-$scenario-$run.json"
+  launch_status=0
   xcrun devicectl device process launch \
     --device "$UDID" \
     --terminate-existing \
@@ -189,13 +190,22 @@ launch_run() {
     -perfUploadURL "$UPLOAD_URL" \
     -perfReaderPath "$(reader_path_for "$scenario")" \
     -testToken "$PERF_TEST_TOKEN" \
-    -serverURL "$DEVICE_SERVER_URL" >/dev/null
-  python3 - "$LAST_LAUNCH_JSON" "$UPLOAD_TOKEN" <<'PYREDACT'
+    -serverURL "$DEVICE_SERVER_URL" >/dev/null || launch_status=$?
+  redact_status=0
+  python3 - "$LAST_LAUNCH_JSON" "$UPLOAD_TOKEN" <<'PYREDACT' || redact_status=$?
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
 token = sys.argv[2]
 path.write_text(path.read_text().replace(token, "<run-token>"))
 PYREDACT
+  if [ "$launch_status" != 0 ]; then
+    echo "devicectl launch failed (status $launch_status); launch JSON token redaction was still attempted" >&2
+    exit "$launch_status"
+  fi
+  if [ "$redact_status" != 0 ]; then
+    echo "failed to redact launch JSON token: $LAST_LAUNCH_JSON" >&2
+    exit 1
+  fi
   LAST_PID="$(launch_pid_from_json "$LAST_LAUNCH_JSON")"
   # Finish + upload + network jitter. The next launch terminates the prior
   # process explicitly; the final one is cleaned up before summarization.

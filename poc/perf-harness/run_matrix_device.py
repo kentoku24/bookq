@@ -438,9 +438,11 @@ class MatrixRunner:
             "-testToken", TEST_TOKEN,
             "-serverURL", self.device_server_url,
         ]
-        run_cmd(cmd, redactions=[self.upload_token])
-        if launch_json.is_file():
-            launch_json.write_text(launch_json.read_text().replace(self.upload_token, "<run-token>"))
+        try:
+            run_cmd(cmd, redactions=[self.upload_token])
+        finally:
+            if launch_json.is_file():
+                launch_json.write_text(launch_json.read_text().replace(self.upload_token, "<run-token>"))
         app.pid = pid_from_launch_json(launch_json)
         return duration
 
