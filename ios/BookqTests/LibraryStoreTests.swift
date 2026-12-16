@@ -295,6 +295,276 @@ final class LibraryStoreTests: XCTestCase {
                        "snapshot hidden roots stay fail-closed offline")
     }
 
+    // MARK: - Reader presentation pauses the poll (spec 7.1)
+
+    /// A cover on screen stops the 3 s tree poll; dismissing resumes it —
+    /// but only if the shell still wants polling (it went offline in
+    /// between → stopPolling → resume must not restart it).
+    func testPollingSuspendedWhileReaderPresented() {
+        let s = LibraryStore(api: api())
+        s.startPolling()                       // no online store → allowed
+        XCTAssertTrue(s.isPolling)
+        s.pollingSuspended = true
+        XCTAssertFalse(s.isPolling, "reader on screen stops the poll")
+        s.pollingSuspended = false
+        XCTAssertTrue(s.isPolling, "dismiss resumes the requested poll")
+        s.stopPolling()
+        s.pollingSuspended = true
+        s.pollingSuspended = false
+        XCTAssertFalse(s.isPolling, "resume never restarts a stopped poll")
+    }
+
+    /// Online recovery while a reader is up requests the poll; it starts
+    /// only once the cover goes away.
+    func testStartPollingWhileSuspendedWaitsForResume() {
+        let s = LibraryStore(api: api())
+        s.pollingSuspended = true
+        s.startPolling()
+        XCTAssertFalse(s.isPolling)
+        s.pollingSuspended = false
+        XCTAssertTrue(s.isPolling)
+        s.stopPolling()
+        XCTAssertFalse(s.isPolling)
+    }
+
+    // MARK: - Local folder-name search (spec 7.4)
+
+    /// Series/vol1, Series/vol2, Other, and a name written with a
+    /// decomposed "が" (か + U+3099) the way macOS file names arrive.
+    nonisolated private var searchTreeJSON: [[String: Any]] {
+        [
+            ["name": "Series", "type": "folder", "children": [
+                ["name": "vol1", "type": "folder", "children":
+                    [["name": "p.jpg", "type": "image"]]],
+                ["name": "vol2", "type": "folder", "children":
+                    [["name": "p.jpg", "type": "image"]]]]],
+            ["name": "Other", "type": "folder", "children":
+                [["name": "p.jpg", "type": "image"]]],
+            ["name": "か\u{3099}っこう", "type": "folder", "children":
+                [["name": "p.jpg", "type": "image"]]],
+        ]
+    }
+
+    /// No online store attached → online browse rules (no download gate).
+    private func loadedOnlineStore(_ nodes: [[String: Any]]) async -> LibraryStore {
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["kind": "tree", "nodes": nodes, "generation": 1])
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+        return s
+    }
+
+    /// Case-insensitive, tree order, with the ancestor chain a drill
+    /// needs to rebuild the navigation stack.
+    func testFolderMatchesCaseInsensitiveWithChain() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        let hits = s.folderMatches("VOL")
+        XCTAssertEqual(hits.map(\.path), ["Series/vol1", "Series/vol2"])
+        XCTAssertEqual(hits.first?.chain, ["Series"])
+        XCTAssertEqual(s.folderMatches("series").map(\.path), ["Series"])
+        XCTAssertEqual(s.folderMatches("series").first?.chain, [])
+        XCTAssertTrue(s.folderMatches("zzqx").isEmpty)
+        XCTAssertTrue(s.folderMatches("   ").isEmpty, "blank query matches nothing")
+    }
+
+    /// A precomposed query finds a decomposed (NFD) folder name.
+    func testFolderMatchesNormalizesToNFC() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        XCTAssertEqual(s.folderMatches("がっこう").count, 1)
+        XCTAssertEqual(s.folderMatches("がっ").count, 1)
+    }
+
+    /// The cap applies in tree order.
+    func testFolderMatchesLimit() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        XCTAssertEqual(s.folderMatches("o", limit: 2).map(\.path),
+                       ["Series/vol1", "Series/vol2"])
+    }
+
+    /// Offline the search obeys the download filter: only branches that
+    /// hold a download are offered (anything else could not be read).
+    func testFolderMatchesOfflineOnlyDownloadedBranches() async {
+        let s = await loadedOfflineStore(searchTreeJSON)
+        s.offline?.testPut(leafRec("Series/vol1"))
+        XCTAssertEqual(s.folderMatches("vol").map(\.path), ["Series/vol1"])
+        XCTAssertEqual(s.folderMatches("series").map(\.path), ["Series"])
+        XCTAssertTrue(s.folderMatches("Other").isEmpty)
+    }
+
+    /// Hidden roots stay out of local results (fail-closed snapshot).
+    func testFolderMatchesSkipHiddenRoots() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "v": 1, "owner": "o", "revision": 1, "hiddenRoots": ["Series"],
+        ]).write(to: dir.appendingPathComponent("o.json"))
+        try "o".write(to: dir.appendingPathComponent("last-owner.txt"),
+                      atomically: true, encoding: .utf8)
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.visibility = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        XCTAssertTrue(s.folderMatches("vol").isEmpty,
+                      "descendants of a hidden root never surface")
+        XCTAssertEqual(s.folderMatches("other").map(\.path), ["Other"])
+    }
+
+    // MARK: - Hierarchy helpers
+
+    /// Parents come from the tree — a flattened root node ("A/B" as one
+    /// name) has the root as parent; unknown paths split on "/".
+    func testParentPathAndWorkKey() async {
+        let tree: [[String: Any]] = [
+            ["name": "Series", "type": "folder", "children": [
+                ["name": "vol1", "type": "folder", "children":
+                    [["name": "p.jpg", "type": "image"]]]]],
+            ["name": "A/B", "type": "folder", "children":
+                [["name": "p.jpg", "type": "image"]]],
+        ]
+        let s = await loadedOnlineStore(tree)
+        XCTAssertEqual(s.parentPath(of: "Series/vol1"), "Series")
+        XCTAssertEqual(s.workKey(for: "Series/vol1"), "Series")
+        XCTAssertEqual(s.parentPath(of: "A/B"), "", "flattened root node")
+        XCTAssertEqual(s.workKey(for: "A/B"), "A/B")
+        XCTAssertEqual(s.parentPath(of: "x/y/z"), "x/y", "unknown path splits")
+    }
+
+    // MARK: - Downloads grouping (spec 7.5)
+
+    /// One group per work: leaves summed and naturally ordered, newest
+    /// download first, in-flight downloads without a record listed first.
+    func testDownloadGroupsPerWork() {
+        func rec(_ folder: String, pages: Int, cached: Int, bytes: Int64,
+                 added: Int64) -> OfflineStore.LeafRecord {
+            OfflineStore.LeafRecord(folder: folder, pageCount: pages,
+                                    cachedCount: cached, bytes: bytes,
+                                    thumb: "p00.jpg", names: [],
+                                    addedAt: added, lastReadAt: added)
+        }
+        let records = [
+            "Series/vol10": rec("Series/vol10", pages: 10, cached: 10, bytes: 200, added: 5),
+            "Series/vol2": rec("Series/vol2", pages: 10, cached: 4, bytes: 100, added: 3),
+            "Other": rec("Other", pages: 5, cached: 5, bytes: 50, added: 9),
+            "Gone": rec("Gone", pages: 5, cached: 0, bytes: 0, added: 99),
+        ]
+        let groups = DownloadGroup.build(records: records, inFlight: ["New/ep1"]) { leaf in
+            leaf.split(separator: "/").count > 1
+                ? leaf.split(separator: "/").dropLast().joined(separator: "/") : leaf
+        }
+        XCTAssertEqual(groups.map(\.key), ["New", "Other", "Series"],
+                       "in-flight first, then newest; empty records skipped")
+        let series = groups[2]
+        XCTAssertEqual(series.leaves, ["Series/vol2", "Series/vol10"], "natural order")
+        XCTAssertEqual(series.pageCount, 20)
+        XCTAssertEqual(series.cachedCount, 14)
+        XCTAssertEqual(series.bytes, 300)
+        XCTAssertFalse(series.isComplete)
+        XCTAssertEqual(series.fraction, 0.7, accuracy: 0.0001)
+        XCTAssertEqual(series.coverLeaf, "Series/vol2")
+        XCTAssertTrue(groups[1].isComplete)
+        XCTAssertTrue(groups[0].leaves.isEmpty)
+    }
+
+    /// A download started on a series tile below an author folder lands
+    /// its records under the series (the leaves' work key). Its in-flight
+    /// row must join that group instead of adding an empty row named
+    /// after the author.
+    func testInFlightSeriesDownloadJoinsItsLeavesGroup() {
+        let records = [
+            "Author/Series/vol1": OfflineStore.LeafRecord(
+                folder: "Author/Series/vol1", pageCount: 3, cachedCount: 3,
+                bytes: 30, thumb: "p00.jpg", names: [], addedAt: 1, lastReadAt: 1),
+        ]
+        let parent: (String) -> String = { path in
+            let parts = path.split(separator: "/")
+            return parts.count > 1 ? parts.dropLast().joined(separator: "/") : path
+        }
+        let groups = DownloadGroup.build(
+            records: records, inFlight: ["Author/Series"], workKey: parent,
+            inFlightKey: { _ in "Author/Series" })
+        XCTAssertEqual(groups.map(\.key), ["Author/Series"])
+    }
+}
+
+/// ReadingProgressStore.syncWithServer is single-flight (spec 7.1):
+/// boot, online recovery and every foreground ask for a merge; calls
+/// that overlap join the running one instead of issuing parallel GETs.
+@MainActor
+final class ReadingProgressSyncSingleFlightTests: XCTestCase {
+    private var sync: ProgressSync?
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        for key in UserDefaults.standard.dictionaryRepresentation().keys
+            where key.hasPrefix("bookq_progress_v1") {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    override func tearDown() async throws {
+        sync?.reset()
+        sync = nil
+        StubURLProtocol.reset()
+    }
+
+    private func pulls() -> Int {
+        StubURLProtocol.requests.filter {
+            $0.request.httpMethod == "GET"
+                && $0.request.url?.path == "/api/v1/reading-positions"
+        }.count
+    }
+
+    func testOverlappingSyncsShareOnePull() async {
+        StubURLProtocol.asyncHandler = { _ in
+            // Hold the GET so the second call surely overlaps the first.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            return StubURLProtocol.json(["positions": [
+                ["folder": "A", "page": 2, "total": 9, "ts": 1234]]])
+        }
+        let sync = ProgressSync(api: StubURLProtocol.api())
+        sync.sleep = { _ in }
+        self.sync = sync
+        let store = ReadingProgressStore()
+        store.attach(sync)
+
+        async let first: Void = store.syncWithServer()
+        async let second: Void = store.syncWithServer()
+        _ = await (first, second)
+        XCTAssertEqual(pulls(), 1, "overlapping calls coalesce")
+        XCTAssertEqual(store.entries["A"]?.page, 2, "both callers see the merge")
+
+        // Once finished, the next call runs a fresh merge.
+        await store.syncWithServer()
+        XCTAssertEqual(pulls(), 2)
+    }
+
+    /// A server/account switch (a new transport attached) must not let the
+    /// new server's sync join the previous server's merge still in flight:
+    /// it runs a pull of its own.
+    func testTransportSwitchStartsItsOwnMerge() async {
+        StubURLProtocol.asyncHandler = { _ in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return StubURLProtocol.json(["positions": [
+                ["folder": "A", "page": 2, "total": 9, "ts": 1234]]])
+        }
+        let old = ProgressSync(api: StubURLProtocol.api())
+        old.sleep = { _ in }
+        let store = ReadingProgressStore()
+        store.attach(old)
+        async let stale: Void = store.syncWithServer()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let fresh = ProgressSync(api: StubURLProtocol.api())
+        fresh.sleep = { _ in }
+        self.sync = fresh
+        store.attach(fresh)
+        let before = pulls()
+        await store.syncWithServer()
+        XCTAssertEqual(pulls(), before + 1, "the new transport pulls for itself")
+        XCTAssertEqual(store.entries["A"]?.page, 2)
+        _ = await stale
+        old.reset()
+    }
 }
 
 /// AppModel.initialPageRef — web `_resolveInitialPageRef`/`_pickRef`

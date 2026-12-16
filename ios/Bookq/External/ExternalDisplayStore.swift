@@ -24,6 +24,10 @@ final class ExternalDisplayStore: ObservableObject {
         var spreadOffset: Int
         var landscapeSpread: Bool
         var urlFor: (PageRef) -> URL?
+        /// Page order inside a spread and which margin holds the previous
+        /// page — follows the reader's direction setting so the projection
+        /// never shows a left-to-right book in manga order.
+        var direction: ReadingDirection = .rightToLeft
     }
 
     /// A display is attached and the accessory can present — drives
@@ -41,7 +45,7 @@ final class ExternalDisplayStore: ObservableObject {
     /// `screenFound` (which also applies the mode).
     private(set) var externalScreen: UIScreen?
 
-    // MARK: - Presentation (ReaderView)
+    // MARK: - Presentation (ReaderSession)
 
     /// Publish/replace the rendered snapshot. Called on load, every turn,
     /// and when layout inputs change.

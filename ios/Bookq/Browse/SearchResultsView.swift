@@ -1,70 +1,102 @@
 import BookqCore
 import SwiftUI
 
-/// Global search results — `renderSearchTiles/List/Cards` equivalent.
-/// Results render through the same FolderTileView cells as the browse grid
-/// (cover via tree node lookup, metadata badges, progress, offline +
-/// visibility buttons as sibling controls).
+/// Search surface — replaces the browse grid while a query is live.
+/// Two sections: server metadata hits (`renderSearchTiles` equivalent,
+/// with artist/tag badges) and フォルダ名で一致, the local folder-name
+/// matches that also work offline (spec 7.4). Both render through the
+/// same cells as the browse grid.
 struct SearchResultsView: View {
     @ObservedObject var search: SearchModel
     @ObservedObject var library: LibraryStore
-    var onOpen: (String) -> Void
 
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var progress: ReadingProgressStore
-    @EnvironmentObject private var offline: OfflineStore
     @EnvironmentObject private var visibility: VisibilityStore
     @Environment(\.horizontalSizeClass) private var hSize
     @State private var saveError: String?
 
+    private static let gridSpacing: CGFloat = 12
+    private static let sideInset: CGFloat = 16
+
+    /// A hit on the metadata index rendered as a tile.
+    private struct ServerHit: Identifiable {
+        let meta: ComicMetadata
+        let node: TreeNode
+        var id: String { meta.folder_path }
+    }
+
     var body: some View {
         // `_visibleResults` — raw results filtered by the visibility
         // predicate on every render (late responses / mode switches stay
-        // consistent).
-        let visible = search.results.filter { visibility.isVisible($0.folder_path) }
+        // consistent). Local matches are already gated by the store.
+        let server = search.results
+            .filter { visibility.isVisible($0.folder_path) }
+            .map { ServerHit(meta: $0, node: library.node(at: $0.folder_path) ?? placeholder($0)) }
+        let serverPaths = Set(server.map(\.id))
+        // A folder the index already returned is not listed twice (two
+        // cells with one `tile:` identifier would also be ambiguous).
+        let local = search.localMatches.filter { !serverPaths.contains($0.path) }
+        let tileMode = model.config.layoutMode == .tile
         GeometryReader { geo in
+            let m = GridMetrics(width: max(geo.size.width - Self.sideInset * 2, 1),
+                                tile: tileMode,
+                                minimum: hSize == .regular ? 160 : 104,
+                                spacing: Self.gridSpacing)
             ScrollView {
-                Text("\(visible.count) 件")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, 12).padding(.top, 4)
-                // Manual row-chunked grid with an explicit cell width —
-                // LazyVGrid/flexible HStack children under .searchable
-                // receive shifting proposals and end up with stale/unequal
-                // frames. GeometryReader outside the ScrollView gives a
-                // bounded width, so the cell width is deterministic.
-                let cols = model.config.layoutMode == .tile
-                    ? (hSize == .regular ? 5 : 3) : 1
-                let w = (geo.size.width - 16 - 8 * CGFloat(cols - 1))
-                    / CGFloat(cols)
-                LazyVStack(spacing: 8) {
-                    ForEach(Array(stride(from: 0, to: visible.count, by: cols)),
-                            id: \.self) { start in
-                        HStack(alignment: .top, spacing: 8) {
-                            ForEach(visible[start..<min(start + cols, visible.count)],
-                                    id: \.folder_path) { r in
-                                cell(r).frame(width: w, alignment: .top)
+                VStack(alignment: .leading, spacing: 24) {
+                    if !server.isEmpty {
+                        section(title: "作品", count: server.count) {
+                            TileGrid(items: server, columns: m.columns,
+                                     cellWidth: m.cellWidth,
+                                     spacing: Self.gridSpacing) { hit in
+                                BrowseTileCell(path: hit.id, node: hit.node, meta: hit.meta,
+                                               width: m.cellWidth, library: library,
+                                               onTap: { open(hit.id, node: hit.node, chain: nil) },
+                                               onSaveError: { saveError = $0 })
                             }
-                            ForEach(0..<max(0, start + cols - visible.count),
-                                    id: \.self) { _ in
-                                Color.clear.frame(width: w, height: 0)
+                            .id(server.map(\.id))
+                        }
+                    }
+                    if !local.isEmpty {
+                        section(title: "フォルダ名で一致", count: local.count) {
+                            TileGrid(items: local, columns: m.columns,
+                                     cellWidth: m.cellWidth,
+                                     spacing: Self.gridSpacing) { match in
+                                BrowseTileCell(path: match.path, node: match.node,
+                                               meta: match.node.metadata,
+                                               width: m.cellWidth, library: library,
+                                               onTap: { open(match.path, node: match.node,
+                                                             chain: match.chain) },
+                                               onSaveError: { saveError = $0 })
+                            }
+                            .id(local.map(\.id))
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("searchFolderMatches")
+                    }
+                    if server.isEmpty && local.isEmpty {
+                        Group {
+                            if search.searching {
+                                ProgressView("検索中…")
+                            } else {
+                                Text("一致する結果がありません")
+                                    .font(.callout)
+                                    .foregroundStyle(Theme.secondaryText)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 48)
                     }
                 }
-                .id(visible.map(\.folder_path))
-                .padding(8)
-                if visible.isEmpty {
-                    Text("一致する結果がありません")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity).padding(.top, 40)
-                }
+                .padding(.horizontal, Self.sideInset)
+                .padding(.top, 8)
+                .padding(.bottom, 64)
             }
         }
+        .background(Theme.canvas)
         .overlay(alignment: .bottomLeading) {
             OnlineStatusBadge()
-                .padding(.leading, 12).padding(.bottom, 20)
+                .padding(.leading, 12).padding(.bottom, 12)
         }
         .overlay(alignment: .bottom) {
             if let saveError {
@@ -73,56 +105,45 @@ struct SearchResultsView: View {
                     .padding(.horizontal, 14).padding(.vertical, 7)
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(.bottom, 20)
-                    .onAppear {
-                        Task {
-                            try? await Task.sleep(nanoseconds: 2_000_000_000)
-                            self.saveError = nil
-                        }
+                    .task(id: saveError) {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        self.saveError = nil
                     }
             }
         }
     }
 
-    /// One result cell — tile + sibling visibility/offline controls.
-    @ViewBuilder
-    private func cell(_ r: ComicMetadata) -> some View {
-        let path = r.folder_path
-        let node = library.node(at: path) ?? placeholder(r)
-        let leaves = library.leafPaths(under: path)
-        let pres = visibility.presentation(
-            path, editable: visibility.isTopLevel(path))
-        let rowMode = model.config.layoutMode != .tile
-        ZStack(alignment: .topTrailing) {
-            ZStack(alignment: rowMode ? .topTrailing : .bottomTrailing) {
-                Button { open(path) } label: {
-                    FolderTileView(
-                        path: path, node: node,
-                        layout: model.config.layoutMode,
-                        progress: progress.progress(for: path, leaves: leaves),
-                        leaves: leaves, meta: r, vis: pres)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("tile:\(path)")
-                if pres?.toggle == true {
-                    VisibilityEyeButton(
-                        path: path,
-                        hidden: pres?.hidden == true,
-                        onError: { saveError = $0 })
-                        .padding(EdgeInsets(top: 5, leading: 5,
-                                            bottom: 5,
-                                            trailing: rowMode ? 44 : 5))
-                }
-            }
-            if !leaves.isEmpty {
-                OfflineButton(path: path, leaves: leaves, store: offline)
-                    .padding(5)
-            }
+    private func section<Content: View>(title: String, count: Int,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeading(title: title, trailing: "\(count) 件")
+            content()
         }
     }
 
-    private func open(_ path: String) {
-        search.clear()          // web clears the input on result-tap
-        onOpen(path)
+    /// The web clears the input on a result tap. A shelf hit then drills
+    /// to its level (rebuilding the stack from `chain` so Back walks up
+    /// the hierarchy); a work — or an index hit the tree does not know,
+    /// whose pages only `/api/v1/images` can list — opens the reader.
+    private func open(_ path: String, node: TreeNode, chain: [String]?) {
+        search.clear()
+        if library.node(at: path) != nil, BrowseModel.drillsDown(node) {
+            model.showLevel(path, chain: chain ?? ancestorChain(of: path))
+        } else {
+            model.openWork(path, sourceID: "tile:\(path)")
+        }
+    }
+
+    /// Ancestors of a server hit, root first, as far as the tree knows.
+    private func ancestorChain(of path: String) -> [String] {
+        var chain: [String] = []
+        var cur = library.parentPath(of: path)
+        while !cur.isEmpty {
+            chain.insert(cur, at: 0)
+            cur = library.parentPath(of: cur)
+        }
+        return chain
     }
 
     /// Result folder not present in the tree (index built vs. tree drift) —

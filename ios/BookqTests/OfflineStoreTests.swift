@@ -113,11 +113,52 @@ final class OfflineStoreTests: XCTestCase {
         let f = store.fileURL(folder: leaf, name: "p 1.jpg")
         try Data([1]).write(to: f)
         let base = URL(string: "https://x.example")!
+        // Build the path the way BookqAPI does: every segment fully
+        // percent-encoded. A string mixing raw non-ASCII with "%20" is not
+        // what the app sends — Foundation then re-encodes the "%" too, so
+        // `p%201.jpg` would be a literal file name.
+        let encoded = try XCTUnwrap("作品B/第1話/p 1.jpg"
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
         for prefix in ["/view/", "/image/", "/thumb/"] {
-            let url = URL(string: prefix +
-                          "作品B/第1話/p%201.jpg", relativeTo: base)!
+            let url = try XCTUnwrap(URL(string: prefix + encoded, relativeTo: base))
             XCTAssertEqual(store.localFileURL(remoteURL: url), f)
         }
+    }
+
+    /// Downloaded names containing '%', '+', '#' and '?' must map back
+    /// from every remote form the app builds (`/view`, `/image`, `/thumb`
+    /// via BookqAPI). `url.path` is already decoded, so the old second
+    /// decode failed on "%e" (nil → offline miss) and turned a literal
+    /// "%25"/"%20" into "%"/" " (wrong file). Exactly one decode is right.
+    func testRemoteURLWithReservedCharactersInName() throws {
+        let leaf = "作品B/第1話"
+        let names = ["a+b#c?d%e.png", "100%25.png", "x%20y.png"]
+        putRecord(leaf, cached: names.count, total: names.count, names: names)
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+        let api = BookqAPI(baseURL: try XCTUnwrap(URL(string: "https://x.example")),
+                           tokenProvider: { nil })
+        for name in names {
+            let file = store.fileURL(folder: leaf, name: name)
+            try Data([1]).write(to: file)
+            let remotes = [
+                api.pageURL(folder: leaf, name: name, original: false),
+                api.pageURL(folder: leaf, name: name, original: true),
+                api.thumbURL(folder: leaf, name: name),
+            ]
+            for remote in remotes {
+                XCTAssertEqual(store.localFileURL(remoteURL: remote), file,
+                               "\(name) via \(remote.absoluteString)")
+            }
+        }
+        // Without a record the last-component fallback must decode once too.
+        let loose = "w"
+        try FileManager.default.createDirectory(
+            at: store.dirURL(for: loose), withIntermediateDirectories: true)
+        let looseFile = store.fileURL(folder: loose, name: "100%25.png")
+        try Data([1]).write(to: looseFile)
+        XCTAssertEqual(store.localFileURL(remoteURL: api.pageURL(
+            folder: loose, name: "100%25.png", original: false)), looseFile)
     }
 
     /// Review fix — nested archive page: `work.cbz/sub/p1.jpg` must

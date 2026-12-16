@@ -8,10 +8,11 @@ import XCTest
 /// "Other" (image-only, opens the reader directly). Tile identity is the
 /// `tile:<path>` / `selfTile:<path>` accessibility identifier, matching
 /// the Android `tile:<path>` testTag convention.
+@MainActor
 final class LibraryUITests: XCTestCase {
     var app: XCUIApplication!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = false
         app = XCUIApplication()
         UITestSupport.launch(app)
@@ -63,11 +64,13 @@ final class LibraryUITests: XCTestCase {
     func testSearchModeToggles() throws {
         app.assertExists(tile("Series"), within: 60)
         let field = openSearchField()
-        app.typeTextReliably("Series", into: field)
+        // A word no fixture folder contains: folder names now match
+        // locally (spec 7.4), so "Series" would no longer be empty. The
+        // fixture carries no comic metadata, so the server index is
+        // empty too — the browse grid must be REPLACED by the empty
+        // search surface.
+        app.typeTextReliably("zzqx", into: field)
 
-        // Fixture folders carry no comic metadata, so the global index
-        // returns zero hits — the important UX signal is that the browse
-        // grid is REPLACED by the search surface (empty state text).
         app.assertExists(
             app.staticTexts["一致する結果がありません"],
             within: 30,
@@ -122,5 +125,71 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(
             app.buttons["offlineBtn:Other"], within: 10,
             "offline download button missing on image-only tile")
+    }
+
+    /// spec 7.4: a folder name matches locally even though the server's
+    /// metadata index knows nothing about the fixture — "vol" finds both
+    /// volumes under Series in the フォルダ名で一致 section.
+    func testLocalFolderNameSearch() throws {
+        app.assertExists(tile("Series"), within: 60)
+        let field = openSearchField()
+        app.typeTextReliably("vol", into: field)
+
+        app.assertExists(app.staticTexts["フォルダ名で一致"], within: 30,
+                         "local folder-name section missing")
+        app.assertExists(tile("Series/vol1"), within: 10,
+                         "Series/vol1 not offered as a folder-name match")
+        app.assertExists(tile("Series/vol2"), within: 10)
+        XCTAssertFalse(app.staticTexts["一致する結果がありません"].exists,
+                       "empty state shown although folders matched")
+        XCTAssertFalse(tile("Series").exists,
+                       "browse grid still present while search is active")
+    }
+
+    /// spec 7.5: with nothing downloaded (-uitestReset wipes Documents)
+    /// the ダウンロード tab shows its empty state.
+    func testDownloadsTabShowsEmptyState() throws {
+        app.assertExists(tile("Series"), within: 60)
+        app.tapTab("ダウンロード")
+        app.assertExists(app.staticTexts["ダウンロード済みの作品はありません"],
+                         within: 15, "downloads empty state missing")
+    }
+
+    /// spec 7.2: reading a volume puts it on the continue shelf at the
+    /// top of the library root.
+    func testContinueShelfAppearsAfterReading() throws {
+        app.assertExists(tile("Series"), within: 60)
+        XCTAssertFalse(app.buttons["resume:Series/vol1"].exists,
+                       "fresh install must not show a resume card")
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        tile("Series/vol1").tap()
+        let counter = app.staticTexts["readerCounter"]
+        app.assertExists(counter, within: 60, "reader never opened")
+
+        // Left 30% zone = forward (tapForwardLeft default) → page 2.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+
+        // The first page turn hides the chrome (it may animate out, so
+        // let it settle); a center tap brings readerClose back.
+        let close = app.buttons["readerClose"]
+        _ = close.waitForNonExistence(timeout: 3)
+        if !close.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        app.assertExists(close, within: 10, "readerClose never reappeared")
+        close.tap()
+        app.assertGone(close, within: 10, "reader cover did not dismiss")
+
+        // Back to the root, where the shelf lives.
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+        app.assertExists(tile("Series"), within: 30, "root level never returned")
+
+        let shelf = app.descendants(matching: .any)
+            .matching(identifier: "continueShelf").firstMatch
+        app.assertExists(shelf, within: 15, "continue shelf missing after reading")
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
+                         "resume card for Series/vol1 missing")
     }
 }

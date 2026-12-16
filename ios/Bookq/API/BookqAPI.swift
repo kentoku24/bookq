@@ -241,9 +241,15 @@ final class BookqAPI: Sendable {
     /// GET /api/v1/images?folder= — direct image entries of a leaf (files,
     /// archive entries or PDF pages). `folder` is a composed path.
     func images(folder: String) async throws -> [String] {
+        try await imageListing(folder: folder).images
+    }
+
+    /// The full `/api/v1/images` envelope, including the optional per-page
+    /// `sizes` the reader lays spreads out with before any image arrives.
+    func imageListing(folder: String) async throws -> ImagesResponse {
         let q = [URLQueryItem(name: "folder", value: folder)]
         let (data, resp) = try await send(makeRequest(path: "api/v1/images", query: q))
-        return try decode(ImagesResponse.self, data, resp).images
+        return try decode(ImagesResponse.self, data, resp)
     }
 
     // MARK: - Image URLs

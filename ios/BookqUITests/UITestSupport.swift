@@ -37,6 +37,7 @@ enum UITestSupport {
     }()
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
+    @MainActor
     static func launch(_ app: XCUIApplication) {
         app.launchArguments = [
             "-serverURL", serverURL,
@@ -69,6 +70,44 @@ extension XCUIApplication {
         XCTFail("text input never accepted '\(text)' "
                     + "(current value: '\(textInputValue(of: element))')",
                 file: file, line: line)
+    }
+
+    /// Select a main tab by its title. The tab bar item is the reliable
+    /// handle; a plain label match would also hit other controls that
+    /// share the word (every idle download button is "ダウンロード").
+    func tapTab(_ title: String,
+                file: StaticString = #filePath, line: UInt = #line) {
+        let item = tabBars.buttons[title].firstMatch
+        if item.waitForExistence(timeout: 10) {
+            item.tap()
+            return
+        }
+        // Sidebar presentation (regular width): the tab is a cell or a
+        // button outside any tab bar, never one of the tile controls.
+        let fallback = descendants(matching: .any).matching(NSPredicate(
+            format: "label == %@ AND NOT (identifier BEGINSWITH 'offlineBtn:')",
+            title)).firstMatch
+        assertExists(fallback, within: 10, "tab '\(title)' not found",
+                     file: file, line: line)
+        fallback.tap()
+    }
+
+    /// Pop one level of the navigation stack. Back-button labels vary by
+    /// OS styling (previous title, "戻る", "Back", chevron-only), so try
+    /// the known handles first and fall back to the edge-swipe gesture,
+    /// which every style supports.
+    func tapNavigationBack() {
+        let bar = navigationBars.firstMatch
+        for key in ["BackButton", "bookq", "戻る", "Back"] {
+            let button = bar.buttons[key].firstMatch
+            if button.exists, button.isHittable {
+                button.tap()
+                return
+            }
+        }
+        let start = coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+        let end = coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end)
     }
 
     /// Clear a text input and verify the empty state. SearchField exposes
@@ -143,7 +182,9 @@ extension XCUIApplication {
     /// was verified against the iOS 27 search field while its public
     /// hasFocus property remained false.
     private func reportsKeyboardFocus(_ element: XCUIElement) -> Bool {
-        let selector = Selector("hasKeyboardFocus")
+        // Double parentheses: a private selector, deliberately not
+        // checked against declared Objective-C methods.
+        let selector = Selector(("hasKeyboardFocus"))
         if element.responds(to: selector),
            let focused = element.value(forKey: "hasKeyboardFocus") as? Bool,
            focused {

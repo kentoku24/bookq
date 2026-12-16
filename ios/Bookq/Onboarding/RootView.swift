@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Phase router: onboarding → login / library.
+/// Phase router: onboarding → login / main tabs.
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
@@ -13,13 +13,14 @@ struct RootView: View {
             case .login:
                 LoginView()
             case .ready:
-                LibraryView()
+                MainTabView()
             }
         }
         // web 'online' window-event equivalent — re-probe on foreground.
         // `model.foregrounded()` is the session keepalive: it exercises
         // the refresh token so a server restart's wiped refresh store
-        // surfaces as sessionExpired → .login at resume, not dead pages.
+        // surfaces as sessionExpired → .login at resume, not dead pages,
+        // and then pulls the reading position (single-flight).
         .onChange(of: scenePhase) { _, ph in
             if ph == .active {
                 model.online.foregrounded()

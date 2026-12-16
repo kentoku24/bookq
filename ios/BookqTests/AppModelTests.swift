@@ -7,6 +7,18 @@ import XCTest
 @MainActor
 final class AppModelTests: XCTestCase {
 
+    /// The test host shares the simulator's standard defaults: a server
+    /// URL persisted by an earlier app run (`-serverURL` is written
+    /// through) would otherwise give every `AppModel()` here a live API
+    /// and a background `boot()`.
+    override func setUp() async throws {
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+    }
+
     /// No server URL → init stays `.onboarding`; session death is a no-op.
     func testSessionDidExpireIgnoredOutsideReady() {
         let model = AppModel()
@@ -55,6 +67,84 @@ final class AppModelTests: XCTestCase {
         }
         XCTAssertEqual(defaults.string(forKey: "serverURL"),
                        "http://localhost:8080")
+    }
+
+    /// `-uitestReset` also drops every reader preference — a test that
+    /// flips the reading direction must not turn the next test's tap
+    /// zones around. Only the `bookq.reader.` prefix goes.
+    func testUITestResetWipesReaderPreferences() {
+        let suite = "AppModelTests.readerPrefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("ltr", forKey: "bookq.reader.direction")
+        defaults.set(false, forKey: "bookq.reader.keepScreenOn")
+        defaults.set("white", forKey: "bookq.reader.background")
+        defaults.set("kept", forKey: "bookq.readerNotes")
+        AppModel.wipeUITestState(in: defaults)
+        for key in ["bookq.reader.direction", "bookq.reader.keepScreenOn",
+                    "bookq.reader.background"] {
+            XCTAssertNil(defaults.object(forKey: key), key)
+        }
+        XCTAssertEqual(defaults.string(forKey: "bookq.readerNotes"), "kept",
+                       "a key outside the prefix must survive")
+    }
+
+    /// The image cache is scoped exactly like offline/progress:
+    /// "host|email", port dropped, "anon" for unknown parts.
+    func testImageScopeIsHostAndEmail() {
+        XCTAssertEqual(
+            AppModel.imageScope(baseURL: URL(string: "https://lib.example:8443"),
+                                email: "a@b.c"),
+            "lib.example|a@b.c")
+        XCTAssertEqual(AppModel.imageScope(baseURL: nil, email: nil), "anon|anon")
+    }
+
+    /// No server → no API → nothing to configure (and no purge).
+    func testSyncImageScopeWithoutAPIIsNoOp() {
+        let model = AppModel()
+        XCTAssertNil(model.api)
+        XCTAssertFalse(model.syncImageScope())
+    }
+
+    /// spec §6: offline (the machine starts .offline) and nothing
+    /// downloaded → the open is refused with a notice, no cover.
+    func testOpenWorkOfflineUnreadableShowsNotice() {
+        let model = AppModel()
+        model.openWork("Series/vol1")
+        XCTAssertNil(model.openReader)
+        XCTAssertEqual(model.notice, "オフラインのため読めません")
+    }
+
+    /// The presentation host's report is kept so a LibraryStore built
+    /// later (server switch while reading) starts suspended too.
+    func testReaderPresentedFlagAndSoloClose() {
+        let model = AppModel()
+        model.setReaderPresented(true)
+        XCTAssertTrue(model.isReaderPresented)
+        model.openReader = .solo(path: "Other", fromStart: false)
+        model.closeSoloReader()
+        XCTAssertNil(model.openReader)
+        model.setReaderPresented(false)
+        XCTAssertFalse(model.isReaderPresented)
+    }
+
+    /// Session death keeps the solo reader for re-presentation after
+    /// re-login — as a resume, never as another "read from the start",
+    /// which would reopen at page 0 and overwrite the saved position.
+    func testSessionExpiryTurnsFromStartIntoResume() {
+        let model = AppModel()
+        model.didLogin()
+        model.openReader = .solo(path: "Series/vol1", fromStart: true)
+        model.sessionDidExpire()
+        XCTAssertEqual(model.phase, .login)
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+    }
+
+    /// The 同期中 banner re-entry uses an epoch no snapshot can carry.
+    func testReenterPairedReaderClearsSuppression() {
+        let model = AppModel()
+        model.reenterPairedReader()
+        XCTAssertEqual(model.pairSuppressedEpoch, -1)
     }
 
     /// `-uitestReset` also clears Documents/ — offline download scopes

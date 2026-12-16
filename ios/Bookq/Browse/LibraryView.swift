@@ -1,7 +1,15 @@
 import BookqCore
 import SwiftUI
 
-/// Root browse screen: NavigationStack of FolderLevelViews + reader modal.
+/// ライブラリ tab: NavigationStack of FolderLevelViews. The reader is
+/// presented by MainTabView's single cover; this view only asks for it
+/// through `AppModel.openWork`.
+///
+/// `.searchable` is attached unconditionally (spec 7.2): wrapping the
+/// stack in an online/offline `if` rebuilt the whole NavigationStack on
+/// every connectivity flap — pushed levels, per-level filters and
+/// scroll positions all reset. Local folder-name matches work offline,
+/// so the field is useful in every state.
 struct LibraryView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var offline: OfflineStore
@@ -12,35 +20,38 @@ struct LibraryView: View {
     @State private var showSettings = false
     @State private var showFacets = false
     @State private var showPair = false
-    /// Epoch the user manually dismissed — the paired reader auto-opens on
-    /// each new work commit but never yanks back mid-browse within one.
-    @State private var pairSuppressedEpoch: Int?
     /// Rightward travel of the nav-bar "bookq" title while the showAll drag
     /// is armed (web `_bindEntryGesture` translateX parity).
     @State private var bookqDragX: CGFloat = 0
-    /// Transient bottom pill — the showAll toggle feedback toast.
-    @State private var visNotice: String?
     /// Content width for the drag's right-edge (90%) activation threshold.
     @State private var swipeWidth: CGFloat = 0
+    /// Global x of the title's left edge — the drag's `location` is local
+    /// to the text, so edge detection needs this offset.
+    @State private var bookqMinX: CGFloat = 0
 
     var body: some View {
-        // spec §6: global search is an online-only action — the field is
-        // not even offered while offline/connecting.
-        Group {
-            if online.isOnline {
-                navStack.searchable(text: $search.query, prompt: "作品を検索")
-            } else {
-                navStack
-            }
+        NavigationStack(path: $model.navPath) {
+            levelStack
+                .navigationTitle("bookq")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { toolbar }
+                .navigationDestination(for: BrowseRoute.self) { route in
+                    switch route {
+                    case .level(let path):
+                        if let library = model.library {
+                            FolderLevelView(path: path, library: library)
+                                .navigationTitle(title(for: path))
+                                .navigationBarTitleDisplayMode(.inline)
+                                // web parity: the browse chrome (pair /
+                                // settings / ⋯menu) stays on every level —
+                                // only the root-specific "bookq" title
+                                // (showAll gesture) is root-only.
+                                .toolbar { trailingItems }
+                        }
+                    }
+                }
         }
-        .fullScreenCover(item: $model.openReader) { route in
-            ReaderView(path: route.path)
-        }
-        // Paired reader: auto-presents whenever the shared session enters
-        // 'reading' (each workEpoch once — manual dismissal is remembered).
-        .fullScreenCover(isPresented: pairReaderBinding) {
-            PairedReaderView()
-        }
+        .searchable(text: $search.query, prompt: "作品を検索")
         .sheet(isPresented: $showSettings) {
             SettingsView()
         }
@@ -53,104 +64,32 @@ struct LibraryView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
             swipeWidth = $0
         }
-        .onChange(of: visNotice) { _, v in
-            guard v != nil else { return }
-            Task {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                visNotice = nil
-            }
-        }
-        .onChange(of: visibility.showAll) { _, _ in
-            // include_hidden affects both search and facet sets server-side
-            Task {
-                await search.loadFacets()
-                if search.active { await search.search() }
-            }
-        }
-        .task {
-            // spec §7: the tree already renders from its snapshot — start
-            // ONE connection cycle and let the state machine own every
-            // subsequent online transition (onChange below). A dead
-            // server never blocks this first paint.
-            online.start()
-            // Already online (view remount): onChange only fires on
-            // transitions, so prime the same reconciliation directly.
-            if online.isOnline { onlineRecovered() }
-        }
-        .onChange(of: online.state) { _, st in
-            // spec §3/§7: online recovery re-syncs and resumes polling;
-            // leaving online suspends the fill poll (no offline
-            // auto-retry — the next cycle is explicit/foreground only).
-            if st == .online { onlineRecovered() }
-            else { model.library?.stopPolling() }
-        }
-        .overlay {
-            // Error overlay only when there is nothing to show — a failed
-            // background poll must not blank usable (stale) tree data, the
-            // same way the web keeps browsing off its cached /api/v1/tree.
-            if let err = model.library?.error,
-               model.library?.tree.isEmpty ?? true {
-                errorOverlay(err)
-            } else if model.library?.loading == true,
-                      model.library?.tree.isEmpty ?? true {
-                ProgressView("読み込み中…")
-            }
-        }
-        // DL完了/失敗 toast + showAll トグル toast (web #toast equivalent)
-        .overlay(alignment: .bottom) {
-            if let toast = offline.toast ?? visNotice {
-                Text(toast)
-                    .font(.subheadline)
-                    .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 30)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut, value: offline.toast)
-    }
-
-    /// The browse stack proper — `.searchable` attaches conditionally in
-    /// `body` so an offline transition can withdraw the field entirely.
-    private var navStack: some View {
-        NavigationStack(path: $model.navPath) {
-            levelStack
-                .navigationTitle("bookq")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { toolbar }
-                .navigationDestination(for: BrowseRoute.self) { route in
-                    switch route {
-                    case .level(let path):
-                        if let library = model.library {
-                            FolderLevelView(path: path, library: library, onOpen: openWork)
-                                .navigationTitle(title(for: path))
-                                .navigationBarTitleDisplayMode(.inline)
-                                // web parity: the browse chrome (pair /
-                                // settings / ⋯menu) stays on every level —
-                                // only the root-specific "bookq" title
-                                // (showAll gesture) is root-only.
-                                .toolbar { trailingItems }
-                        }
-                    case .reader:
-                        EmptyView() // readers open as a fullScreenCover
-                    }
-                }
-        }
+        .shellToast()
     }
 
     private var levelStack: some View {
         VStack(spacing: 0) {
-            resumePill
             pairBanner
             filterChipsRow
             if let library = model.library {
-                if search.active && online.isOnline {
-                    SearchResultsView(search: search, library: library,
-                                      onOpen: openWork)
+                if search.active {
+                    SearchResultsView(search: search, library: library)
                 } else {
-                    FolderLevelView(path: "", library: library,
-                                    onOpen: openWork, searchExternal: true)
+                    FolderLevelView(path: "", library: library, searchExternal: true)
                 }
+            } else {
+                Theme.canvas
+            }
+        }
+        .background(Theme.canvas)
+        .overlay {
+            // Error overlay only when there is nothing to show — a failed
+            // background poll must not blank usable (stale) tree data, the
+            // same way the web keeps browsing off its cached /api/v1/tree.
+            // Inside the stack, so the toolbar (settings → change server)
+            // stays reachable from the error state.
+            if let library = model.library {
+                LibraryLoadOverlay(library: library)
             }
         }
     }
@@ -164,56 +103,42 @@ struct LibraryView: View {
         if !chips.isEmpty || search.active {
             HStack(spacing: 6) {
                 Button { showFacets = true } label: {
-                    Image(systemName: "line.3.horizontal.decrease.circle")
-                    if !chips.isEmpty {
-                        Text("\(chips.count)").font(.caption2)
+                    HStack(spacing: 3) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                        if !chips.isEmpty {
+                            Text("\(chips.count)").font(.caption2)
+                        }
                     }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
+                .accessibilityLabel("絞り込み")
                 .accessibilityIdentifier("facetBtn")
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(Array(chips.enumerated()), id: \.offset) { _, c in
                             HStack(spacing: 3) {
-                                Text(c.0 + c.1).font(.caption2).lineLimit(1)
+                                Text(c.0 + c.1).font(.caption).lineLimit(1)
                                 Button {
                                     if c.0 == "🎨" { search.artists.remove(c.1) }
                                     else { search.tags.remove(c.1) }
                                     search.filtersChanged()
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 8, weight: .bold))
+                                        .font(.system(size: 9, weight: .bold))
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
                                 }
+                                .accessibilityLabel("\(c.1) を外す")
                             }
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(.secondary.opacity(0.15), in: Capsule())
+                            .padding(.leading, 10).padding(.trailing, 4)
+                            .background(Theme.surfaceRaised, in: Capsule())
                         }
                     }
                     .padding(.horizontal, 4)
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 4)
-        }
-    }
-
-    /// 続きから pill — most recent local position.
-    @ViewBuilder
-    private var resumePill: some View {
-        if let last = model.progress.lastRead {
-            Button { openWork(last.path) } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "book.fill")
-                    Text("続きから: \(last.entry.title ?? last.path) p.\(last.entry.page + 1)")
-                        .lineLimit(1)
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                }
-                .font(.subheadline)
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-            }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
         }
     }
 
@@ -264,12 +189,14 @@ struct LibraryView: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
+            .accessibilityLabel("表示とその他")
             .accessibilityIdentifier("layoutMenuBtn")
         }
         ToolbarItem(placement: .automatic) {
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape")
             }
+            .accessibilityLabel("設定")
             .accessibilityIdentifier("settingsBtn")
         }
         ToolbarItem(placement: .automatic) {
@@ -283,10 +210,6 @@ struct LibraryView: View {
             .accessibilityIdentifier("pairBtn")
         }
     }
-
-    /// Global x of the title's left edge — the drag's `location` is local
-    /// to the text, so edge detection needs this offset.
-    @State private var bookqMinX: CGFloat = 0
 
     /// showAll ギミックのドラッグ — web `_bindEntryGesture` parity:
     /// rightward-only arm (dx>12 かつ dx>1.2|dy|; 縦スクロールや左フリック
@@ -305,98 +228,32 @@ struct LibraryView: View {
                 guard swipeWidth > 0,
                       globalX >= swipeWidth * 0.9 else { return }
                 visibility.showAll.toggle()
-                visNotice = visibility.showAll
-                    ? "全表示モード（再読み込みで解除）"
-                    : "通常モードに戻しました"
+                model.showNotice(visibility.showAll
+                                 ? "全表示モード（再読み込みで解除）"
+                                 : "通常モードに戻しました")
             }
     }
 
     private var offlineLabel: String {
-        let mb = Double(offline.totalBytes) / 1_000_000
-        let size = mb >= 1000
-            ? String(format: "%.1f GB", mb / 1000)
-            : String(format: "%.0f MB", mb)
-        return "オフライン: \(offline.workCount) 作品・\(size)"
+        let size = ByteCountFormatter.string(fromByteCount: offline.totalBytes,
+                                             countStyle: .file)
+        return "オフライン: \(offline.workCount) 件・\(size)"
     }
 
     private var layoutBinding: Binding<AppConfig.LayoutMode> {
         Binding(
             get: { model.config.layoutMode },
-            set: { model.config.layoutMode = $0 })
+            set: { newValue in
+                // AppConfig is not observed by the browse views — publish
+                // through AppModel so the grid re-lays out immediately.
+                model.objectWillChange.send()
+                model.config.layoutMode = newValue
+            })
     }
 
     private func title(for path: String) -> String {
-        BrowseModel.splitDisplayName(path).leaf
-    }
-
-    /// spec §7 online reconciliation — everything the web's
-    /// `connectivity → online` handler re-runs after a recovery: tree
-    /// reload + fill poll, visibility/facets re-fetch, a re-search when
-    /// a query is live, and reading-position sync.
-    private func onlineRecovered() {
-        Task {
-            await model.library?.load()
-            model.library?.startPolling()
-            await visibility.refresh()
-            await search.loadFacets()
-            if search.active { await search.search() }
-            await model.progress.syncWithServer()
-        }
-    }
-
-    /// `guardPath` — pending judgments queue behind a refresh; positive-
-    /// hidden paths never open the reader in normal mode.
-    private func openWork(_ path: String) {
-        // Paired + leader: a work pick is a shared OPEN_WORK intent, never
-        // a local solo open (pairController navHandler equivalent). The
-        // follower's tap stays local — the pair survives its own browse.
-        if pair.role == .leader && pair.paired {
-            Task { _ = await pair.pickWork(folder: path) }
-            return
-        }
-        // spec §6: an unreadable work never opens while offline/connecting
-        // — the web openWork-intent guard (greyed tiles' promise kept).
-        if !online.isOnline,
-           model.library?.workReadable(path) != true {
-            visNotice = "オフラインのため読めません"
-            return
-        }
-        // spec §9 fail-open: offline with no snapshot, pending can never
-        // resolve — open directly (the download filter already gated).
-        let verdict: VisibilityStore.GuardResult =
-            visibility.failOpen(isOnline: online.isOnline)
-                ? .allow : visibility.guardPath(path)
-        switch verdict {
-        case .pending:
-            Task {
-                await visibility.refresh()
-                guard visibility.guardPath(path) != .hidden else { return }
-                model.openReader = BrowseRoute.reader(path)
-            }
-        case .hidden:
-            return
-        case .allow:
-            model.openReader = BrowseRoute.reader(path)
-        }
-    }
-
-    /// Paired-reader cover binding: opens on phase→reading once per
-    /// workEpoch; dismissing records the epoch so it stays browsable
-    /// until the next shared work commit. `selecting` also presents —
-    /// the leader's selecting overlay is where a new pick happens, and
-    /// without it the re-entry banner dead-ends. `loading`/`paused` stay
-    /// mounted too — they are transient phases with their own overlays;
-    /// dismissing on them makes the leader's onDisappear fire a spurious
-    /// SET_ACTIVITY selecting (#216).
-    private var pairReaderBinding: Binding<Bool> {
-        Binding(
-            get: {
-                PairReaderGate.presents(pair.phase) &&
-                pairSuppressedEpoch != pair.lastState?.workEpoch
-            },
-            set: { presented in
-                if !presented { pairSuppressedEpoch = pair.lastState?.workEpoch }
-            })
+        let name = model.library?.node(at: path)?.name ?? WorkTitle.lastComponent(path)
+        return BrowseModel.splitDisplayName(name).leaf
     }
 
     /// "同期中" banner — re-entry into the shared reader while it is
@@ -405,18 +262,17 @@ struct LibraryView: View {
     private var pairBanner: some View {
         if pair.paired, let ph = pair.phase {
             Button {
-                // -1 never equals a real workEpoch → the cover binding
-                // sees a mismatch and presents the paired reader.
-                pairSuppressedEpoch = -1
+                model.reenterPairedReader()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: "person.2.fill")
                     Text(bannerText(ph)).lineLimit(1)
                     Spacer()
                     Image(systemName: "chevron.right")
                 }
                 .font(.subheadline)
-                .padding(.horizontal, 14).padding(.vertical, 8)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -437,27 +293,41 @@ struct LibraryView: View {
         case .waiting: return "ペア中: 参加者待ち"
         }
     }
+}
 
-    private func errorOverlay(_ err: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle").font(.largeTitle)
-            Text(err).font(.footnote).multilineTextAlignment(.center)
-            Button("再試行") { Task { await model.library?.load(force: true) } }
+/// Full-screen load/error state — shown only while the tree is empty.
+/// Observes the store itself: AppModel does not republish its loading
+/// or error changes, so reading them through the model went stale.
+private struct LibraryLoadOverlay: View {
+    @ObservedObject var library: LibraryStore
+
+    var body: some View {
+        if library.tree.isEmpty {
+            if let err = library.error {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle").font(.largeTitle)
+                    Text(err).font(.footnote).multilineTextAlignment(.center)
+                    Button("再試行") { Task { await library.load(force: true) } }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.canvas)
+            } else if library.loading {
+                ProgressView("読み込み中…")
+            }
         }
-        .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
     }
 }
 
 /// Navigation routes inside the library stack.
 enum BrowseRoute: Hashable {
     case level(String)
-    case reader(String)
 
     var path: String {
         switch self {
-        case .level(let p), .reader(let p): return p
+        case .level(let p): return p
         }
     }
 }

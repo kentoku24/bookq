@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// `offlineControlsHtml` equivalent — 44pt circular button with the
+/// `offlineControlsHtml` equivalent — circular button with the
 /// idle/downloading/partial/complete/confirm-delete state machine.
 /// Tap: idle→download, downloading→abort, partial→popover, complete→confirm.
+/// The disc is drawn at 32 pt so it does not cover the art, but the
+/// button claims a full 44 pt square (HIG minimum) around it.
 struct OfflineButton: View {
     let path: String
     let leaves: [String]
@@ -24,18 +26,22 @@ struct OfflineButton: View {
             ZStack {
                 Circle()
                     .fill(.black.opacity(0.55))
-                    .frame(width: 34, height: 34)
+                    .overlay(Circle().strokeBorder(Theme.hairline))
+                    .frame(width: 32, height: 32)
                 if state == .downloading || state == .listing {
                     Circle()
+                        .stroke(Theme.track, lineWidth: 2.5)
+                        .frame(width: 21, height: 21)
+                    Circle()
                         .trim(from: 0, to: state == .listing ? 0.25 : max(pct, 0.02))
-                        .stroke(.white, lineWidth: 2.5)
-                        .frame(width: 22, height: 22)
+                        .stroke(Theme.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .frame(width: 21, height: 21)
                         .rotationEffect(.degrees(-90))
                     if state == .downloading {
                         // abort affordance — web ■
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(.white)
-                            .frame(width: 8, height: 8)
+                            .frame(width: 7, height: 7)
                     }
                 } else {
                     Image(systemName: icon)
@@ -43,6 +49,8 @@ struct OfflineButton: View {
                         .foregroundStyle(iconColor)
                 }
             }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .confirmationDialog(
@@ -73,7 +81,7 @@ struct OfflineButton: View {
         switch state {
         case .complete: return .green
         case .confirmDelete: return .red
-        case .partial: return .yellow
+        case .partial: return Theme.accent
         default: return .white
         }
     }

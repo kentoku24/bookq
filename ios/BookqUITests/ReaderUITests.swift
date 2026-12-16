@@ -3,10 +3,16 @@ import XCTest
 /// Reader UX tests — open a leaf work from the browse grid, turn pages
 /// via the tap zones (web `zoneActionAt` parity: edge 30% zones follow
 /// `tapForwardLeft`, default left = forward), then close back to browse.
+///
+/// The chrome (and with it `readerCounter`) is shown on open and hidden by
+/// the first page turn, so every counter read goes through
+/// `expectCounter`, which taps the centre to bring the chrome back when
+/// it is hidden. Main-actor isolated: every XCUIElement API is.
+@MainActor
 final class ReaderUITests: XCTestCase {
     var app: XCUIApplication!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = false
         app = XCUIApplication()
         UITestSupport.launch(app)
@@ -16,53 +22,71 @@ final class ReaderUITests: XCTestCase {
         app.buttons["tile:\(path)"]
     }
 
+    /// Identifier lookup regardless of element type — sheets, overlays and
+    /// grid cells surface as different XCUIElement types across OS
+    /// releases.
+    private func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    private var counter: XCUIElement { app.staticTexts["readerCounter"] }
+
+    private func tap(atX x: CGFloat) {
+        app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)).tap()
+    }
+
     /// Series → Series/vol1 → reader cover. Waits for the page counter
-    /// so callers start from a settled reader.
-    @discardableResult
-    private func openVol1Reader() -> XCUIElement {
+    /// so callers start from a settled reader (the chrome is shown on
+    /// open).
+    private func openVol1Reader() {
         app.assertExists(tile("Series"), within: 60)
         tile("Series").tap()
         app.assertExists(tile("Series/vol1"), within: 30)
         tile("Series/vol1").tap()
-        let counter = app.staticTexts["readerCounter"]
-        app.assertExists(counter, within: 60,
-                         "reader never opened (counter missing)")
-        return counter
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
     }
 
-    /// Poll `element.label` until it equals `text` — counter updates are
-    /// async (page turn animation + @Published), so a bare XCTAssertEqual
-    /// races the render.
-    private func expectLabel(_ element: XCUIElement, _ text: String,
-                             timeout: TimeInterval = 15,
-                             file: StaticString = #filePath,
-                             line: UInt = #line) {
-        let pred = NSPredicate(format: "label == %@", text)
-        let exp = XCTNSPredicateExpectation(predicate: pred,
-                                            object: element)
-        let result = XCTWaiter.wait(for: [exp], timeout: timeout)
-        XCTAssertEqual(result, .completed,
-                       "label never became '\(text)' (was '\(element.label)')",
-                       file: file, line: line)
+    /// Wait until `readerCounter` reads `text`. Counter updates are async
+    /// (page turn + observation), and a page turn hides the chrome: when
+    /// the counter is gone, a centre tap shows it again (the toggle waits
+    /// ~0.25 s for a possible double tap, so taps are spaced out). The
+    /// match is one predicate query, so a counter fading out mid-read can
+    /// never fail the lookup itself.
+    private func expectCounter(_ text: String, timeout: TimeInterval = 15,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        let match = app.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "readerCounter", text)).firstMatch
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastReveal = Date.distantPast
+        while Date() < deadline {
+            if match.exists { return }
+            if !counter.exists, Date().timeIntervalSince(lastReveal) > 2 {
+                tap(atX: 0.5)
+                lastReveal = Date()
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        let shown = counter.exists ? "'\(counter.label)'" : "hidden"
+        XCTFail("counter never became '\(text)' (was \(shown))", file: file, line: line)
     }
 
     func testReaderOpensAndTurnsPages() throws {
-        let counter = openVol1Reader()
-        expectLabel(counter, "1 / 3")
+        openVol1Reader()
+        expectCounter("1 / 3")
 
-        // Left 30% zone = forward (tapForwardLeft default) → page 2.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
-            .tap()
-        expectLabel(counter, "2 / 3")
+        // Left 30% zone = forward (tapForwardLeft default) → page 2. The
+        // first page turn hides the chrome.
+        tap(atX: 0.15)
+        app.assertGone(counter, within: 10, "chrome did not hide on the first page turn")
+        expectCounter("2 / 3")
 
         // Right 30% zone = back → page 1. Proves both directions work.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
-            .tap()
-        expectLabel(counter, "1 / 3")
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
     }
 
     func testReaderCloseReturnsToBrowse() throws {
-        _ = openVol1Reader()
+        openVol1Reader()
         app.buttons["readerClose"].tap()
         // Dismiss is cover-local — no refetch — so a stuck cover and a
         // missing level are different bugs. Check them separately, and
@@ -71,5 +95,29 @@ final class ReaderUITests: XCTestCase {
                        "reader cover did not dismiss")
         app.assertExists(tile("Series/vol1"), within: 30,
                          "browse level did not restore after reader close")
+    }
+
+    func testReaderSettingsSheetOpensAndCloses() throws {
+        openVol1Reader()
+        app.buttons["readerSettingsBtn"].tap()
+        let sheet = element("readerSettings")
+        app.assertExists(sheet, within: 10, "reader settings sheet did not open")
+        app.buttons["readerSettingsDone"].tap()
+        app.assertGone(sheet, within: 10, "reader settings sheet did not close")
+        // Back on the reader, still on the first page.
+        expectCounter("1 / 3")
+    }
+
+    func testOverviewJumpsToPage() throws {
+        openVol1Reader()
+        expectCounter("1 / 3")
+        app.buttons["readerOverviewBtn"].tap()
+        let overview = element("readerOverview")
+        app.assertExists(overview, within: 10, "page overview did not open")
+        let cell = element("overviewCell:2")
+        app.assertExists(cell, within: 10, "overview cell for page 3 missing")
+        cell.tap()
+        app.assertGone(overview, within: 10, "overview did not close after a jump")
+        expectCounter("3 / 3")
     }
 }

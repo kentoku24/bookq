@@ -152,11 +152,18 @@ final class OfflineStore: ObservableObject {
     /// inner paths need the longest leaf-prefix match: `work.cbz` +
     /// `sub/01.jpg` saves under `dir(work.cbz)/sub/01.jpg`, so splitting
     /// at the last "/" would look in the wrong leaf.
+    ///
+    /// The remote path is percent-decoded exactly once. `url.path` is
+    /// already decoded, so decoding that again broke names containing a
+    /// literal "%": "100%25.png" resolved to "100%.png" (wrong file) and
+    /// "a%e.png" failed to decode at all (offline miss).
     func localFileURL(remoteURL url: URL) -> URL? {
-        var path = url.path
-        for prefix in ["/view/", "/image/", "/thumb/"] where path.hasPrefix(prefix) {
-            path.removeFirst(prefix.count)
-            guard let rel = path.removingPercentEncoding else { return nil }
+        guard let encoded = URLComponents(url: url.absoluteURL,
+                                          resolvingAgainstBaseURL: false)?
+            .percentEncodedPath else { return nil }
+        for prefix in ["/view/", "/image/", "/thumb/"] where encoded.hasPrefix(prefix) {
+            guard let rel = String(encoded.dropFirst(prefix.count)).removingPercentEncoding
+            else { return nil }
             // Longest recorded leaf that prefixes the remote path.
             var best: (leaf: String, name: String)?
             for leaf in records.keys

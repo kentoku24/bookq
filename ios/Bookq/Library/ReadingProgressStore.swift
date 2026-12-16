@@ -42,6 +42,9 @@ final class ReadingProgressStore: ObservableObject {
     func attach(_ sync: ProgressSync?) {
         self.sync?.reset()
         self.sync = sync
+        // A merge still pulling from the previous server must neither be
+        // joined by the new server's sync nor land in the new scope.
+        cancelSync()
     }
 
     /// One-time move of the pre-scope key into the active account scope —
@@ -64,6 +67,7 @@ final class ReadingProgressStore: ObservableObject {
         let s = scopeProvider()
         guard s != lastScope else { return }
         lastScope = s
+        cancelSync()
         migrateLegacyIfNeeded()
         load()
     }
@@ -136,13 +140,50 @@ final class ReadingProgressStore: ObservableObject {
         return best
     }
 
+    /// Entries newest first (by local ts) — the continue shelf's order.
+    var recentEntries: [(path: String, entry: Entry)] {
+        entries.sorted { $0.value.ts > $1.value.ts }.map { ($0.key, $0.value) }
+    }
+
+    /// The merge in flight. Boot, online recovery and every scenePhase
+    /// `.active` all ask for a sync; overlapping calls join this one
+    /// instead of issuing parallel GETs whose merges could race.
+    private var syncTask: Task<Void, Never>?
+
+    /// Drops the merge in flight (server or account switch). Cancelling
+    /// also cancels its pull; `runSync` re-checks after the await anyway.
+    private func cancelSync() {
+        syncTask?.cancel()
+        syncTask = nil
+    }
+
     /// Boot-time remote merge (`_syncRemoteProgressRun` in app.js):
     /// pull → adopt remote if newer for its folder → push local newest if
     /// it beats remote. Pull-fail does nothing (never clobber remote).
+    /// Single-flight: a call made while a merge runs awaits that merge —
+    /// only while the transport and scope it started with are current;
+    /// a switch in between cancels it (`cancelSync`), so the next call
+    /// starts a merge of its own.
     func syncWithServer() async {
+        if let syncTask {
+            await syncTask.value
+            return
+        }
+        let task = Task { await self.runSync() }
+        syncTask = task
+        await task.value
+        if syncTask == task { syncTask = nil }
+    }
+
+    private func runSync() async {
         guard let sync else { return }
+        let scope = lastScope
         let (ok, pos) = await sync.pull()
-        guard ok else { return }
+        // The transport or scope changed while pulling: this result
+        // belongs to the previous server/account and must not be merged
+        // into (or pushed from) the current one.
+        guard ok, !Task.isCancelled, self.sync === sync,
+              lastScope == scope else { return }
         if let pos {
             let local = entries[pos.folder]
             if local == nil || local!.ts < pos.ts {

@@ -1,0 +1,254 @@
+import BookqCore
+import SwiftUI
+
+/// ダウンロード tab (spec 7.5): every downloaded work in one list — the
+/// place to see what is readable offline, how much space it takes, and
+/// to free it. Rows group the per-leaf offline records by work.
+struct DownloadsView: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var offline: OfflineStore
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let library = model.library {
+                    DownloadsList(library: library)
+                } else {
+                    DownloadsEmptyState()
+                }
+            }
+            .background(Theme.canvas)
+            .navigationTitle("ダウンロード")
+            .navigationBarTitleDisplayMode(.large)
+        }
+        .shellToast()
+    }
+}
+
+private struct DownloadsEmptyState: View {
+    var body: some View {
+        ContentUnavailableView {
+            Label("ダウンロード済みの作品はありません", systemImage: "arrow.down.circle")
+        } description: {
+            Text("作品のダウンロードボタンで保存すると、オフラインでも読めます。")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("downloadsEmpty")
+    }
+}
+
+private struct DownloadsList: View {
+    @ObservedObject var library: LibraryStore
+
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var offline: OfflineStore
+    @EnvironmentObject private var progress: ReadingProgressStore
+    @Environment(\.displayScale) private var displayScale
+    @State private var pendingDelete: DownloadGroup?
+
+    private static let thumbHeight: CGFloat = 84
+
+    var body: some View {
+        // Read the store once per render: records + in-flight downloads.
+        let groups = library.downloadGroups()
+        if groups.isEmpty {
+            DownloadsEmptyState()
+        } else {
+            List {
+                Section {
+                    ForEach(groups) { row($0) }
+                } header: {
+                    summary(groups)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .confirmationDialog(
+                deleteTitle,
+                isPresented: Binding(
+                    get: { pendingDelete != nil },
+                    set: { if !$0 { pendingDelete = nil } }),
+                titleVisibility: .visible,
+                presenting: pendingDelete
+            ) { group in
+                Button("削除", role: .destructive) {
+                    // A download may have started between the swipe and
+                    // this answer; deleting under it would let it write
+                    // the records back with pages missing.
+                    if activeDownloads(group).isEmpty {
+                        offline.delete(path: group.key, leaves: group.leaves)
+                    }
+                    pendingDelete = nil
+                }
+                Button("キャンセル", role: .cancel) { pendingDelete = nil }
+            } message: { group in
+                Text("\(ByteCountFormatter.string(fromByteCount: group.bytes, countStyle: .file)) が端末から削除されます。")
+            }
+        }
+    }
+
+    private var deleteTitle: String {
+        guard let pendingDelete else { return "" }
+        return "「\(WorkTitle.of(pendingDelete.key, in: library).title)」を削除しますか？"
+    }
+
+    private func summary(_ groups: [DownloadGroup]) -> some View {
+        let total = groups.reduce(Int64(0)) { $0 + $1.bytes }
+        return HStack {
+            Text("合計 \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                .font(.headline)
+                .foregroundStyle(.primary)
+            Spacer()
+            Text("\(groups.count) 作品")
+                .font(.subheadline)
+                .foregroundStyle(Theme.secondaryText)
+        }
+        .textCase(nil)
+        .padding(.bottom, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("downloadsTotal")
+    }
+
+    // MARK: - Row
+
+    private func row(_ group: DownloadGroup) -> some View {
+        let sourceID = "download:\(group.key)"
+        return Button {
+            open(group, sourceID: sourceID)
+        } label: {
+            HStack(spacing: 14) {
+                Color.clear
+                    .frame(width: Self.thumbHeight * Theme.coverAspect, height: Self.thumbHeight)
+                    .overlay { RemoteImageView(url: coverURL(group), contentMode: .fill) }
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner * 0.6))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Theme.coverCorner * 0.6)
+                            .strokeBorder(Theme.hairline, lineWidth: 1)
+                    }
+                    .readerZoomSource(sourceID)
+                VStack(alignment: .leading, spacing: 4) {
+                    let names = WorkTitle.of(group.key, in: library)
+                    Text(names.title)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(2)
+                    if let chapter = names.chapter {
+                        Text(chapter)
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryText)
+                            .lineLimit(1)
+                    }
+                    Text(detailLine(group))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.secondaryText)
+                    stateView(group)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Theme.surface)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            rowAction(group, tinted: true)
+        }
+        .contextMenu {
+            rowAction(group, tinted: false)
+        }
+        .accessibilityIdentifier("downloadRow:\(group.key)")
+    }
+
+    /// 削除 for a settled work; 停止 while one of its downloads runs —
+    /// deleting under a running download only lets it write the records
+    /// back (the tile's button offers stop-only in that state, too).
+    @ViewBuilder
+    private func rowAction(_ group: DownloadGroup, tinted: Bool) -> some View {
+        let active = activeDownloads(group)
+        if active.isEmpty {
+            // Not role .destructive in the swipe: that animates the row
+            // away before the confirmation is answered.
+            Button(role: tinted ? nil : .destructive) {
+                pendingDelete = group
+            } label: {
+                Label("削除", systemImage: "trash")
+            }
+            .tint(.red)
+        } else {
+            Button {
+                active.forEach { offline.stop(path: $0) }
+            } label: {
+                Label("停止", systemImage: "stop.circle")
+            }
+            .tint(.orange)
+        }
+    }
+
+    private func detailLine(_ group: DownloadGroup) -> String {
+        var parts: [String] = []
+        if group.pageCount > 0 { parts.append("\(group.pageCount) ページ") }
+        if group.leaves.count > 1 { parts.append("\(group.leaves.count) 冊") }
+        if group.bytes > 0 {
+            parts.append(ByteCountFormatter.string(fromByteCount: group.bytes, countStyle: .file))
+        }
+        return parts.joined(separator: "・")
+    }
+
+    @ViewBuilder
+    private func stateView(_ group: DownloadGroup) -> some View {
+        if let pct = inFlightProgress(group) {
+            VStack(alignment: .leading, spacing: 3) {
+                ProgressView(value: pct)
+                    .tint(Theme.accent)
+                Text("ダウンロード中 \(Int((pct * 100).rounded()))%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Theme.accent)
+            }
+        } else if group.isComplete {
+            Label("完了", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.green)
+        } else {
+            Label("一部 \(Int((group.fraction * 100).rounded()))%",
+                  systemImage: "circle.lefthalf.filled")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+        }
+    }
+
+    /// Downloads feeding this group: the tapped path (often the group key
+    /// itself), any of its leaves, or an ancestor folder whose download
+    /// spans several works.
+    private func activeDownloads(_ group: DownloadGroup) -> [String] {
+        offline.downloading.filter { path in
+            path == group.key || library.inFlightWorkKey(for: path) == group.key
+                || group.key.hasPrefix(path + "/")
+        }.sorted()
+    }
+
+    private func inFlightProgress(_ group: DownloadGroup) -> Double? {
+        let active = activeDownloads(group)
+        guard !active.isEmpty else { return nil }
+        let values = active.compactMap { offline.progressPct[$0] }
+        return values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
+    }
+
+    private func coverURL(_ group: DownloadGroup) -> URL? {
+        guard let api = model.api, let leaf = group.coverLeaf,
+              let name = group.coverName else { return nil }
+        return api.thumbURL(folder: leaf, name: name,
+                            w: ThumbWidth.bucket(points: Self.thumbHeight * Theme.coverAspect,
+                                                 scale: displayScale))
+    }
+
+    /// Opens the newest unfinished leaf of the work, else its first leaf —
+    /// a series folder has no pages of its own to open.
+    private func open(_ group: DownloadGroup, sourceID: String) {
+        let target = group.leaves
+            .compactMap { leaf in progress.entries[leaf].map { (leaf, $0) } }
+            .filter { $0.1.page + 1 < $0.1.total }
+            .max { $0.1.ts < $1.1.ts }?.0
+            ?? group.leaves.first
+        guard let target else { return }
+        model.openWork(target, sourceID: sourceID)
+    }
+}

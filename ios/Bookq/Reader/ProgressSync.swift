@@ -80,6 +80,14 @@ final class ProgressSync {
                 outcome = "sent"
             } catch APIError.status(let s) where Self.droppable(s) {
                 outcome = "dropped"
+            } catch APIError.unauthorized(let s) where Self.droppable(s) {
+                // BookqAPI reports 401/403 as `.unauthorized`, not
+                // `.status` — after its one token refresh has already
+                // failed. Retrying cannot succeed until the user signs in
+                // again (and the next account must not inherit this
+                // record), so it drops like every other definitive 4xx
+                // instead of backing off forever.
+                outcome = "dropped"
             } catch {
                 outcome = "retry"
             }

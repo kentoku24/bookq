@@ -2,7 +2,7 @@ import BookqCore
 import SwiftUI
 import UIKit
 
-/// iOS 27+ external-display plumbing. Applied to ReaderView: declares an
+/// iOS 27+ external-display plumbing. Applied to ReaderScreen: declares an
 /// `ExternalNonInteractiveAccessory` the system presents on an attached
 /// display (kicking out of mirroring); `isEnabled` mirrors `userEnabled`,
 /// so toggling it returns the display to mirroring. `onAvailabilityChange`
@@ -116,11 +116,20 @@ struct ExternalReaderView: View {
             else { return nil }
             return p.pageAR[g] ?? p.lastAR
         }
-        let frames = ReaderWork.neighborFrames(
-            curAR: curAR,
-            prevAR: s > 0 ? ar(s - 1) : nil,
-            nextAR: s + 1 < n ? ar(s + 1) : nil,
-            in: size)
+        let prevAR = s > 0 ? ar(s - 1) : nil
+        let nextAR = s + 1 < n ? ar(s + 1) : nil
+        // `neighborFrames` lays out manga order (previous on the right).
+        // Left-to-right books mirror it: feed the sides swapped and swap
+        // the answer back so `prev`/`next` keep their meaning.
+        let frames: (prev: CGRect?, next: CGRect?)
+        if p.direction == .rightToLeft {
+            frames = ReaderWork.neighborFrames(
+                curAR: curAR, prevAR: prevAR, nextAR: nextAR, in: size)
+        } else {
+            let mirrored = ReaderWork.neighborFrames(
+                curAR: curAR, prevAR: nextAR, nextAR: prevAR, in: size)
+            frames = (mirrored.next, mirrored.prev)
+        }
         @ViewBuilder
         func cell(_ spread: Int, _ frame: CGRect?) -> some View {
             if spread >= 0 && spread < n, let frame,
@@ -164,6 +173,9 @@ struct ExternalReaderView: View {
         }
         .frame(width: fit.width, height: fit.height)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .environment(\.layoutDirection, .rightToLeft)
+        // The spread's first page sits on the reading side: right for
+        // manga, left for left-to-right books (device SpreadView parity).
+        .environment(\.layoutDirection,
+                     p.direction == .rightToLeft ? .rightToLeft : .leftToRight)
     }
 }

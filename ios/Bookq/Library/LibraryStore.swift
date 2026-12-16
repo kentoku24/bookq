@@ -3,11 +3,24 @@ import Combine
 import Foundation
 import UIKit
 
+/// One folder whose name matched a local search (spec 7.4 フォルダ名で一致).
+/// `chain` is the composed path of every ancestor from the root down —
+/// tapping a shelf result rebuilds the navigation stack from it, so Back
+/// walks up the real hierarchy instead of jumping to the root.
+struct FolderMatch: Identifiable, Equatable {
+    var path: String
+    var node: TreeNode
+    var chain: [String]
+    var id: String { path }
+}
+
 /// Folder tree + hidden-root state. Loaded on boot, refreshed via
 /// `/api/v1/index/refresh` + generation tracking.
 @MainActor
 final class LibraryStore: ObservableObject {
-    @Published private(set) var tree: [TreeNode] = []
+    @Published private(set) var tree: [TreeNode] = [] {
+        didSet { parentIndexCache = nil }
+    }
     @Published private(set) var generation: Int = 0
     @Published private(set) var loading = false
     @Published private(set) var error: String?
@@ -58,7 +71,10 @@ final class LibraryStore: ObservableObject {
         guard !loading else { return }
         loading = true
         defer { loading = false }
-        error = nil
+        // Assign only on change: every @Published write re-renders the
+        // whole browse grid, and a healthy 3 s poll would otherwise pay
+        // for an error→nil write that changes nothing.
+        if error != nil { error = nil }
         do {
             let result: TreeResult
             if loadedOnce && !force {
@@ -124,15 +140,50 @@ final class LibraryStore: ObservableObject {
     }
 
     private var pollTask: Task<Void, Never>?
+    /// The shell asked for the fill poll (online). Kept apart from the
+    /// running task so a reader-suspension can end without losing it.
+    private var pollRequested = false
+
+    /// Reader on screen (spec 7.1): the poll stops so tree/visibility GETs
+    /// never compete with page fetches on the tailnet, and the browse grid
+    /// under the cover is not re-rendered every 3 s while someone reads.
+    /// Clearing it resumes a poll that was requested in the meantime.
+    var pollingSuspended = false {
+        didSet {
+            guard pollingSuspended != oldValue else { return }
+            applyPolling()
+        }
+    }
+
+    /// True while the poll loop is armed (tests and diagnostics).
+    var isPolling: Bool { pollTask != nil }
 
     /// Web fill-poll equivalent: while the app is active, re-request the
     /// tree delta (`?since=<gen>`) on a fixed 3s cadence so newly added
     /// works appear without a manual refresh. Polls only exist while
-    /// online — LibraryView stops them on every non-online transition
+    /// online — the shell stops them on every non-online transition
     /// (spec §3: offline performs no automatic retry).
     func startPolling() {
         guard online?.isOnline != false else { return }
+        pollRequested = true
         pollTask?.cancel()
+        pollTask = nil
+        applyPolling()
+    }
+
+    /// Suspend the tree poll — spec §3 offline pause / spec §7 resume.
+    func stopPolling() {
+        pollRequested = false
+        applyPolling()
+    }
+
+    private func applyPolling() {
+        guard pollRequested, !pollingSuspended else {
+            pollTask?.cancel()
+            pollTask = nil
+            return
+        }
+        guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -142,12 +193,6 @@ final class LibraryStore: ObservableObject {
                 }
             }
         }
-    }
-
-    /// Suspend the tree poll — spec §3 offline pause / spec §7 resume.
-    func stopPolling() {
-        pollTask?.cancel()
-        pollTask = nil
     }
 
     /// POST /api/v1/index/refresh (server rescan) then reload unconditionally.
@@ -317,5 +362,182 @@ final class LibraryStore: ObservableObject {
         }
         walk(start, path)
         return out
+    }
+
+    // MARK: - Hierarchy
+
+    /// Composed path → composed parent path, built once per tree. A
+    /// flattened node (`"Series/vol1"` as ONE name at the root) has the
+    /// root as its parent, which a string split could never tell.
+    private var parentIndexCache: [String: String]?
+
+    private var parentIndex: [String: String] {
+        if let parentIndexCache { return parentIndexCache }
+        var index: [String: String] = [:]
+        func walk(_ nodes: [TreeNode], _ parent: String) {
+            for n in nodes where n.isFolder {
+                let full = BrowseModel.fullPath(parent, n.name)
+                index[full] = parent
+                walk(n.children ?? [], full)
+            }
+        }
+        walk(tree, "")
+        parentIndexCache = index
+        return index
+    }
+
+    /// Parent folder of `path` ("" = the root). Paths the tree does not
+    /// know (offline-synthesized records) fall back to the last "/".
+    func parentPath(of path: String) -> String {
+        if let p = parentIndex[path] { return p }
+        guard let slash = path.lastIndex(of: "/") else { return "" }
+        return String(path[..<slash])
+    }
+
+    /// The work a leaf belongs to: its series folder, or the leaf itself
+    /// when it sits at the root. Groups downloads per work and keeps the
+    /// continue shelf to one card per series.
+    func workKey(for leaf: String) -> String {
+        let parent = parentPath(of: leaf)
+        return parent.isEmpty ? leaf : parent
+    }
+
+    // MARK: - Local folder-name search (spec 7.4)
+
+    /// NFC + case-insensitive substring test. NFC first: a name written
+    /// with a decomposed "が" (macOS file names often are) must match the
+    /// precomposed form the keyboard types.
+    static func nameMatches(_ name: String, normalizedQuery: String) -> Bool {
+        name.precomposedStringWithCanonicalMapping
+            .range(of: normalizedQuery, options: .caseInsensitive) != nil
+    }
+
+    /// Folders whose own name contains `query`, in tree (preorder) order,
+    /// at most `limit`. Applies the same gates as the browse grid: hidden
+    /// roots stay hidden (unless showAll / fail-open), and while offline
+    /// only branches holding a download survive — so it works without a
+    /// network and never offers a work that cannot be read.
+    func folderMatches(_ query: String, limit: Int = 100) -> [FolderMatch] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+        guard !needle.isEmpty, limit > 0 else { return [] }
+        let vis = visibility.flatMap { v in
+            (!v.showAll && !v.failOpen(isOnline: !offlineMode)) ? v : nil
+        }
+        // Every ancestor of a usable record, once — the per-node subtree
+        // test becomes a set lookup instead of a scan of all records.
+        var downloaded: Set<String>?
+        if offlineMode {
+            var set: Set<String> = []
+            for (key, rec) in offline?.records ?? [:] where rec.cachedCount > 0 {
+                set.insert(key)
+                var cut = key
+                while let slash = cut.lastIndex(of: "/") {
+                    cut = String(cut[..<slash])
+                    set.insert(cut)
+                }
+            }
+            downloaded = set
+        }
+        var out: [FolderMatch] = []
+        func walk(_ nodes: [TreeNode], _ parent: String, _ chain: [String]) {
+            for n in nodes where n.isFolder {
+                guard out.count < limit else { return }
+                let full = BrowseModel.fullPath(parent, n.name)
+                if let vis, !vis.isVisible(full) { continue }
+                if let downloaded, !downloaded.contains(full) { continue }
+                if Self.nameMatches(n.name, normalizedQuery: needle) {
+                    out.append(FolderMatch(path: full, node: n, chain: chain))
+                }
+                walk(n.children ?? [], full, chain + [full])
+            }
+        }
+        walk(displayTree, "", [])
+        return out
+    }
+
+    // MARK: - Downloads (spec 7.5)
+
+    /// Offline records grouped per work (see `workKey`), plus a row for
+    /// every download still in flight whose first leaf has not landed yet
+    /// (records are written per finished leaf). Newest download first.
+    func downloadGroups() -> [DownloadGroup] {
+        guard let offline else { return [] }
+        return DownloadGroup.build(
+            records: offline.records,
+            inFlight: offline.downloading,
+            workKey: workKey(for:),
+            inFlightKey: inFlightWorkKey(for:))
+    }
+
+    /// The group a download started on `path` lands its records in: its
+    /// first leaf's work key. A series (or an author holding several
+    /// series) is not keyed by the tapped folder's parent — that would add
+    /// a second, empty row and tie the download to an unrelated work.
+    func inFlightWorkKey(for path: String) -> String {
+        leafPaths(under: path).first.map(workKey(for:)) ?? workKey(for: path)
+    }
+}
+
+/// One row of the Downloads tab: every downloaded leaf of one work.
+struct DownloadGroup: Identifiable, Equatable {
+    /// The work path (series folder or the leaf itself).
+    var key: String
+    /// Leaves with a record, natural order.
+    var leaves: [String]
+    var pageCount: Int
+    var cachedCount: Int
+    var bytes: Int64
+    /// First leaf that has a cover image, and that image's name.
+    var coverLeaf: String?
+    var coverName: String?
+    var addedAt: Int64
+    var id: String { key }
+
+    var isComplete: Bool { pageCount > 0 && cachedCount >= pageCount }
+    var fraction: Double {
+        pageCount > 0 ? min(1, Double(cachedCount) / Double(pageCount)) : 0
+    }
+
+    /// Pure grouping — kept static so the rule is testable without a
+    /// store: one group per `workKey`, leaves in Finder order, newest
+    /// first; in-flight paths with no record yet get an empty group.
+    static func build(records: [String: OfflineStore.LeafRecord],
+                      inFlight: Set<String>,
+                      workKey: (String) -> String,
+                      inFlightKey: ((String) -> String)? = nil) -> [DownloadGroup] {
+        var groups: [String: DownloadGroup] = [:]
+        for (leaf, rec) in records where rec.cachedCount > 0 {
+            let key = workKey(leaf)
+            var g = groups[key] ?? DownloadGroup(
+                key: key, leaves: [], pageCount: 0, cachedCount: 0, bytes: 0,
+                coverLeaf: nil, coverName: nil, addedAt: 0)
+            g.leaves.append(leaf)
+            g.pageCount += rec.pageCount
+            g.cachedCount += rec.cachedCount
+            g.bytes += rec.bytes
+            g.addedAt = max(g.addedAt, rec.addedAt)
+            groups[key] = g
+        }
+        for key in groups.keys {
+            groups[key]?.leaves.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+            if let first = groups[key]?.leaves.first(where: { records[$0]?.thumb != nil }) {
+                groups[key]?.coverLeaf = first
+                groups[key]?.coverName = records[first]?.thumb
+            }
+        }
+        for path in inFlight {
+            let key = inFlightKey?(path) ?? workKey(path)
+            if groups[key] == nil {
+                groups[key] = DownloadGroup(
+                    key: key, leaves: [], pageCount: 0, cachedCount: 0, bytes: 0,
+                    coverLeaf: nil, coverName: nil, addedAt: .max)
+            }
+        }
+        return groups.values.sorted {
+            $0.addedAt != $1.addedAt
+                ? $0.addedAt > $1.addedAt
+                : $0.key.localizedStandardCompare($1.key) == .orderedAscending
+        }
     }
 }

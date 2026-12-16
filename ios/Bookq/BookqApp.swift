@@ -16,6 +16,7 @@ struct BookqApp: App {
                 .environmentObject(model.external)
                 .environmentObject(model.online)
                 .preferredColorScheme(.dark)
+                .tint(Theme.accent)
                 .onOpenURL { model.handleDeepLink($0) }
         }
     }

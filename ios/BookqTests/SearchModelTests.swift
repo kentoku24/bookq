@@ -1,4 +1,5 @@
 import XCTest
+import BookqCore
 @testable import Bookq
 
 /// SearchModel — search/facets.js parity: generation guard drops stale
@@ -111,6 +112,75 @@ final class SearchModelTests: XCTestCase {
         model.toggleArtist("B")
         model.resetFilters()
         XCTAssertTrue(model.tags.isEmpty && model.artists.isEmpty)
+    }
+
+    // MARK: - Local folder-name matches (spec 7.4)
+
+    private func folder(_ path: String) -> FolderMatch {
+        FolderMatch(path: path,
+                    node: TreeNode(name: String(path.split(separator: "/").last ?? ""),
+                                   type: "folder"),
+                    chain: [])
+    }
+
+    /// Offline: local matches alone engage search mode — and the server
+    /// is never asked (it could only time out).
+    func testLocalMatchesEngageSearchOffline() async {
+        let offlineModel = SearchModel(
+            apiProvider: { self.api },
+            localMatcher: { q in [self.folder("Series/\(q)")] },
+            isOnline: { false })
+        await offlineModel.search("vol")
+        XCTAssertTrue(offlineModel.active)
+        XCTAssertEqual(offlineModel.localMatches.map(\.path), ["Series/vol"])
+        XCTAssertTrue(offlineModel.results.isEmpty)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/search"), 0)
+    }
+
+    /// Online: both sources fill; an empty query clears both.
+    func testLocalAndServerResultsTogether() async {
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(self.searchBody(["x"]))
+        }
+        let both = SearchModel(apiProvider: { self.api },
+                               localMatcher: { _ in [self.folder("Series/vol1")] })
+        await both.search("vol")
+        XCTAssertEqual(both.results.count, 1)
+        XCTAssertEqual(both.localMatches.count, 1)
+        await both.search("")
+        XCTAssertFalse(both.active)
+        XCTAssertTrue(both.localMatches.isEmpty)
+        XCTAssertTrue(both.results.isEmpty)
+    }
+
+    /// A failed server call for a NEW query drops the older query's
+    /// results (they would sit beside the new local matches as if they
+    /// answered it); for the SAME query the web keeps them.
+    func testFailedServerSearchDropsOnlyStaleResults() async {
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(self.searchBody(["x"]))
+        }
+        await model.search("a")
+        XCTAssertEqual(model.results.count, 1)
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.Response(status: 500, body: Data())
+        }
+        await model.search("a")
+        XCTAssertEqual(model.results.count, 1, "same query keeps prior results")
+        await model.search("b")
+        XCTAssertTrue(model.results.isEmpty, "new query drops stale results")
+        XCTAssertTrue(model.active, "search mode stays engaged")
+    }
+
+    /// clear() also empties the local matches.
+    func testClearDropsLocalMatches() async {
+        let local = SearchModel(apiProvider: { nil },
+                                localMatcher: { _ in [self.folder("Other")] })
+        await local.search("oth")
+        XCTAssertEqual(local.localMatches.count, 1)
+        local.clear()
+        XCTAssertTrue(local.localMatches.isEmpty)
+        XCTAssertFalse(local.active)
     }
 
     /// loadFacets populates; stale facet responses are discarded.

@@ -1,0 +1,545 @@
+import BookqCore
+import UIKit
+import XCTest
+@testable import Bookq
+
+/// ReaderSession (spec 2026-12-15 §6.2): loading and resume, turns and the
+/// book edges, chapter banners, progress save semantics, layout-mode
+/// changes, chrome auto-hide and the engine contract. Works are built from
+/// a synthetic tree, so only the listing tests touch the (stubbed) network.
+@MainActor
+final class ReaderSessionTests: XCTestCase {
+    nonisolated private static let scope = "reader-session.test|anon"
+    private static let portrait = CGSize(width: 390, height: 844)
+    private static let landscape = CGSize(width: 844, height: 390)
+
+    private var suiteName = ""
+    private var defaults: UserDefaults!
+    private var prefs: ReaderPreferences!
+    private var progress: ReadingProgressStore!
+    private var offline: OfflineStore!
+    private var pipeline: ImagePipeline!
+    private var root: URL!
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        suiteName = "ReaderSessionTests-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        prefs = ReaderPreferences(defaults: defaults)
+        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        progress = ReadingProgressStore(scopeProvider: { Self.scope })
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderSessionTests-\(UUID().uuidString)", isDirectory: true)
+        offline = OfflineStore(apiProvider: { nil }, root: root.appendingPathComponent("offline"))
+        // Unconfigured pipeline: prefetch is accepted and does nothing.
+        pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("images"),
+                                 memoryLimitBytes: 8 * 1024 * 1024, aspectRatioFile: nil)
+    }
+
+    override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suiteName)
+        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        try? FileManager.default.removeItem(at: root)
+        StubURLProtocol.reset()
+    }
+
+    // MARK: - Fixtures
+
+    private static func leaf(_ name: String, pages: Int) -> TreeNode {
+        TreeNode(name: name, type: "folder", children: (0..<pages).map {
+            TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
+        })
+    }
+
+    /// Lib/Series/{ch1: 3 pages, ch2: 2 pages} concatenate as chapters
+    /// (depth ≥ 2); Other (4 pages) is a single-chapter work.
+    private static var tree: [TreeNode] {
+        [
+            TreeNode(name: "Lib", type: "folder", children: [
+                TreeNode(name: "Series", type: "folder", children: [
+                    leaf("ch1", pages: 3), leaf("ch2", pages: 2),
+                ]),
+            ]),
+            leaf("Other", pages: 4),
+        ]
+    }
+
+    private func makeSession(_ path: String, api: BookqAPI? = StubURLProtocol.api(),
+                             fromStart: Bool = false,
+                             external: ExternalDisplayStore? = nil,
+                             engine: RecordingEngine? = nil) -> ReaderSession {
+        let session = ReaderSession(
+            path: path,
+            deps: .init(api: api, tree: Self.tree, progress: progress, offline: offline,
+                        originalImages: false, external: external, pipeline: pipeline),
+            prefs: prefs, startFromBeginning: fromStart)
+        session.engine = engine
+        return session
+    }
+
+    private func loaded(_ path: String, viewport: CGSize = ReaderSessionTests.portrait,
+                        api: BookqAPI? = StubURLProtocol.api(), fromStart: Bool = false,
+                        external: ExternalDisplayStore? = nil,
+                        engine: RecordingEngine? = nil) async -> ReaderSession {
+        let session = makeSession(path, api: api, fromStart: fromStart,
+                                  external: external, engine: engine)
+        await session.load(viewport: viewport)
+        return session
+    }
+
+    private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool,
+                           file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("condition not met within \(timeout)s", file: file, line: line)
+    }
+
+    // MARK: - Loading and resume
+
+    func testSingleChapterResumesSavedPage() async {
+        progress.record(path: "Other", page: 2, total: 4)
+        let s = await loaded("Other")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentSpread, 2)
+        XCTAssertEqual(s.counterText, "3 / 4")
+        XCTAssertEqual(s.workTitle, "Other")
+        XCTAssertNil(s.chapterTitle)
+        XCTAssertTrue(s.chromeVisible, "chrome is shown on open")
+    }
+
+    func testCrossChapterResumesClickedChapterLocalPage() async throws {
+        progress.record(path: "Lib/Series/ch2", page: 1, total: 2)
+        let s = await loaded("Lib/Series/ch2")
+        let work = try XCTUnwrap(s.work)
+        XCTAssertTrue(work.isCrossChapter)
+        XCTAssertEqual(work.chapterInfo(at: s.currentIdx).chapterIdx, 1)
+        XCTAssertEqual(s.counterText, "2 / 2")
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        XCTAssertEqual(s.workTitle, "Series")
+    }
+
+    func testStartFromBeginningIgnoresSavedPosition() async throws {
+        progress.record(path: "Lib/Series/ch2", page: 1, total: 2)
+        let s = await loaded("Lib/Series/ch2", fromStart: true)
+        let work = try XCTUnwrap(s.work)
+        XCTAssertEqual(work.chapterInfo(at: s.currentIdx).chapterIdx, 1)
+        XCTAssertEqual(work.chapterInfo(at: s.currentIdx).localIdx, 0)
+        XCTAssertEqual(s.counterText, "1 / 2")
+    }
+
+    func testEmptyChapterIsListedFromImagesAPI() async {
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images"
+                ? StubURLProtocol.json(["folder": "Loose", "images": ["a.jpg", "b.jpg"]])
+                : StubURLProtocol.json([:], status: 404)
+        }
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.counterText, "1 / 2")
+        XCTAssertEqual(s.pageURL(1)?.path, "/view/Loose/b.jpg")
+    }
+
+    func testDownloadedWorkOpensWhenListingFails() async throws {
+        StubURLProtocol.failWith = .notConnectedToInternet
+        let names = ["a.jpg", "b.jpg", "c.jpg"]
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
+                                                withIntermediateDirectories: true)
+        for name in names {
+            try Data([0xFF]).write(to: offline.fileURL(folder: "Loose", name: name))
+        }
+        offline.testPut(OfflineStore.LeafRecord(
+            folder: "Loose", pageCount: 3, cachedCount: 3, bytes: 3, thumb: names[0],
+            names: names, addedAt: 1, lastReadAt: 1))
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.counterText, "1 / 3")
+    }
+
+    func testListingFailureWithoutDownloadFails() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 404) }
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .failed("フォルダが見つかりません (HTTP 404)"))
+        XCTAssertNil(s.work)
+    }
+
+    // MARK: - Page sizes (`/api/v1/images` `sizes`)
+
+    /// A listing that carries sizes shapes the very first layout.
+    func testListingSizesShapeFirstLayout() async {
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images"
+                ? StubURLProtocol.json(["folder": "Loose", "images": ["a.jpg", "b.jpg", "c.svg"],
+                                        "sizes": [["w": 1200, "h": 1700],
+                                                  ["w": 2400, "h": 1700], NSNull()]])
+                : StubURLProtocol.json([:], status: 404)
+        }
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.aspectRatio(ofPage: 0), 1200.0 / 1700.0, accuracy: 1e-6)
+        XCTAssertEqual(s.aspectRatio(ofPage: 1), 2400.0 / 1700.0, accuracy: 1e-6)
+        XCTAssertEqual(s.aspectRatio(ofPage: 2), ReaderSession.defaultAspectRatio,
+                       "a null size stays a guess")
+    }
+
+    /// Tree-built chapters carry names only: their sizes are asked for in
+    /// the background, once, and re-fit the layout when they land.
+    func testTreeChapterSizesArriveInBackground() async {
+        // Built here, not in the handler: the handler runs on the URL
+        // loading thread, and closures nested in it would inherit this
+        // test's main-actor isolation.
+        let names = (0..<4).map { String(format: "p%02d.jpg", $0) }
+        let listing = StubURLProtocol.json([
+            "folder": "Other", "images": names,
+            "sizes": Array(repeating: ["w": 1500, "h": 1000], count: names.count),
+        ])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? listing : notFound
+        }
+        let engine = RecordingEngine()
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Other", api: StubURLProtocol.api(host: host), engine: engine)
+        await waitUntil(timeout: 3) { abs(s.aspectRatio(ofPage: 3) - 1.5) < 1e-6 }
+        XCTAssertGreaterThanOrEqual(engine.geometryChanges, 1, "landed sizes re-fit the strip")
+        XCTAssertEqual(listingFolders(host: host), ["Other"], "a single-chapter work asks once")
+
+        // A decode that confirms the shape its cell was laid out with does
+        // not relayout again; one that contradicts it does.
+        s.pageDidLoad(0, aspectRatio: 1.5, laidOutAs: 1.5)
+        let afterFirst = engine.geometryChanges
+        s.pageDidLoad(2, aspectRatio: 1.5, laidOutAs: 1.5)
+        XCTAssertEqual(engine.geometryChanges, afterFirst)
+        s.pageDidLoad(3, aspectRatio: 1.5, laidOutAs: 0.7)
+        XCTAssertEqual(engine.geometryChanges, afterFirst + 1,
+                       "a cell laid out at a stale shape is re-fitted")
+        s.close()
+    }
+
+    /// A cross-chapter work asks for the current chapter and its neighbours,
+    /// and retries a partial answer once when the reader enters that chapter.
+    func testCrossChapterAsksNeighboursAndRetriesOnEntry() async {
+        let partial = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"],
+                                            "sizes": [["w": 10, "h": 15], NSNull()]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? partial : notFound
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 2 }
+        XCTAssertEqual(Set(listingFolders(host: host)), ["Lib/Series/ch1", "Lib/Series/ch2"])
+
+        // Enter ch2 (ch1 has 3 pages): its partial answer is asked again.
+        for _ in 0..<3 { s.turn(.next) }
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
+        XCTAssertEqual(listingFolders(host: host).filter { $0 == "Lib/Series/ch2" }.count, 2)
+        // Page turns inside the chapter never ask again.
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(listingFolders(host: host).count, 3)
+        s.close()
+    }
+
+    /// `/api/v1/images` folders asked of `host`, in request order.
+    private func listingFolders(host: String) -> [String] {
+        StubURLProtocol.requests.compactMap { rec -> String? in
+            guard let url = rec.request.url, url.host == host,
+                  url.path == "/api/v1/images" else { return nil }
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "folder" }?.value
+        }
+    }
+
+    func testNoServerFails() async {
+        let s = await loaded("Other", api: nil)
+        XCTAssertEqual(s.loadState, .failed("未接続"))
+    }
+
+    func testLoadAsksEngineToLayOutAtResumeSpread() async {
+        progress.record(path: "Other", page: 3, total: 4)
+        let engine = RecordingEngine()
+        _ = await loaded("Other", engine: engine)
+        XCTAssertEqual(engine.reloads, [3])
+        XCTAssertTrue(engine.scrolls.isEmpty)
+    }
+
+    // MARK: - Turning and the edges
+
+    func testTurnMovesOneSpreadAndHidesChrome() async {
+        let s = await loaded("Other")
+        XCTAssertTrue(s.chromeVisible)
+        s.turn(.next)
+        XCTAssertEqual(s.currentIdx, 1)
+        XCTAssertEqual(s.counterText, "2 / 4")
+        XCTAssertFalse(s.chromeVisible, "the first page turn hides the chrome")
+        s.toggleChrome()
+        XCTAssertTrue(s.chromeVisible)
+        s.turn(.previous)
+        XCTAssertEqual(s.counterText, "1 / 4")
+        XCTAssertFalse(s.chromeVisible)
+    }
+
+    func testRapidTurnsAdvanceFromTargetSpread() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        // The engine never settles in between: each tap still counts.
+        s.turn(.next)
+        s.turn(.next)
+        s.turn(.next)
+        XCTAssertEqual(s.currentSpread, 3)
+        XCTAssertEqual(engine.scrolls, [.init(spread: 1, animated: true),
+                                        .init(spread: 2, animated: true),
+                                        .init(spread: 3, animated: true)])
+    }
+
+    func testPageTurnAnimationOffTurnsWithoutAnimation() async {
+        prefs.pageTurnAnimation = false
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.turn(.next)
+        XCTAssertEqual(engine.scrolls, [.init(spread: 1, animated: false)])
+        // A non-animated turn lands at once: the save follows without a settle.
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    func testEndOfBookSetsEndReachedFirstPageDoesNot() async {
+        let s = await loaded("Other")
+        s.turn(.previous)
+        XCTAssertEqual(s.currentIdx, 0)
+        XCTAssertFalse(s.endReached)
+        for _ in 0..<3 { s.turn(.next) }
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertFalse(s.endReached)
+        s.turn(.next)
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertTrue(s.endReached)
+        s.turn(.previous)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertFalse(s.endReached)
+    }
+
+    func testRestartFromBeginningAfterEnd() async {
+        progress.record(path: "Other", page: 3, total: 4)
+        let s = await loaded("Other")
+        s.turn(.next)
+        XCTAssertTrue(s.endReached)
+        s.restartFromBeginning()
+        XCTAssertFalse(s.endReached)
+        XCTAssertEqual(s.currentIdx, 0)
+    }
+
+    func testCrossingIntoNextChapterShowsBanner() async {
+        let s = await loaded("Lib/Series/ch1")
+        XCTAssertNil(s.chapterBanner)
+        s.turn(.next)
+        s.turn(.next)
+        XCTAssertNil(s.chapterBanner, "turns inside a chapter show no banner")
+        s.turn(.next)
+        XCTAssertEqual(s.chapterBanner, "ch2")
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        XCTAssertEqual(s.counterText, "1 / 2")
+        XCTAssertTrue(s.hasPreviousChapter)
+        XCTAssertFalse(s.hasNextChapter)
+        await waitUntil(timeout: 4) { s.chapterBanner == nil }
+    }
+
+    func testScrubAndChapterJumpsKeepChrome() async {
+        let s = await loaded("Lib/Series/ch1")
+        XCTAssertEqual(s.sliderMax, 2)
+        XCTAssertEqual(s.pageIndex(forSliderValue: 1), 1)
+        s.scrub(to: 2)
+        XCTAssertEqual(s.counterText, "3 / 3")
+        XCTAssertEqual(s.sliderValue, 2)
+        XCTAssertTrue(s.chromeVisible, "jumps from the chrome keep it open")
+        s.goToNextChapter()
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        XCTAssertEqual(s.sliderMax, 1)
+        XCTAssertEqual(s.chapterLocalPageNumber(ofPage: s.currentIdx), 1)
+        s.goToPreviousChapter()
+        XCTAssertEqual(s.currentIdx, 0)
+        XCTAssertEqual(s.chapterTitle, "ch1")
+    }
+
+    func testChapterStartAndEndKeys() async {
+        let s = await loaded("Lib/Series/ch1")
+        s.goToChapterEnd()
+        XCTAssertEqual(s.counterText, "3 / 3")
+        s.goToChapterStart()
+        XCTAssertEqual(s.counterText, "1 / 3")
+        XCTAssertFalse(s.chromeVisible, "keys are page turns")
+    }
+
+    // MARK: - Engine callbacks
+
+    func testUserSwipeReportsHideChromeAndSettleSaves() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.engineDidChangeSpread(2, userInitiated: true)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertFalse(s.chromeVisible)
+        XCTAssertNil(progress.entries["Other"], "nothing is saved mid-swipe")
+        s.engineDidSettle(on: 2)
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 2 }
+    }
+
+    func testAnimatedTurnSavesOnlyAfterSettle() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        XCTAssertNil(progress.entries["Other"], "an in-flight turn has not landed yet")
+        s.engineDidSettle(on: 1)
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    func testPageDidLoadRecordsAspectRatioAndRelayoutsOnce() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        XCTAssertEqual(s.aspectRatio(ofPage: 1), ReaderSession.defaultAspectRatio)
+        s.pageDidLoad(1, aspectRatio: 1.4)
+        XCTAssertEqual(s.aspectRatio(ofPage: 1), 1.4)
+        XCTAssertEqual(s.aspectRatio(ofPage: 2), 1.4, "unmeasured pages follow lastAR")
+        XCTAssertEqual(engine.geometryChanges, 1)
+        s.pageDidLoad(1, aspectRatio: 1.4)
+        XCTAssertEqual(engine.geometryChanges, 1, "an unchanged ratio does not relayout")
+    }
+
+    // MARK: - Saving
+
+    func testMultiChapterSavesChapterLeafAndLocalPage() async {
+        let s = await loaded("Lib/Series/ch1")
+        for _ in 0..<3 { s.turn(.next) }
+        s.flush()
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.page, 0)
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.total, 2)
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.title, "ch2")
+        XCTAssertNil(progress.entries["Lib/Series"])
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.page, 1)
+    }
+
+    func testSingleChapterSavesOpenedPathAndIndex() async {
+        let s = await loaded("Other")
+        s.turn(.next)
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.entries["Other"]?.page, 2)
+        XCTAssertEqual(progress.entries["Other"]?.total, 4)
+        XCTAssertEqual(progress.entries["Other"]?.title, "Other")
+    }
+
+    func testSaveIsDebouncedAfterLanding() async {
+        let s = await loaded("Other")
+        s.turn(.next)
+        XCTAssertNil(progress.entries["Other"])
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    func testCloseSavesAndEndsExternalPresentation() async {
+        let external = ExternalDisplayStore()
+        let s = await loaded("Other", external: external)
+        XCTAssertNotNil(external.presentation)
+        XCTAssertEqual(external.presentation?.currentIdx, 0)
+        s.turn(.next)
+        XCTAssertEqual(external.presentation?.currentIdx, 1)
+        s.close()
+        XCTAssertEqual(progress.entries["Other"]?.page, 1, "close saves without waiting")
+        XCTAssertNil(external.presentation)
+        // A late settle from a dismissing engine must not re-project.
+        s.engineDidSettle(on: 2)
+        XCTAssertNil(external.presentation)
+    }
+
+    // MARK: - Layout mode
+
+    func testModeChangeKeepsPage() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        XCTAssertEqual(s.pageMode, .single)
+        s.goTo(page: 3, animated: false)
+        s.viewportChanged(Self.landscape)
+        XCTAssertEqual(s.pageMode, .spread)
+        XCTAssertEqual(s.work?.pageMode, .spread)
+        XCTAssertEqual(s.currentIdx, 2, "entering spread mode snaps to the pair start")
+        XCTAssertEqual(s.currentSpread, 1)
+        s.toggleSpreadOffset()
+        XCTAssertEqual(s.spreadOffset, 1)
+        XCTAssertEqual(s.work?.spreads, [[0], [1, 2], [3]])
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentSpread, 1)
+        s.viewportChanged(Self.portrait)
+        XCTAssertEqual(s.pageMode, .single)
+        XCTAssertEqual(s.spreadOffset, 0, "leaving spread mode drops the cover offset")
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentSpread, 2)
+        XCTAssertEqual(engine.reloads, [0, 1, 1, 2])
+    }
+
+    func testLandscapeSpreadSettingRegroups() async {
+        let s = await loaded("Other", viewport: Self.landscape)
+        XCTAssertEqual(s.work?.spreads.count, 2)
+        s.setLandscapeSpread(false)
+        XCTAssertFalse(prefs.landscapeSpread)
+        XCTAssertEqual(s.pageMode, .single)
+        XCTAssertEqual(s.work?.spreads.count, 4)
+    }
+
+    func testDirectionChangeUpdatesTapSideAndRelayouts() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.setDirection(.leftToRight)
+        XCTAssertEqual(prefs.direction, .leftToRight)
+        XCTAssertFalse(prefs.tapForwardLeft)
+        XCTAssertEqual(engine.reloads, [0, 0])
+    }
+
+    // MARK: - Image requests
+
+    func testPageRequestRoundsDecodeBoxUpTo128() async throws {
+        let s = await loaded("Other")
+        s.setDisplayScale(3)
+        let url = try XCTUnwrap(s.pageURL(0))
+        // 390×3 = 1170 → 1280, 844×3 = 2532 → 2560.
+        XCTAssertEqual(s.pageRequest(0),
+                       ImageRequest(url: url, target: .fit(width: 1280, height: 2560)))
+        XCTAssertNil(s.pageRequest(99))
+    }
+
+    func testThumbnailWidthSnapsToServerSizes() async throws {
+        let s = await loaded("Other")
+        let small = try XCTUnwrap(s.thumbnailURL(ofPage: 0, width: 150))
+        XCTAssertEqual(small.query, "w=200")
+        let mid = try XCTUnwrap(s.thumbnailURL(ofPage: 0, width: 401))
+        XCTAssertEqual(mid.query, "w=800")
+        XCTAssertEqual(mid.path, "/thumb/Other/p00.jpg")
+    }
+}
+
+/// Engine double: records every command, never settles on its own.
+@MainActor
+private final class RecordingEngine: ReaderEngine {
+    struct Scroll: Equatable {
+        var spread: Int
+        var animated: Bool
+    }
+
+    var scrolls: [Scroll] = []
+    var reloads: [Int] = []
+    var zoomResets = 0
+    var geometryChanges = 0
+
+    func reloadLayout(scrollTo spread: Int) { reloads.append(spread) }
+
+    func scroll(to spread: Int, animated: Bool) {
+        scrolls.append(Scroll(spread: spread, animated: animated))
+    }
+
+    func resetZoom(animated: Bool) { zoomResets += 1 }
+
+    func pageGeometryChanged() { geometryChanges += 1 }
+}

@@ -127,6 +127,23 @@ final class ProgressSyncTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/reading-positions"), 1)
     }
 
+    /// 401/403 surface as `APIError.unauthorized` (after BookqAPI's one
+    /// refresh attempt) — they must drop like any definitive 4xx, not be
+    /// retried on backoff forever.
+    func testUnauthorizedDropsWithoutRetry() async {
+        for status in [401, 403] {
+            StubURLProtocol.reset()
+            sync.reset()
+            StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: status) }
+            sync.push(.init(folder: "A", page: status, total: 1000, ts: status))
+            sync.flush()
+            await waitPuts(1)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/reading-positions"), 1,
+                           "HTTP \(status) must drop, not retry")
+        }
+    }
+
     /// Transient 503 → same record retried until success; ts preserved.
     func testTransientRetriesWithSameTs() async {
         var calls = 0
@@ -247,7 +264,7 @@ final class ProgressSyncTests: XCTestCase {
         }
         let store = ReadingProgressStore()
         store.attach(sync)
-        store.entries // silence
+        _ = store.entries // silence
         store.mergeRemote(path: "A", page: 1, total: 10, ts: 100)
         await store.syncWithServer()
         XCTAssertEqual(store.entries["A"]?.page, 8)

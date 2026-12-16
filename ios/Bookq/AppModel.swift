@@ -1,4 +1,5 @@
 import BookqCore
+import os
 import SwiftUI
 
 /// Top-level app state machine: configure server → authenticate → browse.
@@ -13,10 +14,28 @@ final class AppModel: ObservableObject {
     @Published private(set) var phase: Phase = .onboarding
     @Published var bootError: String?
     @Published var navPath: [BrowseRoute] = []
-    @Published var openReader: BrowseRoute?
+    /// The solo reader request — only `.solo` is ever stored here; the
+    /// paired reader derives from PairStore in the presentation host.
+    /// Kept across session expiry: re-login returns to `.ready` and the
+    /// host re-presents the reader at its saved page.
+    @Published var openReader: ReaderPresentation?
+    /// `matchedTransitionSource` id of the view that opened the reader
+    /// (tile, shelf card, series button) — the zoom transition's anchor.
+    @Published private(set) var readerZoomSource: String?
+    /// workEpoch whose paired reader the user closed by hand: it is not
+    /// auto-presented again until the next shared work commit (#216).
+    @Published private(set) var pairSuppressedEpoch: Int?
+    /// Transient one-line feedback (offline-unreadable, showAll toggle).
+    @Published private(set) var notice: String?
 
     func pushLevel(_ path: String) {
         navPath.append(.level(path))
+    }
+
+    /// Replaces the browse stack with `chain` (ancestors, root first) and
+    /// `path` — a search hit deep in the tree keeps a real Back path.
+    func showLevel(_ path: String, chain: [String]) {
+        navPath = (chain + [path]).map(BrowseRoute.level)
     }
 
     let config = AppConfig()
@@ -42,10 +61,12 @@ final class AppModel: ObservableObject {
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api })
-    /// Global metadata search (search/facets.js equivalent).
+    /// Global search (search/facets.js equivalent) + local folder names.
     private(set) lazy var search = SearchModel(
         apiProvider: { [weak self] in self?.api },
-        showAll: { [weak self] in self?.visibility.showAll ?? false })
+        showAll: { [weak self] in self?.visibility.showAll ?? false },
+        localMatcher: { [weak self] q in self?.library?.folderMatches(q) ?? [] },
+        isOnline: { [weak self] in self?.online.isOnline ?? false })
     /// External-display projection (USB-C → monitor). Singleton shared
     /// with the scene delegate, which cannot receive environment objects.
     let external = ExternalDisplayStore.shared
@@ -59,7 +80,21 @@ final class AppModel: ObservableObject {
         persistKey: { [weak self] in
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
     private(set) var api: BookqAPI?
-    private(set) var library: LibraryStore?
+    /// Published so views holding the old store re-render onto the new
+    /// one after a server switch or login (configureAPI replaces it).
+    @Published private(set) var library: LibraryStore?
+
+    /// The API the image pipeline's fetch closure reads per request. The
+    /// pipeline is reconfigured only when the cache scope changes (that
+    /// purges decoded images); an API rebuild for the same scope just
+    /// swaps the handle here.
+    private let imageAPI = ImageAPIHandle()
+    /// Scope `ImagePipeline.shared` was last configured with; nil after
+    /// logout (the pipeline is unconfigured then).
+    private var imageScope: String?
+    /// A reader cover is on screen (spec 7.1 polling pause).
+    private(set) var isReaderPresented = false
+    private var noticeTask: Task<Void, Never>?
 
     init() {
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
@@ -99,6 +134,7 @@ final class AppModel: ObservableObject {
         if Self.uitestResetRequested() {
             Self.wipeUITestState()
             Self.wipeUITestOfflineDownloads()
+            Self.wipeUITestImageCaches()
             print("[bookq] uitest reset: local state wiped")
         }
         #endif
@@ -149,11 +185,14 @@ final class AppModel: ObservableObject {
 
     /// Removes every UserDefaults key that can leak state between UI
     /// test methods — reading positions (all account scopes), pair-sync
-    /// snapshots, and layout prefs. `serverURL` is kept: it is
-    /// re-injected via `-serverURL` on every test launch anyway.
+    /// snapshots, layout prefs, and reader preferences (a test that flips
+    /// the reading direction must not turn the next test's taps around).
+    /// `serverURL` is kept: it is re-injected via `-serverURL` on every
+    /// test launch anyway.
     static func wipeUITestState(in defaults: UserDefaults = .standard) {
         for key in defaults.dictionaryRepresentation().keys {
             if key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq.pairSync")
+                || key.hasPrefix(ReaderPreferences.keyPrefix)
                 || key == "originalImages" || key == "browseLayout" {
                 defaults.removeObject(forKey: key)
             }
@@ -174,6 +213,20 @@ final class AppModel: ObservableObject {
             at: docs, includingPropertiesForKeys: nil)) ?? [] {
             try? fm.removeItem(at: item)
         }
+    }
+
+    /// Image-pipeline persistence: the per-scope byte cache
+    /// (`Caches/BookqImages`) and the page aspect-ratio store
+    /// (`Application Support/bookq-aspect-ratios.json`). Neither lives in
+    /// UserDefaults or Documents, so the wipes above never reach them.
+    /// Runs before `configureAPI()` first touches `ImagePipeline.shared`,
+    /// so the store never reloads the wiped file.
+    static func wipeUITestImageCaches(
+        diskRoot: URL = ImagePipeline.defaultDiskRoot,
+        aspectRatioFile: URL = ImagePipeline.defaultAspectRatioFile,
+        fm: FileManager = .default) {
+        try? fm.removeItem(at: diskRoot)
+        try? fm.removeItem(at: aspectRatioFile)
     }
 
     /// `BOOKQ_TEST_REFRESH_TOKEN` env var or `-testRefreshToken <rt>` argv
@@ -198,6 +251,7 @@ final class AppModel: ObservableObject {
     func configureAPI() {
         guard let base = config.baseURL else {
             api = nil
+            imageAPI.set(nil)
             library = nil
             phase = .onboarding
             return
@@ -226,17 +280,144 @@ final class AppModel: ObservableObject {
                                    Task { @MainActor in self?.online.reportFail() }
                                }))
         self.api = api
-        self.library = LibraryStore(api: api)
-        self.library?.visibility = visibility
-        self.library?.offline = offline
-        self.library?.online = online
-        RemoteImageLoader.shared.api = api
-        RemoteImageLoader.shared.clear()  // server switch: stale images must not resolve
-        RemoteImageLoader.shared.offlineResolver = { [weak offline] in
-            offline?.localFileURL(remoteURL: $0)
-        }
+        imageAPI.set(api)
+        let library = LibraryStore(api: api)
+        library.visibility = visibility
+        library.offline = offline
+        library.online = online
+        library.pollingSuspended = isReaderPresented
+        self.library = library
+        syncImageScope()
         progress.attach(ProgressSync(api: api))
         configurePair()
+    }
+
+    /// The image cache scope — the same "host|email" string the offline
+    /// and progress stores use, so a server or account switch never
+    /// serves another scope's cached pages.
+    static func imageScope(baseURL: URL?, email: String?) -> String {
+        "\(baseURL?.host ?? "anon")|\(email ?? "anon")"
+    }
+
+    /// Points `ImagePipeline.shared` at the current scope, but only when
+    /// it changed: configure() purges every decoded image, so re-running
+    /// it on a same-account re-login would throw away the pages the
+    /// reader is about to re-present. Called after every event that can
+    /// change the account email (API rebuild, boot probe, token refresh).
+    /// configure() bumps the pipeline epoch before it returns, so an
+    /// in-flight fetch from the previous scope never lands in a cache.
+    /// Returns whether the pipeline was reconfigured.
+    @discardableResult
+    func syncImageScope() -> Bool {
+        guard api != nil else { return false }
+        let scope = Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
+        guard scope != imageScope else { return false }
+        imageScope = scope
+        let handle = imageAPI
+        ImagePipeline.shared.configure(ImagePipeline.Configuration(
+            scope: scope,
+            fetch: { url in try await handle.imageData(url: url) },
+            offlineFile: { [weak offline] url in
+                // SW cache-first equivalent: a downloaded page wins over
+                // the network. OfflineStore is main-actor state.
+                await offline?.localFileURL(remoteURL: url)
+            }))
+        return true
+    }
+
+    // MARK: - Reader presentation
+
+    /// Every "open this work" tap (tiles, continue shelf, series button,
+    /// search, downloads) lands here so the gates live in one place:
+    /// a paired leader's pick is a shared OPEN_WORK intent, an unreadable
+    /// work never opens offline (spec §6), and the visibility guard
+    /// queues pending verdicts behind a refresh.
+    func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil) {
+        // Paired + leader: a work pick is a shared OPEN_WORK intent, never
+        // a local solo open (pairController navHandler equivalent). The
+        // follower's tap stays local — the pair survives its own browse.
+        if pair.role == .leader && pair.paired {
+            Task { _ = await pair.pickWork(folder: path) }
+            return
+        }
+        // spec §6: an unreadable work never opens while offline/connecting
+        // — the web openWork-intent guard (greyed tiles' promise kept).
+        if !online.isOnline, library?.workReadable(path) != true {
+            showNotice("オフラインのため読めません")
+            return
+        }
+        // spec §9 fail-open: offline with no snapshot, pending can never
+        // resolve — open directly (the download filter already gated).
+        let verdict: VisibilityStore.GuardResult =
+            visibility.failOpen(isOnline: online.isOnline)
+                ? .allow : visibility.guardPath(path)
+        switch verdict {
+        case .pending:
+            Task {
+                await visibility.refresh()
+                guard visibility.guardPath(path) != .hidden else { return }
+                presentSolo(path, fromStart: fromStart, sourceID: sourceID)
+            }
+        case .hidden:
+            return
+        case .allow:
+            presentSolo(path, fromStart: fromStart, sourceID: sourceID)
+        }
+    }
+
+    private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?) {
+        readerZoomSource = sourceID
+        openReader = .solo(path: path, fromStart: fromStart)
+    }
+
+    /// The solo cover was dismissed (close button or system gesture).
+    func closeSoloReader() {
+        openReader = nil
+    }
+
+    /// The paired cover was dismissed by hand — remember its epoch.
+    func suppressPairedReader() {
+        pairSuppressedEpoch = pair.lastState?.workEpoch
+    }
+
+    /// The 同期中 banner: -1 never equals a real workEpoch, so the host's
+    /// gate sees a mismatch and presents the paired reader again.
+    func reenterPairedReader() {
+        pairSuppressedEpoch = -1
+    }
+
+    /// The presentation host reports cover on/off — the tree poll pauses
+    /// while someone reads and resumes on dismiss (spec 7.1).
+    func setReaderPresented(_ presented: Bool) {
+        isReaderPresented = presented
+        library?.pollingSuspended = presented
+    }
+
+    /// One-line toast; a newer notice replaces the older one and restarts
+    /// the 2 s clock (the previous auto-clear must not cut it short).
+    func showNotice(_ text: String) {
+        notice = text
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
+        }
+    }
+
+    /// spec §7 online reconciliation — everything the web's
+    /// `connectivity → online` handler re-runs after a recovery: tree
+    /// reload + fill poll, visibility/facets re-fetch, a re-search when
+    /// a query is live, and reading-position sync.
+    func onlineRecovered() {
+        Task {
+            await library?.load()
+            library?.startPolling()
+            await visibility.refresh()
+            await search.loadFacets()
+            if search.active { await search.search() }
+            await progress.syncWithServer()
+        }
     }
 
     /// PairStore providers — injected per API rebuild so a server switch
@@ -301,6 +482,17 @@ final class AppModel: ObservableObject {
     func boot() async {
         guard let api else { phase = .onboarding; return }
         bootError = nil
+        #if DEBUG
+        if Self.uitestResetRequested() {
+            // Positions live server-side too — wipe them before the UI is
+            // ready, so no sync (foregrounded, online recovery, the one
+            // below) can pull the previous test's position back in.
+            // Time-boxed: a dead server must not hold the UI back.
+            _ = try? await Self.withTimeout(seconds: 5) {
+                try await api.deleteReadingPosition()
+            }
+        }
+        #endif
         phase = .ready
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
         do {
@@ -313,13 +505,9 @@ final class AppModel: ObservableObject {
             visibility.accountChanged(knownOwner: auth.user?.email)
             offline.scopeChanged()
             progress.scopeChanged()
-            #if DEBUG
-            if Self.uitestResetRequested() {
-                // Positions live server-side too — wipe before the sync
-                // below repopulates local entries from remote.
-                try? await api.deleteReadingPosition()
-            }
-            #endif
+            // A 401 during the probe refreshes the token, which can swap
+            // the account the image cache is scoped to.
+            syncImageScope()
             Task { await progress.syncWithServer() }
             pair.bootResume()
             print("[bookq] boot: probe ok")
@@ -386,6 +574,12 @@ final class AppModel: ObservableObject {
     /// still-set `openReader` re-presents the reader at its saved page.
     func sessionDidExpire() {
         guard phase == .ready else { return }
+        // "Read from the start" applied to the open that just happened;
+        // the re-presented reader resumes where the user actually got to
+        // instead of reopening at page 0 and overwriting that position.
+        if case .solo(let path, true) = openReader {
+            openReader = .solo(path: path, fromStart: false)
+        }
         phase = .login
     }
 
@@ -394,9 +588,20 @@ final class AppModel: ObservableObject {
     /// surfaces at resume (sessionExpired → .login) instead of as dead
     /// pages mid-read. Reactive 401s cover the same path during use;
     /// transient refresh failures are ignored (nil → nothing happens).
+    /// Then pulls the reading position (spec 7.1): a book read on another
+    /// device shows up on the continue shelf without a relaunch. The
+    /// store coalesces this with boot/online-recovery syncs.
     func foregrounded() {
         guard phase == .ready else { return }
-        Task { _ = await auth.refreshAccessToken() }
+        Task {
+            _ = await auth.refreshAccessToken()
+            // A refresh rejected just now already moved to .login: the
+            // signed-out scope (host|anon) must not purge the decoded
+            // pages a same-account re-login re-presents.
+            guard phase == .ready else { return }
+            syncImageScope()
+            await progress.syncWithServer()
+        }
     }
 
     func didLogin() {
@@ -411,6 +616,29 @@ final class AppModel: ObservableObject {
 
     func logout() {
         auth.logout()
+        // Drop decoded images and abort in-flight fetches — nothing
+        // fetched with the signed-out account's token may land in a cache.
+        // The pipeline is unconfigured now, so the next configureAPI must
+        // configure it again even for the same scope.
+        ImagePipeline.shared.reset()
+        imageScope = nil
         phase = .login
+    }
+}
+
+/// Lock-guarded handle to the current `BookqAPI` for the image pipeline's
+/// `@Sendable` fetch closure, which runs off the main actor.
+final class ImageAPIHandle: Sendable {
+    private let api = OSAllocatedUnfairLock<BookqAPI?>(initialState: nil)
+
+    func set(_ newValue: BookqAPI?) {
+        api.withLock { $0 = newValue }
+    }
+
+    func imageData(url: URL) async throws -> Data {
+        guard let current = api.withLock({ $0 }) else {
+            throw ImagePipelineError.notConfigured
+        }
+        return try await current.imageData(url: url)
     }
 }

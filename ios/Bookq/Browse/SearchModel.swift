@@ -2,14 +2,22 @@ import BookqCore
 import Combine
 import Foundation
 
-/// Global metadata search — `search/facets.js` `doSearch` + `loadFacets`
-/// equivalent. Owns query/filters/results state; rendering stays in the
-/// browse views (shared tile/list/card cells).
+/// Global search — `search/facets.js` `doSearch` + `loadFacets`
+/// equivalent, plus a local folder-name match over the tree (spec 7.4).
+/// Owns query/filters/results state; rendering stays in the browse views
+/// (shared tile/list/card cells).
+///
+/// Two sources, one mode: the server metadata index only knows works
+/// that carry comic metadata, so a plain library would never find
+/// anything by name. Folder names are matched locally — instantly, and
+/// offline too — while the server query runs only when online.
 @MainActor
 final class SearchModel: ObservableObject {
     @Published var query = "" { didSet { queryChanged() } }
     @Published private(set) var active = false        // searchMode
     @Published private(set) var results: [ComicMetadata] = []
+    /// Tree folders whose name contains the query (max 100).
+    @Published private(set) var localMatches: [FolderMatch] = []
     @Published private(set) var searching = false
     @Published var artists: Set<String> = []
     @Published var tags: Set<String> = []
@@ -17,14 +25,23 @@ final class SearchModel: ObservableObject {
 
     private let apiProvider: () -> BookqAPI?
     private let showAll: () -> Bool
+    private let localMatcher: (String) -> [FolderMatch]
+    private let isOnline: () -> Bool
     private var searchGen = 0
     private var facetGen = 0
     private var debounceTask: Task<Void, Never>?
+    /// Query the current server `results` belong to — a failed or skipped
+    /// server call clears results that answered an older query.
+    private var resultsQuery: String?
 
     init(apiProvider: @escaping () -> BookqAPI?,
-         showAll: @escaping () -> Bool = { false }) {
+         showAll: @escaping () -> Bool = { false },
+         localMatcher: @escaping (String) -> [FolderMatch] = { _ in [] },
+         isOnline: @escaping () -> Bool = { true }) {
         self.apiProvider = apiProvider
         self.showAll = showAll
+        self.localMatcher = localMatcher
+        self.isOnline = isOnline
     }
 
     /// Input debounce — web `searchTimer = setTimeout(doSearch, 300)`.
@@ -43,28 +60,48 @@ final class SearchModel: ObservableObject {
     func filtersChanged() { queryChanged() }
 
     /// `doSearch` — generation-guarded; empty query exits search mode.
+    /// Local folder matches land synchronously (search mode engages even
+    /// with no network); the server call follows when online.
     func search(_ q: String? = nil) async {
         let query = (q ?? self.query).trimmingCharacters(in: .whitespacesAndNewlines)
         searchGen += 1
         let gen = searchGen
         guard !query.isEmpty else {
-            active = false; results = []; searching = false
+            active = false; results = []; localMatches = []; searching = false
+            resultsQuery = nil
             return
         }
-        guard let api = apiProvider() else { return }
+        localMatches = localMatcher(query)
+        active = true
+        guard isOnline(), let api = apiProvider() else {
+            dropStaleResults(for: query)
+            return
+        }
         searching = true
         defer { if gen == searchGen { searching = false } }
         do {
             guard let res = try await api.search(
                 q: query, artist: artists.sorted(), tag: tags.sorted(),
-                includeHidden: showAll()) else { return }
+                includeHidden: showAll()) else {
+                if gen == searchGen { dropStaleResults(for: query) }
+                return
+            }
             // Post-decode staleness check (web re-checks after res.json())
             guard gen == searchGen else { return }
             results = res.results
-            active = true
+            resultsQuery = query
         } catch {
-            // keep prior state — web logs and leaves results untouched
+            // Web keeps prior results on error — but only while they
+            // still answer this query; otherwise they would sit beside
+            // the new local matches as if they belonged to it.
+            if gen == searchGen { dropStaleResults(for: query) }
         }
+    }
+
+    private func dropStaleResults(for query: String) {
+        guard resultsQuery != query else { return }
+        results = []
+        resultsQuery = nil
     }
 
     /// `loadFacets` — facet options for the filter sheet; refetched on
@@ -96,8 +133,12 @@ final class SearchModel: ObservableObject {
         debounceTask?.cancel()
         searchGen += 1
         query = ""
+        // `query`'s didSet re-armed the debounce — this clear is final.
+        debounceTask?.cancel()
         active = false
         results = []
+        localMatches = []
+        resultsQuery = nil
         searching = false
     }
 }

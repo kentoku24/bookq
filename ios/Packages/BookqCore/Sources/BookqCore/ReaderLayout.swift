@@ -1,0 +1,248 @@
+import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+
+// Pure layout / intent / prefetch math for the UIKit reader engine
+// (iOS reader rewrite, spec 2026-12-15 §4). Everything here is
+// deterministic and UIKit-free so `swift test` pins it on macOS and
+// Linux; the engine only feeds it numbers and acts on the answers.
+
+/// Reading direction of the pager. Raw values are what
+/// `ReaderPreferences` persists, so they must never change.
+@frozen public enum ReadingDirection: String, Codable, Sendable, CaseIterable {
+    /// Manga order: spread 0 sits at the RIGHT end of the strip and the
+    /// book advances leftwards.
+    case rightToLeft = "rtl"
+    case leftToRight = "ltr"
+}
+
+/// Slot geometry of the horizontal paging strip: `count` spreads laid
+/// out side by side in slots of `pitch` points.
+///
+/// UIScrollView's `contentOffset.x` only grows rightwards, so the
+/// direction lives entirely in the spread↔slot mapping. In RTL, spread 0
+/// takes the rightmost slot; reaching the next spread then means the
+/// offset decreases, which is a finger drag to the right — the manga
+/// convention the web touch handler and `PageTurnMath` already use.
+/// Keeping the mapping here (instead of e.g. flipping the scroll view
+/// with a transform) leaves the native paging physics untouched.
+public struct PagerStrip: Equatable, Sendable {
+    public var count: Int
+    public var pitch: CGFloat
+    public var direction: ReadingDirection
+
+    public init(count: Int, pitch: CGFloat, direction: ReadingDirection) {
+        self.count = count
+        self.pitch = pitch
+        self.direction = direction
+    }
+
+    /// Scroll content width. 0 for an empty strip or a degenerate pitch
+    /// so the scroll view never receives a negative content size.
+    public var contentWidth: CGFloat {
+        guard count > 0, pitch > 0 else { return 0 }
+        return CGFloat(count) * pitch
+    }
+
+    /// Slot (left-to-right position) of `spread`. Not clamped: the
+    /// mapping is pure arithmetic so it stays the exact inverse of
+    /// `spreadPosition(atOffsetX:)` even outside the book.
+    public func slot(of spread: Int) -> Int {
+        switch direction {
+        case .rightToLeft: return count - 1 - spread
+        case .leftToRight: return spread
+        }
+    }
+
+    /// `contentOffset.x` that shows `spread` settled in the viewport.
+    public func offsetX(of spread: Int) -> CGFloat {
+        CGFloat(slot(of: spread)) * pitch
+    }
+
+    /// Continuous spread position for a `contentOffset.x` (e.g. 2.4 while
+    /// a turn is in flight). In RTL a growing x means a SHRINKING spread
+    /// position. Offsets outside the content (bounce) extrapolate
+    /// linearly instead of clamping, so the engine can still tell how far
+    /// past an edge the user pulled. A non-positive pitch has no
+    /// geometry and answers 0.
+    public func spreadPosition(atOffsetX x: CGFloat) -> CGFloat {
+        guard pitch > 0 else { return 0 }
+        let slotPosition = x / pitch
+        switch direction {
+        case .rightToLeft: return CGFloat(count - 1) - slotPosition
+        case .leftToRight: return slotPosition
+        }
+    }
+
+    /// Spread nearest to `x`, clamped to `0...count-1` (0 for an empty
+    /// strip). The engine reports a spread change as soon as this flips,
+    /// i.e. when a drag crosses the midpoint between two slots.
+    public func nearestSpread(atOffsetX x: CGFloat) -> Int {
+        guard count > 0 else { return 0 }
+        let position = spreadPosition(atOffsetX: x)
+        // NaN (a garbage offset) would otherwise trap in Int(_:).
+        guard !position.isNaN else { return 0 }
+        // Clamp in floating point first: a huge or infinite offset must
+        // not trap in the Int conversion.
+        let clamped = min(max(position.rounded(), 0), CGFloat(count - 1))
+        return Int(clamped)
+    }
+}
+
+/// What a single tap on the reader means.
+@frozen public enum TapIntent: Equatable, Sendable {
+    case next
+    case previous
+    case toggleChrome
+    /// Deliberately nothing (an edge tap while zoomed).
+    case none
+}
+
+/// Tap verdict for the reader engine, built on `zoneAction` so the
+/// 30/40/30 zones and the `tapForwardLeft` mapping stay byte-identical
+/// to the web client (`zoneActionAt`); a tap exactly on 0.30 or 0.70 is
+/// center. While zoomed an edge tap does nothing: the user is inspecting
+/// a page and an accidental tap must not throw the zoom away by turning.
+/// The center still toggles chrome so the toolbar stays reachable.
+public func tapIntent(frac: Double, tapForwardLeft: Bool, zoomed: Bool) -> TapIntent {
+    switch zoneAction(frac: frac, tapForwardLeft: tapForwardLeft) {
+    case .toggleChrome:
+        return .toggleChrome
+    case .turn(let delta):
+        if zoomed { return .none }
+        if delta > 0 { return .next }
+        if delta < 0 { return .previous }
+        return .none
+    }
+}
+
+/// Downscaled-decode sizing for the image pipeline. Decoding at display
+/// size (instead of a full 4000px scan) is what keeps page turns from
+/// paying for megabytes of bitmap the screen cannot show.
+public enum DecodeMath {
+    /// Pixel size of `source` aspect-fitted into `box` (both in pixels).
+    /// Never upscales — upscaling costs memory and adds no detail. The
+    /// result is rounded to whole pixels and at least 1×1. When either
+    /// size has a non-positive (or non-finite) dimension there is
+    /// nothing meaningful to fit, so `source` comes back unchanged.
+    public static func fitPixelSize(source: CGSize, box: CGSize) -> CGSize {
+        let dims = [source.width, source.height, box.width, box.height]
+        guard dims.allSatisfy({ $0.isFinite && $0 > 0 }) else { return source }
+        let scale = min(box.width / source.width, box.height / source.height, 1)
+        let width = max((source.width * scale).rounded(), 1)
+        let height = max((source.height * scale).rounded(), 1)
+        return CGSize(width: width, height: height)
+    }
+
+    /// Value for ImageIO's `kCGImageSourceThumbnailMaxPixelSize`: the
+    /// longer side of the fitted size, rounded up, at least 1. ImageIO
+    /// sizes thumbnails by their longest edge, so this one number
+    /// reproduces `fitPixelSize` exactly.
+    public static func maxPixelSize(source: CGSize, box: CGSize) -> Int {
+        let fit = fitPixelSize(source: source, box: box)
+        let longest = max(fit.width, fit.height).rounded(.up)
+        guard longest.isFinite, longest >= 1 else { return 1 }
+        // A corrupt header can claim absurd dimensions; clamp before the
+        // Int conversion so it degrades instead of trapping.
+        return Int(min(longest, CGFloat(Int32.max)))
+    }
+}
+
+/// Which pages to warm around the spread being read.
+public enum PrefetchPlan {
+    /// Global page indices to prefetch around `spread`, nearest first:
+    /// `s`, then for k = 1, 2, …: `s+k` (while k ≤ ahead) followed by
+    /// `s-k` (while k ≤ behind) — e.g. s, s+1, s-1, s+2, s-2, s+3, s+4
+    /// for the defaults. Each step checks forward before backward
+    /// because readers mostly move forward, and the pipeline serves
+    /// equal-priority work in submission order. `spread` is clamped into
+    /// the book first, out-of-range neighbours are skipped, and each
+    /// spread contributes its pages in order (spreads never hold
+    /// spacers). Duplicates are dropped keeping the first occurrence.
+    /// Empty for a work with no spreads.
+    public static func pages(around spread: Int, in work: ReaderWork,
+                             ahead: Int = 4, behind: Int = 2) -> [Int] {
+        let n = work.spreads.count
+        guard n > 0 else { return [] }
+        let s = min(max(spread, 0), n - 1)
+        let forward = max(ahead, 0)
+        let backward = max(behind, 0)
+
+        var order = [s]
+        let reach = max(forward, backward)
+        if reach > 0 {
+            for k in 1...reach {
+                if k <= forward { order.append(s + k) }
+                if k <= backward { order.append(s - k) }
+            }
+        }
+
+        var seen = Set<Int>()
+        var result: [Int] = []
+        for sp in order where sp >= 0 && sp < n {
+            for page in work.spreads[sp] where seen.insert(page).inserted {
+                result.append(page)
+            }
+        }
+        return result
+    }
+}
+
+extension ReaderWork {
+    /// Chapter that spread `s` belongs to (via its first page). Spreads
+    /// never mix chapters — spacer padding aligns every boundary — so the
+    /// first page is representative. 0 for an out-of-range spread.
+    public func chapterIndex(ofSpread s: Int) -> Int {
+        guard spreads.indices.contains(s), let first = spreads[s].first else { return 0 }
+        return chapterInfo(at: first).chapterIdx
+    }
+
+    /// First real page (global index) of the chapter after the one
+    /// `globalIdx` belongs to; nil on the last chapter. `assemble` puts a
+    /// padding spacer BEFORE a boundary, so `boundaries[c]` normally is
+    /// the chapter's first real page already; the scan only matters for
+    /// a chapter without pages, which is skipped so the jump always lands
+    /// on something readable.
+    public func nextChapterFirstPage(after globalIdx: Int) -> Int? {
+        let ci = chapterInfo(at: globalIdx).chapterIdx
+        var c = ci + 1
+        while c < boundaries.count {
+            if let page = firstRealPage(ofChapter: c) { return page }
+            c += 1
+        }
+        return nil
+    }
+
+    /// First real page (global index) of the chapter before the one
+    /// `globalIdx` belongs to; nil on the first chapter. Page-less
+    /// chapters are skipped, mirroring `nextChapterFirstPage(after:)`.
+    public func previousChapterFirstPage(before globalIdx: Int) -> Int? {
+        let ci = chapterInfo(at: globalIdx).chapterIdx
+        var c = ci - 1
+        while c >= 0 {
+            if let page = firstRealPage(ofChapter: c) { return page }
+            c -= 1
+        }
+        return nil
+    }
+
+    /// True on the final spread (or past it, or for an empty work) —
+    /// where "next" means the end of the book rather than a page turn.
+    public func isLastSpread(_ s: Int) -> Bool {
+        s >= spreads.count - 1
+    }
+
+    /// First non-spacer global index inside chapter `c`'s range
+    /// `[boundaries[c], boundaries[c+1])` (the last chapter runs to the
+    /// end of `images`). nil when the chapter holds no real page.
+    private func firstRealPage(ofChapter c: Int) -> Int? {
+        guard boundaries.indices.contains(c) else { return nil }
+        let start = max(boundaries[c], 0)
+        let end = min(c + 1 < boundaries.count ? boundaries[c + 1] : images.count,
+                      images.count)
+        guard start < end else { return nil }
+        for i in start..<end where !images[i].isSpacer { return i }
+        return nil
+    }
+}
