@@ -22,6 +22,9 @@ struct LibraryView: View {
     @State private var visNotice: String?
     /// Content width for the drag's right-edge (90%) activation threshold.
     @State private var swipeWidth: CGFloat = 0
+    /// DEBUG perf harness automation — a reader scenario auto-opens once,
+    /// after the first tree load, so launch timing excludes manual taps.
+    @State private var perfAutoOpened = false
 
     var body: some View {
         // spec §6: global search is an online-only action — the field is
@@ -336,12 +339,33 @@ struct LibraryView: View {
     private func onlineRecovered() {
         Task {
             await model.library?.load()
-            model.library?.startPolling()
+            if PerfHarness.shared.enabled {
+                PerfHarness.shared.mark("tree-loaded")
+            }
+            if !PerfHarness.shared.enabled { model.library?.startPolling() }
             await visibility.refresh()
-            await search.loadFacets()
-            if search.active { await search.search() }
-            await model.progress.syncWithServer()
+            // Facet/search/progress synchronization is production chrome outside
+            // the renderer/image-pipeline comparison surface. Keep it out of perf
+            // runs so it cannot contend with the first measured reader input.
+            if !PerfHarness.shared.enabled {
+                await search.loadFacets()
+                if search.active { await search.search() }
+                await model.progress.syncWithServer()
+            }
+            maybeAutoOpenPerfReader()
         }
+    }
+
+    /// DEBUG harness-only deterministic reader open. It uses the same
+    /// visibility/offline guards as a user tap; only the tap itself is
+    /// synthesized.
+    private func maybeAutoOpenPerfReader() {
+        guard PerfHarness.shared.enabled, !perfAutoOpened,
+              (PerfHarness.shared.scenario.hasPrefix("reader") || PerfHarness.shared.scenario == "memory-soak"),
+              let path = PerfHarness.argValue("perfReaderPath"), !path.isEmpty else { return }
+        perfAutoOpened = true
+        PerfHarness.shared.input("open-reader")
+        openWork(path)
     }
 
     /// `guardPath` — pending judgments queue behind a refresh; positive-

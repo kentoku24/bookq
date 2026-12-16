@@ -84,6 +84,13 @@ fi
 
 BUNDLE_ID=dev.bookq.reader.dev
 OVERRIDES=(PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" PRODUCT_NAME=BookqDev)
+# The throwaway perf matrix needs a narrow local-network ATS exception on
+# physical devices, but that exception must not become part of the normal app.
+# The runner opts into a separate plist; ordinary Debug/Release builds keep
+# Bookq/Info.plist unchanged.
+if [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
+  OVERRIDES+=(INFOPLIST_FILE=Bookq/Info-Perf.plist)
+fi
 if [ -n "$PRD" ]; then
   BUNDLE_ID=dev.bookq.reader
   OVERRIDES=()
@@ -131,21 +138,32 @@ fi
 
 # == 2. build ==
 echo "== build ($CONFIG/$VARIANT → id=$UDID)"
+XCB_DERIVED=()
+if [ -n "${BOOKQ_DERIVED_DATA:-}" ]; then
+  XCB_DERIVED=(-derivedDataPath "$BOOKQ_DERIVED_DATA")
+fi
 xcodebuild -project Bookq.xcodeproj -scheme Bookq \
   -destination "id=$UDID" -configuration "$CONFIG" \
+  ${XCB_DERIVED[@]+"${XCB_DERIVED[@]}"} \
   -allowProvisioningUpdates "${OVERRIDES[@]+"${OVERRIDES[@]}"}" build | tail -3
 
 # == 3. .app 特定 (showBuildSettings で確実に — DerivedData hash を grep しない) ==
 BUILD_DIR=$(xcodebuild -project Bookq.xcodeproj -scheme Bookq \
   -destination "id=$UDID" -configuration "$CONFIG" -showBuildSettings \
+  ${XCB_DERIVED[@]+"${XCB_DERIVED[@]}"} \
   "${OVERRIDES[@]+"${OVERRIDES[@]}"}" \
   | awk -F' = ' '/^ +TARGET_BUILD_DIR/ {print $2; exit}')
 PRODUCT=$(xcodebuild -project Bookq.xcodeproj -scheme Bookq \
   -destination "id=$UDID" -configuration "$CONFIG" -showBuildSettings \
+  ${XCB_DERIVED[@]+"${XCB_DERIVED[@]}"} \
   "${OVERRIDES[@]+"${OVERRIDES[@]}"}" \
   | awk -F' = ' '/^ +FULL_PRODUCT_NAME/ {print $2; exit}')
 APP="$BUILD_DIR/$PRODUCT"
 [ -d "$APP" ] || { echo "error: $APP が見つかりません" >&2; exit 1; }
+echo "== app: $APP"
+if [ -n "${BOOKQ_APP_PATH_FILE:-}" ]; then
+  printf '%s' "$APP" > "$BOOKQ_APP_PATH_FILE"
+fi
 
 # == 4. install ==
 echo "== install → $UDID"

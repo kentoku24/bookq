@@ -64,6 +64,9 @@ struct ReaderView: View {
     /// deltas are measured from here so a late lock (post-animation)
     /// doesn't jump by the pre-lock travel.
     @State private var dragTransBase: CGFloat = 0
+    /// DEBUG perf-harness deterministic tap burst (physical input latency is
+    /// measured separately; this is the primary repeatability driver).
+    @State private var perfTapTask: Task<Void, Never>?
 
     private var pageMode: ReaderPageMode {
         ReaderWork.pageMode(for: viewportSize, landscapeSpread: landscapeSpread)
@@ -94,6 +97,7 @@ struct ReaderView: View {
         .overlay(alignment: .top) { if showChrome { chrome } }
         .onDisappear {
             chaseTask?.cancel()
+            perfTapTask?.cancel()
             saveCurrentPosition()
             progress.sync?.flush()          // pagehide → flush pending PUT
             ext.endPresentation()           // external display → back to mirroring
@@ -170,12 +174,15 @@ struct ReaderView: View {
         .gesture(SpatialTapGesture().onEnded { ev in
             if let s = neighborSpreadAt(ev.location, work: work, size: size),
                let first = work.spreads[safe: s]?.first {
+                PerfHarness.shared.input("tap-neighbor", index: first)
                 snapTo(first, in: work)
                 return
             }
             let frac = ev.location.x / max(size.width, 1)
             switch zoneAction(frac: frac, tapForwardLeft: tapForwardLeft) {
-            case .turn(let d): turn(d, in: work)
+            case .turn(let d):
+                PerfHarness.shared.input(d > 0 ? "tap-forward" : "tap-backward", index: currentIdx)
+                turn(d, in: work)
             case .toggleChrome: withAnimation { showChrome.toggle() }
             }
         })
@@ -313,6 +320,15 @@ struct ReaderView: View {
     /// only the flip-through preview); settled content loads full quality.
     private func imageURL(work: ReaderWork, idx: Int, fast: Bool) -> URL? {
         let page = work.images[idx]
+        if PerfHarness.shared.optimizedPipeline {
+            // Optimized-arm ablation: one normalized rendition only. This
+            // removes the stock fast→full double fetch/decode so the SwiftUI
+            // comparison isolates pipeline structure rather than tier policy.
+            return model.api?.pageURL(
+                folder: page.folder, name: page.name,
+                original: false,
+                width: PageTurnMath.fastPageWidth)
+        }
         return model.api?.pageURL(
             folder: page.folder, name: page.name,
             original: fast ? false : model.config.originalImages,
@@ -329,6 +345,7 @@ struct ReaderView: View {
             onPinchState: { active in pinchActive = active }
         ) {
             RemoteImageView(url: url, contentMode: .fit, retryable: true) { img in
+                PerfHarness.shared.imageBound(index: idx)
                 let ar = img.size.width / max(img.size.height, 1)
                 if lastAR != ar { lastAR = ar }
                 if pageAR[idx] != ar { pageAR[idx] = ar }
@@ -900,6 +917,7 @@ struct ReaderView: View {
                 last = now
                 if pos == CGFloat(posTarget) {
                     posAnimating = false
+                    PerfHarness.shared.mark("reader-settled", index: currentIdx)
                     return
                 }
             }
@@ -955,6 +973,7 @@ struct ReaderView: View {
             // snapped `pos` would jump away from the interpolated visual.
             guard !posAnimating,
                   PageTurnMath.dragDirection(dx: dx, dy: dy) != nil else { return }
+            PerfHarness.shared.input("drag-begin", index: currentIdx)
             dragBase = pos
             dragTransBase = v.translation.width
         }
@@ -1000,6 +1019,7 @@ struct ReaderView: View {
             if CGFloat(t) == pos { t += dir }
             target = min(max(t, 0), n - 1)
         }
+        PerfHarness.shared.input(commit == nil ? "drag-cancel" : "drag-commit", index: currentIdx)
         if target != posTarget, let landing = work.spreads[safe: target]?.first {
             applyLanding(landing, in: work)
         }
@@ -1024,10 +1044,20 @@ struct ReaderView: View {
         let lo = max(0, idx - 3)
         let hi = min(work.images.count - 1, idx + 8)
         for i in lo...hi where !work.images[i].isSpacer {
-            if let url = model.api?.pageURL(folder: work.images[i].folder,
-                                            name: work.images[i].name,
-                                            original: model.config.originalImages) {
-                Task { _ = await RemoteImageLoader.shared.load(url) }
+            let url: URL?
+            if PerfHarness.shared.optimizedPipeline {
+                url = model.api?.pageURL(folder: work.images[i].folder,
+                                         name: work.images[i].name,
+                                         original: false,
+                                         width: PageTurnMath.fastPageWidth)
+            } else {
+                url = model.api?.pageURL(folder: work.images[i].folder,
+                                         name: work.images[i].name,
+                                         original: model.config.originalImages)
+            }
+            if let url {
+                let priority = i >= idx ? 30 : 20
+                Task { _ = await RemoteImageLoader.shared.load(url, priority: priority) }
             }
         }
     }
@@ -1061,8 +1091,90 @@ struct ReaderView: View {
 
     // MARK: - Progress
 
+
+    /// DEBUG-only deterministic input driver for the tap/swipe/memory scenarios.
+    /// Events are explicitly named `programmatic-*` so reports never mistake
+    /// them for physical touch-latency measurements.
+    private func startPerfTapDriverIfNeeded(work w: ReaderWork) {
+        guard PerfHarness.shared.enabled, perfTapTask == nil else { return }
+        let scenario = PerfHarness.shared.scenario
+        guard scenario == "reader-tap" || scenario == "memory-soak" || scenario == "reader-swipe" else { return }
+        perfTapTask = Task { @MainActor in
+            let hot = PerfHarness.argValue("perfCacheState") == "hot" && scenario != "memory-soak"
+            if hot {
+                // Same-process memory-revisit seed. These turns intentionally
+                // emit no input events; the measured input window starts only
+                // after returning to the initial page.
+                for _ in 0..<20 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if Task.isCancelled { return }
+                    turn(1, in: w)
+                }
+                // Return through the same corridor instead of snapping home.
+                // A snap leaves the first measured pages oldest in the LRU;
+                // walking back refreshes the exact pages the hot input burst
+                // is about to revisit.
+                for _ in 0..<20 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if Task.isCancelled { return }
+                    turn(-1, in: w)
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+            }
+            if scenario == "reader-swipe" {
+                PerfHarness.shared.input("programmatic-swipe-burst")
+                for _ in 0..<10 {
+                    if Task.isCancelled { return }
+                    while posAnimating {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        if Task.isCancelled { return }
+                    }
+                    let startSpread = w.spreadOf(currentIdx)
+                    let target = min(startSpread + 1, max(w.spreads.count - 1, 0))
+                    if target == startSpread { return }
+                    PerfHarness.shared.input("programmatic-drag-forward-begin", index: currentIdx)
+                    let startPos = pos
+                    let distance = CGFloat(target) - startPos
+                    let duration = 0.28
+                    var elapsed = 0.0
+                    while elapsed < duration {
+                        try? await Task.sleep(nanoseconds: 8_000_000)
+                        if Task.isCancelled { return }
+                        elapsed += 0.008
+                        pos = startPos + distance * min(CGFloat(elapsed / duration), 1)
+                    }
+                    pos = CGFloat(target)
+                    // Match physical drag-commit semantics (and the Unity
+                    // driver): the input event carries the pre-turn index;
+                    // applyLanding advances currentIdx afterwards.
+                    PerfHarness.shared.input("programmatic-drag-forward-commit", index: currentIdx)
+                    if let landing = w.spreads[safe: target]?.first {
+                        applyLanding(landing, in: w)
+                    }
+                    animatePos(to: target)
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+                return
+            }
+
+            PerfHarness.shared.input("programmatic-tap-burst")
+            let turns = scenario == "memory-soak" ? 100 : 20
+            for _ in 0..<turns {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if Task.isCancelled { return }
+                PerfHarness.shared.input("tap-forward", index: currentIdx)
+                turn(1, in: w)
+            }
+        }
+    }
+
     /// 500ms local debounce → record() → store + ProgressSync.push.
     private func scheduleSave() {
+        // Position writes are outside the renderer/pipeline comparison surface
+        // (the Unity PoC has no equivalent writer) and would make later runs
+        // resume at nondeterministic pages.
+        if PerfHarness.shared.enabled { return }
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1134,7 +1246,10 @@ struct ReaderView: View {
             let clickedChapterIdx = chapters.firstIndex(where: { $0.fullPath == path }) ?? 0
             let resumePath = chapters.indices.contains(clickedChapterIdx)
                 ? chapters[clickedChapterIdx].fullPath : path
-            let saved = progress.entries[resumePath] ?? progress.entries[path]
+            // Perf runs must always open the same first page. Production
+            // resume state is user/server-dependent and would otherwise leak
+            // across seed/measured launches even after a local reinstall.
+            let saved = PerfHarness.shared.enabled ? nil : (progress.entries[resumePath] ?? progress.entries[path])
             let local = saved?.page ?? 0
             let start = w.resumeGlobalIndex(chapterIdx: clickedChapterIdx, localIdx: local)
             currentIdx = start
@@ -1146,6 +1261,8 @@ struct ReaderView: View {
             chaseTask?.cancel()
             prefetch(around: start, in: w)
             publishExternal()
+            PerfHarness.shared.mark("reader-opened", index: start)
+            startPerfTapDriverIfNeeded(work: w)
         } catch APIError.status(let s) where [404, 401, 403].contains(s) {
             error = "フォルダが見つかりません (HTTP \(s))"
         } catch {

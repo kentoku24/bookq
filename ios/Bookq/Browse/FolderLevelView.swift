@@ -20,6 +20,8 @@ struct FolderLevelView: View {
     @Environment(\.horizontalSizeClass) private var hSize
     @State private var query = ""
     @State private var saveError: String?
+    /// DEBUG perf-harness deterministic browse scroll driver.
+    @State private var perfScrollTask: Task<Void, Never>?
 
     var body: some View {
         if searchExternal {
@@ -66,6 +68,65 @@ struct FolderLevelView: View {
         }
     }
 
+
+    /// DEBUG-only deterministic browse scroll scenario. It is a programmatic
+    /// scroll rather than a physical fling; the event name preserves that
+    /// distinction in the measurement artifact.
+    private func startPerfScrollDriverIfNeeded(proxy: ScrollViewProxy) {
+        guard PerfHarness.shared.enabled,
+              PerfHarness.shared.scenario == "browse-scroll",
+              path.isEmpty,
+              perfScrollTask == nil else { return }
+        perfScrollTask = Task { @MainActor in
+            // The Unity driver only exists after its tree load and fixture
+            // validation. Do not begin the nominal 1s lead-in while SwiftUI
+            // is still showing an empty/visibility-blocked grid, or browse
+            // scroll would measure a race against startup rather than images.
+            var waitMs = 0
+            while library.tree.isEmpty || (online.isOnline && visibility.blockedState != .none) {
+                guard waitMs < 10_000 else {
+                    PerfHarness.shared.mark("browse-content-missing")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                waitMs += 100
+                if Task.isCancelled { return }
+            }
+            PerfHarness.shared.mark("browse-content-ready")
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if Task.isCancelled { return }
+            let hot = PerfHarness.argValue("perfCacheState") == "hot"
+            if hot {
+                // Same-process revisit seed: one silent down/up pass populates
+                // the memory tier before the measured sweeps. No input event is
+                // emitted here, so the report's input window starts afterwards.
+                withAnimation(.linear(duration: 3.0)) {
+                    proxy.scrollTo("bookqPerfBottom", anchor: .bottom)
+                }
+                try? await Task.sleep(nanoseconds: 3_300_000_000)
+                if Task.isCancelled { return }
+                withAnimation(.linear(duration: 3.0)) {
+                    proxy.scrollTo("bookqPerfTop", anchor: .top)
+                }
+                try? await Task.sleep(nanoseconds: 3_300_000_000)
+                if Task.isCancelled { return }
+            }
+            PerfHarness.shared.input("programmatic-scroll-sweeps")
+            for _ in 0..<3 {
+                if Task.isCancelled { return }
+                withAnimation(.linear(duration: 3.0)) {
+                    proxy.scrollTo("bookqPerfBottom", anchor: .bottom)
+                }
+                try? await Task.sleep(nanoseconds: 3_300_000_000)
+                if Task.isCancelled { return }
+                withAnimation(.linear(duration: 3.0)) {
+                    proxy.scrollTo("bookqPerfTop", anchor: .top)
+                }
+                try? await Task.sleep(nanoseconds: 3_300_000_000)
+            }
+        }
+    }
+
     /// `visibility-status` row — showAll mode's save/readonly/error line.
     @ViewBuilder
     private var statusRow: some View {
@@ -104,7 +165,9 @@ struct FolderLevelView: View {
         let items = folders.map { BrowseTile.folder(path: $0.path, node: $0.node) }
             + selfTiles.map { BrowseTile.selfTile(path: $0.path, node: $0.node) }
         GeometryReader { geo in
+            ScrollViewReader { scrollProxy in
             ScrollView {
+                Color.clear.frame(height: 0).id("bookqPerfTop")
                 // #folder-count equivalent
                 Text("\(items.count) 件")
                     .font(.caption2).foregroundStyle(.secondary)
@@ -137,6 +200,9 @@ struct FolderLevelView: View {
                 // the LazyVGrid version carried.
                 .id(items.map(\.id))
                 .padding(8)
+                Color.clear.frame(height: 1).id("bookqPerfBottom")
+            }
+            .task { startPerfScrollDriverIfNeeded(proxy: scrollProxy) }
             }
         }
     }

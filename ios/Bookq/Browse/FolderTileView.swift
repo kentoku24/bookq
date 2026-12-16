@@ -102,7 +102,9 @@ struct FolderTileView: View {
     private var coverURL: URL? {
         guard let api = model.api else { return nil }
         let pathIsEmpty = path.isEmpty
-        if let thumbs = node.thumbs, thumbs.count >= 2,
+        // The comparison PoC scopes browse covers to single /thumb requests on
+        // both renderers; thumb-sprite composition is outside the controlled workload.
+        if !PerfHarness.shared.enabled, let thumbs = node.thumbs, thumbs.count >= 2,
            let spec = BrowseModel.multiThumbSpec(thumbs.count) {
             return api.thumbSpriteURL(folder: path,
                                       names: Array(thumbs.prefix(9)),

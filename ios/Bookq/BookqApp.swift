@@ -4,6 +4,10 @@ import SwiftUI
 struct BookqApp: App {
     @StateObject private var model = AppModel()
 
+    init() {
+        PerfHarness.shared.startIfNeeded()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
