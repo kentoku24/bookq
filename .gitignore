@@ -1,5 +1,7 @@
-downloads/
-library/
+# Root-anchored: the local image library mount, not every folder of that
+# name (an unanchored rule silently ignored ios/Bookq/Library/*.swift).
+/downloads/
+/library/
 .DS_Store
 .omo/
 .archify/
