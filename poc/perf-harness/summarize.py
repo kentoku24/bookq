@@ -439,7 +439,12 @@ def main() -> None:
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     files = sorted(args.directory.glob("*.json"))
-    files = [p for p in files if p.name not in {"summary.json"}]
+    files = [
+        p for p in files
+        if p.name not in {"summary.json"}
+        and (p.name.startswith("swiftui-") or p.name.startswith("unity-"))
+        and "__run" in p.name
+    ]
     rows = []
     skipped = []
     for path in files:

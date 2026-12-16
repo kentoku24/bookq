@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Run the four-arm physical-device perf matrix with cross-renderer interleaving.
+
+This is the authoritative device runner. The older per-client shell runners are
+useful for debugging one side, but running them one after another assigns thermal
+and server drift wholesale to a renderer. This runner rotates all four arms inside
+every run/scenario cell group.
+
+Usage:
+  python3 poc/perf-harness/run_matrix_device.py <mac-http-backend-url> <udid> <out-dir> [runs] [cold|warm|hot]
+
+It is intentionally synthetic-fixture-only. Do not point it at a real non-TEST_MODE
+bookq deployment.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+TEST_TOKEN = "e30.eyJzdWIiOiJwZXJmQGV4YW1wbGUuY29tIiwibmFtZSI6IlBlcmYiLCJleHAiOjk5OTk5OTk5OTl9.sig"
+SWIFT_BUNDLE = "dev.bookq.reader.dev"
+UNITY_BUNDLE = "dev.bookq.unitypoc"
+
+ARMS = [
+    ("swiftui", "stock"),
+    ("unity", "stock"),
+    ("swiftui", "optimized"),
+    ("unity", "optimized"),
+]
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None,
+            log_file: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    cmd = [str(c) for c in cmd]
+    log("+ " + shlex.join(cmd))
+    if log_file:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        with log_file.open("ab") as fh:
+            result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT)
+    else:
+        result = subprocess.run(cmd, cwd=ROOT, env=env)
+    if check and result.returncode != 0:
+        detail = f" (see {log_file})" if log_file else ""
+        raise RuntimeError(f"command failed with exit {result.returncode}: {shlex.join(cmd)}{detail}")
+    return result
+
+
+def socket_in_use(port: int) -> bool:
+    probe = socket.socket()
+    probe.settimeout(0.3)
+    try:
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        probe.close()
+
+
+def lan_ip() -> str:
+    override = os.environ.get("PERF_LAN_IP")
+    if override:
+        return override
+    try:
+        out = subprocess.check_output(["ipconfig", "getifaddr", "en0"], text=True).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    raise RuntimeError("could not determine Mac LAN IPv4 on en0; set PERF_LAN_IP manually")
+
+
+def url_ok(url: str, timeout: float = 3.0) -> None:
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        if response.status != 200:
+            raise RuntimeError(f"{url} returned HTTP {response.status}")
+
+
+def artifact_files(out_dir: Path) -> set[Path]:
+    return {
+        p for p in out_dir.glob("*.json")
+        if (p.name.startswith("swiftui-") or p.name.startswith("unity-")) and "__run" in p.name
+    }
+
+
+def duration_for(scenario: str, cache_state: str) -> int:
+    if scenario == "reader-open":
+        return 10
+    if scenario == "reader-tap":
+        return 24 if cache_state == "hot" else 15
+    if scenario == "reader-swipe":
+        return 25 if cache_state == "hot" else 17
+    if scenario == "memory-soak":
+        return 45
+    if scenario == "browse-scroll":
+        return 32 if cache_state == "hot" else 24
+    return 14
+
+
+def scenarios_for(cache_state: str) -> list[str]:
+    if cache_state == "cold":
+        return ["reader-open", "reader-tap", "reader-swipe", "browse-scroll", "memory-soak"]
+    if cache_state == "warm":
+        return ["reader-tap", "reader-swipe", "browse-scroll", "memory-soak"]
+    return ["reader-tap", "reader-swipe", "browse-scroll"]
+
+
+def reader_path_for(scenario: str) -> str:
+    return "format_work" if scenario == "reader-open" else "reader_stress/series/ch-01"
+
+
+def pid_from_launch_json(path: Path) -> int | None:
+    try:
+        data = json.loads(path.read_text())
+    except Exception:
+        return None
+    found: list[int] = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                lk = str(key).lower()
+                if lk in {"pid", "processid", "processidentifier"}:
+                    if isinstance(child, int):
+                        found.append(child)
+                    elif isinstance(child, str) and child.isdigit():
+                        found.append(int(child))
+                else:
+                    walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(data)
+    return found[-1] if found else None
+
+
+def pid_for_bundle_from_processes(udid: str, bundle: str, work_dir: Path) -> int | None:
+    """Best-effort devicectl process fallback when launch JSON schema changes."""
+    out = work_dir / "devicectl" / f"processes-{bundle}.json"
+    result = subprocess.run([
+        "xcrun", "devicectl", "device", "info", "processes",
+        "--device", udid, "--json-output", str(out),
+    ], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(out.read_text())
+    except Exception:
+        return None
+
+    def pid_value(obj: dict) -> int | None:
+        for key, value in obj.items():
+            lk = str(key).lower()
+            if lk in {"pid", "processid", "processidentifier"}:
+                if isinstance(value, int):
+                    return value
+                if isinstance(value, str) and value.isdigit():
+                    return int(value)
+        return None
+
+    def walk(value) -> int | None:
+        if isinstance(value, dict):
+            pid = pid_value(value)
+            if pid is not None and bundle in json.dumps(value):
+                return pid
+            for child in value.values():
+                found = walk(child)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = walk(child)
+                if found is not None:
+                    return found
+        return None
+
+    return walk(data)
+
+
+class DeviceApp:
+    def __init__(self, client: str, bundle: str, app_path: Path):
+        self.client = client
+        self.bundle = bundle
+        self.app_path = app_path
+        self.pid: int | None = None
+
+
+class MatrixRunner:
+    def __init__(self, args: argparse.Namespace):
+        self.server_url = args.server_url.rstrip("/")
+        self.udid = args.udid
+        self.out_dir = args.out_dir
+        self.runs = args.runs
+        self.cache_state = args.cache_state
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        (self.out_dir / "devicectl").mkdir(exist_ok=True)
+        self.collector_port = int(os.environ.get("PERF_COLLECTOR_PORT", "8765"))
+        self.proxy_port = int(os.environ.get("PERF_PROXY_PORT", "8096"))
+        self.lan = lan_ip()
+        self.device_server_url = f"http://{self.lan}:{self.proxy_port}"
+        self.upload_url = os.environ.get("PERF_UPLOAD_URL") or f"http://{self.lan}:{self.collector_port}/upload"
+        self.collector: subprocess.Popen | None = None
+        self.forwarder: subprocess.Popen | None = None
+        self.apps: dict[str, DeviceApp] = {}
+
+    def cleanup(self) -> None:
+        for app in self.apps.values():
+            self.terminate(app)
+        for proc in (self.collector, self.forwarder):
+            if proc and proc.poll() is None:
+                proc.terminate()
+        for proc in (self.collector, self.forwarder):
+            if proc:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    def prepare_endpoints(self) -> None:
+        if not self.server_url.startswith("http://"):
+            raise RuntimeError("server-url must be plain http; the raw forwarder does not terminate TLS")
+        run_cmd(["python3", "poc/perf-harness/prepare_perf_server.py", self.server_url])
+        for port in (self.collector_port, self.proxy_port):
+            if socket_in_use(port):
+                raise RuntimeError(f"port {port} is already in use; kill the stale perf collector/forwarder first")
+        collector_log = (self.out_dir / "collector.log").open("ab")
+        forwarder_log = (self.out_dir / "tcp-forward.log").open("ab")
+        self.collector = subprocess.Popen(
+            ["python3", "poc/perf-harness/collector_server.py", "--out", str(self.out_dir), "--port", str(self.collector_port)],
+            cwd=ROOT, stdout=collector_log, stderr=subprocess.STDOUT)
+        self.forwarder = subprocess.Popen(
+            ["python3", "poc/perf-harness/tcp_forward.py", "--listen-port", str(self.proxy_port), "--target-url", self.server_url],
+            cwd=ROOT, stdout=forwarder_log, stderr=subprocess.STDOUT)
+        time.sleep(0.5)
+        for name, proc in (("collector", self.collector), ("tcp forwarder", self.forwarder)):
+            if proc.poll() is not None:
+                raise RuntimeError(f"{name} failed to start")
+        url_ok(f"http://{self.lan}:{self.collector_port}/health")
+        url_ok(f"{self.device_server_url}/api/v1/version")
+        log(f"device endpoints ready: server={self.device_server_url} upload={self.upload_url}")
+
+    def build_swift(self) -> None:
+        path_file = self.out_dir / "swiftui-app-path.txt"
+        if os.environ.get("SKIP_DEPLOY") != "1":
+            env = os.environ.copy()
+            env["BOOKQ_DERIVED_DATA"] = os.environ.get("BOOKQ_DERIVED_DATA", "/Volumes/Sabrent2T/bookq-derived/device-perf")
+            env["BOOKQ_APP_PATH_FILE"] = str(path_file)
+            env["BOOKQ_PERF_INFOPLIST"] = "1"
+            log("== build/install SwiftUI control app once (physical device)")
+            run_cmd(["./scripts/ios-device-deploy.sh", "--dev", "--no-launch", "--udid", self.udid], env=env)
+        if not path_file.exists():
+            raise RuntimeError(f"missing {path_file}; run without SKIP_DEPLOY first")
+        app_path = Path(path_file.read_text().strip())
+        if not app_path.is_dir():
+            raise RuntimeError(f"missing built SwiftUI app: {app_path}")
+        self.apps["swiftui"] = DeviceApp("swiftui", SWIFT_BUNDLE, app_path)
+
+    def build_unity(self) -> None:
+        xcode_out = Path(os.environ.get("UNITY_XCODE_OUT", "/Volumes/Sabrent2T/bookq-unity-builds/ios-xcode"))
+        derived = Path(os.environ.get("BOOKQ_UNITY_DERIVED_DATA", "/Volumes/Sabrent2T/bookq-derived/unity-ios-poc-device"))
+        project = xcode_out / "Unity-iPhone.xcodeproj"
+        if not project.is_dir() or os.environ.get("REGENERATE_UNITY") == "1":
+            log("== generate Unity iOS Xcode project")
+            xcode_out.parent.mkdir(parents=True, exist_ok=True)
+            run_cmd([
+                "unity", "build", "poc/unity-reader", "--target", "iOS",
+                "--execute-method", "PocBuild.BuildIos", "--output", str(xcode_out),
+                "--timeout", "1800", "--allow-dirty-build", "--no-banner",
+            ], log_file=self.out_dir / "unity-project-generation.log")
+        if os.environ.get("SKIP_XCODE_BUILD") != "1":
+            log("== xcodebuild Unity-iPhone (physical device)")
+            run_cmd([
+                "xcodebuild", "-project", str(project), "-scheme", "Unity-iPhone",
+                "-configuration", "Debug", "-destination", f"id={self.udid}",
+                "-derivedDataPath", str(derived), "-allowProvisioningUpdates", "build",
+            ], log_file=self.out_dir / "unity-xcodebuild.log")
+
+        def setting(name: str) -> str:
+            out = subprocess.check_output([
+                "xcodebuild", "-project", str(project), "-scheme", "Unity-iPhone",
+                "-configuration", "Debug", "-destination", f"id={self.udid}",
+                "-derivedDataPath", str(derived), "-showBuildSettings",
+            ], cwd=ROOT, text=True)
+            prefix = "    " + name + " = "
+            for line in out.splitlines():
+                if line.startswith(prefix):
+                    return line[len(prefix):].strip()
+            raise RuntimeError(f"xcodebuild setting missing: {name}")
+
+        app_path = Path(setting("TARGET_BUILD_DIR")) / setting("FULL_PRODUCT_NAME")
+        if not app_path.is_dir():
+            raise RuntimeError(f"missing built Unity app: {app_path} (see {self.out_dir / 'unity-xcodebuild.log'})")
+        self.apps["unity"] = DeviceApp("unity", UNITY_BUNDLE, app_path)
+
+    def install_fresh(self, app: DeviceApp) -> None:
+        self.terminate(app)
+        run_cmd(["xcrun", "devicectl", "device", "uninstall", "app", "--device", self.udid, app.bundle], check=False)
+        run_cmd(["xcrun", "devicectl", "device", "install", "app", "--device", self.udid, str(app.app_path)])
+
+    def terminate(self, app: DeviceApp) -> None:
+        if app.pid is None:
+            app.pid = pid_for_bundle_from_processes(self.udid, app.bundle, self.out_dir)
+        if app.pid is None:
+            return
+        run_cmd([
+            "xcrun", "devicectl", "device", "process", "terminate",
+            "--device", self.udid, "--pid", str(app.pid), "--kill",
+        ], check=False)
+        app.pid = None
+
+    def launch(self, app: DeviceApp, pipeline: str, scenario: str, run_index: int) -> int:
+        duration = duration_for(scenario, self.cache_state)
+        launch_json = self.out_dir / "devicectl" / f"launch-{app.client}-{pipeline}-{scenario}-run{run_index}.json"
+        cmd = [
+            "xcrun", "devicectl", "device", "process", "launch",
+            "--device", self.udid,
+            "--terminate-existing",
+            "--json-output", str(launch_json),
+            app.bundle, "--",
+        ]
+        if app.client == "swiftui":
+            cmd.append("-perfHarness")
+        cmd += [
+            "-perfPipeline", pipeline,
+            "-perfScenario", scenario,
+            "-perfRun", str(run_index),
+            "-perfCacheState", self.cache_state,
+            "-perfDuration", str(duration),
+            "-perfUploadURL", self.upload_url,
+            "-perfReaderPath", reader_path_for(scenario),
+            "-testToken", TEST_TOKEN,
+            "-serverURL", self.device_server_url,
+        ]
+        run_cmd(cmd)
+        app.pid = pid_from_launch_json(launch_json)
+        return duration
+
+    def launch_and_wait(self, app: DeviceApp, pipeline: str, scenario: str, run_index: int) -> None:
+        before = artifact_files(self.out_dir)
+        duration = self.launch(app, pipeline, scenario, run_index)
+        deadline = time.monotonic() + duration + 8
+        while time.monotonic() < deadline:
+            new = artifact_files(self.out_dir) - before
+            if new:
+                log(f"== artifact received: {sorted(p.name for p in new)[-1]}")
+                self.terminate(app)
+                return
+            time.sleep(0.5)
+        self.terminate(app)
+        raise RuntimeError(f"no artifact arrived for {app.client}-{pipeline}/{scenario}/run{run_index}; aborting instead of producing a silent partial matrix")
+
+    def run_cell(self, client: str, pipeline: str, scenario: str, run_index: int) -> None:
+        app = self.apps[client]
+        log(f"\n== matrix {client}-{pipeline} / {scenario} / run {run_index} / {self.cache_state}")
+        self.install_fresh(app)
+        if self.cache_state == "warm":
+            self.launch_and_wait(app, pipeline, scenario, -1)
+        self.launch_and_wait(app, pipeline, scenario, run_index)
+
+    def run_matrix(self) -> None:
+        scenarios = scenarios_for(self.cache_state)
+        for run_index in range(1, self.runs + 1):
+            for scenario_index, scenario in enumerate(scenarios):
+                offset = (run_index - 1 + scenario_index) % len(ARMS)
+                ordered = ARMS[offset:] + ARMS[:offset]
+                for client, pipeline in ordered:
+                    self.run_cell(client, pipeline, scenario, run_index)
+                    cooldown = int(os.environ.get("COOLDOWN_SEC", "3"))
+                    if cooldown:
+                        log(f"== cooldown {cooldown}s")
+                        time.sleep(cooldown)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("server_url")
+    parser.add_argument("udid")
+    parser.add_argument("out_dir", type=Path)
+    parser.add_argument("runs", type=int, nargs="?", default=1)
+    parser.add_argument("cache_state", choices=["cold", "warm", "hot"], nargs="?", default="warm")
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("runs must be >= 1")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    runner = MatrixRunner(args)
+    try:
+        runner.prepare_endpoints()
+        runner.build_swift()
+        runner.build_unity()
+        runner.run_matrix()
+        for app in runner.apps.values():
+            runner.terminate(app)
+        run_cmd(["python3", "poc/perf-harness/summarize.py", str(runner.out_dir)])
+        log(f"✅ perf matrix complete: {runner.out_dir / 'summary.md'}")
+        return 0
+    finally:
+        runner.cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

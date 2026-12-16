@@ -382,9 +382,11 @@ SwiftUI側の decode costは frame impactとして解釈する。
 ## Measurement scenarios
 
 同じ serverを両 clientが使う。server-side rendition cacheは両 client共通で warm に
-してから測る。client-side cache は cold/warm/hot を別 runに分ける。run順は armごとに
-交互にし、熱 throttling の偏りを減らす。各 scenario は最低 5 runs。連続 runの間に
-冷却時間を入れる。
+してから測る。client-side cache は cold/warm/hot を別 runに分ける。run順は 4 armsを
+同一 run/scenario内で交互にし、熱 throttling の偏りを減らす。authoritative runnerは
+SwiftUI/Unityをまたいで arm順を deterministic rotationさせる。client別 shell runnerは
+単側 debug用であって、採用判断の本測定には使わない。各 scenario は最低 5 runs。
+連続 runの間に冷却時間を入れる。
 
 1. **reader-open cold**: app launch → fixed chapter open。engine-ready / tree-loaded /
    first-image-bound / first-page-visible を分け、launch-to-visible だけで判断しない。

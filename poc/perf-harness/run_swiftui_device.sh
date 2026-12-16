@@ -19,7 +19,7 @@ OUT_DIR="$3"
 RUNS="${4:-1}"
 CACHE_STATE="${5:-warm}"
 case "$CACHE_STATE" in cold|warm|hot) ;; *) echo "cache state must be cold, warm, or hot" >&2; exit 2 ;; esac
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$OUT_DIR/devicectl"
 
 # The fixture server is normally published only on the Mac's loopback by the
 # dev container. A physical iPhone cannot use that address, and ts.net names do
@@ -168,7 +168,7 @@ launch_run() {
   local duration
   duration="$(duration_for "$scenario")"
   echo "== launch swiftui-$pipeline scenario=$scenario run=$run measured=$measured"
-  LAST_LAUNCH_JSON="$OUT_DIR/launch-$pipeline-$scenario-$run.json"
+  LAST_LAUNCH_JSON="$OUT_DIR/devicectl/launch-$pipeline-$scenario-$run.json"
   xcrun devicectl device process launch \
     --device "$UDID" \
     --terminate-existing \
