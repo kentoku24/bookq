@@ -309,6 +309,14 @@ idle -> dragging -> settling -> idle
 - browse-scroll では tileが viewport/overdraw windowに入った時点を `tile-needed`
   として記録し、同じ tile index の次の `page-visible` までを tile visible latencyとする。
 
+### fixed device posture
+
+この第一弾 matrixでは orientation を portrait に固定する。portraitでは single-page mode、
+landscapeでは spread modeになり、browse cell aspect/column数も変わるため、端末の置き方を
+未制御のまま測ると renderer差ではなく posture差を計測する。perf build両側を portrait-only
+にする。landscape spreadの production parity自体は実装対象だが、 performance matrixへの
+追加は別 dimension として後続で行う。
+
 ### cache states
 
 - `cold`: fresh app process + cleared app container。server rendition cacheは両 arm共通で
@@ -367,7 +375,8 @@ SwiftUI側の decode costは frame impactとして解釈する。
 依存は PEP 723 header で `pillow==13.0.0` / `numpy==2.4.6` に pin する。
 
 - `reader_stress/series/ch-01..ch-12`: sibling concatenation が効く raw depth 2。
-  各 8 ページ、計 96 ページ。JPEG 2000x3000、line pattern + deterministic noise +
+  各 9 ページ、計 108 ページ。memory-soak の 100 forward turnsを末端 clampなしで
+  実行できることが必須。JPEG 2000x3000、line pattern + deterministic noise +
   large page number。原作は reader width 1600 より大きくし、fast/full tier の
   ピクセルコスト差が実在しない fixture にならないようにする。
 - `format_work`: jpg/png/webp/gif mixed pages。normalized `/view?w=` boundaryを検査する。

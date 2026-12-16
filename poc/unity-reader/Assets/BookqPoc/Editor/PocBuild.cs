@@ -82,6 +82,23 @@ public sealed class PocIosPostprocess : IPostprocessBuildWithReport {
         var plist = new PlistDocument();
         plist.ReadFromFile(plistPath);
         plist.root.SetBoolean("CADisableMinimumFrameDurationOnPhone", true);
+        // Orientation changes the reader from single pages to two-page spreads
+        // and changes browse cell aspect/column geometry. Lock the throwaway
+        // measurement player to portrait so this first comparison is not at
+        // the mercy of how the physical phone happened to be held.
+        foreach (var key in new[] {
+            "UISupportedInterfaceOrientations",
+            "UISupportedInterfaceOrientations~iphone",
+            "UISupportedInterfaceOrientations~ipad",
+        }) {
+            if (plist.root.values.ContainsKey(key)) plist.root.values.Remove(key);
+        }
+        var orientations = plist.root.CreateArray("UISupportedInterfaceOrientations");
+        orientations.AddString("UIInterfaceOrientationPortrait");
+        var iphoneOrientations = plist.root.CreateArray("UISupportedInterfaceOrientations~iphone");
+        iphoneOrientations.AddString("UIInterfaceOrientationPortrait");
+        var ipadOrientations = plist.root.CreateArray("UISupportedInterfaceOrientations~ipad");
+        ipadOrientations.AddString("UIInterfaceOrientationPortrait");
         // The physical-device perf fixture is exposed over a temporary LAN
         // loopback forwarder. iOS 17+ requires this explicit local-networking
         // relaxation for direct RFC1918 IP HTTP endpoints; it does not weaken

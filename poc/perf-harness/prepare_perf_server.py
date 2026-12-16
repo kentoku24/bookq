@@ -91,7 +91,7 @@ def main() -> int:
 
     urls: list[tuple[str, str]] = []
     for ch in range(1, 13):
-        for page in range(1, 9):
+        for page in range(1, 10):
             rel = f"reader_stress/series/ch-{ch:02d}/p{page:03d}.jpg"
             urls.append((f"/view/{encoded(rel)}?w=1600", "reader"))
     for idx, ext in enumerate(["jpg", "png", "webp", "gif", "jpg", "png", "webp", "gif"], start=1):

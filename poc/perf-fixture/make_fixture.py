@@ -10,7 +10,7 @@
 
 The tree is synthetic and safe to publish in logs:
 
-- reader_stress/series/ch-01..ch-12: 12 sibling chapters x 8 large pages.
+- reader_stress/series/ch-01..ch-12: 12 sibling chapters x 9 large pages.
   `reader_stress/series/ch-NN` is intentionally depth 2 so the existing
   sibling-concatenation rule is active.
 - format_work: mixed jpg/png/webp/gif pages so the normalized `/view?w=`
@@ -175,7 +175,7 @@ def write_manifest(root: Path) -> None:
 def build(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
 
-    reader_pages = 8
+    reader_pages = 9
     for ch in range(1, 13):
         for page in range(1, reader_pages + 1):
             seed = 10_000 + ch * 100 + page

@@ -90,6 +90,12 @@ OVERRIDES=(PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" PRODUCT_NAME=BookqDev)
 # Bookq/Info.plist unchanged.
 if [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
   OVERRIDES+=(INFOPLIST_FILE=Bookq/Info-Perf.plist)
+  # Reader spread mode and tile aspect depend on orientation. The perf matrix
+  # fixes the device to portrait single-page mode so renderer comparisons do
+  # not depend on how the phone happened to be held. Landscape/spread remains
+  # a production UX concern outside this first measurement slice.
+  OVERRIDES+=(INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone=UIInterfaceOrientationPortrait)
+  OVERRIDES+=(INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad=UIInterfaceOrientationPortrait)
 fi
 if [ -n "$PRD" ]; then
   BUNDLE_ID=dev.bookq.reader
