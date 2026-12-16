@@ -1013,14 +1013,18 @@ export interface operations {
                         /**
                          * @description `images` と同じ長さ・同じ順のページ寸法（optional）。
                          *     画像ヘッダだけから読む（JPEG SOF / PNG IHDR / GIF / BMP /
-                         *     WebP VP8・VP8L・VP8X / AVIF ispe）。値は表示上の寸法で、
-                         *     JPEG の EXIF orientation 5〜8 と AVIF の irot 90°/270° は
-                         *     w と h を入れ替えて返す（`<img>.naturalWidth` /
-                         *     `UIImage.size` と一致）。
+                         *     WebP VP8・VP8L・VP8X / AVIF ispe）。値は
+                         *     `GET /view/{path}` が返す画像の寸法と一致する。EXIF
+                         *     orientation 5〜8 のページは w と h を入れ替えて返す。
+                         *     orientation を読む場所も `/view` と同じで、JPEG は SOS
+                         *     より前の最後の `Exif` APP1、PNG は最初の IDAT より前の
+                         *     `eXIf`、WebP は VP8X 形式の `EXIF` チャンク。
                          *
                          *     要素が `null` のページは寸法が分からない（SVG、ヘッダが
-                         *     読めない、まだ測っていない）。そのページは従来どおり
-                         *     画像ヘッダから学習する。
+                         *     読めない、まだ測っていない、AVIF で irot が 90°/270°）。
+                         *     AVIF の irot は `/view` では適用されないがブラウザは
+                         *     適用するため、寸法をひとつに決められない。`null` の
+                         *     ページは従来どおり画像から学習する。
                          *
                          *     キー自体が無いのは次のとき: 書庫・書庫内プレフィックス・
                          *     PDF（エントリのヘッダは展開の先にあり、PDF のページ寸法は

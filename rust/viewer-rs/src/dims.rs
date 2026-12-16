@@ -6,19 +6,30 @@
 //! The server reads just enough of each file to find its pixel size and
 //! never decodes pixels:
 //!
-//! | format | where the size lives |
-//! |---|---|
-//! | JPEG | SOF*n* frame header, after skipping segments; EXIF orientation from the first `Exif` APP1 |
-//! | PNG  | IHDR (always the first chunk) |
-//! | GIF  | logical screen descriptor |
-//! | BMP  | DIB header (core and info variants, top-down rows) |
-//! | WebP | `VP8 ` / `VP8L` / `VP8X` first chunk |
-//! | AVIF | `meta` → `iprp` → `ispe` of the primary item (`pitm` + `ipma`), `irot` |
+//! | format | where the size lives | orientation |
+//! |---|---|---|
+//! | JPEG | SOF*n* frame header | the *last* `Exif` APP1 before SOS |
+//! | PNG  | IHDR (always the first chunk) | an `eXIf` chunk before the first IDAT |
+//! | GIF  | logical screen descriptor | — |
+//! | BMP  | DIB header (core and info variants, top-down rows) | — |
+//! | WebP | `VP8 ` / `VP8L` / `VP8X` first chunk | the first `EXIF` chunk of a `VP8X` file |
+//! | AVIF | `meta` → `iprp` → `ispe` of the primary item (`pitm` + `ipma`) | see below |
 //!
-//! Sizes are the *displayed* size: EXIF orientation 5–8 and AVIF `irot`
-//! 90°/270° swap w and h, matching what `<img>.naturalWidth` and
-//! `UIImage.size` report. SVG has no pixel size and is always `null`, as is
-//! any file whose header does not parse.
+//! A size is the size of the picture `/view` serves: `thumbs::load_oriented`
+//! decodes with the `image` crate and applies `ImageDecoder::orientation()`,
+//! which reads EXIF from exactly the places in the table above (zune-jpeg,
+//! the png crate's pre-IDAT chunks, image-webp's chunk map). Orientation
+//! 5–8 swaps w and h; the EXIF payload must start with the TIFF header, as
+//! `Orientation::from_exif_chunk` requires. The `dims_match_view_decoder`
+//! test pins this against `load_oriented` itself. Native readers decode
+//! `/view`, so this is the size they will see.
+//!
+//! AVIF with a quarter-turn `irot` is `null`: `/view` ignores `irot` (the
+//! `image` crate's AVIF decoder reports no orientation) while browsers
+//! rotate the raw file, so there is no single displayed size to promise.
+//! SVG has no pixel size and is always `null`, as is any file whose header
+//! does not parse or whose orientation could not be found within the walk
+//! bounds below.
 //!
 //! Cost bound (the listing must not get slower on a cold folder): a folder
 //! measured before is one map lookup, keyed on the directory mtime like the
@@ -70,11 +81,17 @@ pub type Sizes = Vec<Option<Dims>>;
 
 /// Bytes sniffed up front: enough for the PNG, GIF, BMP and WebP sizes.
 const HEAD_LEN: usize = 32;
-/// Segments walked before giving up on a JPEG without a frame header.
+/// JPEG segments walked looking for the frame header and the end of the
+/// header section (SOS).
 const MAX_JPEG_SEGMENTS: usize = 256;
-/// IFD0 (and its orientation tag) sits at the start of the EXIF payload;
-/// the rest of the APP1 (embedded thumbnail) is skipped, not read.
-const EXIF_READ_CAP: usize = 4096;
+/// PNG chunks walked looking for `eXIf` before the first IDAT.
+const MAX_PNG_CHUNKS: usize = 64;
+/// WebP chunks walked looking for `EXIF` (it usually follows the image
+/// data; animated files carry one `ANMF` chunk per frame before it).
+const MAX_WEBP_CHUNKS: usize = 1024;
+/// Largest PNG `eXIf` / WebP `EXIF` payload read; a bigger one leaves the
+/// orientation, and so the size, unknown. (A JPEG APP1 is ≤ 64 KiB.)
+const EXIF_READ_CAP: u64 = 1 << 20;
 /// Top-level ISOBMFF boxes walked looking for `meta`.
 const MAX_TOP_BOXES: usize = 32;
 /// Largest `meta` box read into memory (real ones are a few hundred bytes).
@@ -94,13 +111,13 @@ pub fn dims_from<R: Read + Seek>(r: &mut BufReader<R>) -> Option<Dims> {
     if head.starts_with(&[0xFF, 0xD8]) {
         jpeg(r)
     } else if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(head)
+        png(r, head)
     } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
         Dims::new(le16(head, 6)?.into(), le16(head, 8)?.into())
     } else if head.starts_with(b"BM") {
         bmp(head)
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(&b"WEBP"[..]) {
-        webp(head)
+        webp(r, head)
     } else if head.get(4..8) == Some(&b"ftyp"[..]) {
         isobmff(r)
     } else {
@@ -108,11 +125,46 @@ pub fn dims_from<R: Read + Seek>(r: &mut BufReader<R>) -> Option<Dims> {
     }
 }
 
-fn png(head: &[u8]) -> Option<Dims> {
+/// `d` as displayed under EXIF `orientation` (5–8 are quarter turns).
+fn oriented(d: Dims, orientation: Option<u16>) -> Option<Dims> {
+    Some(if orientation.is_some_and(|o| (5..=8).contains(&o)) {
+        d.swapped()
+    } else {
+        d
+    })
+}
+
+fn png<R: Read + Seek>(r: &mut BufReader<R>, head: &[u8]) -> Option<Dims> {
     if head.get(12..16)? != b"IHDR" {
         return None;
     }
-    Dims::new(be32(head, 16)?, be32(head, 20)?)
+    let d = Dims::new(be32(head, 16)?, be32(head, 20)?)?;
+    // The png crate reads the chunks up to the first IDAT before decoding;
+    // an eXIf among them is the orientation `/view` applies.
+    let after_ihdr = 8 + 8 + u64::from(be32(head, 8)?) + 4;
+    r.seek(SeekFrom::Start(after_ihdr)).ok()?;
+    for _ in 0..MAX_PNG_CHUNKS {
+        let mut hdr = [0u8; 8];
+        r.read_exact(&mut hdr).ok()?;
+        let len = be32(&hdr, 0)?;
+        match &hdr[4..8] {
+            b"IDAT" => return Some(d),
+            b"eXIf" => return oriented(d, read_exif(r, len.into())?),
+            _ => r.seek_relative(i64::from(len) + 4).ok()?, // data + CRC
+        }
+    }
+    None
+}
+
+/// Orientation of an `len`-byte EXIF payload at the reader's position
+/// (`Some(None)` = readable but no usable orientation tag).
+fn read_exif<R: Read>(r: &mut R, len: u64) -> Option<Option<u16>> {
+    if len > EXIF_READ_CAP {
+        return None;
+    }
+    let mut exif = vec![0u8; usize::try_from(len).ok()?];
+    r.read_exact(&mut exif).ok()?;
+    Some(exif_orientation(&exif))
 }
 
 fn bmp(head: &[u8]) -> Option<Dims> {
@@ -128,7 +180,7 @@ fn bmp(head: &[u8]) -> Option<Dims> {
     }
 }
 
-fn webp(head: &[u8]) -> Option<Dims> {
+fn webp<R: Read + Seek>(r: &mut BufReader<R>, head: &[u8]) -> Option<Dims> {
     match head.get(12..16)? {
         // Lossy: 3-byte frame tag, start code, then 14-bit sides (the top
         // two bits are an upscale hint, not part of the size).
@@ -149,58 +201,93 @@ fn webp(head: &[u8]) -> Option<Dims> {
             let bits = le32(head, 21)?;
             Dims::new((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
         }
-        // Extended: flags + reserved, then 24-bit (w-1, h-1) canvas.
-        b"VP8X" => Dims::new(le24(head, 24)? + 1, le24(head, 27)? + 1),
+        // Extended: flags + reserved, then 24-bit (w-1, h-1) canvas. Only
+        // this form carries metadata chunks, so only it can be rotated.
+        b"VP8X" => {
+            let d = Dims::new(le24(head, 24)? + 1, le24(head, 27)? + 1)?;
+            oriented(d, webp_exif_orientation(r)?)
+        }
         _ => None,
     }
 }
 
+/// image-webp's extended-format chunk map keeps the *first* `EXIF` chunk
+/// anywhere in the file (it usually follows the image data). `Some(None)`
+/// = the walk reached the end without one.
+fn webp_exif_orientation<R: Read + Seek>(r: &mut BufReader<R>) -> Option<Option<u16>> {
+    r.seek(SeekFrom::Start(12)).ok()?;
+    for _ in 0..MAX_WEBP_CHUNKS {
+        let mut hdr = [0u8; 8];
+        if read_full(r, &mut hdr)? < hdr.len() {
+            return Some(None); // end of file: no EXIF chunk
+        }
+        let size = u64::from(le32(&hdr, 4)?);
+        if &hdr[..4] == b"EXIF" {
+            return read_exif(r, size);
+        }
+        // Chunk payloads are padded to an even length.
+        r.seek_relative(i64::try_from(size + (size & 1)).ok()?)
+            .ok()?;
+    }
+    None
+}
+
 fn jpeg<R: Read + Seek>(r: &mut BufReader<R>) -> Option<Dims> {
     r.seek(SeekFrom::Start(2)).ok()?;
-    let mut swap = false;
-    let mut seen_exif = false;
+    let mut frame = None;
+    // zune-jpeg reads every marker up to SOS and keeps the *last* `Exif`
+    // APP1, so one after the frame header counts, and a later one without
+    // an orientation tag cancels an earlier rotation.
+    let mut orientation = None;
     for _ in 0..MAX_JPEG_SEGMENTS {
-        if read_u8(r)? != 0xFF {
-            return None;
-        }
-        let mut marker = read_u8(r)?;
-        while marker == 0xFF {
-            marker = read_u8(r)?; // fill bytes
-        }
+        let Some(marker) = next_marker(r) else {
+            return oriented(frame?, orientation); // truncated / garbage
+        };
         match marker {
             0x01 | 0xD0..=0xD8 => continue, // TEM, RSTn, SOI: no length
-            0xD9 | 0xDA => return None,     // EOI / SOS before any frame header
+            0xD9 | 0xDA => return oriented(frame?, orientation), // EOI / SOS
             _ => {}
         }
         let mut len = [0u8; 2];
         r.read_exact(&mut len).ok()?;
         let body = usize::from(u16::from_be_bytes(len).checked_sub(2)?);
         // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC).
-        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+        let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_sof && frame.is_none() {
             let mut sof = [0u8; 5]; // precision, height, width
             r.read_exact(&mut sof).ok()?;
-            let d = Dims::new(be16(&sof, 3)?.into(), be16(&sof, 1)?.into())?;
-            return Some(if swap { d.swapped() } else { d });
-        }
-        let mut skip = body;
-        if marker == 0xE1 && !seen_exif {
-            let take = body.min(EXIF_READ_CAP);
-            let mut app1 = vec![0u8; take];
+            frame = Some(Dims::new(be16(&sof, 3)?.into(), be16(&sof, 1)?.into())?);
+            r.seek_relative(i64::try_from(body.checked_sub(sof.len())?).ok()?)
+                .ok()?;
+        } else if marker == 0xE1 && body > 6 {
+            let mut app1 = vec![0u8; body];
             r.read_exact(&mut app1).ok()?;
-            skip -= take;
-            if app1.starts_with(b"Exif\0\0") {
-                seen_exif = true;
-                swap = exif_orientation(&app1).is_some_and(|o| (5..=8).contains(&o));
+            if let Some(tiff) = app1.strip_prefix(b"Exif\0\0") {
+                orientation = exif_orientation(tiff);
             }
+        } else {
+            r.seek_relative(i64::try_from(body).ok()?).ok()?;
         }
-        r.seek_relative(i64::try_from(skip).ok()?).ok()?;
     }
-    None
+    None // header section never ended within the bound: orientation unknown
 }
 
-/// Orientation tag (0x0112) of IFD0, or `None` when absent/unreadable.
-fn exif_orientation(app1: &[u8]) -> Option<u16> {
-    let tiff = app1.strip_prefix(b"Exif\0\0")?;
+/// Next marker code: `0xFF`, any fill `0xFF`s, then the code byte.
+fn next_marker<R: Read>(r: &mut R) -> Option<u8> {
+    if read_u8(r)? != 0xFF {
+        return None;
+    }
+    let mut marker = read_u8(r)?;
+    while marker == 0xFF {
+        marker = read_u8(r)?;
+    }
+    Some(marker)
+}
+
+/// Orientation tag (0x0112) of IFD0 in a raw EXIF payload that starts with
+/// the TIFF header, or `None` when absent/unreadable. Same acceptance as
+/// the `image` crate's `Orientation::from_exif_chunk`: type SHORT, count 1.
+fn exif_orientation(tiff: &[u8]) -> Option<u16> {
     let little = match tiff.get(0..4)? {
         b"II*\0" => true,
         b"MM\0*" => false,
@@ -225,7 +312,7 @@ fn exif_orientation(app1: &[u8]) -> Option<u16> {
     (0..count).find_map(|i| {
         let entry = ifd + 2 + i * 12;
         // SHORT (type 3), count 1: the value is left-justified in the field.
-        if u16_at(entry)? == 0x0112 && u16_at(entry + 2)? == 3 {
+        if u16_at(entry)? == 0x0112 && u16_at(entry + 2)? == 3 && u32_at(entry + 4)? == 1 {
             u16_at(entry + 8)
         } else {
             None
@@ -298,15 +385,13 @@ fn meta_dims(meta: &[u8]) -> Option<Dims> {
     // ispe is a FullBox: version/flags, then width and height.
     let ispe = find_prop(&props, primary_props, b"ispe")?;
     let d = Dims::new(be32(ispe, 4)?, be32(ispe, 8)?)?;
-    // irot: low two bits = anticlockwise quarter turns.
+    // irot: low two bits = anticlockwise quarter turns. `/view` decodes
+    // AVIF without applying it but browsers rotate the raw file, so a
+    // quarter turn has no single displayed size: report none.
     let quarter_turns = find_prop(&props, primary_props, b"irot")
         .and_then(|b| b.first())
         .map_or(0, |a| a & 3);
-    Some(if quarter_turns % 2 == 1 {
-        d.swapped()
-    } else {
-        d
-    })
+    (quarter_turns % 2 == 0).then_some(d)
 }
 
 /// Body of the first `want` property associated with the primary item
@@ -914,10 +999,12 @@ mod tests {
     }
 
     #[test]
-    fn avif_irot_quarter_turn_swaps() {
+    fn avif_quarter_turn_irot_has_no_size() {
+        // `/view` ignores irot, browsers apply it: no single size to promise.
         let ipco = [ispe(10, 10), ispe(300, 400), bx(b"irot", &[1])];
         let file = avif(&[], Some(1), &ipco, Some(ipma_primary_is_second_ispe()));
-        assert_eq!(dims(&file), d(400, 300));
+        assert_eq!(dims(&file), None);
+        // A half turn keeps the size either way.
         let half_turn = [ispe(10, 10), ispe(300, 400), bx(b"irot", &[2])];
         let file = avif(
             &[],
@@ -926,6 +1013,156 @@ mod tests {
             Some(ipma_primary_is_second_ispe()),
         );
         assert_eq!(dims(&file), d(300, 400));
+    }
+
+    // ── the contract: sizes == what `/view` renders ──
+
+    /// Real encoder output carrying `tiff` as its EXIF payload.
+    fn encode_with_exif(format: image::ImageFormat, tiff: &[u8], w: u32, h: u32) -> Vec<u8> {
+        use image::codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder};
+        use image::{ExtendedColorType::Rgb8, ImageEncoder};
+        let raw = vec![128u8; (w * h * 3) as usize];
+        let mut out = Vec::new();
+        match format {
+            image::ImageFormat::Png => {
+                let mut e = PngEncoder::new(&mut out);
+                e.set_exif_metadata(tiff.to_vec()).unwrap();
+                e.write_image(&raw, w, h, Rgb8).unwrap();
+            }
+            image::ImageFormat::Jpeg => {
+                let mut e = JpegEncoder::new_with_quality(&mut out, 90);
+                e.set_exif_metadata(tiff.to_vec()).unwrap();
+                e.write_image(&raw, w, h, Rgb8).unwrap();
+            }
+            image::ImageFormat::WebP => {
+                let mut e = WebPEncoder::new_lossless(&mut out);
+                e.set_exif_metadata(tiff.to_vec()).unwrap();
+                e.write_image(&raw, w, h, Rgb8).unwrap();
+            }
+            other => panic!("no EXIF encoder for {other:?}"),
+        }
+        out
+    }
+
+    /// Size of the picture `/view` renders for `bytes`.
+    fn view_dims(bytes: &[u8]) -> Option<Dims> {
+        let im = crate::thumbs::load_oriented(bytes)?;
+        Some(Dims {
+            w: im.width(),
+            h: im.height(),
+        })
+    }
+
+    /// `jpg` with `seg` spliced in before its first `before` marker.
+    fn splice_jpeg(jpg: &[u8], before: u8, seg: &[u8]) -> Vec<u8> {
+        let mut at = 2;
+        while jpg[at + 1] != before {
+            at += 2 + usize::from(u16::from_be_bytes([jpg[at + 2], jpg[at + 3]]));
+        }
+        [&jpg[..at], seg, &jpg[at..]].concat()
+    }
+
+    /// `png` with an `eXIf` chunk spliced in right after its first IDAT.
+    fn exif_after_idat(png: &[u8], tiff: &[u8]) -> Vec<u8> {
+        let mut at = 8;
+        loop {
+            let len = be32(png, at).unwrap() as usize;
+            let ty = &png[at + 4..at + 8];
+            at += 12 + len;
+            if ty == b"IDAT" {
+                break;
+            }
+        }
+        let mut chunk = u32::try_from(tiff.len()).unwrap().to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"eXIf");
+        chunk.extend_from_slice(tiff);
+        let crc = crc32fast::hash(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        [&png[..at], &chunk[..], &png[at..]].concat()
+    }
+
+    #[test]
+    fn dims_match_view_decoder_for_every_exif_orientation() {
+        use image::ImageFormat::*;
+        for format in [Png, Jpeg, WebP] {
+            for orientation in 1..=8 {
+                for little in [true, false] {
+                    let tiff = &exif(orientation, little)[6..]; // drop "Exif\0\0"
+                    let file = encode_with_exif(format, tiff, 30, 50);
+                    let view = view_dims(&file);
+                    let want = if orientation >= 5 {
+                        d(50, 30)
+                    } else {
+                        d(30, 50)
+                    };
+                    // The decoder really rotates (the fixture exercises EXIF)…
+                    assert_eq!(view, want, "{format:?} o={orientation} little={little}");
+                    // …and sizes say exactly what it renders.
+                    assert_eq!(
+                        dims(&file),
+                        view,
+                        "{format:?} o={orientation} little={little}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dims_match_view_decoder_on_exif_placement_edge_cases() {
+        use image::ImageFormat::*;
+        let rot = &exif(6, true)[6..];
+        let upright = &exif(1, true)[6..];
+        let plain = encode(Jpeg, 30, 50);
+        let cases: [(&str, Vec<u8>, Option<Dims>); 6] = [
+            // zune-jpeg reads APP1s up to SOS: one after the frame header counts.
+            (
+                "jpeg exif after SOF",
+                splice_jpeg(&plain, 0xDA, &segment(0xE1, &exif(6, true))),
+                d(50, 30),
+            ),
+            // …and the last Exif APP1 wins.
+            (
+                "jpeg later upright exif",
+                splice_jpeg(
+                    &encode_with_exif(Jpeg, rot, 30, 50),
+                    0xDA,
+                    &segment(0xE1, &exif(1, true)),
+                ),
+                d(30, 50),
+            ),
+            (
+                "jpeg later rotated exif",
+                splice_jpeg(
+                    &encode_with_exif(Jpeg, upright, 30, 50),
+                    0xDA,
+                    &segment(0xE1, &exif(6, false)),
+                ),
+                d(50, 30),
+            ),
+            // The png crate collects metadata before the first IDAT only.
+            (
+                "png eXIf after IDAT",
+                exif_after_idat(&encode(Png, 30, 50), rot),
+                d(30, 50),
+            ),
+            // A payload that keeps the JPEG-style "Exif\0\0" prefix is not
+            // a TIFF header to the image crate: no rotation.
+            (
+                "webp prefixed EXIF",
+                encode_with_exif(WebP, &exif(6, true), 30, 50),
+                d(30, 50),
+            ),
+            (
+                "png prefixed eXIf",
+                encode_with_exif(Png, &exif(6, true), 30, 50),
+                d(30, 50),
+            ),
+        ];
+        for (name, file, want) in cases {
+            assert_eq!(view_dims(&file), want, "{name}: /view");
+            assert_eq!(dims(&file), want, "{name}: sizes");
+        }
     }
 
     #[test]

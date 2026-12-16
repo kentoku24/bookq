@@ -1773,7 +1773,7 @@
                       "type": "array"
                     },
                     "sizes": {
-                      "description": "`images` と同じ長さ・同じ順のページ寸法（optional）。\n画像ヘッダだけから読む（JPEG SOF / PNG IHDR / GIF / BMP /\nWebP VP8・VP8L・VP8X / AVIF ispe）。値は表示上の寸法で、\nJPEG の EXIF orientation 5〜8 と AVIF の irot 90°/270° は\nw と h を入れ替えて返す（`<img>.naturalWidth` /\n`UIImage.size` と一致）。\n\n要素が `null` のページは寸法が分からない（SVG、ヘッダが\n読めない、まだ測っていない）。そのページは従来どおり\n画像ヘッダから学習する。\n\nキー自体が無いのは次のとき: 書庫・書庫内プレフィックス・\nPDF（エントリのヘッダは展開の先にあり、PDF のページ寸法は\n描画時に決まる）、空フォルダ、全ページが `null` のとき。\n\nサーバはフォルダ単位で寸法をキャッシュする（フォルダの\nmtime がキー）。初めて開くフォルダでは一覧の応答を\n遅らせないよう待ち時間に上限があり、間に合わなかった\nページは `null` で返る。測定は裏で続くので、同じフォルダを\n次に一覧したときは揃っている。\n",
+                      "description": "`images` と同じ長さ・同じ順のページ寸法（optional）。\n画像ヘッダだけから読む（JPEG SOF / PNG IHDR / GIF / BMP /\nWebP VP8・VP8L・VP8X / AVIF ispe）。値は\n`GET /view/{path}` が返す画像の寸法と一致する。EXIF\norientation 5〜8 のページは w と h を入れ替えて返す。\norientation を読む場所も `/view` と同じで、JPEG は SOS\nより前の最後の `Exif` APP1、PNG は最初の IDAT より前の\n`eXIf`、WebP は VP8X 形式の `EXIF` チャンク。\n\n要素が `null` のページは寸法が分からない（SVG、ヘッダが\n読めない、まだ測っていない、AVIF で irot が 90°/270°）。\nAVIF の irot は `/view` では適用されないがブラウザは\n適用するため、寸法をひとつに決められない。`null` の\nページは従来どおり画像から学習する。\n\nキー自体が無いのは次のとき: 書庫・書庫内プレフィックス・\nPDF（エントリのヘッダは展開の先にあり、PDF のページ寸法は\n描画時に決まる）、空フォルダ、全ページが `null` のとき。\n\nサーバはフォルダ単位で寸法をキャッシュする（フォルダの\nmtime がキー）。初めて開くフォルダでは一覧の応答を\n遅らせないよう待ち時間に上限があり、間に合わなかった\nページは `null` で返る。測定は裏で続くので、同じフォルダを\n次に一覧したときは揃っている。\n",
                       "items": {
                         "oneOf": [
                           {
