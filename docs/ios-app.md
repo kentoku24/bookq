@@ -163,6 +163,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   章ローカル番号、現在ページを枠で強調、タップでアニメーションなしに着地。
 - 拡大中はページャーのアクセシビリティ値に「拡大中」が入る（スワイプがパンになる
   ことを VoiceOver に伝える。UI テストはこれでピンチの拡大を確かめる）。
+- `Info.plist` の `CADisableMinimumFrameDurationOnPhone` で、iPhone でも
+  `CADisplayLink` を 120Hz で回す。
 
 ### 画像と先読み
 
