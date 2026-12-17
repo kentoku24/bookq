@@ -93,6 +93,29 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 2)
     }
 
+    /// `leafPaths(under:)` is memoized per tree (review
+    /// DC_kwDOU81-HM4BOHJA): a new tree must never serve the old answer.
+    func testLeafPathsFollowTreeChanges() async {
+        func volume(_ name: String) -> [String: Any] {
+            ["name": name, "type": "folder", "children": [["name": "p.png", "type": "image"]]]
+        }
+        // Responses are built here, outside the handler, which runs off the
+        // main actor.
+        let first = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [
+            ["name": "S", "type": "folder", "children": [volume("v1")]]]])
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "S", "type": "folder", "children": [volume("v1"), volume("v2")]]]])
+        StubURLProtocol.handler = { req in
+            req.url?.query?.contains("since=") == true ? second : first
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+        XCTAssertEqual(s.leafPaths(under: "S"), ["S/v1"])
+        XCTAssertEqual(s.leafPaths(under: "S"), ["S/v1"], "cached answer is the same")
+        await s.load()
+        XCTAssertEqual(s.leafPaths(under: "S"), ["S/v1", "S/v2"])
+    }
+
     /// Fetch failure keeps the snapshot tree and surfaces error —
     /// offline launch degrades to browsing, not a dead screen.
     func testFailedLoadKeepsSnapshot() async {

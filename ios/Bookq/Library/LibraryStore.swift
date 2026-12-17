@@ -19,7 +19,10 @@ struct FolderMatch: Identifiable, Equatable {
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var tree: [TreeNode] = [] {
-        didSet { parentIndexCache = nil }
+        didSet {
+            parentIndexCache = nil
+            leafPathsCache = [:]
+        }
     }
     @Published private(set) var generation: Int = 0
     @Published private(set) var loading = false
@@ -343,8 +346,24 @@ final class LibraryStore: ObservableObject {
         return tiles
     }
 
-    /// All leaf folders (for future resume/offline enumeration).
+    /// Online `leafPaths(under:)` per path, dropped whenever `tree` changes.
+    /// Every browse tile asks on each render (progress bar, download
+    /// state), so an uncached walk ran visible tiles × subtree on the main
+    /// actor at every progress or visibility update (review
+    /// DC_kwDOU81-HM4BOHJA). Offline the tree is synthesized from the
+    /// download records on every call, so it is not cached.
+    private var leafPathsCache: [String: [String]] = [:]
+
+    /// All leaf folders under `path` (the path itself when it holds images).
     func leafPaths(under path: String = "") -> [String] {
+        if offlineMode { return walkLeafPaths(under: path) }
+        if let hit = leafPathsCache[path] { return hit }
+        let out = walkLeafPaths(under: path)
+        leafPathsCache[path] = out
+        return out
+    }
+
+    private func walkLeafPaths(under path: String) -> [String] {
         var out: [String] = []
         func walk(_ nodes: [TreeNode], _ parent: String) {
             for n in nodes where n.isFolder {
