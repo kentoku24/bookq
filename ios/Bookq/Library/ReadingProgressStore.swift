@@ -1,3 +1,4 @@
+import BookqCore
 import Combine
 import Foundation
 
@@ -18,6 +19,18 @@ final class ReadingProgressStore: ObservableObject {
         var total: Int
         var ts: Int            // ms
         var title: String?     // UI-only label (not on the wire)
+        /// Last page of the spread on screen when saved (not on the wire).
+        /// Spread mode saves a spread's first page, so without this the
+        /// final two-page spread would read as one page short of the end.
+        var lastVisible: Int?
+
+        var isFinished: Bool {
+            ReadingProgressMath.isFinished(page: page, total: total, lastVisible: lastVisible)
+        }
+
+        var fraction: Double {
+            ReadingProgressMath.fraction(page: page, total: total, lastVisible: lastVisible)
+        }
     }
 
     @Published private(set) var entries: [String: Entry] = [:]
@@ -94,27 +107,46 @@ final class ReadingProgressStore: ObservableObject {
     /// Same-position re-saves (close/inactive flush without a page move)
     /// are no-ops — a fresh ts on a stale page would clobber a newer
     /// remote position from another device.
-    func record(path: String, page: Int, total: Int, title: String? = nil) {
+    func record(path: String, page: Int, total: Int, title: String? = nil,
+                lastVisible: Int? = nil) {
         if let cur = entries[path], cur.page == page, cur.total == total {
+            // Same position: only the local labels may change, never the
+            // ts. `lastVisible` only grows here — the furthest page seen on
+            // this position: a spread → single switch (rotation, reopening
+            // in portrait) narrows the screen, not what was read.
+            var changed = false
             if let title, title != cur.title {
                 entries[path]?.title = title
-                save()
+                changed = true
             }
+            if let lastVisible {
+                let furthest = max(lastVisible, cur.lastVisible ?? cur.page)
+                if furthest != cur.lastVisible {
+                    entries[path]?.lastVisible = furthest
+                    changed = true
+                }
+            }
+            if changed { save() }
             return
         }
         let ts = nowMs
-        store(path, page: page, total: total, ts: ts, title: title)
+        store(path, page: page, total: total, ts: ts, title: title, lastVisible: lastVisible)
         sync?.push(.init(folder: path, page: page, total: total, ts: ts))
     }
 
     /// Adopt a server-pulled position: same write, remote ts verbatim,
-    /// never re-pushes (no echo loop).
+    /// never re-pushes (no echo loop). The wire has no `lastVisible`; a
+    /// remote that names the page already stored here keeps the local one.
     func mergeRemote(path: String, page: Int, total: Int, ts: Int) {
-        store(path, page: page, total: total, ts: ts, title: nil)
+        let cur = entries[path]
+        let kept = (cur?.page == page && cur?.total == total) ? cur?.lastVisible : nil
+        store(path, page: page, total: total, ts: ts, title: nil, lastVisible: kept)
     }
 
-    private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?) {
-        entries[path] = Entry(page: page, total: total, ts: ts, title: title)
+    private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?,
+                       lastVisible: Int? = nil) {
+        entries[path] = Entry(page: page, total: total, ts: ts, title: title,
+                              lastVisible: lastVisible)
         // cap 50 newest by ts (web behavior)
         if entries.count > 50 {
             let sorted = entries.keys.sorted { (entries[$0]?.ts ?? 0) > (entries[$1]?.ts ?? 0) }
@@ -135,7 +167,7 @@ final class ReadingProgressStore: ObservableObject {
         var best = 0.0
         for leaf in leaves {
             guard let e = entries[leaf], e.total > 0 else { continue }
-            best = max(best, Double(e.page + 1) / Double(e.total))
+            best = max(best, e.fraction)
         }
         return best
     }

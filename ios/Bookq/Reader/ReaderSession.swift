@@ -812,14 +812,23 @@ final class ReaderSession {
     /// chapter saves the opened path with the page index.
     private func saveNow() {
         guard loadState == .ready, let work, !work.images.isEmpty else { return }
+        // The spread's last page, so a final two-page spread counts as read
+        // to the end (`ReadingProgressMath`). The saved page is unchanged:
+        // `currentIdx`, the page to resume on (a spread's first page after
+        // a turn).
+        let lastOnScreen = work.spreads[safe: work.spreadOf(currentIdx)]?.max() ?? currentIdx
         if work.isCrossChapter {
             let info = work.chapterInfo(at: currentIdx)
             guard let chapter = work.chapters[safe: info.chapterIdx] else { return }
+            let last = work.chapterInfo(at: lastOnScreen)
             deps.progress.record(path: chapter.fullPath, page: info.localIdx,
-                                 total: chapter.images.count, title: chapter.name)
+                                 total: chapter.images.count, title: chapter.name,
+                                 lastVisible: last.chapterIdx == info.chapterIdx
+                                     ? last.localIdx : info.localIdx)
         } else {
             deps.progress.record(path: path, page: currentIdx, total: work.realCount,
-                                 title: BrowseModel.splitDisplayName(path).leaf)
+                                 title: BrowseModel.splitDisplayName(path).leaf,
+                                 lastVisible: max(lastOnScreen, currentIdx))
         }
     }
 

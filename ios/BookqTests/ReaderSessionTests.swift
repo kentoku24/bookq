@@ -440,6 +440,41 @@ final class ReaderSessionTests: XCTestCase {
         await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
     }
 
+    /// Review DC_kwDOU81-HM4BOHJA: the final two-page spread saves its first
+    /// page (the resume page) and records the spread's last page, so the
+    /// book counts as read to the end without a `+2` guess.
+    func testFinalSpreadSavesFirstPageAndCountsAsFinished() async throws {
+        let s = await loaded("Other", viewport: Self.landscape)
+        XCTAssertEqual(s.work?.spreads, [[0, 1], [2, 3]])
+        s.turn(.next)
+        s.flush()
+        let e = try XCTUnwrap(progress.entries["Other"])
+        XCTAssertEqual(e.page, 2, "the resume page stays the spread's first page")
+        XCTAssertEqual(e.lastVisible, 3)
+        XCTAssertTrue(e.isFinished)
+    }
+
+    func testSinglePageOneShortOfTheEndIsNotFinished() async throws {
+        let s = await loaded("Other")
+        s.goTo(page: 2, animated: false)
+        s.flush()
+        let e = try XCTUnwrap(progress.entries["Other"])
+        XCTAssertEqual(e.lastVisible, 2)
+        XCTAssertFalse(e.isFinished, "one page is still left")
+    }
+
+    /// A multi-chapter work records the chapter's own leaf with a
+    /// chapter-local last visible page.
+    func testMultiChapterSavesChapterLocalLastVisible() async throws {
+        let s = await loaded("Lib/Series/ch1", viewport: Self.landscape)
+        s.goTo(page: 2, animated: false)
+        s.flush()
+        let e = try XCTUnwrap(progress.entries["Lib/Series/ch1"])
+        XCTAssertEqual(e.total, 3)
+        XCTAssertEqual(e.lastVisible, 2)
+        XCTAssertTrue(e.isFinished)
+    }
+
     func testCloseSavesAndEndsExternalPresentation() async {
         let external = ExternalDisplayStore()
         let s = await loaded("Other", external: external)

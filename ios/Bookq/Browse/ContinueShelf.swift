@@ -57,28 +57,45 @@ struct ContinueShelf: View {
     private var shelfItems: [Item] {
         let gate = (!visibility.showAll && !visibility.failOpen(isOnline: online.isOnline))
             ? visibility : nil
+        let library = library
+        return Self.select(progress.recentEntries,
+                           include: { path in
+                               library.node(at: path) != nil
+                                   && (gate?.isVisible(path) ?? true)
+                           },
+                           workKey: { library.workKey(for: $0) })
+            .map { Item(path: $0.path, entry: $0.entry) }
+    }
+
+    /// The shelf's choice, newest first: entries that `include` accepts;
+    /// a *finished* entry (`Entry.isFinished`, which counts the final
+    /// two-page spread through `lastVisible`) folds into a newer card of
+    /// the same work; at most `limit` cards.
+    static func select(_ entries: [(path: String, entry: ReadingProgressStore.Entry)],
+                       include: (String) -> Bool,
+                       workKey: (String) -> String,
+                       limit: Int = maxCards)
+        -> [(path: String, entry: ReadingProgressStore.Entry)] {
         var seenWorks: Set<String> = []
-        var out: [Item] = []
-        for (path, entry) in progress.recentEntries {
-            guard entry.total > 0, library.node(at: path) != nil else { continue }
-            if let gate, !gate.isVisible(path) { continue }
-            let key = library.workKey(for: path)
-            // Spread mode saves a spread's *first* page, so a chapter read
-            // to its final two-page spread is stored one page short of the
-            // end — still finished.
-            let finished = entry.page + 2 >= entry.total
-            if finished, seenWorks.contains(key) { continue }
+        var out: [(path: String, entry: ReadingProgressStore.Entry)] = []
+        for (path, entry) in entries {
+            guard entry.total > 0, include(path) else { continue }
+            let key = workKey(path)
+            if entry.isFinished, seenWorks.contains(key) { continue }
             seenWorks.insert(key)
-            out.append(Item(path: path, entry: entry))
-            if out.count == Self.maxCards { break }
+            out.append((path, entry))
+            if out.count == limit { break }
         }
         return out
     }
 
     private func card(_ item: Item) -> some View {
         let names = WorkTitle.of(item.path, in: library)
+        // The label names the page to resume on; the bar shows how far the
+        // book was read. They differ on a final two-page spread (p.9 / 10,
+        // full bar) — by design.
         let page = min(item.entry.page + 1, item.entry.total)
-        let fraction = Double(page) / Double(max(item.entry.total, 1))
+        let fraction = item.entry.fraction
         let unavailable = library.tileUnavailable(path: item.path, episodeLike: true)
         let sourceID = "resume:\(item.path)"
         return Button {

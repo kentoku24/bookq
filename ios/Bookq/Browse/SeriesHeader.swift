@@ -121,7 +121,7 @@ struct SeriesHeader: View {
     private var finishedCount: Int {
         works.filter { w in
             guard let e = progress.entries[w.path], e.total > 0 else { return false }
-            return e.page + 1 >= e.total
+            return e.isFinished
         }.count
     }
 
@@ -131,7 +131,7 @@ struct SeriesHeader: View {
     private var inProgress: (path: String, entry: ReadingProgressStore.Entry)? {
         library.leafPaths(under: path)
             .compactMap { leaf in progress.entries[leaf].map { (leaf, $0) } }
-            .filter { $0.1.total > 0 && $0.1.page + 1 < $0.1.total }
+            .filter { $0.1.total > 0 && !$0.1.isFinished }
             .max { $0.1.ts < $1.1.ts }
     }
 

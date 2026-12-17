@@ -145,7 +145,7 @@ struct BrowseTileCell: View {
         let inProgress = leaves.compactMap { leaf in
             progress.entries[leaf].map { (leaf, $0) }
         }
-        .filter { $0.1.page + 1 < $0.1.total }
+        .filter { $0.1.total > 0 && !$0.1.isFinished }
         .max { $0.1.ts < $1.1.ts }
         return inProgress?.0 ?? leaves.first
     }
