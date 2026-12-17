@@ -178,6 +178,59 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertNil(store.localFileURL(folder: "work.cbz/sub", name: "p1.jpg"))
     }
 
+    /// Review DC_kwDOU81-HM4BOHJA: the image pipeline resolves downloaded
+    /// pages through `fileIndex`, off the main actor. It must name the same
+    /// file `localFileURL(remoteURL:)` finds, follow record changes, and
+    /// leave existence to the reader of the file.
+    func testFileIndexMatchesLocalFileURLAndFollowsRecords() throws {
+        let leaf = "work.cbz"
+        let url = try XCTUnwrap(URL(string: "https://x.example/view/work.cbz/sub/p1.jpg"))
+        let naive = store.dirURL(for: "work.cbz/sub").appendingPathComponent("p1.jpg")
+        // No record yet: the last-component fallback, as before.
+        XCTAssertEqual(store.fileIndex.candidateFile(for: url), naive)
+
+        putRecord(leaf, cached: 1, total: 1, names: ["sub/p1.jpg"])
+        let nested = store.dirURL(for: leaf).appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let f = store.fileURL(folder: leaf, name: "sub/p1.jpg")
+        try Data([1]).write(to: f)
+        XCTAssertEqual(store.fileIndex.candidateFile(for: url), f,
+                       "a new record switches to the longest leaf prefix")
+        XCTAssertEqual(store.localFileURL(remoteURL: url), f)
+
+        // A non-page URL has no candidate at all.
+        let api = try XCTUnwrap(URL(string: "https://x.example/api/v1/tree"))
+        XCTAssertNil(store.fileIndex.candidateFile(for: api))
+    }
+
+    /// A server/account switch moves the index to the new scope's root
+    /// with the new scope's (empty) records.
+    func testFileIndexFollowsScopeChange() throws {
+        var scope = "h1|a@x"
+        let scoped = OfflineStore(apiProvider: { nil }, scopeProvider: { scope },
+                                  root: root.appendingPathComponent("scoped"))
+        scoped.testPut(.init(folder: "A", pageCount: 1, cachedCount: 1, bytes: 1,
+                             thumb: nil, names: ["p.jpg"], addedAt: 0, lastReadAt: 0))
+        let url = try XCTUnwrap(URL(string: "https://x.example/view/A/p.jpg"))
+        let before = try XCTUnwrap(scoped.fileIndex.candidateFile(for: url))
+        scope = "h2|b@y"
+        scoped.scopeChanged()
+        let after = try XCTUnwrap(scoped.fileIndex.candidateFile(for: url))
+        XCTAssertNotEqual(before, after)
+        XCTAssertEqual(after, scoped.fileURL(folder: "A", name: "p.jpg"))
+    }
+
+    /// The index is read from the pipeline's executor while the store
+    /// mutates on the main actor.
+    func testFileIndexIsReadableOffTheMainActor() async throws {
+        putRecord("A", cached: 1, total: 1, names: ["p.jpg"])
+        let index = store.fileIndex
+        let url = try XCTUnwrap(URL(string: "https://x.example/view/A/p.jpg"))
+        let expected = store.fileURL(folder: "A", name: "p.jpg")
+        let found = await Task.detached { index.candidateFile(for: url) }.value
+        XCTAssertEqual(found, expected)
+    }
+
     /// Review fix — records/files are namespaced per server+account:
     /// a scope switch exposes an empty store, not another user's data.
     func testScopeIsolatesRecordsAndFiles() throws {

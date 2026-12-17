@@ -25,7 +25,9 @@ final class OfflineStore: ObservableObject {
         case deleting, listing
     }
 
-    @Published private(set) var records: [String: LeafRecord] = [:]
+    @Published private(set) var records: [String: LeafRecord] = [:] {
+        didSet { refreshFileIndex() }
+    }
     @Published private(set) var downloading: Set<String> = []
     @Published private(set) var stopping: Set<String> = []
     @Published private(set) var listing: Set<String> = []
@@ -48,6 +50,10 @@ final class OfflineStore: ObservableObject {
 
     private let fm = FileManager.default
     private let root: URL
+    /// What `localFileURL(remoteURL:)` needs, readable from any thread: the
+    /// image pipeline resolves downloaded pages through it without a hop
+    /// to the main actor (review DC_kwDOU81-HM4BOHJA).
+    nonisolated let fileIndex = OfflineFileIndex()
     /// Namespace per server+account ("host|owner") so a switch never
     /// exposes another server's or user's downloads.
     private let scopeProvider: () -> String
@@ -76,6 +82,11 @@ final class OfflineStore: ObservableObject {
         migrateLegacyIfNeeded()
         load()
         pruneOrphans()
+        refreshFileIndex()
+    }
+
+    private func refreshFileIndex() {
+        fileIndex.update(root: scopedRoot, leaves: Array(records.keys))
     }
 
     /// Pre-scoping releases kept `works.json` + leaf dirs directly under
@@ -129,6 +140,10 @@ final class OfflineStore: ObservableObject {
 
     /// Deterministic per-leaf directory. "" (root loose images) → "__root__".
     func dirURL(for leaf: String) -> URL {
+        Self.dirURL(for: leaf, in: scopedRoot)
+    }
+
+    nonisolated static func dirURL(for leaf: String, in scopedRoot: URL) -> URL {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-_.")
         let enc = leaf.isEmpty
@@ -158,6 +173,16 @@ final class OfflineStore: ObservableObject {
     /// literal "%": "100%25.png" resolved to "100%.png" (wrong file) and
     /// "a%e.png" failed to decode at all (offline miss).
     func localFileURL(remoteURL url: URL) -> URL? {
+        guard let f = Self.candidateFile(remoteURL: url, leaves: records.keys,
+                                         scopedRoot: scopedRoot) else { return nil }
+        return fm.fileExists(atPath: f.path) ? f : nil
+    }
+
+    /// Where a downloaded copy of `url` would live — pure path arithmetic,
+    /// no file system access, so it runs on any thread.
+    nonisolated static func candidateFile(remoteURL url: URL,
+                                          leaves: some Sequence<String>,
+                                          scopedRoot: URL) -> URL? {
         guard let encoded = URLComponents(url: url.absoluteURL,
                                           resolvingAgainstBaseURL: false)?
             .percentEncodedPath else { return nil }
@@ -166,7 +191,7 @@ final class OfflineStore: ObservableObject {
             else { return nil }
             // Longest recorded leaf that prefixes the remote path.
             var best: (leaf: String, name: String)?
-            for leaf in records.keys
+            for leaf in leaves
             where leaf.isEmpty || rel.hasPrefix(leaf + "/") {
                 let name = leaf.isEmpty
                     ? rel : String(rel.dropFirst(leaf.count + 1))
@@ -174,11 +199,10 @@ final class OfflineStore: ObservableObject {
                     best = (leaf, name)
                 }
             }
-            if let best { return localFileURL(folder: best.leaf, name: best.name) }
             // No recorded leaf — last-component split fallback.
-            let name = (rel as NSString).lastPathComponent
-            let folder = (rel as NSString).deletingLastPathComponent
-            return localFileURL(folder: folder, name: name)
+            let leaf = best?.leaf ?? (rel as NSString).deletingLastPathComponent
+            let name = best?.name ?? (rel as NSString).lastPathComponent
+            return dirURL(for: leaf, in: scopedRoot).appendingPathComponent(name)
         }
         return nil
     }

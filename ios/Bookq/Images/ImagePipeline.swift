@@ -97,7 +97,9 @@ actor ImagePipeline {
         var scope: String
         /// `BookqAPI.imageData` (Bearer + one 401 refresh).
         var fetch: @Sendable (URL) async throws -> Data
-        /// `OfflineStore.localFileURL(remoteURL:)` — downloaded pages.
+        /// Downloaded pages (`OfflineFileIndex.candidateFile(for:)`). May
+        /// name a file that does not exist; a failed read falls through to
+        /// the byte cache and the network. Must not hop to the main actor.
         var offlineFile: @Sendable (URL) async -> URL? = { _ in nil }
     }
 

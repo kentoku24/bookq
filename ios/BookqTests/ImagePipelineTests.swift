@@ -270,6 +270,23 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(bytes, 0)
     }
 
+    /// `OfflineFileIndex` names a candidate file for every page URL, also
+    /// for pages never downloaded: a candidate that does not exist must
+    /// fall through to the network, once.
+    func testMissingOfflineCandidateFallsThroughToNetwork() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let missing = root.appendingPathComponent("not-downloaded.png")
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(
+            fetch: { _ in calls.increment(); return png },
+            offlineFile: { _ in missing }))
+        let image = try await pipeline.image(ImageRequest(
+            url: try Self.pageURL("a/1.png"), target: .original))
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+    }
+
     /// The header's pixel size lands in the aspect-ratio store, shared by
     /// the /view and /image forms of the same page.
     func testAspectRatioRecorded() async throws {

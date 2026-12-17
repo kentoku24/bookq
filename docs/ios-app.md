@@ -267,7 +267,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `Documents/BookqOffline/<enc(folder)>/<name>` へ逐次保存。
   records は leaf 毎に works.json へ永続化 {pageCount,cachedCount,bytes,names,…}。
 - 読み出し: `ImagePipeline` が remote URL (`/view/`,`/image/`,`/thumb/`) を
-  `OfflineStore.localFileURL(remoteURL:)` で folder+name に戻してローカル優先
+  `OfflineFileIndex.candidateFile(for:)` で folder+name に戻してローカル優先。
+  索引は `OfflineStore` が records とスコープの変化のたびに作り直すスナップショット
+  （ロック付き）で、パイプラインはメインアクターを待たずに引き、ファイルの存在は
+  読み込み（メインスレッド外）で確かめる
   （SW cache-first 相当。パスは `percentEncodedPath` を 1 回だけデコードするので
   `%` を含むファイル名も一致する）。Reader の leaf listing も `/api/v1/images`
   失敗時は record の names ∩ 実在ファイルで代替し、オフラインのダウンロード済み

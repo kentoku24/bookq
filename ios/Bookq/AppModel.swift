@@ -313,14 +313,22 @@ final class AppModel: ObservableObject {
         let scope = Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
         guard scope != imageScope else { return false }
         imageScope = scope
+        // The pipeline now resolves downloaded pages through the store's
+        // snapshot, which only follows the store's own scope. Bring the
+        // store along (a no-op when it already moved — boot, login and
+        // server changes do it themselves; a token refresh does not).
+        offline.scopeChanged()
         let handle = imageAPI
+        let offlineFiles = offline.fileIndex
         ImagePipeline.shared.configure(ImagePipeline.Configuration(
             scope: scope,
             fetch: { url in try await handle.imageData(url: url) },
-            offlineFile: { [weak offline] url in
+            offlineFile: { url in
                 // SW cache-first equivalent: a downloaded page wins over
-                // the network. OfflineStore is main-actor state.
-                await offline?.localFileURL(remoteURL: url)
+                // the network. Resolved from the store's thread-safe
+                // snapshot — no main-actor hop, no file system access here;
+                // the pipeline reads the candidate off the main thread.
+                offlineFiles.candidateFile(for: url)
             }))
         return true
     }
