@@ -552,6 +552,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomed = isZoomedNow
         session.engineZoomChanged(isZoomedNow)
         if !isZoomedNow { setResolutionFactor(1) }
+        updateAccessibility()
     }
 
     /// ≥ 1.5× re-decodes the visible pages at box × min(zoom, 3); 1× goes
@@ -615,7 +616,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.readingDirection = session.prefs.direction
         let counter = session.counterText
         pagerScrollView.accessibilityLabel = counter.isEmpty ? "ページ" : "ページ \(counter)"
-        pagerScrollView.accessibilityValue = session.chapterTitle
+        // Zoom is announced too: a swipe pans instead of turning while it
+        // lasts. The UI tests read this to see that a pinch zoomed.
+        pagerScrollView.accessibilityValue = [session.chapterTitle, zoomed ? "拡大中" : nil]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "、")
     }
 
     private func accessibilityTurn(_ intent: TapIntent) {

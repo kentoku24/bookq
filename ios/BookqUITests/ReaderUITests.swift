@@ -108,6 +108,38 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// Review DC_kwDOU81-HM4BOHJA reported that a pinch-out from 1× does
+    /// not zoom. A real two-finger pinch must zoom the spread; the pager
+    /// announces "拡大中" in its accessibility value while zoomed.
+    func testPinchOutFromOneZooms() throws {
+        openVol1Reader()
+        let pager = element("readerPager")
+        app.assertExists(pager, within: 10, "pager missing")
+        XCTAssertFalse((pager.value as? String ?? "").contains("拡大中"))
+        pager.pinch(withScale: 2.5, velocity: 2)
+        let zoomed = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND value CONTAINS %@", "readerPager", "拡大中")).firstMatch
+        app.assertExists(zoomed, within: 10, "pinch-out did not zoom")
+    }
+
+    /// Pinch-in from 1× opens the overview and moves no page. The chrome is
+    /// hidden first: a pinch-in starts with the fingers far apart, and a
+    /// finger that lands on the scrubber drags it instead (that is what an
+    /// app-wide XCUITest pinch did here).
+    func testPinchInOpensOverview() throws {
+        openVol1Reader()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        app.assertGone(counter, within: 10, "chrome did not hide on the first page turn")
+        element("readerPager").pinch(withScale: 0.4, velocity: -2)
+        let overview = element("readerOverview")
+        app.assertExists(overview, within: 10, "pinch-in did not open the overview")
+        XCTAssertTrue(element("overviewCell:1").isSelected, "the pinch moved the page")
+        app.buttons["overviewClose"].tap()
+        app.assertGone(overview, within: 10, "overview did not close")
+        expectCounter("2 / 3")
+    }
+
     func testOverviewJumpsToPage() throws {
         openVol1Reader()
         expectCounter("1 / 3")
