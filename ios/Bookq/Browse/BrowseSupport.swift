@@ -39,7 +39,8 @@ enum WorkTitle {
 
 extension View {
     /// Registers this view as the reader zoom transition's source. A
-    /// no-op without a namespace (Reduce Motion, previews).
+    /// no-op without a namespace (Reduce Motion, previews) and before
+    /// iOS 18, where the zoom transition does not exist.
     func readerZoomSource(_ id: String) -> some View {
         modifier(ReaderZoomSource(id: id))
     }
@@ -56,7 +57,7 @@ private struct ReaderZoomSource: ViewModifier {
     @Environment(\.readerZoomNamespace) private var namespace
 
     func body(content: Content) -> some View {
-        if let namespace {
+        if #available(iOS 18.0, *), let namespace {
             content.matchedTransitionSource(id: id, in: namespace) { source in
                 source.clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner))
             }

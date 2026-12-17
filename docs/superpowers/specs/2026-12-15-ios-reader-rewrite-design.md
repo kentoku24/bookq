@@ -20,7 +20,7 @@ iOS クライアントを「漫画を読む道具」として作り直す。判�
 | そのまま残す | `BookqCore` の既存型 (ReaderWork・BrowseModel・PairModels・CanonicalJSON・ImageURL・TreeModels)、`BookqAPI` の通信規約、`AuthManager`、`OnlineStatusStore`、`VisibilityStore`、`SearchModel` のサーバー検索部、`PairStore`/`PairSocket`、`PairedReaderView` (画像は新パイプライン経由になる)、`ZoomableScrollView` (ペアリーダー専用として残す) |
 | 今回やらない (後続) | サーバー側のページ寸法 API、ペアリーダーの新エンジン統合、バックグラウンドダウンロード、縦スクロール (webtoon) モード、Universal Links |
 
-デプロイターゲットは iOS 17.0 → **18.0** に上げる (`Tab` API、`.sidebarAdaptable`、`.navigationTransition(.zoom)`、`onGeometryChange`、`OSAllocatedUnfairLock` を使うため)。
+デプロイターゲットは iOS 17.0 のまま。iOS 18 の API（`Tab` と `.sidebarAdaptable`、`.navigationTransition(.zoom)` と `matchedTransitionSource`）は `#available` で分け、iOS 17 では従来のタブバーと通常の遷移にする。`onGeometryChange`（値 1 つの形）と `OSAllocatedUnfairLock` は iOS 17 でも使える。（初版は 18.0 に上げていたが、Discussion #736 のレビューを受けて戻した。）
 
 ## 3. 全体構成
 

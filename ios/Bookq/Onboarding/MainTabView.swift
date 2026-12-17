@@ -43,15 +43,7 @@ struct MainTabView: View {
     @State private var tab: MainTab = .library
 
     var body: some View {
-        TabView(selection: $tab) {
-            Tab("ライブラリ", systemImage: "books.vertical", value: MainTab.library) {
-                LibraryView()
-            }
-            Tab("ダウンロード", systemImage: "arrow.down.circle", value: MainTab.downloads) {
-                DownloadsView()
-            }
-        }
-        .tabViewStyle(.sidebarAdaptable)
+        tabs
         .environment(\.readerZoomNamespace, reduceMotion ? nil : zoomNamespace)
         .fullScreenCover(item: presentation) { cover($0) }
         .onChange(of: readerOnScreen, initial: true) { _, on in
@@ -79,6 +71,35 @@ struct MainTabView: View {
             Task {
                 await search.loadFacets()
                 if search.active { await search.search() }
+            }
+        }
+    }
+
+    // MARK: - Tabs
+
+    /// iOS 18 gets the `Tab` API, which becomes a sidebar on iPad; iOS 17
+    /// keeps the classic tab bar. Same titles either way, so the UI tests'
+    /// `tabBars.buttons[title]` lookup works on both.
+    @ViewBuilder
+    private var tabs: some View {
+        if #available(iOS 18.0, *) {
+            TabView(selection: $tab) {
+                Tab("ライブラリ", systemImage: "books.vertical", value: MainTab.library) {
+                    LibraryView()
+                }
+                Tab("ダウンロード", systemImage: "arrow.down.circle", value: MainTab.downloads) {
+                    DownloadsView()
+                }
+            }
+            .tabViewStyle(.sidebarAdaptable)
+        } else {
+            TabView(selection: $tab) {
+                LibraryView()
+                    .tabItem { Label("ライブラリ", systemImage: "books.vertical") }
+                    .tag(MainTab.library)
+                DownloadsView()
+                    .tabItem { Label("ダウンロード", systemImage: "arrow.down.circle") }
+                    .tag(MainTab.downloads)
             }
         }
     }
@@ -129,8 +150,8 @@ struct MainTabView: View {
 }
 
 /// Tile → reader zoom (spec 7.1). Applied only when the opening view
-/// registered a source; the system falls back to the plain cover when
-/// that source has scrolled away. The zoom transition's own swipe/pinch
+/// registered a source (iOS 18+); the system falls back to the plain
+/// cover when that source has scrolled away, and iOS 17 always uses it. The zoom transition's own swipe/pinch
 /// dismissal is disabled: it would compete with the pager's pinch-in
 /// overview and with panning a zoomed spread — the reader closes via ✕.
 private struct ReaderZoomTransition: ViewModifier {
@@ -138,7 +159,7 @@ private struct ReaderZoomTransition: ViewModifier {
     let namespace: Namespace.ID?
 
     func body(content: Content) -> some View {
-        if let sourceID, let namespace {
+        if #available(iOS 18.0, *), let sourceID, let namespace {
             content
                 .navigationTransition(.zoom(sourceID: sourceID, in: namespace))
                 .interactiveDismissDisabled()

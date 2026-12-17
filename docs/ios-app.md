@@ -1,6 +1,6 @@
 # iOS ネイティブクライアント (`ios/`)
 
-SwiftUI + UIKit 製の iOS/iPadOS クライアント。iOS 18+、依存ゼロ（URLSession/
+SwiftUI + UIKit 製の iOS/iPadOS クライアント。iOS 17+、依存ゼロ（URLSession/
 Keychain/CryptoKit/ImageIO/Vision のみ）。認証 + ブラウズ + 本リーダー
 （spread/chapter/進捗同期）。2026-12 にリーダー・画像パイプライン・シェルを
 全面的に書き直した（設計: `docs/superpowers/specs/2026-12-15-ios-reader-rewrite-design.md`）。
@@ -96,7 +96,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | パス | 役割 |
 |------|------|
 | `Bookq/BookqApp.swift`, `AppModel.swift` | ルーティング（onboarding→login→library）、リーダー表示の一本化（`openWork`）、画像パイプラインのスコープ管理 |
-| `Onboarding/MainTabView.swift` | `TabView`（ライブラリ / ダウンロード、`.sidebarAdaptable`）+ リーダー用の唯一の `fullScreenCover` |
+| `Onboarding/MainTabView.swift` | `TabView`（ライブラリ / ダウンロード。iOS 18 以降は `Tab` API と `.sidebarAdaptable`、iOS 17 は従来のタブバー）+ リーダー用の唯一の `fullScreenCover` |
 | `Config/AppConfig.swift` | serverURL・原本/正規化切替（UserDefaults） |
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
@@ -214,7 +214,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。作品を開く経路は全て
   `AppModel.openWork` を通る（ペア leader の OPEN_WORK、オフライン可読判定、
   非表示ルートの判定）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
-  で拡大遷移する（Reduce Motion では通常の遷移）。
+  で拡大遷移する（iOS 18 以降。Reduce Motion と iOS 17 では通常の遷移）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
   画像スコープ確認 → `progress.syncWithServer()`（single-flight）。
 - ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
