@@ -588,6 +588,13 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   フェードイン（0.15 秒）は始まったフレームで数える。横向きの隣ページ表示
   （`landscapePeek`）では行き先が最初から余白に見えているので、warm のめくりは
   次のフレームで終わる。
+- 帯を組んだ直後（`layoutStrip` の最後）にも開くの終わりを判定する。その前に帯の
+  中の spread のページの frame を決める（`pagerScrollView.layoutIfNeeded()`。計測が
+  有効なときだけ。決めなくても同じレイアウトパスの中で決まるので、出るフレームは
+  変わらない）。開くページがメモリにある作品（閉じてすぐ開き直したとき）は
+  `configure` の中で同期に描かれ、あとからページが届いたと知らせる呼び出しが来ない
+  ため。frame が `.zero` のまま判定していたころは画面外と見なされ、open が 15 秒後に
+  timedOut になるか、最初のめくりまでの時間が open として記録されていた。
 - warm / cold: 始まった時点で画像が手元にあったか（めくり: 行き先のビットマップが
   もうビューにある。表紙: メモリキャッシュにある）。cold は取得かデコードを待った。
   数 ms の warm と数百 ms の cold を混ぜないよう、分けて p50 / p95 を出す。
@@ -601,8 +608,8 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   `PerfReport`（`PerfMetricsTests`）。百分位は指標ごとに直近 2048 件、件数は全件。
 - アプリ側の印は最小限: `ReaderSession.turn` と `close`、`ReaderPagerController`
   （`PerfReaderProbe` として spread のビットマップと画面内かを答え、ページが届いた・
-  帯が動いた・スワイプを離したときに知らせる）、`BrowseGrid` の `willDisplay` /
-  `didEndDisplaying`、`RemoteImageView.present`、`AppModel.openWork`。
+  帯を組んだ・帯が動いた・スワイプを離したときに知らせる）、`BrowseGrid` の
+  `willDisplay` / `didEndDisplaying`、`RemoteImageView.present`、`AppModel.openWork`。
 
 ### 出力と見方
 
@@ -863,7 +870,8 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   中央をタップして表示させる。
 - 性能の計測は `PerfMonitorTests`（スイッチが自分の引数だけを読むこと、実際の
   セッションとページャーで開く・cold と warm のめくり・ジャンプでの superseded・
-  閉じたときの closed が数えられること）、`BrowseGridHostTests` の表紙の区間、
+  閉じたときの closed が数えられること、開くページがメモリにある作品を開くと次の
+  フレームで終わること）、`BrowseGridHostTests` の表紙の区間、
   `PerfUITests`（上の「性能の計測」）で確かめる。
 - ブラウズのグリッドは `BrowseGridHostTests`（実際のウィンドウに載せ、更新で
   セルが差し替わらないこと・作り直したグリッドで ID から位置が戻ること・先読みの

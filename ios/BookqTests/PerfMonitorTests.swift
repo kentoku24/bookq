@@ -28,7 +28,7 @@ final class PerfMonitorTests: XCTestCase {
         suiteName = "PerfMonitorTests-\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         prefs = ReaderPreferences(defaults: defaults)
-        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        Self.clearProgress()
         progress = ReadingProgressStore(scopeProvider: { Self.scope })
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("PerfMonitorTests-\(UUID().uuidString)", isDirectory: true)
@@ -60,9 +60,19 @@ final class PerfMonitorTests: XCTestCase {
         }
         opened = []
         defaults.removePersistentDomain(forName: suiteName)
-        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        // After the closes above: each one saves the book's position.
+        Self.clearProgress()
         try? FileManager.default.removeItem(at: root)
         StubURLProtocol.reset()
+    }
+
+    /// The reading position this class leaves behind: every close saves
+    /// it (v2), and a book reopened at another page materializes other
+    /// spreads than the tests wait for. v1 too, which a fresh store would
+    /// migrate.
+    private static func clearProgress() {
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.v1StorageKey(scope: scope))
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: scope))
     }
 
     // MARK: - Switch
@@ -139,6 +149,28 @@ final class PerfMonitorTests: XCTestCase {
         session.close()
         XCTAssertEqual(monitor.recorder.dropped(.pageTurn)[.closed], 1)
         XCTAssertEqual(monitor.recorder.total(.pageTurn), 2)
+    }
+
+    /// Reopening a work whose first page is still in memory: the page is
+    /// drawn while the strip is built, and no later callback looks again —
+    /// so the open must end at the next frame, not at the first turn (or
+    /// a neighbour's late page), nor time out after 15 s.
+    func testOpenWithItsPageInMemoryEndsAtTheNextFrame() async throws {
+        let (first, firstController) = try await openReader()
+        gate.open("p00.png")
+        await waitUntil { firstController.perfSpreadLoaded(0) }
+        firstController.teardown()
+        first.close()
+
+        monitor.readerOpenBegan(at: CACurrentMediaTime())
+        let (session, controller) = try await openReader()
+        XCTAssertEqual(session.currentSpread, 0)
+        XCTAssertTrue(controller.perfSpreadLoaded(0), "warm: page 0 came from memory")
+        XCTAssertFalse(monitor.recorder.isAwaiting(.readerOpen, key: "open"),
+                       "on screen in the layout that built the strip")
+        tick()
+        XCTAssertEqual(monitor.recorder.total(.readerOpen), 1)
+        XCTAssertEqual(monitor.recorder.droppedTotal(.readerOpen), 0)
     }
 
     /// A turn at the last spread goes nowhere: nothing is measured.

@@ -367,7 +367,16 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateVisibleSpreads()
         updateAccessibility()
         if settlingChase { session.engineDidSettle(on: target) }
-        PerfMonitor.shared?.checkReader()
+        if let monitor = PerfMonitor.shared {
+            // The new spread views place their pages later in this layout
+            // pass; until then every page frame is .zero and nothing is
+            // "on screen". A page already in memory was drawn by
+            // `configure` above and no later callback looks again, so place
+            // the pages first — or a warm open would end at the first turn,
+            // or time out. Same pass either way: the frame shown is the same.
+            pagerScrollView.layoutIfNeeded()
+            monitor.checkReader()
+        }
     }
 
     private func slotFrame(_ s: Int) -> CGRect {
