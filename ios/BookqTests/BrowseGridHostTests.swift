@@ -125,6 +125,19 @@ final class BrowseGridHostTests: XCTestCase {
         LibraryStore(api: StubURLProtocol.api(host: "grid-\(UUID().uuidString.prefix(8)).test"))
     }
 
+    /// What the first tile shows, as pixels. `drawHierarchy` goes through
+    /// the render server, so SwiftUI's saturation/opacity are in it.
+    private func firstTileLook(_ cv: UICollectionView) -> Data? {
+        guard let cell = cv.cellForItem(at: IndexPath(item: 0, section: 0)),
+              cell.bounds.width > 0, cell.bounds.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: cell.bounds, format: format).image { _ in
+            _ = cell.drawHierarchy(in: cell.bounds, afterScreenUpdates: true)
+        }
+        return image.pngData()
+    }
+
     /// Same ids with changed content → the SAME cell object is
     /// reconfigured; an insertion moves the surviving cell, it is not
     /// rebuilt. (The SwiftUI grid recreated everything via `.id(items)`.)
@@ -238,6 +251,49 @@ final class BrowseGridHostTests: XCTestCase {
         XCTAssertTrue(requests.allSatisfy { !visibleRequests.contains($0) },
                       "covers on screen are the cells' own loads, not prefetch")
         XCTAssertTrue(requests.allSatisfy { r in (0..<list.count).contains { expected($0) == r } })
+    }
+
+    /// Connectivity drops while a level is on screen: the visible episode
+    /// tile turns grey with the オフライン badge in place, and back when it
+    /// recovers. Nothing else publishes on that change (the library store
+    /// only stops its poll), so the cell must observe the connectivity
+    /// store itself — the grid does not reconfigure an unchanged item.
+    func testVisibleTilesFollowConnectivity() async throws {
+        let model = AppModel()
+        let library = store()
+        library.offline = model.offline
+        library.online = model.online
+        let view = grid(items(["A", "B", "C"]), model: model, library: library)
+
+        // Reference looks, each from a freshly configured cell. The store
+        // starts offline (no download for "A": grey).
+        XCTAssertFalse(model.online.isOnline)
+        show(view)
+        try await settle()
+        let offlineLook = try XCTUnwrap(firstTileLook(try collectionView()))
+        show(AnyView(Color.clear))
+        let left = try await waitUntil { grids().isEmpty }
+        XCTAssertTrue(left, "the grid left the window")
+        model.online.reportSuccess()
+        show(view)
+        _ = try await waitUntil { !grids().isEmpty }
+        try await settle()
+        let cv = try collectionView()
+        let onlineLook = try XCTUnwrap(firstTileLook(cv))
+        XCTAssertNotEqual(onlineLook, offlineLook, "online tiles are not greyed")
+        let cell = try XCTUnwrap(cv.cellForItem(at: IndexPath(item: 0, section: 0)))
+
+        // Online → connecting (the offline presentation, spec §6).
+        model.online.reportFail()
+        XCTAssertFalse(model.online.isOnline)
+        let greyed = try await waitUntil { firstTileLook(cv) == offlineLook }
+        XCTAssertTrue(greyed, "the visible tile turns grey + オフライン in place")
+        XCTAssertTrue(cv.cellForItem(at: IndexPath(item: 0, section: 0)) === cell,
+                      "redrawn by the cell itself, not replaced")
+
+        model.online.reportSuccess()
+        let restored = try await waitUntil { firstTileLook(cv) == onlineLook }
+        XCTAssertTrue(restored, "back to the online look when connectivity returns")
     }
 
     /// Opt-in perf monitor: every tile that appears opens a span for its

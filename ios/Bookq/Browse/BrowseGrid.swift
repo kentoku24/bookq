@@ -105,9 +105,11 @@ private struct BrowseCellEnvironmentModifier: ViewModifier {
 /// construction), item ids are stable, and an update either applies a
 /// new snapshot (membership/order changed: surviving cells move, they
 /// are not rebuilt) or reconfigures in place only the items whose
-/// content changed. Progress, download and visibility changes never
-/// touch the collection view at all: the hosted cells observe those
-/// stores themselves.
+/// content changed. Progress, download, visibility and connectivity
+/// changes never touch the collection view at all: the hosted cells
+/// observe those stores themselves (connectivity included — the library
+/// store publishes nothing when only that flips, so a cell judging the
+/// greying through it alone would keep its online look).
 ///
 /// Taps stay SwiftUI `Button`s (gesture-based, so a drag that starts on
 /// a tile scrolls — unlike a cell-covering UIButton, which

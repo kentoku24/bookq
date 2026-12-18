@@ -20,6 +20,10 @@ struct BrowseTileCell: View {
     @EnvironmentObject private var progress: ReadingProgressStore
     @EnvironmentObject private var offline: OfflineStore
     @EnvironmentObject private var visibility: VisibilityStore
+    /// Observed here, not through `library`: the grid reconfigures a cell
+    /// only when its item changes, and nothing else publishes when only
+    /// connectivity flips (BrowseGrid).
+    @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
@@ -32,7 +36,8 @@ struct BrowseTileCell: View {
         // spec §6 greying — leaf tiles without a download record render
         // dimmed + badged (the tap is rejected in `openWork`).
         let unavailable = library.tileUnavailable(
-            path: path, episodeLike: BrowseModel.hasOnlyImages(node))
+            path: path, episodeLike: BrowseModel.hasOnlyImages(node),
+            isOnline: online.isOnline)
         ZStack(alignment: rowMode ? .trailing : .topTrailing) {
             Button(action: onTap) {
                 FolderTileView(
@@ -162,6 +167,8 @@ struct SelfTileCell: View {
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var offline: OfflineStore
+    /// Observed for the greying — see `BrowseTileCell.online`.
+    @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
@@ -169,7 +176,8 @@ struct SelfTileCell: View {
         let rowMode = layout != .tile
         // spec §6: a self tile is always episode-like — grey unless its
         // own record is downloaded.
-        let unavailable = library.tileUnavailable(path: path, episodeLike: true)
+        let unavailable = library.tileUnavailable(path: path, episodeLike: true,
+                                                  isOnline: online.isOnline)
         ZStack(alignment: rowMode ? .trailing : .topTrailing) {
             Button {
                 model.openWork(path, sourceID: "self:\(path)")
