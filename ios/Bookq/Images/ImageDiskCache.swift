@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Raw-byte cache for fetched images:
@@ -9,10 +10,29 @@ import Foundation
 /// per host|account like the offline store, so a server or account switch
 /// can never serve another scope's pages.
 ///
+/// Each file carries the server's ETag and the time its bytes were last
+/// confirmed current, as extended attributes of the file itself. They
+/// travel with the inode: a replacement (temp file + rename) swaps bytes
+/// and metadata in one step, and a read takes both from one open file, so
+/// bytes are never paired with another version's ETag.
+///
 /// Every member does synchronous file I/O or hashing — call them only
 /// from a detached task, never from the main actor or `ImagePipeline`'s
 /// own executor.
 struct ImageDiskCache: Sendable {
+    /// Cached bytes and what is known about their freshness.
+    struct Entry: Sendable {
+        let data: Data
+        /// The server's ETag for these bytes; nil when it sent none.
+        let etag: String?
+        /// When the bytes were fetched or last confirmed by a 304; nil
+        /// when unknown.
+        let validatedAt: Date?
+    }
+
+    private static let etagAttribute = "dev.bookq.image.etag"
+    private static let validatedAttribute = "dev.bookq.image.validated"
+
     let directory: URL
 
     init(root: URL, scope: String) {
@@ -25,26 +45,36 @@ struct ImageDiskCache: Sendable {
                             directoryHint: .notDirectory)
     }
 
-    /// Cached bytes (memory-mapped) or nil. A hit refreshes the file's
-    /// modification date — `trim` evicts by that date, so this is the
-    /// LRU "use" signal.
-    func read(_ url: URL) -> Data? {
-        let file = fileURL(for: url)
-        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-              !data.isEmpty else { return nil }
-        try? FileManager.default.setAttributes(
-            [.modificationDate: Date()], ofItemAtPath: file.path)
-        return data
+    /// Cached bytes (memory-mapped) with their metadata, or nil. A hit
+    /// refreshes the file's modification date — `trim` evicts by that
+    /// date, so this is the LRU "use" signal.
+    ///
+    /// Mapping is safe because no file here is ever rewritten in place:
+    /// writes rename a new file over the name and removals unlink, so a
+    /// mapped inode keeps its bytes for as long as the `Data` lives.
+    func read(_ url: URL) -> Entry? {
+        let fd = open(fileURL(for: url).path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard let data = Self.mapContents(of: fd) else { return nil }
+        let etag = Self.attribute(Self.etagAttribute, of: fd)
+            .map { String(decoding: $0, as: UTF8.self) }
+        let validatedAt = Self.attribute(Self.validatedAttribute, of: fd)
+            .flatMap { TimeInterval(String(decoding: $0, as: UTF8.self)) }
+            .map { Date(timeIntervalSince1970: $0) }
+        _ = futimes(fd, nil)
+        return Entry(data: data, etag: etag, validatedAt: validatedAt)
     }
 
-    /// Writes `data` to a temp file beside its final name, then renames it
-    /// into place — so a crash or a concurrent read never sees a
-    /// half-written image. The rename happens under `gate` and only while
-    /// `generation` (captured before the bytes were fetched) is current:
-    /// a write issued before a clear never reappears after it. False when
-    /// nothing was stored.
+    /// Writes `data` with its metadata to a temp file beside its final
+    /// name, then renames it into place — so a crash or a concurrent read
+    /// never sees a half-written image, nor new bytes with an old ETag.
+    /// The rename happens under `gate` and only while `generation`
+    /// (captured before the bytes were fetched) is current: a write
+    /// issued before a clear never reappears after it. False when nothing
+    /// was stored.
     @discardableResult
-    func write(_ data: Data, for url: URL,
+    func write(_ data: Data, etag: String?, validatedAt: Date, for url: URL,
                generation: UInt64, gate: ImageDiskGeneration) -> Bool {
         // Cheap early exit; the authoritative check is at the rename.
         guard gate.current == generation else { return false }
@@ -62,6 +92,12 @@ struct ImageDiskCache: Sendable {
             try? fm.removeItem(at: temp)
             return false
         }
+        // Metadata is best effort: bytes stored without it are simply
+        // never revalidated, which is what every entry did before.
+        Self.setAttribute(Self.validatedAttribute, Self.encode(validatedAt), path: temp.path)
+        if let etag {
+            Self.setAttribute(Self.etagAttribute, Data(etag.utf8), path: temp.path)
+        }
         let moved = gate.ifCurrent(generation) {
             rename(temp.path, final.path) == 0
         } ?? false
@@ -69,9 +105,67 @@ struct ImageDiskCache: Sendable {
         return moved
     }
 
+    /// A 304: the bytes are still current as of `date`. Only the stamp
+    /// changes (the bytes and the file's LRU date stay). False when the
+    /// entry is gone or a clear moved past `generation`.
+    @discardableResult
+    func markValidated(_ url: URL, at date: Date,
+                       generation: UInt64, gate: ImageDiskGeneration) -> Bool {
+        let path = fileURL(for: url).path
+        return gate.ifCurrent(generation) {
+            Self.setAttribute(Self.validatedAttribute, Self.encode(date), path: path)
+        } ?? false
+    }
+
+    /// Drops one entry — bytes the server replaced but whose replacement
+    /// could not be stored, so the next load fetches anew instead of
+    /// serving them again.
+    @discardableResult
+    func remove(_ url: URL, generation: UInt64, gate: ImageDiskGeneration) -> Bool {
+        let path = fileURL(for: url).path
+        return gate.ifCurrent(generation) { unlink(path) == 0 } ?? false
+    }
+
+    // MARK: - File primitives
+
+    /// The whole file behind `fd`, memory-mapped; nil when empty or the
+    /// mapping fails (the caller treats that as a miss).
+    private static func mapContents(of fd: Int32) -> Data? {
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_size > 0 else { return nil }
+        let size = Int(info.st_size)
+        guard let base = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0),
+              base != UnsafeMutableRawPointer(bitPattern: -1) else { return nil }
+        return Data(bytesNoCopy: base, count: size, deallocator: .custom { pointer, count in
+            _ = munmap(pointer, count)
+        })
+    }
+
+    private static func attribute(_ name: String, of fd: Int32) -> Data? {
+        let size = fgetxattr(fd, name, nil, 0, 0, 0)
+        guard size > 0 else { return nil }
+        var value = Data(count: size)
+        let read = value.withUnsafeMutableBytes {
+            fgetxattr(fd, name, $0.baseAddress, size, 0, 0)
+        }
+        return read == size ? value : nil
+    }
+
+    @discardableResult
+    private static func setAttribute(_ name: String, _ value: Data, path: String) -> Bool {
+        value.withUnsafeBytes {
+            setxattr(path, name, $0.baseAddress, value.count, 0, 0)
+        } == 0
+    }
+
+    private static func encode(_ date: Date) -> Data {
+        Data(String(date.timeIntervalSince1970).utf8)
+    }
+
+
     // MARK: - Whole-cache maintenance (all scopes under root)
 
-    private struct Entry {
+    private struct FileRecord {
         var url: URL
         var bytes: Int64
         var modified: Date
@@ -81,19 +175,19 @@ struct ImageDiskCache: Sendable {
     /// `nextObject()` instead of `for-in`: the enumerator's iterator is
     /// unavailable from async contexts, and this keeps the helper usable
     /// from any of them.
-    private static func entries(under root: URL) -> [Entry] {
+    private static func entries(under root: URL) -> [FileRecord] {
         let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey,
                                       .fileSizeKey, .contentModificationDateKey]
         guard let walker = FileManager.default.enumerator(
             at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
         else { return [] }
-        var out: [Entry] = []
+        var out: [FileRecord] = []
         let keySet = Set(keys)
         while let item = walker.nextObject() as? URL {
             guard let values = try? item.resourceValues(forKeys: keySet),
                   values.isRegularFile == true else { continue }
             let bytes = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-            out.append(Entry(url: item, bytes: bytes,
+            out.append(FileRecord(url: item, bytes: bytes,
                              modified: values.contentModificationDate ?? .distantPast))
         }
         return out

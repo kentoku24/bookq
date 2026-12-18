@@ -1,3 +1,4 @@
+import BookqCore
 import os
 import UIKit
 import XCTest
@@ -37,17 +38,91 @@ final class ImagePipelineTests: XCTestCase {
     /// own and turn "was cancelled" into "completed".
     nonisolated private static let untilCancelled: UInt64 = 60_000_000_000
 
-    private func makePipeline() -> ImagePipeline {
+    private func makePipeline(
+        revalidationBackoff: RevalidationBackoff = RevalidationBackoff()
+    ) -> ImagePipeline {
         ImagePipeline(diskRoot: diskRoot, memoryLimitBytes: 64 * 1024 * 1024,
-                      aspectRatioFile: nil)
+                      aspectRatioFile: nil, revalidationBackoff: revalidationBackoff)
     }
 
+    /// A server that sends no ETag: bytes are cached but never re-checked.
     private static func config(
         scope: String = "h|a@x",
         fetch: @escaping @Sendable (URL) async throws -> Data,
         offlineFile: @escaping @Sendable (URL) async -> URL? = { _ in nil }
     ) -> ImagePipeline.Configuration {
-        ImagePipeline.Configuration(scope: scope, fetch: fetch, offlineFile: offlineFile)
+        ImagePipeline.Configuration(
+            scope: scope,
+            fetch: { url, _ in .data(try await fetch(url), etag: nil) },
+            offlineFile: offlineFile)
+    }
+
+    /// The full fetch: the second argument is the If-None-Match ETag
+    /// (nil on a plain fetch).
+    private static func conditionalConfig(
+        scope: String = "h|a@x",
+        fetch: @escaping @Sendable (URL, String?) async throws -> ImageFetchResult
+    ) -> ImagePipeline.Configuration {
+        ImagePipeline.Configuration(scope: scope, fetch: fetch)
+    }
+
+    private static let day: TimeInterval = 24 * 60 * 60
+
+    /// Puts `data` in the pipeline's disk cache as bytes fetched (or last
+    /// confirmed) `age` seconds ago with `etag` — what an earlier launch
+    /// would have left.
+    private func seedDisk(_ data: Data, etag: String?, age: TimeInterval,
+                          url: URL, scope: String = "h|a@x") {
+        let gate = ImageDiskGeneration()
+        let stored = ImageDiskCache(root: diskRoot, scope: scope).write(
+            data, etag: etag, validatedAt: Date().addingTimeInterval(-age), for: url,
+            generation: gate.current, gate: gate)
+        XCTAssertTrue(stored, "could not seed the disk cache")
+    }
+
+    /// The default scope's disk cache — a Sendable value the polling
+    /// closures can read from.
+    private var disk: ImageDiskCache { ImageDiskCache(root: diskRoot, scope: "h|a@x") }
+
+    /// A one-shot gate a stub fetch can park on until the test opens it.
+    private final class Latch: Sendable {
+        private struct State {
+            var open = false
+            var waiters: [CheckedContinuation<Void, Never>] = []
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        var isOpen: Bool { state.withLock { $0.open } }
+
+        func wait() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let resumeNow = state.withLock { s -> Bool in
+                    if s.open { return true }
+                    s.waiters.append(continuation)
+                    return false
+                }
+                if resumeNow { continuation.resume() }
+            }
+        }
+
+        func open() {
+            let waiters = state.withLock { s -> [CheckedContinuation<Void, Never>] in
+                s.open = true
+                defer { s.waiters = [] }
+                return s.waiters
+            }
+            for waiter in waiters { waiter.resume() }
+        }
+    }
+
+    /// Thread-safe last-value box for what a stub fetch saw.
+    private final class Box<Value: Sendable>: Sendable {
+        private let state: OSAllocatedUnfairLock<Value>
+        init(_ value: Value) { state = OSAllocatedUnfairLock(initialState: value) }
+        var value: Value {
+            get { state.withLock { $0 } }
+            set { state.withLock { $0 = newValue } }
+        }
     }
 
     /// Opaque PNG of exactly `width`×`height` pixels.
@@ -251,15 +326,18 @@ final class ImagePipelineTests: XCTestCase {
         let disk = ImageDiskCache(root: diskRoot, scope: "h|a@x")
         let url = try Self.pageURL("a/1.png")
         let png = Self.makePNG(width: 4, height: 6)
-        XCTAssertTrue(disk.write(png, for: url, generation: gate.current, gate: gate))
+        XCTAssertTrue(disk.write(png, etag: nil, validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
         XCTAssertNotNil(disk.read(url))
         let issuedBefore = gate.current
         ImageDiskCache.clear(root: diskRoot, gate: gate)
         XCTAssertNil(disk.read(url), "cleared bytes are still readable")
-        XCTAssertFalse(disk.write(png, for: url, generation: issuedBefore, gate: gate),
+        XCTAssertFalse(disk.write(png, etag: nil, validatedAt: Date(), for: url,
+                                  generation: issuedBefore, gate: gate),
                        "a write from before the clear came back")
         XCTAssertNil(disk.read(url))
-        XCTAssertTrue(disk.write(png, for: url, generation: gate.current, gate: gate))
+        XCTAssertTrue(disk.write(png, etag: nil, validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
         XCTAssertNotNil(disk.read(url))
     }
 
@@ -466,6 +544,237 @@ final class ImagePipelineTests: XCTestCase {
         let cancelled = await waitUntil { fetchCancelled.value == 1 }
         XCTAssertTrue(cancelled, "released prefetch kept fetching")
         XCTAssertNil(slow.cached(request))
+    }
+
+    // MARK: - ETag revalidation
+
+    /// The disk cache keeps the server's ETag and the time the bytes were
+    /// last confirmed; a file without them (older format) reads as bytes
+    /// with no ETag.
+    func testDiskCacheKeepsETagAndValidationTime() throws {
+        let gate = ImageDiskGeneration()
+        let disk = ImageDiskCache(root: diskRoot, scope: "h|a@x")
+        let url = try Self.pageURL("a/1.png")
+        let png = Self.makePNG(width: 4, height: 6)
+        let fetchedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(disk.write(png, etag: "\"e1\"", validatedAt: fetchedAt, for: url,
+                                 generation: gate.current, gate: gate))
+        let entry = try XCTUnwrap(disk.read(url))
+        XCTAssertEqual(entry.data, png)
+        XCTAssertEqual(entry.etag, "\"e1\"")
+        XCTAssertEqual(try XCTUnwrap(entry.validatedAt).timeIntervalSince1970,
+                       fetchedAt.timeIntervalSince1970, accuracy: 0.001)
+
+        let later = fetchedAt.addingTimeInterval(Self.day)
+        XCTAssertTrue(disk.markValidated(url, at: later, generation: gate.current, gate: gate))
+        let validated = try XCTUnwrap(disk.read(url))
+        XCTAssertEqual(validated.data, png)
+        XCTAssertEqual(validated.etag, "\"e1\"")
+        XCTAssertEqual(try XCTUnwrap(validated.validatedAt).timeIntervalSince1970,
+                       later.timeIntervalSince1970, accuracy: 0.001)
+
+        let legacy = try Self.pageURL("a/legacy.png")
+        try FileManager.default.createDirectory(at: disk.directory,
+                                                withIntermediateDirectories: true)
+        try png.write(to: disk.fileURL(for: legacy))
+        let plain = try XCTUnwrap(disk.read(legacy))
+        XCTAssertEqual(plain.data, png)
+        XCTAssertNil(plain.etag)
+        XCTAssertNil(plain.validatedAt)
+    }
+
+    /// Stale bytes are served from the disk cache at once — the image
+    /// arrives while the conditional request is still held — and checked
+    /// in the background with their ETag. A 304 moves the stamp forward,
+    /// keeps the decode, and a fresh entry is not checked again.
+    func testStaleBytesShowAtOnceAndA304RefreshesTheStamp() async throws {
+        let disk = self.disk
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(png, etag: "\"e1\"", age: 2 * Self.day, url: url)
+        let plain = Counter()
+        let conditional = Counter()
+        let sentETag = Box<String?>(nil)
+        let latch = Latch()
+        defer { latch.open() }
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            guard let etag else {
+                plain.increment()
+                return .data(png, etag: "\"e1\"")
+            }
+            sentETag.value = etag
+            conditional.increment()
+            await latch.wait()
+            return .notModified
+        }))
+        let request = ImageRequest(url: url, target: .original)
+        // Should the load ever wait for the revalidation, the test fails
+        // below instead of hanging.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            latch.open()
+        }
+        let image = try await pipeline.image(request)
+        XCTAssertFalse(latch.isOpen, "the load waited for the conditional request")
+        XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+        XCTAssertEqual(plain.value, 0, "stale bytes must be served, not refetched")
+        let started = await waitUntil { conditional.value == 1 }
+        XCTAssertTrue(started, "stale bytes were not revalidated")
+        XCTAssertEqual(sentETag.value, "\"e1\"")
+
+        latch.open()
+        let stamped = await waitUntil {
+            (disk.read(url)?.validatedAt ?? .distantPast)
+                > Date().addingTimeInterval(-60)
+        }
+        XCTAssertTrue(stamped, "a 304 did not move the validation time forward")
+        XCTAssertEqual(disk.read(url)?.data, png)
+        XCTAssertNotNil(pipeline.cached(request), "a 304 dropped the decode")
+        let settled = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
+        XCTAssertTrue(settled)
+
+        pipeline.clearMemory()
+        _ = try await pipeline.image(request)
+        let pending = await pipeline.pendingRevalidationCount
+        XCTAssertEqual(pending, 0, "freshly validated bytes were checked again")
+        XCTAssertEqual(conditional.value, 1)
+        XCTAssertEqual(plain.value, 0)
+    }
+
+    /// Changed bytes (a 200 to the conditional request) replace the cached
+    /// ones with their new ETag and drop every decode of the old bytes;
+    /// the next load decodes the new bytes from disk, without a fetch.
+    func testChangedBytesReplaceTheCacheAndDropOldDecodes() async throws {
+        let disk = self.disk
+        let old = Self.makePNG(width: 40, height: 60)
+        let new = Self.makePNG(width: 80, height: 120)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(old, etag: "\"e1\"", age: 2 * Self.day, url: url)
+        let plain = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            if etag == nil { plain.increment() }
+            return .data(new, etag: "\"e2\"")
+        }))
+        let request = ImageRequest(url: url, target: .original)
+        let small = ImageRequest(url: url, target: .fit(width: 20, height: 20))
+        let first = try await pipeline.image(request)
+        XCTAssertEqual(first.sourcePixelSize, CGSize(width: 40, height: 60),
+                       "the cached bytes come first")
+        let replaced = await waitUntil {
+            disk.read(url)?.etag == "\"e2\""
+        }
+        XCTAssertTrue(replaced, "changed bytes did not replace the cached ones")
+        XCTAssertEqual(disk.read(url)?.data, new)
+        let dropped = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
+        XCTAssertTrue(dropped)
+        XCTAssertNil(pipeline.cached(request), "a decode of the old bytes survived")
+        XCTAssertNil(pipeline.cached(small))
+        XCTAssertNil(pipeline.cachedAnySize(for: url))
+
+        let second = try await pipeline.image(request)
+        XCTAssertEqual(second.sourcePixelSize, CGSize(width: 80, height: 120))
+        XCTAssertEqual(plain.value, 0, "the new bytes come from the disk cache")
+    }
+
+    /// A 200 with the very bytes already cached (the ETag moved, the image
+    /// did not) only refreshes the metadata; the decodes stay.
+    func testSameBytesUnderANewETagKeepTheDecodes() async throws {
+        let disk = self.disk
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(png, etag: "\"e1\"", age: 2 * Self.day, url: url)
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, _ in .data(png, etag: "\"e2\"") }))
+        let request = ImageRequest(url: url, target: .original)
+        _ = try await pipeline.image(request)
+        let updated = await waitUntil {
+            disk.read(url)?.etag == "\"e2\""
+        }
+        XCTAssertTrue(updated)
+        let settled = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
+        XCTAssertTrue(settled)
+        XCTAssertNotNil(pipeline.cached(request), "unchanged bytes dropped the decode")
+    }
+
+    /// While the server cannot be reached, one failed revalidation pauses
+    /// all of them: neither another stale image nor the same one sends a
+    /// second doomed request. A plain fetch that reaches the server lifts
+    /// the pause.
+    func testUnreachableServerPausesRevalidation() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let first = try Self.pageURL("a/1.png")
+        let second = try Self.pageURL("a/2.png")
+        seedDisk(png, etag: "\"e1\"", age: 2 * Self.day, url: first)
+        seedDisk(png, etag: "\"e2\"", age: 2 * Self.day, url: second)
+        let conditional = Counter()
+        let online = Box(false)
+        // An hour-long pause, so a slow host cannot outlast it mid-test.
+        let pipeline = makePipeline(
+            revalidationBackoff: RevalidationBackoff(base: 3600, cap: 3600))
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            if etag != nil {
+                conditional.increment()
+                if !online.value { throw URLError(.notConnectedToInternet) }
+                return .notModified
+            }
+            return .data(png, etag: "\"new\"")
+        }))
+        _ = try await pipeline.image(ImageRequest(url: first, target: .original))
+        let attempted = await waitUntil { conditional.value == 1 }
+        XCTAssertTrue(attempted)
+        let failed = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
+        XCTAssertTrue(failed)
+
+        _ = try await pipeline.image(ImageRequest(url: second, target: .original))
+        pipeline.clearMemory()
+        _ = try await pipeline.image(ImageRequest(url: first, target: .original))
+        let pending = await pipeline.pendingRevalidationCount
+        XCTAssertEqual(pending, 0, "a revalidation started while paused")
+        XCTAssertEqual(conditional.value, 1, "the unreachable server was asked again")
+
+        // Back online: a plain fetch gets through, and re-checks resume.
+        online.value = true
+        _ = try await pipeline.image(ImageRequest(url: try Self.pageURL("a/3.png"),
+                                                  target: .original))
+        pipeline.clearMemory()
+        _ = try await pipeline.image(ImageRequest(url: second, target: .original))
+        let resumed = await waitUntil { conditional.value == 2 }
+        XCTAssertTrue(resumed, "revalidation stayed paused after the server answered")
+    }
+
+    /// A 404 to the conditional request is the server's answer about that
+    /// image, not an outage: the cached bytes stay, the image is not asked
+    /// about again for an interval, and other images keep revalidating.
+    func testNotFoundKeepsBytesWithoutPausingOthers() async throws {
+        let disk = self.disk
+        let png = Self.makePNG(width: 40, height: 60)
+        let gone = try Self.pageURL("a/gone.png")
+        let other = try Self.pageURL("a/other.png")
+        seedDisk(png, etag: "\"g\"", age: 2 * Self.day, url: gone)
+        seedDisk(png, etag: "\"o\"", age: 2 * Self.day, url: other)
+        let conditional = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { url, etag in
+            guard etag != nil else { return .data(png, etag: nil) }
+            conditional.increment()
+            if url.lastPathComponent == "gone.png" { throw APIError.status(404) }
+            return .notModified
+        }))
+        _ = try await pipeline.image(ImageRequest(url: gone, target: .original))
+        let stamped = await waitUntil {
+            (disk.read(gone)?.validatedAt ?? .distantPast)
+                > Date().addingTimeInterval(-60)
+        }
+        XCTAssertTrue(stamped, "a 404 left the bytes due for another check")
+        XCTAssertEqual(disk.read(gone)?.data, png)
+        let settled = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
+        XCTAssertTrue(settled)
+
+        _ = try await pipeline.image(ImageRequest(url: other, target: .original))
+        let checked = await waitUntil { conditional.value == 2 }
+        XCTAssertTrue(checked, "a 404 paused revalidation of other images")
     }
 
     #if DEBUG

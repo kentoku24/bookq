@@ -263,9 +263,30 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - メモリは `ImageMemoryCache`（上限 min(物理メモリ/8, 384MB)、メモリ警告で破棄）。
   表紙（`/thumb/`・`thumb-sprite`。ページ一覧のサムネイルも含む）に 1/4、ページ
   （`/view/`・`/image/`）に残りを割り当て、別々の `NSCache` に入れるので、大きな
-  ページが表紙を追い出さない（`BookqCore.ImageCacheClass` / `ImageMemoryBudget`）。ディスクは
-  `Caches/BookqImages/<sha256(scope) 先頭16>/<sha256(url)>`、1.5GB 超で 80% まで
-  古い順に削る。scope は `host|email` — アカウント・サーバーごとに分かれる。
+  ページが表紙を追い出さない（`BookqCore.ImageCacheClass` / `ImageMemoryBudget`）。
+- ディスクは `Caches/BookqImages/<sha256(scope) 先頭16>/<sha256(url)>`、1.5GB 超で 80% まで
+  古い順に削る（書き込み 32 回に 1 回、裏で確かめる）。scope は `host|email` —
+  アカウント・サーバーごとに分かれる。
+- ETag の再検証: ディスクのファイルは、サーバーの ETag と最後に確かめた時刻を
+  拡張属性（`dev.bookq.image.etag` / `.validated`）に持つ。置き換えは一時ファイルからの
+  改名なのでバイトと ETag が一緒に入れ替わり、読み込みは 1 つの開いたファイルから
+  両方を読む。ディスクから読んだバイトが 24 時間を過ぎていたら
+  （`BookqCore.ImageRevalidationPolicy`）、そのバイトをすぐ返して表示し、裏で
+  `If-None-Match`（Bearer 付き、`BookqAPI.imageFetch`）を送る。304 なら時刻だけ
+  進め、200 で中身が変わっていればバイトを差し替えてから、その URL のデコード済みの
+  画像を捨てる（表示中の画像はそのまま、次に読み込むときから新しい画像になる）。
+  確かめるのはディスクから読んだときだけで、メモリに残っている画像は確かめない。
+  viewer-rs は `/image`・`/view`・`/thumb` の 200 に ETag を付け、一致する
+  If-None-Match に認証の確認のあと 304 を返す（`serve.rs` / `thumbs.rs`）。
+- 再検証は URL ごとに 1 本、専用の 2 枠（表示の取得と枠を取り合わない）、同時に
+  64 本まで。サーバーに届かなかったとき（通信エラー、5xx、401/403/408/429、画像で
+  ない 200）は、再検証を全体で止める（30 秒から倍々で最大 15 分、
+  `RevalidationBackoff`）。どの画像の取得でもサーバーが答えれば再開する。404 などは
+  その画像についての答えなので、バイトを残して時刻を進める。ETag の無いバイトは
+  再検証しない。
+- 古いバイトのデコードが新しいバイトの結果を上書きしないよう、メモリキャッシュは
+  URL ごとの版を持つ。取得の前に版を控え、差し替えで版が進んでいたら、そのデコードは
+  呼び出し元には返すがキャッシュには入れない。
 - `configure`/`reset` で epoch を進め、それ以前に始まったジョブの結果はキャッシュに
   書かない。設定画面に画像キャッシュの容量と消去がある。
 - 消去（`ImageDiskCache.clear`）は世代を進めてから、ルートを `BookqImages.trash-<uuid>`

@@ -11,12 +11,34 @@ import os
 /// pages can never evict the library grid's covers. A URL always maps to
 /// the same side (`ImageCacheClass`), so every lookup reads one cache.
 ///
-/// NSCache is thread-safe; the index has its own lock — hence
+/// Every entry records the version of its URL's bytes it was decoded
+/// from. `invalidate(_:)` — the server replaced the bytes — bumps the
+/// version and drops the URL's entries. A decode of the old bytes that
+/// finishes afterwards is refused by `insert`, and an old entry the
+/// bounded index lost track of fails the version check on lookup, so a
+/// late decode can never overwrite or outlive the newer bytes.
+///
+/// NSCache is thread-safe on its own; the index and the versions sit
+/// behind one lock, held across each check-and-insert and each
+/// bump-and-remove so the two can never interleave — hence
 /// `@unchecked Sendable`.
 final class ImageMemoryCache: @unchecked Sendable {
     private final class Entry {
         let image: DecodedImage
-        init(_ image: DecodedImage) { self.image = image }
+        let version: UInt64
+        init(_ image: DecodedImage, version: UInt64) {
+            self.image = image
+            self.version = version
+        }
+    }
+
+    private struct Index {
+        var variants: [String: [ImageRequest.Target]] = [:]
+        /// Per-URL byte version; absent = 0. Only URLs whose bytes were
+        /// replaced get an entry, and none is ever reset (not even by
+        /// `removeAll`): a reset could let a decode that started before
+        /// the replacement match again.
+        var versions: [String: UInt64] = [:]
     }
 
     /// Bounds the index; past this many URLs it is simply reset (lookups
@@ -26,7 +48,7 @@ final class ImageMemoryCache: @unchecked Sendable {
 
     private let thumbnails = NSCache<NSString, Entry>()
     private let pages = NSCache<NSString, Entry>()
-    private let variants = OSAllocatedUnfairLock<[String: [ImageRequest.Target]]>(initialState: [:])
+    private let index = OSAllocatedUnfairLock(initialState: Index())
 
     /// `costLimit` is the whole budget in bytes; it is split between
     /// thumbnails and pages by `ImageMemoryBudget.split`.
@@ -48,24 +70,52 @@ final class ImageMemoryCache: @unchecked Sendable {
         }
     }
 
-    func insert(_ image: DecodedImage, for request: ImageRequest) {
+    /// The version of `url`'s bytes now. Take it *before* reading the
+    /// bytes: a replacement landing in between then makes the decode's
+    /// insert fail, instead of an old decode passing as new.
+    func version(for url: URL) -> UInt64 {
+        let urlKey = url.absoluteString
+        return index.withLock { $0.versions[urlKey] ?? 0 }
+    }
+
+    /// Stores `image`, decoded from bytes at `version`. Returns false and
+    /// stores nothing when the URL's bytes were replaced since.
+    @discardableResult
+    func insert(_ image: DecodedImage, for request: ImageRequest, version: UInt64) -> Bool {
         let urlKey = request.url.absoluteString
+        let key = Self.key(urlKey, request.target)
         let px = image.pixelSize
         let cost = max(Int(px.width * px.height * 4), 1)
-        cache(for: request.url).setObject(
-            Entry(image), forKey: Self.key(urlKey, request.target), cost: cost)
+        let cache = cache(for: request.url)
+        let entry = Entry(image, version: version)
         let target = request.target
-        variants.withLock { index in
-            if index[urlKey] == nil, index.count >= Self.maxIndexedURLs {
-                index.removeAll(keepingCapacity: true)
+        return index.withLockUnchecked { state -> Bool in
+            guard (state.versions[urlKey] ?? 0) == version else { return false }
+            cache.setObject(entry, forKey: key, cost: cost)
+            if state.variants[urlKey] == nil, state.variants.count >= Self.maxIndexedURLs {
+                state.variants.removeAll(keepingCapacity: true)
             }
-            var list = index[urlKey] ?? []
+            var list = state.variants[urlKey] ?? []
             list.removeAll { $0 == target }
             list.append(target)
             if list.count > Self.maxVariantsPerURL {
                 list.removeFirst(list.count - Self.maxVariantsPerURL)
             }
-            index[urlKey] = list
+            state.variants[urlKey] = list
+            return true
+        }
+    }
+
+    /// `url`'s bytes were replaced: every decode of the old bytes goes,
+    /// and decodes of them still in flight will not be stored.
+    func invalidate(_ url: URL) {
+        let urlKey = url.absoluteString
+        let cache = cache(for: url)
+        index.withLockUnchecked { state in
+            state.versions[urlKey, default: 0] &+= 1
+            for target in state.variants.removeValue(forKey: urlKey) ?? [] {
+                cache.removeObject(forKey: Self.key(urlKey, target))
+            }
         }
     }
 
@@ -74,12 +124,15 @@ final class ImageMemoryCache: @unchecked Sendable {
     func covering(_ request: ImageRequest) -> DecodedImage? {
         let urlKey = request.url.absoluteString
         let cache = cache(for: request.url)
-        if let exact = cache.object(forKey: Self.key(urlKey, request.target)) {
+        let (targets, version) = lookupState(urlKey)
+        if let exact = cache.object(forKey: Self.key(urlKey, request.target)),
+           exact.version == version {
             return exact.image
         }
         var best: DecodedImage?
-        for target in targets(for: urlKey) where target != request.target {
+        for target in targets where target != request.target {
             guard let entry = cache.object(forKey: Self.key(urlKey, target)),
+                  entry.version == version,
                   entry.image.covers(request.target) else { continue }
             if let current = best, Self.area(current) <= Self.area(entry.image) { continue }
             best = entry.image
@@ -91,23 +144,26 @@ final class ImageMemoryCache: @unchecked Sendable {
     func largest(for url: URL) -> DecodedImage? {
         let urlKey = url.absoluteString
         let cache = cache(for: url)
+        let (targets, version) = lookupState(urlKey)
         var best: DecodedImage?
-        for target in targets(for: urlKey) {
-            guard let entry = cache.object(forKey: Self.key(urlKey, target)) else { continue }
+        for target in targets {
+            guard let entry = cache.object(forKey: Self.key(urlKey, target)),
+                  entry.version == version else { continue }
             if let current = best, Self.area(current) >= Self.area(entry.image) { continue }
             best = entry.image
         }
         return best
     }
 
+    /// Drops every decode (memory warning, scope change). Versions stay.
     func removeAll() {
         thumbnails.removeAllObjects()
         pages.removeAllObjects()
-        variants.withLock { $0.removeAll() }
+        index.withLock { $0.variants.removeAll() }
     }
 
-    private func targets(for urlKey: String) -> [ImageRequest.Target] {
-        variants.withLock { $0[urlKey] ?? [] }
+    private func lookupState(_ urlKey: String) -> ([ImageRequest.Target], UInt64) {
+        index.withLock { ($0.variants[urlKey] ?? [], $0.versions[urlKey] ?? 0) }
     }
 
     private static func area(_ image: DecodedImage) -> CGFloat {
