@@ -227,4 +227,29 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
             atPath: dir.path), [])
     }
+
+    /// `-uitestReset` removes the library's tree snapshots — the files
+    /// `LibraryStore` writes, for any host — and nothing else in
+    /// Application Support.
+    func testUITestResetWipesTreeSnapshots() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("uitest-tree-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let snapshots = [LibraryStore.snapshotFileName(host: "127.0.0.1"),
+                         LibraryStore.snapshotFileName(host: "bookq.example.ts.net"),
+                         LibraryStore.snapshotFileName(host: nil)]
+        let others = ["bookq-aspect-ratios.json", "treekeeper.json", "tree-notes.txt"]
+        for name in snapshots + others {
+            try Data("{}".utf8).write(to: dir.appendingPathComponent(name))
+        }
+        // The name the store has always written: the host with every byte
+        // but [A-Za-z0-9_-] escaped.
+        XCTAssertEqual(snapshots[0], "tree-127%2E0%2E0%2E1.json")
+
+        AppModel.wipeUITestTreeSnapshots(in: dir)
+
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), others.sorted())
+    }
 }

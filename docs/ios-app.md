@@ -784,8 +784,10 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   （または `BOOKQ_UI_TEST_RESET`）で起動毎に永続状態を初期化する —
   ローカルの読書位置・pair-sync・レイアウト設定・読書設定（`bookq.reader.*`）を
   init で wipe し、Documents/ 配下のオフラインダウンロード、画像キャッシュ
-  （`Caches/BookqImages`・アスペクト比ストア）とサーバー側の
-  reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
+  （`Caches/BookqImages`・アスペクト比ストア）、ライブラリの木のスナップショット
+  （Application Support の `tree-<host>.json`。前のテストの木が最初の描画に出ないよう、
+  `LibraryStore` を作る前に消す。`ai/ios-reading-ux-rewrite` 9e322b88 の 935600a8）
+  とサーバー側の reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
   テスト間の状態持ち越しによるフレーク防止（#551）。タップ対象は
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
