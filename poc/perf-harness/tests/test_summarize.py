@@ -124,7 +124,7 @@ def make_payload(scenario: str = "reader-tap", cache_state: str = "cold", arm: s
             "prefetchAhead": 8, "prefetchBehind": 3, "textureBudgetMiB": 384,
             "diskCache": optimized, "concurrency": 4 if optimized else 0,
             "nativeVsync": True, "cacheState": cache_state, "durationSec": duration,
-            "buildConfiguration": "Release", "debugCompiled": False, "developmentBuild": False,
+            "buildConfiguration": "Release", "debugCompiled": False, "developmentBuild": False, "simulatorBuilt": False,
         },
         "events": evts,
         "frames": frames_covering(window_end, pos=0.0 if scenario.startswith("reader") else None),
@@ -232,6 +232,28 @@ def test_forbid_simulator_keeps_device_artifacts_valid(tmp_path):
     payload["config"]["simulatorBuilt"] = False
     row = summarize_payload(tmp_path, payload, forbid_simulator=True)
     assert row["valid"], row.get("invalidReasons")
+
+
+def test_missing_compile_facts_fail_closed(tmp_path):
+    """An artifact too old to record compile-time facts cannot prove what it
+    was built as; presence of the facts is part of the measurement contract."""
+    payload = make_payload(arm="unity-optimized")
+    del payload["config"]["developmentBuild"]
+    row = summarize_payload(tmp_path, payload)
+    assert not row["valid"]
+    assert "unity-development-build-fact-missing" in row["invalidReasons"]
+
+    payload = make_payload(arm="swiftui-optimized")
+    del payload["config"]["debugCompiled"]
+    row = summarize_payload(tmp_path, payload)
+    assert not row["valid"]
+    assert "swiftui-debug-compiled-fact-missing" in row["invalidReasons"]
+
+    payload = make_payload(arm="unity-optimized")
+    del payload["config"]["simulatorBuilt"]
+    row = summarize_payload(tmp_path, payload, forbid_simulator=True)
+    assert not row["valid"]
+    assert "simulator-built-fact-missing" in row["invalidReasons"]
 
 
 # --- thermal / low power invalidation --------------------------------------

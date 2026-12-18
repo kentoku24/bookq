@@ -784,20 +784,33 @@ def summarize_run(path: Path, forbid_simulator: bool = False) -> dict[str, Any]:
     build_configuration = str(config.get("buildConfiguration") or "")
     if build_configuration != "Release":
         invalid.append(f"build-configuration-not-release-{build_configuration or 'missing'}")
-    if client == "swiftui" and bool(config.get("debugCompiled")):
-        invalid.append("swiftui-debug-compiled-artifact")
+    # Compile-fact presence is itself required: an artifact from a binary too
+    # old to record the fact cannot prove what it was built as, and fail-open
+    # here would exactly reproduce the "Debug passes as valid" defect class.
+    if client == "swiftui":
+        if "debugCompiled" not in config:
+            invalid.append("swiftui-debug-compiled-fact-missing")
+        elif bool(config.get("debugCompiled")):
+            invalid.append("swiftui-debug-compiled-artifact")
     # Unity iOS simulator players are ALWAYS development builds (documented
     # platform constraint: the Development Build setting applies to physical
     # device targets only). Rejecting development unconditionally would make
     # every simulator harness artifact invalid, so the compile-time
     # simulatorBuilt fact scopes the rule to device-produced artifacts. The
     # inverse direction is covered by --forbid-simulator for the device matrix.
-    if client == "unity" and bool(config.get("developmentBuild")) and not bool(config.get("simulatorBuilt")):
-        invalid.append("unity-development-build-artifact")
+    if client == "unity":
+        if "developmentBuild" not in config:
+            invalid.append("unity-development-build-fact-missing")
+        elif bool(config.get("developmentBuild")) and not bool(config.get("simulatorBuilt")):
+            invalid.append("unity-development-build-artifact")
     # Device-matrix context: a simulator-built artifact can never be a valid
-    # physical-device measurement. compile-time fact, cannot be misreported.
-    if forbid_simulator and bool(config.get("simulatorBuilt")):
-        invalid.append("simulator-built-artifact-in-device-matrix")
+    # physical-device measurement, and an artifact that cannot prove either
+    # way (missing compile-time fact) fails closed as well.
+    if forbid_simulator:
+        if "simulatorBuilt" not in config:
+            invalid.append("simulator-built-fact-missing")
+        elif bool(config.get("simulatorBuilt")):
+            invalid.append("simulator-built-artifact-in-device-matrix")
 
     # Thermal/power pressure clamps display rate and scheduler behavior on
     # physical devices. It is invisible in frame data but dominates cross-arm
