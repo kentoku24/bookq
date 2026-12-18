@@ -444,13 +444,14 @@ infra_failure() {
   # "timed out waiting" and "encountered an error" are deliberately NOT
   # treated as infra: XCUITest emits the same phrases for real assertion and
   # product timeout failures, and retrying them would mask functional bugs.
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|test runner crashed|died unexpectedly" "$log" && return 0
+  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|test runner crashed|died unexpectedly|Failed to get background assertion" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
 INFRA = re.compile(
     r"does not have a process ID|[Ff]ailed to launch|[Uu]nable to launch|"
     r"[Ff]ailed to terminate|[Ll]ost connection|[Ff]ailed to install|"
+    r"Failed to get background assertion|"
     r"testmanagerd|process exited", re.I)
 try:
     root = json.load(sys.stdin)

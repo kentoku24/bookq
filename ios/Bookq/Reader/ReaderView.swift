@@ -870,7 +870,7 @@ struct ReaderView: View {
                 "direction": directionLabel,
                 "targetSpread": String(targetSpread),
             ])
-        if let firstPage {
+        if let firstPage, activePageTurnToken != nil {
             let imageKey = "pageTurnFirstImage|\(path)#\(targetSpread)"
             PerfMonitor.shared.deferEnd(
                 PerfMonitor.shared.begin(

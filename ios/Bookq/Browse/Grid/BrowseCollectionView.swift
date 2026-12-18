@@ -138,15 +138,12 @@ struct BrowseCollectionView: UIViewRepresentable {
                 return old != new
             }
             if !changedIDs.isEmpty, var current = dataSource?.snapshot() {
-                let valid = changedIDs.filter { current.itemIdentifiers.contains($0) }
-                if !valid.isEmpty {
-                    // Reconfigure in place instead of reloading: reloadItems
-                    // dequeues a replacement cell and drops cover pixels / the
-                    // in-flight touch on the offline button during progress
-                    // updates. reconfigureItems updates the existing cell.
-                    current.reconfigureItems(valid)
-                    dataSource?.apply(current, animatingDifferences: false)
-                }
+                // changedIDs came from the ids just applied above, so every
+                // one exists in the snapshot. Filtering with
+                // current.itemIdentifiers.contains(_:) rebuilt the identifier
+                // array per item and was O(n^2) on layout-mode switches.
+                current.reconfigureItems(changedIDs)
+                dataSource?.apply(current, animatingDifferences: false)
             }
 
             updateEmptyState(collectionView, itemCount: ids.count)

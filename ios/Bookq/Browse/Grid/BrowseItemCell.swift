@@ -221,6 +221,11 @@ final class BrowseItemCell: UICollectionViewCell {
 
         mainButton.accessibilityIdentifier = model.mainAccessibilityIdentifier
         mainButton.accessibilityLabel = model.accessibilityLabel
+        let details = [model.subtitle, model.metadataText]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "、")
+        mainButton.accessibilityValue = details.isEmpty ? nil : details
         titleLabel.text = model.title
         subtitleLabel.text = model.subtitle
         subtitleLabel.isHidden = model.subtitle?.isEmpty != false
