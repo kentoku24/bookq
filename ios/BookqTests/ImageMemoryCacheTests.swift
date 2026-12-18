@@ -117,4 +117,40 @@ final class ImageMemoryCacheTests: XCTestCase {
         XCTAssertNil(cache.largest(for: thumbURL))
         XCTAssertNil(cache.largest(for: pageURL))
     }
+
+    /// A page's other renditions: the largest thumbnail of the same page,
+    /// never the URL itself, never another page; a thumbnail whose bytes
+    /// were replaced stops counting, and `removeAll` forgets them all.
+    func testLargestOtherRenditionOfAPage() throws {
+        let cache = ImageMemoryCache(costLimit: 64 * 1024 * 1024)
+        let pageURL = try Self.url("view/a/3.png")
+        let small = try Self.url("thumb/a/3.png?w=200")
+        let large = try Self.url("thumb/a/3.png?w=400")
+        let neighbour = try Self.url("thumb/a/4.png?w=800")
+        cache.insert(Self.decoded(width: 800, height: 1200),
+                     for: ImageRequest(url: pageURL, target: .fit(width: 800, height: 1200)),
+                     version: 0)
+        XCTAssertNil(cache.largestOtherRendition(ofPage: pageURL), "the page is not its own stand-in")
+        cache.insert(Self.decoded(width: 800, height: 1200),
+                     for: ImageRequest(url: neighbour, target: .fit(width: 800, height: 1200)),
+                     version: 0)
+        XCTAssertNil(cache.largestOtherRendition(ofPage: pageURL), "another page stood in")
+        cache.insert(Self.decoded(width: 100, height: 150),
+                     for: ImageRequest(url: small, target: .fit(width: 100, height: 150)),
+                     version: 0)
+        cache.insert(Self.decoded(width: 200, height: 300),
+                     for: ImageRequest(url: large, target: .fit(width: 200, height: 300)),
+                     version: 0)
+        XCTAssertEqual(cache.largestOtherRendition(ofPage: pageURL)?.pixelSize,
+                       CGSize(width: 200, height: 300))
+        // From a thumbnail, the page itself is the other rendition.
+        XCTAssertEqual(cache.largestOtherRendition(ofPage: small)?.pixelSize,
+                       CGSize(width: 800, height: 1200))
+
+        cache.invalidate(large)
+        XCTAssertEqual(cache.largestOtherRendition(ofPage: pageURL)?.pixelSize,
+                       CGSize(width: 100, height: 150))
+        cache.removeAll()
+        XCTAssertNil(cache.largestOtherRendition(ofPage: pageURL))
+    }
 }

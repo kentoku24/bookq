@@ -101,9 +101,11 @@ final class SpreadView: UIView {
         for view in pageViews { view.setResolutionFactor(factor) }
     }
 
-    /// Every page has a bitmap up (the perf monitor's "shown").
+    /// Every page has its own bitmap up (the perf monitor's "shown") — a
+    /// placeholder thumbnail does not count, or a jump would be timed to
+    /// the thumbnail instead of the page.
     var showsAllPages: Bool {
-        !pageViews.isEmpty && pageViews.allSatisfy { $0.displayedImage != nil }
+        !pageViews.isEmpty && pageViews.allSatisfy { $0.showsOwnImage }
     }
 
     /// Some page lies at least partly inside `rect` of `view` — on screen

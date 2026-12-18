@@ -297,6 +297,26 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
 - 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
   届いたら 0.15 秒フェードイン。
+- メモリに無いページは、まずメモリにあるものを出す。同じ URL の別サイズのデコードが
+  あればそれ、無ければ同じページの別のレンディション（ページ一覧の `/thumb?w=400`、
+  スクラバーの `w=200`、ブラウズの表紙など、`ImagePipeline.cachedPlaceholder`）を
+  仮の画像として出す。ページ一覧やスクラバーで遠くへ飛んだ直後も、枠ではなく
+  粗い目的のページがすぐ見える。仮の画像のために取得はしない（2 段の取得は持ち込んで
+  いない）。仮の画像はページそのものではないので、縦横比を報告せず（配置を
+  動かさない）、性能の計測の「表示した」に数えず（`showsOwnImage`）、スピナーは
+  出したままにし、ページの読み込みが失敗したら消して ⚠ の枠にする。拡大の再デコードは
+  ページ自身のリクエストから決め、本物の画像が届いたらフェードなしで置き換える
+  （`PageImageViewTests`、ページ一覧からのジャンプは `ReaderJumpPlaceholderTests`）。
+  同じページかどうかは `BookqCore.ImagePageKey` で決める: ルート（`view`・`image`・
+  `thumb`）の後ろのパスをパーセントエスケープを戻したバイト列で比べ、クエリは見ない
+  ので、NFC と NFD の名前は別のページのまま。`thumb-sprite` は 1 ページではないので
+  対象外。`ai/ios-reading-experience-rewrite` c91d5d76（高画質の読み込み中も軽い版を
+  出し続ける）と `ai/ios-reading-ux-rewrite` 9e322b88 の考え方を、取得を増やさない形で
+  入れた。
+- UI テストでは確かめていない。ページの画像はページャー（1 つのアクセシビリティ要素）
+  の中にあって XCUITest から見えず、仮の画像が見えている短い間をとらえるには
+  テスト専用の表示と遅いネットワークが要るため、セッション・ページャー・ページの
+  ビューをそのまま使う単体テスト（`ReaderJumpPlaceholderTests`）で確かめている。
 - ページの縦横比: `/api/v1/images` の任意フィールド `sizes`（画像ヘッダから読んだ
   ページ寸法、#735）を `AspectRatioStore` に入れ、画像が届く前から正しい形で並べる。
   ツリーから組み立てた章は名前しか持たないため、開いた直後に現在の章と前後の章の
@@ -437,6 +457,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   表紙（`/thumb/`・`thumb-sprite`。ページ一覧のサムネイルも含む）に 1/4、ページ
   （`/view/`・`/image/`）に残りを割り当て、別々の `NSCache` に入れるので、大きな
   ページが表紙を追い出さない（`BookqCore.ImageCacheClass` / `ImageMemoryBudget`）。
+  ページ（`ImagePageKey`）ごとに、メモリにデコードがある URL を最大 6 つ控えておき、
+  リーダーのページの仮の画像を探すのに使う（`largestOtherRendition`）。
 - ディスクは `Caches/BookqImages/<sha256(scope) 先頭16>/<sha256(url)>`、1.5GB 超で 80% まで
   古い順に削る（書き込み 32 回に 1 回、裏で確かめる）。scope は `host|email` —
   アカウント・サーバーごとに分かれる。
@@ -516,7 +538,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
 
 | 区間（HUD の名前） | 始まり | 終わり |
 |---|---|---|
-| めくり（`turn`） | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップがビューにあり、そのどれかが画面内に入った最初のフレーム |
+| めくり（`turn`） | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム |
 | 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
 | 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
 | hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |

@@ -10,6 +10,14 @@ import UIKit
 /// placeholder flash. Reused across pages by `SpreadView`; every reuse
 /// cancels the previous load so a late result can never paint the wrong
 /// page.
+///
+/// A page that is not in memory first shows what memory has of it: a
+/// smaller decode of its own bytes, else the page list's or the
+/// scrubber's thumbnail of it (`ImagePipeline.cachedPlaceholder`) — so a
+/// jump lands on the page, coarse, instead of an empty frame. A thumbnail
+/// is only a placeholder: it reports no aspect ratio, does not count as
+/// the page being shown (`showsOwnImage`), keeps the spinner, and gives
+/// way to the ⚠ frame when the page itself fails.
 @MainActor
 final class PageImageView: UIView {
     /// Delay before the spinner appears: a load that finishes sooner
@@ -35,15 +43,22 @@ final class PageImageView: UIView {
     private var activeRequest: ImageRequest?
     private var priority: ImagePriority = .normal
     private var resolutionFactor: CGFloat = 1
-    /// URL of the bitmap currently on screen — a stand-in of the same page
-    /// may stay up while a different size decodes, another page's may not.
+    /// URL of the page whose bitmap is on screen — a stand-in of the same
+    /// page may stay up while a different size decodes, another page's may
+    /// not.
     private var shownURL: URL?
+    /// The bitmap on screen is another rendition of the page (a
+    /// thumbnail), not a decode of the page's own bytes.
+    private(set) var showsPlaceholder = false
     private var loadTask: Task<Void, Never>?
     private var spinnerTask: Task<Void, Never>?
     private(set) var failed = false
 
     /// The bitmap on screen; nil while the page is an empty frame.
     var displayedImage: UIImage? { imageView.image }
+    /// A decode of the page's own bytes is on screen — not just a
+    /// placeholder thumbnail (the perf monitor's "shown").
+    var showsOwnImage: Bool { displayedImage != nil && !showsPlaceholder }
     /// The ⚠ + 再読み込み overlay is up (only ever over an empty frame).
     var isShowingFailure: Bool { !failureStack.isHidden }
 
@@ -164,13 +179,17 @@ final class PageImageView: UIView {
 
     // MARK: - Loading
 
-    private func scaled(_ base: ImageRequest) -> ImageRequest {
-        guard resolutionFactor > 1, case .fit(let width, let height) = base.target else {
+    /// The request a page zoomed by `factor` re-decodes at: the 1× box
+    /// grown by `factor` (≤ `maxResolutionFactor` in practice), in
+    /// `ReaderSession.decodeQuantum` steps, capped at 128 steps a side.
+    nonisolated static func zoomedRequest(_ base: ImageRequest,
+                                          factor: CGFloat) -> ImageRequest {
+        guard factor > 1, case .fit(let width, let height) = base.target else {
             return base
         }
         let quantum = CGFloat(ReaderSession.decodeQuantum)
         func grow(_ pixels: Int) -> Int {
-            let steps = (CGFloat(pixels) * resolutionFactor / quantum).rounded(.up)
+            let steps = (CGFloat(pixels) * factor / quantum).rounded(.up)
             return Int(min(steps, 128)) * ReaderSession.decodeQuantum
         }
         return ImageRequest(url: base.url, target: .fit(width: grow(width), height: grow(height)))
@@ -184,7 +203,7 @@ final class PageImageView: UIView {
             activeRequest = nil
             return
         }
-        let target = scaled(base)
+        let target = Self.zoomedRequest(base, factor: resolutionFactor)
         activeRequest = target
         // Synchronous hit: the bitmap is drawn in this very layout pass.
         if let hit = pipeline.cached(target) {
@@ -192,11 +211,18 @@ final class PageImageView: UIView {
             return
         }
         // A different size of the same page keeps the screen filled while
-        // the right one decodes (rotation, zoom, a smaller prefetch).
-        if shownURL != base.url, let standIn = pipeline.cachedAnySize(for: base.url) {
-            present(standIn, url: base.url, fade: false)
+        // the right one decodes (rotation, zoom, a smaller prefetch). With
+        // none, a thumbnail of the page already in memory (the page list
+        // or the scrubber drew it) stands in — never fetched for this.
+        if shownURL != base.url || showsPlaceholder {
+            if let standIn = pipeline.cachedAnySize(for: base.url) {
+                present(standIn, url: base.url, fade: false)
+            } else if shownURL != base.url,
+                      let thumbnail = pipeline.cachedPlaceholder(forPage: base.url) {
+                presentPlaceholder(thumbnail, url: base.url)
+            }
         }
-        if shownURL == nil { scheduleSpinner() }
+        if shownURL == nil || showsPlaceholder { scheduleSpinner() }
         let pipeline = self.pipeline
         let priority = self.priority
         loadTask = Task { [weak self] in
@@ -236,9 +262,24 @@ final class PageImageView: UIView {
         spinnerTask?.cancel()
         spinnerTask = Task { [weak self] in
             try? await Task.sleep(for: Self.spinnerDelay)
-            guard !Task.isCancelled, let self, self.shownURL == nil, !self.failed else { return }
+            guard !Task.isCancelled, let self, self.shownURL == nil || self.showsPlaceholder,
+                  !self.failed else { return }
             self.spinner.startAnimating()
         }
+    }
+
+    /// A thumbnail of this page while its own bitmap loads. No fade (it is
+    /// the first thing on an empty frame, and the page replaces it in
+    /// place) and no aspect ratio: a thumbnail's rounded pixel size must
+    /// not re-lay the spread out.
+    private func presentPlaceholder(_ image: DecodedImage, url: URL) {
+        failureStack.isHidden = true
+        imageView.layer.removeAllAnimations()
+        imageView.alpha = 1
+        imageView.image = image.image
+        shownURL = url
+        showsPlaceholder = true
+        applyFrameColor()
     }
 
     private func present(_ image: DecodedImage, url: URL, fade: Bool) {
@@ -248,6 +289,7 @@ final class PageImageView: UIView {
         failureStack.isHidden = true
         imageView.image = image.image
         shownURL = url
+        showsPlaceholder = false
         applyFrameColor()
         if fade && !UIAccessibility.isReduceMotionEnabled {
             imageView.alpha = 0
@@ -263,6 +305,10 @@ final class PageImageView: UIView {
     }
 
     private func showFailure() {
+        // A thumbnail is not the page: the frame empties and gets the ⚠ +
+        // 再読み込み, or the reader could not tell a failed page from a
+        // coarse one.
+        if showsPlaceholder { clearImage() }
         failed = true
         spinnerTask?.cancel()
         spinnerTask = nil
@@ -278,6 +324,7 @@ final class PageImageView: UIView {
         imageView.image = nil
         imageView.alpha = 1
         shownURL = nil
+        showsPlaceholder = false
         failed = false
         failureStack.isHidden = true
         applyFrameColor()

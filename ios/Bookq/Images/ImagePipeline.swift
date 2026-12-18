@@ -419,6 +419,14 @@ actor ImagePipeline {
         memory.largest(for: url)
     }
 
+    /// A decode in memory of another rendition of the page `url` shows —
+    /// the `/thumb` the page list or the scrubber drew a moment ago — to
+    /// stand in while `url` itself loads. Memory only: never fetches, so
+    /// a jump costs no extra request. Its pixels are a thumbnail's, and
+    /// its size says nothing about the page's own bitmap.
+    nonisolated func cachedPlaceholder(forPage url: URL) -> DecodedImage? {
+        memory.largestOtherRendition(ofPage: url)
+    }
 
     /// Aspect ratio (w/h) recorded from any earlier header read of this
     /// page (`/view` and `/image` share an entry).

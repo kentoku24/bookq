@@ -30,6 +30,75 @@ public enum ImageCacheClass: Sendable, Equatable {
     }
 }
 
+/// Which page an image URL shows, whatever the rendition: `/view/<p>`,
+/// `/image/<p>` and `/thumb/<p>?w=…` of the same `<p>` on the same server
+/// are one page — so a page-list or scrubber thumbnail already in memory
+/// can stand in for the reader page it shows.
+///
+/// The page path is compared as bytes: percent escapes are decoded (hex
+/// case and needless escapes do not matter), nothing is normalised, so an
+/// NFC and an NFD spelling of a name stay two pages. The route is the
+/// first image segment, as in `ImageCacheClass`, so a server mounted under
+/// a path prefix works and a folder called `thumb` inside a page path is
+/// just part of the path. The query (`w=`) is not part of the page.
+public struct ImagePageKey: Hashable, Sendable {
+    /// scheme://host:port and the path before the route segment.
+    let origin: String
+    /// The page path after the route segment, escapes decoded.
+    let path: [UInt8]
+
+    /// nil when `url` does not show one page: `/api/v1/thumb-sprite` (a
+    /// sheet of several), a path without an image route, an empty page
+    /// path.
+    public init?(url: URL) {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let scheme = comps.scheme?.lowercased() else { return nil }
+        let segments = Array(comps.percentEncodedPath.utf8)
+            .split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
+        guard let route = segments.firstIndex(where: { Self.routes.contains(Array($0)) }),
+              !segments[route].elementsEqual("thumb-sprite".utf8) else { return nil }
+        let page = Array(segments[(route + 1)...].map(Self.decodingEscapes)
+            .joined(separator: [UInt8(ascii: "/")]))
+        guard !page.isEmpty else { return nil }
+        let prefix = segments[..<route]
+            .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "/")
+        let host = comps.host?.lowercased() ?? ""
+        let port = comps.port.map { ":\($0)" } ?? ""
+        origin = "\(scheme)://\(host)\(port)\(prefix)"
+        path = page
+    }
+
+    private static let routes: [[UInt8]] = ["thumb", "thumb-sprite", "view", "image"]
+        .map { Array($0.utf8) }
+
+    /// `%XX` (either hex case) → the byte; every other byte as is.
+    private static func decodingEscapes(_ segment: ArraySlice<UInt8>) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(segment.count)
+        var i = segment.startIndex
+        while i < segment.endIndex {
+            if segment[i] == UInt8(ascii: "%"), i + 2 < segment.endIndex,
+               let hi = hexValue(segment[i + 1]), let lo = hexValue(segment[i + 2]) {
+                out.append(hi << 4 | lo)
+                i += 3
+            } else {
+                out.append(segment[i])
+                i += 1
+            }
+        }
+        return out
+    }
+
+    private static func hexValue(_ c: UInt8) -> UInt8? {
+        switch c {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): return c - UInt8(ascii: "0")
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): return c - UInt8(ascii: "A") + 10
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): return c - UInt8(ascii: "a") + 10
+        default: return nil
+        }
+    }
+}
+
 /// How the decoded-image memory limit is shared between the classes.
 public enum ImageMemoryBudget {
     /// Thumbnails get a quarter of `total` (≈ 96 MB of a 384 MB limit —
