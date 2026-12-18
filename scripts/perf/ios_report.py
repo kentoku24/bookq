@@ -27,6 +27,7 @@ SPANS = [
     "bookq.ux.browseDrilldown",
     "bookq.ux.readerOpen",
     "bookq.ux.readerPageTurn",
+    "bookq.ux.pageTurnFirstImage",
     "bookq.ux.imageCoverLoad",
     "bookq.ux.imagePageLoad",
     "bookq.ux.libraryTreeLoad",
@@ -56,6 +57,9 @@ METRICS = {
     },
     "pageTurn.duration_ms": {
         "label": "reader page turn", "span": "bookq.ux.readerPageTurn", "scenario": "page-turn",
+    },
+    "pageTurnFirstImage.duration_ms": {
+        "label": "page turn first image", "span": "bookq.ux.pageTurnFirstImage", "scenario": "page-turn",
     },
 }
 
@@ -195,13 +199,21 @@ def aggregate_events(events, frames):
 
     all_dt = [f.get("dtMs", 0) for f in frames]
     scroll_dt = [f.get("dtMs", 0) for f in frames if f.get("scroll")]
-    hitches = [v for v in scroll_dt if v > 33.4]
-    hitch_ms = sum(max(0, v - 16.7) for v in hitches)
+    scroll_stats = stats(scroll_dt)
+    # Judge hitches against the session's own expected frame interval (p50),
+    # at 1.5x. A fixed 33.4ms threshold misses a dropped 60Hz frame (33.33ms)
+    # and also misclassifies ProMotion 120Hz frames; p90 can hide a <10% tail.
+    expected_frame = max(1.0, scroll_stats.get("p50") or 16.7)
+    hitch_threshold = expected_frame * 1.5
+    hitches = [v for v in scroll_dt if v > hitch_threshold]
+    hitch_ms = sum(max(0, v - expected_frame) for v in hitches)
     scroll_total = sum(scroll_dt)
     frame_summary = {
         "frames": len(frames),
         "all": stats(all_dt),
-        "scroll": stats(scroll_dt),
+        "scroll": scroll_stats,
+        "expectedFrameMs": expected_frame,
+        "hitchThresholdMs": hitch_threshold,
         "scrollHitchCount": len(hitches),
         "scrollHitchMs": hitch_ms,
         "scrollHitchTimeRatio": hitch_ms / scroll_total if scroll_total else None,

@@ -441,6 +441,9 @@ BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
+  # "timed out waiting" and "encountered an error" are deliberately NOT
+  # treated as infra: XCUITest emits the same phrases for real assertion and
+  # product timeout failures, and retrying them would mask functional bugs.
   grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|test runner crashed|died unexpectedly" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '

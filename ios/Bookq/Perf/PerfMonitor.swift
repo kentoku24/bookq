@@ -273,6 +273,14 @@ final class PerfMonitor: ObservableObject {
         return true
     }
 
+    /// Drop a deferred span that never reached its end event (superseded or
+    /// abandoned navigation) so it is recorded as cancelled instead of
+    /// leaking a token in `continuations`.
+    func cancelDeferred(key: String, reason: String) {
+        guard enabled, let token = continuations.removeValue(forKey: key) else { return }
+        cancel(token, reason: reason)
+    }
+
     func mark(_ name: StaticString, meta: [String: String] = [:]) {
         guard enabled else { return }
         os_signpost(.event, log: log, name: name)

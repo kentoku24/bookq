@@ -64,6 +64,9 @@ enum UITestSupport {
             "-uitestReset",
             "-perfSession", session,
             "-perfFixture", fixture,
+            // Release perf builds require both the perf session and this
+            // explicit opt-in before accepting -testToken/-uitestReset.
+            "-perfTestUtilities",
         ]
         app.launch()
         return app
