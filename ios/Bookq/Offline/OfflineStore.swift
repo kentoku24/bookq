@@ -20,6 +20,8 @@ import UIKit
 /// `ServerPath.key`); a scope without one is read once from the v1
 /// `works.json` (raw-path keys, folded when decoded — a record v1 had
 /// already folded stays one) and v1 is left as it was for older builds.
+/// What an older build records in v1 later is taken into v2 on the next
+/// load when its directory is there (`readRecords`).
 ///
 /// The store holds one scope at a time (`lastScope`, moved only by
 /// `scopeChanged()`): its records, files and saves all go to that scope's
@@ -299,38 +301,55 @@ final class OfflineStore: ObservableObject {
         Self.writeRecords(records, in: scopedRoot)
     }
 
-    /// The records saved in a scope's directory: its works-v2.json, or —
-    /// the first time a scope is read since v2 — v1's works.json
-    /// (`fromV1`, to be written back as v2).
+    /// The records saved in a scope's directory, and whether any came from
+    /// v1's works.json (`fromV1`, to be written back as v2):
+    /// - no works-v2.json yet (the first load since v2): all of v1;
+    /// - works-v2.json: its records, plus what an older build — which reads
+    ///   and writes works.json only — recorded there after v2 existed
+    ///   (new → old → new build): a leaf v2 has no record of (by bytes)
+    ///   whose directory is there and that holds pages. A work deleted by
+    ///   this build lost its directory, so it does not come back.
+    /// works.json itself is never written.
     private static func readRecords(in scopedRoot: URL)
         -> (records: ServerPathMap<LeafRecord>, fromV1: Bool) {
-        if let data = try? Data(contentsOf: scopedRoot.appendingPathComponent(recordsFile)) {
-            var loaded: ServerPathMap<LeafRecord> = [:]
-            if let decoded = try? JSONDecoder().decode(PersistedRecords.self, from: data),
-               decoded.version == 2 {
-                for (key, rec) in decoded.records {
-                    guard let leaf = ServerPath.path(forKey: key) else { continue }
-                    var rec = rec
-                    rec.folder = leaf
-                    loaded[leaf] = rec
-                }
+        let v1 = readV1Records(in: scopedRoot)
+        guard let data = try? Data(contentsOf: scopedRoot.appendingPathComponent(recordsFile))
+        else { return (v1 ?? [:], v1 != nil) }
+        var loaded: ServerPathMap<LeafRecord> = [:]
+        if let decoded = try? JSONDecoder().decode(PersistedRecords.self, from: data),
+           decoded.version == 2 {
+            for (key, rec) in decoded.records {
+                guard let leaf = ServerPath.path(forKey: key) else { continue }
+                var rec = rec
+                rec.folder = leaf
+                loaded[leaf] = rec
             }
-            return (loaded, false)
         }
-        // First load of this scope since v2: adopt works.json. Its keys are
-        // the leaf paths the old build looked directories up by, so the key
-        // (not the record's own `folder`) names the leaf.
+        var fromV1 = false
+        for (leaf, rec) in v1 ?? [:]
+        where !loaded.contains(path: leaf) && rec.cachedCount > 0
+            && FileManager.default.fileExists(atPath: dirURL(for: leaf, in: scopedRoot).path) {
+            loaded[leaf] = rec
+            fromV1 = true
+        }
+        return (loaded, fromV1)
+    }
+
+    /// works.json (v1), or nil when there is none. Its keys are the leaf
+    /// paths the old build looked directories up by, so the key (not the
+    /// record's own `folder`) names the leaf. Spellings a `[String: …]`
+    /// key folded into one stay one.
+    private static func readV1Records(in scopedRoot: URL) -> ServerPathMap<LeafRecord>? {
         guard let data = try? Data(contentsOf: scopedRoot.appendingPathComponent(v1RecordsFile)),
-              let decoded = try? JSONDecoder().decode([String: LeafRecord].self, from: data) else {
-            return ([:], false)
-        }
-        var migrated: ServerPathMap<LeafRecord> = [:]
+              let decoded = try? JSONDecoder().decode([String: LeafRecord].self, from: data)
+        else { return nil }
+        var records: ServerPathMap<LeafRecord> = [:]
         for (leaf, rec) in decoded {
             var rec = rec
             rec.folder = leaf
-            migrated[leaf] = rec
+            records[leaf] = rec
         }
-        return (migrated, true)
+        return records
     }
 
     private static func writeRecords(_ records: ServerPathMap<LeafRecord>, in scopedRoot: URL) {

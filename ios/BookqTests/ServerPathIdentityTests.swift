@@ -223,6 +223,57 @@ final class ServerPathIdentityTests: XCTestCase {
         XCTAssertNotNil(reloaded.records[nfd])
     }
 
+    /// An older build reads and writes works.json only. What it downloaded
+    /// after works-v2.json existed (new → old → new) is taken into v2 on
+    /// the next load when its directory is there and it holds pages; a
+    /// key v2 has (by bytes) keeps v2's record, and v1 is left as it was.
+    func testOfflineV1RecordsAnOlderBuildAddedAreTakenIntoV2() throws {
+        let store = offlineStore()
+        try putWithFiles(store, "A", pages: ["a.jpg"])
+        try putWithFiles(store, nfc, pages: ["c.jpg"])
+        let scoped = store.dirURL(for: "x").deletingLastPathComponent()
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: scoped.appendingPathComponent(OfflineStore.recordsFile).path))
+
+        // The older build's downloads: files in the same directories.
+        let fm = FileManager.default
+        for (leaf, page) in [("X", "p.jpg"), (nfd, "d.jpg")] {
+            try fm.createDirectory(at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+            try Data([1]).write(to: store.fileURL(folder: leaf, name: page))
+        }
+        try fm.createDirectory(at: store.dirURL(for: "Empty"), withIntermediateDirectories: true)
+        var empty = record("Empty", pages: ["e.jpg"])
+        empty.cachedCount = 0
+        let v1: [String: OfflineStore.LeafRecord] = [
+            "A": record("A", pages: ["a.jpg", "b.jpg"]),
+            "X": record("X", pages: ["p.jpg"]),
+            nfd: record(nfd, pages: ["d.jpg"]),
+            "Gone": record("Gone", pages: ["g.jpg"]),    // deleted by a newer build
+            "Empty": empty,
+        ]
+        let v1URL = scoped.appendingPathComponent(OfflineStore.v1RecordsFile)
+        let v1Data = try JSONEncoder().encode(v1)
+        try v1Data.write(to: v1URL)
+
+        let reloaded = offlineStore()
+        XCTAssertEqual(reloaded.records["X"]?.names, ["p.jpg"])
+        XCTAssertEqual(reloaded.downloadedNames(leaf: "X"), ["p.jpg"])
+        XCTAssertEqual(reloaded.records[nfd]?.names, ["d.jpg"], "the other spelling is another work")
+        XCTAssertEqual(reloaded.records[nfc]?.names, ["c.jpg"])
+        XCTAssertEqual(reloaded.records["A"]?.names, ["a.jpg"], "v2's own record stays")
+        XCTAssertNil(reloaded.records["Gone"], "no directory")
+        XCTAssertNil(reloaded.records["Empty"], "no pages")
+        XCTAssertEqual(reloaded.records.count, 4)
+        XCTAssertEqual(reloaded.buttonState("X", leaves: ["X"]), .complete)
+        XCTAssertEqual(try Data(contentsOf: v1URL), v1Data, "v1 is never written")
+
+        // Written to v2: still there once the older build drops it from v1.
+        try Data("{}".utf8).write(to: v1URL)
+        let again = offlineStore()
+        XCTAssertNotNil(again.records["X"])
+        XCTAssertNotNil(again.records[nfd])
+    }
+
     /// Listing and page bytes depend on which spelling was asked for. Built
     /// outside the main actor: the stub calls it on a URL loading thread.
     nonisolated private static func downloadHandler(nfcFolder: [UInt8])
