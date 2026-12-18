@@ -1,3 +1,4 @@
+import BookqCore
 import Foundation
 
 /// Server transport for the single latest reading position — Swift port of
@@ -31,7 +32,10 @@ final class ProgressSync {
 
     init(api: BookqAPI) { self.api = api }
 
-    private func key(_ r: Record) -> String { "\(r.folder)|\(r.page)|\(r.total)" }
+    /// Dedup identity. The folder goes in as `ServerPath.key` so NFC and
+    /// NFD spellings of a folder (two folders on the server) never count
+    /// as the same position.
+    private func key(_ r: Record) -> String { "\(ServerPath.key(r.folder))|\(r.page)|\(r.total)" }
 
     /// 408/429 transient; every other 4xx is a definitive rejection.
     static func droppable(_ status: Int) -> Bool {

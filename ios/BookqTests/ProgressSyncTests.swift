@@ -16,7 +16,7 @@ final class ProgressSyncTests: XCTestCase {
         // UserDefaults db — sweep the whole prefix or stale
         // `bookq_progress_v1:h|*` entries leak into scope tests.
         for key in UserDefaults.standard.dictionaryRepresentation().keys
-            where key.hasPrefix("bookq_progress_v1") {
+            where key.hasPrefix(ReadingProgressStore.storagePrefix) {
             UserDefaults.standard.removeObject(forKey: key)
         }
         api = StubURLProtocol.api()

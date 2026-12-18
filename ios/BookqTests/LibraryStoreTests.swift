@@ -589,7 +589,7 @@ final class ReadingProgressSyncSingleFlightTests: XCTestCase {
     override func setUp() async throws {
         StubURLProtocol.reset()
         for key in UserDefaults.standard.dictionaryRepresentation().keys
-            where key.hasPrefix("bookq_progress_v1") {
+            where key.hasPrefix(ReadingProgressStore.storagePrefix) {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }

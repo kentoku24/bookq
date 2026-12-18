@@ -27,6 +27,7 @@ final class ReaderSessionTests: XCTestCase {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         prefs = ReaderPreferences(defaults: defaults)
         UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         progress = ReadingProgressStore(scopeProvider: { Self.scope })
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ReaderSessionTests-\(UUID().uuidString)", isDirectory: true)
@@ -39,6 +40,7 @@ final class ReaderSessionTests: XCTestCase {
     override func tearDown() async throws {
         defaults.removePersistentDomain(forName: suiteName)
         UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         try? FileManager.default.removeItem(at: root)
         StubURLProtocol.reset()
     }
