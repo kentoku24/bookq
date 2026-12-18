@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import SwiftUI
 import UIKit
 
@@ -157,11 +158,15 @@ struct BrowseGrid<Header: View>: UIViewRepresentable {
 final class BrowseCollectionView: UICollectionView {
     var willChangeWidth: (() -> Void)?
     var didLayout: (() -> Void)?
+    /// Entered or left a window — a full-screen cover (the reader) or a
+    /// level pushed on top takes the grid out of it.
+    var windowChanged: (() -> Void)?
     private var lastWidth: CGFloat = 0
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil { linkToNavigationItem() }
+        windowChanged?()
     }
 
     /// SwiftUI tells the navigation bar only about its own ScrollViews.
@@ -262,6 +267,9 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
     private var scrollingDown = true
     private var lastPrefetchKey: PrefetchKey?
     private var prefetchTask: Task<Void, Never>?
+    /// The model whose reader on/off reports `readerChanges` follows.
+    private weak var readerModel: AppModel?
+    private var readerChanges: AnyCancellable?
     /// Test seam: receives each prefetch set instead of the pipeline.
     var prefetchSink: (([ImageRequest]) -> Void)?
     /// Opt-in perf monitor: the cover each displayed cell waits for.
@@ -284,6 +292,7 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
         cv.delegate = self
         cv.willChangeWidth = { [weak self] in self?.widthWillChange() }
         cv.didLayout = { [weak self] in self?.didLayout() }
+        cv.windowChanged = { [weak self] in self?.prefetchSetMayBeReplaced() }
 
         let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> {
             [weak self] cell, _, id in
@@ -303,6 +312,7 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
         guard let cv = collectionView, let dataSource else { return }
         let old = state
         state = new
+        observeReader(new.env.model)
         updateRefreshControl(cv, enabled: new.onRefresh != nil)
         if old == nil, let level = new.scrollMemoryLevel {
             pendingRestore = new.env.model.browseAnchor(level: level)
@@ -674,15 +684,43 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
         lastOffsetY = y
     }
 
+    /// The reader's on/off reports, followed per model (one per grid in
+    /// practice). Its close is the one trigger sure to see
+    /// `isReaderPresented == false`: the update the cover's dismissal
+    /// causes can run before the report.
+    private func observeReader(_ model: AppModel) {
+        guard readerModel !== model else { return }
+        readerModel = model
+        readerChanges = model.readerPresentedChanges.sink { [weak self] presented in
+            if !presented { self?.prefetchSetMayBeReplaced() }
+        }
+    }
+
+    /// The grid came back to (or left) the window, or the reader closed:
+    /// meanwhile another owner — the reader's pages, a pushed level's
+    /// grid — may have replaced the pipeline's single prefetch set, so
+    /// plan again and send even an unchanged range.
+    private func prefetchSetMayBeReplaced() {
+        lastPrefetchKey = nil
+        schedulePrefetch()
+    }
+
     /// Warms the covers a few rows past the visible ones — through the
     /// same `BrowseCover` assembly the cells use, so each prefetched
-    /// decode is the request its cell will make. Skipped while the
-    /// reader is up: the pipeline has ONE prefetch set and the reader's
-    /// pages own it then.
+    /// decode is the request its cell will make. Skipped while the grid
+    /// is out of the window or the reader is up: the pipeline has ONE
+    /// prefetch set and another owner (the reader's pages, a pushed
+    /// level's grid) takes it then.
     private func schedulePrefetch() {
         guard let cv = collectionView, let dataSource, let state, let g = geometry,
-              cv.window != nil, !state.env.model.isReaderPresented,
               let api = state.env.api else { return }
+        guard cv.window != nil, !state.env.model.isReaderPresented else {
+            // What this grid sent no longer counts: the next plan — back
+            // in the window with the reader gone — sends even the same
+            // range (the key alone would skip it).
+            lastPrefetchKey = nil
+            return
+        }
         let visible = cv.indexPathsForVisibleItems.compactMap {
             dataSource.itemIdentifier(for: $0).flatMap { flatIndex[$0] }
         }

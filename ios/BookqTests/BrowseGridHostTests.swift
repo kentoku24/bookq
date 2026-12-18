@@ -138,6 +138,29 @@ final class BrowseGridHostTests: XCTestCase {
         return image.pngData()
     }
 
+    /// Covers the grid with a full-screen presentation: UIKit takes the
+    /// presenter's views out of the window, as under the reader's cover
+    /// or a level pushed on top.
+    private func cover(_ cv: UIView) async throws -> UIViewController {
+        let host = try XCTUnwrap(host)
+        let vc = UIViewController()
+        vc.modalPresentationStyle = .fullScreen
+        await withCheckedContinuation { done in
+            host.present(vc, animated: false) { done.resume() }
+        }
+        let away = try await waitUntil { cv.window == nil }
+        XCTAssertTrue(away, "the covered grid left the window")
+        return vc
+    }
+
+    private func uncover(_ vc: UIViewController, _ cv: UIView) async throws {
+        await withCheckedContinuation { done in
+            vc.dismiss(animated: false) { done.resume() }
+        }
+        let back = try await waitUntil { cv.window != nil }
+        XCTAssertTrue(back, "the grid came back to the window")
+    }
+
     /// Same ids with changed content → the SAME cell object is
     /// reconfigured; an insertion moves the surviving cell, it is not
     /// rebuilt. (The SwiftUI grid recreated everything via `.id(items)`.)
@@ -294,6 +317,63 @@ final class BrowseGridHostTests: XCTestCase {
         model.online.reportSuccess()
         let restored = try await waitUntil { firstTileLook(cv) == onlineLook }
         XCTAssertTrue(restored, "back to the online look when connectivity returns")
+    }
+
+    /// The pipeline holds ONE prefetch set, which the reader's pages or a
+    /// pushed level's grid replace while this grid is covered. Once it is
+    /// uncovered and the reader is gone — whichever comes last — the grid
+    /// sends its range again although the range has not moved.
+    func testPrefetchResentWhenUncoveredAndReaderClosed() async throws {
+        let model = AppModel()
+        let library = store()
+        let api = StubURLProtocol.api(host: "prefetch-again.test")
+        let list = items((1...60).map { String(format: "Work %02d", $0) }, thumb: "p.jpg")
+        show(AnyView(BrowseGrid<EmptyView>(
+            header: nil, sections: [BrowseGridSection(id: "level", items: list)],
+            layout: .tile, library: library,
+            env: BrowseCellEnvironment(model: model, progress: model.progress,
+                                       offline: model.offline, visibility: model.visibility,
+                                       online: model.online, api: api),
+            onFolderTap: { _ in })))
+        try await settle()
+        let cv = try collectionView()
+        let coordinator = try XCTUnwrap(cv.delegate as? BrowseGridCoordinator)
+        var sets: [[ImageRequest]] = []
+        coordinator.prefetchSink = { sets.append($0) }
+        cv.setContentOffset(CGPoint(x: 0, y: 800), animated: false)
+        try await settle()
+        let range = try XCTUnwrap(sets.last, "no prefetch after scrolling")
+        XCTAssertFalse(range.isEmpty)
+
+        // A pushed level's grid took the set while this one was covered.
+        sets.removeAll()
+        let level = try await cover(cv)
+        try await uncover(level, cv)
+        try await settle()
+        XCTAssertEqual(sets.last, range, "uncovered: the same range is sent again")
+
+        // The reader: uncovered while it still reports itself presented
+        // (the cover's dismissal and the on/off report are not ordered).
+        sets.removeAll()
+        model.setReaderPresented(true)
+        let reader = try await cover(cv)
+        try await uncover(reader, cv)
+        try await settle()
+        XCTAssertTrue(sets.isEmpty, "nothing while the reader still owns the set")
+        model.setReaderPresented(false)
+        try await settle()
+        XCTAssertEqual(sets.last, range, "reader closed: the range again")
+
+        // Reported closed first, uncovered after.
+        sets.removeAll()
+        model.setReaderPresented(true)
+        let again = try await cover(cv)
+        model.setReaderPresented(false)
+        try await settle()
+        XCTAssertTrue(sets.isEmpty, "covered: nothing")
+        try await uncover(again, cv)
+        try await settle()
+        XCTAssertEqual(sets.last, range, "uncovered after the close: the range again")
     }
 
     /// Opt-in perf monitor: every tile that appears opens a span for its

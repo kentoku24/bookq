@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import os
 import SwiftUI
 
@@ -112,6 +113,13 @@ final class AppModel: ObservableObject {
     private var imageScope: String?
     /// A reader cover is on screen (spec 7.1 polling pause).
     private(set) var isReaderPresented = false
+    /// Each on/off report, sent after `isReaderPresented` is set. Not
+    /// @Published (every model observer would re-render at each open and
+    /// close): the browse grids' cover prefetch, which steps aside while
+    /// the reader owns the pipeline's single prefetch set, listens here to
+    /// plan again once the reader is gone — the update the cover's
+    /// dismissal causes can run before this report.
+    let readerPresentedChanges = PassthroughSubject<Bool, Never>()
     private var noticeTask: Task<Void, Never>?
 
     init() {
@@ -462,6 +470,7 @@ final class AppModel: ObservableObject {
     func setReaderPresented(_ presented: Bool) {
         isReaderPresented = presented
         library?.pollingSuspended = presented
+        readerPresentedChanges.send(presented)
     }
 
     /// One-line toast; a newer notice replaces the older one and restarts
