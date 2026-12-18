@@ -438,6 +438,80 @@ final class ImagePipelineTests: XCTestCase {
     }
 
 
+    /// Replacing a prefetch plan must cancel requests that are still waiting
+    /// for a network permit; only a transfer that already started continues.
+    func testPrefetchReplacementDropsQueuedRequestsBeforeTheyStart() async {
+        let png = self.png
+        let stub = FetchStub { url, _ in
+            if url.absoluteString.contains("blocker") {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, networkLimit: 1)
+        let blocker = request("blocker.png")
+        let stale = request("stale/1.png")
+        let staleNext = request("stale/2.png")
+        let replacement = request("replacement.png")
+
+        let blockerTask = Task { await pipeline.load(blocker) }
+        let blockerStarted = await waitUntil { await stub.count >= 1 }
+        XCTAssertTrue(blockerStarted)
+        pipeline.prefetch([stale, staleNext], namespace: "reader", decode: false)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        pipeline.prefetch([replacement], namespace: "reader", decode: false)
+
+        let replacementStarted = await waitUntil {
+            await stub.calls.contains { $0.url == replacement.url.absoluteString }
+        }
+        XCTAssertTrue(replacementStarted)
+        _ = await blockerTask.value
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let calls = await stub.calls.map(\.url)
+        XCTAssertFalse(calls.contains(stale.url.absoluteString),
+                       "queued old-plan request must be removed instead of starting later")
+        XCTAssertFalse(calls.contains(staleNext.url.absoluteString))
+        XCTAssertTrue(calls.contains(replacement.url.absoluteString))
+    }
+
+    /// A transfer that already acquired the network permit must survive
+    /// prefetch replacement, persist its bytes, and not be fetched again by a
+    /// visible load for that page.
+    func testPrefetchReplacementLetsStartedFetchFinishAndAvoidsRefetch() async {
+        let png = self.png
+        let stub = FetchStub { url, _ in
+            if url.absoluteString.contains("slow") {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub, networkLimit: 2)
+        let slow = request("slow/1.png")
+        let staleNext = request("slow/2.png")
+        let replacement = request("new/1.png")
+
+        pipeline.prefetch([slow, staleNext], namespace: "reader", decode: false)
+        let slowStarted = await waitUntil {
+            await stub.calls.contains { $0.url == slow.url.absoluteString }
+        }
+        XCTAssertTrue(slowStarted)
+        pipeline.prefetch([replacement], namespace: "reader", decode: false)
+        let image = await pipeline.load(slow)
+        let replacementLoaded = await waitUntil {
+            await stub.calls.contains { $0.url == replacement.url.absoluteString }
+        }
+
+        XCTAssertNotNil(image)
+        XCTAssertTrue(replacementLoaded)
+        let calls = await stub.calls.map(\.url)
+        let slowCalls = calls.filter { $0 == slow.url.absoluteString }
+        XCTAssertEqual(slowCalls.count, 1,
+                       "started fetch must continue and satisfy the visible load")
+        XCTAssertFalse(calls.contains(staleNext.url.absoluteString))
+    }
+
     func testVisibleLoadPriorityOvertakesQueuedPrefetch() async {
         let png = self.png
         let stub = FetchStub { url, _ in
@@ -631,8 +705,66 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(fullImage!.size.width * fullImage!.scale, 2400, accuracy: 1.5)
     }
 
+    /// Prefetch/warm paths must not create URL priority tokens before a task
+    /// exists: memory hits and offline file hits leave no tasks to prune them.
+    func testPrefetchAndWarmHitsDoNotLeavePriorityTokens() async throws {
+        let png = self.png
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let cached = request("cached.png")
+        _ = await pipeline.load(cached)
+        let afterLoad = pipeline.priorityTokenCountForTesting()
+        XCTAssertEqual(afterLoad, 0)
+
+        pipeline.prefetch([cached], namespace: "decode", decode: true)
+        await pipeline.waitForPrefetchForTesting(namespace: "decode")
+        let afterDecodeHit = pipeline.priorityTokenCountForTesting()
+        XCTAssertEqual(afterDecodeHit, 0,
+                       "memory-hit decode prefetch must not leave a URL token")
+
+        await pipeline.warm(cached)
+        let afterWarmHit = pipeline.priorityTokenCountForTesting()
+        XCTAssertEqual(afterWarmHit, 0)
+
+        let offlineRoot = tempRoot()
+        try FileManager.default.createDirectory(at: offlineRoot, withIntermediateDirectories: true)
+        let offlineFile = offlineRoot.appendingPathComponent("page.png")
+        try png.write(to: offlineFile)
+        let offlinePipeline = makePipeline(
+            root: tempRoot(), stub: stub,
+            offlineResolver: { _ in offlineFile })
+        let offlineRequest = request("offline.png")
+        await offlinePipeline.warm(offlineRequest)
+        await offlinePipeline.waitForPrefetchForTesting(namespace: "never")
+        let afterOfflineWarm = offlinePipeline.priorityTokenCountForTesting()
+        XCTAssertEqual(afterOfflineWarm, 0,
+                       "offline-hit byte warm must not leave a URL token")
+    }
+
+    /// A portrait fast rendition must be bounded by width, not by its longer
+    /// edge: a 600x1200 source requested at w=300 stays 300x600 (a long-edge
+    /// cap would collapse it to 150x300).
+    func testPortraitFastRenditionIsBoundedByWidthNotLongEdge() async {
+        let portrait = pngData(width: 600, height: 1200)
+        let stub = FetchStub { _, _ in .data(portrait, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let fast = request("portrait.png", purpose: .pageFast, variantWidth: 300)
+
+        let image = await pipeline.load(fast)
+
+        XCTAssertNotNil(image)
+        let width = image!.size.width * image!.scale
+        let height = image!.size.height * image!.scale
+        XCTAssertEqual(width, 300, accuracy: 1.5)
+        XCTAssertEqual(height, 600, accuracy: 1.5)
+    }
+
     func testHugeOriginalPageIsBoundedByPixelBudget() async {
-        let huge = pngData(width: 5000, height: 4000)
+        // 3000x6000 is an 18MP portrait scan. A 12MP pixel budget yields
+        // ~2449x4898: the longer edge exceeds the old 4096 long-edge cap and
+        // the total stays within the page cache's per-page preheat share.
+        let huge = pngData(width: 3000, height: 6000)
+        let budget = Double(ImagePipeline.maxDecodedPagePixels)
         let stub = FetchStub { _, _ in .data(huge, etag: nil) }
         let pipeline = makePipeline(root: tempRoot(), stub: stub)
         let full = request("huge.png", purpose: .pageFull)
@@ -642,10 +774,10 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertNotNil(image)
         let width = image!.size.width * image!.scale
         let height = image!.size.height * image!.scale
-        XCTAssertLessThanOrEqual(width * height, 4096 * 4096 * 1.02)
-        XCTAssertGreaterThan(max(width, height), 4000,
+        XCTAssertLessThanOrEqual(width * height, budget * 1.02)
+        XCTAssertGreaterThan(max(width, height), 4096.5,
                              "pixel budget must not squeeze to a 4096 long edge")
-        XCTAssertEqual(width / height, 5000.0 / 4000.0, accuracy: 0.01)
+        XCTAssertEqual(width / height, 0.5, accuracy: 0.01)
     }
 
     func testTallPortraitPageKeepsWidthUnderPixelBudget() async {
@@ -712,28 +844,30 @@ final class ImagePipelineTests: XCTestCase {
             root: tempRoot(), stub: stub, networkLimit: 1)
         let blocker = request("blocker.png")
         let target = request("target.png")
-        let low = request("low.png")
+        let competitor = request("competitor.png")
 
         let blockerTask = Task { await pipeline.warm(blocker) }
         try? await Task.sleep(nanoseconds: 50_000_000)
-        pipeline.prefetch([target], namespace: "reader-decode", decode: true)
+        // Byte prefetch is priority 3 and queues first; the competitor warm
+        // is priority 1 and would run ahead of it without the visible join.
+        pipeline.prefetch([target], namespace: "reader-warm", decode: false)
         try? await Task.sleep(nanoseconds: 40_000_000)
-        let lowTask = Task { await pipeline.warm(low) }
+        let competitorTask = Task { await pipeline.warm(competitor) }
         try? await Task.sleep(nanoseconds: 30_000_000)
         let visibleTask = Task { await pipeline.load(target) }
 
         let image = await visibleTask.value
         await blockerTask.value
-        await lowTask.value
+        await competitorTask.value
 
         XCTAssertNotNil(image)
         let calls = await stub.calls.map(\.url)
         let targetIndex = calls.firstIndex(of: target.url.absoluteString)
-        let lowIndex = calls.firstIndex(of: low.url.absoluteString)
+        let competitorIndex = calls.firstIndex(of: competitor.url.absoluteString)
         XCTAssertNotNil(targetIndex)
-        XCTAssertNotNil(lowIndex)
-        XCTAssertTrue(targetIndex! < lowIndex!,
-                      "visible target must overtake queued low-priority warm: \(calls)")
+        XCTAssertNotNil(competitorIndex)
+        XCTAssertTrue(targetIndex! < competitorIndex!,
+                      "visible join must raise the queued prefetch's priority past warm: \(calls)")
     }
 
 }
