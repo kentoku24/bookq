@@ -180,7 +180,8 @@ public struct BrowseScrollAnchor: Equatable, Sendable {
 /// position from one library is never applied to another.
 public struct BrowseScrollMemory: Equatable, Sendable {
     public private(set) var scope: String?
-    private var anchors: [String: BrowseScrollAnchor] = [:]
+    /// Per level path, by bytes (NFC and NFD levels keep their own).
+    private var anchors: ServerPathMap<BrowseScrollAnchor> = [:]
 
     public init() {}
 
