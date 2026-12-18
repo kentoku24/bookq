@@ -152,4 +152,61 @@ final class BrowseExperienceTests: XCTestCase {
         // Snapshot IDs must be ASCII / path-safe for diffable identifiers.
         XCTAssertFalse(items[0].id.contains("/"))
     }
+
+    /// Actual UICollectionViewFlowLayout first-row count for the regular
+    /// iPad widths where unrounded fractional item widths wrapped to 6
+    /// columns. Uses the same metrics and spacing as BrowseCollectionView.
+    func testFlowLayoutFitsAllColumnsAtRegularIPadWidths() {
+        let item = makeItem(path: "item")
+        for index in 0..<22 {
+            let width = 1118 + CGFloat(index) * 7
+            let expected = BrowseCellMetrics.columns(
+                layoutMode: .tile, width: width, regular: true)
+            for scale in [CGFloat(2), CGFloat(3)] {
+                let size = BrowseCellMetrics.size(
+                    for: item, layoutMode: .tile,
+                    collectionWidth: width, regular: true, scale: scale)
+                let count = firstRowItemCount(width: width, itemSize: size)
+                XCTAssertEqual(
+                    count, expected,
+                    "width=\(width) scale=\(scale) item=\(size.width)")
+            }
+        }
+    }
+
+    private func firstRowItemCount(width: CGFloat, itemSize: CGSize) -> Int {
+        let layout = UICollectionViewFlowLayout()
+        layout.scrollDirection = .vertical
+        layout.minimumInteritemSpacing = BrowseCellMetrics.spacing
+        layout.minimumLineSpacing = BrowseCellMetrics.spacing
+        layout.sectionInset = UIEdgeInsets(
+            top: 8, left: BrowseCellMetrics.horizontalInset,
+            bottom: 32, right: BrowseCellMetrics.horizontalInset)
+        layout.itemSize = itemSize
+        let cv = UICollectionView(
+            frame: CGRect(x: 0, y: 0, width: width, height: 1200),
+            collectionViewLayout: layout)
+        cv.register(UICollectionViewCell.self,
+                    forCellWithReuseIdentifier: "cell")
+        let dataSource = FixedCountDataSource(count: 40)
+        cv.dataSource = dataSource
+        cv.reloadData()
+        cv.layoutIfNeeded()
+        layout.prepare()
+        let attrs = layout.layoutAttributesForElements(
+            in: CGRect(x: 0, y: 0, width: width, height: 1200)) ?? []
+        let cells = attrs.filter { $0.representedElementCategory == .cell }
+        guard let firstY = cells.map(\.frame.minY).min() else { return 0 }
+        defer { _ = dataSource }
+        return cells.filter { abs($0.frame.minY - firstY) < 0.01 }.count
+    }
+}
+
+private final class FixedCountDataSource: NSObject, UICollectionViewDataSource {
+    let count: Int
+    init(count: Int) { self.count = count }
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { count }
+    func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        collectionView.dequeueReusableCell(withReuseIdentifier: "cell", for: indexPath)
+    }
 }

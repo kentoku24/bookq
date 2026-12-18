@@ -34,7 +34,7 @@ final class LibraryStore: ObservableObject {
     private let api: BookqAPI
     private var etag: String?
     private var loadedOnce = false
-    private var pendingForceReload = false
+    private var pendingForceWaiters: [CheckedContinuation<Void, Never>] = []
     /// Path → node index and leaf-path memo rebuilt whenever the tree
     /// changes. Browse cells ask `leafPaths(under:)` / `node(at:)` on every
     /// visible-cell update; walking the tree per cell was O(cells × tree)
@@ -45,6 +45,11 @@ final class LibraryStore: ObservableObject {
     private var derivedRevision = -1
     private var derivedOfflineMode = false
     private var derivedOfflineRevision = -1
+    private var displayTreeCache: [TreeNode] = []
+    private var displayTreeCacheValid = false
+    private var displayTreeCacheTreeRevision = -1
+    private var displayTreeCacheOfflineMode = false
+    private var displayTreeCacheOfflineRevision = -1
 
     /// Snapshot of the last good tree — the web equivalent is the SW
     /// NetworkFirst cache of `/api/v1/tree`, which lets the PWA browse (and
@@ -68,16 +73,24 @@ final class LibraryStore: ObservableObject {
     func load(force: Bool = false) async {
         if loading {
             // A pull-to-refresh during an in-flight poll must not be
-            // silently dropped: run one forced reload after it finishes.
-            if force { pendingForceReload = true }
+            // silently dropped or end its spinner early: wait for the
+            // current load + one forced reload, then return to the caller.
+            guard force else { return }
+            await withCheckedContinuation { continuation in
+                pendingForceWaiters.append(continuation)
+            }
             return
         }
         loading = true
         defer {
             loading = false
-            if pendingForceReload {
-                pendingForceReload = false
-                Task { [weak self] in await self?.load(force: true) }
+            if !pendingForceWaiters.isEmpty {
+                let waiters = pendingForceWaiters
+                pendingForceWaiters = []
+                Task { @MainActor [weak self] in
+                    if let self { await self.load(force: true) }
+                    for waiter in waiters { waiter.resume() }
+                }
             }
         }
         error = nil
@@ -190,17 +203,31 @@ final class LibraryStore: ObservableObject {
     /// nodes for download records missing from the snapshot (spec §8's
     /// works-record union; web `_mergeOfflineTree`). Online it is `tree`.
     private var displayTree: [TreeNode] {
-        guard offlineMode, let recs = offline?.records else { return tree }
+        let mode = offlineMode
+        let offlineRevision = mode ? (offline?.recordsRevision ?? 0) : 0
+        if displayTreeCacheValid,
+           displayTreeCacheTreeRevision == treeRevision,
+           displayTreeCacheOfflineMode == mode,
+           displayTreeCacheOfflineRevision == offlineRevision {
+            return displayTreeCache
+        }
         var merged = tree
-        for (_, rec) in recs where rec.cachedCount > 0 && !rec.folder.isEmpty {
-            // Web `missing` check parity: only synthesize paths absent from
-            // the tree. node(at:) resolves flattened names by composed path,
-            // so a record on an existing flattened leaf (`a`→`b/c`) is
-            // skipped — synthesizing would double a `a/b` folder beside it.
-            if BrowseModel.node(at: rec.folder, in: merged) == nil {
-                ensureSynthPath(&merged, rec)
+        if mode, let recs = offline?.records {
+            for (_, rec) in recs where rec.cachedCount > 0 && !rec.folder.isEmpty {
+                // Web `missing` check parity: only synthesize paths absent from
+                // the tree. node(at:) resolves flattened names by composed path,
+                // so a record on an existing flattened leaf (`a`→`b/c`) is
+                // skipped — synthesizing would double a `a/b` folder beside it.
+                if BrowseModel.node(at: rec.folder, in: merged) == nil {
+                    ensureSynthPath(&merged, rec)
+                }
             }
         }
+        displayTreeCache = merged
+        displayTreeCacheValid = true
+        displayTreeCacheTreeRevision = treeRevision
+        displayTreeCacheOfflineMode = mode
+        displayTreeCacheOfflineRevision = offlineRevision
         return merged
     }
 

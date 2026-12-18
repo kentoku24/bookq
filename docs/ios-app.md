@@ -144,8 +144,10 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   なし）で、自作ピンチレコグナイザでタッチ点アンカー保持ズームを実装（
   `PageTurnMath.zoomContentOffset`）。ページをめくったら離れたスプレッドのズームを
   等倍へ戻し、めくりアニメーション中にドラッグを始めたら現在位置から引き継ぐ。
-  長距離ジャンプ（スライダー/一覧/End）は目標の 2 スプレッド手前まで瞬間移動して
-  から最後だけアニメーションし、途中スプレッドの画像を総取得しない。高速フリップ中は
+  長距離ジャンプ（一覧/End）は目標の 2 スプレッド手前まで瞬間移動して
+  から最後だけアニメーションし、途中スプレッドの画像を総取得しない。ページスライダーは
+  ドラッグ中はつまみ/プレビュー値だけを更新し、離したときに 1 回だけジャンプする
+  （途中スプレッドのセル/画像を読み込まない）。高速フリップ中は
   `/view/?w=1600` の fast rendition、静止後はフル解像度へ昇格し、既にフル解像度
   を表示済みなら降格再取得しない。現在±1 スプレッドをフル、先読みは fast を
   直列 prefetch。ランドスケープ 1 ページの左右余白プレビューとタップジャンプ、
@@ -154,9 +156,10 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   in-flight 合流・prefetch ヒット・EXIF 回転・ディスクキャッシュ永続化/スコープ分離/
   破損フォールバック/LRU）、`BrowseExperienceTests`（同一 ID 再設定のバッジ配置・
   タイルボタンのスクロールキャンセル・列幅のピクセル丸め・self-tile 表紙・
-  正規化等価 ID）、`LibraryStoreTests`（バイト完全一致の索引・オフライン leaf メモ
-  無効化）、`ReaderModelTests`（ズームアンカー計算）を追加。`BookqCore` 98 件、
-  `BookqTests` 193 件が成功。
+  正規化等価 ID・実 FlowLayout の列数・優先度合流時の単一取得・clear 後の書き戻し防止）、
+  `LibraryStoreTests`（バイト完全一致の索引・オフライン leaf メモ無効化・
+  pull-to-refresh の待機）、`ReaderModelTests`（bounds 座標を含むズームアンカー変換）を
+  追加。`BookqCore` 100 件、`BookqTests` 197 件が成功。
 
 ## リーダー仕様（web parity）
 

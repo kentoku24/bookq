@@ -13,6 +13,23 @@ import Foundation
 ///   detached file decode, and writes are fired from a detached task.
 /// - Trim runs asynchronously every N writes with a global LRU cap and
 ///   walks metadata only (no JSON sidecars to parse).
+private final class DiskClearGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    func increment() {
+        lock.lock()
+        generation += 1
+        lock.unlock()
+    }
+}
+
 actor RemoteImageDiskCache {
     static let shared = RemoteImageDiskCache()
 
@@ -20,7 +37,12 @@ actor RemoteImageDiskCache {
     private let byteLimit: Int64
     private let trimInterval: Int
     private var writesSinceTrim = 0
+    private var trimInProgress = false
+    private nonisolated let clearGeneration = DiskClearGeneration()
     private let fm = FileManager.default
+
+    /// Readable synchronously by callers scheduling detached writes.
+    nonisolated var clearGenerationValue: Int { clearGeneration.value }
 
     init(root: URL? = nil,
          byteLimit: Int64 = 512 * 1024 * 1024,
@@ -53,8 +75,15 @@ actor RemoteImageDiskCache {
     }
 
     /// Persist compressed bytes. Called from a detached task / actor
-    /// executor so file I/O never blocks the main actor.
-    func write(_ data: Data, to fileURL: URL) {
+    /// executor so file I/O never blocks the main actor. `expectedClearGeneration`
+    /// makes a write scheduled before `removeAll()` a no-op if that clear
+    /// already happened (actor serialization closes the race).
+    func write(_ data: Data, to fileURL: URL,
+               expectedClearGeneration: Int? = nil) {
+        if let expectedClearGeneration,
+           expectedClearGeneration != clearGeneration.value {
+            return
+        }
         do {
             try fm.createDirectory(at: fileURL.deletingLastPathComponent(),
                                    withIntermediateDirectories: true)
@@ -63,14 +92,21 @@ actor RemoteImageDiskCache {
             return
         }
         writesSinceTrim += 1
-        if writesSinceTrim >= trimInterval {
+        if writesSinceTrim >= trimInterval, !trimInProgress {
             writesSinceTrim = 0
+            trimInProgress = true
             let root = self.root
             let limit = self.byteLimit
+            let disk = self
             Task.detached(priority: .utility) {
                 Self.trim(root: root, limit: limit)
+                await disk.finishTrim()
             }
         }
+    }
+
+    private func finishTrim() {
+        trimInProgress = false
     }
 
     /// Mark a hit as recently used (LRU). Cheap metadata update.
@@ -81,6 +117,7 @@ actor RemoteImageDiskCache {
     }
 
     func removeAll() {
+        clearGeneration.increment()
         writesSinceTrim = 0
         try? fm.removeItem(at: root)
     }

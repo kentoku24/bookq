@@ -41,7 +41,7 @@ struct SettingsView: View {
                 }
                 Section("情報") {
                     LabeledContent("サーバーバージョン", value: version)
-                    LabeledContent("画像キャッシュ", value: cacheText)
+                    LabeledContent("画像キャッシュ（合計）", value: cacheText)
                     LabeledContent("オフライン保存", value: offlineText)
                     Button("画像キャッシュをクリア") {
                         Task {

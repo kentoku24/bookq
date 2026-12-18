@@ -34,6 +34,8 @@ final class BrowsePathKeyTests: XCTestCase {
         XCTAssertFalse(key.isSameOrDescendant(of: "Series/Vol/"))
         XCTAssertFalse(key.isSameOrDescendant(of: "Other"))
         XCTAssertFalse(BrowsePathKey("Series").isSameOrDescendant(of: "Other"))
+        XCTAssertTrue(key.isSameOrDescendant(of: ""))
+        XCTAssertTrue(BrowsePathKey("").isSameOrDescendant(of: ""))
     }
 
     func testIsSameOrDescendantComparesBytes() {

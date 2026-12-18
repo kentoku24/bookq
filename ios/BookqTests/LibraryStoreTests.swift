@@ -324,6 +324,28 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertNotEqual(Array(leaves[0].utf8), Array(leaves[1].utf8))
     }
 
+    /// Pull-to-refresh during an in-flight poll waits for the forced
+    /// reload instead of returning early (so UIRefreshControl stays up).
+    func testPullToRefreshDuringLoadWaitsForForcedReload() async {
+        let gate = TreeFetchGate()
+        StubURLProtocol.asyncHandler = { _ in
+            let n = await gate.enter()
+            return StubURLProtocol.json([
+                "kind": "tree", "nodes": [], "generation": n,
+            ])
+        }
+        let s = LibraryStore(api: api())
+        let first = Task { await s.load() }
+        await gate.waitUntilFirstStarted()
+        let forced = Task { @MainActor in await s.load(force: true) }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await gate.releaseFirst()
+        await first.value
+        await forced.value
+        XCTAssertEqual(s.generation, 2)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 2)
+    }
+
     /// Offline leafPaths is memoized too and must refresh when download
     /// records change (recordsRevision invalidates the derived index).
     func testOfflineLeafPathsRefreshWhenRecordsChange() async {
@@ -405,4 +427,31 @@ final class InitialPageRefTests: XCTestCase {
 
 
 
+}
+
+private actor TreeFetchGate {
+    private var count = 0
+    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var firstContinuation: CheckedContinuation<Void, Never>?
+
+    func enter() async -> Int {
+        count += 1
+        if count == 1 {
+            let waiting = startedWaiters
+            startedWaiters = []
+            for waiter in waiting { waiter.resume() }
+            await withCheckedContinuation { firstContinuation = $0 }
+        }
+        return count
+    }
+
+    func waitUntilFirstStarted() async {
+        if count > 0 { return }
+        await withCheckedContinuation { startedWaiters.append($0) }
+    }
+
+    func releaseFirst() {
+        firstContinuation?.resume()
+        firstContinuation = nil
+    }
 }

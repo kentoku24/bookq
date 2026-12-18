@@ -263,4 +263,91 @@ final class RemoteImageLoaderTests: XCTestCase {
         let total = await disk.totalBytes()
         XCTAssertLessThanOrEqual(total, 80)
     }
+
+    // MARK: - Second-review feedback regressions
+
+    /// A visible load joining an in-flight low-priority prefetch must not
+    /// cancel and restart the fetch (which discarded transferred bytes).
+    func testVisibleLoadJoinsInFlightPrefetchWithoutRefetching() async {
+        let data = makePNG(width: 120, height: 160)
+        let gate = RemoteImageFetchGate(payload: data)
+        let loader = RemoteImageLoader()
+        loader.fetcher = { url in await gate.fetch(url) }
+        let url = URL(string: "https://x.example/image/a/join.png")!
+        let joined = expectation(description: "visible load joined")
+        loader.joinObserverForTesting = { joined.fulfill() }
+        loader.prefetch([url], maxPixelSize: 96, priority: .utility)
+        await gate.waitUntilFirstFetchStarts()
+        let visible = Task { @MainActor in
+            await loader.load(url, maxPixelSize: 96, priority: .userInitiated)
+        }
+        await fulfillment(of: [joined], timeout: 2)
+        await gate.releaseAll()
+        let image = await visible.value
+        XCTAssertNotNil(image)
+        await loader.flushPendingWorkForTesting()
+        let calls = await gate.callCount()
+        XCTAssertEqual(calls, 1, "visible load must share the in-flight fetch")
+    }
+
+    /// clearAllCaches removes memory and disk, and a detached write that was
+    /// scheduled before the clear must not resurrect a file afterwards.
+    func testClearAllCachesPurgesMemoryAndDisk() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RemoteImageDiskCache(root: root)
+        let loader = RemoteImageLoader(diskCache: disk)
+        loader.diskScopeProvider = { "s" }
+        loader.trackPendingWritesForTesting = true
+        let data = makePNG(width: 96, height: 96)
+        loader.fetcher = { _ in data }
+        let url = URL(string: "https://x.example/image/a/clear.png")!
+        let image = await loader.load(url)
+        XCTAssertNotNil(image)
+        await loader.flushPendingWorkForTesting()
+        let fileURL = disk.fileURL(for: url, scope: "s")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertNotNil(loader.image(for: url))
+
+        let staleGeneration = disk.clearGenerationValue
+        await loader.clearAllCaches()
+        XCTAssertNil(loader.image(for: url))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // A late write scheduled with the pre-clear generation is ignored.
+        await disk.write(data, to: fileURL,
+                         expectedClearGeneration: staleGeneration)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+}
+
+private actor RemoteImageFetchGate {
+    private let payload: Data
+    private var calls = 0
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Data, Never>] = []
+
+    init(payload: Data) { self.payload = payload }
+
+    func fetch(_ url: URL) async -> Data {
+        calls += 1
+        let waiting = startWaiters
+        startWaiters = []
+        for waiter in waiting { waiter.resume() }
+        return await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilFirstFetchStarts() async {
+        if calls > 0 { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func releaseAll() {
+        let waiting = releaseWaiters
+        releaseWaiters = []
+        for waiter in waiting { waiter.resume(returning: payload) }
+    }
+
+    func callCount() -> Int { calls }
 }

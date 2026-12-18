@@ -25,10 +25,9 @@ public struct BrowsePathKey: Hashable, Sendable {
     }
 
     /// Byte-exact check for `self == path` or `self` being a descendant
-    /// (`path + "/"`). `path.isEmpty` matches every path as an ancestor
-    /// root, mirroring the previous `key == "" || key.hasPrefix("/")`
-    /// callers that special-cased root records themselves.
+    /// (`path + "/"`). The empty path is the root and matches every path.
     public func isSameOrDescendant(of path: String) -> Bool {
+        if path.isEmpty { return true }
         let prefix = Array(path.utf8)
         if bytes == prefix { return true }
         guard bytes.count > prefix.count, bytes.starts(with: prefix) else {

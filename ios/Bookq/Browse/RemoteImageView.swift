@@ -42,11 +42,9 @@ final class RemoteImageLoader: ObservableObject {
     /// Server + account scope for disk bytes (set by AppModel so account
     /// switches cannot read a previous identity's cached images).
     var diskScopeProvider: (() -> String)?
-    private struct InFlightEntry {
-        let task: Task<UIImage?, Never>
-        let priority: TaskPriority
-    }
-    private var inFlight: [Key: InFlightEntry] = [:]
+    private var inFlight: [Key: Task<UIImage?, Never>] = [:]
+    /// Test seam: called when a load joins an already in-flight task.
+    var joinObserverForTesting: (() -> Void)?
     private var prefetchQueue: [Key: PrefetchItem] = [:]
     private var prefetchOrder: [Key] = []
     private var prefetchQueued: Set<Key> = []
@@ -137,15 +135,11 @@ final class RemoteImageLoader: ObservableObject {
 
         let key = key(url, maxPixelSize: maxPixelSize)
         if let existing = inFlight[key] {
-            if priority <= existing.priority {
-                return await existing.task.value
-            }
-            // A visible cell / landing page arrived while a low-priority
-            // prefetch was still in flight: cancel the background task
-            // and let the foreground request run at its own priority
-            // instead of waiting behind it.
-            existing.task.cancel()
-            inFlight[key] = nil
+            // Join the existing fetch instead of cancelling and restarting:
+            // the old task may already hold transferred bytes, and Swift
+            // escalates an awaited task's priority for the foreground waiter.
+            joinObserverForTesting?()
+            return await existing.value
         }
 
         let epoch = cacheEpoch
@@ -198,8 +192,11 @@ final class RemoteImageLoader: ObservableObject {
                 // Fire-and-forget disk write: showing the image must not
                 // wait on file I/O.
                 if let diskCache, let diskURL {
+                    let writeGeneration = diskCache.clearGenerationValue
                     let writeTask = Task.detached(priority: .utility) {
-                        await diskCache.write(data, to: diskURL)
+                        await diskCache.write(
+                            data, to: diskURL,
+                            expectedClearGeneration: writeGeneration)
                     }
                     if let self, self.trackPendingWritesForTesting {
                         self.pendingDiskWrites.append(writeTask)
@@ -210,9 +207,9 @@ final class RemoteImageLoader: ObservableObject {
                 return nil
             }
         }
-        inFlight[key] = InFlightEntry(task: task, priority: priority)
+        inFlight[key] = task
         let result = await task.value
-        if inFlight[key]?.task == task { inFlight[key] = nil }
+        if inFlight[key] == task { inFlight[key] = nil }
         return result
     }
 
@@ -323,7 +320,7 @@ final class RemoteImageLoader: ObservableObject {
         prefetchGeneration += 1
         coverCache.removeAllObjects()
         pageCache.removeAllObjects()
-        inFlight.values.forEach { $0.task.cancel() }
+        inFlight.values.forEach { $0.cancel() }
         inFlight.removeAll()
         prefetchQueue.removeAll()
         prefetchOrder.removeAll()
