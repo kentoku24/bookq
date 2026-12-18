@@ -11,6 +11,11 @@ struct OfflineButton: View {
     @ObservedObject var store: OfflineStore
 
     @State private var showPartialSheet = false
+    /// Set inside the browse grid: its cells are UIKit-hosted
+    /// (`UIHostingConfiguration`, no presenting view controller of their
+    /// own), so the partial choice is handed to the level view that hosts
+    /// the grid and presented from there.
+    @Environment(\.offlinePartialPrompt) private var partialPrompt
 
     private var state: OfflineStore.BtnState {
         store.buttonState(path, leaves: leaves)
@@ -106,12 +111,70 @@ struct OfflineButton: View {
         case .downloading, .listing:
             store.stop(path: path)
         case .partial:
-            showPartialSheet = true
+            if let partialPrompt {
+                partialPrompt.perform(OfflinePartialPrompt(path: path, leaves: leaves))
+            } else {
+                showPartialSheet = true
+            }
         case .complete, .confirmDelete:
             // armConfirm: first tap arms (3s), second tap consumes → delete
             store.armConfirm(path) { store.delete(path: path, leaves: leaves) }
         case .stopping, .deleting:
             break
+        }
+    }
+}
+
+/// A partial download's "continue or delete" choice, raised by an
+/// `OfflineButton` whose host does not present it itself (see `partialPrompt`).
+struct OfflinePartialPrompt: Identifiable, Equatable {
+    let path: String
+    let leaves: [String]
+    var id: String { path }
+}
+
+/// Receiver for `OfflinePartialPrompt`. Equal by `token` (the hosting
+/// level), not by closure — closures are not comparable, and an
+/// environment value that never compares equal invalidates every
+/// dependent on every update.
+struct OfflinePartialPromptAction: Equatable {
+    let token: String
+    let perform: (OfflinePartialPrompt) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.token == rhs.token }
+}
+
+extension EnvironmentValues {
+    /// nil = the button presents its own dialog.
+    @Entry var offlinePartialPrompt: OfflinePartialPromptAction? = nil
+}
+
+extension View {
+    /// The partial-download dialog for prompts raised from grid cells —
+    /// same title and choices as `OfflineButton`'s own.
+    func offlinePartialDialog(_ prompt: Binding<OfflinePartialPrompt?>,
+                              store: OfflineStore) -> some View {
+        modifier(OfflinePartialDialog(prompt: prompt, store: store))
+    }
+}
+
+private struct OfflinePartialDialog: ViewModifier {
+    @Binding var prompt: OfflinePartialPrompt?
+    @ObservedObject var store: OfflineStore
+
+    func body(content: Content) -> some View {
+        let p = prompt.map { store.partialProgress(leaves: $0.leaves) }
+        content.confirmationDialog(
+            "一部ダウンロード済み (\(p?.cached ?? 0)/\(p?.total ?? 0) ページ)",
+            isPresented: Binding(get: { prompt != nil },
+                                 set: { if !$0 { prompt = nil } }),
+            titleVisibility: .visible,
+            presenting: prompt
+        ) { item in
+            Button("続きをダウンロード") { store.download(path: item.path, leaves: item.leaves) }
+            Button("削除 (\(store.partialProgress(leaves: item.leaves).cached) ページ)",
+                   role: .destructive) { store.delete(path: item.path, leaves: item.leaves) }
+            Button("キャンセル", role: .cancel) {}
         }
     }
 }

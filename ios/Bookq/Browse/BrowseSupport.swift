@@ -116,49 +116,6 @@ struct CoverProgressBar: View {
     }
 }
 
-/// Row-chunked grid with explicit cell widths. LazyVGrid children under
-/// `.searchable` receive shifting proposals and keep stale/unequal
-/// frames, so taps landed on neighboring cells; explicit widths keep
-/// every frame — and so every hit region — deterministic.
-struct TileGrid<Item: Identifiable, Cell: View>: View {
-    let items: [Item]
-    let columns: Int
-    let cellWidth: CGFloat
-    var spacing: CGFloat = 12
-    @ViewBuilder let cell: (Item) -> Cell
-
-    var body: some View {
-        LazyVStack(alignment: .leading, spacing: spacing * 1.5) {
-            ForEach(Array(stride(from: 0, to: items.count, by: max(columns, 1))),
-                    id: \.self) { start in
-                HStack(alignment: .top, spacing: spacing) {
-                    ForEach(items[start..<min(start + columns, items.count)]) { item in
-                        cell(item).frame(width: cellWidth, alignment: .top)
-                    }
-                    ForEach(0..<max(0, start + columns - items.count), id: \.self) { _ in
-                        Color.clear.frame(width: cellWidth, height: 0)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-}
-
-/// Column count + cell width for a content width. Tile layout fits as
-/// many `minimum`-wide columns as possible; row layouts use one.
-struct GridMetrics {
-    let columns: Int
-    let cellWidth: CGFloat
-
-    init(width: CGFloat, tile: Bool, minimum: CGFloat, spacing: CGFloat = 12) {
-        let cols = BrowseModel.gridColumns(isTileLayout: tile, minimum: minimum,
-                                           availableWidth: width, spacing: spacing)
-        columns = max(cols, 1)
-        cellWidth = max((width - spacing * CGFloat(columns - 1)) / CGFloat(columns), 1)
-    }
-}
-
 /// Section title row: a heading with an optional trailing count.
 struct SectionHeading: View {
     let title: String

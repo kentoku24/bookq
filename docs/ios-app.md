@@ -20,8 +20,9 @@ xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
 
 ## ドメイン規則パッケージ (`ios/Packages/BookqCore`)
 
-シミュレータ不要の純粋な規則（`BrowseModel` / `ReaderWork` / `PairModels` /
-`CanonicalJSON` / `ImageURL` / `TreeNode` / `PairJoinCode`）はローカル
+シミュレータ不要の純粋な規則（`BrowseModel` / `BrowseGrid`（グリッドの寸法・
+表紙の先読み範囲・スナップショットの差分・スクロール位置の記憶）/ `ReaderWork` /
+`PairModels` / `CanonicalJSON` / `ImageURL` / `TreeNode` / `PairJoinCode`）はローカル
 SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode プロジェクト
 は `XCLocalSwiftPackageReference` で参照し、`Bookq` / `BookqTests` ターゲット
 がリンクする。UI に依存しないためシミュレータなしでテストできる：
@@ -101,7 +102,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
 | `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗・フォルダ名検索 |
-| `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面 |
+| `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
@@ -233,6 +234,47 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `lastVisible` の無い記録（サーバーの位置、旧版の記録）は保存ページで判定する。
 - `LibraryStore.leafPaths(under:)` はオンラインの木ごとにメモし、木が変わると捨てる
   （タイルが描画のたびに呼ぶため）。
+- グリッド（`Browse/BrowseGrid.swift`）は UICollectionView + diffable data source。
+  セルの中身は従来の SwiftUI（`BrowseTileCell` / `SelfTileCell`）を
+  `UIHostingConfiguration` で載せ、棚・シリーズヘッダ・見出しも先頭のセルに入る。
+  - 以前の行分割 `LazyVStack` は、項目が増減するたびに `.id(items)` でグリッドごと
+    作り直していた（#390 の「タップが右隣に届く」対策。`.searchable` 配下の
+    `LazyVGrid` でセルの当たり判定が描画位置とずれた）。いまはセルの枠を UIKit が
+    決めるので当たり判定は枠そのもので、作り直しは要らない。項目 ID は
+    `folder|<path>` / `self|<path>`（検索結果は節 ID を前置）で固定。
+  - 更新は、ID の並びが変わったときだけ新しいスナップショットを当て（残るセルは
+    移動するだけ）、同じ ID で表示内容（名前・表紙・子の数・メタデータ）が変わった
+    項目だけ `reconfigureItems` で同じセルのまま設定し直す。`reloadItems` は使わない
+    （押している指の下でセルが差し替わる）。進捗・ダウンロード・可視性の変化は
+    セル自身がストアを観測して描き直すので、コレクションビューには触れない。
+  - タップは SwiftUI の `Button` のまま（ジェスチャなので、タイルから始めた
+    ドラッグはスクロールになる。セル全体を覆う UIButton は `touchesShouldCancel`
+    で取り消されない）。UIKit の選択は切ってある。
+  - セル幅は端末のピクセルに切り捨て、列 × 幅 + 間隔が必ず幅に収まる
+    （`BrowseGridGeometry`。丸めで 1 列減る幅が無い）。
+  - セルの中（`UIHostingConfiguration`）からの提示には頼らず、一部ダウンロード
+    済みの「続き / 削除」ダイアログは `OfflinePartialPromptAction` で階層のビューに
+    渡して、そこから出す。環境オブジェクトとズーム遷移の名前空間はセルごとに
+    注入する（タイルからリーダーへの拡大遷移はセルの中でも効く）。
+  - SwiftUI は自分の ScrollView しかナビゲーションバーに知らせないので、
+    グリッドは自分をナビゲーション項目の content scroll view に登録する。これが無いと
+    下層の「この階層を検索」（引き下ろすと出る）が出せない。
+- 表紙の先読み: 表示中の範囲の先 3 行（逆方向に 1 行）の表紙を、近い順に
+  `ImagePipeline.prefetch` に渡す（`BrowsePrefetchPlan`、レイアウトのたびに計画し、
+  同じ内容なら送らない）。リクエストはセルと同じ `BrowseCover`（表紙の寸法・URL・
+  `RemoteImageView.imageRequest`）で組み立て、セルは `decodeSize` で同じ寸法を渡す
+  ので、先読みしたデコードがそのままセルのキャッシュヒットになる。リーダー表示中は
+  先読みしない（プリフェッチの集合はリーダーのページが使う）。
+- 引き下ろして更新（各階層）: 木を差分ではなく丸ごと取り直し、可視性も取り直す
+  （`LibraryStore.reload`）。3 秒ポーリングなどの読み込み中に引いたときは、それが
+  終わるのを待ってからもう一度取り直す（その読み込みは変更より前に出ていた
+  かもしれない）。
+- 検索を閉じるとルートのスクロール位置に戻る。検索中はルートのグリッドが外れるので、
+  外れるときに表示中の項目の ID と、その上端と画面上端の距離を記録し
+  （`BrowseScrollAnchor`。位置番号は使わない）、作り直したグリッドで最初に残っている
+  項目を同じ距離に置く。幅が決まるまでは復元を保留する。記録はアカウント・サーバー
+  （`host|email`）ごとで、切り替え・ログアウトで消える。レイアウト切替と画面幅の変化
+  （回転など）でも同じ仕組みで位置を保つ。
 - タイル: 2:3 カバー + 下端の進捗バー、題名、親名、44pt のダウンロードボタン。
   長押しメニューは 読む / 最初から読む / ダウンロード・削除・停止 / 非表示・表示。
   タイル/リスト/カード切替（永続化）、マルチサムネ、単一子 flatten、self-tile は従来どおり。
@@ -389,6 +431,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
   リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に
   中央をタップして表示させる。
+- ブラウズのグリッドは `BrowseGridHostTests`（実際のウィンドウに載せ、更新で
+  セルが差し替わらないこと・作り直したグリッドで ID から位置が戻ること・先読みの
+  中身）と UI テスト（項目を絞って戻したあとのタップが正しいタイルに届くこと＝
+  #390 の回帰防止、長押しメニュー、引き下ろして更新）で確かめる。
 - 単体テストのホストはシミュレータの `UserDefaults.standard` を共有する。
   アプリを `-serverURL` 付きで起動したことのあるシミュレータでは値が残るため、
   `AppModelTests` は setUp で `serverURL` を消す（CI はスクリプトが専用シミュレータを

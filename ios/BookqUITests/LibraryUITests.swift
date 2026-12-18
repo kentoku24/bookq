@@ -155,6 +155,101 @@ final class LibraryUITests: XCTestCase {
                          within: 15, "downloads empty state missing")
     }
 
+    // MARK: - Browse grid (UICollectionView + hosted cells)
+
+    private var counter: XCUIElement { app.staticTexts["readerCounter"] }
+
+    /// Wait until the reader's page counter reads `text` (the chrome is
+    /// shown on open, so no reveal tap is needed here).
+    private func expectCounter(_ text: String, file: StaticString = #filePath,
+                               line: UInt = #line) {
+        let match = app.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "readerCounter", text)).firstMatch
+        app.assertExists(match, within: 60,
+                         "reader counter never read '\(text)'"
+                             + (counter.exists ? " (was '\(counter.label)')" : ""),
+                         file: file, line: line)
+    }
+
+    private func closeReader() {
+        let close = app.buttons["readerClose"]
+        app.assertExists(close, within: 15)
+        close.tap()
+        app.assertGone(close, within: 10, "reader cover did not dismiss")
+    }
+
+    /// The pushed level's own filter field (`この階層を検索`). It sits in
+    /// the navigation bar's drawer, hidden until the content is pulled
+    /// down a little — which only works while the grid is linked to the
+    /// navigation item as its content scroll view.
+    private func levelSearchField() -> XCUIElement {
+        let field = app.searchFields.matching(NSPredicate(
+            format: "placeholderValue == %@", "この階層を検索")).firstMatch
+        if field.waitForExistence(timeout: 3), field.isHittable { return field }
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        app.assertExists(field, within: 10,
+                         "pulling the level down did not reveal its filter field")
+        return field
+    }
+
+    /// #390 regression: after the level's items change (one filtered away
+    /// and brought back — vol1 is inserted in front of vol2, whose cell
+    /// moves), a tap must open the tile drawn under the finger, not its
+    /// neighbour. The old grid recreated itself on every such change to
+    /// dodge stale hit regions; this one keeps its cells.
+    func testTapsLandOnTheRightTileAfterItemsChange() throws {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.assertExists(tile("Series/vol2"), within: 15)
+
+        let field = levelSearchField()
+        app.typeTextReliably("2", into: field)
+        app.assertGone(tile("Series/vol1"), within: 15, "filter did not narrow the level")
+        app.assertExists(tile("Series/vol2"), within: 10)
+        app.clearTextInput(field)
+        app.assertExists(tile("Series/vol1"), within: 15, "vol1 did not come back")
+        app.assertExists(tile("Series/vol2"), within: 10)
+
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")          // vol1 has 3 pages, vol2 has 2
+        closeReader()
+        app.assertExists(tile("Series/vol2"), within: 30)
+        tile("Series/vol2").tap()
+        expectCounter("1 / 2")
+    }
+
+    /// spec 7.2 long-press menu, from a UIKit-hosted cell: 読む /
+    /// 最初から読む / download; "最初から読む" on a series opens its
+    /// first volume at page 1.
+    func testLongPressMenuOnTile() throws {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").press(forDuration: 1.2)
+        let fromStart = app.buttons["最初から読む"]
+        app.assertExists(fromStart, within: 10, "long-press menu did not open")
+        XCTAssertTrue(app.buttons["読む"].exists, "menu lacks 読む")
+        fromStart.tap()
+        expectCounter("1 / 3")
+    }
+
+    /// Pull to refresh on a level: the control runs (tree + visibility
+    /// re-fetch) and the grid stays usable afterwards.
+    func testPullToRefreshKeepsGridUsable() throws {
+        app.assertExists(tile("Series"), within: 60)
+        let grid = app.collectionViews.firstMatch
+        app.assertExists(grid, within: 10, "browse grid is not a collection view")
+        let start = grid.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15))
+        let end = grid.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        app.assertExists(tile("Series"), within: 30)
+        app.assertExists(tile("Other"), within: 10)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30,
+                         "grid did not drill down after a refresh")
+    }
+
     /// spec 7.2: reading a volume puts it on the continue shelf at the
     /// top of the library root.
     func testContinueShelfAppearsAfterReading() throws {

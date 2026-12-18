@@ -16,12 +16,13 @@ struct FolderLevelView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var online: OnlineStatusStore
     @EnvironmentObject private var visibility: VisibilityStore
-    @Environment(\.horizontalSizeClass) private var hSize
+    @EnvironmentObject private var progress: ReadingProgressStore
+    @EnvironmentObject private var offline: OfflineStore
     @State private var query = ""
     @State private var saveError: String?
+    @State private var partialPrompt: OfflinePartialPrompt?
 
-    private static let gridSpacing: CGFloat = 12
-    private static let sideInset: CGFloat = 16
+    private static let sideInset = BrowseGridCoordinator.sideInset
 
     var body: some View {
         if searchExternal {
@@ -68,46 +69,57 @@ struct FolderLevelView: View {
     private var levelScroll: some View {
         let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
         let selfTiles = query.isEmpty ? library.selfTiles(path: path) : []
-        let items = folders.map { BrowseTile.folder(path: $0.path, node: $0.node) }
-            + selfTiles.map { BrowseTile.selfTile(path: $0.path, node: $0.node) }
+        let items = folders.map {
+            BrowseGridItem(kind: .folder, path: $0.path, node: $0.node, meta: $0.node.metadata)
+        } + selfTiles.map {
+            BrowseGridItem(kind: .selfTile, path: $0.path, node: $0.node)
+        }
         // Works = image-only folders directly under this level (spec 7.3).
         let works = path.isEmpty || !query.isEmpty
             ? [] : folders.filter { BrowseModel.hasOnlyImages($0.node) }
-        let tileMode = model.config.layoutMode == .tile
-        return GeometryReader { geo in
-            let inner = max(geo.size.width - Self.sideInset * 2, 1)
-            let m = GridMetrics(width: inner, tile: tileMode,
-                                minimum: hSize == .regular ? 160 : 104,
-                                spacing: Self.gridSpacing)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    if path.isEmpty && query.isEmpty {
-                        ContinueShelf(library: library, sideInset: Self.sideInset)
-                    }
-                    if !works.isEmpty {
-                        SeriesHeader(path: path, works: works, library: library)
-                    }
-                    VStack(alignment: .leading, spacing: 12) {
-                        // #folder-count equivalent ("N 件")
-                        SectionHeading(title: heading(hasWorks: !works.isEmpty),
-                                       trailing: "\(items.count) 件")
-                        TileGrid(items: items, columns: m.columns,
-                                 cellWidth: m.cellWidth,
-                                 spacing: Self.gridSpacing) { entry in
-                            cell(entry, width: m.cellWidth)
-                        }
-                        // Recreate on membership/order changes — stale
-                        // row frames otherwise keep the old hit regions.
-                        .id(items.map(\.id))
-                        if items.isEmpty { emptyState }
-                    }
-                }
-                .padding(.horizontal, Self.sideInset)
-                .padding(.top, 8)
-                // Room for the connectivity pill so it never sits on top
-                // of the last row's tap targets.
-                .padding(.bottom, 64)
+        // The grid keeps its cells across updates (stable ids, diffable
+        // snapshot) — see BrowseGrid for why there is no `.id(items)`.
+        return BrowseGrid(
+            header: levelHeader(itemCount: items.count, works: works),
+            sections: [BrowseGridSection(id: "level", items: items)],
+            layout: model.config.layoutMode,
+            library: library,
+            env: BrowseCellEnvironment(
+                model: model, progress: progress, offline: offline,
+                visibility: visibility, online: online, api: model.api,
+                partialPrompt: OfflinePartialPromptAction(token: "level|\(path)") {
+                    partialPrompt = $0
+                }),
+            onFolderTap: { onFolderTap(path: $0.path, node: $0.node) },
+            onSaveError: { saveError = $0 },
+            // Pull to refresh: tree + visibility again; a pull during a
+            // running poll waits for it and fetches once more.
+            onRefresh: { [library] in await library.reload() },
+            // The root is replaced by the search results while a query is
+            // live; its position comes back when search closes.
+            scrollMemoryLevel: path.isEmpty && searchExternal ? "" : nil)
+            .offlinePartialDialog($partialPrompt, store: offline)
+    }
+
+    /// Everything above the tiles: 続きを読む (root), the series header,
+    /// the level heading with its #folder-count ("N 件"), the empty state.
+    /// One stack, so the 24 pt gaps only appear between parts that exist.
+    private func levelHeader(itemCount: Int,
+                             works: [(path: String, node: TreeNode)]) -> some View {
+        VStack(alignment: .leading, spacing: 24) {
+            if path.isEmpty && query.isEmpty {
+                ContinueShelf(library: library, sideInset: Self.sideInset)
             }
+            if !works.isEmpty {
+                SeriesHeader(path: path, works: works, library: library)
+                    .padding(.horizontal, Self.sideInset)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeading(title: heading(hasWorks: !works.isEmpty),
+                               trailing: "\(itemCount) 件")
+                if itemCount == 0 { emptyState }
+            }
+            .padding(.horizontal, Self.sideInset)
         }
     }
 
@@ -157,19 +169,6 @@ struct FolderLevelView: View {
         }
     }
 
-    @ViewBuilder
-    private func cell(_ entry: BrowseTile, width: CGFloat) -> some View {
-        switch entry {
-        case .folder(let path, let node):
-            BrowseTileCell(path: path, node: node, meta: node.metadata,
-                           width: width, library: library,
-                           onTap: { onFolderTap(path: path, node: node) },
-                           onSaveError: { saveError = $0 })
-        case .selfTile(let path, let node):
-            SelfTileCell(path: path, node: node, width: width, library: library)
-        }
-    }
-
     /// Drill-down taps keep the `guardPath` gate here — pending judgments
     /// queue behind a refresh, positive-hidden paths never open in normal
     /// mode, and spec §9 fail-open applies offline with no snapshot.
@@ -194,20 +193,6 @@ struct FolderLevelView: View {
             return
         case .allow:
             model.pushLevel(path)
-        }
-    }
-}
-
-/// Grid cell identity — a mixed folder shows BOTH a folder tile and a
-/// "read self" tile at the same path, so the two kinds are namespaced.
-enum BrowseTile: Identifiable {
-    case folder(path: String, node: TreeNode)
-    case selfTile(path: String, node: TreeNode)
-
-    var id: String {
-        switch self {
-        case .folder(let p, _): return "folder|\(p)"
-        case .selfTile(let p, _): return "self|\(p)"
         }
     }
 }
