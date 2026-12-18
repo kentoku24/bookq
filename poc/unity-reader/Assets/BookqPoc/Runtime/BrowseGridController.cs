@@ -87,6 +87,8 @@ public sealed class BrowseGridController : MonoBehaviour {
         perf.SetCounter("browseCellWidthPoints", LogicalUnits.WorldToPoints(CellWidth, WorldHeight));
         perf.SetCounter("browseRowPitchPoints", LogicalUnits.WorldToPoints(RowHeight, WorldHeight));
         perf.SetCounter("browseOverdrawRows", 1);
+        // Same total-freeze evidence rationale as ReaderController.Open.
+        perf.RecordPosition(scrollPos);
         perf.Mark("browse-content-ready");
     }
 

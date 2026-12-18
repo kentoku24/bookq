@@ -189,7 +189,7 @@ class SmokeRunner:
         before = artifact_files(self.out_dir)
         self.launch(client, pipeline, scenario, cache_state, run_index, duration)
         expected_prefix = f"{artifact_arm}__{scenario}__run{run_index}__"
-        deadline = time.monotonic() + duration + 14
+        deadline = time.monotonic() + duration + float(os.environ.get("ARTIFACT_GRACE_SEC", "60"))
         while time.monotonic() < deadline:
             matches = [p for p in artifact_files(self.out_dir) - before if p.name.startswith(expected_prefix)]
             if matches:
@@ -221,6 +221,10 @@ class SmokeRunner:
         self.launch_and_wait(client, pipeline, artifact_arm, scenario, cache_state,
                              run_index, duration)
         self.terminate(bundle)
+        # Back-to-back cases otherwise launch into the previous install's
+        # indexing/flush noise on a shared host. This cooldown is collection
+        # hygiene only; measured windows never span cases.
+        time.sleep(float(os.environ.get("SMOKE_CASE_COOLDOWN_SEC", "5")))
 
     def cases(self) -> list[tuple[str, str, str, str, str, int]]:
         optimized = [x for x in ARMS if x[1] == "optimized"]
@@ -285,7 +289,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--unity-app", type=Path, required=True,
                         help="Path to a Release-iphonesimulator BookqPoc.app build product (machine-local, no committed default)")
     parser.add_argument("--unity-xcode-project", type=Path, required=True,
-                        help="Path to the Unity-exported Xcode project used for Metal framebuffer validation (machine-local, no committed default)")
+                        help="Path to the Unity export root (the directory containing the .xcodeproj and Classes/) used for Metal framebuffer validation (machine-local, no committed default)")
     parser.add_argument("--out-dir", type=Path, default=Path(time.strftime("/tmp/bookq-perf-smoke-artifacts-%Y%m%d-%H%M%S")))
     parser.add_argument("--run-start", type=int, default=300)
     return parser.parse_args()
@@ -299,7 +303,10 @@ def main() -> int:
     try:
         require_bundle_identifier(args.swift_app, SWIFT_BUNDLE)
         require_bundle_identifier(args.unity_app, UNITY_BUNDLE)
-        validate_unity_framebuffer_patch(args.unity_xcode_project)
+        xcode_out = Path(args.unity_xcode_project)
+        if xcode_out.suffix == ".xcodeproj":
+            xcode_out = xcode_out.parent
+        validate_unity_framebuffer_patch(xcode_out)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     prepare = run([sys.executable, "poc/perf-harness/prepare_perf_server.py", args.server_url], check=False)

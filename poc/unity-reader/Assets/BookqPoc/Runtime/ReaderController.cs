@@ -143,6 +143,11 @@ public sealed class ReaderController : MonoBehaviour {
         autoPhase = IsHotReaderScenario ? 0 : 2;
         autoInputMarked = false;
         gameObject.SetActive(true);
+        // Unconditional initial sample: a renderer frozen so hard that the
+        // strip never moves at all must still produce stall evidence. Without
+        // it, total freezes yield zero position samples and look like missing
+        // instrumentation rather than motion failure.
+        perf?.RecordPosition(pos);
         perf.Mark("reader-opened", currentIdx);
         PrefetchAround(currentIdx);
         AssignSpreads();
