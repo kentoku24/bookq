@@ -458,7 +458,10 @@ class MatrixRunner:
         before = artifact_files(self.out_dir)
         duration = self.launch(app, pipeline, scenario, run_index)
         expected_prefix = f"{artifact_arm_for(app.client, pipeline)}__{scenario}__run{run_index}__"
-        deadline = time.monotonic() + duration + 15
+        # Collection grace, not measurement time: a slow tree-load or network
+        # stall shifts the whole harness schedule, and the alternative is
+        # aborting a multi-hour matrix over a late-but-valid artifact.
+        deadline = time.monotonic() + duration + float(os.environ.get("ARTIFACT_GRACE_SEC", "60"))
         while time.monotonic() < deadline:
             new = artifact_files(self.out_dir) - before
             matches = [p for p in new if p.name.startswith(expected_prefix)]
