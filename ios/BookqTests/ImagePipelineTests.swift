@@ -606,7 +606,7 @@ final class ImagePipelineTests: XCTestCase {
     }
 
     func testCoverAndFastDecodeDownsampleWhileFullKeepsSourceSize() async {
-        let large = pngData(width: 1200, height: 600)
+        let large = pngData(width: 2400, height: 1600)
         let stub = FetchStub { _, _ in .data(large, etag: nil) }
         let pipeline = makePipeline(root: tempRoot(), stub: stub)
         let cover = ImageRequest(
@@ -620,19 +620,19 @@ final class ImagePipelineTests: XCTestCase {
         let fullImage = await pipeline.load(full)
 
         XCTAssertNotNil(coverImage)
-        let coverEdge = max(coverImage!.size.width * coverImage!.scale,
-                            coverImage!.size.height * coverImage!.scale)
-        XCTAssertLessThanOrEqual(coverEdge, 1024.5)
+        let coverPixels = coverImage!.size.width * coverImage!.scale
+            * coverImage!.size.height * coverImage!.scale
+        XCTAssertLessThanOrEqual(coverPixels, 1024 * 1024 * 1.02)
         XCTAssertNotNil(fastImage)
-        let fastEdge = max(fastImage!.size.width * fastImage!.scale,
-                           fastImage!.size.height * fastImage!.scale)
-        XCTAssertLessThanOrEqual(fastEdge, 300.5)
+        let fastWidth = fastImage!.size.width * fastImage!.scale
+        XCTAssertLessThanOrEqual(fastWidth, 300.5)
+        XCTAssertEqual(fastImage!.size.height * fastImage!.scale, 200, accuracy: 1)
         XCTAssertNotNil(fullImage)
-        XCTAssertEqual(fullImage!.size.width * fullImage!.scale, 1200, accuracy: 1.5)
+        XCTAssertEqual(fullImage!.size.width * fullImage!.scale, 2400, accuracy: 1.5)
     }
 
-    func testHugeOriginalPageIsBoundedWhileZoomDetailRemains() async {
-        let huge = pngData(width: 5000, height: 1000)
+    func testHugeOriginalPageIsBoundedByPixelBudget() async {
+        let huge = pngData(width: 5000, height: 4000)
         let stub = FetchStub { _, _ in .data(huge, etag: nil) }
         let pipeline = makePipeline(root: tempRoot(), stub: stub)
         let full = request("huge.png", purpose: .pageFull)
@@ -640,10 +640,28 @@ final class ImagePipelineTests: XCTestCase {
         let image = await pipeline.load(full)
 
         XCTAssertNotNil(image)
-        let longest = max(image!.size.width * image!.scale,
-                          image!.size.height * image!.scale)
-        XCTAssertLessThanOrEqual(longest, 4096.5)
-        XCTAssertGreaterThan(longest, 4000)
+        let width = image!.size.width * image!.scale
+        let height = image!.size.height * image!.scale
+        XCTAssertLessThanOrEqual(width * height, 4096 * 4096 * 1.02)
+        XCTAssertGreaterThan(max(width, height), 4000,
+                             "pixel budget must not squeeze to a 4096 long edge")
+        XCTAssertEqual(width / height, 5000.0 / 4000.0, accuracy: 0.01)
+    }
+
+    func testTallPortraitPageKeepsWidthUnderPixelBudget() async {
+        let tall = pngData(width: 1000, height: 9000)
+        let stub = FetchStub { _, _ in .data(tall, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let full = request("tall.png", purpose: .pageFull)
+
+        let image = await pipeline.load(full)
+
+        XCTAssertNotNil(image)
+        let width = image!.size.width * image!.scale
+        let height = image!.size.height * image!.scale
+        XCTAssertEqual(width, 1000, accuracy: 1.5)
+        XCTAssertGreaterThan(height, 8900,
+                             "9MP portrait scan is within budget and must not be squeezed")
     }
 
     func testCorruptOfflineBytesFallBackToNetwork() async throws {
@@ -662,6 +680,24 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertNotNil(image, "corrupt offline bytes must not permanently block the page")
         let count = await stub.count
         XCTAssertEqual(count, 1, "network fallback fetches exactly once")
+    }
+
+    func testVisibleJoinDoesNotRestartInFlightPrefetch() async {
+        let png = self.png
+        let stub = FetchStub { _, _ in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub, networkLimit: 1)
+        let target = request("target.png")
+
+        pipeline.prefetch([target], namespace: "reader-warm", decode: false)
+        let started = await waitUntil { await stub.count >= 1 }
+        XCTAssertTrue(started)
+        let image = await pipeline.load(target)
+        XCTAssertNotNil(image)
+        let count = await stub.count
+        XCTAssertEqual(count, 1, "coalescing visible load must join, not restart, the in-flight fetch")
     }
 
     func testVisibleLoadRaisesPriorityOfExistingPrefetchTask() async {

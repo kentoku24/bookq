@@ -17,12 +17,35 @@ private enum ImageRevalidationOutcome: Sendable {
     case failed
 }
 
+/// Shared, lock-protected priority for one URL's in-flight work. A visible
+/// load that coalesces onto a prefetch raises this token instead of cancelling
+/// and restarting the network fetch; the gate reads the current value when a
+/// permit is released, so queued waiters reorder without aborting transfers.
+private final class ImagePriorityToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int
+
+    init(_ value: Int) { self.value = value }
+
+    func raise(to newValue: Int) {
+        lock.lock()
+        if newValue < value { value = newValue }
+        lock.unlock()
+    }
+
+    var priority: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 /// Priority-aware network concurrency gate. Lower priority numbers run first;
 /// equal priorities remain FIFO. Permits transfer directly to a resumed waiter,
 /// so `active` intentionally does not change in that path.
 private actor NetworkGate {
     private struct Waiter {
-        var priority: Int
+        var token: ImagePriorityToken
         var order: Int
         var continuation: CheckedContinuation<Bool, Never>
     }
@@ -38,7 +61,7 @@ private actor NetworkGate {
     /// Returns false without taking a permit when the awaiting task is
     /// cancelled before a permit is granted. Waiting callers are removed from
     /// the queue on cancellation instead of blocking behind invisible work.
-    func acquire(priority: Int) async -> Bool {
+    func acquire(token: ImagePriorityToken) async -> Bool {
         if Task.isCancelled { return false }
         if active < limit && waiters.isEmpty {
             active += 1
@@ -54,7 +77,7 @@ private actor NetworkGate {
                     continuation.resume(returning: false)
                     return
                 }
-                waiters[id] = Waiter(priority: priority, order: order,
+                waiters[id] = Waiter(token: token, order: order,
                                      continuation: continuation)
             }
         } onCancel: {
@@ -70,9 +93,9 @@ private actor NetworkGate {
 
     func release() {
         guard let next = waiters.min(by: { lhs, rhs in
-            if lhs.value.priority != rhs.value.priority {
-                return lhs.value.priority < rhs.value.priority
-            }
+            let lp = lhs.value.token.priority
+            let rp = rhs.value.token.priority
+            if lp != rp { return lp < rp }
             return lhs.value.order < rhs.value.order
         }) else {
             active = max(0, active - 1)
@@ -111,14 +134,14 @@ final class ImagePipeline: @unchecked Sendable {
     private var offlineResolver: OfflineResolver?
     private struct ImageTaskEntry {
         var id: UUID
-        var priority: Int
+        var urlKey: String
         var waiters: Set<UUID>
         var task: Task<UIImage?, Never>
     }
 
     private struct DataTaskEntry {
         var id: UUID
-        var priority: Int
+        var urlKey: String
         var waiters: Set<UUID>
         var task: Task<ImageDataPayload?, Never>
     }
@@ -127,6 +150,7 @@ final class ImagePipeline: @unchecked Sendable {
     private var dataRevisions: [String: Int] = [:]
     private var dataTasks: [String: DataTaskEntry] = [:]
     private var imageTasks: [String: ImageTaskEntry] = [:]
+    private var priorityTokens: [String: ImagePriorityToken] = [:]
     private var prefetchGenerations: [String: Int] = [:]
     private var prefetchTasks: [String: (generation: Int, task: Task<Void, Never>)] = [:]
     private var revalidationTasks: [String: (id: UUID, task: Task<ImageRevalidationOutcome, Never>)] = [:]
@@ -196,6 +220,27 @@ final class ImagePipeline: @unchecked Sendable {
         return body()
     }
 
+    /// Shared priority token for one URL while held under `lock`. Raising it
+    /// reorders already-queued network/decode waiters without cancelling an
+    /// in-flight transfer or decode.
+    private func priorityTokenLocked(for urlKey: String,
+                                     priority: Int) -> ImagePriorityToken {
+        let token = priorityTokens[urlKey] ?? ImagePriorityToken(priority)
+        priorityTokens[urlKey] = token
+        token.raise(to: priority)
+        return token
+    }
+
+    private func priorityToken(for urlKey: String, priority: Int) -> ImagePriorityToken {
+        locked { priorityTokenLocked(for: urlKey, priority: priority) }
+    }
+
+    private func prunePriorityTokenLocked(for urlKey: String) {
+        guard !dataTasks.values.contains(where: { $0.urlKey == urlKey }),
+              !imageTasks.values.contains(where: { $0.urlKey == urlKey }) else { return }
+        priorityTokens.removeValue(forKey: urlKey)
+    }
+
     /// Configure the media scope. Reconfiguring the same scope preserves warm
     /// memory/disk; a scope change isolates the disk namespace and invalidates
     /// every decoded/in-flight result from the old account/server.
@@ -252,6 +297,7 @@ final class ImagePipeline: @unchecked Sendable {
     private func invalidateLocked() -> () -> Void {
         epoch += 1
         dataRevisions.removeAll()
+        priorityTokens.removeAll()
         revalidationBackoffUntil.removeAll()
         validatedAt.removeAll()
         memory.clear()
@@ -401,6 +447,8 @@ final class ImagePipeline: @unchecked Sendable {
         case .failed:
             return entry.image
         case .changed(let data, let newETag, let revision):
+            let token = priorityToken(
+                for: request.url.absoluteString, priority: priority)
             return await decodeAndStore(
                 request,
                 payload: ImageDataPayload(
@@ -409,46 +457,41 @@ final class ImagePipeline: @unchecked Sendable {
                     cacheBacked: true,
                     etag: newETag,
                     fetchedAt: Date()),
-                priority: priority,
+                token: token,
                 epoch: ticket)
         }
     }
 
     /// Atomic check-or-insert for decoded-image tasks. A visible load that
-    /// coalesces onto an older prefetch raises the task's priority by
-    /// replacing the lower-priority task with a fresh one at the requested
-    /// priority; waiters are tracked so cancelling every waiter cancels the
-    /// shared work instead of letting it run invisibly.
+    /// coalesces onto an older prefetch raises the shared URL priority token
+    /// (queued gate waiters reorder; the in-flight fetch continues) instead of
+    /// cancelling and restarting it. Waiters are tracked so cancelling every
+    /// waiter cancels the shared work instead of letting it run invisibly.
     private func acquireImageTask(for request: ImageRequest,
                                   priority: Int,
                                   waiter: UUID) -> Task<UIImage?, Never>? {
-        let outcome: (task: Task<UIImage?, Never>?, oldTask: Task<UIImage?, Never>?) = locked {
-            if Task.isCancelled { return (nil, nil) }
+        locked {
+            if Task.isCancelled { return nil }
             let key = request.cacheKey
-            var oldTask: Task<UIImage?, Never>?
+            let urlKey = request.url.absoluteString
+            let token = priorityTokenLocked(for: urlKey, priority: priority)
             if var existing = imageTasks[key] {
-                if existing.priority <= priority {
-                    existing.waiters.insert(waiter)
-                    imageTasks[key] = existing
-                    return (existing.task, nil)
-                }
-                oldTask = existing.task
-                imageTasks.removeValue(forKey: key)
+                existing.waiters.insert(waiter)
+                imageTasks[key] = existing
+                return existing.task
             }
             let id = UUID()
             let ticket = epoch
             let task = Task<UIImage?, Never> {
                 let result = await self.performLoad(
-                    request, priority: priority, epoch: ticket)
+                    request, token: token, epoch: ticket)
                 self.finishImageTask(key: key, id: id)
                 return result
             }
             imageTasks[key] = ImageTaskEntry(
-                id: id, priority: priority, waiters: [waiter], task: task)
-            return (task, oldTask)
+                id: id, urlKey: urlKey, waiters: [waiter], task: task)
+            return task
         }
-        outcome.oldTask?.cancel()
-        return outcome.task
     }
 
     private func releaseImageWaiter(key: String, waiter: UUID) {
@@ -457,6 +500,7 @@ final class ImagePipeline: @unchecked Sendable {
                   entry.waiters.remove(waiter) != nil else { return nil }
             if entry.waiters.isEmpty {
                 imageTasks.removeValue(forKey: key)
+                prunePriorityTokenLocked(for: entry.urlKey)
                 let task = entry.task
                 return { task.cancel() }
             }
@@ -468,21 +512,23 @@ final class ImagePipeline: @unchecked Sendable {
 
     private func finishImageTask(key: String, id: UUID) {
         locked {
-            if imageTasks[key]?.id == id { imageTasks.removeValue(forKey: key) }
+            guard let entry = imageTasks[key], entry.id == id else { return }
+            imageTasks.removeValue(forKey: key)
+            prunePriorityTokenLocked(for: entry.urlKey)
         }
     }
 
     private func performLoad(_ request: ImageRequest,
-                             priority: Int,
+                             token: ImagePriorityToken,
                              epoch ticket: Int) async -> UIImage? {
         guard let payload = await data(
-            for: request, priority: priority, epoch: ticket),
+            for: request, token: token, epoch: ticket),
               currentEpoch() == ticket,
               !Task.isCancelled else { return nil }
         if let decoded = await decodeAndStore(
             request,
             payload: payload,
-            priority: priority,
+            token: token,
             epoch: ticket) {
             return decoded
         }
@@ -492,12 +538,12 @@ final class ImagePipeline: @unchecked Sendable {
             return nil
         }
         guard let networkPayload = await data(
-            for: request, priority: priority, epoch: ticket, allowOffline: false),
+            for: request, token: token, epoch: ticket, allowOffline: false),
               currentEpoch() == ticket, !Task.isCancelled else { return nil }
         return await decodeAndStore(
             request,
             payload: networkPayload,
-            priority: priority,
+            token: token,
             epoch: ticket)
     }
 
@@ -506,30 +552,37 @@ final class ImagePipeline: @unchecked Sendable {
     /// and memory insertion are one pipeline-lock critical section so a
     /// revalidation cannot remove the old rendition and then be overwritten
     /// by a slower decode of those same old bytes.
-    private static func maxDecodePixelSize(for request: ImageRequest) -> Int? {
+    private static func decodeLimits(
+        for request: ImageRequest
+    ) -> (maxWidth: Int?, pixelBudget: Int?) {
         switch request.purpose {
         case .cover:
-            // Covers are small cells; capping avoids decoding a full page
+            // Covers are small cells; a 1MP budget avoids decoding a full page
             // when an offline /thumb/ URL resolves to a downloaded page file.
-            return 1024
+            return (nil, 1024 * 1024)
         case .pageFast:
-            return max(request.variantWidth ?? 1600, 1)
+            // Respect the server rendition's requested *width* instead of
+            // shrinking a portrait page by its longer edge. A 16MP ceiling
+            // still bounds very large offline/normalized sources.
+            return (max(request.variantWidth ?? 1600, 1), 4096 * 4096)
         case .pageFull:
-            // Full-fidelity reader pages retain zoom detail, but bound very
-            // large original scans (e.g. 6000x9000) to a 4096px longest edge
-            // so one page cannot allocate hundreds of MB during decode.
-            return 4096
+            // Full pages retain zoom detail under a 16MP pixel budget
+            // (large portrait scans stay tall instead of being squeezed to
+            // a 4096 long edge, while 6000x9000 originals are bounded).
+            return (nil, 4096 * 4096)
         }
     }
 
     private func decodeAndStore(_ request: ImageRequest,
                                 payload: ImageDataPayload,
-                                priority: Int,
+                                token: ImagePriorityToken,
                                 epoch ticket: Int) async -> UIImage? {
-        let decoded: UIImage?? = await withDecodePermit(priority: priority) {
+        let limits = Self.decodeLimits(for: request)
+        let decoded: UIImage?? = await withDecodePermit(token: token) {
             ImageDecoder.decode(
                 payload.data,
-                maxPixelSize: Self.maxDecodePixelSize(for: request))
+                maxWidth: limits.maxWidth,
+                pixelBudget: limits.pixelBudget)
         }
         // Outer nil means the waiter was cancelled before a decode permit was
         // granted — not corrupt bytes, so do not evict cached payloads.
@@ -581,11 +634,12 @@ final class ImagePipeline: @unchecked Sendable {
     /// upcoming covers without paying decoded-page memory.
     func warm(_ request: ImageRequest) async {
         guard cachedImage(for: request) == nil else { return }
-        _ = await data(for: request, priority: 1, epoch: currentEpoch())
+        let token = priorityToken(for: request.url.absoluteString, priority: 1)
+        _ = await data(for: request, token: token, epoch: currentEpoch())
     }
 
     private func data(for request: ImageRequest,
-                      priority: Int,
+                      token: ImagePriorityToken,
                       epoch ticket: Int,
                       allowOffline: Bool = true) async -> ImageDataPayload? {
         if Task.isCancelled { return nil }
@@ -607,7 +661,7 @@ final class ImagePipeline: @unchecked Sendable {
 
         let waiter = UUID()
         guard let task = acquireDataTask(
-            for: request, key: urlKey, priority: priority,
+            for: request, key: urlKey, token: token,
             epoch: ticket, waiter: waiter) else { return nil }
         let result = await withTaskCancellationHandler {
             await task.value
@@ -620,39 +674,33 @@ final class ImagePipeline: @unchecked Sendable {
 
     /// Atomic check-or-insert for compressed-byte tasks keyed by URL. Separate
     /// decoded renditions share one network/disk fetch; a higher-priority
-    /// waiter replaces a queued lower-priority task rather than inheriting
-    /// the prefetch task's priority.
+    /// waiter raises the shared URL token so queued gate waiters reorder
+    /// instead of aborting a transfer that is already in flight.
     private func acquireDataTask(for request: ImageRequest,
                                  key urlKey: String,
-                                 priority: Int,
+                                 token: ImagePriorityToken,
                                  epoch ticket: Int,
                                  waiter: UUID) -> Task<ImageDataPayload?, Never>? {
-        let outcome: (task: Task<ImageDataPayload?, Never>?,
-                      oldTask: Task<ImageDataPayload?, Never>?) = locked {
-            if Task.isCancelled { return (nil, nil) }
-            var oldTask: Task<ImageDataPayload?, Never>?
+        locked {
+            if Task.isCancelled { return nil }
+            let sharedToken = priorityTokens[urlKey] ?? token
+            priorityTokens[urlKey] = sharedToken
             if var existing = dataTasks[urlKey] {
-                if existing.priority <= priority {
-                    existing.waiters.insert(waiter)
-                    dataTasks[urlKey] = existing
-                    return (existing.task, nil)
-                }
-                oldTask = existing.task
-                dataTasks.removeValue(forKey: urlKey)
+                existing.waiters.insert(waiter)
+                dataTasks[urlKey] = existing
+                return existing.task
             }
             let id = UUID()
             let task = Task<ImageDataPayload?, Never> {
                 let result = await self.performData(
-                    request, priority: priority, epoch: ticket)
+                    request, token: sharedToken, epoch: ticket)
                 self.finishDataTask(key: urlKey, id: id)
                 return result
             }
             dataTasks[urlKey] = DataTaskEntry(
-                id: id, priority: priority, waiters: [waiter], task: task)
-            return (task, oldTask)
+                id: id, urlKey: urlKey, waiters: [waiter], task: task)
+            return task
         }
-        outcome.oldTask?.cancel()
-        return outcome.task
     }
 
     private func releaseDataWaiter(key: String, waiter: UUID) {
@@ -661,6 +709,7 @@ final class ImagePipeline: @unchecked Sendable {
                   entry.waiters.remove(waiter) != nil else { return nil }
             if entry.waiters.isEmpty {
                 dataTasks.removeValue(forKey: key)
+                prunePriorityTokenLocked(for: entry.urlKey)
                 let task = entry.task
                 return { task.cancel() }
             }
@@ -672,12 +721,14 @@ final class ImagePipeline: @unchecked Sendable {
 
     private func finishDataTask(key: String, id: UUID) {
         locked {
-            if dataTasks[key]?.id == id { dataTasks.removeValue(forKey: key) }
+            guard let entry = dataTasks[key], entry.id == id else { return }
+            dataTasks.removeValue(forKey: key)
+            prunePriorityTokenLocked(for: entry.urlKey)
         }
     }
 
     private func performData(_ request: ImageRequest,
-                             priority: Int,
+                             token: ImagePriorityToken,
                              epoch ticket: Int) async -> ImageDataPayload? {
         let urlKey = request.url.absoluteString
         let (disk, diskGeneration) = activeDiskState()
@@ -695,7 +746,7 @@ final class ImagePipeline: @unchecked Sendable {
                 fetchedAt: entry.fetchedAt)
         }
 
-        let result: ImageDataPayload?? = await withNetworkPermit(priority: priority) {
+        let result: ImageDataPayload?? = await withNetworkPermit(token: token) {
             // A queued request can be satisfied by another fetch while waiting.
             if let diskRead = await disk?.entryWithMutationGeneration(forKey: urlKey),
                diskRead.generation == diskGeneration,
@@ -747,9 +798,9 @@ final class ImagePipeline: @unchecked Sendable {
     /// Decode preparation has its own serial gate. Network parallelism must
     /// not translate into unbounded simultaneous bitmap allocations. Returns
     /// nil when the awaiting task is cancelled before a permit is granted.
-    private func withDecodePermit<T>(priority: Int,
+    private func withDecodePermit<T>(token: ImagePriorityToken,
                                      _ operation: () async -> T) async -> T? {
-        guard await decodeGate.acquire(priority: priority) else { return nil }
+        guard await decodeGate.acquire(token: token) else { return nil }
         let result = await operation()
         await decodeGate.release()
         return result
@@ -757,9 +808,9 @@ final class ImagePipeline: @unchecked Sendable {
 
     /// Serialize network work through the priority gate and release the permit
     /// in-order even when the operation contains multiple suspension points.
-    private func withNetworkPermit<T>(priority: Int,
+    private func withNetworkPermit<T>(token: ImagePriorityToken,
                                       _ operation: () async -> T) async -> T? {
-        guard await networkGate.acquire(priority: priority) else { return nil }
+        guard await networkGate.acquire(token: token) else { return nil }
         let result = await operation()
         await networkGate.release()
         return result
@@ -820,7 +871,8 @@ final class ImagePipeline: @unchecked Sendable {
                                      disk: ImageDiskCache?,
                                      diskGeneration: Int,
                                      epoch ticket: Int) async -> ImageRevalidationOutcome {
-        let outcome: ImageRevalidationOutcome?? = await withNetworkPermit(priority: 2) {
+        let revalidationToken = ImagePriorityToken(2)
+        let outcome: ImageRevalidationOutcome?? = await withNetworkPermit(token: revalidationToken) {
             guard currentEpoch() == ticket,
                   !Task.isCancelled,
                   let fetcher = locked({ fetcher }) else { return .failed }
@@ -829,14 +881,17 @@ final class ImagePipeline: @unchecked Sendable {
                 guard currentEpoch() == ticket, !Task.isCancelled else { return .failed }
                 switch result {
                 case .notModified:
-                    await disk?.markValidated(
-                        forKey: key, expectedGeneration: diskGeneration)
                     let validated = Date()
-                    memory.markValidated(forURL: url, at: validated)
+                    // Publish the validation time before memory.markValidated:
+                    // a slow decode entering decodeAndStore concurrently must
+                    // see the fresh stamp before it can store the old payload.
                     locked {
                         validatedAt[url.absoluteString] = validated
                         revalidationBackoffUntil.removeValue(forKey: url.absoluteString)
                     }
+                    await disk?.markValidated(
+                        forKey: key, expectedGeneration: diskGeneration)
+                    memory.markValidated(forURL: url, at: validated)
                     return .notModified
                 case .data(let data, let newETag):
                     try? await disk?.store(
@@ -877,26 +932,28 @@ final class ImagePipeline: @unchecked Sendable {
     /// replaces the old one; already-visible shared loads are independently
     /// deduped and are not removed.
     func prefetch(_ requests: [ImageRequest], namespace: String, decode: Bool) {
-        let setup: (generation: Int, oldTask: Task<Void, Never>?) = locked {
+        let generation: Int = locked {
             let next = (prefetchGenerations[namespace] ?? 0) + 1
             prefetchGenerations[namespace] = next
-            let oldTask = prefetchTasks[namespace]?.task
-            return (next, oldTask)
+            return next
         }
-        setup.oldTask?.cancel()
-        let generation = setup.generation
         let ticket = currentEpoch()
         let priority = decode ? 1 : 3
         let task = Task<Void, Never> {
             for request in requests {
                 if Task.isCancelled { break }
                 guard self.prefetchGeneration(for: namespace) == generation else { break }
+                let token = self.priorityToken(
+                    for: request.url.absoluteString, priority: priority)
                 if decode {
                     _ = await self.load(request, priority: priority)
                 } else {
-                    _ = await self.data(for: request, priority: priority, epoch: ticket)
+                    _ = await self.data(for: request, token: token, epoch: ticket)
                 }
                 if Task.isCancelled { break }
+                // A replacement plan bumps the generation. Let the request
+                // already in flight finish (it warms disk/shared work instead
+                // of being aborted), then stop before starting stale entries.
                 guard self.prefetchGeneration(for: namespace) == generation else { break }
             }
             self.finishPrefetch(namespace: namespace, generation: generation)
