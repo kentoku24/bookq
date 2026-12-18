@@ -176,6 +176,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
         configureGestures()
         configureAccessibility()
+        PerfMonitor.shared?.readerProbe = self
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -255,6 +256,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     func scroll(to spread: Int, animated: Bool) {
+        PerfMonitor.shared?.readerMoved(to: spread)
         guard isViewLoaded, !needsRebuild, strip.count > 0, strip.pitch > 0,
               (0..<strip.count).contains(spread) else {
             if needsRebuild { rebuildTarget = spread }
@@ -365,6 +367,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateVisibleSpreads()
         updateAccessibility()
         if settlingChase { session.engineDidSettle(on: target) }
+        PerfMonitor.shared?.checkReader()
     }
 
     private func slotFrame(_ s: Int) -> CGRect {
@@ -418,6 +421,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         view.configure(content, style: style, pipeline: session.pipeline,
                        priority: priority(for: s)) { [weak self] page, ratio, laidOut in
             self?.session.pageDidLoad(page, aspectRatio: ratio, laidOutAs: laidOut)
+            PerfMonitor.shared?.checkReader()
         }
         if s == focusSpread, resolutionFactor > 1 { view.setResolutionFactor(resolutionFactor) }
     }
@@ -461,6 +465,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         setPagerOffset(strip.offsetX(of: spread))
         reportedSpread = spread
         didSettleLocally()
+        PerfMonitor.shared?.checkReader()
     }
 
     /// Engine-side housekeeping once the strip rests on `reportedSpread`.
@@ -508,11 +513,14 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             dt: now - previous)
         if next.isAtRest {
             finishChase(at: state.target)
+            PerfMonitor.shared?.checkReader(during: link)
             return
         }
         state.velocity = CGFloat(next.velocity)
         chase = state
         setPagerOffset(CGFloat(target + next.displacement))
+        // This frame's move is shown with the frame this callback prepares.
+        PerfMonitor.shared?.checkReader(during: link)
     }
 
     private func finishChase(at spread: Int) {
@@ -869,6 +877,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
         }
         guard scrollView === pagerScrollView, !isApplyingLayout else { return }
         updateVisibleSpreads()
+        PerfMonitor.shared?.checkReader()
         guard chase == nil else { return }
         reportNearestSpread()
     }
@@ -891,6 +900,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
         if scrollView === pagerScrollView {
             commitPagerRelease(velocity: velocity, targetContentOffset: targetContentOffset)
+            notePerfSwipe(landingAt: targetContentOffset.pointee.x)
             return
         }
         guard scrollView === zoomScrollView, zoomed else { return }
@@ -930,6 +940,16 @@ extension ReaderPagerController: UIScrollViewDelegate {
                                                offsetX: pagerScrollView.contentOffset.x,
                                                velocityX: velocity.x * 1000) else { return }
         targetContentOffset.pointee.x = strip.offsetX(of: spread)
+    }
+
+    /// Opt-in measurement: a released swipe that lands on another spread
+    /// is a page turn, timed from the release.
+    private func notePerfSwipe(landingAt x: CGFloat) {
+        guard let perf = PerfMonitor.shared, !zoomed, strip.count > 0, strip.pitch > 0 else { return }
+        let from = strip.nearestSpread(atOffsetX: dragStartOffset.x)
+        let to = strip.nearestSpread(atOffsetX: x)
+        guard to != from else { return }
+        perf.turnBegan(toSpread: to, at: CACurrentMediaTime(), input: .swipe)
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -986,6 +1006,23 @@ extension ReaderPagerController: UIScrollViewDelegate {
         guard scrollView === zoomScrollView else { return }
         syncZoomState()
         setResolutionFactor(DecodeMath.zoomResolutionFactor(forZoomScale: scale))
+    }
+}
+
+// MARK: - Perf probe
+
+/// What the opt-in perf monitor reads to decide that a turn's or an open's
+/// spread is on screen: its page bitmaps are up and inside the viewport.
+extension ReaderPagerController: PerfReaderProbe {
+    var perfCurrentSpread: Int { focusSpread }
+
+    func perfSpreadLoaded(_ s: Int) -> Bool {
+        spreadViews[s]?.showsAllPages ?? false
+    }
+
+    func perfSpreadOnScreen(_ s: Int) -> Bool {
+        guard let view = spreadViews[s], view.showsAllPages else { return false }
+        return view.hasPage(inside: rootView.bounds, of: rootView)
     }
 }
 

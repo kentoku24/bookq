@@ -29,7 +29,7 @@ variant と違えば install・launch をせずに止める — override の取�
 シミュレータ不要の純粋な規則（`BrowseModel` / `BrowseGrid`（グリッドの寸法・
 表紙の先読み範囲・スナップショットの差分・スクロール位置の記憶）/ `ReaderWork` /
 `PairModels` / `CanonicalJSON` / `ImageURL` / `ServerPath` / `TreeNode` /
-`PairJoinCode` / `CredentialScope` / `CredentialOrigin`）はローカル
+`PairJoinCode` / `CredentialScope` / `CredentialOrigin` / `PerfMetrics`（性能の計測の区間・百分位））はローカル
 SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode プロジェクト
 は `XCLocalSwiftPackageReference` で参照し、`Bookq` / `BookqTests` ターゲット
 がリンクする。UI に依存しないためシミュレータなしでテストできる：
@@ -203,6 +203,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
+| `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
 
 ## リーダー
 
@@ -468,6 +469,161 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   始めた画像の書き込みが消去のあとに戻ってくることはない。
 - `?w=1600` の「速い層」は廃止（`/view` は jpg/png では原本を返すため二重取得になっていた）。
 
+## 性能の計測（`Perf/`）
+
+読書体験の要になる区間を、起動引数で有効にしたときだけ測る。考え方は
+ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に有効にする
+計測、signpost、HUD）と、ai/unity-ios-reader-poc 9ba8c545 の `poc/perf-fixture`
+（決定的な合成 fixture と、前提が合わなければ止める検査）から取り入れた。
+
+### 有効にする
+
+- 起動引数 `-perfMonitor`（`-perfMonitor NO` なら無効）か、環境変数
+  `BOOKQ_PERF_MONITOR=1`。プロセスにつき 1 回だけ読む（`PerfSwitch`）。
+  ```bash
+  xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080 -perfMonitor
+  ```
+  実機は Xcode のスキームの Arguments に `-perfMonitor` を足す。
+- 付けない通常の起動では `PerfMonitor.shared` が nil で、各フックは
+  `PerfMonitor.shared?.…` の nil の確認 1 回だけになる。表示リンク・HUD・signpost・
+  集計はどれも動かない。めくりの同期経路（`ReaderSession.turn`、ばねの 1 ステップ）に
+  入るのはこの確認だけ。
+- 認証・テスト用の経路とはつながっていない。Release でも有効にできる（利用者と同じ
+  ビルドを測るため）が、資格情報の注入（`-testToken` など）と `-uitestReset` は
+  `#if DEBUG` の中のままで、`PerfSwitch` はそれらを読まず、それらも `PerfSwitch` を
+  読まない。9e322b88 では `-perfSession` を付けると Release でもテスト用トークンの
+  注入と `-uitestReset` が効いた。その形は持ち込んでいない（`PerfMonitorTests`）。
+  Release のシミュレータ向けビルドで、`PerfSwitch` / `PerfMonitor` のシンボルと
+  `BOOKQ_PERF_MONITOR` の文字列は有り、`injectedTestToken` / `testSeed` /
+  `uitestResetRequested` / `wipeUITest*` のシンボルと `BOOKQ_TEST_TOKEN` /
+  `BOOKQ_UI_TEST_RESET` の文字列は無いことを `nm` と `grep -a` で確かめた。
+
+### 測る区間
+
+| 区間（HUD の名前） | 始まり | 終わり |
+|---|---|---|
+| めくり（`turn`） | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップがビューにあり、そのどれかが画面内に入った最初のフレーム |
+| 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
+| 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
+| hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |
+
+- 「最初のフレーム」の時刻は、変化を置いたあとの最初の表示リンクのコールバックが
+  準備するフレームの提示時刻（`targetTimestamp`）。めくりのばねの中で行き先が画面に
+  入ったときは、そのコールバックのフレーム。コールバックが遅れて `targetTimestamp` が
+  もう過ぎているときは、同じ周期で今より後の最初のリフレッシュにする
+  （`FramePresentation`。負荷の高いシミュレータでは、遅れたコールバックの
+  `targetTimestamp` がタップより前になり、めくりがすべて無効になっていた）。
+  フェードイン（0.15 秒）は始まったフレームで数える。横向きの隣ページ表示
+  （`landscapePeek`）では行き先が最初から余白に見えているので、warm のめくりは
+  次のフレームで終わる。
+- warm / cold: 始まった時点で画像が手元にあったか（めくり: 行き先のビットマップが
+  もうビューにある。表紙: メモリキャッシュにある）。cold は取得かデコードを待った。
+  数 ms の warm と数百 ms の cold を混ぜないよう、分けて p50 / p95 を出す。
+- 終わりまで行かなかった区間は捨てるが、数える（遅い入力ほど分布から消えて速く
+  見える偏りを避ける）: superseded（次のめくり・ジャンプが来た）、hidden（表紙が
+  出る前にセルが画面外へ）、closed（リーダーを閉じた）、interrupted（アプリが前面を
+  離れた）、timedOut（15 秒以内に出ない、または出たフレームが 15 秒より後）、
+  overflow（同時に 256 を超えた）、invalid（時刻がおかしい）。
+- 区間の対応付け・捨てる規則・百分位（nearest-rank。補間しない）は BookqCore の
+  `PerfRecorder` / `PerfSummary` / `FrameHitchDetector` / `FramePresentation` /
+  `PerfReport`（`PerfMetricsTests`）。百分位は指標ごとに直近 2048 件、件数は全件。
+- アプリ側の印は最小限: `ReaderSession.turn` と `close`、`ReaderPagerController`
+  （`PerfReaderProbe` として spread のビットマップと画面内かを答え、ページが届いた・
+  帯が動いた・スワイプを離したときに知らせる）、`BrowseGrid` の `willDisplay` /
+  `didEndDisplaying`、`RemoteImageView.present`、`AppModel.openWork`。
+
+### 出力と見方
+
+- HUD: 画面左下の小さな別ウィンドウ（タッチは下へ素通りし、アプリのレイアウト・
+  セーフエリア・ステータスバーに関わらない）。めくり・開く・表紙・hitch の件数、
+  p50、p95（ms）、warm / cold、捨てた数と、環境（リフレッシュレート・発熱・
+  低電力モード）。0.5 秒ごとに、変わったときだけ書き換える。アクセシビリティ
+  識別子は `perfHUD`、value は機械可読の要約
+  （`turn:n=…,p50=…,p95=…,warm=…,warmP95=…,cold=…,coldP95=…,drop=…,drop.<理由>=…;open:…;cover:…;hitch:…,msPerS=…;env:hz=…,thermal=…,lowPower=…`）。
+- ログ: 5 秒ごと（変わったとき）と前面を離れるときに、同じ要約を
+  subsystem `dev.bookq.reader`・category `perf` の notice で出す。
+  ```bash
+  xcrun simctl spawn <udid> log stream --level info \
+    --predicate 'subsystem == "dev.bookq.reader" AND category == "perf"'
+  ```
+- Instruments: os_signpost の区間 `PageTurn`（入力の種類 `command` / `swipe`）、
+  `ReaderOpen`、`CoverShown`（`warm` / `cold`）と、イベント `Hitch`（長さ）。
+  Instruments の「os_signpost」インストゥルメントで subsystem `dev.bookq.reader` を
+  選ぶ（Logging テンプレートにも入っている）。区間の終わりには結果
+  （`warm 12.3 ms`、`dropped superseded` など）が付く。Instruments の区間は変化を
+  載せたフレームのコールバックの時点で閉じるので、HUD の値（そのフレームの
+  提示時刻まで）より最大 1 フレーム短い。描画側の遅れと実際の提示は、同じ記録に
+  Animation Hitches を重ねて確かめる。
+- 計測の影響: 有効な間は表示リンクが 120Hz を要求し続け（ProMotion が下がらない）、
+  HUD が書き換わる。数値は有効にした状態どうしで比べる。シミュレータの数値は Mac の
+  負荷に引きずられ、実機の代わりにはならない。
+
+### 自動での測り方と fixture
+
+- `BookqUITests/PerfUITests` が `-perfMonitor` で起動し、作品を開いて、左タップで
+  進み、右タップで戻り、スワイプで進み、HUD の要約を読む。CI（3 ページの fixture）では
+  スモークテストで、開くとめくりが数えられたこと（標本か捨てた数）だけを確かめ、
+  時間は検査しない。漫画らしいライブラリに向けると計測になり、要約が
+  `PERF_SUMMARY …` としてログに出て xcresult にも添付される（`TURNS` 回進み、その
+  半分戻り、`SWIPES` 回スワイプで進む。入力が巻の終わりを越えると読了カードに
+  吸われるので、ページ数に収まるように選ぶ）:
+  ```bash
+  TEST_RUNNER_BOOKQ_UI_TEST_SERVER_URL=http://127.0.0.1:8112 \
+  TEST_RUNNER_BOOKQ_PERF_DRILL='長編' TEST_RUNNER_BOOKQ_PERF_WORK='長編/第1巻' \
+  TEST_RUNNER_BOOKQ_PERF_TURNS=20 TEST_RUNNER_BOOKQ_PERF_SWIPES=10 \
+    xcodebuild test -project ios/Bookq.xcodeproj -scheme Bookq \
+      -destination 'platform=iOS Simulator,name=iPhone 17' \
+      -only-testing:BookqUITests/PerfUITests
+  ```
+- 決定的な fixture: `scripts/ios-perf-fixture.py`（依存は `uv` のスクリプト
+  メタデータで Python 3.12・Pillow 13.0.0 に固定）。1200×1700 のグレースケール JPEG
+  で、コマ枠・スクリーントーン・集中線・吹き出しを、パスの sha256 から作った種で
+  描く（Python の `hash()` は使わない）。`長編/第1巻..第3巻`（24 ページ × 3）、
+  `短編`（12 ページ、7 ページ目は見開き）、`作品01..作品24`
+  （表紙用に 1 ページずつ）の 108 ファイル・約 56MiB。
+  ```bash
+  uv run scripts/ios-perf-fixture.py /path/to/empty-dir     # 作って検査
+  uv run scripts/ios-perf-fixture.py --check /path/to/tree  # 既存の木を検査
+  ```
+  全ファイルのパスと sha256 から作った digest が、スクリプトに固定した値と一致しな
+  ければ終了コード 2 で止まる（別の Pillow・libjpeg・Python で作った木で測った数は
+  比べられない）。digest は macOS arm64 で固定した。意図して変えたときは
+  `--print-digest` で作り直して固定し直す。
+
+### 測った値（2026-12-18、シミュレータ）
+
+iPhone 17 シミュレータ（iOS 27.2、60Hz）、Debug ビルド、`viewer-rs`（debug ビルド、
+TEST_MODE、127.0.0.1）、ライブラリは 1200×1700 の JPEG の漫画らしい合成ページ。
+`PerfUITests` で 27 ページの巻を開き、左タップで 24 回進み、右タップで 12 回戻り、
+スワイプで 10 回進んだ（入力の間隔は約 1 秒）。ホストは他の作業で load average が
+400〜900 あり、hitch と表紙の時間はその影響を強く受けている。シミュレータの値で、
+実機の代わりにはならない。
+
+| 区間 | 件数 | p50 | p95 | 備考 |
+|---|---|---|---|---|
+| めくり | 46（warm 46、cold 0、捨てた 0） | 15.8 ms | 16.0 ms | 約 1 フレーム。1 秒間隔では先読みが間に合い、全件 warm |
+| 開く | 1 | 248 ms | — | |
+| 表紙 | 7（cold 7） | 5211 ms | 5217 ms | `-uitestReset` で端末のキャッシュを消し、サーバーも初回の `/thumb` 生成 |
+| hitch | 91 | 34.5 ms | 148.8 ms | 116.5 ms/s、最大 2864 ms |
+
+同じ条件で別の巻（23 ページ）を測った回では cold のめくりが 4 件あり、p50 166 ms・
+p95 749 ms だった（その回は入力が巻の終わりを越え、読了カードに吸われた入力が
+あったので、全体の件数は比べない）。
+
+`scripts/ios-perf-fixture.py` の木（digest `7795c54c…`）で、`長編/第1巻`（24 ページ）を
+左タップ 20 回・右タップ 10 回・スワイプ 10 回（load average 約 470）:
+
+| 区間 | 件数 | p50 | p95 | 備考 |
+|---|---|---|---|---|
+| めくり | 40（warm 40、cold 0、捨てた 0） | 15.8 ms | 15.9 ms | |
+| 開く | 1 | 149 ms | — | |
+| 表紙 | 29（warm 16、cold 13） | 31.8 ms | 1387 ms | warm p95 33 ms、cold p50 432 ms・p95 1388 ms |
+| hitch | 104 | 34.4 ms | 139.4 ms | 58.6 ms/s |
+
+1 秒に 1 回ほどのめくりでは先読みが間に合い、めくりはどの回も 1 フレームで出た。
+cold のめくりを測るには先読みより速くめくる必要があり、XCUITest の入力の間隔
+（約 1 秒）ではほぼ起きない。実機で指で速くめくるときに測る。
+
 ## オフラインDL（web parity: `offline-core.js` + `storeAdapter.js`）
 
 - 作品タイル/行の右上円ボタン（`OfflineButton` = web `offlineControlsHtml` 相当）。
@@ -601,6 +757,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
   リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に
   中央をタップして表示させる。
+- 性能の計測は `PerfMonitorTests`（スイッチが自分の引数だけを読むこと、実際の
+  セッションとページャーで開く・cold と warm のめくり・ジャンプでの superseded・
+  閉じたときの closed が数えられること）、`BrowseGridHostTests` の表紙の区間、
+  `PerfUITests`（上の「性能の計測」）で確かめる。
 - ブラウズのグリッドは `BrowseGridHostTests`（実際のウィンドウに載せ、更新で
   セルが差し替わらないこと・作り直したグリッドで ID から位置が戻ること・先読みの
   中身）と UI テスト（項目を絞って戻したあとのタップが正しいタイルに届くこと＝

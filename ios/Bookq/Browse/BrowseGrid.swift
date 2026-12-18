@@ -262,6 +262,8 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
     private var prefetchTask: Task<Void, Never>?
     /// Test seam: receives each prefetch set instead of the pipeline.
     var prefetchSink: (([ImageRequest]) -> Void)?
+    /// Opt-in perf monitor: the cover each displayed cell waits for.
+    private var perfCovers: [ObjectIdentifier: URL] = [:]
 
     // MARK: - Setup
 
@@ -692,18 +694,10 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
                               layout: layout, server: api.baseURL)
         guard key != lastPrefetchKey else { return }
         lastPrefetchKey = key
-        let scale = cv.traitCollection.displayScale
-        let size = BrowseCover.coverSize(layout: layout, cellWidth: g.cellWidth)
-        let thumbWidth = BrowseCover.thumbWidth(layout: layout, cellWidth: g.cellWidth,
-                                                scale: scale)
         let requests = indices.compactMap { index -> ImageRequest? in
-            guard let item = tiles[flatTiles[index]] else { return nil }
-            let url = item.kind == .folder
-                ? BrowseCover.folderURL(path: item.path, node: item.node, api: api,
-                                        thumbWidth: thumbWidth)
-                : BrowseCover.selfURL(path: item.path, node: item.node, api: api,
-                                      thumbWidth: thumbWidth)
-            return url.flatMap { BrowseCover.request(url: $0, coverSize: size, scale: scale) }
+            tiles[flatTiles[index]].flatMap {
+                coverRequest(for: $0, layout: layout, geometry: g, api: api, in: cv)
+            }
         }
         if let prefetchSink {
             prefetchSink(requests)
@@ -716,5 +710,48 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
             guard !Task.isCancelled else { return }
             await ImagePipeline.shared.prefetch(requests)
         }
+    }
+
+    /// The cover request a tile's cell makes (`BrowseCover`, as the cell
+    /// builds it) — shared by the prefetch and the perf monitor.
+    private func coverRequest(for item: BrowseGridItem, layout: AppConfig.LayoutMode,
+                              geometry g: BrowseGridGeometry, api: BookqAPI,
+                              in cv: UICollectionView) -> ImageRequest? {
+        let scale = cv.traitCollection.displayScale
+        let size = BrowseCover.coverSize(layout: layout, cellWidth: g.cellWidth)
+        let thumbWidth = BrowseCover.thumbWidth(layout: layout, cellWidth: g.cellWidth,
+                                                scale: scale)
+        let url = item.kind == .folder
+            ? BrowseCover.folderURL(path: item.path, node: item.node, api: api,
+                                    thumbWidth: thumbWidth)
+            : BrowseCover.selfURL(path: item.path, node: item.node, api: api,
+                                  thumbWidth: thumbWidth)
+        return url.flatMap { BrowseCover.request(url: $0, coverSize: size, scale: scale) }
+    }
+
+    // MARK: - Perf (opt-in)
+
+    /// A tile cell is about to show: the perf monitor times it until its
+    /// cover is on screen. A cover the memory cache already holds is drawn
+    /// by the cell's first render (warm).
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell,
+                        forItemAt indexPath: IndexPath) {
+        guard let perf = PerfMonitor.shared, let state, let g = geometry,
+              let api = state.env.api,
+              let id = dataSource?.itemIdentifier(for: indexPath), let item = tiles[id],
+              let request = coverRequest(for: item, layout: state.layout, geometry: g,
+                                         api: api, in: collectionView) else { return }
+        let pipeline = ImagePipeline.shared
+        let warm = pipeline.cached(request) != nil || pipeline.cachedAnySize(for: request.url) != nil
+        perfCovers[ObjectIdentifier(cell)] = request.url
+        perf.coverAppeared(request.url, warm: warm, at: CACurrentMediaTime())
+    }
+
+    /// The cell left the screen; a cover that had not shown yet is dropped
+    /// (counted, not left out of the numbers silently).
+    func collectionView(_ collectionView: UICollectionView,
+                        didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+        guard let url = perfCovers.removeValue(forKey: ObjectIdentifier(cell)) else { return }
+        PerfMonitor.shared?.coverHidden(url)
     }
 }

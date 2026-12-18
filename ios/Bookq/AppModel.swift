@@ -382,6 +382,8 @@ final class AppModel: ObservableObject {
     /// work never opens offline (spec §6), and the visibility guard
     /// queues pending verdicts behind a refresh.
     func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil) {
+        // Opt-in measurement: the open is timed from the tap, gates included.
+        let tappedAt = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse.
@@ -405,18 +407,20 @@ final class AppModel: ObservableObject {
             Task {
                 await visibility.refresh()
                 guard visibility.guardPath(path) != .hidden else { return }
-                presentSolo(path, fromStart: fromStart, sourceID: sourceID)
+                presentSolo(path, fromStart: fromStart, sourceID: sourceID, tappedAt: tappedAt)
             }
         case .hidden:
             return
         case .allow:
-            presentSolo(path, fromStart: fromStart, sourceID: sourceID)
+            presentSolo(path, fromStart: fromStart, sourceID: sourceID, tappedAt: tappedAt)
         }
     }
 
-    private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?) {
+    private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
+                             tappedAt: CFTimeInterval? = nil) {
         readerZoomSource = sourceID
         openReader = .solo(path: path, fromStart: fromStart)
+        if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
     }
 
     /// The solo cover was dismissed (close button or system gesture).

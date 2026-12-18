@@ -240,6 +240,57 @@ final class BrowseGridHostTests: XCTestCase {
         XCTAssertTrue(requests.allSatisfy { r in (0..<list.count).contains { expected($0) == r } })
     }
 
+    /// Opt-in perf monitor: every tile that appears opens a span for its
+    /// cover (the cell's own request, as `BrowseCover` builds it); a cover
+    /// that lands closes it at the next frame; a cell scrolled away first
+    /// is dropped as hidden instead of leaving the numbers silently.
+    func testCoverSpansFollowTheCellsOnScreen() async throws {
+        let monitor = PerfMonitor()
+        PerfMonitor.shared = monitor
+        defer { PerfMonitor.shared = nil }
+        let model = AppModel()
+        let library = store()
+        let api = StubURLProtocol.api(host: "perf-cover.test")
+        let names = (1...60).map { String(format: "Work %02d", $0) }
+        let list = items(names, thumb: "p.jpg")
+        show(AnyView(BrowseGrid<EmptyView>(
+            header: nil, sections: [BrowseGridSection(id: "level", items: list)],
+            layout: .tile, library: library,
+            env: BrowseCellEnvironment(model: model, progress: model.progress,
+                                       offline: model.offline, visibility: model.visibility,
+                                       online: model.online, api: api),
+            onFolderTap: { _ in })))
+        try await settle()
+        let cv = try collectionView()
+        let visible = cv.indexPathsForVisibleItems.map(\.item).sorted()
+        let first = try XCTUnwrap(visible.first)
+        let cellWidth = try XCTUnwrap(cv.cellForItem(at: IndexPath(item: first, section: 0)))
+            .bounds.width
+        func cover(_ i: Int) -> URL? {
+            BrowseCover.folderURL(path: list[i].path, node: list[i].node, api: api,
+                                  thumbWidth: BrowseCover.thumbWidth(
+                                      layout: .tile, cellWidth: cellWidth,
+                                      scale: cv.traitCollection.displayScale))
+        }
+        // The shared pipeline has no server in unit tests: nothing lands
+        // by itself, every visible tile is still waiting.
+        for i in visible {
+            let url = try XCTUnwrap(cover(i))
+            XCTAssertTrue(monitor.recorder.isAwaiting(.coverShown, key: url.absoluteString),
+                          "tile \(i) not timed")
+        }
+
+        monitor.coverShown(try XCTUnwrap(cover(first)))
+        let now = CACurrentMediaTime()
+        monitor.tick(timestamp: now, targetTimestamp: now + 1.0 / 120)
+        XCTAssertEqual(monitor.recorder.summary(.coverShown, variant: .cold).count, 1)
+
+        cv.setContentOffset(CGPoint(x: 0, y: 4000), animated: false)
+        try await settle()
+        XCTAssertGreaterThanOrEqual(monitor.recorder.dropped(.coverShown)[.hidden] ?? 0,
+                                    visible.count - 1, "scrolled-away tiles are counted as dropped")
+    }
+
     /// Another account's library never inherits the position.
     func testAnchorDroppedOnScopeChange() {
         let model = AppModel()
