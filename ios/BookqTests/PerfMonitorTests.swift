@@ -151,6 +151,28 @@ final class PerfMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.recorder.total(.pageTurn), 2)
     }
 
+    /// Reopening a work whose first page is still in memory: the page is
+    /// drawn while the strip is built, and no later callback looks again —
+    /// so the open must end at the next frame, not at the first turn (or
+    /// a neighbour's late page), nor time out after 15 s.
+    func testOpenWithItsPageInMemoryEndsAtTheNextFrame() async throws {
+        let (first, firstController) = try await openReader()
+        gate.open("p00.png")
+        await waitUntil { firstController.perfSpreadLoaded(0) }
+        firstController.teardown()
+        first.close()
+
+        monitor.readerOpenBegan(at: CACurrentMediaTime())
+        let (session, controller) = try await openReader()
+        XCTAssertEqual(session.currentSpread, 0)
+        XCTAssertTrue(controller.perfSpreadLoaded(0), "warm: page 0 came from memory")
+        XCTAssertFalse(monitor.recorder.isAwaiting(.readerOpen, key: "open"),
+                       "on screen in the layout that built the strip")
+        tick()
+        XCTAssertEqual(monitor.recorder.total(.readerOpen), 1)
+        XCTAssertEqual(monitor.recorder.droppedTotal(.readerOpen), 0)
+    }
+
     /// A turn at the last spread goes nowhere: nothing is measured.
     func testTurnThatDoesNotMoveIsNotMeasured() async throws {
         let (session, _) = try await openReader()
