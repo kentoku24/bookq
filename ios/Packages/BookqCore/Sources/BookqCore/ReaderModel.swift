@@ -98,6 +98,25 @@ public enum PageTurnMath {
                        y: contentY * newScale - viewportPoint.y)
     }
 
+    /// Zoom anchor conversion for gesture call sites: a gesture location in
+    /// the scroll view's bounds space already contains `contentOffset`, so
+    /// convert it to a viewport point before anchoring. Passing the bounds
+    /// point directly to the `contentOffset + point` formula adds the offset
+    /// twice and makes the zoom center drift toward the bottom-right.
+    public static func zoomContentOffset(boundsLocation: CGPoint,
+                                         contentOffset: CGPoint,
+                                         oldScale: CGFloat,
+                                         newScale: CGFloat) -> CGPoint {
+        let viewportPoint = CGPoint(
+            x: boundsLocation.x - contentOffset.x,
+            y: boundsLocation.y - contentOffset.y)
+        return zoomContentOffset(
+            contentOffset: contentOffset,
+            viewportPoint: viewportPoint,
+            oldScale: oldScale,
+            newScale: newScale)
+    }
+
     /// Direction verdict: nil until the drag is clearly horizontal
     /// (|dx| > decideDistance and |dx| > |dy|). +1 = forward (drag right),
     /// -1 = backward (drag left) — the manga/RTL convention shared with

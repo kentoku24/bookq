@@ -40,6 +40,12 @@ struct ReaderView: View {
     /// Imperative bridge to the native pager (slider / keyboard / overview
     /// navigation). The pager owns `pos` / drag / chase internally.
     @State private var pagerController = ReaderPagerController()
+    /// While a slider is being dragged, only the thumb/value preview moves;
+    /// `snapTo` (and its intermediate-spread loads) runs once on release.
+    @State private var sliderPreview: Double?
+    @State private var sliderEditing = false
+    @State private var railSliderPreview: Double?
+    @State private var railSliderEditing = false
 
     private var pageMode: ReaderPageMode {
         ReaderWork.pageMode(for: viewportSize, landscapeSpread: landscapeSpread)
@@ -482,19 +488,39 @@ struct ReaderView: View {
         }
     }
 
+    private func commitSliderValue(_ v: Double, in work: ReaderWork) {
+        if let idx = work.chapterSliderToIdx(
+            Int(v.rounded()), at: currentIdx) {
+            snapTo(idx, in: work)
+        }
+    }
+
     private func verticalSliderRow(_ work: ReaderWork) -> some View {
         let span = work.chapterSliderMax(at: currentIdx)
         return VerticalSlider(
             value: Binding(
-                get: { Double(work.idxToChapterSlider(currentIdx)) },
+                get: { railSliderPreview ?? Double(work.idxToChapterSlider(currentIdx)) },
                 set: { v in
-                    if let idx = work.chapterSliderToIdx(
-                        Int(v.rounded()), at: currentIdx) {
-                        snapTo(idx, in: work)
+                    if railSliderEditing {
+                        railSliderPreview = v
+                    } else {
+                        railSliderPreview = nil
+                        commitSliderValue(v, in: work)
                     }
                 }),
             range: 0...Double(max(span, 1)),
-            enabled: span > 0
+            enabled: span > 0,
+            onEditingChanged: { editing in
+                if editing {
+                    railSliderEditing = true
+                } else {
+                    railSliderEditing = false
+                    if let v = railSliderPreview {
+                        railSliderPreview = nil
+                        commitSliderValue(v, in: work)
+                    }
+                }
+            }
         )
         .accessibilityIdentifier("readerSlider")
     }
@@ -503,15 +529,28 @@ struct ReaderView: View {
         let span = work.chapterSliderMax(at: currentIdx)
         return Slider(
             value: Binding(
-                get: { Double(work.idxToChapterSlider(currentIdx)) },
+                get: { sliderPreview ?? Double(work.idxToChapterSlider(currentIdx)) },
                 set: { v in
-                    if let idx = work.chapterSliderToIdx(
-                        Int(v.rounded()), at: currentIdx) {
-                        snapTo(idx, in: work)
+                    if sliderEditing {
+                        sliderPreview = v
+                    } else {
+                        sliderPreview = nil
+                        commitSliderValue(v, in: work)
                     }
                 }),
             in: 0...Double(max(span, 1)),
-            step: 1
+            step: 1,
+            onEditingChanged: { editing in
+                if editing {
+                    sliderEditing = true
+                } else {
+                    sliderEditing = false
+                    if let v = sliderPreview {
+                        sliderPreview = nil
+                        commitSliderValue(v, in: work)
+                    }
+                }
+            }
         )
         .disabled(span <= 0)
         .environment(\.layoutDirection, .rightToLeft)

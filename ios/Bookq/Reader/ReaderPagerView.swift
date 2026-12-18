@@ -691,11 +691,11 @@ final class ReaderPagerUIView: UIView, UIGestureRecognizerDelegate {
                 }
                 if posAnimating {
                     // Grab a turn mid-animation instead of dropping the
-                    // whole swipe: retarget from the current interpolated
-                    // position so the finger takes over seamlessly.
+                    // whole swipe: keep `posTarget` / `targetIdx` paired
+                    // (cancel returns to the announced destination) and
+                    // start dragging from the interpolated `pos`.
                     stopChase()
                     posAnimating = false
-                    posTarget = Int(pos.rounded())
                 }
                 dragBase = pos
                 dragTransBase = t.x
@@ -1260,17 +1260,13 @@ final class ZoomablePageView: UIScrollView, UIScrollViewDelegate,
                              maximumZoomScale)
             guard target > 1 else { break }
             // `location(in: self)` is in the scroll view's bounds space
-            // (already includes contentOffset). Convert to a viewport
-            // point before anchoring, or the offset gets added twice and
-            // the zoom center drifts toward the bottom-right.
-            let boundsPoint = gr.location(in: self)
-            let viewportPoint = CGPoint(
-                x: boundsPoint.x - contentOffset.x,
-                y: boundsPoint.y - contentOffset.y)
+            // (already includes contentOffset). The pure helper converts it
+            // to a viewport point before anchoring; passing the bounds point
+            // straight into the contentOffset formula double-counts it.
             let oldScale = max(zoomScale, 0.001)
             let newOffset = PageTurnMath.zoomContentOffset(
+                boundsLocation: gr.location(in: self),
                 contentOffset: contentOffset,
-                viewportPoint: viewportPoint,
                 oldScale: oldScale,
                 newScale: target)
             setZoomScale(target, animated: false)

@@ -380,6 +380,38 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertEqual(next.y, (70.0 / 2) * 4 - 20, accuracy: 0.001)
     }
 
+    func testZoomContentOffsetConvertsBoundsLocationWithScrollOffset() {
+        // Gesture locations arrive in bounds space and already include
+        // contentOffset. Using the raw bounds location as a viewport point
+        // double-counts the offset; this exact expected value fails if the
+        // conversion is removed from the helper called by handlePinch.
+        let contentOffset = CGPoint(x: 100, y: 50)
+        let boundsLocation = CGPoint(x: 240, y: 330) // viewport (140, 280)
+        let next = PageTurnMath.zoomContentOffset(
+            boundsLocation: boundsLocation,
+            contentOffset: contentOffset,
+            oldScale: 2, newScale: 4)
+        // Content point under finger = boundsLocation / oldScale = (120, 165)
+        // New offset = content * newScale - viewport = (340, 380)
+        XCTAssertEqual(next.x, 340, accuracy: 0.001)
+        XCTAssertEqual(next.y, 380, accuracy: 0.001)
+    }
+
+    func testZoomContentOffsetBoundsLocationMatchesViewportPath() {
+        let offset = CGPoint(x: 100, y: 50)
+        let boundsLocation = CGPoint(x: 240, y: 330)
+        let viaBounds = PageTurnMath.zoomContentOffset(
+            boundsLocation: boundsLocation, contentOffset: offset,
+            oldScale: 2, newScale: 4)
+        let viaViewport = PageTurnMath.zoomContentOffset(
+            contentOffset: offset,
+            viewportPoint: CGPoint(x: boundsLocation.x - offset.x,
+                                   y: boundsLocation.y - offset.y),
+            oldScale: 2, newScale: 4)
+        XCTAssertEqual(viaBounds.x, viaViewport.x, accuracy: 0.001)
+        XCTAssertEqual(viaBounds.y, viaViewport.y, accuracy: 0.001)
+    }
+
     func testDragDirectionRejectsVerticalDominant() {
         // |dx| > decideDistance but |dy| larger → still undecided.
         XCTAssertNil(PageTurnMath.dragDirection(dx: 20, dy: 30))

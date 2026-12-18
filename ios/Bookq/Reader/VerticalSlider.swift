@@ -10,6 +10,11 @@ struct VerticalSlider: View {
     /// Slider domain — the caller passes the chapter-local spread range.
     var range: ClosedRange<Double> = 0...1
     var enabled: Bool = true
+    /// Called on drag begin/end; readers defer page jumps until release so
+    /// scrubbing does not load every intermediate spread.
+    var onEditingChanged: (Bool) -> Void = { _ in }
+
+    @State private var dragging = false
 
     private let thumbDiameter: CGFloat = 26
     private let trackWidth: CGFloat = 4
@@ -38,8 +43,20 @@ struct VerticalSlider: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { v in update(v.location.y, height: geo.size.height) }
-                    .onEnded { v in update(v.location.y, height: geo.size.height) }
+                    .onChanged { v in
+                        if !dragging {
+                            dragging = true
+                            onEditingChanged(true)
+                        }
+                        update(v.location.y, height: geo.size.height)
+                    }
+                    .onEnded { v in
+                        update(v.location.y, height: geo.size.height)
+                        if dragging {
+                            dragging = false
+                            onEditingChanged(false)
+                        }
+                    }
             )
             .frame(maxWidth: .infinity)
         }
