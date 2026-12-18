@@ -220,8 +220,9 @@ private struct DownloadsList: View {
     /// spans several works.
     private func activeDownloads(_ group: DownloadGroup) -> [String] {
         offline.downloading.filter { path in
-            path == group.key || library.inFlightWorkKey(for: path) == group.key
-                || group.key.hasPrefix(path + "/")
+            ServerPath.same(path, group.key)
+                || ServerPath.same(library.inFlightWorkKey(for: path), group.key)
+                || ServerPath.isDescendant(group.key, of: path)
         }.sorted()
     }
 

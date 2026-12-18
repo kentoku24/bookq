@@ -11,7 +11,8 @@ struct FolderMatch: Identifiable, Equatable {
     var path: String
     var node: TreeNode
     var chain: [String]
-    var id: String { path }
+    /// By bytes: NFC and NFD spellings are two folders on the server.
+    var id: String { ServerPath.key(path) }
 }
 
 /// Folder tree + hidden-root state. Loaded on boot, refreshed via
@@ -266,13 +267,13 @@ final class LibraryStore: ObservableObject {
     private func ensureSynthPath(_ nodes: inout [TreeNode],
                                  _ rec: OfflineStore.LeafRecord,
                                  prefix: String = "") {
-        let segs = rec.folder.split(separator: "/").map(String.init)
+        let segs = ServerPath.components(rec.folder, omittingEmpty: true)
         guard !segs.isEmpty else { return }
         func step(_ level: inout [TreeNode], _ i: Int, _ acc: String) {
             guard i < segs.count else { return }
             let full = acc.isEmpty ? segs[i] : acc + "/" + segs[i]
             var idx = level.firstIndex {
-                $0.isFolder && BrowseModel.fullPath(acc, $0.name) == full
+                $0.isFolder && ServerPath.same(BrowseModel.fullPath(acc, $0.name), full)
             }
             if idx == nil {
                 var n = TreeNode(name: segs[i], type: "folder", children: [])
@@ -306,7 +307,7 @@ final class LibraryStore: ObservableObject {
     func subtreeHasDownload(_ path: String) -> Bool {
         guard let recs = offline?.records, !path.isEmpty else { return false }
         return recs.contains { $0.value.cachedCount > 0
-            && ($0.key == path || $0.key.hasPrefix(path + "/")) }
+            && ServerPath.isSameOrDescendant($0.key, of: path) }
     }
 
     /// A leaf's own record is present and non-empty (web `_isReadablePath`).
@@ -362,7 +363,7 @@ final class LibraryStore: ObservableObject {
             tiles = tiles.filter { $0.path.isEmpty || vis.isVisible($0.path) }
         }
         guard offlineMode else { return tiles }
-        let keep = Set(levelFolders(path: path).map(\.path))
+        let keep = ServerPathSet(levelFolders(path: path).map(\.path))
         tiles = tiles.filter { $0.path.isEmpty || keep.contains($0.path) }
         if path.isEmpty, readable(""),
            !tiles.contains(where: { $0.path.isEmpty }),
@@ -379,7 +380,7 @@ final class LibraryStore: ObservableObject {
     /// actor at every progress or visibility update (review
     /// DC_kwDOU81-HM4BOHJA). Offline the tree is synthesized from the
     /// download records on every call, so it is not cached.
-    private var leafPathsCache: [String: [String]] = [:]
+    private var leafPathsCache: ServerPathMap<[String]> = [:]
 
     /// All leaf folders under `path` (the path itself when it holds images).
     func leafPaths(under path: String = "") -> [String] {
@@ -415,11 +416,11 @@ final class LibraryStore: ObservableObject {
     /// Composed path → composed parent path, built once per tree. A
     /// flattened node (`"Series/vol1"` as ONE name at the root) has the
     /// root as its parent, which a string split could never tell.
-    private var parentIndexCache: [String: String]?
+    private var parentIndexCache: ServerPathMap<String>?
 
-    private var parentIndex: [String: String] {
+    private var parentIndex: ServerPathMap<String> {
         if let parentIndexCache { return parentIndexCache }
-        var index: [String: String] = [:]
+        var index: ServerPathMap<String> = [:]
         func walk(_ nodes: [TreeNode], _ parent: String) {
             for n in nodes where n.isFolder {
                 let full = BrowseModel.fullPath(parent, n.name)
@@ -436,8 +437,7 @@ final class LibraryStore: ObservableObject {
     /// know (offline-synthesized records) fall back to the last "/".
     func parentPath(of path: String) -> String {
         if let p = parentIndex[path] { return p }
-        guard let slash = path.lastIndex(of: "/") else { return "" }
-        return String(path[..<slash])
+        return ServerPath.parent(of: path)
     }
 
     /// The work a leaf belongs to: its series folder, or the leaf itself
@@ -472,16 +472,12 @@ final class LibraryStore: ObservableObject {
         }
         // Every ancestor of a usable record, once — the per-node subtree
         // test becomes a set lookup instead of a scan of all records.
-        var downloaded: Set<String>?
+        var downloaded: ServerPathSet?
         if offlineMode {
-            var set: Set<String> = []
+            var set: ServerPathSet = []
             for (key, rec) in offline?.records ?? [:] where rec.cachedCount > 0 {
                 set.insert(key)
-                var cut = key
-                while let slash = cut.lastIndex(of: "/") {
-                    cut = String(cut[..<slash])
-                    set.insert(cut)
-                }
+                for ancestor in ServerPath.ancestors(of: key) { set.insert(ancestor) }
             }
             downloaded = set
         }
@@ -538,7 +534,8 @@ struct DownloadGroup: Identifiable, Equatable {
     var coverLeaf: String?
     var coverName: String?
     var addedAt: Int64
-    var id: String { key }
+    /// By bytes: NFC and NFD spellings are two works.
+    var id: String { ServerPath.key(key) }
 
     var isComplete: Bool { pageCount > 0 && cachedCount >= pageCount }
     var fraction: Double {
@@ -548,11 +545,11 @@ struct DownloadGroup: Identifiable, Equatable {
     /// Pure grouping — kept static so the rule is testable without a
     /// store: one group per `workKey`, leaves in Finder order, newest
     /// first; in-flight paths with no record yet get an empty group.
-    static func build(records: [String: OfflineStore.LeafRecord],
-                      inFlight: Set<String>,
+    static func build(records: ServerPathMap<OfflineStore.LeafRecord>,
+                      inFlight: ServerPathSet,
                       workKey: (String) -> String,
                       inFlightKey: ((String) -> String)? = nil) -> [DownloadGroup] {
-        var groups: [String: DownloadGroup] = [:]
+        var groups: ServerPathMap<DownloadGroup> = [:]
         for (leaf, rec) in records where rec.cachedCount > 0 {
             let key = workKey(leaf)
             var g = groups[key] ?? DownloadGroup(

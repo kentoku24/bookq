@@ -1,3 +1,4 @@
+import BookqCore
 import SwiftUI
 
 /// `offlineControlsHtml` equivalent — circular button with the
@@ -130,7 +131,8 @@ struct OfflineButton: View {
 struct OfflinePartialPrompt: Identifiable, Equatable {
     let path: String
     let leaves: [String]
-    var id: String { path }
+    /// By bytes: NFC and NFD spellings are two works.
+    var id: String { ServerPath.key(path) }
 }
 
 /// Receiver for `OfflinePartialPrompt`. Equal by `token` (the hosting
