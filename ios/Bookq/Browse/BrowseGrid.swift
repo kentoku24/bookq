@@ -16,8 +16,11 @@ struct BrowseGridItem {
     var chain: [String]? = nil
 
     /// A mixed folder shows BOTH a folder tile and a "read self" tile at
-    /// the same path, so the two kinds are namespaced.
-    var id: String { (kind == .folder ? "folder|" : "self|") + path }
+    /// the same path, so the two kinds are namespaced. The path goes in as
+    /// `ServerPath.key` (ASCII paths unchanged): as a plain `String` id the
+    /// NFD sibling of an NFC folder was the "same" item, and the grid
+    /// dropped it as a duplicate.
+    var id: String { (kind == .folder ? "folder|" : "self|") + ServerPath.key(path) }
 
     /// What the cell draws from the item itself. A same-id update whose
     /// signature is unchanged leaves the cell alone; a changed one is

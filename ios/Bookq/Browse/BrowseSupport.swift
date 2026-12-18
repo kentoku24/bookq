@@ -52,13 +52,24 @@ extension View {
     }
 }
 
+/// The value a zoom source id ("tile:<path>", "resume:<path>", …) is
+/// matched by. Source and destination both go through here: the plain
+/// string would match an NFC tile with its NFD sibling's reader (`String`
+/// equality folds the two), the `ServerPath.key` form compares bytes.
+enum ReaderZoomID {
+    static func transitionID(_ sourceID: String) -> String {
+        ServerPath.key(sourceID)
+    }
+}
+
 private struct ReaderZoomSource: ViewModifier {
     let id: String
     @Environment(\.readerZoomNamespace) private var namespace
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *), let namespace {
-            content.matchedTransitionSource(id: id, in: namespace) { source in
+            content.matchedTransitionSource(id: ReaderZoomID.transitionID(id),
+                                            in: namespace) { source in
                 source.clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner))
             }
         } else {

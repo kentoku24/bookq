@@ -321,7 +321,8 @@ private struct LibraryLoadOverlay: View {
     }
 }
 
-/// Navigation routes inside the library stack.
+/// Navigation routes inside the library stack. Equal by the path's bytes:
+/// NFC and NFD spellings of a folder are two levels on the server.
 enum BrowseRoute: Hashable {
     case level(String)
 
@@ -330,8 +331,16 @@ enum BrowseRoute: Hashable {
         case .level(let p): return p
         }
     }
+
+    static func == (lhs: BrowseRoute, rhs: BrowseRoute) -> Bool {
+        ServerPath.same(lhs.path, rhs.path)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(ServerPathKey(path))
+    }
 }
 
 extension BrowseRoute: Identifiable {
-    var id: String { path }
+    var id: String { ServerPath.key(path) }
 }

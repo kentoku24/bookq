@@ -125,11 +125,12 @@ final class ReaderSession {
     /// overtaken by an older one on its way to the pipeline actor.
     @ObservationIgnored private var prefetchTask: Task<Void, Never>?
     /// Leaves whose page sizes are all known (a complete `sizes` answer).
-    @ObservationIgnored private var sizedLeaves: Set<String> = []
+    /// By bytes, like every leaf key: NFC and NFD siblings are two chapters.
+    @ObservationIgnored private var sizedLeaves: ServerPathSet = []
     /// Size requests sent per leaf this session: a leaf is asked once,
     /// plus one retry when the reader enters its chapter (a cold folder's
     /// first answer is partial while the server is still measuring).
-    @ObservationIgnored private var sizeAttempts: [String: Int] = [:]
+    @ObservationIgnored private var sizeAttempts: ServerPathMap<Int> = [:]
     /// Chapter the last size request was made from (retry trigger).
     @ObservationIgnored private var sizeChapter: Int?
     /// In-flight size requests, cancelled on close.
@@ -347,11 +348,12 @@ final class ReaderSession {
         let start: Int
         if startFromBeginning {
             let chapter = chapters.firstIndex {
-                $0.fullPath == path || $0.fullPath.hasPrefix(path + "/")
+                ServerPath.isSameOrDescendant($0.fullPath, of: path)
             } ?? 0
             start = work.resumeGlobalIndex(chapterIdx: chapter, localIdx: 0)
         } else {
-            let clicked = chapters.firstIndex { $0.fullPath == path } ?? 0
+            // By bytes: the NFD sibling chapter of an NFC one is not it.
+            let clicked = chapters.firstIndex { ServerPath.same($0.fullPath, path) } ?? 0
             let resumePath = chapters.indices.contains(clicked)
                 ? chapters[clicked].fullPath : path
             let saved = deps.progress.entries[resumePath] ?? deps.progress.entries[path]
@@ -421,7 +423,7 @@ final class ReaderSession {
                 case 0: return true
                 // One retry on entering the chapter: by now the server has
                 // finished measuring what its first answer left out.
-                case 1: return entered && leaf == currentLeaf
+                case 1: return entered && currentLeaf.map { ServerPath.same(leaf, $0) } == true
                 default: return false
                 }
             }

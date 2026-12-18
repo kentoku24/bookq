@@ -7,11 +7,21 @@ enum ReaderPresentation: Identifiable, Hashable {
     case solo(path: String, fromStart: Bool)
     case paired
 
+    /// The path goes in by bytes (`ServerPath.key`): opening the NFD
+    /// sibling of an NFC work is another presentation, not the same one.
     var id: String {
         switch self {
-        case .solo(let path, let fromStart): "solo|\(fromStart)|\(path)"
+        case .solo(let path, let fromStart): "solo|\(fromStart)|\(ServerPath.key(path))"
         case .paired: "paired"
         }
+    }
+
+    static func == (lhs: ReaderPresentation, rhs: ReaderPresentation) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
     }
 }
 
@@ -161,7 +171,8 @@ private struct ReaderZoomTransition: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *), let sourceID, let namespace {
             content
-                .navigationTransition(.zoom(sourceID: sourceID, in: namespace))
+                .navigationTransition(.zoom(sourceID: ReaderZoomID.transitionID(sourceID),
+                                            in: namespace))
                 .interactiveDismissDisabled()
         } else {
             content

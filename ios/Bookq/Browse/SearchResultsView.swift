@@ -27,9 +27,10 @@ struct SearchResultsView: View {
             .map { BrowseGridItem(kind: .folder, path: $0.folder_path,
                                   node: library.node(at: $0.folder_path) ?? placeholder($0),
                                   meta: $0) }
-        let serverPaths = Set(server.map(\.path))
+        let serverPaths = ServerPathSet(server.map(\.path))
         // A folder the index already returned is not listed twice (two
-        // cells with one `tile:` identifier would also be ambiguous).
+        // cells with one `tile:` identifier would also be ambiguous). By
+        // bytes: the NFD sibling of a returned NFC folder still shows.
         let local = search.localMatches
             .filter { !serverPaths.contains($0.path) }
             .map { BrowseGridItem(kind: .folder, path: $0.path, node: $0.node,

@@ -113,8 +113,9 @@ struct PairedReaderView: View {
     }
 
     /// Identity of one page side — keys the zoom container and its state.
+    /// By bytes: a page of the NFD sibling folder is another page.
     private static func pageKey(_ ref: PairPageRef) -> String {
-        "\(ref.folder)|\(ref.name)"
+        "\(ServerPath.key(ref.folder))|\(ServerPath.key(ref.name))"
     }
 
     private func turn(_ delta: Int, cross: Bool = true) {
