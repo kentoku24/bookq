@@ -187,13 +187,17 @@ final class AuthManager: ObservableObject {
     /// `.login`; transient failures (network, 5xx) never fire it.
     var onSessionExpired: (@MainActor () -> Void)?
 
+    #if DEBUG
     /// Test hook — inject a pair as if login/refresh had returned it.
+    /// Debug-only: a release build has no way to install a credential
+    /// that did not come from the server's token endpoint.
     func testSeed(_ pair: TokenPair) {
         credentialEpoch += 1
         tokenBox.token = pair.accessToken
         refreshToken = pair.refreshToken
         apply(user: Self.user(fromAccessToken: pair.accessToken))
     }
+    #endif
 
     private func persist(_ pair: TokenPair) throws {
         let data = try JSONEncoder().encode(pair)
