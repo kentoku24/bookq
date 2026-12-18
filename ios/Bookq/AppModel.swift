@@ -174,6 +174,10 @@ final class AppModel: ObservableObject {
             at: docs, includingPropertiesForKeys: nil)) ?? [] {
             try? fm.removeItem(at: item)
         }
+        // Image disk cache must not leak between UI test launches.
+        if directory == nil {
+            try? fm.removeItem(at: RemoteImageDiskCache.defaultRoot())
+        }
     }
 
     /// `BOOKQ_TEST_REFRESH_TOKEN` env var or `-testRefreshToken <rt>` argv
@@ -231,7 +235,12 @@ final class AppModel: ObservableObject {
         self.library?.offline = offline
         self.library?.online = online
         RemoteImageLoader.shared.api = api
+        RemoteImageLoader.shared.diskScopeProvider = { [weak self] in
+            let host = self?.config.baseURL?.host ?? "anon"
+            return "\(host)|\(self?.auth.user?.email ?? "anon")"
+        }
         RemoteImageLoader.shared.clear()  // server switch: stale images must not resolve
+        BrowseScrollMemory.shared.clear()
         RemoteImageLoader.shared.offlineResolver = { [weak offline] in
             offline?.localFileURL(remoteURL: $0)
         }

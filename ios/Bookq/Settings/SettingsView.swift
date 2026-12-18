@@ -5,7 +5,8 @@ struct SettingsView: View {
     @EnvironmentObject private var offline: OfflineStore
     @Environment(\.dismiss) private var dismiss
     @State private var version: String = ""
-    @State private var urlDraft = ""
+    @State private var urlDraft: String = ""
+    @State private var imageCacheBytes: Int64 = 0
 
     var body: some View {
         NavigationStack {
@@ -43,8 +44,11 @@ struct SettingsView: View {
                     LabeledContent("画像キャッシュ", value: cacheText)
                     LabeledContent("オフライン保存", value: offlineText)
                     Button("画像キャッシュをクリア") {
-                        RemoteImageLoader.shared.clear()
-                        URLCache.shared.removeAllCachedResponses()
+                        Task {
+                            await RemoteImageLoader.shared.clearAllCaches()
+                            URLCache.shared.removeAllCachedResponses()
+                            imageCacheBytes = await RemoteImageDiskCache.shared.totalBytes()
+                        }
                     }
                 }
             }
@@ -62,11 +66,15 @@ struct SettingsView: View {
                 version = (try? await model.api?.version().version) ?? "不明"
             }
         }
+        .task {
+            imageCacheBytes = await RemoteImageDiskCache.shared.totalBytes()
+        }
     }
 
     private var cacheText: String {
-        let m = URLCache.shared
-        return "\(m.currentDiskUsage / 1024 / 1024) MB"
+        let mb = Double(imageCacheBytes) / 1_000_000
+        return mb >= 1000 ? String(format: "%.1f GB", mb / 1000)
+                          : String(format: "%.0f MB", mb)
     }
 
     private var offlineText: String {

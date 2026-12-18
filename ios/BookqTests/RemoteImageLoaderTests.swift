@@ -1,3 +1,4 @@
+import ImageIO
 import UIKit
 import XCTest
 @testable import Bookq
@@ -106,12 +107,160 @@ final class RemoteImageLoaderTests: XCTestCase {
         loader.fetcher = { _ in calls += 1; return data }
         let url = URL(string: "https://x.example/thumb/a/cover.png")!
         loader.prefetch([url], maxPixelSize: 128)
-        for _ in 0..<40 where loader.image(for: url, maxPixelSize: 128) == nil {
-            try? await Task.sleep(nanoseconds: 25_000_000)
-        }
+        await loader.flushPendingWorkForTesting()
         XCTAssertNotNil(loader.image(for: url, maxPixelSize: 128))
         let visible = await loader.load(url, maxPixelSize: 128)
         XCTAssertNotNil(visible)
         XCTAssertEqual(calls, 1)
+    }
+
+    // MARK: - Regression tests from cross-review feedback
+
+    private func makeJPEG(width: Int, height: Int,
+                          orientation: UInt32) -> Data {
+        let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(UIColor.red.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cg = ctx.makeImage()!
+        let out = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(
+            out, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(
+            dest, cg,
+            [kCGImagePropertyOrientation: orientation] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return out as Data
+    }
+
+    /// Full-fidelity decode used to bypass EXIF orientation (raw
+    /// CGImageSourceCreateImageAtIndex + `.up`), rotating pages 90° when
+    /// a settled page replaced its fast rendition. Both renditions must
+    /// agree with the EXIF-transform path.
+    func testFullQualityDecodeHonorsExifOrientation() {
+        let data = makeJPEG(width: 200, height: 100, orientation: 6)
+        let full = RemoteImageLoader.decodeSync(data, maxPixelSize: nil)
+        XCTAssertNotNil(full)
+        XCTAssertEqual(full?.size.width ?? 0, 100, accuracy: 1.5)
+        XCTAssertEqual(full?.size.height ?? 0, 200, accuracy: 1.5)
+        XCTAssertEqual(full?.imageOrientation, .up)
+
+        let fast = RemoteImageLoader.decodeSync(data, maxPixelSize: 1600)
+        XCTAssertEqual(fast?.size.width ?? 0, 100, accuracy: 1.5)
+        XCTAssertEqual(fast?.size.height ?? 0, 200, accuracy: 1.5)
+    }
+
+    /// Network bytes survive a new loader instance (app relaunch) and the
+    /// second launch decodes locally without calling the fetcher.
+    func testDiskCachePersistsBytesAcrossLoaderInstances() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RemoteImageDiskCache(root: root)
+        let url = URL(string: "https://x.example/image/a/disk.png")!
+        let data = makePNG(width: 240, height: 160)
+
+        let first = RemoteImageLoader(diskCache: disk)
+        first.diskScopeProvider = { "h|u" }
+        first.trackPendingWritesForTesting = true
+        first.fetcher = { _ in data }
+        let img1 = await first.load(url, maxPixelSize: 128)
+        XCTAssertNotNil(img1)
+        await first.flushPendingWorkForTesting()
+        let fileURL = disk.fileURL(for: url, scope: "h|u")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        var calls = 0
+        let second = RemoteImageLoader(diskCache: disk)
+        second.diskScopeProvider = { "h|u" }
+        second.fetcher = { _ in
+            calls += 1
+            return data
+        }
+        let img2 = await second.load(url, maxPixelSize: 128)
+        XCTAssertNotNil(img2)
+        XCTAssertEqual(calls, 0, "second launch should read disk bytes")
+        XCTAssertLessThanOrEqual(max(img2?.size.width ?? 0,
+                                     img2?.size.height ?? 0), 128.5)
+    }
+
+    func testDiskCacheIsPartitionedByScope() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RemoteImageDiskCache(root: root)
+        let url = URL(string: "https://x.example/image/a/scope.png")!
+        let data = makePNG(width: 100, height: 100)
+
+        let first = RemoteImageLoader(diskCache: disk)
+        first.diskScopeProvider = { "host|alice" }
+        first.trackPendingWritesForTesting = true
+        first.fetcher = { _ in data }
+        _ = await first.load(url)
+        await first.flushPendingWorkForTesting()
+        let fileURL = disk.fileURL(for: url, scope: "host|alice")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        var calls = 0
+        let second = RemoteImageLoader(diskCache: disk)
+        second.diskScopeProvider = { "host|bob" }
+        second.fetcher = { _ in calls += 1; return data }
+        let image = await second.load(url)
+        XCTAssertNotNil(image)
+        XCTAssertEqual(calls, 1, "another account scope must miss disk")
+    }
+
+    func testCorruptDiskFileFallsBackToNetwork() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RemoteImageDiskCache(root: root)
+        let url = URL(string: "https://x.example/image/a/corrupt.png")!
+        let fileURL = disk.fileURL(for: url, scope: "s")
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data("not an image".utf8).write(to: fileURL)
+
+        var calls = 0
+        let loader = RemoteImageLoader(diskCache: disk)
+        loader.diskScopeProvider = { "s" }
+        loader.fetcher = { _ in
+            calls += 1
+            return self.makePNG(width: 80, height: 80)
+        }
+        let image = await loader.load(url)
+        XCTAssertNotNil(image)
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testDiskCacheTrimsOldestFilesToLimit() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RemoteImageDiskCache(root: root, byteLimit: 100, trimInterval: 1000)
+        let urls = (0..<3).map {
+            URL(string: "https://x.example/image/a/trim-\($0).jpg")!
+        }
+        let payload = Data(repeating: 7, count: 40)
+        for url in urls {
+            await disk.write(payload, to: disk.fileURL(for: url, scope: "s"))
+        }
+        let fm = FileManager.default
+        let files = urls.map { disk.fileURL(for: $0, scope: "s") }
+        // Deterministic mtimes: files[0] oldest, files[2] newest.
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)],
+                              ofItemAtPath: files[0].path)
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 200)],
+                              ofItemAtPath: files[1].path)
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 300)],
+                              ofItemAtPath: files[2].path)
+        await disk.trimNow()
+        XCTAssertFalse(fm.fileExists(atPath: files[0].path))
+        XCTAssertTrue(fm.fileExists(atPath: files[1].path))
+        XCTAssertTrue(fm.fileExists(atPath: files[2].path))
+        let total = await disk.totalBytes()
+        XCTAssertLessThanOrEqual(total, 80)
     }
 }

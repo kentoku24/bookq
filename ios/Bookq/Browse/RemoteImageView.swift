@@ -23,7 +23,7 @@ private struct DecodedImageBox: @unchecked Sendable {
 ///   can keep a full-fidelity decode for zooming.
 @MainActor
 final class RemoteImageLoader: ObservableObject {
-    static let shared = RemoteImageLoader()
+    static let shared = RemoteImageLoader(diskCache: .shared)
 
     private struct Key: Hashable {
         var url: String
@@ -36,13 +36,26 @@ final class RemoteImageLoader: ObservableObject {
         var priority: TaskPriority
     }
 
-    private let cache = NSCache<NSString, UIImage>()
-    private var inFlight: [Key: Task<UIImage?, Never>] = [:]
+    private let coverCache = NSCache<NSString, UIImage>()
+    private let pageCache = NSCache<NSString, UIImage>()
+    private let diskCache: RemoteImageDiskCache?
+    /// Server + account scope for disk bytes (set by AppModel so account
+    /// switches cannot read a previous identity's cached images).
+    var diskScopeProvider: (() -> String)?
+    private struct InFlightEntry {
+        let task: Task<UIImage?, Never>
+        let priority: TaskPriority
+    }
+    private var inFlight: [Key: InFlightEntry] = [:]
     private var prefetchQueue: [Key: PrefetchItem] = [:]
     private var prefetchOrder: [Key] = []
     private var prefetchQueued: Set<Key> = []
     private var prefetchRunner: Task<Void, Never>?
     private var prefetchGeneration = 0
+    /// Test seam: retain detached disk-write tasks so tests can await
+    /// them deterministically instead of sleeping. Off in production.
+    var trackPendingWritesForTesting = false
+    private var pendingDiskWrites: [Task<Void, Never>] = []
     var api: BookqAPI?
     /// SW cache-first equivalent: resolve a remote URL to a downloaded
     /// offline file before hitting the network.
@@ -56,16 +69,22 @@ final class RemoteImageLoader: ObservableObject {
     private var cacheEpoch = 0
     private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
-    init() {
-        cache.countLimit = 800
-        // Decoded reader pages are large; 512MB holds several spreads and
-        // NSCache still evicts eagerly under system memory pressure.
-        cache.totalCostLimit = 512 * 1024 * 1024
+    init(diskCache: RemoteImageDiskCache? = nil) {
+        self.diskCache = diskCache
+        coverCache.countLimit = 800
+        coverCache.totalCostLimit = 128 * 1024 * 1024
+        pageCache.countLimit = 160
+        // Separate budgets keep a burst of full-resolution reader pages
+        // from evicting the entire browse cover grid.
+        pageCache.totalCostLimit = 384 * 1024 * 1024
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.cache.removeAllObjects() }
+            Task { @MainActor in
+                self?.coverCache.removeAllObjects()
+                self?.pageCache.removeAllObjects()
+            }
         }
     }
 
@@ -81,6 +100,14 @@ final class RemoteImageLoader: ObservableObject {
         Key(url: url.absoluteString, maxPixel: maxPixelSize ?? 0)
     }
 
+    /// Cover thumbnails and reader pages live under separate budgets.
+    /// Downsampled renditions >= 1024px (reader fast tier, external
+    /// display) count as pages.
+    private func cache(for maxPixelSize: Int?) -> NSCache<NSString, UIImage> {
+        if let maxPixelSize, maxPixelSize < 1024 { return coverCache }
+        return pageCache
+    }
+
     private func cacheKey(_ url: URL, maxPixelSize: Int?) -> NSString {
         "\(url.absoluteString)|\(maxPixelSize ?? 0)" as NSString
     }
@@ -88,7 +115,8 @@ final class RemoteImageLoader: ObservableObject {
     /// Synchronous cache lookup. Non-nil means the image is decoded and
     /// ready to hand to the render server right now.
     func image(for url: URL, maxPixelSize: Int? = nil) -> UIImage? {
-        cache.object(forKey: cacheKey(url, maxPixelSize: maxPixelSize))
+        cache(for: maxPixelSize).object(
+            forKey: cacheKey(url, maxPixelSize: maxPixelSize))
     }
 
     /// Backwards-compatible default load (full decode, no downsampling).
@@ -103,11 +131,21 @@ final class RemoteImageLoader: ObservableObject {
               maxPixelSize: Int?,
               priority: TaskPriority = .userInitiated) async -> UIImage? {
         let cacheKey = cacheKey(url, maxPixelSize: maxPixelSize)
-        if let hit = cache.object(forKey: cacheKey) { return hit }
+        if let hit = cache(for: maxPixelSize).object(forKey: cacheKey) {
+            return hit
+        }
 
         let key = key(url, maxPixelSize: maxPixelSize)
         if let existing = inFlight[key] {
-            return await existing.value
+            if priority <= existing.priority {
+                return await existing.task.value
+            }
+            // A visible cell / landing page arrived while a low-priority
+            // prefetch was still in flight: cancel the background task
+            // and let the foreground request run at its own priority
+            // instead of waiting behind it.
+            existing.task.cancel()
+            inFlight[key] = nil
         }
 
         let epoch = cacheEpoch
@@ -115,13 +153,32 @@ final class RemoteImageLoader: ObservableObject {
         let offlineResolver = self.offlineResolver
         let fetcher = self.fetcher
         let maxPixel = maxPixelSize
+        let diskCache = self.diskCache
+        let diskScope = diskScopeProvider?() ?? "default"
+        let diskURL = diskCache?.fileURL(for: url, scope: diskScope)
 
         let task = Task<UIImage?, Never>(priority: priority) { [weak self] in
             if let local = offlineResolver?(url) {
                 let box = await Self.decodeFile(at: local, maxPixelSize: maxPixel)
                 guard let image = box.image else { return nil }
                 return await MainActor.run {
-                    self?.store(image, forKey: cacheKey, epoch: epoch)
+                    self?.store(image, forKey: cacheKey,
+                                maxPixelSize: maxPixel, epoch: epoch)
+                }
+            }
+            // Persistent compressed-byte cache: read/decode off-main
+            // before touching the network. Missing or corrupt files fall
+            // through to a fetch.
+            if let diskCache, let diskURL {
+                let box = await Self.decodeFile(at: diskURL, maxPixelSize: maxPixel)
+                if let image = box.image {
+                    Task.detached(priority: .utility) {
+                        await diskCache.touch(diskURL)
+                    }
+                    return await MainActor.run {
+                        self?.store(image, forKey: cacheKey,
+                                    maxPixelSize: maxPixel, epoch: epoch)
+                    }
                 }
             }
             do {
@@ -134,25 +191,38 @@ final class RemoteImageLoader: ObservableObject {
                 }
                 let box = await Self.decodeData(data, maxPixelSize: maxPixel)
                 guard let image = box.image else { return nil }
-                return await MainActor.run {
-                    self?.store(image, forKey: cacheKey, epoch: epoch)
+                let stored = await MainActor.run {
+                    self?.store(image, forKey: cacheKey,
+                                maxPixelSize: maxPixel, epoch: epoch)
                 }
+                // Fire-and-forget disk write: showing the image must not
+                // wait on file I/O.
+                if let diskCache, let diskURL {
+                    let writeTask = Task.detached(priority: .utility) {
+                        await diskCache.write(data, to: diskURL)
+                    }
+                    if let self, self.trackPendingWritesForTesting {
+                        self.pendingDiskWrites.append(writeTask)
+                    }
+                }
+                return stored
             } catch {
                 return nil
             }
         }
-        inFlight[key] = task
+        inFlight[key] = InFlightEntry(task: task, priority: priority)
         let result = await task.value
-        if inFlight[key] == task { inFlight[key] = nil }
+        if inFlight[key]?.task == task { inFlight[key] = nil }
         return result
     }
 
-    private func store(_ image: UIImage, forKey key: NSString, epoch: Int) -> UIImage? {
+    private func store(_ image: UIImage, forKey key: NSString,
+                       maxPixelSize: Int?, epoch: Int) -> UIImage? {
         guard cacheEpoch == epoch else { return nil }
         let pixelW = image.size.width * image.scale
         let pixelH = image.size.height * image.scale
         let cost = Int(max(pixelW * pixelH * 4, 1))
-        cache.setObject(image, forKey: key, cost: cost)
+        cache(for: maxPixelSize).setObject(image, forKey: key, cost: cost)
         return image
     }
 
@@ -183,7 +253,8 @@ final class RemoteImageLoader: ObservableObject {
         for url in urls {
             let key = key(url, maxPixelSize: maxPixelSize)
             guard seen.insert(key).inserted else { continue }
-            if cache.object(forKey: cacheKey(url, maxPixelSize: maxPixelSize)) != nil {
+            if cache(for: maxPixelSize).object(
+                forKey: cacheKey(url, maxPixelSize: maxPixelSize)) != nil {
                 continue
             }
             if inFlight[key] != nil || prefetchQueued.contains(key) { continue }
@@ -216,7 +287,7 @@ final class RemoteImageLoader: ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
             while !Task.isCancelled {
                 guard let self else { return }
-                guard let item = await self.dequeuePrefetchItem() else { break }
+                guard let item = self.dequeuePrefetchItem() else { break }
                 _ = await self.load(item.url,
                                     maxPixelSize: item.maxPixelSize,
                                     priority: item.priority)
@@ -235,7 +306,8 @@ final class RemoteImageLoader: ObservableObject {
             prefetchOrder.removeFirst()
             prefetchQueued.remove(key)
             guard let item = prefetchQueue.removeValue(forKey: key) else { continue }
-            if cache.object(forKey: cacheKey(item.url, maxPixelSize: item.maxPixelSize)) != nil {
+            if cache(for: item.maxPixelSize).object(
+                forKey: cacheKey(item.url, maxPixelSize: item.maxPixelSize)) != nil {
                 continue
             }
             if inFlight[key] != nil { continue }
@@ -244,17 +316,38 @@ final class RemoteImageLoader: ObservableObject {
         return nil
     }
 
+    /// Clear memory + in-flight work. Disk bytes are intentionally kept
+    /// across server-reconfigure (they are scope-partitioned) and launches.
     func clear() {
         cacheEpoch += 1
         prefetchGeneration += 1
-        cache.removeAllObjects()
-        inFlight.values.forEach { $0.cancel() }
+        coverCache.removeAllObjects()
+        pageCache.removeAllObjects()
+        inFlight.values.forEach { $0.task.cancel() }
         inFlight.removeAll()
         prefetchQueue.removeAll()
         prefetchOrder.removeAll()
         prefetchQueued.removeAll()
         prefetchRunner?.cancel()
         prefetchRunner = nil
+    }
+
+    /// User-invoked "画像キャッシュをクリア": memory now, disk asynchronously.
+    func clearAllCaches() async {
+        clear()
+        await diskCache?.removeAll()
+    }
+
+    /// Test-only: await in-flight prefetch and tracked disk writes.
+    func flushPendingWorkForTesting() async {
+        while let runner = prefetchRunner {
+            await runner.value
+        }
+        while !pendingDiskWrites.isEmpty {
+            let tasks = pendingDiskWrites
+            pendingDiskWrites = []
+            for task in tasks { await task.value }
+        }
     }
 
     // MARK: - Off-main decoding
@@ -280,9 +373,15 @@ final class RemoteImageLoader: ObservableObject {
     }
 
     /// Decode using ImageIO. `kCGImageSourceShouldCacheImmediately` forces
-    /// the bitmap decode to finish on this background thread; thumbnails
-    /// use `CGImageSourceCreateThumbnailAtIndex` to downsample without
-    /// ever materializing the full-resolution bitmap.
+    /// the bitmap decode to finish on this background thread; the
+    /// thumbnail path downscales without materializing a larger bitmap
+    /// and applies EXIF orientation (`WithTransform`).
+    ///
+    /// A full-fidelity request (`maxPixelSize == nil`) also uses the
+    /// transform-aware thumbnail path capped at the source's original
+    /// long edge: `CGImageSourceCreateImageAtIndex` returns raw pixels
+    /// and silently drops EXIF orientation, which made full-quality
+    /// reader pages rotate 90° when they replaced the fast rendition.
     nonisolated static func decodeSync(_ data: Data,
                                        maxPixelSize: Int?) -> UIImage? {
         let sourceOptions: [CFString: Any] = [
@@ -292,25 +391,61 @@ final class RemoteImageLoader: ObservableObject {
             data as CFData, sourceOptions as CFDictionary) else {
             return UIImage(data: data)
         }
-        let cgImage: CGImage?
+        let properties = CGImageSourceCopyPropertiesAtIndex(
+            source, 0, nil) as? [CFString: Any]
+        let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue
+        let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+        let exifOrientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?
+            .uint32Value ?? 1
+
+        let requestedMax: Int?
         if let maxPixelSize, maxPixelSize > 0 {
+            requestedMax = maxPixelSize
+        } else if let pixelWidth, let pixelHeight,
+                  pixelWidth > 0, pixelHeight > 0 {
+            requestedMax = max(pixelWidth, pixelHeight)
+        } else {
+            requestedMax = nil
+        }
+
+        let cgImage: CGImage?
+        let imageOrientation: UIImage.Orientation
+        if let requestedMax {
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceThumbnailMaxPixelSize: requestedMax,
             ]
             cgImage = CGImageSourceCreateThumbnailAtIndex(
                 source, 0, thumbOptions as CFDictionary)
+            imageOrientation = .up
         } else {
             let imageOptions: [CFString: Any] = [
                 kCGImageSourceShouldCacheImmediately: true,
             ]
             cgImage = CGImageSourceCreateImageAtIndex(
                 source, 0, imageOptions as CFDictionary)
+            imageOrientation = Self.uiOrientation(exif: exifOrientation)
         }
         guard let cgImage else { return UIImage(data: data) }
-        return UIImage(cgImage: cgImage, scale: 1, orientation: .up)
+        return UIImage(cgImage: cgImage, scale: 1,
+                       orientation: imageOrientation)
+    }
+
+    /// EXIF orientation 1...8 → UIImage.Orientation, used only on the
+    /// property-less fallback decode path.
+    nonisolated static func uiOrientation(exif: UInt32) -> UIImage.Orientation {
+        switch exif {
+        case 2: return .upMirrored
+        case 3: return .down
+        case 4: return .downMirrored
+        case 5: return .leftMirrored
+        case 6: return .right
+        case 7: return .rightMirrored
+        case 8: return .left
+        default: return .up
+        }
     }
 
     /// Pixel budget for a view of `pointSize` on a screen with `scale`.
