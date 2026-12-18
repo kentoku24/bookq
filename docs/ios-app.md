@@ -18,10 +18,17 @@ xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
 プロジェクトは PBXFileSystemSynchronizedRootGroup（フォルダ自動同期）なので
 `Bookq/` 配下にファイルを置くだけでビルド対象になる。
 
+実機へは `scripts/ios-device-deploy.sh`（既定は開発版 `dev.bookq.reader.dev`、
+`--prd` で通常版）。ビルドした .app の `CFBundleIdentifier` を読み、狙った
+variant と違えば install・launch をせずに止める — override の取り違えで開発版の
+ビルドが通常版を置き換え、通常版の Keychain・ダウンロード・進捗を開発中の
+コードに渡すことを防ぐ。
+
 ## ドメイン規則パッケージ (`ios/Packages/BookqCore`)
 
 シミュレータ不要の純粋な規則（`BrowseModel` / `ReaderWork` / `PairModels` /
-`CanonicalJSON` / `ImageURL` / `TreeNode` / `PairJoinCode`）はローカル
+`CanonicalJSON` / `ImageURL` / `TreeNode` / `PairJoinCode` /
+`CredentialScope` / `CredentialOrigin`）はローカル
 SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode プロジェクト
 は `XCLocalSwiftPackageReference` で参照し、`Bookq` / `BookqTests` ターゲット
 がリンクする。UI に依存しないためシミュレータなしでテストできる：
@@ -84,12 +91,61 @@ DEBUG 起動では `-testToken` と併用する `-testRefreshToken <rt>` で ref
 
 native フローは TEST_MODE でも Google OAuth を通る（`?client=native` は
 `_TEST_MODE` をバイパスしない）。dev 環境でのアプリ側フロー検証には
-`AuthManager.testSeed(_:)` フックか実 OAuth が必要。
+`AuthManager.testSeed(_:origin:)` フックか実 OAuth が必要。
+
+テスト用のトークン注入（`-testToken` / `BOOKQ_TEST_TOKEN`、`-testRefreshToken`）、
+`-uitestReset`（`BOOKQ_UI_TEST_RESET`）、`AuthManager.testSeed` は `#if DEBUG` の
+中にだけあり、Release ビルドには入らない。Release のシミュレータ向けビルドの
+実行ファイルに、`testSeed` / `injectedTestToken` / `uitestResetRequested` /
+`wipeUITest*` のシンボルと、環境変数名・ログの文字列が無いことを `nm` と
+`grep -a` で確かめた（Debug ビルドには有る）。Release でも効くのは
+`-serverURL` / `BOOKQ_SERVER_URL` だけで、下の origin の束縛により、注入した
+接続先へ別のサーバーのトークンは送られない。
 
 Android は #701 で HTTPS App Links callback に移行したが、iOS は引き続き
 `bookq://auth` custom scheme を使う。サーバーは `redirect_mode=https` を付けない
 legacy native flow を iOS 向けに残している。legacy flow は custom scheme の ownership
 を証明できないため、長期的には iOS Universal Links / AASA への移行と legacy 停止が必要。
+
+### 資格情報を別のサーバー・アカウントへ持ち出さない
+
+トークンは 1 つの `TokenBox` を全 API クライアントが読む。サーバー切り替えや
+再ログインで API クライアントを作り直しても、古いクライアントが要求・202 の
+再試行・401 の refresh の途中で残っていると、新しいトークンを古いサーバーへ
+（あるいは前のアカウントの書き込みを新しいアカウントで）送ってしまう。次の
+仕組みで塞いでいる（考え方は ai/ios-reading-ux-rewrite 9e322b88 の
+`credentialScopeValidator` と refresh の base URL 固定から取り入れた）。
+
+- **世代（`CredentialScope`、BookqCore）**: `AuthManager.credentialScope` を、
+  `AppModel.configureAPI()` が作り直すたびと、ログインが新しい組を入れる直前に
+  進める（ログインから `didLogin()` の作り直しまでの間にも、前のセッションの
+  クライアントが新しいトークンを読まない）。`BookqAPI` は作られた世代の
+  `Lease` を持つ。Bearer は要求を組み立てるときではなく送る直前
+  （`BookqAPI.send` → `authorize`）に付け、「世代がまだ現在か」と「トークンを
+  読む」をロックの中で 1 手で行う。古い世代のクライアントは何も送らずに
+  `APIError.staleCredentialScope` を投げる。401 の
+  refresh は前後で世代を確かめ、古ければ refresh を始めず、refresh 後に古く
+  なっていれば新しいトークンで再送しない（`AppModel.refreshAccessToken(for:)` も
+  main actor 上で同じ確認をする）。作り直しをまたいだ `boot()` の結果は、
+  phase も `bootError` も書かない。
+- **origin への束縛（`CredentialOrigin`、BookqCore）**: トークンの組は発行した
+  サーバーの origin（scheme・host・port）と一緒に Keychain に保存する。
+  - 起動時の `restore` は、保存された origin が今のサーバーと違えば組を消す
+    （`-serverURL` / `BOOKQ_SERVER_URL` はログアウトせずに接続先を変えるため）。
+    origin を記録する前の組は今のサーバーのものとして引き継ぐが、URL を注入した
+    起動では引き継がずに消す（どちらのサーバーの組か分からない）。
+  - refresh の送り先は要求した時点のベース URL に固定し、それが組の origin と
+    違えば交換しない（タスクが走る時点で読み直すと、その間のサーバー切り替えで
+    古い refresh token を新しいホストへ送ってしまう）。同時の refresh は同じ
+    資格情報の世代（`credentialEpoch`）のものだけに合流し、差し替え前の交換が
+    死んだサーバーで止まっていても新しいセッションの refresh を待たせない。
+  - ログインはブラウザを開く前の `credentialEpoch` を覚え、コードの交換から
+    戻ったときに変わっていれば（`bookq://config` のディープリンクによる
+    ログアウトと切り替えなど）組を捨てて `AuthError.superseded` にする。
+  - `BookqAPI` は `baseURL` と同じ origin の URL にしか要求を送らない。画像
+    パイプラインは常に最新のクライアントで取得するため、前のサーバーで組み
+    立てた URL が届くことがあり、それは `APIError.foreignOrigin` で送らずに
+    失敗させる。
 
 ## 構成
 
