@@ -444,7 +444,10 @@ infra_failure() {
   # "timed out waiting" and "encountered an error" are deliberately NOT
   # treated as infra: XCUITest emits the same phrases for real assertion and
   # product timeout failures, and retrying them would mask functional bugs.
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|test runner crashed|died unexpectedly|Failed to get background assertion" "$log" && return 0
+  # Messages that can coexist with a functional failure (install/lost
+  # connection/background assertion) are checked only in the xcresult
+  # all-failures-infra pass below, never by a raw console grep.
+  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|test runner crashed|died unexpectedly" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
