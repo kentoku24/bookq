@@ -9,12 +9,16 @@ final class OfflineStoreTests: XCTestCase {
     private var store: OfflineStore!
 
     override func setUp() async throws {
+        // A handler left by another test (an async one wins over `handler`)
+        // would answer this test's requests.
+        StubURLProtocol.reset()
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         store = OfflineStore(apiProvider: { nil }, root: root)
     }
 
     override func tearDown() async throws {
+        StubURLProtocol.reset()
         try? FileManager.default.removeItem(at: root)
     }
 
@@ -421,5 +425,153 @@ final class OfflineStoreTests: XCTestCase {
         store.armConfirm("a") { fired += 1 }
         XCTAssertEqual(fired, 1)
         XCTAssertEqual(store.buttonState("a", leaves: ["a"]), .idle)
+    }
+
+    // MARK: - Names that do not fit in one file name
+
+    /// Polls on the main actor until `done()` holds or the time runs out.
+    private func waitUntil(seconds: Double = 5, _ done: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done(), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    /// Lists `images` for any folder and answers every page with its own
+    /// last path component, so a test can tell which file holds which
+    /// page. Built outside the main actor: the stub calls it on a URL
+    /// loading thread.
+    nonisolated private static func pagesHandler(_ images: [String])
+        -> (URLRequest) -> StubURLProtocol.Response {
+        { req in
+            if req.url?.path == "/api/v1/images" {
+                return StubURLProtocol.json(["folder": "", "images": images])
+            }
+            return .init(status: 200, body: Data((req.url?.lastPathComponent ?? "").utf8))
+        }
+    }
+
+    /// A Japanese leaf path percent-encodes to 9 bytes a character: this
+    /// 32-character leaf is 260 bytes, over the 255 a file name may have,
+    /// and creating its directory failed with POSIX 63 (File name too
+    /// long) — the download ended as "DL失敗". It must download, resolve
+    /// for the image pipeline, survive a relaunch and delete.
+    func testLongJapaneseLeafDownloadsReadsAndDeletes() async throws {
+        let leaf = "転生したらスライムだった件/転生したらスライムだった件 第01巻"
+        let names = ["001.jpg", "002.jpg"]
+        StubURLProtocol.handler = Self.pagesHandler(names)
+        let api = StubURLProtocol.api()
+        let s = OfflineStore(apiProvider: { api }, root: root)
+        s.download(path: leaf, leaves: [leaf])
+        await waitUntil { !s.downloading.contains(leaf) }
+        XCTAssertEqual(s.records[leaf]?.cachedCount, 2, "toast: \(s.toast ?? "-")")
+        XCTAssertEqual(s.buttonState(leaf, leaves: [leaf]), .complete)
+        XCTAssertEqual(s.downloadedNames(leaf: leaf), names)
+        let dir = s.dirURL(for: leaf)
+        XCTAssertLessThanOrEqual(dir.lastPathComponent.utf8.count, 255)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
+
+        // The pipeline's snapshot index and the main-actor lookup name
+        // the same stored file, for page and thumbnail URLs alike.
+        for url in [api.pageURL(folder: leaf, name: "002.jpg", original: false),
+                    api.pageURL(folder: leaf, name: "002.jpg", original: true),
+                    api.thumbURL(folder: leaf, name: "002.jpg")] {
+            let file = try XCTUnwrap(s.fileIndex.candidateFile(for: url))
+            XCTAssertEqual(try Data(contentsOf: file), Data("002.jpg".utf8))
+            XCTAssertEqual(s.localFileURL(remoteURL: url), file)
+        }
+
+        // A relaunch finds the directory again (pruneOrphans keeps it).
+        let relaunched = OfflineStore(apiProvider: { nil }, root: root)
+        XCTAssertEqual(relaunched.records[leaf]?.cachedCount, 2)
+        XCTAssertEqual(relaunched.downloadedNames(leaf: leaf), names)
+
+        s.delete(path: leaf, leaves: [leaf])
+        await waitUntil { s.records[leaf] == nil && !s.deleting.contains(leaf) }
+        XCTAssertNil(s.records[leaf])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    /// Page names are stored as listed, but a name one file name cannot
+    /// hold — APFS takes 255 UTF-16 units of the canonical decomposition;
+    /// an archive entry can be longer — failed the whole download. It gets
+    /// a fixed-length name in its leaf directory instead; the short names
+    /// next to it keep theirs.
+    func testOverlongPageNameDownloadsAndResolves() async throws {
+        let leaf = "w.zip"
+        let longFile = String(repeating: "あ", count: 256) + ".jpg"
+        let names = ["001.jpg", "sub/" + longFile]
+        StubURLProtocol.handler = Self.pagesHandler(names)
+        let api = StubURLProtocol.api()
+        let s = OfflineStore(apiProvider: { api }, root: root)
+        s.download(path: leaf, leaves: [leaf])
+        await waitUntil { !s.downloading.contains(leaf) }
+        XCTAssertEqual(s.records[leaf]?.cachedCount, 2, "toast: \(s.toast ?? "-")")
+        XCTAssertEqual(s.downloadedNames(leaf: leaf), names)
+
+        let url = api.pageURL(folder: leaf, name: names[1], original: false)
+        let file = try XCTUnwrap(s.fileIndex.candidateFile(for: url))
+        XCTAssertEqual(try Data(contentsOf: file), Data(longFile.utf8))
+        XCTAssertEqual(file.deletingLastPathComponent().path, s.dirURL(for: leaf).path)
+        XCTAssertEqual(s.fileURL(folder: leaf, name: "001.jpg"),
+                       s.dirURL(for: leaf).appendingPathComponent("001.jpg"))
+    }
+
+    /// A listed name with a "." or ".." segment must stay inside its leaf
+    /// directory: "../x.jpg" landed in the scope directory, next to
+    /// works-v2.json.
+    func testDotSegmentPageNameStaysInsideItsLeaf() async throws {
+        let leaf = "w"
+        let names = ["../escape.jpg"]
+        StubURLProtocol.handler = Self.pagesHandler(names)
+        let s = OfflineStore(apiProvider: { StubURLProtocol.api() }, root: root)
+        s.download(path: leaf, leaves: [leaf])
+        await waitUntil { !s.downloading.contains(leaf) }
+        XCTAssertEqual(s.records[leaf]?.cachedCount, 1, "toast: \(s.toast ?? "-")")
+        XCTAssertEqual(s.downloadedNames(leaf: leaf), names)
+        let scoped = s.dirURL(for: leaf).deletingLastPathComponent()
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: scoped.appendingPathComponent("escape.jpg").path))
+        XCTAssertEqual(s.fileURL(folder: leaf, name: names[0]).deletingLastPathComponent().path,
+                       s.dirURL(for: leaf).path)
+    }
+
+    /// Downloads made before the fixed-length names keep their
+    /// percent-encoded directory, and an older build keeps looking there:
+    /// a leaf whose encoded name fits still maps to it (read, resolved for
+    /// the pipeline, deleted) — nothing is moved, renamed or lost, and the
+    /// v1 works.json the older build reads stays as it was.
+    func testLegacyPercentEncodedLeafDirectoryStaysReadable() async throws {
+        let leaf = "作品B/第1話"
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-_.")
+        let legacyName = try XCTUnwrap(leaf.addingPercentEncoding(withAllowedCharacters: cs))
+        let scoped = store.dirURL(for: "x").deletingLastPathComponent()
+        let legacyDir = scoped.appendingPathComponent(legacyName, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: legacyDir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data([1]).write(to: legacyDir.appendingPathComponent("p1.jpg"))
+        try Data([2]).write(to: legacyDir.appendingPathComponent("sub/p2.jpg"))
+        let names = ["p1.jpg", "sub/p2.jpg"]
+        let v1URL = scoped.appendingPathComponent(OfflineStore.v1RecordsFile)
+        let v1 = try JSONEncoder().encode([leaf: OfflineStore.LeafRecord(
+            folder: leaf, pageCount: 2, cachedCount: 2, bytes: 2,
+            thumb: "p1.jpg", names: names, addedAt: 1, lastReadAt: 1)])
+        try v1.write(to: v1URL)
+
+        let s = OfflineStore(apiProvider: { nil }, root: root)
+        XCTAssertEqual(s.records[leaf]?.cachedCount, 2)
+        XCTAssertEqual(s.dirURL(for: leaf).lastPathComponent, legacyName)
+        XCTAssertEqual(s.downloadedNames(leaf: leaf), names)
+        let api = BookqAPI(baseURL: try XCTUnwrap(URL(string: "https://x.example")),
+                           tokenProvider: { nil })
+        let url = api.pageURL(folder: leaf, name: "sub/p2.jpg", original: false)
+        let file = try XCTUnwrap(s.fileIndex.candidateFile(for: url))
+        XCTAssertEqual(try Data(contentsOf: file), Data([2]))
+
+        s.delete(path: leaf, leaves: [leaf])
+        await waitUntil { s.records[leaf] == nil && !s.deleting.contains(leaf) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyDir.path))
+        XCTAssertEqual(try Data(contentsOf: v1URL), v1, "v1 stays as the older build wrote it")
     }
 }

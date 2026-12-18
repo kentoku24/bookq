@@ -5,12 +5,14 @@ import UIKit
 
 /// Per-work offline download store — `offline-core.js` + `storeAdapter.js`
 /// equivalent. One record per leaf folder; page files live under
-/// `Documents/BookqOffline/<scope>/<enc(folder)>/<name>`.
+/// `Documents/BookqOffline/<scope>/<leafDirectory(folder)>/<pageFile(name)>`
+/// (`OfflineStorageName`).
 ///
 /// Records, and every per-path state below, are keyed by the leaf path's
 /// bytes (`ServerPathMap` / `ServerPathSet`): NFC and NFD spellings of a
 /// folder are two works on the server and stay two records here. The leaf
-/// directory name percent-encodes those bytes, so the two never share a
+/// directory name percent-encodes those bytes — or, when that is too long
+/// for a file name, is the hash of them — so the two never share a
 /// directory either. Records persist as `works-v2.json` (keys are
 /// `ServerPath.key`); a scope without one is read once from the v1
 /// `works.json` (raw-path keys, folded when decoded — a record v1 had
@@ -152,22 +154,28 @@ final class OfflineStore: ObservableObject {
 
     // MARK: - Paths
 
-    /// Deterministic per-leaf directory. "" (root loose images) → "__root__".
+    /// Deterministic per-leaf directory. "" (root loose images) → "__root__";
+    /// a leaf whose percent-encoded name is too long for a file name gets a
+    /// fixed-length one (`OfflineStorageName.leafDirectory`).
     func dirURL(for leaf: String) -> URL {
         Self.dirURL(for: leaf, in: scopedRoot)
     }
 
     nonisolated static func dirURL(for leaf: String, in scopedRoot: URL) -> URL {
-        var cs = CharacterSet.alphanumerics
-        cs.insert(charactersIn: "-_.")
-        let enc = leaf.isEmpty
-            ? "__root__"
-            : leaf.addingPercentEncoding(withAllowedCharacters: cs) ?? "__root__"
-        return scopedRoot.appendingPathComponent(enc, isDirectory: true)
+        scopedRoot.appendingPathComponent(OfflineStorageName.leafDirectory(leaf),
+                                          isDirectory: true)
     }
 
     func fileURL(folder: String, name: String) -> URL {
-        dirURL(for: folder).appendingPathComponent(name)
+        Self.fileURL(folder: folder, name: name, in: scopedRoot)
+    }
+
+    /// The page as listed below its leaf directory ("sub/p.jpg" is a
+    /// subdirectory), or one fixed-length file when a component cannot be
+    /// a file name (`OfflineStorageName.pageFile`).
+    nonisolated static func fileURL(folder: String, name: String, in scopedRoot: URL) -> URL {
+        dirURL(for: folder, in: scopedRoot)
+            .appendingPathComponent(OfflineStorageName.pageFile(name))
     }
 
     /// On-disk copy for a downloaded page, if present.
@@ -216,7 +224,7 @@ final class OfflineStore: ObservableObject {
             // No recorded leaf — last-component split fallback.
             let leaf = best?.leaf ?? (rel as NSString).deletingLastPathComponent
             let name = best?.name ?? (rel as NSString).lastPathComponent
-            return dirURL(for: leaf, in: scopedRoot).appendingPathComponent(name)
+            return fileURL(folder: leaf, name: name, in: scopedRoot)
         }
         return nil
     }

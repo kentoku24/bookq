@@ -633,9 +633,28 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   「続きをDL or 削除」シート / complete→確認armed(3s)→再タップで削除。
 - 列挙: leaf フォルダをツリーから展開（親が直接画像を持つ場合は自身も leaf）。
   各 leaf を `/api/v1/images?folder=` で listing → `/view/`（原本設定時 `/image/`）で
-  `Documents/BookqOffline/<scope>/<enc(folder)>/<name>` へ逐次保存
-  （`enc` は leaf のバイト列のパーセントエンコードなので、NFC と NFD の綴りは別の
-  ディレクトリ）。records は leaf 毎に `works-v2.json` へ永続化
+  `Documents/BookqOffline/<scope>/<leafDirectory(folder)>/<pageFile(name)>` へ逐次保存
+  （名前の規則は BookqCore の `OfflineStorageName`）。
+  - leaf のディレクトリ名は leaf のバイト列のパーセントエンコード（NFC と NFD の綴りは
+    別のディレクトリ）。日本語は 1 文字 9 バイトになり、ファイル名の上限（APFS は
+    正準分解した UTF-16 で 255。実測）を 29 文字ほどで超えて `createDirectory` が
+    POSIX 63（File name too long）で失敗し「DL失敗」になっていたので、上限を超える
+    ときだけ `+` と UTF-8 バイト列の SHA-256（16 進 64 桁）の固定長の名前にする。
+    `+` はパーセントエンコードで必ず `%2B` になるので、どの leaf の名前とも重ならない。
+    収まる名前は前と同じなので、既存のダウンロードは移動も改名もせずそのまま読め、
+    古いビルドも同じ場所を見る。古いビルドは自分の記録（`works.json`）にある
+    ディレクトリしか開かないので、`+` の名前を自分のものと取り違えない
+    （ai/ios-reading-ux-rewrite の OfflinePathEncoding の考え方。全部をハッシュの名前に
+    移して別のルートに置く形は、既存の保存の読み方が 2 通りになるので取らない）。
+  - ページのファイル名は一覧のまま（アーカイブの `sub/p.jpg` はサブディレクトリ）。
+    要素のどれかが上限を超えるか、空・`.`・`..` のときだけ、名前全体を同じ形の固定長の
+    1 ファイルにする。サーバーのファイル名は収まるが、アーカイブのエントリーは収まら
+    ないことがあり、`..` を含む名前は leaf の外（`works-v2.json` の隣）に書いていた。
+    パス全体の上限（PATH_MAX 1024 バイト）は見ていない。
+  - `dirURL`・`fileURL`・`candidateFile`（`OfflineFileIndex`）・`pruneOrphans`・`delete`
+    はどれも同じ関数で名前を引く。
+
+  records は leaf 毎に `works-v2.json` へ永続化
   `{"version":2,"records":{<ServerPath.key(leaf)>: {folder,pageCount,cachedCount,bytes,names,…}}}`。
   v2 が無いスコープは最初の読み込みで v1 の `works.json`（生のパスがキー）を読んで
   v2 に書き、v1 は書き換えない（古いビルドに戻すと v1 の時点の記録が見える。その後の
