@@ -155,6 +155,31 @@ final class ImageDiskCacheTests: XCTestCase {
         XCTAssertEqual(usage, 0)
     }
 
+    /// The first estimate after cache creation is scanned off the actor and
+    /// reconciled with writes that arrive while the scan is in flight.
+    func testInitialEstimateReconcilesExistingFilesAndConcurrentWrite() async throws {
+        let root = tempRoot()
+        let seed = ImageDiskCache(root: root, capacityBytes: 1_000_000)
+        let bytes = Data(repeating: 1, count: 10)
+        try await seed.store(bytes, etag: nil, forKey: "oldest")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try await seed.store(bytes, etag: nil, forKey: "older")
+
+        // Capacity 25 with 10+10 existing + 10 new = 30: the initial estimate
+        // must schedule a trim, and trim must evict only the oldest entry.
+        let cache = ImageDiskCache(root: root, capacityBytes: 25)
+        try await cache.store(Data(repeating: 2, count: 10), etag: nil, forKey: "new")
+        await cache.waitForInitialEstimate()
+        await cache.waitForPendingTrim()
+
+        let oldest = await cache.entry(forKey: "oldest")
+        let older = await cache.entry(forKey: "older")
+        let new = await cache.entry(forKey: "new")
+        XCTAssertNil(oldest)
+        XCTAssertNotNil(older)
+        XCTAssertNotNil(new)
+    }
+
     func testGlobalTrimEvictsOldestAcrossScopes() async throws {
         let base = tempRoot()
         let rootA = base.appendingPathComponent("scopeA", isDirectory: true)

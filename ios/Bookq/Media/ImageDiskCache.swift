@@ -8,6 +8,26 @@ struct DiskImageEntry: Sendable, Equatable {
     var accessedAt: Date
 }
 
+/// Cancellation flag shared between the actor and an off-actor trim. A clear
+/// flips it so a trim that sampled the old directory stops deleting files
+/// (which may already have been rewritten under the same paths).
+private final class ImageDiskTrimToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 /// Bounded compressed-byte media cache. Files live below one scoped root;
 /// actors serialize metadata updates and keep file I/O off the main thread.
 actor ImageDiskCache {
@@ -27,6 +47,10 @@ actor ImageDiskCache {
     private var approximateTotalBytes: Int64?
     private var bytesWrittenDuringTrim: Int64 = 0
     private var trimWaiters: [CheckedContinuation<Void, Never>] = []
+    private var initialEstimatePending = true
+    private var writesDuringInitialEstimate: [URL: Int64] = [:]
+    private var initialEstimateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activeTrimToken: ImageDiskTrimToken?
 
     private var clearingMarkerURL: URL {
         root.deletingLastPathComponent()
@@ -39,6 +63,14 @@ actor ImageDiskCache {
         self.root = root
         self.capacityBytes = capacityBytes
         self.fileManager = fileManager
+        // Measure an existing directory off the actor. The first store after
+        // launch/scope creation must not block the network permit on a
+        // synchronous directory walk of thousands of files.
+        let root = self.root
+        Task.detached(priority: .utility) { [weak self] in
+            let sizes = Self.scanImageSizes(root: root)
+            await self?.finishInitialEstimate(sizes)
+        }
     }
 
     private func baseName(for key: String) -> String {
@@ -74,6 +106,16 @@ actor ImageDiskCache {
     private func recoverInterruptedClearIfNeeded() {
         guard fileManager.fileExists(atPath: clearingMarkerURL.path) else { return }
         try? removeAll()
+        if initialEstimatePending {
+            // A scan launched in init may have sampled the files that the
+            // interrupted clear was supposed to remove. Start fresh instead.
+            initialEstimatePending = false
+            writesDuringInitialEstimate.removeAll()
+            approximateTotalBytes = 0
+            let waiters = initialEstimateWaiters
+            initialEstimateWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
     }
 
     private var interruptedClearActive: Bool {
@@ -125,21 +167,49 @@ actor ImageDiskCache {
             accessedAt: now,
             byteCount: data.count), to: metadataURL(for: key))
         let newBytes = Int64(data.count)
-        if trimScheduled {
+        if initialEstimatePending {
+            // The init scan may or may not include this write; remember the
+            // latest size per payload URL so the scan result can be
+            // reconciled without double counting.
+            writesDuringInitialEstimate[dataURL(for: key)] = newBytes
+        } else if trimScheduled {
             // The in-flight trim scans the directory; record bytes written
             // after its snapshot so finishTrim can reschedule if still over.
             bytesWrittenDuringTrim += newBytes
         } else {
-            if let current = approximateTotalBytes {
-                approximateTotalBytes = current + newBytes
-            } else {
-                // totalImageBytes() runs after the write, so it already
-                // includes the new file. Do not add data.count again.
-                approximateTotalBytes = totalImageBytes()
-            }
+            approximateTotalBytes = (approximateTotalBytes ?? 0) + newBytes
             if (approximateTotalBytes ?? 0) > capacityBytes {
                 scheduleTrim()
             }
+        }
+    }
+
+    /// Test/diagnostic seam for the background init scan.
+    func waitForInitialEstimate() async {
+        guard initialEstimatePending else { return }
+        await withCheckedContinuation { initialEstimateWaiters.append($0) }
+    }
+
+    private func finishInitialEstimate(_ scanned: [URL: Int64]) {
+        guard initialEstimatePending else { return }
+        initialEstimatePending = false
+        let carried = writesDuringInitialEstimate
+        writesDuringInitialEstimate.removeAll()
+        var total = scanned.values.reduce(0, +)
+        for (url, finalBytes) in carried {
+            // The scan may have captured the old size (or the new one); in
+            // either case replace its contribution with the latest payload.
+            if let scannedBytes = scanned[url] {
+                total -= scannedBytes
+            }
+            total += finalBytes
+        }
+        approximateTotalBytes = total
+        let waiters = initialEstimateWaiters
+        initialEstimateWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        if total > capacityBytes {
+            scheduleTrim()
         }
     }
 
@@ -159,19 +229,29 @@ actor ImageDiskCache {
         guard !trimScheduled else { return }
         trimScheduled = true
         bytesWrittenDuringTrim = 0
+        let token = ImageDiskTrimToken()
+        activeTrimToken = token
         let root = self.root
         let capacity = self.capacityBytes
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let remaining = Self.trim(root: root, limit: capacity)
-            Task { await self?.finishTrim(remaining: remaining) }
+            let remaining = Self.trim(root: root, limit: capacity, token: token)
+            Task { await self?.finishTrim(remaining: remaining, token: token) }
         }
     }
 
-    private func finishTrim(remaining: Int64?) {
+    private func finishTrim(remaining: Int64?, token: ImageDiskTrimToken) {
+        guard activeTrimToken === token else { return }
+        activeTrimToken = nil
         trimScheduled = false
         let carried = bytesWrittenDuringTrim
         bytesWrittenDuringTrim = 0
-        approximateTotalBytes = remaining.map { $0 + carried }
+        if token.isCancelled {
+            // clear() already reset the estimate; only writes that arrived
+            // after it (or while the old trim was still draining) remain.
+            approximateTotalBytes = carried
+        } else {
+            approximateTotalBytes = remaining.map { $0 + carried } ?? carried
+        }
         let waiters = trimWaiters
         trimWaiters.removeAll()
         waiters.forEach { $0.resume() }
@@ -183,14 +263,55 @@ actor ImageDiskCache {
         }
     }
 
-    private func totalImageBytes() -> Int64 {
-        guard let files = try? fileManager.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]) else { return 0 }
-        return files.reduce(0) { total, url in
-            guard url.pathExtension == "img" else { return total }
-            return total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+    private nonisolated static func scanImageSizes(root: URL) -> [URL: Int64] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]) else { return [:] }
+        var sizes: [URL: Int64] = [:]
+        for url in files where url.pathExtension == "img" {
+            let bytes = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            sizes[url] = bytes
         }
+        return sizes
+    }
+
+    private struct TrimRow {
+        var dataURL: URL
+        var metaURL: URL
+        var bytes: Int64
+        var accessed: Date
+    }
+
+    private static func trimRow(for url: URL) -> TrimRow {
+        let values = try? url.resourceValues(
+            forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return TrimRow(
+            dataURL: url,
+            metaURL: url.deletingPathExtension().appendingPathExtension("json"),
+            bytes: Int64(values?.fileSize ?? 0),
+            accessed: values?.contentModificationDate ?? .distantPast)
+    }
+
+    /// Shared oldest-first eviction loop for scoped and global trims. A failed
+    /// deletion is not subtracted from the remaining estimate, and `token`
+    /// lets a clear stop a trim that sampled pre-clear files.
+    private static func evictOldest(rows: [TrimRow], total: Int64,
+                                    limit: Int64, targetFraction: Double,
+                                    token: ImageDiskTrimToken? = nil) -> Int64 {
+        guard total > limit else { return total }
+        let fm = FileManager.default
+        let target = Int64(Double(limit) * targetFraction)
+        var remaining = total
+        for row in rows.sorted(by: { $0.accessed < $1.accessed })
+            where remaining > target {
+            if token?.isCancelled == true { break }
+            guard (try? fm.removeItem(at: row.dataURL)) != nil else { continue }
+            try? fm.removeItem(at: row.metaURL)
+            remaining -= row.bytes
+        }
+        return remaining
     }
 
     /// Off-actor LRU trim. Only `.img` file sizes and modification dates are
@@ -200,42 +321,23 @@ actor ImageDiskCache {
     /// without another directory scan.
     @discardableResult
     private static func trim(root: URL, limit: Int64,
-                             targetFraction: Double = 0.8) -> Int64? {
+                             targetFraction: Double = 0.8,
+                             token: ImageDiskTrimToken? = nil) -> Int64? {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]) else { return nil }
 
-        struct Row {
-            var dataURL: URL
-            var metaURL: URL
-            var bytes: Int64
-            var accessed: Date
-        }
-
-        var rows: [Row] = []
+        var rows: [TrimRow] = []
         var total: Int64 = 0
         for url in files where url.pathExtension == "img" {
-            let values = try? url.resourceValues(
-                forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let bytes = Int64(values?.fileSize ?? 0)
-            rows.append(Row(
-                dataURL: url,
-                metaURL: url.deletingPathExtension().appendingPathExtension("json"),
-                bytes: bytes,
-                accessed: values?.contentModificationDate ?? .distantPast))
-            total += bytes
+            let row = trimRow(for: url)
+            rows.append(row)
+            total += row.bytes
         }
-        guard total > limit else { return total }
-        rows.sort { $0.accessed < $1.accessed }
-        let target = Int64(Double(limit) * targetFraction)
-        for row in rows where total > target {
-            try? fm.removeItem(at: row.dataURL)
-            try? fm.removeItem(at: row.metaURL)
-            total -= row.bytes
-        }
-        return total
+        return evictOldest(rows: rows, total: total, limit: limit,
+                           targetFraction: targetFraction, token: token)
     }
 
     /// Bound total compressed bytes across every server/account scope below
@@ -248,13 +350,7 @@ actor ImageDiskCache {
         guard let scopeDirs = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]) else { return }
-        struct Row {
-            var dataURL: URL
-            var metaURL: URL
-            var bytes: Int64
-            var accessed: Date
-        }
-        var rows: [Row] = []
+        var rows: [TrimRow] = []
         var total: Int64 = 0
         for scope in scopeDirs {
             guard (try? scope.resourceValues(
@@ -264,25 +360,13 @@ actor ImageDiskCache {
                     includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
                     options: [.skipsHiddenFiles]) else { continue }
             for url in files where url.pathExtension == "img" {
-                let values = try? url.resourceValues(
-                    forKeys: [.fileSizeKey, .contentModificationDateKey])
-                let bytes = Int64(values?.fileSize ?? 0)
-                rows.append(Row(
-                    dataURL: url,
-                    metaURL: url.deletingPathExtension().appendingPathExtension("json"),
-                    bytes: bytes,
-                    accessed: values?.contentModificationDate ?? .distantPast))
-                total += bytes
+                let row = trimRow(for: url)
+                rows.append(row)
+                total += row.bytes
             }
         }
-        guard total > limitBytes else { return }
-        rows.sort { $0.accessed < $1.accessed }
-        let target = Int64(Double(limitBytes) * targetFraction)
-        for row in rows where total > target {
-            try? fm.removeItem(at: row.dataURL)
-            try? fm.removeItem(at: row.metaURL)
-            total -= row.bytes
-        }
+        _ = evictOldest(rows: rows, total: total, limit: limitBytes,
+                        targetFraction: targetFraction)
     }
 
     /// A 304 still proves freshness. Move validation/access time forward so
@@ -342,6 +426,16 @@ actor ImageDiskCache {
     /// already-enqueued pre-clear writes no-ops once they reach the actor.
     func clear() throws {
         mutationGeneration += 1
+        activeTrimToken?.cancel()
+        bytesWrittenDuringTrim = 0
+        approximateTotalBytes = 0
+        if initialEstimatePending {
+            initialEstimatePending = false
+            writesDuringInitialEstimate.removeAll()
+            let waiters = initialEstimateWaiters
+            initialEstimateWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
         try fileManager.createDirectory(
             at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: clearingMarkerURL, options: .atomic)
