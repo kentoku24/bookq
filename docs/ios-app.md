@@ -5,6 +5,26 @@ Keychain/CryptoKit/ImageIO/Vision のみ）。認証 + ブラウズ + 本リー�
 （spread/chapter/進捗同期）。2026-12 にリーダー・画像パイプライン・シェルを
 全面的に書き直した（設計: `docs/superpowers/specs/2026-12-15-ios-reader-rewrite-design.md`）。
 
+## 他のエントリーから取り込んだもの
+
+Discussion #736 では複数のエージェントがこのクライアントを別々に作り直し、互いに
+レビューした。ブランチ `ai/ios-reader-integrated` は、`ai/ios-reader-rewrite`
+（ 6c80b476 ）に、他のエントリーの良い点と、レビューで見つかった不具合の修正を
+取り込んだもの。取り込みはコピーではなく、このブランチの構造に合わせて書き直し、
+レビューで相手の欠点とした点は持ち込んでいない。各コミットの本文に元のエントリーと
+コミットを書いてある。
+
+| 取り込んだもの | 元 | 主な場所 |
+| --- | --- | --- |
+| ブラウズのグリッドを UICollectionView + diffable にし、項目が変わってもグリッドを作り直さない。表紙の先読み、引き下ろして更新、検索を閉じたときの位置の復元 | `ai/ios-reading-experience-rewrite` c91d5d76、`ai/ios-reading-ux-rewrite` 9e322b88 | `Browse/BrowseGrid.swift`、`Browse/BrowseCover.swift`、BookqCore `BrowseGrid` |
+| 画像の ETag 再検証、表紙とページで分けたメモリの予算、途中で終わっても消し切るディスクの消去、壊れたバイトからの立ち直り | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/ios-reading-experience-rewrite` b1d5b0fb | `Images/`、BookqCore `ImageCachePolicy` |
+| 先読みを直前にめくった向きへ寄せる、ばねの 1 歩を純関数にする、短いドラッグでもめくる、回転と再デコード失敗の回帰テスト、ジャンプ直後の仮のサムネイル | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/ios-reading-experience-rewrite` c91d5d76 | `Reader/`、BookqCore `ReaderLayout` |
+| 資格情報の世代ガードと発行元への束縛、Release でテスト用の注入を外す（と、それを CI で確かめる）、実機 deploy の bundle ID の確認 | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/unity-ios-reader-poc` 9ba8c545 | `API/BookqAPI.swift`、`Auth/AuthManager.swift`、BookqCore `CredentialScope`、`scripts/` |
+| パスを UTF-8 のバイト列で比べる（NFC と NFD の別フォルダを潰さない）。読書位置とオフラインの記録は新しい名前（v2）で保存し、v1 は書き換えない | `ai/ios-reading-ux-rewrite` 9e322b88 の ServerPathEncoding、`ai/unity-ios-reader-poc` のレビュー | BookqCore `ServerPath`、`Library/`、`Offline/` |
+| `-perfMonitor` で有効にする計測（signpost・HUD・ログ）と、決定的な fixture | `ai/ios-reading-ux-rewrite` 9e322b88 の PerfMonitor、`ai/unity-ios-reader-poc` 9ba8c545 の perf-fixture | `Perf/`、BookqCore `PerfMetrics`、`scripts/ios-perf-fixture.py` |
+| 長い日本語のパスでも保存できる固定長の名前、ダウンロードを始めたときのアカウントに結び付ける | `ai/ios-reading-ux-rewrite` 9e322b88 | `Offline/OfflineStore.swift`、BookqCore `OfflineStorageName` |
+| オフラインの面のメモ、可視性の refresh を 1 本にする、接続状態を保つ | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/ios-reading-experience-rewrite` b1d5b0fb | `Library/LibraryStore.swift`、`Visibility/`、`OnlineStatus.swift`、BookqCore `BrowseIndex` |
+
 ## ビルド
 
 ```
