@@ -26,7 +26,8 @@ variant と違えば install・launch をせずに止める — override の取�
 
 ## ドメイン規則パッケージ (`ios/Packages/BookqCore`)
 
-シミュレータ不要の純粋な規則（`BrowseModel` / `BrowseGrid`（グリッドの寸法・
+シミュレータ不要の純粋な規則（`BrowseModel` / `BrowseIndex`（木の索引）/
+`BrowseGrid`（グリッドの寸法・
 表紙の先読み範囲・スナップショットの差分・スクロール位置の記憶）/ `ReaderWork` /
 `PairModels` / `CanonicalJSON` / `ImageURL` / `ServerPath` / `TreeNode` /
 `PairJoinCode` / `CredentialScope` / `CredentialOrigin` / `PerfMetrics`（性能の計測の区間・百分位））はローカル
@@ -64,7 +65,8 @@ viewer-rs はディレクトリ名をバイト列のまま読み（`tree.rs` の
   （`ServerPathKey` がバイト列でハッシュ・比較する）。辞書・集合と同じ書き方で
   使え、取り出すパスは元のバイト列のまま。使っている所: `ReadingProgressStore`
   の読書位置、`OfflineStore` の記録とダウンロード中などの状態、
-  `LibraryStore` の葉のメモ・親の索引・ダウンロードのまとめ、`ReaderSession` の
+  `BrowseIndex` のフォルダの索引、`LibraryStore` の葉のメモ・親の索引・
+  ダウンロードのまとめ、`ReaderSession` の
   寸法取得の記録、続きを読む棚、ブラウズのスクロール位置。`AspectRatioStore` は
   `ServerPathKey` をキーにする。
 - `String` が要る所（保存するキー、グリッド・一覧の ID、ズーム遷移の ID、
@@ -360,8 +362,24 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `lastVisible` として端末内の記録だけに残し（サーバーには送らない。同じ位置では
   大きくなる方向にだけ更新する）、最後のページが表示されたかで判定する。
   `lastVisible` の無い記録（サーバーの位置、旧版の記録）は保存ページで判定する。
-- `LibraryStore.leafPaths(under:)` はオンラインの木ごとにメモし、木が変わると捨てる
-  （タイルが描画のたびに呼ぶため）。
+- ブラウズの面（オンラインは木そのもの、オフラインは木 + ダウンロードの記録から
+  合成した節）は `LibraryStore` が 1 回作って持ち続ける。`BookqCore.BrowseIndex`
+  がフォルダを合成パス（`ServerPathMap`、バイト列で比べる）で引けるようにし、
+  `node(at:)`・階層の一覧・self タイル・フォルダ名検索はそこから答える。
+  `leafPaths(under:)` の答えもパスごとに一緒に持つ（タイル・棚・シリーズ見出し・
+  検索結果が描画のたびに呼ぶため）。以前はオフラインの間、呼ばれるたびに記録の数
+  だけ木を辿って面を作り直し、葉のメモもしていなかった。
+  - 捨てるのは、木が変わったとき、`offline` / `online` を差し替えたとき、オンラインと
+    オフライン（接続中を含む）が切り替わったとき。オフラインの間は
+    `OfflineStore.recordsRevision`（記録が変わるたびに増える）を見て、面に表れる
+    変化（使える記録の増減、フォルダ・ページ名・表紙の変化。バイト列で比べる）の
+    ときだけ作り直す。章を開くたびの `touchRead`（`lastReadAt` だけ）では作り直さない。
+  - 考え方は ai/ios-reading-ux-rewrite の `BrowseIndex` と
+    ai/ios-reading-experience-rewrite（b1d5b0fb）の `recordsRevision` から取り入れた。
+    相手の欠点（`touchRead` のたびの索引と全セルの作り直し）は持ち込んでいない。
+    古い答えを返さないことは `LibraryStoreTests` の `testOfflineSurface…` /
+    `testOnlineOfflineSwitchRebuildsSurface` / `testTreeChangeWhileOfflineRebuildsSurface`
+    で、索引が `BrowseModel` と同じ答えを返すことは `BrowseIndexTests` で確かめる。
 - グリッド（`Browse/BrowseGrid.swift`）は UICollectionView + diffable data source。
   セルの中身は従来の SwiftUI（`BrowseTileCell` / `SelfTileCell`）を
   `UIHostingConfiguration` で載せ、棚・シリーズヘッダ・見出しも先頭のセルに入る。
@@ -398,7 +416,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - 引き下ろして更新（各階層）: 木を差分ではなく丸ごと取り直し、可視性も取り直す
   （`LibraryStore.reload`）。3 秒ポーリングなどの読み込み中に引いたときは、それが
   終わるのを待ってからもう一度取り直す（その読み込みは変更より前に出ていた
-  かもしれない）。
+  かもしれない）。可視性も同じで、引く前に出ていた GET では済ませない
+  （`refresh(afterChange: true)`）。
 - 検索を閉じるとルートのスクロール位置に戻る。検索中はルートのグリッドが外れるので、
   外れるときに表示中の項目の ID と、その上端と画面上端の距離を記録し
   （`BrowseScrollAnchor`。位置番号は使わない）、作り直したグリッドで最初に残っている
@@ -420,6 +439,23 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ツリー自動更新: web の fill-poll 相当（3s 間隔・active 時のみ、`?since=<gen>` 差分）。
   手動「再読み込み」は /api/v1/index/refresh + 強制再取得。
 - 隠しルート: トップレベルでフィルタ + 「隠しルートを表示」トグル（web の 全表示 相当）。
+  - `VisibilityStore.refresh()` の GET は同時に 1 本。3 秒ポーリング・オンライン復帰・
+    判定待ちの画面遷移が同時に呼んでも、出ている GET を待って同じ結果を使う
+    （以前は呼ぶたびに GET を出し、後から返った古い応答も `allowDownrev` でそのまま
+    当てはめていた）。
+  - GET が出ている間に状態が変わったら（保存、全表示の切り替え、再試行、引き下ろし、
+    409、保存後の収束）、その GET が返ったあとに 1 回だけ取り直す（`afterChange`。
+    何回変わっても 1 回）。保存の前に出た GET が保存の後に返ったときは、その応答を
+    当てはめずに取り直す（非表示にしたフォルダが一瞬戻らない）。
+  - アカウントが変わったら進行中の GET を取り消し、新しいアカウントの refresh は
+    それを待たない。古い応答は当てはめない（以前からの `accountEpoch`）。
+  - 考え方は ai/ios-reading-ux-rewrite（9e322b88）の 99d8fc28・4b8a5209 から取り入れた。
+- 接続状態（`OnlineStatusStore`）: `MainTabView` が表示のたびに `start()` を呼ぶ。
+  すでにオンライン（再ログインで作り直したとき）なら何もしない — 以前は接続中に
+  戻して確認をやり直し、その間はオフラインの表示規則（ダウンロード済みだけ・
+  灰色のタイル）が当たっていた。そのときの取り直し（`onlineRecovered`）は `.task` の分岐が、
+  オフラインから上がるときは `onChange(of: online.state)` が行い、二重には走らない
+  （ai/ios-reading-ux-rewrite 1c92a733 から）。
 
 ## 画像パイプライン（`Images/`）
 
@@ -785,6 +821,12 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   がシミュレータ選択（iPhone 13 優先・最新 runtime へフォールバック）→
   DerivedData キャッシュ → `build-for-testing` → `BookqTests` →
   `BookqUITests` を一括実行し、xcresult + サーバーログを artifact 化する。
+  失敗したときに 1 回だけ再試行するのは infra の失敗（端末の複製・起動・転送）
+  のときだけ。xcresult の失敗の文言で判定する側はタイムアウトの文言を含めない
+  （製品のタイムアウトを再試行すると、遅い・壊れた画面が 2 回目に通って回帰を
+  隠すため）。コンソールの文言で判定する側の "timed out waiting" /
+  "encountered an error" は広く、テストの失敗が出す文言でも当たりうる
+  （スクリプトのコメント参照。判定は変えていない）。
   実行時間はジョブサマリに記録される（macOS 分は ubuntu の約10倍のため、
   required 化の判断材料とする）。
   **SDK ゲート**: アプリは iOS 27 SDK のシンボル
