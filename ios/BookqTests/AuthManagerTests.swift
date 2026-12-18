@@ -393,6 +393,25 @@ final class AuthManagerTests: XCTestCase {
         auth.logout()
     }
 
+    /// A login retires the API clients of the previous session before the
+    /// new token lands — the app's rebuild (`didLogin`) comes a moment
+    /// later, and a client of the old account must not read the new token
+    /// in between.
+    func testLoginRetiresPreviousSessionsClients() async throws {
+        let auth = manager()
+        let previous = auth.credentialScope.advance()
+        let access = jwt()
+        StubURLProtocol.handler = { _ in Self.tokenResponse(access: access, refresh: "r1") }
+        try await auth.finishLogin(
+            callback: URL(string: "bookq://auth?code=c1&state=s1")!,
+            baseURL: URL(string: "https://lib.example")!,
+            state: "s1", verifier: "v1", epoch: auth.credentialEpoch)
+        XCTAssertFalse(previous.isCurrent)
+        let readThroughPrevious = previous.withCurrent { auth.tokenBox.token }
+        XCTAssertTrue(readThroughPrevious == nil, "a retired lease reads nothing")
+        auth.logout()
+    }
+
     // MARK: - Restore (Keychain item bound to its server)
 
     private func store(_ pair: [String: String]) throws {

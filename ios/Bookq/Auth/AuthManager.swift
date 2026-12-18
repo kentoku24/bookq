@@ -44,6 +44,12 @@ final class AuthManager: ObservableObject {
 
     /// Nonisolated token storage for the API layer (see TokenBox).
     nonisolated let tokenBox = TokenBox()
+    /// Generations of the API clients reading `tokenBox`. AppModel
+    /// advances it on every client rebuild; a login advances it before
+    /// installing the new pair, so a client of the previous session can
+    /// never read the new token — not even in the moment between the login
+    /// and the rebuild that follows it.
+    nonisolated let credentialScope = CredentialScope()
     @Published private(set) var user: AuthUser?
 
     /// Injected for tests — defaults to a cookie-free ephemeral session
@@ -164,6 +170,8 @@ final class AuthManager: ObservableObject {
         // A refresh exchange from the previous session may still be in
         // flight — bump the epoch so its result is discarded on resume.
         credentialEpoch += 1
+        // Retire the previous session's clients before the token lands.
+        credentialScope.advance()
         self.tokenBox.token = pair.accessToken
         self.refreshToken = pair.refreshToken
         self.credentialOrigin = pair.origin
@@ -253,6 +261,7 @@ final class AuthManager: ObservableObject {
     /// that did not come from the server's token endpoint.
     func testSeed(_ pair: TokenPair, origin: URL? = nil) {
         credentialEpoch += 1
+        credentialScope.advance()
         tokenBox.token = pair.accessToken
         refreshToken = pair.refreshToken
         credentialOrigin = (origin ?? baseURLProvider?())

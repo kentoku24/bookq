@@ -1,3 +1,4 @@
+import BookqCore
 import XCTest
 @testable import Bookq
 
@@ -85,6 +86,142 @@ final class BookqAPITests: XCTestCase {
             _ = try await api.tree()
             XCTFail("expected unauthorized")
         } catch APIError.unauthorized { }
+    }
+
+    // MARK: - Credential scope (server switch / re-login)
+
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var n = 0
+        var value: Int { lock.lock(); defer { lock.unlock() }; return n }
+        func inc() { lock.lock(); n += 1; lock.unlock() }
+    }
+
+    private func scopedAPI(_ lease: CredentialScope.Lease,
+                           token: @escaping @Sendable () -> String? = { "old" },
+                           refresher: (@Sendable () async -> String?)? = nil) -> BookqAPI {
+        BookqAPI(baseURL: URL(string: "http://unit.test")!,
+                 session: StubURLProtocol.session(),
+                 tokenProvider: token, tokenRefresher: refresher, lease: lease)
+    }
+
+    private func expectStale(_ api: BookqAPI,
+                             file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            _ = try await api.tree()
+            XCTFail("expected staleCredentialScope", file: file, line: line)
+        } catch APIError.staleCredentialScope {
+        } catch {
+            XCTFail("expected staleCredentialScope, got \(error)", file: file, line: line)
+        }
+    }
+
+    /// A current client attaches the box's token at send time.
+    func testCurrentScopeAttachesToken() async throws {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json(self.treeEnv) }
+        let api = scopedAPI(CredentialScope().advance())
+        XCTAssertTrue(api.isCurrent)
+        _ = try await api.tree()
+        XCTAssertEqual(StubURLProtocol.last(path: "api/v1/tree")?.request
+            .value(forHTTPHeaderField: "Authorization"), "Bearer old")
+    }
+
+    /// Retired before the call went out (server switch / re-login): the
+    /// shared box already holds the replacement's token, so nothing may be
+    /// sent at all.
+    func testStaleScopeSendsNothing() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json(self.treeEnv) }
+        let scope = CredentialScope()
+        let api = scopedAPI(scope.advance(), token: { "replacement" })
+        scope.advance()
+        XCTAssertFalse(api.isCurrent)
+        await expectStale(api)
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+    }
+
+    /// Retired while the first leg was out and it came back 401: no
+    /// refresh (it would rotate the replacement session's token) and no
+    /// retry.
+    func testScopeRetiredDuringRequestSkipsRefresh() async {
+        let scope = CredentialScope()
+        StubURLProtocol.asyncHandler = { _ in
+            scope.advance()
+            return StubURLProtocol.json([:], status: 401)
+        }
+        let refreshCalls = Counter()
+        let api = scopedAPI(scope.advance(), refresher: {
+            refreshCalls.inc()
+            return "replacement"
+        })
+        await expectStale(api)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 1)
+        XCTAssertEqual(refreshCalls.value, 0)
+    }
+
+    /// Retired while the refresh exchange was out: the token it returns is
+    /// the replacement session's and must not reach this server. A nil
+    /// refresh in that state reads as stale too, not as this session's
+    /// 401 (which would send the new session to the login screen).
+    func testScopeRetiredDuringRefreshSkipsRetry() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 401) }
+        for fresh in ["replacement", nil] as [String?] {
+            StubURLProtocol.requests = []
+            let scope = CredentialScope()
+            let api = scopedAPI(scope.advance(), refresher: {
+                scope.advance()
+                return fresh
+            })
+            await expectStale(api)
+            XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 1)
+            XCTAssertFalse(StubURLProtocol.requests.contains {
+                $0.request.value(forHTTPHeaderField: "Authorization") == "Bearer replacement"
+            })
+        }
+    }
+
+    /// The scope stays current through the refresh → normal 401 recovery.
+    func testCurrentScopeRefreshesAndRetries() async throws {
+        var auths: [String?] = []
+        StubURLProtocol.handler = { req in
+            auths.append(req.value(forHTTPHeaderField: "Authorization"))
+            return auths.count == 1
+                ? StubURLProtocol.json([:], status: 401)
+                : StubURLProtocol.json(self.treeEnv)
+        }
+        let api = scopedAPI(CredentialScope().advance(), refresher: { "rotated" })
+        _ = try await api.tree()
+        XCTAssertEqual(auths, ["Bearer old", "Bearer rotated"])
+    }
+
+    /// The image pipeline fetches through the newest client, so a URL built
+    /// for the previous server can reach it: refused without a request,
+    /// never sent with this server's token. Scheme and port count.
+    func testImageDataRefusesForeignOrigin() async {
+        let api = scopedAPI(CredentialScope().advance())
+        for raw in ["http://old.test/view/a.jpg", "https://unit.test/view/a.jpg",
+                    "http://unit.test:8080/view/a.jpg"] {
+            do {
+                _ = try await api.imageData(url: URL(string: raw)!)
+                XCTFail("expected foreignOrigin for \(raw)")
+            } catch APIError.foreignOrigin {
+            } catch {
+                XCTFail("expected foreignOrigin for \(raw), got \(error)")
+            }
+        }
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+    }
+
+    /// Same-origin image URLs keep working and carry the Bearer.
+    func testImageDataSameOriginCarriesToken() async throws {
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.Response(status: 200, body: Data([1, 2, 3]))
+        }
+        let api = scopedAPI(CredentialScope().advance())
+        let data = try await api.imageData(
+            url: api.pageURL(folder: "作品", name: "p 1.jpg", original: false))
+        XCTAssertEqual(data, Data([1, 2, 3]))
+        XCTAssertEqual(StubURLProtocol.requests.first?.request
+            .value(forHTTPHeaderField: "Authorization"), "Bearer old")
     }
 
     /// `+` and other reserved chars in folder paths must be percent-encoded

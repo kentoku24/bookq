@@ -817,7 +817,8 @@ actor ImagePipeline {
             switch api {
             case .status(let status): return .unavailable(status: status)
             case .unauthorized(let status): return .unavailable(status: status)
-            case .decode, .protocolError: return .unavailable(status: nil)
+            case .decode, .protocolError, .staleCredentialScope, .foreignOrigin:
+                return .unavailable(status: nil)
             }
         }
         if let url = error as? URLError, url.code == .cancelled { return .cancelled }
