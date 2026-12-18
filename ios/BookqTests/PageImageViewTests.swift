@@ -131,6 +131,28 @@ final class PageImageViewTests: XCTestCase {
         XCTAssertTrue(view.isShowingFailure)
     }
 
+    /// A page whose bytes from the server do not decode: loading it again
+    /// (the reader's prefetch on the next landing) fails on the cached
+    /// copy without downloading it again, but 再読み込み asks the server
+    /// once more.
+    func testRetryAsksTheServerAgainForBytesThatDidNotDecode() async throws {
+        let server = Server()
+        let pipeline = pipeline(server: server, thumb: Self.makePNG(width: 4, height: 4),
+                                page: try ImagePipelineTests.headerOnlyJPEG())
+        let request = ImageRequest(url: pageURL, target: oneX)
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(request, pipeline: pipeline, priority: .high)
+        await waitUntil { view.failed }
+        XCTAssertTrue(view.isShowingFailure)
+        await pipeline.drainBackgroundWorkForTesting()
+        _ = try? await pipeline.image(request, priority: .low)
+        XCTAssertEqual(server.pages.withLock { $0 }, 1, "a second load downloaded the page again")
+
+        view.retry()
+        await waitUntil { view.failed }
+        XCTAssertEqual(server.pages.withLock { $0 }, 2, "再読み込み did not ask the server again")
+    }
+
     // MARK: - Placeholder thumbnails
 
     /// The page list's thumbnail of `pageURL` (`/thumb/…?w=400`).
