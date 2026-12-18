@@ -1,20 +1,23 @@
+import BookqCore
 import Foundation
 import os
 
 /// Thread-safe snapshot of what resolving a downloaded page needs: the
-/// recorded leaf folders and the current scope's root. `OfflineStore`
-/// (main actor) republishes it whenever its records or scope change; the
-/// image pipeline reads it from its own executor, so a cover or page load
-/// never waits on the main actor or touches the file system there.
+/// recorded leaf folders (each with the names it saved under their
+/// fixed-length file name, `LeafRecord.hashedNames`) and the current
+/// scope's root. `OfflineStore` (main actor) republishes it whenever its
+/// records or scope change; the image pipeline reads it from its own
+/// executor, so a cover or page load never waits on the main actor or
+/// touches the file system there.
 final class OfflineFileIndex: Sendable {
     private struct State: Sendable {
         var scopedRoot: URL?
-        var leaves: [String]
+        var leaves: ServerPathMap<ServerPathSet>
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State(scopedRoot: nil, leaves: []))
+    private let state = OSAllocatedUnfairLock(initialState: State(scopedRoot: nil, leaves: [:]))
 
-    func update(root: URL, leaves: [String]) {
+    func update(root: URL, leaves: ServerPathMap<ServerPathSet>) {
         state.withLock { $0 = State(scopedRoot: root, leaves: leaves) }
     }
 

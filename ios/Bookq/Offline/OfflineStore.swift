@@ -6,7 +6,10 @@ import UIKit
 /// Per-work offline download store — `offline-core.js` + `storeAdapter.js`
 /// equivalent. One record per leaf folder; page files live under
 /// `Documents/BookqOffline/<scope>/<leafDirectory(folder)>/<pageFile(name)>`
-/// (`OfflineStorageName`).
+/// (`OfflineStorageName`). Two spellings of one page name in a leaf (NFC
+/// and NFD, one file on APFS) are each saved under a fixed-length name,
+/// and the leaf's record lists them (`LeafRecord.hashedNames`): every
+/// lookup of a page goes through the record.
 ///
 /// Records, and every per-path state below, are keyed by the leaf path's
 /// bytes (`ServerPathMap` / `ServerPathSet`): NFC and NFD spellings of a
@@ -32,6 +35,16 @@ final class OfflineStore: ObservableObject {
         var names: [String]            // full listing captured at download
         var addedAt: Int64             // ms
         var lastReadAt: Int64          // ms
+        /// The names saved under their fixed-length file name because the
+        /// listing also holds another spelling of them (NFC "ガ.jpg" and
+        /// NFD "ガ.jpg", which APFS would keep as one file):
+        /// `OfflineStorageName.normalizationTwins`. Compared by bytes.
+        /// Absent — every record written before it existed, and nearly
+        /// every leaf — means each page is stored as listed, where it
+        /// always was.
+        var hashedNames: [String]? = nil
+
+        var hashedNameSet: ServerPathSet { ServerPathSet(hashedNames ?? []) }
     }
 
     /// `OfflineBtnState` equivalent.
@@ -113,7 +126,15 @@ final class OfflineStore: ObservableObject {
     }
 
     private func refreshFileIndex() {
-        fileIndex.update(root: scopedRoot, leaves: Array(records.keys))
+        fileIndex.update(root: scopedRoot, leaves: recordedLeaves)
+    }
+
+    /// Every recorded leaf with the names it saved under their fixed-length
+    /// file name — what turning a remote URL into a file needs.
+    private var recordedLeaves: ServerPathMap<ServerPathSet> {
+        var out: ServerPathMap<ServerPathSet> = [:]
+        for (leaf, rec) in records { out[leaf] = rec.hashedNameSet }
+        return out
     }
 
     /// Pre-scoping releases kept `works.json` + leaf dirs directly under
@@ -183,16 +204,19 @@ final class OfflineStore: ObservableObject {
                                           isDirectory: true)
     }
 
+    /// Where `folder`'s record keeps page `name` (`LeafRecord.hashedNames`).
     func fileURL(folder: String, name: String) -> URL {
-        Self.fileURL(folder: folder, name: name, in: scopedRoot)
+        let hashed = records[folder]?.hashedNameSet.contains(name) ?? false
+        return Self.fileURL(folder: folder, name: name, hashed: hashed, in: scopedRoot)
     }
 
     /// The page as listed below its leaf directory ("sub/p.jpg" is a
     /// subdirectory), or one fixed-length file when a component cannot be
-    /// a file name (`OfflineStorageName.pageFile`).
-    nonisolated static func fileURL(folder: String, name: String, in scopedRoot: URL) -> URL {
+    /// a file name or the leaf saved it `hashed` (`OfflineStorageName.pageFile`).
+    nonisolated static func fileURL(folder: String, name: String, hashed: Bool = false,
+                                    in scopedRoot: URL) -> URL {
         dirURL(for: folder, in: scopedRoot)
-            .appendingPathComponent(OfflineStorageName.pageFile(name))
+            .appendingPathComponent(OfflineStorageName.pageFile(name, hashed: hashed))
     }
 
     /// On-disk copy for a downloaded page, if present.
@@ -212,15 +236,16 @@ final class OfflineStore: ObservableObject {
     /// literal "%": "100%25.png" resolved to "100%.png" (wrong file) and
     /// "a%e.png" failed to decode at all (offline miss).
     func localFileURL(remoteURL url: URL) -> URL? {
-        guard let f = Self.candidateFile(remoteURL: url, leaves: records.keys,
+        guard let f = Self.candidateFile(remoteURL: url, leaves: recordedLeaves,
                                          scopedRoot: scopedRoot) else { return nil }
         return fm.fileExists(atPath: f.path) ? f : nil
     }
 
     /// Where a downloaded copy of `url` would live — pure path arithmetic,
-    /// no file system access, so it runs on any thread.
+    /// no file system access, so it runs on any thread. `leaves`: each
+    /// recorded leaf with its `hashedNames`.
     nonisolated static func candidateFile(remoteURL url: URL,
-                                          leaves: some Sequence<String>,
+                                          leaves: ServerPathMap<ServerPathSet>,
                                           scopedRoot: URL) -> URL? {
         guard let encoded = URLComponents(url: url.absoluteURL,
                                           resolvingAgainstBaseURL: false)?
@@ -230,18 +255,21 @@ final class OfflineStore: ObservableObject {
             else { return nil }
             // Longest recorded leaf that prefixes the remote path — by
             // bytes, so an NFD leaf never claims its NFC sibling's pages.
-            var best: (leaf: String, name: String)?
-            for leaf in leaves {
+            var best: (leaf: String, name: String, hashed: ServerPathSet)?
+            for (leaf, hashed) in leaves {
                 guard let name = leaf.isEmpty ? rel : ServerPath.relative(rel, under: leaf)
                 else { continue }
                 if !name.isEmpty, (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
-                    best = (leaf, name)
+                    best = (leaf, name, hashed)
                 }
             }
-            // No recorded leaf — last-component split fallback.
-            let leaf = best?.leaf ?? (rel as NSString).deletingLastPathComponent
-            let name = best?.name ?? (rel as NSString).lastPathComponent
-            return fileURL(folder: leaf, name: name, in: scopedRoot)
+            guard let best else {
+                // No recorded leaf — last-component split fallback.
+                return fileURL(folder: (rel as NSString).deletingLastPathComponent,
+                               name: (rel as NSString).lastPathComponent, in: scopedRoot)
+            }
+            return fileURL(folder: best.leaf, name: best.name,
+                           hashed: best.hashed.contains(best.name), in: scopedRoot)
         }
         return nil
     }
@@ -489,6 +517,12 @@ final class OfflineStore: ObservableObject {
                 guard let names = leafFiles[leaf], !names.isEmpty else { continue }
                 try fm.createDirectory(at: Self.dirURL(for: leaf, in: job.scopedRoot),
                                        withIntermediateDirectories: true)
+                // Spellings APFS would store as one file (NFC/NFD twins)
+                // each get their own fixed-length file, and the record
+                // says which: one would otherwise find the other's file,
+                // count as saved and show the other page's image.
+                let hashedNames = OfflineStorageName.normalizationTwins(names)
+                let hashed = ServerPathSet(hashedNames)
                 var bytes: Int64 = 0
                 var cached = 0
                 do {
@@ -496,7 +530,8 @@ final class OfflineStore: ObservableObject {
                         try checkAbort(job)
                         // Resolved before the request: a page that answers
                         // after a scope switch still lands in its own scope.
-                        let dest = Self.fileURL(folder: leaf, name: name, in: job.scopedRoot)
+                        let dest = Self.fileURL(folder: leaf, name: name,
+                                                hashed: hashed.contains(name), in: job.scopedRoot)
                         if fm.fileExists(atPath: dest.path) {
                             bytes += (try? dest.resourceValues(forKeys: [.fileSizeKey])
                                         .fileSize).map(Int64.init) ?? 0
@@ -525,12 +560,14 @@ final class OfflineStore: ObservableObject {
                         }
                     }
                     putRecord(job, leaf: leaf, pageCount: names.count, cached: cached,
-                              bytes: bytes, thumb: names.first, names: names)
+                              bytes: bytes, thumb: names.first, names: names,
+                              hashedNames: hashedNames)
                 } catch {
                     if isAbort(error) {
                         if cached > 0 {
                             putRecord(job, leaf: leaf, pageCount: names.count, cached: cached,
-                                      bytes: bytes, thumb: names.first, names: names)
+                                      bytes: bytes, thumb: names.first, names: names,
+                                      hashedNames: hashedNames)
                         }
                         throw CancellationError()
                     }
@@ -554,12 +591,14 @@ final class OfflineStore: ObservableObject {
     /// scope's directory already). Never the records of a scope the job
     /// did not start in.
     private func putRecord(_ job: Job, leaf: String, pageCount: Int, cached: Int,
-                           bytes: Int64, thumb: String?, names: [String]) {
+                           bytes: Int64, thumb: String?, names: [String],
+                           hashedNames: [String]) {
         let now = nowMs()
         func record(replacing old: LeafRecord?) -> LeafRecord {
             LeafRecord(folder: leaf, pageCount: pageCount, cachedCount: cached,
                        bytes: bytes, thumb: thumb, names: names,
-                       addedAt: old?.addedAt ?? now, lastReadAt: now)
+                       addedAt: old?.addedAt ?? now, lastReadAt: now,
+                       hashedNames: hashedNames.isEmpty ? nil : hashedNames)
         }
         if job.scope == lastScope {
             records[leaf] = record(replacing: records[leaf])
@@ -596,8 +635,10 @@ final class OfflineStore: ObservableObject {
     /// Cached image names for offline reading — listing ∩ existing files.
     func downloadedNames(leaf: String) -> [String]? {
         guard let rec = records[leaf] else { return nil }
+        let hashed = rec.hashedNameSet
         let present = rec.names.filter {
-            fm.fileExists(atPath: fileURL(folder: leaf, name: $0).path)
+            fm.fileExists(atPath: Self.fileURL(folder: leaf, name: $0,
+                                               hashed: hashed.contains($0), in: scopedRoot).path)
         }
         return present.isEmpty ? nil : present
     }

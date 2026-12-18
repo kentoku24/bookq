@@ -261,6 +261,84 @@ final class ServerPathIdentityTests: XCTestCase {
         XCTAssertEqual(store.buttonState("S", leaves: leaves), .complete)
     }
 
+    // MARK: - Page names in one leaf
+
+    /// `/api/v1/images` lists `pages` for leaf "W"; each page answers with
+    /// one byte, its index in `pages` plus one, picked by the requested
+    /// bytes. Built outside the main actor: the stub calls it on a URL
+    /// loading thread.
+    nonisolated private static func pagesHandler(_ pages: [String])
+        -> (URLRequest) -> StubURLProtocol.Response {
+        let encoded = pages.map { "/W/" + ImageURL.encodePath($0) }
+        return { req in
+            guard let url = req.url else { return .init(status: 400, body: Data()) }
+            if url.path == "/api/v1/images" {
+                return StubURLProtocol.json(["folder": "W", "images": pages])
+            }
+            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .percentEncodedPath ?? ""
+            guard let i = encoded.firstIndex(where: { path.hasSuffix($0) }) else {
+                return .init(status: 404, body: Data())
+            }
+            return .init(status: 200, body: Data([UInt8(i + 1)]))
+        }
+    }
+
+    /// APFS does not tell NFC and NFD file names apart: saved as listed,
+    /// the second spelling of "ガ.jpg" found the first one's file, was
+    /// counted as saved without a request, and showed the first page's
+    /// image — online too, since a downloaded file is read first.
+    func testDownloadKeepsCanonicallyEquivalentPageNamesApart() async throws {
+        let pages = [nfc + ".jpg", nfd + ".jpg", "x.jpg"]
+        StubURLProtocol.handler = Self.pagesHandler(pages)
+        let api = StubURLProtocol.api()
+        let store = offlineStore(api: api)
+        store.download(path: "W", leaves: ["W"])
+        for _ in 0..<300 where store.records["W"] == nil || store.downloading.contains("W") {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(StubURLProtocol.requests.count, 4, "one listing and three pages")
+        XCTAssertEqual(store.records["W"]?.cachedCount, 3)
+        let files = try FileManager.default.contentsOfDirectory(atPath: store.dirURL(for: "W").path)
+        XCTAssertEqual(files.count, 3, "one file per page: \(files)")
+        for (i, name) in pages.enumerated() {
+            XCTAssertEqual(try Data(contentsOf: store.fileURL(folder: "W", name: name)),
+                           Data([UInt8(i + 1)]), name)
+            // The image pipeline's lookup (off the main actor) and the store's.
+            let url = api.pageURL(folder: "W", name: name, original: false)
+            XCTAssertEqual(store.fileIndex.candidateFile(for: url),
+                           store.fileURL(folder: "W", name: name), name)
+            XCTAssertEqual(store.localFileURL(remoteURL: url),
+                           store.fileURL(folder: "W", name: name), name)
+        }
+        XCTAssertEqual(store.downloadedNames(leaf: "W")?.map { Array($0.utf8) },
+                       pages.map { Array($0.utf8) })
+        XCTAssertEqual(store.fileURL(folder: "W", name: "x.jpg"),
+                       store.dirURL(for: "W").appendingPathComponent("x.jpg"),
+                       "a name without a twin is saved as listed")
+
+        // works-v2.json keeps which file each spelling went to.
+        let reloaded = offlineStore()
+        XCTAssertEqual(try Data(contentsOf: reloaded.fileURL(folder: "W", name: pages[1])),
+                       Data([2]))
+        XCTAssertEqual(try Data(contentsOf: reloaded.fileURL(folder: "W", name: pages[0])),
+                       Data([1]))
+    }
+
+    /// A record from before the twins were told apart (an older build's
+    /// v1, or v2 without `hashedNames`) reads every page where it was
+    /// saved: as listed.
+    func testRecordWithoutHashedNamesReadsPagesAsListed() throws {
+        let store = offlineStore()
+        let pages = [nfc + ".jpg", nfd + ".jpg"]
+        try putWithFiles(store, "W", pages: pages)
+        for name in pages {
+            XCTAssertEqual(store.fileURL(folder: "W", name: name),
+                           store.dirURL(for: "W").appendingPathComponent(name))
+        }
+        XCTAssertEqual(store.downloadedNames(leaf: "W")?.count, 2)
+    }
+
     // MARK: - Library and browse
 
     func testLibraryKeepsBothFoldersAndTheirLeaves() async throws {
