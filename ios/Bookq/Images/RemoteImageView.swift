@@ -16,15 +16,21 @@ struct RemoteImageView: View {
     /// page would stay a screen-size bitmap stretched under the zoom. The
     /// paired reader passes `DecodeMath.zoomResolutionFactor` here.
     var resolutionScale: CGFloat
+    /// Layout size (points) to decode for, given by a caller that already
+    /// knows it — the browse covers pass `BrowseCover.coverSize`, so the
+    /// request is the one the grid's cover prefetch built, key for key.
+    /// nil = the measured size.
+    var decodeSize: CGSize?
     var onImageLoaded: ((UIImage) -> Void)?
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
-         resolutionScale: CGFloat = 1,
+         resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
          onImageLoaded: ((UIImage) -> Void)? = nil) {
         self.url = url
         self.contentMode = contentMode
         self.retryable = retryable
         self.resolutionScale = resolutionScale
+        self.decodeSize = decodeSize
         self.onImageLoaded = onImageLoaded
     }
 
@@ -126,10 +132,10 @@ struct RemoteImageView: View {
 
     // MARK: - Request sizing
 
-    /// Decode box in pixels for the measured size; nil until laid out.
+    /// Decode box in pixels for the given or measured size; nil until laid out.
     private func imageRequest(for url: URL) -> ImageRequest? {
         Self.imageRequest(
-            for: url, layoutSize: size, displayScale: displayScale,
+            for: url, layoutSize: decodeSize ?? size, displayScale: displayScale,
             contentMode: contentMode, resolutionScale: resolutionScale,
             aspectRatio: contentMode == .fill
                 ? ImagePipeline.shared.aspectRatio(for: url) : nil)

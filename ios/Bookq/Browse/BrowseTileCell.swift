@@ -33,16 +33,15 @@ struct BrowseTileCell: View {
         // dimmed + badged (the tap is rejected in `openWork`).
         let unavailable = library.tileUnavailable(
             path: path, episodeLike: BrowseModel.hasOnlyImages(node))
-        let thumbPoints = rowMode
-            ? FolderTileView.rowThumbHeight(layout) * Theme.coverAspect : width
         ZStack(alignment: rowMode ? .trailing : .topTrailing) {
             Button(action: onTap) {
                 FolderTileView(
                     path: path, node: node, layout: layout,
                     progress: fraction, meta: meta, vis: pres,
                     unavailable: unavailable,
-                    thumbWidth: ThumbWidth.bucket(points: thumbPoints,
-                                                  scale: displayScale))
+                    thumbWidth: BrowseCover.thumbWidth(layout: layout, cellWidth: width,
+                                                       scale: displayScale),
+                    coverSize: BrowseCover.coverSize(layout: layout, cellWidth: width))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -171,16 +170,15 @@ struct SelfTileCell: View {
         // spec §6: a self tile is always episode-like — grey unless its
         // own record is downloaded.
         let unavailable = library.tileUnavailable(path: path, episodeLike: true)
-        let thumbPoints = rowMode
-            ? FolderTileView.rowThumbHeight(layout) * Theme.coverAspect : width
         ZStack(alignment: rowMode ? .trailing : .topTrailing) {
             Button {
                 model.openWork(path, sourceID: "self:\(path)")
             } label: {
                 SelfTileView(node: node, path: path, layout: layout,
                              unavailable: unavailable,
-                             thumbWidth: ThumbWidth.bucket(points: thumbPoints,
-                                                           scale: displayScale))
+                             thumbWidth: BrowseCover.thumbWidth(layout: layout, cellWidth: width,
+                                                                scale: displayScale),
+                             coverSize: BrowseCover.coverSize(layout: layout, cellWidth: width))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -210,6 +208,8 @@ struct SelfTileView: View {
     /// FolderTileView.
     var unavailable: Bool = false
     var thumbWidth: Int = 400
+    /// Cover box (points) — see `FolderTileView.coverSize`.
+    var coverSize: CGSize? = nil
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
@@ -270,18 +270,12 @@ struct SelfTileView: View {
             .accessibilityHidden(true)
     }
 
-    private var cover: some View {
-        RemoteImageView(url: coverURL, contentMode: .fill)
-    }
-
     /// The root loose-image tile has no folder thumb — its first image
-    /// child stands in, so the cover is never blank.
-    private var coverURL: URL? {
-        guard let api = model.api else { return nil }
-        let thumb = node.thumb.flatMap { $0.isEmpty ? nil : $0 }
-            ?? node.children?.first(where: \.isImage)?.name
-        guard let thumb else { return nil }
-        return api.thumbURL(folder: path, name: thumb, w: thumbWidth)
+    /// child stands in (`BrowseCover.selfURL`), so the cover is never blank.
+    private var cover: some View {
+        RemoteImageView(url: BrowseCover.selfURL(path: path, node: node, api: model.api,
+                                                 thumbWidth: thumbWidth),
+                        contentMode: .fill, decodeSize: coverSize)
     }
 }
 
