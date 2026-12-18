@@ -720,6 +720,91 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(calls.value, 1)
     }
 
+    /// A JPEG cut off before its first scan (SOS) and closed with EOI — a
+    /// body that ends inside its header. ImageIO knows the type, so it
+    /// passes `looksLikeImage` and is cached like any fetch, but there is
+    /// no picture in it to decode.
+    static func headerOnlyJPEG() throws -> Data {
+        let bytes = [UInt8](try makeJPEG(width: 16, height: 16, orientation: 1))
+        let sos = try XCTUnwrap(bytes.indices.dropLast().first {
+            bytes[$0] == 0xFF && bytes[$0 + 1] == 0xDA
+        }, "no SOS marker")
+        return Data(bytes[..<sos] + [0xFF, 0xD9])
+    }
+
+    /// The server's own bytes look like an image but do not decode. They
+    /// are cached like any fetch; a later load (the reader prefetches the
+    /// page on every landing near it) that finds those very bytes on disk
+    /// fails there instead of deleting them and downloading them again.
+    func testUndecodableServerBytesAreNotFetchedAgainOnEveryLoad() async throws {
+        let broken = try Self.headerOnlyJPEG()
+        XCTAssertTrue(ImageDecoder.looksLikeImage(broken), "the fixture must pass the header sniff")
+        XCTAssertThrowsError(try ImageDecoder.decode(broken, target: .original) { _ in },
+                             "the fixture must not decode")
+        let url = try Self.pageURL("a/broken.jpg")
+        let plain = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            if etag == nil { plain.increment() }
+            return .data(broken, etag: "\"b1\"")
+        }))
+        let request = ImageRequest(url: url, target: .fit(width: 64, height: 64))
+        for attempt in 1...3 {
+            do {
+                _ = try await pipeline.image(request, priority: .low)
+                XCTFail("attempt \(attempt) decoded")
+            } catch {
+                XCTAssertEqual(error as? ImagePipelineError, .decodeFailed, "attempt \(attempt)")
+            }
+            await pipeline.drainBackgroundWorkForTesting()
+        }
+        XCTAssertEqual(plain.value, 1, "the server's undecodable bytes were downloaded again")
+        XCTAssertEqual(disk.read(url)?.data, broken, "the cached copy of the server's bytes went")
+
+        // 再読み込み: the user asks for the page again, so the server is
+        // asked once more (it may have fixed the file) — once.
+        pipeline.forgetUndecodable(url)
+        do {
+            _ = try await pipeline.image(request)
+            XCTFail("the retry decoded")
+        } catch {
+            XCTAssertEqual(error as? ImagePipelineError, .decodeFailed)
+        }
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(plain.value, 2, "再読み込み did not ask the server again")
+        _ = try? await pipeline.image(request, priority: .low)
+        XCTAssertEqual(plain.value, 2, "the bytes the retry got were downloaded again")
+    }
+
+    /// The mark is for the server's bytes under their ETag. A cached copy
+    /// under another ETag (the server replaced the file since) that does
+    /// not decode is still deleted and fetched again.
+    func testUndecodableServerBytesAreMarkedPerETag() async throws {
+        let broken = try Self.headerOnlyJPEG()
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try Self.pageURL("a/fixed.jpg")
+        let plain = Counter()
+        let served = Box<(Data, String)>((broken, "\"b1\""))
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            if etag == nil { plain.increment() }
+            let (data, tag) = served.value
+            return .data(data, etag: tag)
+        }))
+        let request = ImageRequest(url: url, target: .original)
+        _ = try? await pipeline.image(request)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(plain.value, 1)
+
+        // The server's file was replaced, and the copy of the new version
+        // that reached the disk is broken (a bad write).
+        served.value = (png, "\"b2\"")
+        seedDisk(Self.garbage, etag: "\"b2\"", age: 0, url: url)
+        let image = try await pipeline.image(request)
+        XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+        XCTAssertEqual(plain.value, 2, "a broken copy of another version was not fetched again")
+    }
+
     /// The entry is deleted only while it still holds the bytes that
     /// failed: bytes a revalidation wrote in the meantime stay.
     func testRemoveIfUnchangedKeepsReplacedBytes() throws {
@@ -999,6 +1084,47 @@ final class ImagePipelineTests: XCTestCase {
         _ = try await pipeline.image(ImageRequest(url: second, target: .original))
         await pipeline.drainBackgroundWorkForTesting()
         XCTAssertEqual(conditional.value, 2, "revalidation stayed paused after the server answered")
+    }
+
+    /// Stale covers read from disk all at once (a launch, a grid filling
+    /// up) queue more revalidations than there are slots. When one that
+    /// was already out finds the server unreachable, the ones still
+    /// waiting for a slot are not sent, and the failures of the ones that
+    /// were out together count once — they are the same outage.
+    func testQueuedRevalidationsAreNotSentOnceTheServerIsUnreachable() async throws {
+        let png = Self.makePNG(width: 4, height: 6)
+        let slots = ImagePipeline.revalidationConcurrency
+        let urls = try (0..<(slots + 2)).map { try Self.pageURL("queued/\($0).png") }
+        for (i, url) in urls.enumerated() {
+            seedDisk(png, etag: "\"e\(i)\"", age: 2 * Self.day, url: url)
+        }
+        let conditional = Counter()
+        let latch = Latch()
+        defer { latch.open() }
+        // An hour-long pause, so a slow host cannot outlast it mid-test.
+        let pipeline = makePipeline(
+            revalidationBackoff: RevalidationBackoff(base: 3600, cap: 4 * 3600))
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            guard etag != nil else { return .data(png, etag: "\"new\"") }
+            conditional.increment()
+            await latch.wait()
+            throw URLError(.notConnectedToInternet)
+        }))
+        for url in urls {
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+        }
+        let queued = await pipeline.pendingRevalidationCount
+        XCTAssertEqual(queued, urls.count, "every stale cover should have queued a revalidation")
+        let out = await waitUntil { conditional.value == slots }
+        XCTAssertTrue(out, "the first revalidations never went out")
+
+        latch.open()
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(conditional.value, slots,
+                       "a revalidation that waited for its slot was sent after the server was unreachable")
+        let backoff = await pipeline.revalidationBackoffForTesting
+        XCTAssertEqual(backoff.failures, 1, "failures that were out together lengthened the pause twice")
+        XCTAssertFalse(backoff.allows(at: Date()))
     }
 
     /// A 404 to the conditional request is the server's answer about that

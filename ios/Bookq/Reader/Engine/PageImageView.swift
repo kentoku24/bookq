@@ -173,7 +173,10 @@ final class PageImageView: UIView {
         clearImage()
     }
 
+    /// 再読み込み: the user asks for the page again, so bytes the server
+    /// sent before that did not decode are fetched once more.
     func retry() {
+        if let url = request?.url { pipeline.forgetUndecodable(url) }
         load()
     }
 

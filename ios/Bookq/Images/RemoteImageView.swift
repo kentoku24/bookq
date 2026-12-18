@@ -195,8 +195,10 @@ struct RemoteImageView: View {
     }
 
     /// Tap-to-retry for `retryable` pages — clears the failure badge and
-    /// refires `.task` so load() fetches again (failures are never cached).
+    /// refires `.task` so load() fetches again (failures are never cached;
+    /// server bytes that did not decode are asked for once more).
     private func retry() {
+        if let url { ImagePipeline.shared.forgetUndecodable(url) }
         failedURL = nil
         retryTick += 1
     }
