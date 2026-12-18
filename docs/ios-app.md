@@ -28,8 +28,8 @@ variant と違えば install・launch をせずに止める — override の取�
 
 シミュレータ不要の純粋な規則（`BrowseModel` / `BrowseGrid`（グリッドの寸法・
 表紙の先読み範囲・スナップショットの差分・スクロール位置の記憶）/ `ReaderWork` /
-`PairModels` / `CanonicalJSON` / `ImageURL` / `TreeNode` / `PairJoinCode` /
-`CredentialScope` / `CredentialOrigin`）はローカル
+`PairModels` / `CanonicalJSON` / `ImageURL` / `ServerPath` / `TreeNode` /
+`PairJoinCode` / `CredentialScope` / `CredentialOrigin`）はローカル
 SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode プロジェクト
 は `XCLocalSwiftPackageReference` で参照し、`Bookq` / `BookqTests` ターゲット
 がリンクする。UI に依存しないためシミュレータなしでテストできる：
@@ -41,6 +41,47 @@ swift test --package-path ios/Packages/BookqCore
 ドメインのテストは言語共通テストケース（`api/vectors/*.json`、#280）を
 `TestRepo` 経由の `#filePath` 相対パスで読む。Linux でも通ること
 （CryptoKit/`CGFloat` を使わず純粋 Swift のみ）が条件。
+
+### サーバーのパスはバイト列で比べる（`ServerPath`）
+
+viewer-rs はディレクトリ名をバイト列のまま読み（`tree.rs` の `file_name()`）、
+`/image/<path>` もデコードしたバイト列をライブラリのルートに `join` するだけで
+（`serve.rs`）、Unicode の正規化はしない。Linux のサーバーでは、Mac から
+コピーしたライブラリによくある NFC の「ガ」と NFD の「カ + U+3099」は別の
+フォルダとして並ぶ。一方 Swift の `String` は `==`・ハッシュ・`hasPrefix` を
+正準等価で比べるので、パスをキーにした辞書や集合はこの 2 つを 1 つに潰す
+（実験で確認: `[String: …]` で 1 件になり、`JSONDecoder` で `[String: …]` に
+読むと JSON のキーも 1 件になる。`url.path` も同じ。パーセントエンコードした URL・
+`absoluteString`・URL をキーにした辞書は区別する）。潰れると、片方の読書位置が
+もう片方を上書きし、オフラインの記録が混ざり、グリッドが重複 ID として片方を
+落とし、リーダーが別の章を開く。
+
+- 比べるときは `ServerPath.same` / `isDescendant` / `isSameOrDescendant` /
+  `relative`（UTF-8 のバイト列で比べる）、分けるときは `ServerPath.components` /
+  `parent` / `ancestors`（"/" のバイトで切る。`Character` 単位の `split` は "/" の
+  直後に結合文字があると切らない）を使う。
+- パスをキーにする入れ物は `ServerPathMap<Value>` / `ServerPathSet`
+  （`ServerPathKey` がバイト列でハッシュ・比較する）。辞書・集合と同じ書き方で
+  使え、取り出すパスは元のバイト列のまま。使っている所: `ReadingProgressStore`
+  の読書位置、`OfflineStore` の記録とダウンロード中などの状態、
+  `LibraryStore` の葉のメモ・親の索引・ダウンロードのまとめ、`ReaderSession` の
+  寸法取得の記録、続きを読む棚、ブラウズのスクロール位置。`AspectRatioStore` は
+  `ServerPathKey` をキーにする。
+- `String` が要る所（保存するキー、グリッド・一覧の ID、ズーム遷移の ID、
+  `ReaderPresentation` / `BrowseRoute` の同一性、`ProgressSync` の重複判定）は
+  `ServerPath.key(path)` を使う。印字可能な ASCII（`%` を除く）はそのまま、
+  それ以外のバイトは `%XX` にした ASCII 文字列で、ASCII だけのパスはパスそのもの
+  （`folder|Series/vol1` のような ID は変わらない）。`ServerPath.path(forKey:)` で
+  戻せ、この関数が書けない形（小文字の 16 進、不要なエスケープ、UTF-8 でない
+  バイト）は受け付けない。UTF-8 のバイト列を保つキーにする考え方は
+  ai/ios-reading-ux-rewrite（9e322b88）の `ServerPathEncoding`（base64）から
+  取り込み、ID と保存した JSON が読めるようにエスケープを必要な所だけにした。
+- サーバーへ送る URL（`ImageURL.encodePath`、クエリ値）はバイト列を保つ
+  （`addingPercentEncoding` は保存されたバイトをそのままエスケープする）。
+  セグメントは "/" のバイトで切る（JS の `split("/")` と同じ）。
+- 例外: 非表示ルート（`VisibilityStore`）は web の `visibility.js` と同じく
+  NFC + 小文字で照合する。非表示にしたルートの別の綴りも隠す方向（fail-closed）
+  なので、わざと潰したままにしている。
 
 ## 開発用サーバーへの接続
 
@@ -269,6 +310,14 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
   非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
   {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。401/403 は再送せず捨てる。
+- 端末内の記録は `bookq_progress_v2:<host>|<email>`（UserDefaults）。
+  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible}}}`
+  で、NFC と NFD の綴りのフォルダは別の記録になる。v2 が無いスコープは最初の読み込みで
+  v1（`bookq_progress_v1:<scope>`、生のパスをキーにした JSON）を読んで v2 に書く。
+  v1 は書き換えないので、古いビルドに戻しても v1 の時点の記録を読める。v1 の中で
+  すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。スコープ以前の
+  `bookq_progress_v1` は従来どおりアカウントの v1 キーへ移してから v2 にする。
+  UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
 - 外部ディスプレイへは着地・アスペクト比判明・再構成のたびに
   `ExternalDisplayStore.Presentation`（読む方向を含む）を公開する。
 
@@ -319,7 +368,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
     作り直していた（#390 の「タップが右隣に届く」対策。`.searchable` 配下の
     `LazyVGrid` でセルの当たり判定が描画位置とずれた）。いまはセルの枠を UIKit が
     決めるので当たり判定は枠そのもので、作り直しは要らない。項目 ID は
-    `folder|<path>` / `self|<path>`（検索結果は節 ID を前置）で固定。
+    `folder|<ServerPath.key(path)>` / `self|<…>`（検索結果は節 ID を前置）で固定。
+    ASCII のパスはそのまま、NFC と NFD の綴りは別の ID になる（生のパスの ID では
+    重複として片方が落ちていた）。
   - 更新は、ID の並びが変わったときだけ新しいスナップショットを当て（残るセルは
     移動するだけ）、同じ ID で表示内容（名前・表紙・子の数・メタデータ）が変わった
     項目だけ `reconfigureItems` で同じセルのまま設定し直す。`reloadItems` は使わない
@@ -379,7 +430,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ImageIO で表示サイズに縮小デコード（`CGImageSourceCreateThumbnailAtIndex`）。
   デコード前にヘッダから画素寸法を読み、`AspectRatioStore`
   （`Application Support/bookq-aspect-ratios.json`、キーは `url.path` なので
-  `/view` と `/image` を同一視）に記録する。
+  `/view` と `/image` を同一視。メモリ上は `ServerPathKey` でバイト列として比べ、
+  ファイルの形式は変えていない）に記録する。
 - メモリは `ImageMemoryCache`（上限 min(物理メモリ/8, 384MB)、メモリ警告で破棄）。
   表紙（`/thumb/`・`thumb-sprite`。ページ一覧のサムネイルも含む）に 1/4、ページ
   （`/view/`・`/image/`）に残りを割り当て、別々の `NSCache` に入れるので、大きな
@@ -425,8 +477,13 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   「続きをDL or 削除」シート / complete→確認armed(3s)→再タップで削除。
 - 列挙: leaf フォルダをツリーから展開（親が直接画像を持つ場合は自身も leaf）。
   各 leaf を `/api/v1/images?folder=` で listing → `/view/`（原本設定時 `/image/`）で
-  `Documents/BookqOffline/<enc(folder)>/<name>` へ逐次保存。
-  records は leaf 毎に works.json へ永続化 {pageCount,cachedCount,bytes,names,…}。
+  `Documents/BookqOffline/<scope>/<enc(folder)>/<name>` へ逐次保存
+  （`enc` は leaf のバイト列のパーセントエンコードなので、NFC と NFD の綴りは別の
+  ディレクトリ）。records は leaf 毎に `works-v2.json` へ永続化
+  `{"version":2,"records":{<ServerPath.key(leaf)>: {folder,pageCount,cachedCount,bytes,names,…}}}`。
+  v2 が無いスコープは最初の読み込みで v1 の `works.json`（生のパスがキー）を読んで
+  v2 に書き、v1 は書き換えない（古いビルドに戻すと v1 の時点の記録が見える。その後の
+  ダウンロードのファイルは古いビルドからは記録の無いディレクトリになるだけ）。
 - 読み出し: `ImagePipeline` が remote URL (`/view/`,`/image/`,`/thumb/`) を
   `OfflineFileIndex.candidateFile(for:)` で folder+name に戻してローカル優先。
   索引は `OfflineStore` が records とスコープの変化のたびに作り直すスナップショット
@@ -517,6 +574,12 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   寸法が取れなかったページは、直前の実測値（既定 0.7）で仮配置してデコード時に直す
 - 縦スクロール（webtoon）モード、バックグラウンドダウンロード、ペアリーダーの
   新エンジン統合は未対応
+- 1 つのフォルダの中に、正規化だけが違う 2 つのページ名（NFC と NFD）があると、
+  ダウンロードしたファイルは端末の APFS（正規化を区別しない）で同じ名前になり、
+  後のページが前のページを上書きする（フォルダの単位は別ディレクトリなので起きない）
+- NFC と NFD のフォルダを並べた UI テストの fixture は作れない。macOS の APFS が
+  2 つ目の作成を「File exists」で断るため（CI も macOS）。区別は単体テスト
+  （`ServerPathTests` / `ServerPathIdentityTests`）で確かめる
 
 ## テスト
 
