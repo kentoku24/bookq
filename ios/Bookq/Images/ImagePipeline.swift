@@ -93,6 +93,12 @@ enum ImagePipelineError: Error, Equatable {
 /// every decode of the old bytes is dropped (stale-while-revalidate: what
 /// is on screen stays, the next load shows the new image).
 ///
+/// Bytes read from a copy on this device that do not decode are not the
+/// end of the load: the next source is tried, at most once each and so at
+/// most one network fetch (`ByteSource`). A byte-cache entry that failed
+/// is deleted first (only while it still holds those very bytes); a
+/// downloaded page is left as the user's download.
+///
 /// The actor only does bookkeeping (job tables, waiter lists, slot
 /// queues). File reads/writes, hashing and decoding run in detached
 /// tasks, and the network fetch is an awaited nonisolated closure, so the
@@ -188,6 +194,9 @@ actor ImagePipeline {
         /// Kept alive by the current prefetch set even with no waiters.
         var prefetchHeld = false
         var task: Task<Void, Never>?
+        /// The data job this job is waiting on, so a raised priority
+        /// reaches the fetch it actually waits for.
+        var dataKey: DataKey?
 
         init(id: UInt64, request: ImageRequest, epoch: UInt64, priority: ImagePriority) {
             self.id = id
@@ -197,17 +206,43 @@ actor ImagePipeline {
         }
     }
 
-    /// A data job's result: the bytes, and the version of the URL's bytes
-    /// (`ImageMemoryCache.version(for:)`) taken before they were read — the
-    /// decodes made from them are stored under that version.
+    /// Where a URL's bytes are read from, in lookup order. A load starts at
+    /// `.offline`; bytes from `.offline` or `.disk` that do not decode send
+    /// the load on from the source after theirs. The order only grows, so a
+    /// load reads each source at most once.
+    enum ByteSource: Int, Comparable, Sendable {
+        /// A downloaded page (`Configuration.offlineFile`).
+        case offline
+        /// This scope's byte cache.
+        case disk
+        /// The server.
+        case network
+
+        static func < (lhs: ByteSource, rhs: ByteSource) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    /// A data job reads `url` starting at `from`. A load that has to skip
+    /// a source never joins a job that would read it again.
+    private struct DataKey: Hashable, Sendable {
+        let url: URL
+        let from: ByteSource
+    }
+
+    /// A data job's result: the bytes, where they came from, and the
+    /// version of the URL's bytes (`ImageMemoryCache.version(for:)`) taken
+    /// before they were read — the decodes made from them are stored under
+    /// that version.
     private struct LoadedBytes: Sendable {
         let data: Data
+        let source: ByteSource
         let version: UInt64
     }
 
     private final class DataJob {
         let id: UInt64
-        let url: URL
+        let key: DataKey
         let epoch: UInt64
         /// Queue order within a priority — inherited from the decode job
         /// that created it, so prefetch fetches run nearest-first.
@@ -217,9 +252,11 @@ actor ImagePipeline {
         var task: Task<Void, Never>?
         var graceTask: Task<Void, Never>?
 
-        init(id: UInt64, url: URL, epoch: UInt64, seq: UInt64, priority: ImagePriority) {
+        var url: URL { key.url }
+
+        init(id: UInt64, key: DataKey, epoch: UInt64, seq: UInt64, priority: ImagePriority) {
             self.id = id
-            self.url = url
+            self.key = key
             self.epoch = epoch
             self.seq = seq
             self.priority = priority
@@ -293,7 +330,10 @@ actor ImagePipeline {
 
     private var nextID: UInt64 = 0
     private var decodeJobs: [ImageRequest: DecodeJob] = [:]
-    private var dataJobs: [URL: DataJob] = [:]
+    private var dataJobs: [DataKey: DataJob] = [:]
+    /// Fire-and-forget disk writes still running, so a test can wait for
+    /// them to land (`drainBackgroundWorkForTesting`) instead of sleeping.
+    private var pendingWrites: [UInt64: Task<Void, Never>] = [:]
     private var prefetchSet: Set<ImageRequest> = []
     private var networkSlots = SlotLimiter(limit: ImagePipeline.networkConcurrency)
     private var decodeSlots = SlotLimiter(limit: ImagePipeline.decodeConcurrency)
@@ -378,6 +418,7 @@ actor ImagePipeline {
     nonisolated func cachedAnySize(for url: URL) -> DecodedImage? {
         memory.largest(for: url)
     }
+
 
     /// Aspect ratio (w/h) recorded from any earlier header read of this
     /// page (`/view` and `/image` share an entry).
@@ -466,6 +507,18 @@ actor ImagePipeline {
     /// Revalidations queued or running — for tests.
     var pendingRevalidationCount: Int { revalidations.count }
 
+    /// Waits until every disk write and revalidation started so far (and
+    /// any they start in turn) has finished — for tests, which can then
+    /// assert what reached the disk without polling or sleeping. A test
+    /// whose stub fetch parks a revalidation must release it first.
+    func drainBackgroundWorkForTesting() async {
+        while true {
+            let tasks = Array(pendingWrites.values) + revalidations.values.compactMap(\.task)
+            if tasks.isEmpty { return }
+            for task in tasks { await task.value }
+        }
+    }
+
     /// Deletes the byte cache of every scope (memory is separate — see
     /// `clearMemory`). The cache reads empty the moment the root is moved
     /// aside, a write of bytes fetched before the clear is dropped, and a
@@ -524,7 +577,7 @@ actor ImagePipeline {
         guard priority > job.priority else { return }
         job.priority = priority
         decodeSlots.raise(ticket: job.id, to: priority)
-        if let data = dataJobs[job.request.url], data.epoch == job.epoch,
+        if let key = job.dataKey, let data = dataJobs[key], data.epoch == job.epoch,
            priority > data.priority {
             data.priority = priority
             networkSlots.raise(ticket: data.id, to: priority)
@@ -538,27 +591,78 @@ actor ImagePipeline {
     }
 
     private func runDecodeJob(id: UInt64, request: ImageRequest, epoch: UInt64) async {
-        let result: Result<DecodedImage, any Error>
+        var result: Result<DecodedImage, any Error>
         var version: UInt64 = 0
-        do {
-            let loaded = try await bytes(for: request, decodeJobID: id, epoch: epoch)
-            version = loaded.version
-            let (priority, seq) = order(ofDecodeJob: id, request)
-            try await acquireSlot(.decode, ticket: id, priority: priority, seq: seq)
-            let decoded: DecodedImage
+        var from = ByteSource.offline
+        while true {
+            let loaded: LoadedBytes
             do {
-                decoded = try await Self.decodeDetached(
-                    loaded.data, request: request, priority: priority, ratios: aspectRatios)
+                loaded = try await bytes(for: request, from: from, decodeJobID: id, epoch: epoch)
             } catch {
-                releaseSlot(.decode)
-                throw error
+                result = .failure(error)
+                break
             }
-            releaseSlot(.decode)
-            result = .success(decoded)
-        } catch {
-            result = .failure(error)
+            version = loaded.version
+            do {
+                result = .success(try await decode(loaded, request: request, jobID: id))
+                break
+            } catch ImagePipelineError.decodeFailed {
+                // `from` only grows, so this loop ends after the network.
+                guard let next = await sourceAfterUndecodable(loaded, url: request.url,
+                                                               epoch: epoch) else {
+                    result = .failure(ImagePipelineError.decodeFailed)
+                    break
+                }
+                from = next
+            } catch {
+                result = .failure(error)
+                break
+            }
         }
         finishDecodeJob(id: id, request: request, epoch: epoch, version: version, result: result)
+    }
+
+    /// One decode on a decode slot. Cancellation surfaces as a
+    /// `CancellationError` (never as `.decodeFailed`), so a load that was
+    /// called off never counts its bytes as broken.
+    private func decode(_ loaded: LoadedBytes, request: ImageRequest,
+                        jobID: UInt64) async throws -> DecodedImage {
+        let (priority, seq) = order(ofDecodeJob: jobID, request)
+        try await acquireSlot(.decode, ticket: jobID, priority: priority, seq: seq)
+        defer { releaseSlot(.decode) }
+        return try await Self.decodeDetached(
+            loaded.data, request: request, priority: priority, ratios: aspectRatios)
+    }
+
+    /// Bytes that do not decode: the source to read next, or nil to give
+    /// up. Network bytes are the last word. A downloaded page is never
+    /// touched — the byte cache and then the server are asked instead. A
+    /// byte-cache entry is deleted while it still holds these very bytes
+    /// (a revalidation may have just replaced them), then the server is
+    /// asked once; its answer is cached like any fetch. Nothing is
+    /// deleted or retried once the load was cancelled or the scope moved
+    /// on.
+    private func sourceAfterUndecodable(_ loaded: LoadedBytes, url: URL,
+                                        epoch: UInt64) async -> ByteSource? {
+        guard !Task.isCancelled else { return nil }
+        let scope = sync.withLock { s -> String? in
+            s.epoch == epoch ? s.configuration?.scope : nil
+        }
+        guard let scope else { return nil }
+        switch loaded.source {
+        case .network:
+            return nil
+        case .offline:
+            return .disk
+        case .disk:
+            let disk = ImageDiskCache(root: diskRoot, scope: scope)
+            let gate = diskGeneration
+            let bytes = loaded.data
+            _ = await Task.detached(priority: .utility) {
+                disk.removeIfUnchanged(url, expected: bytes, generation: gate.current, gate: gate)
+            }.value
+            return Task.isCancelled ? nil : .network
+        }
     }
 
     private static func decodeDetached(_ data: Data, request: ImageRequest,
@@ -638,20 +742,24 @@ actor ImagePipeline {
 
     // MARK: - Byte jobs
 
-    /// Waits for the URL's bytes as one waiter of its (shared) data job.
-    private func bytes(for request: ImageRequest, decodeJobID: UInt64,
+    /// Waits for the URL's bytes, read from `from` on, as one waiter of
+    /// the (shared) data job for both.
+    private func bytes(for request: ImageRequest, from: ByteSource, decodeJobID: UInt64,
                        epoch: UInt64) async throws -> LoadedBytes {
         if Task.isCancelled { throw CancellationError() }
         let (priority, seq) = order(ofDecodeJob: decodeJobID, request)
-        guard let job = dataJob(for: request.url, priority: priority, seq: seq, epoch: epoch)
+        let key = DataKey(url: request.url, from: from)
+        guard let job = dataJob(for: key, priority: priority, seq: seq, epoch: epoch)
         else { throw ImagePipelineError.cancelled }
-        let url = request.url
+        if let decodeJob = decodeJobs[request], decodeJob.id == decodeJobID {
+            decodeJob.dataKey = key
+        }
         let jobID = job.id
         let waiterID = makeID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<LoadedBytes, any Error>) in
-                guard dataJobs[url]?.id == jobID else {
+                guard dataJobs[key]?.id == jobID else {
                     continuation.resume(throwing: ImagePipelineError.cancelled)
                     return
                 }
@@ -661,19 +769,19 @@ actor ImagePipeline {
                 job.graceTask = nil
             }
         } onCancel: {
-            Task { await self.cancelDataWaiter(url: url, jobID: jobID, waiterID: waiterID) }
+            Task { await self.cancelDataWaiter(key: key, jobID: jobID, waiterID: waiterID) }
         }
     }
 
-    /// The live data job for `url`, created if needed; nil when `epoch`
+    /// The live data job for `key`, created if needed; nil when `epoch`
     /// is no longer current (the caller's work is stale).
-    private func dataJob(for url: URL, priority: ImagePriority, seq: UInt64,
+    private func dataJob(for key: DataKey, priority: ImagePriority, seq: UInt64,
                          epoch: UInt64) -> DataJob? {
         let configuration = sync.withLock { s -> Configuration? in
             s.epoch == epoch ? s.configuration : nil
         }
         guard let configuration else { return nil }
-        if let existing = dataJobs[url] {
+        if let existing = dataJobs[key] {
             if existing.epoch == epoch {
                 if priority > existing.priority {
                     existing.priority = priority
@@ -684,38 +792,41 @@ actor ImagePipeline {
             abortDataJob(existing)
         }
         let id = makeID()
-        let job = DataJob(id: id, url: url, epoch: epoch, seq: seq, priority: priority)
-        dataJobs[url] = job
+        let job = DataJob(id: id, key: key, epoch: epoch, seq: seq, priority: priority)
+        dataJobs[key] = job
         job.task = Task(priority: priority.taskPriority) {
-            await self.runDataJob(id: id, url: url, epoch: epoch, configuration: configuration)
+            await self.runDataJob(id: id, key: key, epoch: epoch, configuration: configuration)
         }
         return job
     }
 
-    private func runDataJob(id: UInt64, url: URL, epoch: UInt64,
+    private func runDataJob(id: UInt64, key: DataKey, epoch: UInt64,
                             configuration: Configuration) async {
         // Before any byte is read: a replacement landing after this point
         // makes the decodes of these bytes stale (`ImageMemoryCache`).
-        let version = memory.version(for: url)
+        let version = memory.version(for: key.url)
         let result: Result<LoadedBytes, any Error>
         do {
-            let data = try await loadBytes(
-                jobID: id, url: url, epoch: epoch, configuration: configuration)
-            result = .success(LoadedBytes(data: data, version: version))
+            let (data, source) = try await loadBytes(
+                jobID: id, key: key, epoch: epoch, configuration: configuration)
+            result = .success(LoadedBytes(data: data, source: source, version: version))
         } catch {
             result = .failure(error)
         }
-        finishDataJob(id: id, url: url, epoch: epoch, result: result)
+        finishDataJob(id: id, key: key, epoch: epoch, result: result)
     }
 
-    /// Offline file → disk cache → network (bounded by the network slots).
-    private func loadBytes(jobID: UInt64, url: URL, epoch: UInt64,
-                           configuration: Configuration) async throws -> Data {
+    /// Offline file → disk cache → network (bounded by the network slots),
+    /// starting at `key.from`.
+    private func loadBytes(jobID: UInt64, key: DataKey, epoch: UInt64,
+                           configuration: Configuration) async throws -> (Data, ByteSource) {
+        let url = key.url
         // 1. A downloaded page — the SW cache-first equivalent. Never
         //    copied into the byte cache: it already lives on disk.
-        if let local = await configuration.offlineFile(url),
+        if key.from <= .offline,
+           let local = await configuration.offlineFile(url),
            let data = await Self.readFileDetached(local) {
-            return data
+            return (data, .offline)
         }
         try Task.checkCancellation()
         // 2. Byte cache of this scope. The generation is taken before the
@@ -723,17 +834,17 @@ actor ImagePipeline {
         let root = diskRoot
         let scope = configuration.scope
         let generation = diskGeneration.current
-        if let cached = await Task.detached(priority: .userInitiated, operation: {
+        if key.from <= .disk, let cached = await Task.detached(priority: .userInitiated, operation: {
             ImageDiskCache(root: root, scope: scope).read(url)
         }).value {
             // Served now; re-checked in the background when due.
             revalidateIfDue(url: url, cached: cached, epoch: epoch,
                             generation: generation, configuration: configuration)
-            return cached.data
+            return (cached.data, .disk)
         }
         try Task.checkCancellation()
         // 3. Network.
-        let (priority, seq) = order(ofDataJob: jobID, url)
+        let (priority, seq) = order(ofDataJob: jobID, key)
         try await acquireSlot(.network, ticket: jobID, priority: priority, seq: seq)
         let fetched: ImageFetchResult
         do {
@@ -751,11 +862,11 @@ actor ImagePipeline {
         // The server answered: whatever paused revalidation is over.
         revalidationBackoff.recordSuccess()
         persist(data, etag: etag, for: url, scope: scope, epoch: epoch, generation: generation)
-        return data
+        return (data, .network)
     }
 
-    private func order(ofDataJob id: UInt64, _ url: URL) -> (ImagePriority, UInt64) {
-        if let job = dataJobs[url], job.id == id { return (job.priority, job.seq) }
+    private func order(ofDataJob id: UInt64, _ key: DataKey) -> (ImagePriority, UInt64) {
+        if let job = dataJobs[key], job.id == id { return (job.priority, job.seq) }
         return (.low, id)
     }
 
@@ -777,14 +888,22 @@ actor ImagePipeline {
         let sync = self.sync
         let gate = diskGeneration
         let checkTrim = countWriteForTrim()
-        Task.detached(priority: .utility) {
-            guard ImageDecoder.looksLikeImage(data),
-                  sync.withLock({ $0.epoch }) == epoch else { return }
-            ImageDiskCache(root: root, scope: scope).write(
-                data, etag: etag, validatedAt: Date(), for: url,
-                generation: generation, gate: gate)
-            if checkTrim { await self.trimDiskIfNeeded() }
+        let id = makeID()
+        // Registered before this actor turn ends, so the task's own
+        // removal (an actor hop) always finds it.
+        pendingWrites[id] = Task.detached(priority: .utility) {
+            if ImageDecoder.looksLikeImage(data), sync.withLock({ $0.epoch }) == epoch {
+                ImageDiskCache(root: root, scope: scope).write(
+                    data, etag: etag, validatedAt: Date(), for: url,
+                    generation: generation, gate: gate)
+                if checkTrim { await self.trimDiskIfNeeded() }
+            }
+            await self.finishPendingWrite(id)
         }
+    }
+
+    private func finishPendingWrite(_ id: UInt64) {
+        pendingWrites[id] = nil
     }
 
     /// Counts one cache write; true on every `writesPerTrimCheck`-th, when
@@ -933,10 +1052,10 @@ actor ImagePipeline {
         job.task?.cancel()
     }
 
-    private func finishDataJob(id: UInt64, url: URL, epoch: UInt64,
+    private func finishDataJob(id: UInt64, key: DataKey, epoch: UInt64,
                                result: Result<LoadedBytes, any Error>) {
-        guard let job = dataJobs[url], job.id == id else { return }
-        dataJobs[url] = nil
+        guard let job = dataJobs[key], job.id == id else { return }
+        dataJobs[key] = nil
         job.graceTask?.cancel()
         let waiters = job.waiters
         job.waiters = [:]
@@ -955,8 +1074,8 @@ actor ImagePipeline {
         }
     }
 
-    private func cancelDataWaiter(url: URL, jobID: UInt64, waiterID: UInt64) async {
-        guard let job = dataJobs[url], job.id == jobID,
+    private func cancelDataWaiter(key: DataKey, jobID: UInt64, waiterID: UInt64) async {
+        guard let job = dataJobs[key], job.id == jobID,
               let continuation = job.waiters.removeValue(forKey: waiterID) else { return }
         continuation.resume(throwing: CancellationError())
         guard job.waiters.isEmpty else { return }
@@ -964,17 +1083,17 @@ actor ImagePipeline {
         job.graceTask = Task {
             try? await Task.sleep(for: Self.orphanGrace)
             if Task.isCancelled { return }
-            await self.abortDataJobIfOrphaned(url: url, jobID: jobID)
+            await self.abortDataJobIfOrphaned(key: key, jobID: jobID)
         }
     }
 
-    private func abortDataJobIfOrphaned(url: URL, jobID: UInt64) async {
-        guard let job = dataJobs[url], job.id == jobID, job.waiters.isEmpty else { return }
+    private func abortDataJobIfOrphaned(key: DataKey, jobID: UInt64) async {
+        guard let job = dataJobs[key], job.id == jobID, job.waiters.isEmpty else { return }
         abortDataJob(job)
     }
 
     private func abortDataJob(_ job: DataJob) {
-        if dataJobs[job.url]?.id == job.id { dataJobs[job.url] = nil }
+        if dataJobs[job.key]?.id == job.id { dataJobs[job.key] = nil }
         job.task?.cancel()
         job.graceTask?.cancel()
         let waiters = job.waiters

@@ -463,9 +463,15 @@ final class ImagePipelineTests: XCTestCase {
     }
 
     /// Bytes that are not an image fail to decode and are never stored.
+    /// Network bytes are the last source: the failure is final, with one
+    /// fetch.
     func testUndecodableBytesFailAndAreNotStored() async throws {
+        let calls = Counter()
         let pipeline = makePipeline()
-        pipeline.configure(Self.config(fetch: { _ in Data("<html>proxy error</html>".utf8) }))
+        pipeline.configure(Self.config(fetch: { _ in
+            calls.increment()
+            return Data("<html>proxy error</html>".utf8)
+        }))
         do {
             _ = try await pipeline.image(ImageRequest(
                 url: try Self.pageURL("a/bad.png"), target: .original))
@@ -473,9 +479,145 @@ final class ImagePipelineTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ImagePipelineError, .decodeFailed)
         }
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(calls.value, 1)
+        await pipeline.drainBackgroundWorkForTesting()
         let bytes = await pipeline.diskUsageBytes()
         XCTAssertEqual(bytes, 0)
+    }
+
+    // MARK: - Bytes on this device that do not decode
+
+    /// What a broken copy looks like: neither ImageIO nor UIKit reads it.
+    private static let garbage = Data("not an image".utf8)
+
+    /// A byte-cache entry that does not decode (bit rot, a bad write) is
+    /// not served again: the server is asked once, its bytes replace the
+    /// entry, and the next load needs no fetch.
+    func testUndecodableDiskBytesAreReplacedFromTheNetworkOnce() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(Self.garbage, etag: nil, age: 0, url: url)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in calls.increment(); return png }))
+        let request = ImageRequest(url: url, target: .original)
+        let image = try await pipeline.image(request)
+        XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+        XCTAssertEqual(calls.value, 1)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(disk.read(url)?.data, png, "the fetched bytes did not replace the entry")
+
+        pipeline.clearMemory()
+        _ = try await pipeline.image(request)
+        XCTAssertEqual(calls.value, 1, "the repaired entry did not serve the next load")
+    }
+
+    /// The broken entry goes even when the server cannot answer, so the
+    /// next try (再読み込み) fetches instead of failing on it again.
+    func testUndecodableDiskBytesAreDroppedWhileTheServerIsDown() async throws {
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(Self.garbage, etag: nil, age: 0, url: url)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in
+            calls.increment()
+            throw URLError(.notConnectedToInternet)
+        }))
+        do {
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+            XCTFail("expected a failure")
+        } catch {
+            XCTAssertEqual(error as? ImagePipelineError, .unavailable(status: nil))
+        }
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertNil(disk.read(url), "the undecodable entry is still cached")
+    }
+
+    /// A downloaded page that does not decode is the user's download: it
+    /// stays as it is. The page is shown from the server's bytes (cached
+    /// like any fetch), and the next load finds them in the byte cache.
+    func testUndecodableOfflineFileFallsBackAndIsKept() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let file = root.appendingPathComponent("offline-page.png")
+        try Self.garbage.write(to: file)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(
+            fetch: { _ in calls.increment(); return png },
+            offlineFile: { _ in file }))
+        let url = try Self.pageURL("a/1.png")
+        let request = ImageRequest(url: url, target: .original)
+        let image = try await pipeline.image(request)
+        XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(try Data(contentsOf: file), Self.garbage, "the download was touched")
+
+        await pipeline.drainBackgroundWorkForTesting()
+        pipeline.clearMemory()
+        _ = try await pipeline.image(request)
+        XCTAssertEqual(calls.value, 1, "the byte cache was not asked after the download")
+        XCTAssertEqual(try Data(contentsOf: file), Self.garbage)
+    }
+
+    /// A load called off while it asks the server again stops there: the
+    /// caller gets `.cancelled` and nothing is fetched a second time.
+    func testCancelledRefetchIsNotRetried() async throws {
+        let png = Self.makePNG(width: 4, height: 6)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(Self.garbage, etag: nil, age: 0, url: url)
+        let calls = Counter()
+        let fetchCancelled = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in
+            calls.increment()
+            do {
+                try await Task.sleep(nanoseconds: Self.untilCancelled)
+            } catch {
+                fetchCancelled.increment()
+                throw error
+            }
+            return png
+        }))
+        let caller = Task { try await pipeline.image(ImageRequest(url: url, target: .original)) }
+        let started = await waitUntil { calls.value == 1 }
+        XCTAssertTrue(started, "the broken entry did not send the load to the server")
+        XCTAssertNil(disk.read(url))
+        caller.cancel()
+        do {
+            _ = try await caller.value
+            XCTFail("a cancelled load returned an image")
+        } catch {
+            XCTAssertEqual(error as? ImagePipelineError, .cancelled)
+        }
+        let aborted = await waitUntil { fetchCancelled.value == 1 }
+        XCTAssertTrue(aborted)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    /// The entry is deleted only while it still holds the bytes that
+    /// failed: bytes a revalidation wrote in the meantime stay.
+    func testRemoveIfUnchangedKeepsReplacedBytes() throws {
+        let gate = ImageDiskGeneration()
+        let disk = self.disk
+        let url = try Self.pageURL("a/1.png")
+        let png = Self.makePNG(width: 4, height: 6)
+        XCTAssertTrue(disk.write(png, etag: "\"e2\"", validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
+        XCTAssertFalse(disk.removeIfUnchanged(url, expected: Self.garbage,
+                                              generation: gate.current, gate: gate))
+        XCTAssertEqual(disk.read(url)?.data, png, "replaced bytes were deleted")
+        let before = gate.current
+        ImageDiskCache.clear(root: diskRoot, gate: gate)
+        XCTAssertTrue(disk.write(png, etag: nil, validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
+        XCTAssertFalse(disk.removeIfUnchanged(url, expected: png, generation: before, gate: gate),
+                       "a removal from before a clear went through")
+        XCTAssertTrue(disk.removeIfUnchanged(url, expected: png,
+                                             generation: gate.current, gate: gate))
+        XCTAssertNil(disk.read(url))
+        XCTAssertFalse(disk.removeIfUnchanged(url, expected: png,
+                                              generation: gate.current, gate: gate))
     }
 
     /// When the only caller is cancelled (and no prefetch holds the job),
