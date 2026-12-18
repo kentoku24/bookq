@@ -60,18 +60,30 @@ public enum BrowseModel {
 
     /// Folder children of a level (drill targets, in tree order).
     public static func folders(at path: String, in roots: [TreeNode]) -> [(path: String, node: TreeNode)] {
-        let children = path.isEmpty ? roots : (node(at: path, in: roots)?.children ?? [])
-        return children.filter(\.isFolder).map { (fullPath(path, $0.name), $0) }
+        folders(at: path, in: roots) { node(at: $0, in: roots) }
     }
 
     /// Tiles shown at a level: each mixed child gets a "read self" tile,
     /// plus at root one tile covering loose root images.
     public static func selfTiles(at path: String, in roots: [TreeNode]) -> [(path: String, node: TreeNode)] {
+        selfTiles(at: path, in: roots) { node(at: $0, in: roots) }
+    }
+
+    /// The two level rules above with the path lookup supplied, so
+    /// `BrowseIndex` answers them from its index under the same rules.
+    static func folders(at path: String, in roots: [TreeNode],
+                        lookup: (String) -> TreeNode?) -> [(path: String, node: TreeNode)] {
+        let children = path.isEmpty ? roots : (lookup(path)?.children ?? [])
+        return children.filter(\.isFolder).map { (fullPath(path, $0.name), $0) }
+    }
+
+    static func selfTiles(at path: String, in roots: [TreeNode],
+                          lookup: (String) -> TreeNode?) -> [(path: String, node: TreeNode)] {
         if path.isEmpty {
             let hasLoose = roots.contains { $0.isImage }
             return hasLoose ? [("", TreeNode(name: "", type: "folder"))] : []
         }
-        return folders(at: path, in: roots).filter { isMixed($0.node) }
+        return folders(at: path, in: roots, lookup: lookup).filter { isMixed($0.node) }
     }
 
     /// Whether tapping this folder drills down vs opens the reader.
