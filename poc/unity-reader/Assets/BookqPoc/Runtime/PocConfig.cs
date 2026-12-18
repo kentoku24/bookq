@@ -32,6 +32,10 @@ public sealed class PocConfig {
     public int managedLaunchArgCount;
     public int nativeLaunchArgCount;
     public string launchArgSource = "managed";
+    // Runner-injected build configuration echo ("-buildConfiguration Release").
+    // Combined with the compile-time developmentBuild fact in the artifact so a
+    // Debug/-Onone artifact cannot pass strict validation as a Release measurement.
+    public string buildConfiguration = "unspecified";
 
     public string Arm => pipeline == PerfPipelineMode.Optimized ? "unity-optimized" : "unity-parity";
     public bool DiskCacheEnabled => pipeline == PerfPipelineMode.Optimized;
@@ -80,6 +84,7 @@ public sealed class PocConfig {
             return null;
         }
         cfg.serverUrl = Value("serverURL", "serverUrl", "server") ?? cfg.serverUrl;
+        cfg.buildConfiguration = Value("buildConfiguration", "buildConfig") ?? cfg.buildConfiguration;
         cfg.testToken = Value("testToken") ?? cfg.testToken;
         var pipeline = Value("perfPipeline", "pipeline");
         if (string.Equals(pipeline, "optimized", StringComparison.OrdinalIgnoreCase)) {

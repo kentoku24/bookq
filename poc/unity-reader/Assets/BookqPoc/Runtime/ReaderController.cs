@@ -38,7 +38,22 @@ public sealed class ReaderController : MonoBehaviour {
     private PocConfig config;
     private readonly List<SpreadView> pool = new();
     private Texture2D placeholder;
-    private float pos;
+    private float posBacking;
+    // Every mutation funnels through this property so the perf recorder can
+    // keep a timestamped position history. Display frames drained in batches
+    // are resolved against the position current at their own timestamp; a
+    // single batched stamp would misattribute pre-hitch frames.
+    private float pos {
+        get => posBacking;
+        set {
+            if (Mathf.Approximately(posBacking, value)) { posBacking = value; return; }
+            posBacking = value;
+            perf?.RecordPosition(value);
+        }
+    }
+    /// Strip position in spread units, sampled per display frame for stall
+    /// detection. Read-only: animation writes stay inside the controller.
+    public float CurrentPos => pos;
     private int posTarget;
     private bool posAnimating;
     private int currentIdx;
@@ -517,6 +532,7 @@ public sealed class ReaderController : MonoBehaviour {
         // already-bound UIImage is retained by view state independent of cache
         // eviction.
         PinPageUrl(pv, url);
+        var bound = false;
         try {
             var priority = Mathf.Abs(spreadIndex - Mathf.RoundToInt(pos)) == 0 ? 100 : 80;
             // Stock/parity models the incumbent loader: view destruction can
@@ -527,6 +543,7 @@ public sealed class ReaderController : MonoBehaviour {
             if (pv.cts.IsCancellationRequested || generation != pv.generation || texture == null) return;
             pv.renderer.sharedMaterial.mainTexture = texture;
             ReleasePagePins(pv, except: url);
+            bound = true;
             pv.aspect = Mathf.Max(0.05f, (float)texture.width / Mathf.Max(1, texture.height));
             pageAspects[pv.pageIndex] = pv.aspect;
             fallbackAspect = pv.aspect;
@@ -537,11 +554,25 @@ public sealed class ReaderController : MonoBehaviour {
         } catch (OperationCanceledException) {
         } catch (Exception e) {
             Debug.LogWarning($"page load failed: {e.Message}");
+        } finally {
+            if (!bound) {
+                // Never bound: the pin taken above protected only the in-flight
+                // load. Keeping it would leak pins for textures no page will
+                // ever display (rapid re-targeting, tier flips, fetch/decode
+                // failure) and inflate pinBlockedEvictions in the optimized arm.
+                // pinnedUrls makes this idempotent: if a newer load already
+                // released or superseded this pin, removal is a no-op.
+                UnpinPageUrl(pv, url);
+            }
         }
     }
 
     private void PinPageUrl(PageView pv, string url) {
         if (!string.IsNullOrEmpty(url) && pv.pinnedUrls.Add(url)) pipeline.Pin(url);
+    }
+
+    private void UnpinPageUrl(PageView pv, string url) {
+        if (!string.IsNullOrEmpty(url) && pv.pinnedUrls.Remove(url)) pipeline.Unpin(url);
     }
 
     private void ReleasePagePins(PageView pv, string except) {

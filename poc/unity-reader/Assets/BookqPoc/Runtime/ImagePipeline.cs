@@ -35,6 +35,7 @@ public sealed class ImagePipeline {
     private readonly string bearerToken;
     private readonly Dictionary<string, CacheEntry> memory = new();
     private readonly Dictionary<string, int> pinCounts = new();
+    private readonly Dictionary<string, List<Texture2D>> destroyOnUnpin = new();
     private readonly Dictionary<string, SharedRequest> inflight = new();
     private readonly List<SharedRequest> queued = new();
     private readonly object gate = new();
@@ -97,6 +98,15 @@ public sealed class ImagePipeline {
         return null;
     }
 
+    // Unity forbids Object.Destroy outside play mode (EditMode tests), where
+    // immediate destruction is required. In play mode deferred Destroy is
+    // correct because the current frame may still reference the texture.
+    private static void DestroyTexture(Texture2D tex) {
+        if (tex == null) return;
+        if (Application.isPlaying) UnityEngine.Object.Destroy(tex);
+        else UnityEngine.Object.DestroyImmediate(tex);
+    }
+
     // Measurement-only residency probe. Unlike TryGetMemory this does not count
     // a cache hit merely because the harness is deciding whether the target was
     // already renderable at input time.
@@ -113,8 +123,19 @@ public sealed class ImagePipeline {
     public void Unpin(string url) {
         lock (gate) {
             if (!pinCounts.TryGetValue(url, out var count)) return;
-            if (count <= 1) pinCounts.Remove(url);
-            else pinCounts[url] = count - 1;
+            if (count <= 1) {
+                pinCounts.Remove(url);
+                // Textures whose destruction was deferred because the URL was
+                // still pinned (see AddMemory) become collectable exactly here.
+                if (destroyOnUnpin.TryGetValue(url, out var pending)) {
+                    destroyOnUnpin.Remove(url);
+                    foreach (var tex in pending) {
+                        DestroyTexture(tex);
+                    }
+                }
+            } else {
+                pinCounts[url] = count - 1;
+            }
         }
     }
 
@@ -330,7 +351,19 @@ public sealed class ImagePipeline {
         lock (gate) {
             if (memory.TryGetValue(url, out var old)) {
                 memoryBytes -= old.bytes;
-                if (old.texture != texture && old.texture != null) UnityEngine.Object.Destroy(old.texture);
+                // A pinned old texture may still be on screen in a page whose
+                // replacement has not bound yet; destroying it here would blank
+                // visible content. Defer destruction to the final unpin instead.
+                if (old.texture != texture && old.texture != null) {
+                    if (pinCounts.ContainsKey(url)) {
+                        if (!destroyOnUnpin.TryGetValue(url, out var pending)) {
+                            destroyOnUnpin[url] = pending = new List<Texture2D>();
+                        }
+                        pending.Add(old.texture);
+                    } else {
+                        DestroyTexture(old.texture);
+                    }
+                }
             }
             memory[url] = new CacheEntry { texture = texture, bytes = cost, lastUse = ++useClock };
             memoryBytes += cost;
@@ -355,7 +388,7 @@ public sealed class ImagePipeline {
             memory.Remove(candidate);
             memoryBytes -= entry.bytes;
             perf.Count("textureEvictions");
-            if (entry.texture != null) UnityEngine.Object.Destroy(entry.texture);
+            DestroyTexture(entry.texture);
         }
     }
 

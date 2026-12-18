@@ -153,6 +153,10 @@ public sealed class PocAppController : MonoBehaviour {
 
     private void Update() {
         if (vsync != null) {
+            // Position is no longer stamped here: controllers record timestamped
+            // position samples on change, and PerfRecorder resolves each drained
+            // frame against the position that was current at that frame's own
+            // display timestamp (correct even for backfilled batched samples).
             var n = vsync.Read(frameDts, frameReceiptTimestamps, frameDisplayTimestamps);
             for (var i = 0; i < n; i++) perf?.Frame(frameDts[i], frameReceiptTimestamps[i], frameDisplayTimestamps[i]);
         }

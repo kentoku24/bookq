@@ -11,6 +11,8 @@ public sealed class VsyncBridge : IDisposable {
     [DllImport("__Internal")] private static extern int UnityVsyncRead([Out] double[] outIntervals, [Out] double[] outTimestamps, [Out] double[] outFrameTimestamps, int capacity);
     [DllImport("__Internal")] private static extern void UnityVsyncStop();
     [DllImport("__Internal")] private static extern ulong UnityPerfPhysFootprintBytes();
+    [DllImport("__Internal")] private static extern int UnityDeviceThermalState();
+    [DllImport("__Internal")] private static extern bool UnityDeviceLowPowerMode();
 #endif
 
     private readonly double[] buffer = new double[512];
@@ -68,6 +70,24 @@ public sealed class VsyncBridge : IDisposable {
         return UnityPerfPhysFootprintBytes();
 #else
         return 0;
+#endif
+    }
+
+    /// NSProcessInfo.thermalState (0 nominal … 3 critical); -1 off-device.
+    public static int ThermalState() {
+#if UNITY_IOS && !UNITY_EDITOR
+        return UnityDeviceThermalState();
+#else
+        return -1;
+#endif
+    }
+
+    /// NSProcessInfo.isLowPowerModeEnabled; false off-device.
+    public static bool LowPowerMode() {
+#if UNITY_IOS && !UNITY_EDITOR
+        return UnityDeviceLowPowerMode();
+#else
+        return false;
 #endif
     }
 }

@@ -41,7 +41,19 @@ public sealed class BrowseGridController : MonoBehaviour {
     private PocConfig config;
     private Action<string> openReader;
     private Texture2D placeholder;
-    private float scrollPos;
+    private float scrollPosBacking;
+    // Same timestamped-history funnel as ReaderController.pos.
+    private float scrollPos {
+        get => scrollPosBacking;
+        set {
+            if (Mathf.Approximately(scrollPosBacking, value)) { scrollPosBacking = value; return; }
+            scrollPosBacking = value;
+            perf?.RecordPosition(value);
+        }
+    }
+    /// Scroll offset in world units, sampled per display frame for stall
+    /// detection. Read-only: scrolling writes stay inside the controller.
+    public float CurrentScrollPos => scrollPos;
     private float maxScroll;
     private bool dragging;
     private Vector2 pointerStart;

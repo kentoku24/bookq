@@ -137,3 +137,14 @@ extern "C" uint64_t UnityPerfPhysFootprintBytes() {
     kern_return_t result = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
     return result == KERN_SUCCESS ? (uint64_t)info.phys_footprint : 0;
 }
+
+extern "C" int UnityDeviceThermalState() {
+    // NSProcessInfoThermalState: 0 nominal, 1 fair, 2 serious, 3 critical.
+    // Recorded into perf artifacts so runs measured under thermal pressure
+    // can be invalidated instead of silently contaminating arm comparisons.
+    return (int)NSProcessInfo.processInfo.thermalState;
+}
+
+extern "C" bool UnityDeviceLowPowerMode() {
+    return NSProcessInfo.processInfo.lowPowerModeEnabled;
+}
