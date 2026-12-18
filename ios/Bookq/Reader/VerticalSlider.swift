@@ -61,6 +61,7 @@ struct VerticalSlider: View {
             .frame(maxWidth: .infinity)
         }
         .opacity(enabled ? 1 : 0.35)
+        .onDisappear { dragging = false }
         .accessibilityElement()
         .accessibilityLabel("ページスライダー")
         .accessibilityValue("\(Int(value))")

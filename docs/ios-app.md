@@ -117,10 +117,12 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   反映する。ネットワーク取得バイトは `Caches/BookqImageCache` に
   server+account スコープ別・512MB 全体 LRU で永続化し、再起動後の再取得を省く
   （書き込み・トリムはメイン外、書き込み完了は表示を待たせない）。可視リクエストが
-  低優先度 prefetch と同じ URL に合流したら prefetch を中断して前景で取り直す。
-  prefetch は単一の直列・低優先度ランナーに 50ms の合流遅延を付けて実行する。
-  メモリ警告で両キャッシュを破棄。設定画面の「画像キャッシュをクリア」はメモリと
-  ディスクを実削除し、使用量も実値を表示する。
+  低優先度 prefetch と同じ URL に合流した場合は取得を中断せず既存タスクを共有する
+  （転送済みバイトを捨てない）。prefetch は単一の直列・低優先度ランナーに 50ms の
+  合流遅延を付けて実行する。ディスク書き込みは取得開始時に読んだクリア世代を伴い、
+  `removeAll()` は実行中の trim を止めて完了を待ってから削除する（clear 後の遅延
+  書き込み・trim による再削除を防ぐ）。メモリ警告で両キャッシュを破棄。設定画面の
+  「画像キャッシュをクリア」はメモリとディスクを実削除し、使用量は合計を実値で表示する。
 - **ブラウズ (`Browse/BrowseCollectionView.swift`, `BrowseCell.swift`,
   `BrowseItem.swift`, `BookqCore/BrowsePathKey.swift`)**: SwiftUI `LazyVStack` +
   `.id(items)` の再構築を廃止し、`UICollectionView` + diffable data source の再利用
@@ -135,7 +137,9 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   ID 基準で保存して戻り時復元する。`LibraryStore` はオンライン/オフライン両方で
   パスインデックスと `leafPaths` をメモ化し、オフラインのレコード変更
   （`recordsRevision`）で無効化する。引っ張って更新は進行中のポーリング完了後に
-  強制再取得する。アイテム幅はピクセルグリッドへ切り下げて列落ちを防ぐ。
+  再取得が終わるまでくるくるを待たせる。オフラインの合成ツリーも
+  `(treeRevision, recordsRevision, offlineMode)` でメモ化する。アイテム幅は
+  ピクセルグリッドへ切り下げて列落ちを防ぐ。
 - **リーダー (`Reader/ReaderPagerView.swift`)**: SwiftUI の `Animatable` pager を
   廃止し、UIKit の `ReaderPagerUIView` + `CADisplayLink`（最大 120Hz、
   `CADisableMinimumFrameDurationOnPhone` を Info.plist に設定）で連続値 `pos` を
@@ -146,20 +150,23 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   等倍へ戻し、めくりアニメーション中にドラッグを始めたら現在位置から引き継ぐ。
   長距離ジャンプ（一覧/End）は目標の 2 スプレッド手前まで瞬間移動して
   から最後だけアニメーションし、途中スプレッドの画像を総取得しない。ページスライダーは
-  ドラッグ中はつまみ/プレビュー値だけを更新し、離したときに 1 回だけジャンプする
-  （途中スプレッドのセル/画像を読み込まない）。高速フリップ中は
+  ドラッグ中はつまみ/プレビュー値だけを更新し、カウンタはプレビューの行き先を表示、
+  離したときに 1 回だけジャンプする（途中スプレッドのセル/画像を読み込まない）。
+  回転やビュー破棄でドラッグ状態が残らないよう編集フラグ/プレビューをリセットする。
+  高速フリップ中は
   `/view/?w=1600` の fast rendition、静止後はフル解像度へ昇格し、既にフル解像度
   を表示済みなら降格再取得しない。現在±1 スプレッドをフル、先読みは fast を
   直列 prefetch。ランドスケープ 1 ページの左右余白プレビューとタップジャンプ、
   RTL、章跨ぎ、見開き、スライダー、キーボード、外部ディスプレイ投影は維持。
 - **テスト**: `RemoteImageLoaderTests`（ダウンサンプル上限・rendition キー分離・
   in-flight 合流・prefetch ヒット・EXIF 回転・ディスクキャッシュ永続化/スコープ分離/
-  破損フォールバック/LRU）、`BrowseExperienceTests`（同一 ID 再設定のバッジ配置・
+  破損フォールバック/LRU・優先度合流時の単一取得・clear 後の書き戻し防止・
+  取得中の clear・trim 待機）、`BrowseExperienceTests`（同一 ID 再設定のバッジ配置・
   タイルボタンのスクロールキャンセル・列幅のピクセル丸め・self-tile 表紙・
-  正規化等価 ID・実 FlowLayout の列数・優先度合流時の単一取得・clear 後の書き戻し防止）、
-  `LibraryStoreTests`（バイト完全一致の索引・オフライン leaf メモ無効化・
-  pull-to-refresh の待機）、`ReaderModelTests`（bounds 座標を含むズームアンカー変換）を
-  追加。`BookqCore` 100 件、`BookqTests` 197 件が成功。
+  正規化等価 ID・実 FlowLayout の列数）、`LibraryStoreTests`（バイト完全一致の索引・
+  オフライン leaf メモ無効化・pull-to-refresh の待機）、`ReaderModelTests`（bounds 座標を
+  含むズームアンカー変換）、`ReaderCounterTests`（スライダードラッグ中のプレビュー
+  ページ番号）を追加。`BookqCore` 100 件、`BookqTests` 201 件が成功。
 
 ## リーダー仕様（web parity）
 

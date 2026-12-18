@@ -150,6 +150,10 @@ final class RemoteImageLoader: ObservableObject {
         let diskCache = self.diskCache
         let diskScope = diskScopeProvider?() ?? "default"
         let diskURL = diskCache?.fileURL(for: url, scope: diskScope)
+        // Capture the clear generation with the memory epoch before the fetch
+        // starts: a clearAllCaches() that happens mid-fetch must reject both
+        // the memory store and the detached disk write.
+        let writeGeneration = diskCache?.clearGenerationValue
 
         let task = Task<UIImage?, Never>(priority: priority) { [weak self] in
             if let local = offlineResolver?(url) {
@@ -191,8 +195,7 @@ final class RemoteImageLoader: ObservableObject {
                 }
                 // Fire-and-forget disk write: showing the image must not
                 // wait on file I/O.
-                if let diskCache, let diskURL {
-                    let writeGeneration = diskCache.clearGenerationValue
+                if stored != nil, let diskCache, let diskURL {
                     let writeTask = Task.detached(priority: .utility) {
                         await diskCache.write(
                             data, to: diskURL,

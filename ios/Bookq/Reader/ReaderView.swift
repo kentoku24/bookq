@@ -62,6 +62,7 @@ struct ReaderView: View {
                 let wasLandscape = viewportSize.width >= viewportSize.height
                 let isLandscape = size.width >= size.height
                 viewportSize = size
+                resetSliderEditingState()
                 if wasLandscape != isLandscape { onOrientationChange() }
             }
             .task { await load(viewport: geo.size) }
@@ -75,6 +76,7 @@ struct ReaderView: View {
         .statusBarHidden(!showChrome)
         .overlay(alignment: .top) { if showChrome { chrome } }
         .onDisappear {
+            resetSliderEditingState()
             saveTask?.cancel()
             saveCurrentPosition()
             progress.sync?.flush()          // pagehide → flush pending PUT
@@ -495,6 +497,33 @@ struct ReaderView: View {
         }
     }
 
+    private func resetSliderEditingState() {
+        sliderEditing = false
+        sliderPreview = nil
+        railSliderEditing = false
+        railSliderPreview = nil
+    }
+
+    /// While a slider preview is active the counter should name the page
+    /// under the thumb, even though the actual landing waits for release.
+    static func sliderPreviewPageIndex(work: ReaderWork,
+                                       preview: Double?,
+                                       currentIdx: Int) -> Int {
+        guard let preview,
+              let idx = work.chapterSliderToIdx(Int(preview.rounded()),
+                                                at: currentIdx) else {
+            return currentIdx
+        }
+        return min(max(idx, 0), max(work.images.count - 1, 0))
+    }
+
+    private func previewPageIndex(in work: ReaderWork) -> Int {
+        Self.sliderPreviewPageIndex(
+            work: work,
+            preview: railSliderPreview ?? sliderPreview,
+            currentIdx: currentIdx)
+    }
+
     private func verticalSliderRow(_ work: ReaderWork) -> some View {
         let span = work.chapterSliderMax(at: currentIdx)
         return VerticalSlider(
@@ -523,6 +552,10 @@ struct ReaderView: View {
             }
         )
         .accessibilityIdentifier("readerSlider")
+        .onDisappear {
+            railSliderEditing = false
+            railSliderPreview = nil
+        }
     }
 
     private func sliderRow(_ work: ReaderWork) -> some View {
@@ -558,18 +591,27 @@ struct ReaderView: View {
         .padding(.bottom, 30)
         .tint(.white)
         .accessibilityIdentifier("readerSlider")
+        .onDisappear {
+            sliderEditing = false
+            sliderPreview = nil
+        }
     }
 
     /// `idx+1 / total` — real index, or chapter-local when cross-chapter.
-    private var counterText: String {
-        guard let work else { return "" }
-        let real = work.realIndex(at: currentIdx)
+    static func counterText(work: ReaderWork, displayIdx: Int) -> String {
+        let real = work.realIndex(at: displayIdx)
         if work.isCrossChapter {
-            let info = work.chapterInfo(at: currentIdx)
+            let info = work.chapterInfo(at: displayIdx)
             let total = work.chapters[info.chapterIdx].images.count
             return "\(info.localIdx + 1) / \(total)"
         }
         return "\(real + 1) / \(work.realCount)"
+    }
+
+    private var counterText: String {
+        guard let work else { return "" }
+        return Self.counterText(
+            work: work, displayIdx: previewPageIndex(in: work))
     }
 
     // MARK: - Navigation

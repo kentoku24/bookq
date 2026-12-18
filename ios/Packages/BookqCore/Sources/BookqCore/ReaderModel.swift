@@ -87,10 +87,12 @@ public enum PageTurnMath {
     /// New `contentOffset` after changing zoom from `oldScale` to
     /// `newScale` while keeping the content under `viewportPoint`
     /// (view-local, offset already subtracted) anchored.
-    public static func zoomContentOffset(contentOffset: CGPoint,
-                                         viewportPoint: CGPoint,
-                                         oldScale: CGFloat,
-                                         newScale: CGFloat) -> CGPoint {
+    /// Internal helper; app call sites must use the bounds-location overload
+    /// below so a gesture point can never be passed as a viewport point.
+    static func zoomContentOffset(contentOffset: CGPoint,
+                                  viewportPoint: CGPoint,
+                                  oldScale: CGFloat,
+                                  newScale: CGFloat) -> CGPoint {
         guard oldScale > 0 else { return contentOffset }
         let contentX = (contentOffset.x + viewportPoint.x) / oldScale
         let contentY = (contentOffset.y + viewportPoint.y) / oldScale

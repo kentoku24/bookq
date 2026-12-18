@@ -320,6 +320,51 @@ final class RemoteImageLoaderTests: XCTestCase {
                          expectedClearGeneration: staleGeneration)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
+    /// Clearing while a fetch is in flight must reject both the late memory
+    /// store and the disk write, even if the fetcher ignores cancellation.
+    func testClearAllCachesDuringFetchDoesNotWriteDisk() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RemoteImageDiskCache(root: root)
+        let loader = RemoteImageLoader(diskCache: disk)
+        loader.diskScopeProvider = { "s" }
+        loader.trackPendingWritesForTesting = true
+        let data = makePNG(width: 80, height: 80)
+        let gate = RemoteImageFetchGate(payload: data)
+        loader.fetcher = { url in await gate.fetch(url) }
+        let url = URL(string: "https://x.example/image/a/clear-race.png")!
+
+        let loadTask = Task { @MainActor in await loader.load(url) }
+        await gate.waitUntilFirstFetchStarts()
+        await loader.clearAllCaches()
+        await gate.releaseAll()
+        let image = await loadTask.value
+        await loader.flushPendingWorkForTesting()
+
+        XCTAssertNil(image)
+        let fileURL = disk.fileURL(for: url, scope: "s")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path),
+                       "late fetch must not write after clear")
+    }
+
+    /// removeAll waits for a running trim and keeps writes made after clear.
+    func testRemoveAllWaitsForPendingTrim() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RemoteImageDiskCache(root: root, byteLimit: 16,
+                                        trimInterval: 1)
+        let url = URL(string: "https://x.example/image/a/trim-race.jpg")!
+        let fileURL = disk.fileURL(for: url, scope: "s")
+        await disk.write(Data(repeating: 1, count: 32), to: fileURL)
+        await disk.removeAll()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // A write after removeAll completes must survive the awaited trim.
+        await disk.write(Data([1]), to: fileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
 }
 
 private actor RemoteImageFetchGate {

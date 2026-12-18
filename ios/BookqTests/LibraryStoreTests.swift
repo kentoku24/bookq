@@ -337,8 +337,10 @@ final class LibraryStoreTests: XCTestCase {
         let s = LibraryStore(api: api())
         let first = Task { await s.load() }
         await gate.waitUntilFirstStarted()
+        let waiterEntered = expectation(description: "forced load waiting")
+        s.forceWaiterObserverForTesting = { waiterEntered.fulfill() }
         let forced = Task { @MainActor in await s.load(force: true) }
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        await fulfillment(of: [waiterEntered], timeout: 2)
         await gate.releaseFirst()
         await first.value
         await forced.value

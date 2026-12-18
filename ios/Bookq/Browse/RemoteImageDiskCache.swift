@@ -38,6 +38,8 @@ actor RemoteImageDiskCache {
     private let trimInterval: Int
     private var writesSinceTrim = 0
     private var trimInProgress = false
+    private var trimTask: Task<Void, Never>?
+    private var clearing = false
     private nonisolated let clearGeneration = DiskClearGeneration()
     private let fm = FileManager.default
 
@@ -80,6 +82,7 @@ actor RemoteImageDiskCache {
     /// already happened (actor serialization closes the race).
     func write(_ data: Data, to fileURL: URL,
                expectedClearGeneration: Int? = nil) {
+        guard !clearing else { return }
         if let expectedClearGeneration,
            expectedClearGeneration != clearGeneration.value {
             return
@@ -98,15 +101,23 @@ actor RemoteImageDiskCache {
             let root = self.root
             let limit = self.byteLimit
             let disk = self
-            Task.detached(priority: .utility) {
-                Self.trim(root: root, limit: limit)
+            let generationBox = self.clearGeneration
+            let generation = generationBox.value
+            let task = Task.detached(priority: .utility) {
+                let remaining = Self.trim(
+                    root: root, limit: limit,
+                    clearGeneration: generationBox,
+                    expectedClearGeneration: generation)
+                _ = remaining
                 await disk.finishTrim()
             }
+            trimTask = task
         }
     }
 
     private func finishTrim() {
         trimInProgress = false
+        trimTask = nil
     }
 
     /// Mark a hit as recently used (LRU). Cheap metadata update.
@@ -116,10 +127,17 @@ actor RemoteImageDiskCache {
                               ofItemAtPath: fileURL.path)
     }
 
-    func removeAll() {
+    /// Invalidate writes/trims from before this clear, wait for any running
+    /// trim to stop touching the directory, then remove the cache root.
+    func removeAll() async {
         clearGeneration.increment()
+        clearing = true
+        let pending = trimTask
+        pending?.cancel()
+        await pending?.value
         writesSinceTrim = 0
         try? fm.removeItem(at: root)
+        clearing = false
     }
 
     func totalBytes() -> Int64 {
@@ -148,7 +166,9 @@ actor RemoteImageDiskCache {
 
     /// Global LRU trim across all scopes under `root`. Keeps 80% of the
     /// cap after crossing it. Runs off the loading path.
-    nonisolated static func trim(root: URL, limit: Int64) {
+    private nonisolated static func trim(root: URL, limit: Int64,
+                                          clearGeneration: DiskClearGeneration? = nil,
+                                          expectedClearGeneration: Int? = nil) {
         guard limit > 0 else { return }
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [
@@ -171,6 +191,11 @@ actor RemoteImageDiskCache {
         files.sort { $0.date < $1.date }
         for file in files {
             guard total > target else { break }
+            if Task.isCancelled { break }
+            if let clearGeneration, let expectedClearGeneration,
+               clearGeneration.value != expectedClearGeneration {
+                break
+            }
             if (try? fm.removeItem(at: file.url)) != nil {
                 total -= file.size
             }

@@ -35,6 +35,8 @@ final class LibraryStore: ObservableObject {
     private var etag: String?
     private var loadedOnce = false
     private var pendingForceWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Test seam: called when a forced load registers as a waiter.
+    var forceWaiterObserverForTesting: (() -> Void)?
     /// Path → node index and leaf-path memo rebuilt whenever the tree
     /// changes. Browse cells ask `leafPaths(under:)` / `node(at:)` on every
     /// visible-cell update; walking the tree per cell was O(cells × tree)
@@ -78,6 +80,7 @@ final class LibraryStore: ObservableObject {
             guard force else { return }
             await withCheckedContinuation { continuation in
                 pendingForceWaiters.append(continuation)
+                forceWaiterObserverForTesting?()
             }
             return
         }
