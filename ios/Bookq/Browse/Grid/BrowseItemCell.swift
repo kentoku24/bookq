@@ -31,6 +31,9 @@ final class BrowseItemCell: UICollectionViewCell {
     private var loadGeneration = 0
     private var modeConstraints: [NSLayoutConstraint] = []
     private var currentModel: BrowseCellModel?
+    private var appliedLayoutMode: AppConfig.LayoutMode?
+    private var appliedLayoutKind: BrowseCellModel.Kind?
+    private var appliedShowsVisibilityToggle: Bool?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -48,6 +51,9 @@ final class BrowseItemCell: UICollectionViewCell {
         imageTask = nil
         loadGeneration += 1
         currentModel = nil
+        appliedLayoutMode = nil
+        appliedLayoutKind = nil
+        appliedShowsVisibilityToggle = nil
         openAction = nil
         offlineAction = nil
         visibilityAction = nil
@@ -237,7 +243,18 @@ final class BrowseItemCell: UICollectionViewCell {
 
         configureOfflineControl(model)
         configureVisibilityControl(model)
-        applyLayout(model.layoutMode, kind: model.kind, showsVisibilityToggle: model.showsVisibilityToggle)
+        // Reconfigure calls this on every progress/offline state update.
+        // Tearing down and rebuilding the layout constraints each time is
+        // unnecessary when the layout inputs did not change.
+        if appliedLayoutMode != model.layoutMode
+            || appliedLayoutKind != model.kind
+            || appliedShowsVisibilityToggle != model.showsVisibilityToggle {
+            applyLayout(model.layoutMode, kind: model.kind,
+                        showsVisibilityToggle: model.showsVisibilityToggle)
+            appliedLayoutMode = model.layoutMode
+            appliedLayoutKind = model.kind
+            appliedShowsVisibilityToggle = model.showsVisibilityToggle
+        }
         loadCover(model)
     }
 

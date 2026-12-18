@@ -62,14 +62,29 @@ private enum OfflinePathEncoding {
             .appendingPathComponent(name)
     }
 
+    /// Scope root of the earlier in-root v2 layout
+    /// (`BookqOffline/pages-v2+sha256/<sha256(scope)>`) that existed before
+    /// the page store moved outside `BookqOffline`. Read as a compatibility
+    /// fallback so pages downloaded by that build remain readable.
+    static func legacyInRootV2ScopeRoot(scopedRoot: URL, pageScopeRoot: URL) -> URL {
+        scopedRoot.deletingLastPathComponent()
+            .appendingPathComponent(pageStoreDirectoryName, isDirectory: true)
+            .appendingPathComponent(pageScopeRoot.lastPathComponent, isDirectory: true)
+    }
+
     /// Shared placement/fallback rule for downloads and both media resolvers.
-    /// v2 hash storage wins; exact raw legacy files remain readable. Dot
-    /// segments never fall back because legacy lookup would interpret them
-    /// as filesystem traversal rather than server data.
+    /// New v2 hash storage wins, then the earlier in-root v2 layout, then
+    /// exact raw legacy files. Dot segments never fall back because legacy
+    /// lookup would interpret them as filesystem traversal rather than server
+    /// data.
     static func localFileURL(scopedRoot: URL, pageScopeRoot: URL,
                              folder: String, name: String) -> URL? {
         let v2 = pageFileURL(pageScopeRoot: pageScopeRoot, folder: folder, name: name)
         if FileManager.default.fileExists(atPath: v2.path) { return v2 }
+        let oldV2Root = legacyInRootV2ScopeRoot(
+            scopedRoot: scopedRoot, pageScopeRoot: pageScopeRoot)
+        let oldV2 = pageFileURL(pageScopeRoot: oldV2Root, folder: folder, name: name)
+        if FileManager.default.fileExists(atPath: oldV2.path) { return oldV2 }
         guard !containsDotSegments(name) else { return nil }
         let legacy = legacyFileURL(scopedRoot: scopedRoot, folder: folder, name: name)
         return FileManager.default.fileExists(atPath: legacy.path) ? legacy : nil
@@ -248,6 +263,14 @@ final class OfflineStore: ObservableObject {
 
     private func pageLeafURL(for leaf: String) -> URL {
         OfflinePathEncoding.pageLeafURL(pageScopeRoot: pageScopeRoot, leaf: leaf)
+    }
+
+    /// Leaf directory of the earlier in-root v2 layout, used only to keep
+    /// such downloads readable/prunable after the store moved outside root.
+    private func legacyInRootPageLeafURL(for leaf: String) -> URL {
+        let oldScopeRoot = OfflinePathEncoding.legacyInRootV2ScopeRoot(
+            scopedRoot: scopedRoot, pageScopeRoot: pageScopeRoot)
+        return OfflinePathEncoding.pageLeafURL(pageScopeRoot: oldScopeRoot, leaf: leaf)
     }
 
     private let mediaPathIndex = OfflineMediaPathIndex()
@@ -506,8 +529,10 @@ final class OfflineStore: ObservableObject {
         var dirty = false
         for (k, rec) in records {
             let hasV2 = fm.fileExists(atPath: pageLeafURL(for: rec.folder).path)
+            let hasOldV2 = fm.fileExists(
+                atPath: legacyInRootPageLeafURL(for: rec.folder).path)
             let hasLegacy = fm.fileExists(atPath: dirURL(for: rec.folder).path)
-            if (!hasV2 && !hasLegacy) || rec.cachedCount <= 0 {
+            if (!hasV2 && !hasOldV2 && !hasLegacy) || rec.cachedCount <= 0 {
                 records.removeValue(forKey: k); dirty = true
             }
         }
@@ -765,6 +790,7 @@ final class OfflineStore: ObservableObject {
         // behind on purpose: pruneOrphans() drops it on the next visit.
         let dirs = targets.map { dirURL(for: $0) }
         let pageDirs = targets.map { pageLeafURL(for: $0) }
+        let oldPageDirs = targets.map { legacyInRootPageLeafURL(for: $0) }
         let scope = lastScope
         Task {
             defer { deleting.remove(pathKey); showToast("削除しました") }
@@ -772,6 +798,7 @@ final class OfflineStore: ObservableObject {
                 if lastScope == scope { records[key(for: t)] = nil }
                 try? fm.removeItem(at: dirs[i])
                 try? fm.removeItem(at: pageDirs[i])
+                try? fm.removeItem(at: oldPageDirs[i])
             }
             if lastScope == scope { persist() }
         }

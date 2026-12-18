@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 import BookqCore
 @testable import Bookq
@@ -249,6 +250,30 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertFalse(page.path.hasPrefix(root.path + "/"),
                        "v2 page store must live outside BookqOffline")
         XCTAssertTrue(page.path.contains("PagesV2"))
+    }
+
+    /// Pages written by the earlier in-root v2 layout
+    /// (`BookqOffline/pages-v2+sha256/...`) must remain readable and must not
+    /// be pruned as orphans after the store moved outside `BookqOffline`.
+    func testEarlierInRootV2PagesRemainReadable() throws {
+        func hash(_ value: String) -> String {
+            SHA256.hash(data: Data(value.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        let oldLeaf = root.appendingPathComponent("pages-v2+sha256")
+            .appendingPathComponent(hash("anon"))
+            .appendingPathComponent(hash("w"))
+        try FileManager.default.createDirectory(at: oldLeaf, withIntermediateDirectories: true)
+        let oldFile = oldLeaf.appendingPathComponent(hash("p.jpg"))
+        try Data([7]).write(to: oldFile)
+
+        let store = OfflineStore(apiProvider: { nil }, scopeProvider: { "anon" }, root: root)
+        store.testPut(OfflineStore.LeafRecord(
+            folder: "w", pageCount: 1, cachedCount: 1, bytes: 1,
+            thumb: nil, names: ["p.jpg"], addedAt: 1, lastReadAt: 1))
+        let reloaded = OfflineStore(apiProvider: { nil }, scopeProvider: { "anon" }, root: root)
+        XCTAssertEqual(reloaded.record(for: "w")?.cachedCount, 1)
+        XCTAssertEqual(reloaded.localFileURL(folder: "w", name: "p.jpg")?.path, oldFile.path)
     }
 
     /// The shared v2 page store is scope-indexed internally and must never be

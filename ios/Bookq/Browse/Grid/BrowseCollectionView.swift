@@ -117,8 +117,17 @@ struct BrowseCollectionView: UIViewRepresentable {
                 collectionView.setCollectionViewLayout(makeLayout(), animated: false)
             }
 
-            let ids = parent.items.map(\.id)
-            modelsById = Dictionary(uniqueKeysWithValues: parent.items.map { ($0.id, $0) })
+            // Defensive dedupe: Dictionary(uniqueKeysWithValues:) and
+            // NSDiffableDataSource both trap on duplicate identifiers. Keep
+            // first occurrence order while ensuring stable unique IDs.
+            var seen = Set<String>()
+            var uniqueItems: [BrowseCellModel] = []
+            uniqueItems.reserveCapacity(parent.items.count)
+            for item in parent.items where seen.insert(item.id).inserted {
+                uniqueItems.append(item)
+            }
+            let ids = uniqueItems.map(\.id)
+            modelsById = Dictionary(uniqueKeysWithValues: uniqueItems.map { ($0.id, $0) })
             var snapshot = NSDiffableDataSourceSnapshot<Section, String>()
             snapshot.appendSections([.main])
             snapshot.appendItems(ids, toSection: .main)
