@@ -425,6 +425,18 @@ fi
 # only inside the xcresult, so failure messages there are inspected as
 # a second signal: retry only when EVERY recorded failure is
 # launch/transport-class.
+#
+# A timeout is not one of them. A product that never shows what a test
+# waits for (waitForExistence → XCTAssert, an XCTWaiter "Exceeded
+# timeout", "Timed out while evaluating UI query") is recorded in the
+# xcresult as an ordinary failure message, and the INFRA pattern below
+# deliberately lists no timeout phrase: a retry could let a slow or
+# broken screen pass on its second attempt and hide the regression.
+# (Idea from ai/ios-reading-ux-rewrite 09bade0b.) The console patterns
+# are meant for xcodebuild's runner-level messages; "timed out waiting"
+# and "encountered an error" there are broad enough that a test failure
+# printing them would still be retried — narrowing them changes which
+# runs retry and is left to its own change.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {

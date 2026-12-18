@@ -22,7 +22,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var tree: [TreeNode] = [] {
         didSet {
             parentIndexCache = nil
-            leafPathsCache = [:]
+            browseCache = nil
         }
     }
     @Published private(set) var generation: Int = 0
@@ -41,8 +41,12 @@ final class LibraryStore: ObservableObject {
     /// the browse queries below apply the uniform download filter:
     /// intermediate folders appear only when they contain downloaded
     /// content, and leaf tiles appear greyed unless readable offline.
-    var offline: OfflineStore?
-    var online: OnlineStatusStore?
+    var offline: OfflineStore? {
+        didSet { browseCache = nil }
+    }
+    var online: OnlineStatusStore? {
+        didSet { browseCache = nil }
+    }
 
     /// Connectivity gate for browse filtering — `connecting` shares the
     /// offline presentation (spec §6).
@@ -223,7 +227,9 @@ final class LibraryStore: ObservableObject {
         // No suspension between the check above and `load` setting
         // `loading` (both on the main actor), so no poll can slip in.
         await load(force: true, refreshVisibility: false)
-        await visibility?.refresh()
+        // Same for visibility: a GET the poll sent before the pull cannot
+        // answer it.
+        await visibility?.refresh(afterChange: true)
     }
 
     /// POST /api/v1/index/refresh (server rescan) then reload unconditionally.
@@ -238,11 +244,100 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Queries
 
-    /// Browse surface — while offline this is `tree` plus synthesized
-    /// nodes for download records missing from the snapshot (spec §8's
-    /// works-record union; web `_mergeOfflineTree`). Online it is `tree`.
-    private var displayTree: [TreeNode] {
-        guard offlineMode, let recs = offline?.records else { return tree }
+    /// The browse surface and its lookups, built once and kept until an
+    /// input changes. Every tile asks `node(at:)` / `leafPaths(under:)`
+    /// on each render (progress bar, download state), and so do the
+    /// shelves, the series header and every search result. Offline the
+    /// surface is the snapshot plus nodes synthesized from the download
+    /// records, which used to be rebuilt on every one of those calls
+    /// (records × tiles walks on the main actor; reviews of
+    /// ai/ios-reading-ux-rewrite and ai/ios-reading-experience-rewrite,
+    /// whose `BrowseIndex` / `ensureDerived` memo the same thing).
+    ///
+    /// Dropped when `tree` changes, when `offline` / `online` are
+    /// replaced, and when the online/offline gate flips. While offline a
+    /// change of the download records rebuilds it only when the surface
+    /// can see it (`offlineTreeInputsChanged`) — opening a chapter stamps
+    /// `lastReadAt` (`touchRead`) and leaves it as it was.
+    private struct BrowseCache {
+        /// Built for the offline surface.
+        var offline: Bool
+        /// `OfflineStore.recordsRevision` it was checked against (0 online).
+        var recordsRevision: Int
+        /// The records the offline surface was built from ([:] online).
+        var records: ServerPathMap<OfflineStore.LeafRecord>
+        var index: BrowseIndex
+        /// `leafPaths(under:)` answers, per path.
+        var leafPaths: ServerPathMap<[String]> = [:]
+    }
+    private var browseCache: BrowseCache?
+    /// How many times the browse surface was built (tests).
+    private(set) var browseBuilds = 0
+
+    /// The current browse surface, rebuilt first when an input changed.
+    private var browse: BrowseIndex {
+        let offlineNow = offlineMode
+        let revision = offlineNow ? (offline?.recordsRevision ?? 0) : 0
+        if let cache = browseCache, cache.offline == offlineNow {
+            if cache.recordsRevision == revision { return cache.index }
+            let records = offline?.records ?? [:]
+            if !Self.offlineTreeInputsChanged(from: cache.records, to: records) {
+                browseCache?.recordsRevision = revision
+                browseCache?.records = records
+                return cache.index
+            }
+        }
+        let records = offlineNow ? (offline?.records ?? [:]) : [:]
+        let index = BrowseIndex(roots: offlineNow ? displayTree(records: records) : tree)
+        browseCache = BrowseCache(offline: offlineNow, recordsRevision: revision,
+                                  records: records, index: index)
+        browseBuilds += 1
+        return index
+    }
+
+    /// Whether the offline surface built from `old` could differ from one
+    /// built from `new`: it reads only usable records (`cachedCount > 0`)
+    /// and, of those, the folder, the page names and the cover — compared
+    /// by bytes, like the keys. Byte counts, page totals and the read /
+    /// added stamps do not show in it.
+    nonisolated static func offlineTreeInputsChanged(
+        from old: ServerPathMap<OfflineStore.LeafRecord>,
+        to new: ServerPathMap<OfflineStore.LeafRecord>) -> Bool {
+        var usable = 0
+        for (path, was) in old where was.cachedCount > 0 {
+            usable += 1
+            guard let now = new[path], now.cachedCount > 0,
+                  ServerPath.same(now.folder, was.folder),
+                  sameBytes(now.thumb, was.thumb),
+                  sameBytes(now.names, was.names) else { return true }
+        }
+        var usableNow = 0
+        for (_, now) in new where now.cachedCount > 0 { usableNow += 1 }
+        return usableNow != usable
+    }
+
+    nonisolated private static func sameBytes(_ a: String?, _ b: String?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case let (a?, b?): return ServerPath.same(a, b)
+        default: return false
+        }
+    }
+
+    nonisolated private static func sameBytes(_ a: [String], _ b: [String]) -> Bool {
+        guard a.count == b.count else { return false }
+        // A `touchRead` copies the record, so the listing is usually the
+        // very same buffer.
+        let shared = a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in pa.baseAddress == pb.baseAddress }
+        }
+        return shared || zip(a, b).allSatisfy { ServerPath.same($0, $1) }
+    }
+
+    /// Offline browse surface — `tree` plus synthesized nodes for download
+    /// records missing from the snapshot (spec §8's works-record union;
+    /// web `_mergeOfflineTree`). Online the surface is `tree` itself.
+    private func displayTree(records recs: ServerPathMap<OfflineStore.LeafRecord>) -> [TreeNode] {
         var merged = tree
         for (_, rec) in recs where rec.cachedCount > 0 && !rec.folder.isEmpty {
             // Web `missing` check parity: only synthesize paths absent from
@@ -293,7 +388,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func node(at path: String) -> TreeNode? {
-        BrowseModel.node(at: path, in: displayTree)
+        browse.node(at: path)
     }
 
     // MARK: - Offline predicates (spec §6 — web app.js parity)
@@ -336,7 +431,7 @@ final class LibraryStore: ObservableObject {
     /// the spec §6 uniform rule applies: intermediate folders only when
     /// their subtree holds downloads, episodes only when this level does.
     func levelFolders(path: String) -> [(path: String, node: TreeNode)] {
-        var entries = BrowseModel.folders(at: path, in: displayTree)
+        var entries = browse.folders(at: path)
         // spec §9 fail-open: offline with no visibility snapshot, the
         // fail-closed isVisible would hide even downloaded works — the
         // download filter below is already the stricter gate.
@@ -357,7 +452,7 @@ final class LibraryStore: ObservableObject {
     /// (subtree download); a `""` record can surface the root self tile
     /// even when the snapshot lost the loose images.
     func selfTiles(path: String) -> [(path: String, node: TreeNode)] {
-        var tiles = BrowseModel.selfTiles(at: path, in: displayTree)
+        var tiles = browse.selfTiles(at: path)
         if let vis = visibility, !vis.showAll,
            !vis.failOpen(isOnline: !offlineMode) {
             tiles = tiles.filter { $0.path.isEmpty || vis.isVisible($0.path) }
@@ -374,40 +469,15 @@ final class LibraryStore: ObservableObject {
         return tiles
     }
 
-    /// Online `leafPaths(under:)` per path, dropped whenever `tree` changes.
-    /// Every browse tile asks on each render (progress bar, download
-    /// state), so an uncached walk ran visible tiles × subtree on the main
-    /// actor at every progress or visibility update (review
-    /// DC_kwDOU81-HM4BOHJA). Offline the tree is synthesized from the
-    /// download records on every call, so it is not cached.
-    private var leafPathsCache: ServerPathMap<[String]> = [:]
-
-    /// All leaf folders under `path` (the path itself when it holds images).
+    /// All leaf folders under `path` (the path itself when it holds
+    /// images). Kept per path with the browse surface — online and
+    /// offline alike — since every tile asks on each render (review
+    /// DC_kwDOU81-HM4BOHJA).
     func leafPaths(under path: String = "") -> [String] {
-        if offlineMode { return walkLeafPaths(under: path) }
-        if let hit = leafPathsCache[path] { return hit }
-        let out = walkLeafPaths(under: path)
-        leafPathsCache[path] = out
-        return out
-    }
-
-    private func walkLeafPaths(under path: String) -> [String] {
-        var out: [String] = []
-        func walk(_ nodes: [TreeNode], _ parent: String) {
-            for n in nodes where n.isFolder {
-                let full = BrowseModel.fullPath(parent, n.name)
-                if BrowseModel.hasOnlyImages(n) { out.append(full) }
-                walk(n.children ?? [], full)
-            }
-        }
-        let start = path.isEmpty ? displayTree : (node(at: path)?.children ?? [])
-        if path.isEmpty {
-            // root itself may directly hold images
-            if displayTree.contains(where: { $0.isImage }) { out.append("") }
-        } else if let n = node(at: path), BrowseModel.hasImages(n) {
-            out.append(path)
-        }
-        walk(start, path)
+        let index = browse
+        if let hit = browseCache?.leafPaths[path] { return hit }
+        let out = index.leafPaths(under: path)
+        browseCache?.leafPaths[path] = out
         return out
     }
 
@@ -494,7 +564,7 @@ final class LibraryStore: ObservableObject {
                 walk(n.children ?? [], full, chain + [full])
             }
         }
-        walk(displayTree, "", [])
+        walk(browse.roots, "", [])
         return out
     }
 

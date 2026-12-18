@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Bookq
 
@@ -16,6 +17,7 @@ final class VisibilityStoreTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        StubURLProtocol.reset()
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -172,4 +174,178 @@ final class VisibilityStoreTests: XCTestCase {
         XCTAssertTrue(s2.isHidden("x"))
         XCTAssertTrue(s2.hasSnapshot)
     }
+
+    // MARK: refresh — one GET in flight, one more pass after a change
+
+    nonisolated private static let visibilityPath = "/api/v1/folder-visibility"
+
+    /// GETs of the snapshot sent so far (PUTs excluded).
+    nonisolated private static func gets() -> Int {
+        StubURLProtocol.requests.filter {
+            $0.request.url?.path == visibilityPath && $0.request.httpMethod != "PUT"
+        }.count
+    }
+
+    nonisolated private static func snapshot(_ owner: String = "o1", rev: Int,
+                                             _ roots: [String]) -> StubURLProtocol.Response {
+        StubURLProtocol.json(["owner": owner, "revision": rev, "hiddenRoots": roots])
+    }
+
+    private func liveStore() -> VisibilityStore {
+        let api = StubURLProtocol.api()
+        return VisibilityStore(apiProvider: { api }, cacheDir: dir)
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<300 where !condition() {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    /// The poll, the online recovery and a pending navigation ask at
+    /// once: they share one GET.
+    func testConcurrentRefreshesShareOneGET() async {
+        StubURLProtocol.reset()
+        let flight = InFlight()
+        StubURLProtocol.asyncHandler = { _ in
+            flight.enter()
+            defer { flight.leave() }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            return Self.snapshot(rev: 1, ["a"])
+        }
+        let s = liveStore()
+        async let a: Void = s.refresh()
+        async let b: Void = s.refresh()
+        async let c: Void = s.refresh()
+        _ = await (a, b, c)
+        XCTAssertEqual(Self.gets(), 1)
+        XCTAssertEqual(flight.peak, 1)
+        XCTAssertEqual(s.status, .ready)
+        XCTAssertTrue(s.isHidden("a"))
+    }
+
+    /// Changes made while a GET is out (two retries here) get exactly
+    /// one more GET, sent after the first is back — never a second GET
+    /// beside it whose answer could land first.
+    func testChangesDuringFlightQueueOneMorePassAfterIt() async {
+        StubURLProtocol.reset()
+        let flight = InFlight()
+        StubURLProtocol.asyncHandler = { _ in
+            flight.enter()
+            defer { flight.leave() }
+            if Self.gets() == 1 { try? await Task.sleep(nanoseconds: 500_000_000) }
+            return Self.snapshot(rev: 1, [])
+        }
+        let s = liveStore()
+        let first = Task { await s.refresh() }
+        await waitUntil { Self.gets() == 1 }
+        s.retry()
+        s.retry()
+        await first.value
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(Self.gets(), 2, "one more GET for both changes")
+        XCTAssertEqual(flight.peak, 1, "the queued GET waits for the one in flight")
+    }
+
+    /// A GET sent before a save and back after it carries the pre-save
+    /// set. It must not bring the folder just hidden back (it used to,
+    /// until the convergence GET 400 ms later): it is dropped and the
+    /// head read once more.
+    func testSaveDuringFlightNeverShowsThePreSaveSet() async throws {
+        StubURLProtocol.reset()
+        StubURLProtocol.asyncHandler = { req in
+            if req.httpMethod == "PUT" { return Self.snapshot(rev: 2, ["A"]) }
+            if Self.gets() == 1 {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                return Self.snapshot(rev: 1, [])
+            }
+            return Self.snapshot(rev: 2, ["A"])
+        }
+        let s = liveStore()
+        let seen = Recorder()
+        let sub = s.$hiddenRoots.sink { seen.values.append($0) }
+        defer { sub.cancel() }
+        let first = Task { await s.refresh() }
+        await waitUntil { Self.gets() == 1 }
+        try await s.setHidden("A", hidden: true)
+        XCTAssertTrue(s.isHidden("A"))
+        let afterSave = seen.values.count
+        await first.value
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(s.isHidden("A"))
+        XCTAssertFalse(seen.values[afterSave...].contains { !$0.contains("A") },
+                       "the hidden folder never came back: \(seen.values)")
+        XCTAssertEqual(Self.gets(), 2, "the pre-save answer is read again")
+        XCTAssertEqual(s.revision, 2)
+    }
+
+    /// An account switch cancels the previous owner's pass: the new
+    /// owner's refresh does not wait for it, the old answer never lands,
+    /// and the old task ending does not unregister the new one.
+    func testAccountSwitchCancelsInFlightRefresh() async {
+        StubURLProtocol.reset()
+        let flight = InFlight()
+        StubURLProtocol.asyncHandler = { _ in
+            let n = Self.gets()
+            if n == 1 {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                return Self.snapshot("o1", rev: 2, ["old"])
+            }
+            flight.enter()
+            defer { flight.leave() }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            return Self.snapshot("o2", rev: 1, ["new"])
+        }
+        let s = liveStore()
+        // o1 is signed in (an owner-less store has no account to leave).
+        s.testApply(owner: "o1", revision: 1, roots: ["kept"])
+        let first = Task { await s.refresh() }
+        await waitUntil { Self.gets() == 1 }
+        s.accountChanged()
+        await s.refresh()
+        XCTAssertEqual(Self.gets(), 2, "the new owner's GET did not join the old one")
+        XCTAssertEqual(s.owner, "o2")
+        XCTAssertTrue(s.isHidden("new"))
+        await first.value
+        try? await Task.sleep(nanoseconds: 450_000_000)   // the old answer arrives
+        XCTAssertEqual(s.owner, "o2")
+        XCTAssertFalse(s.isHidden("old"))
+
+        async let a: Void = s.refresh()
+        async let b: Void = s.refresh()
+        _ = await (a, b)
+        XCTAssertEqual(Self.gets(), 3, "still one GET for concurrent callers")
+        XCTAssertEqual(flight.peak, 1)
+    }
+}
+
+/// Requests in flight at once, from the stub's handler (any thread).
+private final class InFlight: @unchecked Sendable {
+    private let lock = NSLock()
+    private var now = 0
+    private var maxSeen = 0
+
+    func enter() {
+        lock.lock()
+        now += 1
+        maxSeen = max(maxSeen, now)
+        lock.unlock()
+    }
+
+    func leave() {
+        lock.lock()
+        now -= 1
+        lock.unlock()
+    }
+
+    var peak: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return maxSeen
+    }
+}
+
+@MainActor
+private final class Recorder {
+    var values: [Set<String>] = []
 }

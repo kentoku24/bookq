@@ -42,8 +42,15 @@ final class OfflineStore: ObservableObject {
     }
 
     @Published private(set) var records: ServerPathMap<LeafRecord> = [:] {
-        didSet { refreshFileIndex() }
+        didSet {
+            recordsRevision &+= 1
+            refreshFileIndex()
+        }
     }
+    /// Bumped on every change to `records`. What is derived from them
+    /// (LibraryStore's offline browse surface) compares this number
+    /// instead of the records on every read.
+    private(set) var recordsRevision = 0
     @Published private(set) var downloading: ServerPathSet = []
     @Published private(set) var stopping: ServerPathSet = []
     @Published private(set) var listing: ServerPathSet = []

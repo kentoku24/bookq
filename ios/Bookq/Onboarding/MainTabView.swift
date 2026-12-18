@@ -65,8 +65,11 @@ struct MainTabView: View {
             // subsequent online transition (onChange below). A dead
             // server never blocks this first paint.
             online.start()
-            // Already online (re-login remount): onChange only fires on
-            // transitions, so prime the same reconciliation directly.
+            // Already online (re-login remount): start() keeps the state
+            // and onChange only fires on transitions, so prime the same
+            // reconciliation directly. Otherwise start() just moved to
+            // connecting and onChange runs it on the way to online — one
+            // of the two, never both.
             if online.isOnline { model.onlineRecovered() }
         }
         .onChange(of: online.state) { _, st in

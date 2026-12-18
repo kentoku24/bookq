@@ -46,7 +46,21 @@ final class VisibilityStore: ObservableObject {
 
     private var hiddenNorm: [String: String] = [:]   // normKey → original
     private var appliedSig = ""
+    /// The GET pass in flight. A `refresh()` made meanwhile waits for it
+    /// instead of sending a second GET.
     private var refreshTask: Task<Void, Never>?
+    /// Tags `refreshTask`: a pass that an account switch cancelled must
+    /// not clear the registration of the pass that replaced it.
+    private var refreshTaskSeq = 0
+    /// Something changed after the GET in flight was sent (a save, the
+    /// show-all toggle, a retry, a pull): the pass reads once more when
+    /// that GET is back — once, however many changes came in meanwhile.
+    private var refreshQueued = false
+    /// Bumped by every successful save. A GET sent before the save that
+    /// comes back after it carries the pre-save hidden set; adopted
+    /// verbatim (`allowDownrev`), it brought a folder the user had just
+    /// hidden back until the convergence GET hid it again.
+    private var saveGeneration = 0
     private var coalesceTask: Task<Void, Never>?
     private var convergenceSent = false
     /// Bumped on account/server switch — in-flight refreshes whose
@@ -126,6 +140,12 @@ final class VisibilityStore: ObservableObject {
         status = .loading
         lastError = nil
         coalesceTask?.cancel()
+        // The previous owner's GET must neither run on nor hold up the
+        // new owner's first refresh.
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshTaskSeq += 1
+        refreshQueued = false
         accountEpoch += 1
         objectWillChange.send()
     }
@@ -183,12 +203,48 @@ final class VisibilityStore: ObservableObject {
 
     // MARK: - Network
 
-    /// `refresh()` — one in-flight GET; queued refresh coalesces (400ms).
-    func refresh() async {
+    /// `refresh()` — at most one GET in flight. The 3 s poll, the online
+    /// recovery and a pending navigation often ask at once; a call made
+    /// while a GET is out waits for that GET instead of sending another,
+    /// so an older answer can no longer land after a newer one.
+    ///
+    /// `afterChange`: the caller's state changed after the GET in flight
+    /// was sent (pull-to-refresh, the show-all toggle, a retry, a 409, the
+    /// post-save convergence), so that GET cannot stand in for it. The
+    /// pass then reads once more when the GET is back.
+    ///
+    /// An account switch cancels the pass; whoever was waiting on it
+    /// returns without a snapshot, as a GET sent before the switch always
+    /// did. (From ai/ios-reading-ux-rewrite 99d8fc28 / 4b8a5209.)
+    func refresh(afterChange: Bool = false) async {
+        if afterChange { refreshQueued = true }
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let epoch = accountEpoch
+        refreshTaskSeq += 1
+        let seq = refreshTaskSeq
+        let task = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                // This pass answers every change queued before it starts.
+                self.refreshQueued = false
+                await self.performRefresh()
+            } while self.refreshQueued && epoch == self.accountEpoch
+            if self.refreshTaskSeq == seq { self.refreshTask = nil }
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    /// One GET of the snapshot, adopted when it lands.
+    private func performRefresh() async {
         guard let api = apiProvider() else { status = .error; lastError = .fetch; return }
         let cached = owner.flatMap { readCache(owner: $0) }
         let prevStatus = status
         let epoch = accountEpoch
+        let saves = saveGeneration
         do {
             // 3s timeout — GET_TIMEOUT_MS parity
             let snap = try await withThrowingTaskGroup(of: VisibilitySnapshot.self) { group in
@@ -202,6 +258,9 @@ final class VisibilityStore: ObservableObject {
                 return v
             }
             guard epoch == accountEpoch else { return }  // account switched mid-flight
+            // A save landed while this GET was out, so its answer may be
+            // from before the save: read again instead of adopting it.
+            guard saves == saveGeneration else { refreshQueued = true; return }
 
             let downrev = (snap.owner == owner) && (snap.revision < revision)
             status = .ready; readOnly = false; lastError = nil
@@ -247,7 +306,7 @@ final class VisibilityStore: ObservableObject {
         coalesceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            await self?.refresh()
+            await self?.refresh(afterChange: true)
         }
     }
 
@@ -255,7 +314,7 @@ final class VisibilityStore: ObservableObject {
     func retry() {
         lastError = nil
         objectWillChange.send()
-        Task { await refresh() }
+        Task { await refresh(afterChange: true) }
     }
 
     // MARK: - Predicates
@@ -397,6 +456,7 @@ final class VisibilityStore: ObservableObject {
         do {
             let snap = try await api.setFolderVisibility(
                 root: root, hidden: hidden, owner: owner ?? "")
+            saveGeneration += 1
             status = .ready; readOnly = false; lastError = nil
             if snap.owner != owner || snap.revision >= revision {
                 applySnapshot(owner: snap.owner, revision: snap.revision,
@@ -417,7 +477,7 @@ final class VisibilityStore: ObservableObject {
                 // Owner the page booted under is stale — pull the server's
                 // authoritative owner/snapshot instead of writing elsewhere.
                 status = .error; lastError = .owner
-                Task { await refresh() }
+                Task { await refresh(afterChange: true) }
                 throw SaveError.conflict
             }
             lastError = .save; throw SaveError.save

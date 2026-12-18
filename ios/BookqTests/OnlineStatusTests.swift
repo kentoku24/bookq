@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Bookq
 
@@ -125,6 +126,40 @@ final class OnlineStatusTests: XCTestCase {
 
     // MARK: - Triggers
 
+    /// The shell calls start() on every mount. Remounted while already
+    /// online (re-login), it must not demote to connecting and probe
+    /// again — the browse grid would sit under the offline filter until
+    /// the probe came back.
+    func testStartDoesNotDemoteAlreadyOnline() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+        let s = makeStore(api: StubURLProtocol.api())
+        _ = await s.connect().value
+        XCTAssertEqual(s.state, .online)
+        let hits = healthHits()
+        let states = StateRecorder()
+        let sub = s.$state.dropFirst().sink { states.values.append($0) }
+        defer { sub.cancel() }
+
+        s.start()
+        XCTAssertEqual(s.state, .online)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(s.state, .online)
+        XCTAssertEqual(states.values, [], "no connecting step in between")
+        XCTAssertEqual(healthHits(), hits, "no second probe")
+    }
+
+    /// From offline (the first mount) start() is still the boot cycle.
+    func testStartFromOfflineRunsOneCycle() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+        let s = makeStore(api: StubURLProtocol.api())
+        s.start()
+        XCTAssertEqual(s.state, .connecting)
+        s.start()                                  // a second mount joins it
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(s.state, .online)
+        XCTAssertEqual(healthHits(), 1)
+    }
+
     /// Explicit retry from offline starts a fresh cycle (badge tap).
     func testRetryStartsNewCycleFromOffline() async {
         StubURLProtocol.failWith = .notConnectedToInternet
@@ -195,4 +230,9 @@ final class OnlineStatusTests: XCTestCase {
             URLQueryItem(name: "online_check", value: "1")) == true)
         XCTAssertEqual(req.value(forHTTPHeaderField: "X-Online-Check"), "1")
     }
+}
+
+@MainActor
+private final class StateRecorder {
+    var values: [OnlineStatusStore.State] = []
 }
