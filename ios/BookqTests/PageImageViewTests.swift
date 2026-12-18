@@ -47,7 +47,7 @@ final class PageImageViewTests: XCTestCase {
                                      aspectRatioFile: nil)
         pipeline.configure(ImagePipeline.Configuration(
             scope: "page-image.test|anon",
-            fetch: { _ in throw URLError(.notConnectedToInternet) },
+            fetch: { _, _ in throw URLError(.notConnectedToInternet) },
             offlineFile: { _ in file }))
         return pipeline
     }

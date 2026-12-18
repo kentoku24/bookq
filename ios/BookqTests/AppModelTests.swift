@@ -147,6 +147,65 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.pairSuppressedEpoch, -1)
     }
 
+    // MARK: - Credential scope
+
+    /// Nothing listens on the discard port: a probe fails fast with a
+    /// connection error, and no request reaches a real server.
+    private static let deadServer = "http://127.0.0.1:9"
+
+    /// Every rebuild retires the previous client — clearing the server
+    /// too — and a retired client throws before touching the network.
+    func testConfigureAPIRetiresPreviousClient() async throws {
+        let model = AppModel()
+        model.config.serverURLString = Self.deadServer
+        model.configureAPI()
+        let first = try XCTUnwrap(model.api)
+        XCTAssertTrue(first.isCurrent)
+
+        model.configureAPI()
+        let second = try XCTUnwrap(model.api)
+        XCTAssertFalse(first.isCurrent)
+        XCTAssertTrue(second.isCurrent)
+        do {
+            _ = try await first.version()
+            XCTFail("expected staleCredentialScope")
+        } catch APIError.staleCredentialScope {
+        } catch {
+            XCTFail("expected staleCredentialScope, got \(error)")
+        }
+
+        model.config.serverURLString = ""
+        model.configureAPI()
+        XCTAssertNil(model.api)
+        XCTAssertFalse(second.isCurrent)
+    }
+
+    /// A boot whose client was rebuilt while its probe was out (re-login,
+    /// server switch) leaves phase and error to the newer client — an old
+    /// server's failure or 401 must not land on the new one.
+    func testStaleBootDoesNotReportError() async {
+        let model = AppModel()
+        model.config.serverURLString = Self.deadServer
+        model.configureAPI()
+        let boot = Task { await model.boot() }
+        // boot() sets .ready synchronously, right before its probe awaits.
+        while model.phase != .ready { await Task.yield() }
+        model.configureAPI()
+        await boot.value
+        XCTAssertNil(model.bootError)
+        XCTAssertEqual(model.phase, .ready)
+    }
+
+    /// The same boot with its client still current does report the failure
+    /// (guards the test above against passing for the wrong reason).
+    func testCurrentBootReportsError() async {
+        let model = AppModel()
+        model.config.serverURLString = Self.deadServer
+        model.configureAPI()
+        await model.boot()
+        XCTAssertNotNil(model.bootError)
+    }
+
     /// `-uitestReset` also clears Documents/ — offline download scopes
     /// (`works.json` + files) live there, outside UserDefaults.
     func testUITestResetWipesOfflineDownloads() throws {

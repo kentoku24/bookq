@@ -120,12 +120,15 @@ final class AppModel: ObservableObject {
         // stored value for that one session — the next cold start falls
         // back to the stale one. Writing it through @AppStorage makes the
         // injected URL persist.
-        if let injected = Self.injectedServerURL(),
-           injected != config.serverURLString {
+        let injectedURL = Self.injectedServerURL()
+        if let injected = injectedURL, injected != config.serverURLString {
             print("[bookq] serverURL injected → \(injected)")
             config.serverURLString = injected
         }
-        auth.restore()
+        // An injected URL repoints the app without the logout every other
+        // server switch performs: the stored pair is restored only when it
+        // was minted by the server the app now points at.
+        auth.restore(boundTo: config.baseURL, allowUnbound: injectedURL == nil)
         // Definitive session death (refresh rejected 400/401) — Android
         // AppModel.sessionExpired parity: a live Ready session drops to
         // Login; AuthManager already ran logout().
@@ -142,7 +145,8 @@ final class AppModel: ObservableObject {
             auth.testSeed(TokenPair(TokenPairResponse(
                 access_token: token, token_type: "Bearer",
                 expires_in: 3600,
-                refresh_token: Self.injectedTestRefreshToken() ?? "")))
+                refresh_token: Self.injectedTestRefreshToken() ?? "")),
+                origin: config.baseURL)
         }
         // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
         // every launch starts from clean persisted state. Local keys are
@@ -267,6 +271,12 @@ final class AppModel: ObservableObject {
 
     /// (Re)build the API client after a server URL change or login.
     func configureAPI() {
+        // Every rebuild starts a new credential scope: the previous client —
+        // still referenced by a running request, 202 retry loop, poll or 401
+        // refresh — stops attaching tokens from the shared box, which now
+        // belong to the replacement server or account. Before the guard:
+        // clearing the server must retire the old client too.
+        let lease = auth.credentialScope.advance()
         guard let base = config.baseURL else {
             api = nil
             imageAPI.set(nil)
@@ -288,7 +298,7 @@ final class AppModel: ObservableObject {
                            session: URLSession(configuration: cfg),
                            tokenProvider: { [box = auth.tokenBox] in box.token },
                            tokenRefresher: { [weak self] in
-                               await self?.auth.refreshAccessToken()
+                               await self?.refreshAccessToken(for: lease)
                            },
                            reporter: ConnectivityReporter(
                                success: { [weak self] in
@@ -296,7 +306,8 @@ final class AppModel: ObservableObject {
                                },
                                unreachable: { [weak self] in
                                    Task { @MainActor in self?.online.reportFail() }
-                               }))
+                               }),
+                           lease: lease)
         self.api = api
         imageAPI.set(api)
         let library = LibraryStore(api: api)
@@ -308,6 +319,15 @@ final class AppModel: ObservableObject {
         syncImageScope()
         progress.attach(ProgressSync(api: api))
         configurePair()
+    }
+
+    /// The API client's 401 recovery. Checked here, on the main actor
+    /// where `configureAPI` runs, and in the same turn in which
+    /// `AuthManager` fixes the refresh target: a client retired while its
+    /// 401 hopped over must not rotate the replacement session's token.
+    func refreshAccessToken(for lease: CredentialScope.Lease) async -> String? {
+        guard lease.isCurrent else { return nil }
+        return await auth.refreshAccessToken()
     }
 
     /// The image cache scope — the same "host|email" string the offline
@@ -525,6 +545,9 @@ final class AppModel: ObservableObject {
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
         do {
             _ = try await Self.withTimeout(seconds: 15) { try await api.version() }
+            // A server switch or re-login rebuilt the client while the
+            // probe was out: the boot() that came with it owns the phase.
+            guard api === self.api else { return }
             // Account switch — the previous user's per-account state
             // (visibility, offline records) must not bleed through. The
             // store itself knows the previous owner (auth.user is nil
@@ -540,9 +563,12 @@ final class AppModel: ObservableObject {
             pair.bootResume()
             print("[bookq] boot: probe ok")
         } catch APIError.unauthorized {
+            // An old server's 401 must not send the new server to login.
+            guard api === self.api else { return }
             phase = .login
             print("[bookq] boot: unauthorized → login")
         } catch {
+            guard api === self.api else { return }
             bootError = error.localizedDescription
             print("[bookq] boot: probe failed → stays ready (offline): \(error)")
         }

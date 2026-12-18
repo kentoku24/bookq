@@ -857,6 +857,12 @@ actor ImagePipeline {
                     ? .keep : .unreachable
             case .decode, .protocolError:
                 return .unreachable
+            // The client was replaced (server or account switch) or the URL
+            // belongs to the previous server: neither says anything about
+            // this server's reachability, so the backoff and the disk stay
+            // untouched — the epoch bump drops the job anyway.
+            case .staleCredentialScope, .foreignOrigin:
+                return .abandoned
             }
         }
         return .unreachable
@@ -1074,7 +1080,8 @@ actor ImagePipeline {
             switch api {
             case .status(let status): return .unavailable(status: status)
             case .unauthorized(let status): return .unavailable(status: status)
-            case .decode, .protocolError: return .unavailable(status: nil)
+            case .decode, .protocolError, .staleCredentialScope, .foreignOrigin:
+                return .unavailable(status: nil)
             }
         }
         if let url = error as? URLError, url.code == .cancelled { return .cancelled }
