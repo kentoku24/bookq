@@ -28,7 +28,7 @@ final class PerfMonitorTests: XCTestCase {
         suiteName = "PerfMonitorTests-\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         prefs = ReaderPreferences(defaults: defaults)
-        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        Self.clearProgress()
         progress = ReadingProgressStore(scopeProvider: { Self.scope })
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("PerfMonitorTests-\(UUID().uuidString)", isDirectory: true)
@@ -60,9 +60,19 @@ final class PerfMonitorTests: XCTestCase {
         }
         opened = []
         defaults.removePersistentDomain(forName: suiteName)
-        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        // After the closes above: each one saves the book's position.
+        Self.clearProgress()
         try? FileManager.default.removeItem(at: root)
         StubURLProtocol.reset()
+    }
+
+    /// The reading position this class leaves behind: every close saves
+    /// it (v2), and a book reopened at another page materializes other
+    /// spreads than the tests wait for. v1 too, which a fresh store would
+    /// migrate.
+    private static func clearProgress() {
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.v1StorageKey(scope: scope))
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: scope))
     }
 
     // MARK: - Switch
