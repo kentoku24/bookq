@@ -429,8 +429,13 @@ final class LibraryStore: ObservableObject {
 
     /// spec §6 tile predicate: grey when offline/connecting and the tile's
     /// own leaf record is absent (mixed self-tiles judge their own record).
-    func tileUnavailable(path: String, episodeLike: Bool) -> Bool {
-        offlineMode && episodeLike && !readable(path)
+    /// `isOnline` is the connectivity the calling view observes itself —
+    /// this store publishes nothing when only connectivity flips, so a
+    /// grid cell judging by it alone stayed un-greyed after a drop. nil =
+    /// this store's own `online`.
+    func tileUnavailable(path: String, episodeLike: Bool, isOnline: Bool? = nil) -> Bool {
+        let offlineNow = isOnline.map { !$0 } ?? offlineMode
+        return offlineNow && episodeLike && !readable(path)
     }
 
     /// Folder entries for a browse level. Visibility is judged per full
