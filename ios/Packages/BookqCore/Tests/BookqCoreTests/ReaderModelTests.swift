@@ -347,6 +347,39 @@ final class ReaderModelTests: XCTestCase {
                                                 dy: 0))
     }
 
+    func testZoomContentOffsetKeepsTouchPointAnchored() {
+        // Zoom 1x -> 3x with the touch at the center of a 390pt page:
+        // the content point under the finger stays in the middle.
+        let offset = PageTurnMath.zoomContentOffset(
+            contentOffset: .zero,
+            viewportPoint: CGPoint(x: 195, y: 300),
+            oldScale: 1, newScale: 3)
+        XCTAssertEqual(offset.x, 195 * 3 - 195, accuracy: 0.001)
+        XCTAssertEqual(offset.y, 300 * 3 - 300, accuracy: 0.001)
+
+        // Round trip back to 1x returns to the original offset.
+        let back = PageTurnMath.zoomContentOffset(
+            contentOffset: offset,
+            viewportPoint: CGPoint(x: 195, y: 300),
+            oldScale: 3, newScale: 1)
+        XCTAssertEqual(back.x, 0, accuracy: 0.001)
+        XCTAssertEqual(back.y, 0, accuracy: 0.001)
+    }
+
+    func testZoomContentOffsetAccountsForScrollOffset() {
+        // Already scrolled/zoomed: the viewport point is relative to the
+        // visible bounds, not the raw bounds coordinates a gesture reports.
+        let offset = CGPoint(x: 100, y: 50)
+        let viewport = CGPoint(x: 40, y: 20)
+        let next = PageTurnMath.zoomContentOffset(
+            contentOffset: offset, viewportPoint: viewport,
+            oldScale: 2, newScale: 4)
+        // Content point under finger before: (100+40)/2, (50+20)/2
+        // After: contentX*4 - 40
+        XCTAssertEqual(next.x, (140.0 / 2) * 4 - 40, accuracy: 0.001)
+        XCTAssertEqual(next.y, (70.0 / 2) * 4 - 20, accuracy: 0.001)
+    }
+
     func testDragDirectionRejectsVerticalDominant() {
         // |dx| > decideDistance but |dy| larger → still undecided.
         XCTAssertNil(PageTurnMath.dragDirection(dx: 20, dy: 30))

@@ -466,7 +466,29 @@ final class ReaderPagerUIView: UIView, UIGestureRecognizerDelegate {
         }
         let landing = work.spreads[target].first ?? pageIdx
         let targetChanged = target != posTarget
+        if targetChanged {
+            // A spread left behind must not keep its zoom: otherwise
+            // swiping back to it flips currentSpreadZoomed() back on and
+            // cancels the drag midway. Match the web: turning resets fit.
+            for cell in activeCells.values {
+                cell.resetZoomForLayoutChange()
+            }
+        }
         if animated {
+            // Long jumps (slider / overview / End key) should not flash
+            // through every intermediate spread and start a load for each.
+            // Teleport to two spreads before the target, then animate the
+            // final stretch.
+            let delta = CGFloat(target) - pos
+            if abs(delta) > 2 {
+                stopChase()
+                posAnimating = false
+                pos = CGFloat(target) - (delta > 0 ? 2 : -2)
+                settled = false
+                syncCells(forceTierRefresh: false)
+                renderPosition()
+                updateNeighborPreviews()
+            }
             animatePos(to: target)
         } else {
             stopChase()
@@ -663,9 +685,17 @@ final class ReaderPagerUIView: UIView, UIGestureRecognizerDelegate {
         case .changed:
             let t = gr.translation(in: self)
             if dragBase == nil {
-                guard !posAnimating, !currentSpreadZoomed(),
+                guard !currentSpreadZoomed(),
                       PageTurnMath.dragDirection(dx: t.x, dy: t.y) != nil else {
                     return
+                }
+                if posAnimating {
+                    // Grab a turn mid-animation instead of dropping the
+                    // whole swipe: retarget from the current interpolated
+                    // position so the finger takes over seamlessly.
+                    stopChase()
+                    posAnimating = false
+                    posTarget = Int(pos.rounded())
                 }
                 dragBase = pos
                 dragTransBase = t.x
@@ -952,12 +982,21 @@ final class ZoomablePageView: UIScrollView, UIScrollViewDelegate,
         failureIcon.isAccessibilityElement = false
         addSubview(failureIcon)
 
-        retryButton.setTitle("再読み込み", for: .normal)
-        retryButton.titleLabel?.font = .preferredFont(forTextStyle: .caption2)
-        retryButton.tintColor = .white
-        retryButton.backgroundColor = UIColor(white: 0.25, alpha: 1)
+        var retryConfig = UIButton.Configuration.filled()
+        retryConfig.title = "再読み込み"
+        retryConfig.baseBackgroundColor = UIColor(white: 0.25, alpha: 1)
+        retryConfig.baseForegroundColor = .white
+        retryConfig.contentInsets = NSDirectionalEdgeInsets(
+            top: 6, leading: 12, bottom: 6, trailing: 12)
+        retryConfig.titleTextAttributesTransformer =
+            UIConfigurationTextAttributesTransformer { incoming in
+                var out = incoming
+                out.font = .preferredFont(forTextStyle: .caption2)
+                return out
+            }
+        retryButton.configuration = retryConfig
         retryButton.layer.cornerRadius = 8
-        retryButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+        retryButton.clipsToBounds = true
         retryButton.isHidden = true
         retryButton.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
         addSubview(retryButton)
@@ -1025,6 +1064,12 @@ final class ZoomablePageView: UIScrollView, UIScrollViewDelegate,
             contentSize = bounds.size
         }
         panGestureRecognizer.isEnabled = false
+        pinchActiveState = false
+        pinchStartZoom = 1
+        if zoomedState {
+            zoomedState = false
+            onZoomChange?(false)
+        }
     }
 
     func setPage(pageIdx: Int,
@@ -1214,15 +1259,21 @@ final class ZoomablePageView: UIScrollView, UIScrollViewDelegate,
             let target = min(max(pinchStartZoom * gr.scale, 1),
                              maximumZoomScale)
             guard target > 1 else { break }
-            let anchor = gr.location(in: self)
+            // `location(in: self)` is in the scroll view's bounds space
+            // (already includes contentOffset). Convert to a viewport
+            // point before anchoring, or the offset gets added twice and
+            // the zoom center drifts toward the bottom-right.
+            let boundsPoint = gr.location(in: self)
+            let viewportPoint = CGPoint(
+                x: boundsPoint.x - contentOffset.x,
+                y: boundsPoint.y - contentOffset.y)
             let oldScale = max(zoomScale, 0.001)
-            let contentAnchor = CGPoint(
-                x: (contentOffset.x + anchor.x) / oldScale,
-                y: (contentOffset.y + anchor.y) / oldScale)
+            let newOffset = PageTurnMath.zoomContentOffset(
+                contentOffset: contentOffset,
+                viewportPoint: viewportPoint,
+                oldScale: oldScale,
+                newScale: target)
             setZoomScale(target, animated: false)
-            let newOffset = CGPoint(
-                x: contentAnchor.x * target - anchor.x,
-                y: contentAnchor.y * target - anchor.y)
             contentOffset = clampedOffset(newOffset, scale: target)
         case .ended, .cancelled:
             if gr.state == .ended, gr.scale < 0.75, zoomScale <= 1.05 {

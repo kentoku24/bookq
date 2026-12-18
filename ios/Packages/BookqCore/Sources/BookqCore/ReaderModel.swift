@@ -84,6 +84,20 @@ public enum PageTurnMath {
     /// motion. Settled spreads upgrade to the full rendition.
     public static let fastPageWidth = 1600
 
+    /// New `contentOffset` after changing zoom from `oldScale` to
+    /// `newScale` while keeping the content under `viewportPoint`
+    /// (view-local, offset already subtracted) anchored.
+    public static func zoomContentOffset(contentOffset: CGPoint,
+                                         viewportPoint: CGPoint,
+                                         oldScale: CGFloat,
+                                         newScale: CGFloat) -> CGPoint {
+        guard oldScale > 0 else { return contentOffset }
+        let contentX = (contentOffset.x + viewportPoint.x) / oldScale
+        let contentY = (contentOffset.y + viewportPoint.y) / oldScale
+        return CGPoint(x: contentX * newScale - viewportPoint.x,
+                       y: contentY * newScale - viewportPoint.y)
+    }
+
     /// Direction verdict: nil until the drag is clearly horizontal
     /// (|dx| > decideDistance and |dx| > |dy|). +1 = forward (drag right),
     /// -1 = backward (drag left) — the manga/RTL convention shared with
