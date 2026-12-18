@@ -299,6 +299,26 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
 - 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
   届いたら 0.15 秒フェードイン。
+- メモリに無いページは、まずメモリにあるものを出す。同じ URL の別サイズのデコードが
+  あればそれ、無ければ同じページの別のレンディション（ページ一覧の `/thumb?w=400`、
+  スクラバーの `w=200`、ブラウズの表紙など、`ImagePipeline.cachedPlaceholder`）を
+  仮の画像として出す。ページ一覧やスクラバーで遠くへ飛んだ直後も、枠ではなく
+  粗い目的のページがすぐ見える。仮の画像のために取得はしない（2 段の取得は持ち込んで
+  いない）。仮の画像はページそのものではないので、縦横比を報告せず（配置を
+  動かさない）、性能の計測の「表示した」に数えず（`showsOwnImage`）、スピナーは
+  出したままにし、ページの読み込みが失敗したら消して ⚠ の枠にする。拡大の再デコードは
+  ページ自身のリクエストから決め、本物の画像が届いたらフェードなしで置き換える
+  （`PageImageViewTests`、ページ一覧からのジャンプは `ReaderJumpPlaceholderTests`）。
+  同じページかどうかは `BookqCore.ImagePageKey` で決める: ルート（`view`・`image`・
+  `thumb`）の後ろのパスをパーセントエスケープを戻したバイト列で比べ、クエリは見ない
+  ので、NFC と NFD の名前は別のページのまま。`thumb-sprite` は 1 ページではないので
+  対象外。`ai/ios-reading-experience-rewrite` c91d5d76（高画質の読み込み中も軽い版を
+  出し続ける）と `ai/ios-reading-ux-rewrite` 9e322b88 の考え方を、取得を増やさない形で
+  入れた。
+- UI テストでは確かめていない。ページの画像はページャー（1 つのアクセシビリティ要素）
+  の中にあって XCUITest から見えず、仮の画像が見えている短い間をとらえるには
+  テスト専用の表示と遅いネットワークが要るため、セッション・ページャー・ページの
+  ビューをそのまま使う単体テスト（`ReaderJumpPlaceholderTests`）で確かめている。
 - ページの縦横比: `/api/v1/images` の任意フィールド `sizes`（画像ヘッダから読んだ
   ページ寸法、#735）を `AspectRatioStore` に入れ、画像が届く前から正しい形で並べる。
   ツリーから組み立てた章は名前しか持たないため、開いた直後に現在の章と前後の章の
@@ -473,6 +493,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   表紙（`/thumb/`・`thumb-sprite`。ページ一覧のサムネイルも含む）に 1/4、ページ
   （`/view/`・`/image/`）に残りを割り当て、別々の `NSCache` に入れるので、大きな
   ページが表紙を追い出さない（`BookqCore.ImageCacheClass` / `ImageMemoryBudget`）。
+  ページ（`ImagePageKey`）ごとに、メモリにデコードがある URL を最大 6 つ控えておき、
+  リーダーのページの仮の画像を探すのに使う（`largestOtherRendition`）。
 - ディスクは `Caches/BookqImages/<sha256(scope) 先頭16>/<sha256(url)>`、1.5GB 超で 80% まで
   古い順に削る（書き込み 32 回に 1 回、裏で確かめる）。scope は `host|email` —
   アカウント・サーバーごとに分かれる。
@@ -496,6 +518,20 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - 古いバイトのデコードが新しいバイトの結果を上書きしないよう、メモリキャッシュは
   URL ごとの版を持つ。取得の前に版を控え、差し替えで版が進んでいたら、そのデコードは
   呼び出し元には返すがキャッシュには入れない。
+- 端末の中のバイトがデコードできないとき（`ByteSource`）: オフライン保存のファイル
+  なら、そのファイルには触らず、ディスクキャッシュ → ネットワークの順に読み直す。
+  ディスクキャッシュのバイトなら、そのエントリがまだ同じバイトのときだけ消して
+  （`ImageDiskCache.removeIfUnchanged`。比べて消すのを書き込みと同じロックの中で行う
+  ので、再検証が直したばかりのバイトは消さない）、ネットワークから 1 回だけ取り直す。
+  取り直したバイトは普通の取得と同じくディスクキャッシュに入るので、オフライン保存の
+  ファイルが壊れたページも、次からはディスクキャッシュから出る。読む元は先へ進む
+  だけなので、1 回の読み込みでネットワークへ行くのは多くて 1 回。ネットワークの
+  バイトがデコードできなければそこで失敗にする。取り消された読み込み（デコードの枠を
+  待つ間のキャンセルなど）は `.decodeFailed` にならないので、消しも取り直しもしない。
+  `ai/ios-reading-ux-rewrite` の `evictUndecodableBytes`（866a38fb、バイトが同じときだけ
+  消す）とオフラインの壊れたファイルの扱い（58dbe1e0）、`ai/ios-reading-experience-rewrite`
+  の壊れたディスクのファイルからネットワークへ戻る考え方（ee2c7833）を、こちらの
+  データジョブの形に合わせて入れた。
 - `configure`/`reset` で epoch を進め、それ以前に始まったジョブの結果はキャッシュに
   書かない。設定画面に画像キャッシュの容量と消去がある。
 - 消去（`ImageDiskCache.clear`）は世代を進めてから、ルートを `BookqImages.trash-<uuid>`
@@ -538,7 +574,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
 
 | 区間（HUD の名前） | 始まり | 終わり |
 |---|---|---|
-| めくり（`turn`） | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップがビューにあり、そのどれかが画面内に入った最初のフレーム |
+| めくり（`turn`） | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム |
 | 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
 | 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
 | hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |
@@ -814,8 +850,10 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   （または `BOOKQ_UI_TEST_RESET`）で起動毎に永続状態を初期化する —
   ローカルの読書位置・pair-sync・レイアウト設定・読書設定（`bookq.reader.*`）を
   init で wipe し、Documents/ 配下のオフラインダウンロード、画像キャッシュ
-  （`Caches/BookqImages`・アスペクト比ストア）とサーバー側の
-  reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
+  （`Caches/BookqImages`・アスペクト比ストア）、ライブラリの木のスナップショット
+  （Application Support の `tree-<host>.json`。前のテストの木が最初の描画に出ないよう、
+  `LibraryStore` を作る前に消す。`ai/ios-reading-ux-rewrite` 9e322b88 の 935600a8）
+  とサーバー側の reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
   テスト間の状態持ち越しによるフレーク防止（#551）。タップ対象は
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
@@ -831,6 +869,19 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   セルが差し替わらないこと・作り直したグリッドで ID から位置が戻ること・先読みの
   中身）と UI テスト（項目を絞って戻したあとのタップが正しいタイルに届くこと＝
   #390 の回帰防止、長押しメニュー、引き下ろして更新）で確かめる。
+- 画像は `ImagePipelineTests`（取得とデコードのまとめ、エポック、ETag の再検証、
+  壊れたバイトからの回復、EXIF の向き（Orientation=6 の JPEG が表示用のデコードでも
+  原寸でも縦長になる）、用途ごとの縮小の上限（表紙・ページ・3 倍の拡大・原寸を
+  1 枚の大きい画像で）、ディスクキャッシュの LRU（更新時刻を明示的に決めて古い順に
+  消えること、読み込みが使用として数えられること））、`ImageMemoryCacheTests`、
+  `PageImageViewTests`。裏で走るディスクへの書き込みと再検証は、時間で待たず
+  `ImagePipeline.drainBackgroundWorkForTesting` で待ちきってから確かめる
+  （200ms 待つだけのテストは、書き込みが遅ければ保存されていても通ってしまう）。
+  `waitUntil` のポーリングは、取得が始まった・取り消しが届いたなど、待ちきる口の
+  無い出来事にだけ使う。EXIF・LRU・保存しない判定のテストは、それぞれ対応する
+  処理を壊した版で落ちることを確かめた。`ai/ios-reading-experience-rewrite`
+  b1d5b0fb の `RemoteImageLoaderTests`（向き・LRU・`flushPendingWorkForTesting`）と
+  `ai/ios-reading-ux-rewrite` ffc548a3 の用途ごとの縮小のテストの考え方を取り入れた。
 - 単体テストのホストはシミュレータの `UserDefaults.standard` を共有する。
   アプリを `-serverURL` 付きで起動したことのあるシミュレータでは値が残るため、
   `AppModelTests` は setUp で `serverURL` を消す（CI はスクリプトが専用シミュレータを

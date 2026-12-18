@@ -1,3 +1,5 @@
+import BookqCore
+import os
 import UIKit
 import XCTest
 @testable import Bookq
@@ -6,6 +8,8 @@ import XCTest
 /// asks for a sharper decode (box × zoom); if that re-decode fails the
 /// page already shown must stay up instead of turning into an empty ⚠
 /// frame — only a page with nothing to show gets the failure overlay.
+/// And what stands in while a page loads: the page list's thumbnail of
+/// it, as a placeholder only.
 @MainActor
 final class PageImageViewTests: XCTestCase {
     private var root: URL!
@@ -125,5 +129,154 @@ final class PageImageViewTests: XCTestCase {
         await waitUntil { view.failed }
         XCTAssertNil(view.displayedImage)
         XCTAssertTrue(view.isShowingFailure)
+    }
+
+    // MARK: - Placeholder thumbnails
+
+    /// The page list's thumbnail of `pageURL` (`/thumb/…?w=400`).
+    private let thumbURL = URL(string: "https://x.example/thumb/Series/vol1/p01.png?w=400")!
+    /// The box the page list decoded it at: a 300×400 thumbnail → 120×160.
+    private let thumbBox = ImageRequest.Target.fit(width: 160, height: 160)
+
+    /// Counts requests per route; thumbnails answer with `thumb`, pages
+    /// with `page` (or fail when `page` is nil).
+    private final class Server: Sendable {
+        let thumbs = OSAllocatedUnfairLock(initialState: 0)
+        let pages = OSAllocatedUnfairLock(initialState: 0)
+    }
+
+    private func pipeline(server: Server, thumb: Data, page: Data?) -> ImagePipeline {
+        let pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("disk"),
+                                     memoryLimitBytes: 64 * 1024 * 1024,
+                                     aspectRatioFile: nil)
+        pipeline.configure(ImagePipeline.Configuration(
+            scope: "page-image.test|anon",
+            fetch: { url, _ in
+                if url.path.hasPrefix("/thumb/") {
+                    server.thumbs.withLock { $0 += 1 }
+                    return .data(thumb, etag: nil)
+                }
+                server.pages.withLock { $0 += 1 }
+                guard let page else { throw APIError.status(404) }
+                return .data(page, etag: nil)
+            }))
+        return pipeline
+    }
+
+    /// Main-actor box for what `onAspectRatio` reported.
+    private final class Ratios {
+        var values: [CGFloat] = []
+    }
+
+    /// A jump lands on a page whose thumbnail the page list just drew: the
+    /// thumbnail is up in the same pass, before any fetch. It is a
+    /// placeholder — no aspect ratio, not "shown" — until the page's own
+    /// decode replaces it. No thumbnail is fetched for this.
+    func testPageListThumbnailStandsInUntilThePageArrives() async throws {
+        let server = Server()
+        let pipeline = pipeline(server: server, thumb: Self.makePNG(width: 300, height: 400),
+                                page: Self.makePNG(width: 600, height: 800))
+        _ = try await pipeline.image(ImageRequest(url: thumbURL, target: thumbBox))
+        let ratios = Ratios()
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.onAspectRatio = { ratios.values.append($0) }
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+
+        XCTAssertTrue(view.showsPlaceholder, "no thumbnail on the jump")
+        XCTAssertEqual(Self.pixelSize(view.displayedImage), CGSize(width: 120, height: 160))
+        XCTAssertFalse(view.showsOwnImage)
+        XCTAssertEqual(view.backgroundColor, .clear)
+        XCTAssertTrue(ratios.values.isEmpty, "a thumbnail reported the page's shape")
+
+        await waitUntil { view.showsOwnImage }
+        XCTAssertFalse(view.showsPlaceholder)
+        XCTAssertEqual(Self.pixelSize(view.displayedImage), CGSize(width: 96, height: 128))
+        XCTAssertEqual(ratios.values, [0.75])
+        XCTAssertEqual(server.thumbs.withLock { $0 }, 1, "the jump fetched a thumbnail")
+        XCTAssertEqual(server.pages.withLock { $0 }, 1)
+    }
+
+    /// Zooming while the placeholder is up decides on the page's own
+    /// request: the zoomed box is what loads, and only the page's decode
+    /// reports a shape.
+    func testZoomOverAPlaceholderLoadsThePageAtTheZoomedBox() async throws {
+        let server = Server()
+        let pipeline = pipeline(server: server, thumb: Self.makePNG(width: 300, height: 400),
+                                page: Self.makePNG(width: 600, height: 800))
+        _ = try await pipeline.image(ImageRequest(url: thumbURL, target: thumbBox))
+        let ratios = Ratios()
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.onAspectRatio = { ratios.values.append($0) }
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        XCTAssertTrue(view.showsPlaceholder)
+        view.setResolutionFactor(2.5)
+        XCTAssertTrue(view.showsPlaceholder, "the zoom dropped the placeholder")
+
+        await waitUntil { view.showsOwnImage }
+        // 384 px box at 2.5×.
+        XCTAssertEqual(Self.pixelSize(view.displayedImage), CGSize(width: 288, height: 384))
+        XCTAssertEqual(ratios.values, [0.75])
+    }
+
+    /// A thumbnail is not the page: when the page fails, the frame
+    /// empties and gets ⚠ + 再読み込み.
+    func testFailedPageBehindAPlaceholderShowsTheRetryOverlay() async throws {
+        let server = Server()
+        let pipeline = pipeline(server: server, thumb: Self.makePNG(width: 300, height: 400),
+                                page: nil)
+        _ = try await pipeline.image(ImageRequest(url: thumbURL, target: thumbBox))
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        XCTAssertTrue(view.showsPlaceholder)
+        await waitUntil { view.failed }
+        XCTAssertNil(view.displayedImage)
+        XCTAssertFalse(view.showsPlaceholder)
+        XCTAssertTrue(view.isShowingFailure)
+    }
+
+    /// A smaller decode of the page's own bytes beats a thumbnail: it is
+    /// the page, so it is not a placeholder.
+    func testOwnSmallerDecodeBeatsAThumbnail() async throws {
+        let server = Server()
+        let pipeline = pipeline(server: server, thumb: Self.makePNG(width: 300, height: 400),
+                                page: Self.makePNG(width: 600, height: 800))
+        _ = try await pipeline.image(ImageRequest(url: thumbURL, target: thumbBox))
+        _ = try await pipeline.image(ImageRequest(url: pageURL,
+                                                  target: .fit(width: 64, height: 64)))
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        XCTAssertFalse(view.showsPlaceholder)
+        XCTAssertEqual(Self.pixelSize(view.displayedImage), CGSize(width: 48, height: 64))
+    }
+
+    /// Only the same page's thumbnail stands in — not a neighbour's, and
+    /// not the other Unicode spelling of its name (another file on the
+    /// server).
+    func testOnlyTheSamePagesThumbnailStandsIn() async throws {
+        let server = Server()
+        let pipeline = pipeline(server: server, thumb: Self.makePNG(width: 300, height: 400),
+                                page: Self.makePNG(width: 600, height: 800))
+        let neighbour = try XCTUnwrap(URL(string: "https://x.example/thumb/Series/vol1/p02.png?w=400"))
+        let nfd = "\u{30AB}\u{3099}.png"   // カ + combining dakuten
+        let nfc = "\u{30AC}.png"           // ガ
+        let nfdThumb = try XCTUnwrap(URL(string: "https://x.example/thumb/Series/"
+                                         + ImageURL.encodePath(nfd) + "?w=400"))
+        let nfcPage = try XCTUnwrap(URL(string: "https://x.example/view/Series/"
+                                        + ImageURL.encodePath(nfc)))
+        _ = try await pipeline.image(ImageRequest(url: neighbour, target: thumbBox))
+        _ = try await pipeline.image(ImageRequest(url: nfdThumb, target: thumbBox))
+
+        for url in [pageURL, nfcPage] {
+            let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+            view.setRequest(ImageRequest(url: url, target: oneX), pipeline: pipeline,
+                            priority: .high)
+            XCTAssertNil(view.displayedImage, "\(url): another page's thumbnail stood in")
+            XCTAssertFalse(view.showsPlaceholder)
+            view.prepareForReuse()
+        }
     }
 }

@@ -64,14 +64,22 @@ final class LibraryStore: ObservableObject {
 
     init(api: BookqAPI) {
         self.api = api
-        var cs = CharacterSet.alphanumerics
-        cs.insert(charactersIn: "-_")
-        let key = (api.baseURL.host ?? "default")
-            .addingPercentEncoding(withAllowedCharacters: cs) ?? "default"
         snapshotURL = FileManager.default.urls(for: .applicationSupportDirectory,
                                                in: .userDomainMask)[0]
-            .appendingPathComponent("tree-\(key).json")
+            .appendingPathComponent(Self.snapshotFileName(host: api.baseURL.host))
         restoreSnapshot()
+    }
+
+    /// Every snapshot's name starts with this (`-uitestReset` removes them).
+    nonisolated static let snapshotFilePrefix = "tree-"
+
+    /// `tree-<host>.json` in Application Support, one per server host.
+    nonisolated static func snapshotFileName(host: String?) -> String {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-_")
+        let key = (host ?? "default")
+            .addingPercentEncoding(withAllowedCharacters: cs) ?? "default"
+        return "\(snapshotFilePrefix)\(key).json"
     }
 
     /// Callers of `reload()` waiting for the in-flight load to finish.

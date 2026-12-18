@@ -36,6 +36,71 @@ final class ImageCachePolicyTests: XCTestCase {
         XCTAssertEqual(ImageCacheClass.of(path: "/thumbnails/a.png"), .page)
     }
 
+    // MARK: - ImagePageKey
+
+    private func page(_ string: String) -> ImagePageKey? {
+        URL(string: string).flatMap { ImagePageKey(url: $0) }
+    }
+
+    /// The reader page, the original and every thumbnail width of the same
+    /// path are one page; the query does not count.
+    func testRenditionsOfOnePageShareTheKey() throws {
+        let view = try XCTUnwrap(page("https://h.example/view/Series/vol1/p01.png"))
+        XCTAssertEqual(page("https://h.example/image/Series/vol1/p01.png"), view)
+        XCTAssertEqual(page("https://h.example/thumb/Series/vol1/p01.png?w=400"), view)
+        XCTAssertEqual(page("https://h.example/thumb/Series/vol1/p01.png?w=200"), view)
+        XCTAssertEqual(page("https://h.example/view/Series/vol1/p01.png?w=1600"), view)
+        XCTAssertEqual(page("HTTPS://H.EXAMPLE/view/Series/vol1/p01.png"), view)
+    }
+
+    func testOtherPagesAndServersDiffer() {
+        let view = page("https://h.example/view/Series/vol1/p01.png")
+        XCTAssertNotEqual(page("https://h.example/view/Series/vol1/p02.png"), view)
+        XCTAssertNotEqual(page("https://h.example/view/Series/vol2/p01.png"), view)
+        XCTAssertNotEqual(page("https://other.example/view/Series/vol1/p01.png"), view)
+        XCTAssertNotEqual(page("https://h.example:8443/view/Series/vol1/p01.png"), view)
+        XCTAssertNotEqual(page("http://h.example/view/Series/vol1/p01.png"), view)
+        XCTAssertNotEqual(page("https://h.example/view/Series/vol1p01.png"), view)
+    }
+
+    /// Bytes, not characters: the composed and decomposed spellings of a
+    /// name are different files on the server, so different pages. How a
+    /// byte is escaped does not matter.
+    func testThePathIsComparedAsBytes() throws {
+        let nfc = "\u{30AC}.png"           // ガ
+        let nfd = "\u{30AB}\u{3099}.png"   // カ + combining dakuten
+        let composed = try XCTUnwrap(page("https://h.example/view/" + ImageURL.encodePath(nfc)))
+        let decomposed = try XCTUnwrap(page("https://h.example/thumb/"
+                                            + ImageURL.encodePath(nfd) + "?w=400"))
+        XCTAssertNotEqual(composed, decomposed)
+        XCTAssertEqual(page("https://h.example/thumb/" + ImageURL.encodePath(nfc) + "?w=400"),
+                       composed)
+        XCTAssertEqual(page("https://h.example/view/%e3%82%ac.png"), composed)
+        XCTAssertEqual(page("https://h.example/view/a%2Db.png"), page("https://h.example/view/a-b.png"))
+    }
+
+    /// The first image segment is the route: a prefix before it belongs to
+    /// the server, a `thumb` folder after it to the page path.
+    func testRouteIsTheFirstImageSegment() throws {
+        let mounted = try XCTUnwrap(page("https://h.example/bookq/view/a/1.png"))
+        XCTAssertEqual(page("https://h.example/bookq/thumb/a/1.png?w=200"), mounted)
+        XCTAssertNotEqual(page("https://h.example/view/a/1.png"), mounted)
+        XCTAssertEqual(page("https://h.example/view/thumb/1.png"),
+                       page("https://h.example/thumb/thumb/1.png?w=400"))
+        XCTAssertNotEqual(page("https://h.example/view/thumb/1.png"),
+                          page("https://h.example/view/1.png"))
+    }
+
+    /// A sprite sheet shows several pages; unknown routes and empty page
+    /// paths show none.
+    func testURLsThatAreNotOnePageHaveNoKey() {
+        XCTAssertNil(page("https://h.example/api/v1/thumb-sprite?folder=a&w=400"))
+        XCTAssertNil(page("https://h.example/static/icon.png"))
+        XCTAssertNil(page("https://h.example/view/"))
+        XCTAssertNil(page("https://h.example/thumb"))
+        XCTAssertNil(page("https://h.example/thumbnails/a.png"))
+    }
+
     // MARK: - ImageMemoryBudget
 
     func testBudgetGivesThumbnailsAQuarter() {

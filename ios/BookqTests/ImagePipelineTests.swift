@@ -1,12 +1,17 @@
 import BookqCore
+import ImageIO
 import os
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import Bookq
 
 /// ImagePipeline: dedup, caches, epoch, decode sizing, offline-first.
 /// Each test gets its own pipeline over a temp disk root; fetches are
-/// injected closures that count their calls.
+/// injected closures that count their calls. Background disk writes and
+/// revalidations are awaited with `drainBackgroundWorkForTesting`, never
+/// by sleeping; `waitUntil` is left for events no drain covers (a stub
+/// fetch starting, a cancellation arriving).
 @MainActor
 final class ImagePipelineTests: XCTestCase {
     private var root: URL!
@@ -276,13 +281,8 @@ final class ImagePipelineTests: XCTestCase {
         let writer = makePipeline()
         writer.configure(Self.config(fetch: { _ in png }))
         _ = try await writer.image(request)
-        // Wait for the final file, not just any bytes: the atomic write's
-        // temp file already counts toward diskUsageBytes before its rename,
-        // and a reader that looks in that window misses (seen under load).
-        let disk = ImageDiskCache(root: diskRoot, scope: "h|a@x")
-        let pageURL = request.url
-        let landed = await waitUntil { disk.read(pageURL) != nil }
-        XCTAssertTrue(landed, "fetched bytes never reached the disk cache")
+        await writer.drainBackgroundWorkForTesting()
+        XCTAssertNotNil(disk.read(request.url), "fetched bytes never reached the disk cache")
 
         let offlineCalls = Counter()
         let reader = makePipeline()
@@ -311,8 +311,9 @@ final class ImagePipelineTests: XCTestCase {
         pipeline.configure(Self.config(fetch: { _ in png }))
         _ = try await pipeline.image(ImageRequest(url: try Self.pageURL("a/1.png"),
                                                   target: .original))
-        let landed = await waitUntil { await pipeline.diskUsageBytes() > 0 }
-        XCTAssertTrue(landed)
+        await pipeline.drainBackgroundWorkForTesting()
+        let before = await pipeline.diskUsageBytes()
+        XCTAssertGreaterThan(before, 0)
         await pipeline.clearDiskCache()
         let after = await pipeline.diskUsageBytes()
         XCTAssertEqual(after, 0)
@@ -374,6 +375,130 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(image.sourcePixelSize, CGSize(width: 400, height: 600))
         XCTAssertEqual(image.image.scale, 1)
         XCTAssertEqual(image.aspectRatio, 400.0 / 600.0, accuracy: 0.001)
+    }
+
+    /// JPEG of `width`×`height` stored pixels carrying EXIF `orientation`.
+    private static func makeJPEG(width: Int, height: Int, orientation: Int) throws -> Data {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(UIColor.systemTeal.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try XCTUnwrap(context.makeImage())
+        let out = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
+            out, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image,
+                                   [kCGImagePropertyOrientation: orientation] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return out as Data
+    }
+
+    /// EXIF Orientation 6 (rotate 90° clockwise): 200×100 stored pixels
+    /// display as 100×200. The display decode and the original both bake
+    /// the rotation in (scale 1, `.up`), and the page's recorded shape is
+    /// the rotated one — the reader lays the page out portrait.
+    func testExifOrientationIsBakedIntoEveryDecode() async throws {
+        let jpeg = try Self.makeJPEG(width: 200, height: 100, orientation: 6)
+        let rotated = CGSize(width: 100, height: 200)
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in jpeg }))
+        let url = try Self.pageURL("a/rotated.jpg")
+        let display = try await pipeline.image(ImageRequest(
+            url: url, target: .fit(width: 64, height: 64)))
+        XCTAssertEqual(display.sourcePixelSize, rotated)
+        XCTAssertEqual(Self.pixelSize(display), CGSize(width: 32, height: 64))
+        XCTAssertEqual(display.image.imageOrientation, .up)
+        let original = try await pipeline.image(ImageRequest(url: url, target: .original))
+        XCTAssertEqual(original.sourcePixelSize, rotated)
+        XCTAssertEqual(Self.pixelSize(original), rotated)
+        XCTAssertEqual(original.image.imageOrientation, .up)
+        XCTAssertEqual(try XCTUnwrap(pipeline.aspectRatio(for: url)), 0.5, accuracy: 0.001)
+    }
+
+    /// Every kind of view caps its decode at its own box: a browse cover
+    /// stays cover-sized, a reader page slot-sized, a zoomed page at most
+    /// 3× that box (`PageImageView.zoomedRequest`), and only `.original`
+    /// decodes every source pixel. One 2400×3200 source, larger than every
+    /// box, through all four.
+    func testDecodeSizeIsCappedPerPurpose() async throws {
+        let png = Self.makePNG(width: 2400, height: 3200)
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in png }))
+        let thumbURL = try XCTUnwrap(URL(string: "https://x.example/thumb/a/big.png?w=400"))
+        let pageURL = try Self.pageURL("a/big.png")
+
+        // A 120×170 pt browse cover at 2× (aspect fill, shape unknown).
+        let cover = try XCTUnwrap(RemoteImageView.imageRequest(
+            for: thumbURL, layoutSize: CGSize(width: 120, height: 170), displayScale: 2,
+            contentMode: .fill, resolutionScale: 1, aspectRatio: nil))
+        // A page slot the session sized at 384×512 px (`decodeQuantum`
+        // steps), and the same page zoomed to the 3× ceiling.
+        let page = ImageRequest(url: pageURL, target: .fit(width: 384, height: 512))
+        let zoomed = PageImageView.zoomedRequest(page, factor: DecodeMath.maxZoomResolutionFactor)
+        XCTAssertEqual(zoomed.target, .fit(width: 1152, height: 1536))
+
+        let coverImage = try await pipeline.image(cover)
+        let pageImage = try await pipeline.image(page)
+        let zoomedImage = try await pipeline.image(zoomed)
+        let originalImage = try await pipeline.image(ImageRequest(url: pageURL, target: .original))
+
+        guard case .fit(let coverW, let coverH) = cover.target else {
+            return XCTFail("a cover asked for \(cover.target)")
+        }
+        let coverPx = Self.pixelSize(coverImage)
+        XCTAssertLessThanOrEqual(max(coverPx.width, coverPx.height), CGFloat(max(coverW, coverH)))
+        XCTAssertLessThan(coverPx.height, 512, "a cover decoded at page size")
+        XCTAssertEqual(Self.pixelSize(pageImage), CGSize(width: 384, height: 512))
+        XCTAssertEqual(Self.pixelSize(zoomedImage), CGSize(width: 1152, height: 1536))
+        XCTAssertEqual(Self.pixelSize(originalImage), CGSize(width: 2400, height: 3200))
+        for image in [coverImage, pageImage, zoomedImage, originalImage] {
+            XCTAssertEqual(image.sourcePixelSize, CGSize(width: 2400, height: 3200))
+            XCTAssertEqual(image.image.scale, 1)
+        }
+    }
+
+    /// `trim` deletes least-recently-used entries first, by modification
+    /// date — set explicitly here, so neither the file system's time
+    /// granularity nor the speed of the writes decides the order. A read
+    /// is a use: it moves its entry to the back of the line.
+    func testTrimDeletesLeastRecentlyUsedFirst() throws {
+        let gate = ImageDiskGeneration()
+        let disk = self.disk
+        let urls = try (0..<3).map { try Self.pageURL("lru/\($0).png") }
+        let bytes = Data(repeating: 7, count: 10_000)
+        let fm = FileManager.default
+        func store() throws {
+            for url in urls {
+                XCTAssertTrue(disk.write(bytes, etag: nil, validatedAt: Date(), for: url,
+                                         generation: gate.current, gate: gate))
+            }
+            // urls[0] is the oldest, urls[2] the newest.
+            for (url, seconds) in zip(urls, [100.0, 200.0, 300.0]) {
+                try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: seconds)],
+                                     ofItemAtPath: disk.fileURL(for: url).path)
+            }
+        }
+        func kept() -> [Bool] {
+            urls.map { fm.fileExists(atPath: disk.fileURL(for: $0).path) }
+        }
+
+        try store()
+        // Just over the limit, trimmed back to the limit: one entry goes.
+        let total = ImageDiskCache.totalSize(root: diskRoot)
+        ImageDiskCache.trim(root: diskRoot, limit: total - 1, targetFraction: 1)
+        XCTAssertEqual(kept(), [false, true, true], "the oldest entry did not go first")
+
+        try store()
+        _ = disk.read(urls[0])
+        ImageDiskCache.trim(root: diskRoot, limit: total - 1, targetFraction: 1)
+        XCTAssertEqual(kept(), [true, false, true], "a read did not count as a use")
+
+        // Under the limit nothing is touched.
+        try store()
+        ImageDiskCache.trim(root: diskRoot, limit: total, targetFraction: 0.1)
+        XCTAssertEqual(kept(), [true, true, true])
     }
 
     /// A downloaded page wins over the network, and is not copied into
@@ -463,9 +588,15 @@ final class ImagePipelineTests: XCTestCase {
     }
 
     /// Bytes that are not an image fail to decode and are never stored.
+    /// Network bytes are the last source: the failure is final, with one
+    /// fetch.
     func testUndecodableBytesFailAndAreNotStored() async throws {
+        let calls = Counter()
         let pipeline = makePipeline()
-        pipeline.configure(Self.config(fetch: { _ in Data("<html>proxy error</html>".utf8) }))
+        pipeline.configure(Self.config(fetch: { _ in
+            calls.increment()
+            return Data("<html>proxy error</html>".utf8)
+        }))
         do {
             _ = try await pipeline.image(ImageRequest(
                 url: try Self.pageURL("a/bad.png"), target: .original))
@@ -473,9 +604,145 @@ final class ImagePipelineTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ImagePipelineError, .decodeFailed)
         }
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(calls.value, 1)
+        await pipeline.drainBackgroundWorkForTesting()
         let bytes = await pipeline.diskUsageBytes()
         XCTAssertEqual(bytes, 0)
+    }
+
+    // MARK: - Bytes on this device that do not decode
+
+    /// What a broken copy looks like: neither ImageIO nor UIKit reads it.
+    private static let garbage = Data("not an image".utf8)
+
+    /// A byte-cache entry that does not decode (bit rot, a bad write) is
+    /// not served again: the server is asked once, its bytes replace the
+    /// entry, and the next load needs no fetch.
+    func testUndecodableDiskBytesAreReplacedFromTheNetworkOnce() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(Self.garbage, etag: nil, age: 0, url: url)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in calls.increment(); return png }))
+        let request = ImageRequest(url: url, target: .original)
+        let image = try await pipeline.image(request)
+        XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+        XCTAssertEqual(calls.value, 1)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(disk.read(url)?.data, png, "the fetched bytes did not replace the entry")
+
+        pipeline.clearMemory()
+        _ = try await pipeline.image(request)
+        XCTAssertEqual(calls.value, 1, "the repaired entry did not serve the next load")
+    }
+
+    /// The broken entry goes even when the server cannot answer, so the
+    /// next try (再読み込み) fetches instead of failing on it again.
+    func testUndecodableDiskBytesAreDroppedWhileTheServerIsDown() async throws {
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(Self.garbage, etag: nil, age: 0, url: url)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in
+            calls.increment()
+            throw URLError(.notConnectedToInternet)
+        }))
+        do {
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+            XCTFail("expected a failure")
+        } catch {
+            XCTAssertEqual(error as? ImagePipelineError, .unavailable(status: nil))
+        }
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertNil(disk.read(url), "the undecodable entry is still cached")
+    }
+
+    /// A downloaded page that does not decode is the user's download: it
+    /// stays as it is. The page is shown from the server's bytes (cached
+    /// like any fetch), and the next load finds them in the byte cache.
+    func testUndecodableOfflineFileFallsBackAndIsKept() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let file = root.appendingPathComponent("offline-page.png")
+        try Self.garbage.write(to: file)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(
+            fetch: { _ in calls.increment(); return png },
+            offlineFile: { _ in file }))
+        let url = try Self.pageURL("a/1.png")
+        let request = ImageRequest(url: url, target: .original)
+        let image = try await pipeline.image(request)
+        XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(try Data(contentsOf: file), Self.garbage, "the download was touched")
+
+        await pipeline.drainBackgroundWorkForTesting()
+        pipeline.clearMemory()
+        _ = try await pipeline.image(request)
+        XCTAssertEqual(calls.value, 1, "the byte cache was not asked after the download")
+        XCTAssertEqual(try Data(contentsOf: file), Self.garbage)
+    }
+
+    /// A load called off while it asks the server again stops there: the
+    /// caller gets `.cancelled` and nothing is fetched a second time.
+    func testCancelledRefetchIsNotRetried() async throws {
+        let png = Self.makePNG(width: 4, height: 6)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(Self.garbage, etag: nil, age: 0, url: url)
+        let calls = Counter()
+        let fetchCancelled = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in
+            calls.increment()
+            do {
+                try await Task.sleep(nanoseconds: Self.untilCancelled)
+            } catch {
+                fetchCancelled.increment()
+                throw error
+            }
+            return png
+        }))
+        let caller = Task { try await pipeline.image(ImageRequest(url: url, target: .original)) }
+        let started = await waitUntil { calls.value == 1 }
+        XCTAssertTrue(started, "the broken entry did not send the load to the server")
+        XCTAssertNil(disk.read(url))
+        caller.cancel()
+        do {
+            _ = try await caller.value
+            XCTFail("a cancelled load returned an image")
+        } catch {
+            XCTAssertEqual(error as? ImagePipelineError, .cancelled)
+        }
+        let aborted = await waitUntil { fetchCancelled.value == 1 }
+        XCTAssertTrue(aborted)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    /// The entry is deleted only while it still holds the bytes that
+    /// failed: bytes a revalidation wrote in the meantime stay.
+    func testRemoveIfUnchangedKeepsReplacedBytes() throws {
+        let gate = ImageDiskGeneration()
+        let disk = self.disk
+        let url = try Self.pageURL("a/1.png")
+        let png = Self.makePNG(width: 4, height: 6)
+        XCTAssertTrue(disk.write(png, etag: "\"e2\"", validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
+        XCTAssertFalse(disk.removeIfUnchanged(url, expected: Self.garbage,
+                                              generation: gate.current, gate: gate))
+        XCTAssertEqual(disk.read(url)?.data, png, "replaced bytes were deleted")
+        let before = gate.current
+        ImageDiskCache.clear(root: diskRoot, gate: gate)
+        XCTAssertTrue(disk.write(png, etag: nil, validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
+        XCTAssertFalse(disk.removeIfUnchanged(url, expected: png, generation: before, gate: gate),
+                       "a removal from before a clear went through")
+        XCTAssertTrue(disk.removeIfUnchanged(url, expected: png,
+                                             generation: gate.current, gate: gate))
+        XCTAssertNil(disk.read(url))
+        XCTAssertFalse(disk.removeIfUnchanged(url, expected: png,
+                                              generation: gate.current, gate: gate))
     }
 
     /// When the only caller is cancelled (and no prefetch holds the job),
@@ -624,15 +891,14 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(sentETag.value, "\"e1\"")
 
         latch.open()
-        let stamped = await waitUntil {
-            (disk.read(url)?.validatedAt ?? .distantPast)
-                > Date().addingTimeInterval(-60)
-        }
-        XCTAssertTrue(stamped, "a 304 did not move the validation time forward")
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertGreaterThan(disk.read(url)?.validatedAt ?? .distantPast,
+                             Date().addingTimeInterval(-60),
+                             "a 304 did not move the validation time forward")
         XCTAssertEqual(disk.read(url)?.data, png)
         XCTAssertNotNil(pipeline.cached(request), "a 304 dropped the decode")
-        let settled = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
-        XCTAssertTrue(settled)
+        let settled = await pipeline.pendingRevalidationCount
+        XCTAssertEqual(settled, 0)
 
         pipeline.clearMemory()
         _ = try await pipeline.image(request)
@@ -662,13 +928,10 @@ final class ImagePipelineTests: XCTestCase {
         let first = try await pipeline.image(request)
         XCTAssertEqual(first.sourcePixelSize, CGSize(width: 40, height: 60),
                        "the cached bytes come first")
-        let replaced = await waitUntil {
-            disk.read(url)?.etag == "\"e2\""
-        }
-        XCTAssertTrue(replaced, "changed bytes did not replace the cached ones")
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(disk.read(url)?.etag, "\"e2\"",
+                       "changed bytes did not replace the cached ones")
         XCTAssertEqual(disk.read(url)?.data, new)
-        let dropped = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
-        XCTAssertTrue(dropped)
         XCTAssertNil(pipeline.cached(request), "a decode of the old bytes survived")
         XCTAssertNil(pipeline.cached(small))
         XCTAssertNil(pipeline.cachedAnySize(for: url))
@@ -689,12 +952,8 @@ final class ImagePipelineTests: XCTestCase {
         pipeline.configure(Self.conditionalConfig(fetch: { _, _ in .data(png, etag: "\"e2\"") }))
         let request = ImageRequest(url: url, target: .original)
         _ = try await pipeline.image(request)
-        let updated = await waitUntil {
-            disk.read(url)?.etag == "\"e2\""
-        }
-        XCTAssertTrue(updated)
-        let settled = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
-        XCTAssertTrue(settled)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(disk.read(url)?.etag, "\"e2\"")
         XCTAssertNotNil(pipeline.cached(request), "unchanged bytes dropped the decode")
     }
 
@@ -722,10 +981,8 @@ final class ImagePipelineTests: XCTestCase {
             return .data(png, etag: "\"new\"")
         }))
         _ = try await pipeline.image(ImageRequest(url: first, target: .original))
-        let attempted = await waitUntil { conditional.value == 1 }
-        XCTAssertTrue(attempted)
-        let failed = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
-        XCTAssertTrue(failed)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(conditional.value, 1)
 
         _ = try await pipeline.image(ImageRequest(url: second, target: .original))
         pipeline.clearMemory()
@@ -740,8 +997,8 @@ final class ImagePipelineTests: XCTestCase {
                                                   target: .original))
         pipeline.clearMemory()
         _ = try await pipeline.image(ImageRequest(url: second, target: .original))
-        let resumed = await waitUntil { conditional.value == 2 }
-        XCTAssertTrue(resumed, "revalidation stayed paused after the server answered")
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(conditional.value, 2, "revalidation stayed paused after the server answered")
     }
 
     /// A 404 to the conditional request is the server's answer about that
@@ -763,18 +1020,15 @@ final class ImagePipelineTests: XCTestCase {
             return .notModified
         }))
         _ = try await pipeline.image(ImageRequest(url: gone, target: .original))
-        let stamped = await waitUntil {
-            (disk.read(gone)?.validatedAt ?? .distantPast)
-                > Date().addingTimeInterval(-60)
-        }
-        XCTAssertTrue(stamped, "a 404 left the bytes due for another check")
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertGreaterThan(disk.read(gone)?.validatedAt ?? .distantPast,
+                             Date().addingTimeInterval(-60),
+                             "a 404 left the bytes due for another check")
         XCTAssertEqual(disk.read(gone)?.data, png)
-        let settled = await waitUntil { await pipeline.pendingRevalidationCount == 0 }
-        XCTAssertTrue(settled)
 
         _ = try await pipeline.image(ImageRequest(url: other, target: .original))
-        let checked = await waitUntil { conditional.value == 2 }
-        XCTAssertTrue(checked, "a 404 paused revalidation of other images")
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(conditional.value, 2, "a 404 paused revalidation of other images")
     }
 
     #if DEBUG

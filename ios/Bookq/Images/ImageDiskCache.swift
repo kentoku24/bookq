@@ -126,6 +126,27 @@ struct ImageDiskCache: Sendable {
         return gate.ifCurrent(generation) { unlink(path) == 0 } ?? false
     }
 
+    /// Drops the entry only while it still holds exactly `expected` — the
+    /// bytes a decode just failed on. A revalidation may have replaced
+    /// them with good bytes since they were read; those stay. Every write
+    /// and stamp goes through `gate`, so comparing and unlinking under it
+    /// cannot interleave with a replacement. False when nothing was
+    /// removed (other bytes, no entry, or a clear moved past `generation`).
+    @discardableResult
+    func removeIfUnchanged(_ url: URL, expected: Data,
+                           generation: UInt64, gate: ImageDiskGeneration) -> Bool {
+        let path = fileURL(for: url).path
+        return gate.ifCurrent(generation) {
+            let fd = open(path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            guard let current = Self.mapContents(of: fd), current == expected else {
+                return false
+            }
+            return unlink(path) == 0
+        } ?? false
+    }
+
     // MARK: - File primitives
 
     /// The whole file behind `fd`, memory-mapped; nil when empty or the

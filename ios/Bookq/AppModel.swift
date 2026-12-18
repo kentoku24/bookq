@@ -157,6 +157,7 @@ final class AppModel: ObservableObject {
             Self.wipeUITestState()
             Self.wipeUITestOfflineDownloads()
             Self.wipeUITestImageCaches()
+            Self.wipeUITestTreeSnapshots()
             print("[bookq] uitest reset: local state wiped")
         }
         #endif
@@ -250,6 +251,23 @@ final class AppModel: ObservableObject {
         fm: FileManager = .default) {
         try? fm.removeItem(at: diskRoot)
         try? fm.removeItem(at: aspectRatioFile)
+    }
+
+    /// The library's last-known trees (`Application Support/tree-<host>.json`,
+    /// `LibraryStore`) — what the browse grid draws before the first
+    /// fetch. Left behind, a test would start on the previous test's tree.
+    /// Runs before `configureAPI()` creates the `LibraryStore` that reads
+    /// it. Only `tree-*.json`; the rest of Application Support stays.
+    static func wipeUITestTreeSnapshots(in directory: URL? = nil,
+                                        fm: FileManager = .default) {
+        let support = directory ?? fm.urls(for: .applicationSupportDirectory,
+                                           in: .userDomainMask)[0]
+        for item in (try? fm.contentsOfDirectory(at: support,
+                                                 includingPropertiesForKeys: nil)) ?? []
+        where item.lastPathComponent.hasPrefix(LibraryStore.snapshotFilePrefix)
+            && item.pathExtension == "json" {
+            try? fm.removeItem(at: item)
+        }
     }
 
     /// `BOOKQ_TEST_REFRESH_TOKEN` env var or `-testRefreshToken <rt>` argv

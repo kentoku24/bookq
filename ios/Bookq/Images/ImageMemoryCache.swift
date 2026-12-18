@@ -11,6 +11,10 @@ import os
 /// pages can never evict the library grid's covers. A URL always maps to
 /// the same side (`ImageCacheClass`), so every lookup reads one cache.
 ///
+/// A second small index lists, per page (`ImagePageKey`), the URLs with
+/// decodes in memory, so a reader page can borrow the page list's
+/// thumbnail of itself while its own bytes load.
+///
 /// Every entry records the version of its URL's bytes it was decoded
 /// from. `invalidate(_:)` — the server replaced the bytes — bumps the
 /// version and drops the URL's entries. A decode of the old bytes that
@@ -39,12 +43,19 @@ final class ImageMemoryCache: @unchecked Sendable {
         /// `removeAll`): a reset could let a decode that started before
         /// the replacement match again.
         var versions: [String: UInt64] = [:]
+        /// URLs decoded into memory, per page they show (`ImagePageKey`):
+        /// where a page's other renditions — the page list's and the
+        /// scrubber's thumbnails — can be found. A URL listed here may
+        /// have been evicted since; lookups go through the caches.
+        var renditions: [ImagePageKey: [URL]] = [:]
     }
 
     /// Bounds the index; past this many URLs it is simply reset (lookups
     /// then fall back to exact keys until it refills).
     private static let maxIndexedURLs = 4096
     private static let maxVariantsPerURL = 6
+    /// `/view`, `/image` and the three thumbnail widths, with room to spare.
+    private static let maxRenditionsPerPage = 6
 
     private let thumbnails = NSCache<NSString, Entry>()
     private let pages = NSCache<NSString, Entry>()
@@ -89,6 +100,8 @@ final class ImageMemoryCache: @unchecked Sendable {
         let cache = cache(for: request.url)
         let entry = Entry(image, version: version)
         let target = request.target
+        let url = request.url
+        let page = ImagePageKey(url: url)
         return index.withLockUnchecked { state -> Bool in
             guard (state.versions[urlKey] ?? 0) == version else { return false }
             cache.setObject(entry, forKey: key, cost: cost)
@@ -102,6 +115,19 @@ final class ImageMemoryCache: @unchecked Sendable {
                 list.removeFirst(list.count - Self.maxVariantsPerURL)
             }
             state.variants[urlKey] = list
+            if let page {
+                if state.renditions[page] == nil, state.renditions.count >= Self.maxIndexedURLs {
+                    state.renditions.removeAll(keepingCapacity: true)
+                }
+                var urls = state.renditions[page] ?? []
+                if !urls.contains(where: { $0.absoluteString == urlKey }) {
+                    urls.append(url)
+                    if urls.count > Self.maxRenditionsPerPage {
+                        urls.removeFirst(urls.count - Self.maxRenditionsPerPage)
+                    }
+                    state.renditions[page] = urls
+                }
+            }
             return true
         }
     }
@@ -155,11 +181,32 @@ final class ImageMemoryCache: @unchecked Sendable {
         return best
     }
 
+    /// The most detailed decode in memory of another URL that shows the
+    /// same page as `url` (`ImagePageKey`) — for a reader page, the
+    /// thumbnail the page list or the scrubber just drew. nil when there
+    /// is none; `url`'s own decodes are `largest(for:)`'s.
+    func largestOtherRendition(ofPage url: URL) -> DecodedImage? {
+        guard let page = ImagePageKey(url: url) else { return nil }
+        let urlKey = url.absoluteString
+        let others = index.withLock { $0.renditions[page] ?? [] }
+            .filter { $0.absoluteString != urlKey }
+        var best: DecodedImage?
+        for other in others {
+            guard let image = largest(for: other) else { continue }
+            if let current = best, Self.area(current) >= Self.area(image) { continue }
+            best = image
+        }
+        return best
+    }
+
     /// Drops every decode (memory warning, scope change). Versions stay.
     func removeAll() {
         thumbnails.removeAllObjects()
         pages.removeAllObjects()
-        index.withLock { $0.variants.removeAll() }
+        index.withLock {
+            $0.variants.removeAll()
+            $0.renditions.removeAll()
+        }
     }
 
     private func lookupState(_ urlKey: String) -> ([ImageRequest.Target], UInt64) {
