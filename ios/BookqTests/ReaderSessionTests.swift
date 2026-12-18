@@ -52,7 +52,8 @@ final class ReaderSessionTests: XCTestCase {
     }
 
     /// Lib/Series/{ch1: 3 pages, ch2: 2 pages} concatenate as chapters
-    /// (depth ≥ 2); Other (4 pages) is a single-chapter work.
+    /// (depth ≥ 2); Other (4 pages) is a single-chapter work, Long
+    /// (10 pages) one wide enough for the whole prefetch window.
     private static var tree: [TreeNode] {
         [
             TreeNode(name: "Lib", type: "folder", children: [
@@ -61,6 +62,7 @@ final class ReaderSessionTests: XCTestCase {
                 ]),
             ]),
             leaf("Other", pages: 4),
+            leaf("Long", pages: 10),
         ]
     }
 
@@ -394,6 +396,58 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertNil(progress.entries["Other"], "an in-flight turn has not landed yet")
         s.engineDidSettle(on: 1)
         await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    // MARK: - Prefetch heading
+
+    func testPrefetchLeansTheWayTheReaderTurns() async {
+        progress.record(path: "Long", page: 5, total: 10)
+        let s = await loaded("Long")
+        XCTAssertEqual(s.prefetchHeading, .forward, "a book opens reading forward")
+        XCTAssertEqual(s.prefetchPages, [5, 6, 4, 7, 3, 8, 9])
+        s.turn(.previous)
+        XCTAssertEqual(s.currentSpread, 4)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        XCTAssertEqual(s.prefetchPages, [4, 3, 5, 2, 6, 1, 0],
+                       "paging back warms four spreads behind, two ahead")
+        s.turn(.next)
+        XCTAssertEqual(s.prefetchHeading, .forward)
+        XCTAssertEqual(s.prefetchPages, [5, 6, 4, 7, 3, 8, 9])
+    }
+
+    func testTurnAtTheFirstPageKeepsTheHeading() async {
+        let s = await loaded("Long")
+        XCTAssertEqual(s.currentSpread, 0)
+        s.turn(.previous)
+        XCTAssertEqual(s.prefetchHeading, .forward, "a turn that does not move is no heading")
+    }
+
+    func testSwipesPointTheHeadingTheWayTheyWent() async {
+        let engine = RecordingEngine()
+        progress.record(path: "Long", page: 5, total: 10)
+        let s = await loaded("Long", engine: engine)
+        s.engineDidChangeSpread(4, userInitiated: true)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        s.engineDidSettle(on: 4)
+        XCTAssertEqual(s.prefetchHeading, .backward, "settling where it already is changes nothing")
+        XCTAssertEqual(s.prefetchPages.first, 4)
+        s.engineDidSettle(on: 5)
+        XCTAssertEqual(s.prefetchHeading, .forward)
+    }
+
+    func testJumpsReadOnForward() async {
+        progress.record(path: "Long", page: 5, total: 10)
+        let s = await loaded("Long")
+        s.turn(.previous)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        // Overview / scrubber land on a page to read on from.
+        s.goTo(page: 2, animated: false)
+        XCTAssertEqual(s.prefetchHeading, .forward)
+        XCTAssertEqual(s.prefetchPages, [2, 3, 1, 4, 0, 5, 6])
+        s.turn(.previous)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        s.goToChapterStart()
+        XCTAssertEqual(s.prefetchHeading, .forward)
     }
 
     func testPageDidLoadRecordsAspectRatioAndRelayoutsOnce() async {

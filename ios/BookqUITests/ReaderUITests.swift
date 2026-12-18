@@ -85,6 +85,29 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// Web commit rule (`PagerStrip.releaseSpread`): a slow drag of about a
+    /// fifth of the width — well short of the half page UIKit's own paging
+    /// needs — turns the page, in manga order (finger to the right =
+    /// forward). The hold before lifting takes the fling out of the
+    /// release, so only the travel can decide.
+    func testShortSlowDragTurnsThePage() throws {
+        openVol1Reader()
+        expectCounter("1 / 3")
+        let pager = element("readerPager")
+        app.assertExists(pager, within: 10, "pager missing")
+        let from = pager.coordinate(withNormalizedOffset: CGVector(dx: 0.40, dy: 0.5))
+        let forward = pager.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.5))
+        from.press(forDuration: 0.05, thenDragTo: forward, withVelocity: 150,
+                   thenHoldForDuration: 0.4)
+        expectCounter("2 / 3")
+
+        // And back: the same short drag to the left returns to page 1.
+        let back = pager.coordinate(withNormalizedOffset: CGVector(dx: 0.40, dy: 0.5))
+        forward.press(forDuration: 0.05, thenDragTo: back, withVelocity: 150,
+                      thenHoldForDuration: 0.4)
+        expectCounter("1 / 3")
+    }
+
     func testReaderCloseReturnsToBrowse() throws {
         openVol1Reader()
         app.buttons["readerClose"].tap()

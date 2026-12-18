@@ -88,6 +88,110 @@ public struct PagerStrip: Equatable, Sendable {
         let clamped = min(max(position.rounded(), 0), CGFloat(count - 1))
         return Int(clamped)
     }
+
+    /// The spread a paging drag comes to rest on under the web's commit
+    /// rule (`PageTurnMath.commitDirection`: a flick whose projected end
+    /// covers half a slot, or travel of min(10% of a slot, 70 pt)), or nil
+    /// when the rule does not commit — the scroll view's own paging then
+    /// decides, as before.
+    ///
+    /// `startOffsetX` is where the drag began, `offsetX` where the finger
+    /// let go and `velocityX` the release velocity (pt/s), all in
+    /// `contentOffset.x` terms. Travel and the projected coast
+    /// (`PageTurnMath.projectedDistance`) are measured towards higher
+    /// spreads, so the rule reads the same in both reading directions,
+    /// and against one slot (`pitch`) — the distance a turn moves the
+    /// strip. A committed release settles on the first spread past the
+    /// released position in the committed direction: a drag already more
+    /// than a slot along goes on to the next spread, and a flick back
+    /// against a short drag returns to the spread it started from.
+    /// Clamped into the book; nil for an empty strip or garbage input.
+    public func releaseSpread(startOffsetX: CGFloat, offsetX: CGFloat,
+                              velocityX: CGFloat) -> Int? {
+        guard count > 0, pitch > 0, startOffsetX.isFinite, offsetX.isFinite,
+              velocityX.isFinite else { return nil }
+        let start = spreadPosition(atOffsetX: startOffsetX)
+        let position = spreadPosition(atOffsetX: offsetX)
+        // Towards higher spreads: in RTL the offset shrinks as the book
+        // advances.
+        let forwardVelocity = direction == .rightToLeft ? -velocityX : velocityX
+        let translation = (position - start) * pitch
+        let predicted = translation + PageTurnMath.projectedDistance(velocity: forwardVelocity)
+        guard let commit = PageTurnMath.commitDirection(translation: translation,
+                                                        predicted: predicted,
+                                                        viewWidth: pitch) else { return nil }
+        // Within 0.1% of a slot is sitting on that spread (offset ÷ pitch
+        // rounding noise must not push a release on to the next one).
+        let tolerance: CGFloat = 0.001
+        let rounded = position.rounded()
+        let resting = abs(position - rounded) < tolerance ? rounded : position
+        var target = commit > 0 ? resting.rounded(.up) : resting.rounded(.down)
+        // A flick that has not moved the strip off its spread still turns.
+        if target == resting, abs(resting - start) < tolerance { target += CGFloat(commit) }
+        return Int(min(max(target, 0), CGFloat(count - 1)))
+    }
+}
+
+/// The critically damped spring that carries programmatic page turns
+/// (taps, keys, VoiceOver) to their spread. The engine runs one `step`
+/// per display-link frame on the strip's offset relative to the target
+/// spread's offset; a new tap only moves the target, so the spring keeps
+/// its velocity instead of restarting from rest.
+///
+/// Each step is the exact solution of x'' = -ω²x - 2ωx' over `dt`, not a
+/// numeric integration, so it is stable at any frame rate. The spring
+/// never crosses its target while `velocity + ω × displacement` has the
+/// sign of `displacement` (or is 0): the spring only decays that sum, a
+/// chase that starts from rest satisfies it, re-targeting further along
+/// the way only grows it, and re-targeting behind the strip (a reversal)
+/// satisfies it outright. The one move that can carry momentum briefly
+/// past the target is pulling a queued target back short of the strip's
+/// own travel (two quick turns, then one back).
+public enum PagerSpring {
+    /// Stiffness (rad/s). A one-spread turn visually lands in ≈ 0.25 s
+    /// and comes fully to rest in ≈ 0.35–0.45 s, depending on the width.
+    public static let omega: Double = 24
+    /// Longest frame integrated in one step. A display-link hitch longer
+    /// than this advances the turn by this much, so the strip slows down
+    /// with the hitch instead of jumping.
+    public static let maxFrameInterval: Double = 1.0 / 30
+    /// The spring stops once it is closer than this (pt) to the target…
+    public static let restDistance: Double = 0.5
+    /// …and slower than this (pt/s).
+    public static let restSpeed: Double = 20
+
+    public struct State: Equatable, Sendable {
+        /// Strip offset minus the target spread's offset (pt).
+        public var displacement: Double
+        /// d(displacement)/dt (pt/s).
+        public var velocity: Double
+
+        public init(displacement: Double, velocity: Double) {
+            self.displacement = displacement
+            self.velocity = velocity
+        }
+
+        /// Close and slow enough to snap onto the target and stop.
+        public var isAtRest: Bool {
+            abs(displacement) < PagerSpring.restDistance
+                && abs(velocity) < PagerSpring.restSpeed
+        }
+    }
+
+    /// `state` advanced by `dt` seconds. `dt` is clamped to
+    /// `0...maxFrameInterval`; a non-finite or non-positive `dt` (a
+    /// repeated or garbage frame timestamp) leaves the state unchanged.
+    public static func step(_ state: State, dt: Double,
+                            omega: Double = PagerSpring.omega) -> State {
+        guard dt.isFinite, dt > 0, omega.isFinite, omega > 0 else { return state }
+        let t = min(dt, maxFrameInterval)
+        let x = state.displacement
+        let v = state.velocity
+        let decay = exp(-omega * t)
+        let drive = v + omega * x
+        return State(displacement: (x + drive * t) * decay,
+                     velocity: (v - omega * drive * t) * decay)
+    }
 }
 
 /// What a single tap on the reader means.
@@ -164,30 +268,61 @@ public enum DecodeMath {
 
 /// Which pages to warm around the spread being read.
 public enum PrefetchPlan {
-    /// Global page indices to prefetch around `spread`, nearest first:
-    /// `s`, then for k = 1, 2, …: `s+k` (while k ≤ ahead) followed by
-    /// `s-k` (while k ≤ behind) — e.g. s, s+1, s-1, s+2, s-2, s+3, s+4
-    /// for the defaults. Each step checks forward before backward
-    /// because readers mostly move forward, and the pipeline serves
-    /// equal-priority work in submission order. `spread` is clamped into
-    /// the book first, out-of-range neighbours are skipped, and each
-    /// spread contributes its pages in order (spreads never hold
-    /// spacers). Duplicates are dropped keeping the first occurrence.
-    /// Empty for a work with no spreads.
+    /// Which way through the book the reader last turned — not the page
+    /// layout (`ReadingDirection`). The prefetch window leans this way, so
+    /// paging back through a book warms the pages before it as eagerly as
+    /// reading on warms the pages after it.
+    @frozen public enum Heading: Equatable, Sendable {
+        /// Towards higher spread indices (reading on).
+        case forward
+        /// Towards lower spread indices (paging back).
+        case backward
+
+        /// The heading of a move from spread `from` to spread `to`; nil
+        /// when the spread did not change.
+        public init?(from: Int, to: Int) {
+            if to > from {
+                self = .forward
+            } else if to < from {
+                self = .backward
+            } else {
+                return nil
+            }
+        }
+
+        /// +1 towards higher spread indices, -1 towards lower ones.
+        public var step: Int { self == .forward ? 1 : -1 }
+    }
+
+    /// Global page indices to prefetch around `spread`, nearest first.
+    /// `ahead` and `behind` count spreads relative to `heading`: `s`,
+    /// then for k = 1, 2, …: the k-th spread in the heading (while
+    /// k ≤ ahead) followed by the k-th spread against it (while
+    /// k ≤ behind). Heading forward with the defaults that is s, s+1,
+    /// s-1, s+2, s-2, s+3, s+4; heading backward it is the mirror image
+    /// s, s-1, s+1, s-2, s+2, s-3, s-4. Each step checks the heading
+    /// side first because the next turn most likely continues the last
+    /// one, and the pipeline serves equal-priority work in submission
+    /// order. `spread` is clamped into the book first, out-of-range
+    /// neighbours are skipped, and each spread contributes its pages in
+    /// order (spreads never hold spacers). Duplicates are dropped keeping
+    /// the first occurrence. Empty for a work with no spreads.
     public static func pages(around spread: Int, in work: ReaderWork,
+                             heading: Heading = .forward,
                              ahead: Int = 4, behind: Int = 2) -> [Int] {
         let n = work.spreads.count
         guard n > 0 else { return [] }
         let s = min(max(spread, 0), n - 1)
-        let forward = max(ahead, 0)
-        let backward = max(behind, 0)
+        let lead = max(ahead, 0)
+        let trail = max(behind, 0)
+        let step = heading.step
 
         var order = [s]
-        let reach = max(forward, backward)
+        let reach = max(lead, trail)
         if reach > 0 {
             for k in 1...reach {
-                if k <= forward { order.append(s + k) }
-                if k <= backward { order.append(s - k) }
+                if k <= lead { order.append(s + k * step) }
+                if k <= trail { order.append(s - k * step) }
             }
         }
 

@@ -122,18 +122,30 @@ ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主�
 ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 ```
 
-純粋ロジック（`PagerStrip` の RTL/LTR スロット計算、`tapIntent` の 30/40/30
-ゾーン判定、`DecodeMath`、`PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift`
-にあり、`swift test` で検証する。
+純粋ロジック（`PagerStrip` の RTL/LTR スロット計算と指を離したときの行き先、
+`PagerSpring` のめくりのばね、`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、
+`PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift` にあり、`swift test` で
+検証する。
 
 ### ページ送り
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
   OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 16`（写真アプリと同じ
   spread 間の溝）。spread s のスロットは `PagerStrip.slot(of:)`（RTL では右端が 0）。
-- タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリングで動かす。
-  連打は 1 回ごとに目標 spread を 1 つ進め、走っているスプリングの目標を差し替える
-  （止まってから動き直さない）。3 spread 以上の跳躍は目標の隣まで瞬間移動してから
+- 指を離したときの行き先は web と同じ確定の規則（`PageTurnMath.commitDirection`）で
+  決める（`PagerStrip.releaseSpread`）。予測移動量（ドラッグの移動量 + 離した速度を
+  UIScrollView の通常の減速で投影した距離 `PageTurnMath.projectedDistance`）が
+  スロット幅の 50% 以上のフリック、または移動量がスロット幅の 10% と 70pt の小さい方
+  以上なら、その向きで離した位置の次の spread へ進む（スロットの半分まで引かなくても
+  短いドラッグでめくれる）。`isPagingEnabled` のまま `scrollViewWillEndDragging` で
+  `targetContentOffset` だけを差し替え、規則が確定しないときは UIKit のページングに
+  任せる。
+- タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
+  （`PagerSpring`、ω = 24。1 見開きが約 0.25 秒で見た目上着地し、約 0.35〜0.45 秒で
+  止まる）で動かす。1 ステップは厳密解で、表示リンクが詰まっても 1 回に進めるのは
+  1/30 秒ぶんまで（跳ばない）。連打は 1 回ごとに目標 spread を 1 つ進め、走っている
+  スプリングの目標を差し替える（止まってから動き直さない。同じ向きの連打と逆向きへの
+  差し替えでは目標を行き過ぎない）。3 spread 以上の跳躍は目標の隣まで瞬間移動してから
   動かす。Reduce Motion と `pageTurnAnimation=false` では即時切り替え。
 - タップ判定: 端は指を離した瞬間にめくる。中央は `doubleTapZoom` 有効時のみ 0.25 秒
   待ってクローム切替（2 回目が来たらダブルタップズームに譲る）。`tapForwardLeft`
@@ -148,7 +160,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
   Home/End=章頭・章末、G=一覧、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
 - 縦=1 ページ、横=見開き（`landscapeSpread`）。見開きずらし（表紙単独）は
-  `spreadOffset`。モード切替・回転でも現在ページを保つ。章は兄弟 leaf を連結し、
+  `spreadOffset`。モード切替・回転でも現在ページを保つ。回転の途中に幅か高さが 0 の
+  サイズや縦横どちらでもない途中のサイズを通っても、拡大用とページング用の
+  scroll view は inset なし・等倍・現在 spread の位置で落ち着く（SwiftUI の viewport
+  通知と UIKit の bounds 変更がどちらの順で来ても。`ReaderPagerControllerTests`）。
+  章は兄弟 leaf を連結し、
   章境にスペーサーを入れて右ページ始まりに揃える（app.js と同じ式）。
 - 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
   「現在ページの fit 幅 + 10pt」にし、ページング用 scroll view を中央に置いて
@@ -160,6 +176,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   中央ダブルタップで 2.5 倍 / 1 倍。めくると必ず 1 倍に戻る。
 - ズーム中に内容の端を 60pt 越えて離すとその方向へめくる。
 - 1.5 倍以上で止まると表示中のページを箱 × min(倍率, 3) で再デコードする。
+  再デコードに失敗しても表示中の画像は消さない（⚠ と「再読み込み」は何も表示して
+  いないページにだけ出す。`PageImageViewTests`）。
 - 1 倍からのピンチイン（開始倍率 × 指の比率 ≤ 0.6）で一覧を開く。一覧は章見出し付き、
   章ローカル番号、現在ページを枠で強調、タップでアニメーションなしに着地。
 - 拡大中はページャーのアクセシビリティ値に「拡大中」が入る（スワイプがパンになる
@@ -172,8 +190,12 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ページは `ReaderSession.pageRequest(_:)` が唯一の組み立て場所。箱は
   viewport × displayScale を 128px 単位に切り上げ（回転・微小なサイズ差で別デコードを
   作らない）。
-- 先読みは着地ごとに `PrefetchPlan.pages(around:)`（s, s+1, s-1, s+2, s-2, s+3, s+4）
-  を `ImagePipeline.prefetch` へ。表示中 spread は `.high`、保持中の隣接は `.normal`、
+- 先読みは着地ごとに `PrefetchPlan.pages(around:heading:)` を `ImagePipeline.prefetch`
+  へ。直前にめくった向き（`ReaderSession.prefetchHeading`）に 4 spread、逆向きに
+  2 spread を、近い順・めくった向きを先に並べる（前へ読むとき s, s+1, s-1, s+2, s-2,
+  s+3, s+4、戻り読みのとき s, s-1, s+1, s-2, s+2, s-3, s-4）。向きはタップ・キー・
+  スワイプでめくるたびに更新し、ページ一覧・スクラバー・章移動などのジャンプでは
+  前向きに戻す。表示中 spread は `.high`、保持中の隣接は `.normal`、
   現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
 - 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
   届いたら 0.15 秒フェードイン。

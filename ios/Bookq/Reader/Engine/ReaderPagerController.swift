@@ -41,9 +41,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// A single centre tap waits this long for a possible second tap
     /// (double-tap zoom) before toggling the chrome.
     nonisolated static let chromeToggleDelay: Duration = .milliseconds(250)
-    /// Spring stiffness of programmatic turns (rad/s, critically damped):
-    /// a one-spread turn visually lands in ≈ 0.25 s.
-    nonisolated static let springOmega: Double = 24
     /// Programmatic jumps farther than this hop next to the target first
     /// instead of streaming every page in between past the reader.
     nonisolated static let maxAnimatedSpreads: CGFloat = 2
@@ -59,9 +56,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     var onClose: () -> Void
 
     private let rootView = ReaderRootView()
-    private let zoomScrollView = UIScrollView()
+    // The two scroll views are internal (not private) only so the layout
+    // tests can check their insets and offsets; nothing else touches them.
+    let zoomScrollView = UIScrollView()
     private let stripContainer = UIView()
-    private let pagerScrollView = PagerScrollView()
+    let pagerScrollView = PagerScrollView()
 
     private var strip = PagerStrip(count: 0, pitch: 0, direction: .rightToLeft)
     private var pageInset: CGFloat = 0
@@ -498,24 +497,22 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
         let now = link.timestamp
         let previous = state.lastTimestamp ?? (now - link.duration)
-        let dt = min(max(now - previous, 0), 1.0 / 30)
         state.lastTimestamp = now
         let target = Double(strip.offsetX(of: state.target))
-        let displacement = Double(pagerScrollView.contentOffset.x) - target
-        let velocity = Double(state.velocity)
-        // Exact step of a critically damped spring: stable at any frame
-        // rate and settles without oscillating around the target spread.
-        let omega = Self.springOmega
-        let decay = exp(-omega * dt)
-        let nextDisplacement = (displacement + (velocity + omega * displacement) * dt) * decay
-        let nextVelocity = (velocity - omega * (velocity + omega * displacement) * dt) * decay
-        if abs(nextDisplacement) < 0.5, abs(nextVelocity) < 20 {
+        // Exact step of a critically damped spring (BookqCore, tested):
+        // stable at any frame rate, a hitch is clamped to one 1/30 s step,
+        // and it settles without oscillating around the target spread.
+        let next = PagerSpring.step(
+            PagerSpring.State(displacement: Double(pagerScrollView.contentOffset.x) - target,
+                              velocity: Double(state.velocity)),
+            dt: now - previous)
+        if next.isAtRest {
             finishChase(at: state.target)
             return
         }
-        state.velocity = CGFloat(nextVelocity)
+        state.velocity = CGFloat(next.velocity)
         chase = state
-        setPagerOffset(CGFloat(target + nextDisplacement))
+        setPagerOffset(CGFloat(target + next.displacement))
     }
 
     private func finishChase(at spread: Int) {
@@ -892,6 +889,10 @@ extension ReaderPagerController: UIScrollViewDelegate {
 
     func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        if scrollView === pagerScrollView {
+            commitPagerRelease(velocity: velocity, targetContentOffset: targetContentOffset)
+            return
+        }
         guard scrollView === zoomScrollView, zoomed else { return }
         // Over-pull past a zoomed page's edge turns toward that edge
         // (manga: past the left edge = next).
@@ -913,6 +914,22 @@ extension ReaderPagerController: UIScrollViewDelegate {
             self.resetZoom(animated: false)
             self.session.turn(intent)
         }
+    }
+
+    /// Web commit rule for a released swipe (`PagerStrip.releaseSpread`):
+    /// a deliberate drag of min(10% of a slot, 70 pt) or a flick whose
+    /// projected end covers half a slot turns the page, where UIKit's own
+    /// paging would need the drag past the slot's midpoint (or a fast
+    /// enough flick). The pager stays `isPagingEnabled` — only the landing
+    /// it chose is moved. When the rule does not commit, UIKit's choice
+    /// stands. `velocity` is UIKit's, in points per millisecond.
+    private func commitPagerRelease(velocity: CGPoint,
+                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        guard !zoomed, strip.count > 0, strip.pitch > 0,
+              let spread = strip.releaseSpread(startOffsetX: dragStartOffset.x,
+                                               offsetX: pagerScrollView.contentOffset.x,
+                                               velocityX: velocity.x * 1000) else { return }
+        targetContentOffset.pointee.x = strip.offsetX(of: spread)
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {

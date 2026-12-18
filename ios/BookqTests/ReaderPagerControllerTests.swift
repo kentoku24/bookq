@@ -1,0 +1,216 @@
+import BookqCore
+import UIKit
+import XCTest
+@testable import Bookq
+
+/// ReaderPagerController across size changes. A rotation hands the engine
+/// sizes on the way to the final one — a zero width or height while the
+/// scene resizes, a transient size that is neither orientation's — and
+/// SwiftUI's viewport report may land before or after UIKit's bounds.
+/// Whatever it saw on the way, the settled zoom and paging scroll views
+/// must carry no insets, sit at 1× and show the page being read.
+@MainActor
+final class ReaderPagerControllerTests: XCTestCase {
+    nonisolated private static let scope = "reader-pager.test|anon"
+    private static let portrait = CGSize(width: 390, height: 844)
+    private static let landscape = CGSize(width: 844, height: 390)
+    /// Portrait → landscape the way a rotation can deliver it.
+    private static let toLandscape = [
+        CGSize(width: 0, height: 844), CGSize(width: 390, height: 0), .zero,
+        CGSize(width: 475, height: 317), landscape,
+    ]
+    /// And back.
+    private static let toPortrait = [
+        CGSize(width: 844, height: 0), .zero, CGSize(width: 0, height: 390),
+        CGSize(width: 317, height: 475), portrait,
+    ]
+
+    private var suiteName = ""
+    private var defaults: UserDefaults!
+    private var prefs: ReaderPreferences!
+    private var progress: ReadingProgressStore!
+    private var offline: OfflineStore!
+    private var pipeline: ImagePipeline!
+    private var root: URL!
+    private var opened: [(ReaderSession, ReaderPagerController)] = []
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        suiteName = "ReaderPagerControllerTests-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        prefs = ReaderPreferences(defaults: defaults)
+        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        progress = ReadingProgressStore(scopeProvider: { Self.scope })
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderPagerControllerTests-\(UUID().uuidString)",
+                                    isDirectory: true)
+        offline = OfflineStore(apiProvider: { nil }, root: root.appendingPathComponent("offline"))
+        // Unconfigured: pages stay empty frames, which is all layout needs.
+        pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("images"),
+                                 memoryLimitBytes: 8 * 1024 * 1024, aspectRatioFile: nil)
+    }
+
+    override func tearDown() async throws {
+        for (session, controller) in opened {
+            controller.teardown()
+            session.close()
+        }
+        opened = []
+        defaults.removePersistentDomain(forName: suiteName)
+        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        try? FileManager.default.removeItem(at: root)
+        StubURLProtocol.reset()
+    }
+
+    // MARK: - Helpers
+
+    /// A 9-page single-chapter book in an engine laid out at `size`,
+    /// opened on `page`.
+    private func openReader(page: Int, size: CGSize) async throws
+        -> (ReaderSession, ReaderPagerController) {
+        let tree = [TreeNode(name: "Book", type: "folder", children: (0..<9).map {
+            TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
+        })]
+        let session = ReaderSession(
+            path: "Book",
+            deps: .init(api: StubURLProtocol.api(), tree: tree, progress: progress,
+                        offline: offline, originalImages: false, external: nil,
+                        pipeline: pipeline),
+            prefs: prefs)
+        let controller = ReaderPagerController(session: session, onClose: {})
+        opened.append((session, controller))
+        controller.loadViewIfNeeded()
+        await session.load(viewport: size)
+        XCTAssertEqual(session.loadState, .ready)
+        layOut(controller, size)
+        session.goTo(page: page, animated: false)
+        return (session, controller)
+    }
+
+    private func layOut(_ controller: ReaderPagerController, _ size: CGSize) {
+        controller.view.frame = CGRect(origin: .zero, size: size)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+    }
+
+    /// One frame of a rotation: the engine's new bounds and ReaderScreen's
+    /// geometry report (which ignores a zero size), in either order.
+    private func resize(_ session: ReaderSession, _ controller: ReaderPagerController,
+                        through sizes: [CGSize], viewportFirst: Bool) {
+        for size in sizes {
+            if viewportFirst { session.viewportChanged(size) }
+            layOut(controller, size)
+            if !viewportFirst {
+                session.viewportChanged(size)
+                controller.view.layoutIfNeeded()
+            }
+        }
+    }
+
+    /// The settled state every rotation must end in.
+    private func assertSettled(_ session: ReaderSession, _ controller: ReaderPagerController,
+                               at size: CGSize, _ label: String,
+                               file: StaticString = #filePath, line: UInt = #line) throws {
+        let zoom = controller.zoomScrollView
+        XCTAssertEqual(zoom.frame, CGRect(origin: .zero, size: size), "\(label): zoom frame",
+                       file: file, line: line)
+        XCTAssertEqual(zoom.contentInset, .zero, "\(label): zoom inset", file: file, line: line)
+        XCTAssertEqual(zoom.adjustedContentInset, .zero, "\(label): zoom adjusted inset",
+                       file: file, line: line)
+        XCTAssertEqual(zoom.contentOffset, .zero, "\(label): zoom offset", file: file, line: line)
+        XCTAssertEqual(zoom.contentSize, size, "\(label): zoom content", file: file, line: line)
+        XCTAssertEqual(zoom.zoomScale, 1, accuracy: 0.001, "\(label): zoom scale",
+                       file: file, line: line)
+        XCTAssertFalse(session.isZoomed, "\(label): session zoom", file: file, line: line)
+
+        let pager = controller.pagerScrollView
+        let count = try XCTUnwrap(session.work?.spreads.count, file: file, line: line)
+        let pitch = pager.bounds.width
+        XCTAssertGreaterThan(pitch, 0, "\(label): pitch", file: file, line: line)
+        XCTAssertEqual(pager.contentInset, .zero, "\(label): pager inset", file: file, line: line)
+        XCTAssertEqual(pager.adjustedContentInset, .zero, "\(label): pager adjusted inset",
+                       file: file, line: line)
+        XCTAssertEqual(pager.frame.minY, 0, "\(label): pager y", file: file, line: line)
+        XCTAssertEqual(pager.frame.height, size.height, "\(label): pager height",
+                       file: file, line: line)
+        // Normal slots overhang the screen by half a gutter each side; the
+        // peek strip sits centred. Either way the pager is centred.
+        XCTAssertEqual(pager.frame.midX, size.width / 2, accuracy: 0.001,
+                       "\(label): pager centre", file: file, line: line)
+        XCTAssertEqual(pager.contentSize,
+                       CGSize(width: CGFloat(count) * pitch, height: size.height),
+                       "\(label): pager content", file: file, line: line)
+        let s = session.currentSpread
+        let slot = prefs.direction == .rightToLeft ? count - 1 - s : s
+        XCTAssertEqual(pager.contentOffset.x, CGFloat(slot) * pitch, accuracy: 0.001,
+                       "\(label): pager offset", file: file, line: line)
+        XCTAssertEqual(pager.contentOffset.y, 0, "\(label): pager offset y",
+                       file: file, line: line)
+        // The spread being read is in the slot on screen, at full size.
+        let shown = pager.subviews.compactMap { $0 as? SpreadView }
+            .filter { $0.spreadIndex == s }
+        XCTAssertEqual(shown.count, 1, "\(label): current spread views", file: file, line: line)
+        XCTAssertEqual(shown.first?.frame,
+                       CGRect(x: pager.contentOffset.x, y: 0, width: pitch, height: size.height),
+                       "\(label): current spread frame", file: file, line: line)
+    }
+
+    // MARK: - Tests
+
+    func testRotationThroughDegenerateSizesSettlesClean() async throws {
+        for direction in ReadingDirection.allCases {
+            for viewportFirst in [true, false] {
+                let label = "\(direction) viewportFirst=\(viewportFirst)"
+                prefs.applyDirection(direction)
+                let (session, controller) = try await openReader(page: 3, size: Self.portrait)
+                try assertSettled(session, controller, at: Self.portrait, "\(label) start")
+
+                resize(session, controller, through: Self.toLandscape,
+                       viewportFirst: viewportFirst)
+                XCTAssertEqual(session.work?.pageMode, .spread, label)
+                XCTAssertEqual(session.currentIdx, 2, "\(label): page 3 → its pair's start")
+                try assertSettled(session, controller, at: Self.landscape, "\(label) landscape")
+
+                resize(session, controller, through: Self.toPortrait,
+                       viewportFirst: viewportFirst)
+                XCTAssertEqual(session.work?.pageMode, .single, label)
+                XCTAssertEqual(session.currentIdx, 2, "\(label): the page survives the round trip")
+                try assertSettled(session, controller, at: Self.portrait, "\(label) portrait")
+            }
+        }
+    }
+
+    func testRotationWhileZoomedSettlesAtOneX() async throws {
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        let zoom = controller.zoomScrollView
+        zoom.setZoomScale(2.5, animated: false)
+        zoom.contentOffset = CGPoint(x: 300, y: 700)
+        XCTAssertTrue(session.isZoomed)
+        XCTAssertFalse(controller.pagerScrollView.isScrollEnabled, "zoomed: swipes pan")
+
+        resize(session, controller, through: Self.toLandscape, viewportFirst: true)
+        try assertSettled(session, controller, at: Self.landscape, "landscape")
+        XCTAssertTrue(controller.pagerScrollView.isScrollEnabled, "1×: swipes page again")
+        XCTAssertFalse(zoom.isScrollEnabled)
+    }
+
+    func testLandscapePeekStripStaysCentredAcrossRotation() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        for viewportFirst in [false, true] {
+            resize(session, controller, through: Self.toLandscape, viewportFirst: viewportFirst)
+            XCTAssertEqual(session.work?.pageMode, .single)
+            XCTAssertLessThan(controller.pagerScrollView.bounds.width, Self.landscape.width,
+                              "peek: the slot is one page wide")
+            try assertSettled(session, controller, at: Self.landscape, "peek landscape")
+            XCTAssertEqual(session.currentIdx, 4)
+
+            resize(session, controller, through: Self.toPortrait, viewportFirst: viewportFirst)
+            XCTAssertEqual(controller.pagerScrollView.bounds.width,
+                           Self.portrait.width + ReaderPagerController.gutter)
+            try assertSettled(session, controller, at: Self.portrait, "peek portrait")
+            XCTAssertEqual(session.currentIdx, 4)
+        }
+    }
+}
