@@ -37,8 +37,9 @@ enum UITestSupport {
     }()
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
+    /// `extraArguments` follow the standard ones (`-perfMonitor`).
     @MainActor
-    static func launch(_ app: XCUIApplication) {
+    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
@@ -46,7 +47,7 @@ enum UITestSupport {
             // positions/pair-sync/layout prefs would otherwise leak
             // between tests sharing one app install.
             "-uitestReset",
-        ]
+        ] + extraArguments
         app.launch()
     }
 }

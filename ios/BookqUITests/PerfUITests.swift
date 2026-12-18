@@ -1,0 +1,126 @@
+import XCTest
+
+/// The opt-in perf monitor in the running app: launched with
+/// `-perfMonitor`, it opens a work, turns pages (taps forward, taps back,
+/// then swipes), and reads the HUD's machine-readable summary (`perfHUD`,
+/// `PerfReport.compact`).
+///
+/// In CI (the 3-page fixture) it is a smoke test: the monitor must have
+/// measured the open and the turns it was given. It asserts no timing —
+/// a shared runner's milliseconds mean nothing. Pointed at a library that
+/// looks like manga, the same test is the measurement run; the summary is
+/// printed as `PERF_SUMMARY …` and attached to the result:
+///
+/// ```
+/// TEST_RUNNER_BOOKQ_PERF_DRILL='長編' \
+/// TEST_RUNNER_BOOKQ_PERF_WORK='長編/第1巻' \
+/// TEST_RUNNER_BOOKQ_PERF_TURNS=20 TEST_RUNNER_BOOKQ_PERF_SWIPES=10 \
+///   xcodebuild test … -only-testing:BookqUITests/PerfUITests
+/// ```
+///
+/// It goes `TURNS` forward, half of that back, then `SWIPES` forward:
+/// keep the total inside the work, or the inputs past its end land on
+/// the end card instead of turning.
+@MainActor
+final class PerfUITests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        UITestSupport.launch(app, extraArguments: ["-perfMonitor"])
+    }
+
+    private static func setting(_ key: String) -> String? {
+        let value = ProcessInfo.processInfo.environment[key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return value?.isEmpty == false ? value : nil
+    }
+
+    func testReadingIsMeasured() throws {
+        let drill = Self.setting("BOOKQ_PERF_DRILL") ?? "Series"
+        let work = Self.setting("BOOKQ_PERF_WORK") ?? "Series/vol1"
+        let turns = Self.setting("BOOKQ_PERF_TURNS").flatMap(Int.init) ?? 2
+        let swipes = Self.setting("BOOKQ_PERF_SWIPES").flatMap(Int.init) ?? 1
+        let interval = Self.setting("BOOKQ_PERF_INTERVAL").flatMap(Double.init) ?? 0.4
+
+        let hud = app.staticTexts["perfHUD"]
+        app.assertExists(hud, within: 30, "perf HUD missing: -perfMonitor did not start it")
+
+        // Browse → the work: the open is timed from this tap.
+        let folder = app.buttons["tile:\(drill)"]
+        app.assertExists(folder, within: 60)
+        folder.tap()
+        let tile = app.buttons["tile:\(work)"]
+        app.assertExists(tile, within: 30)
+        tile.tap()
+        app.assertExists(app.staticTexts["readerCounter"], within: 60, "reader never opened")
+        pause(1)
+
+        // Forward with the left zone, back with the right (manga order),
+        // then forward again by swiping (finger to the right).
+        for _ in 0..<turns {
+            tap(atX: 0.15)
+            pause(interval)
+        }
+        for _ in 0..<(turns / 2) {
+            tap(atX: 0.85)
+            pause(interval)
+        }
+        let pager = app.descendants(matching: .any).matching(identifier: "readerPager").firstMatch
+        for _ in 0..<swipes {
+            pager.swipeRight()
+            pause(interval)
+        }
+        // The HUD refreshes twice a second; let the last spans close.
+        pause(1.5)
+
+        let summary = (hud.value as? String) ?? ""
+        print("PERF_SUMMARY \(summary)")
+        // Where the inputs left the reader (the centre tap shows the
+        // chrome; it is not a turn).
+        tap(atX: 0.5)
+        let counter = app.staticTexts["readerCounter"]
+        let page = counter.waitForExistence(timeout: 5) ? counter.label : "?"
+        print("PERF_PAGE \(page)")
+        XCTContext.runActivity(named: "perf summary") { activity in
+            let attachment = XCTAttachment(string: summary + "\npage " + page)
+            attachment.lifetime = .keepAlways
+            activity.add(attachment)
+        }
+        let groups = Self.parse(summary)
+        XCTAssertEqual(groups["open"]?["n"], "1", "the open was not measured: \(summary)")
+        let measured = Int(groups["turn"]?["n"] ?? "") ?? 0
+        let dropped = Int(groups["turn"]?["drop"] ?? "") ?? 0
+        // Every input is either a sample or a counted drop; the 3-page
+        // fixture's end may swallow a forward input, so ask for one less.
+        let expected = turns + turns / 2 + swipes
+        XCTAssertGreaterThanOrEqual(measured + dropped, max(expected - 1, 1),
+                                    "turns not measured: \(summary)")
+        XCTAssertGreaterThan(measured, 0, "no turn completed: \(summary)")
+    }
+
+    private func tap(atX x: CGFloat) {
+        app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)).tap()
+    }
+
+    private func pause(_ seconds: TimeInterval) {
+        RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    /// `metric:key=value,…;…` → [metric: [key: value]].
+    private static func parse(_ summary: String) -> [String: [String: String]] {
+        var groups: [String: [String: String]] = [:]
+        for group in summary.split(separator: ";") {
+            let parts = group.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            var fields: [String: String] = [:]
+            for field in parts[1].split(separator: ",") {
+                let kv = field.split(separator: "=", maxSplits: 1)
+                if kv.count == 2 { fields[String(kv[0])] = String(kv[1]) }
+            }
+            groups[String(parts[0])] = fields
+        }
+        return groups
+    }
+}
