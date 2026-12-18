@@ -139,10 +139,21 @@ native フローは TEST_MODE でも Google OAuth を通る（`?client=native` �
 
 テスト用のトークン注入（`-testToken` / `BOOKQ_TEST_TOKEN`、`-testRefreshToken`）、
 `-uitestReset`（`BOOKQ_UI_TEST_RESET`）、`AuthManager.testSeed` は `#if DEBUG` の
-中にだけあり、Release ビルドには入らない。Release のシミュレータ向けビルドの
-実行ファイルに、`testSeed` / `injectedTestToken` / `uitestResetRequested` /
-`wipeUITest*` のシンボルと、環境変数名・ログの文字列が無いことを `nm` と
-`grep -a` で確かめた（Debug ビルドには有る）。Release でも効くのは
+中にだけあり、Release ビルドには入らない。単体テストも UI テストも Debug で動くので、
+これらを `#if DEBUG` の外へ出してもテストは落ちない。そこで CI（`ios.yml` の
+「Check Release build has no test hooks」）が、Release のシミュレータ向けビルドの
+`Bookq.app` の Mach-O に、`testSeed` / `injectedTestToken` /
+`injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` のシンボル
+（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
+`BOOKQ_UI_TEST_RESET` / `-testRefreshToken` とログの文字列が無いことを
+`scripts/ios-release-hooks-check.sh` で確かめる。同じ検査を、テストが作った Debug の
+`Bookq.app` には全部有ることとして流し（`--expect-present`）、関数や文字列の名前が
+変わって検査が空振りしていないことも確かめる（どちらの向きでも、常に有るはずの
+`AppModel` のシンボルと `BOOKQ_SERVER_URL` が見つからなければ失敗にする）。
+`#if DEBUG` を外した Release では検査が落ちることも確かめた。15 バイト以下の文字列
+（`-testToken`・`-uitestReset`）は -O で命令の即値になり、Release では有っても
+見つからない（Release でも使う `-serverURL` も見つからない）ので、それを読む関数の
+シンボルで見る。Release でも効くのは
 `-serverURL` / `BOOKQ_SERVER_URL` だけで、下の origin の束縛により、注入した
 接続先へ別のサーバーのトークンは送られない。
 
@@ -594,6 +605,8 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   `BOOKQ_PERF_MONITOR` の文字列は有り、`injectedTestToken` / `testSeed` /
   `uitestResetRequested` / `wipeUITest*` のシンボルと `BOOKQ_TEST_TOKEN` /
   `BOOKQ_UI_TEST_RESET` の文字列は無いことを `nm` と `grep -a` で確かめた。
+  後者は CI が `scripts/ios-release-hooks-check.sh` で毎回確かめる（上の
+  「テスト用のトークン注入」の段落）。
 
 ### 測る区間
 
@@ -755,6 +768,18 @@ cold のめくりを測るには先読みより速くめくる必要があり、
     1 ファイルにする。サーバーのファイル名は収まるが、アーカイブのエントリーは収まら
     ないことがあり、`..` を含む名前は leaf の外（`works-v2.json` の隣）に書いていた。
     パス全体の上限（PATH_MAX 1024 バイト）は見ていない。
+  - 1 つの leaf の一覧に、正規化だけが違う名前（NFC の「ガ.jpg」と NFD の「ガ.jpg」）が
+    あると、APFS（正規化を区別しない）では同じ 1 ファイルになる。一覧のまま保存すると、
+    2 つ目は 1 つ目のファイルを見つけて取得せずに保存済みと数え、オンラインでも 1 つ目の
+    画像を出していた。そうした名前（`OfflineStorageName.normalizationTwins`。組の
+    全部の綴り）だけを、名前全体の固定長の 1 ファイルに保存し、どれをそうしたかを
+    記録の `hashedNames`（バイト列で比べる）に書く。`fileURL`・`downloadedNames`・
+    `candidateFile`（`OfflineFileIndex` は leaf ごとの `hashedNames` を持つ）は記録に
+    従って保存先を選ぶ。組の全部を固定長にするのは、一覧の順や、前のダウンロードが
+    どちらの綴りを一覧のまま保存したかで行き先が変わらないようにするため。
+    `hashedNames` の無い記録（それより前の記録・v1 から読んだ記録）は全部一覧のままの
+    場所を見るので、既存のダウンロードは移動しない（組を含む古いダウンロードは、消して
+    ダウンロードし直すと直る）。大文字小文字は畳まない（端末の APFS は区別する）。
   - `dirURL`・`fileURL`・`candidateFile`（`OfflineFileIndex`）・`pruneOrphans`・`delete`
     はどれも同じ関数で名前を引く。
 
@@ -763,6 +788,14 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   v2 が無いスコープは最初の読み込みで v1 の `works.json`（生のパスがキー）を読んで
   v2 に書き、v1 は書き換えない（古いビルドに戻すと v1 の時点の記録が見える。その後の
   ダウンロードのファイルは古いビルドからは記録の無いディレクトリになるだけ）。
+  逆の向き（新しいビルド→古いビルド→新しいビルド）では、古いビルドがその間に
+  ダウンロードした作品は v1 にしか記録されない。v2 があるスコープでも読み込みのたびに
+  v1 を読み、v2 に記録の無い leaf（バイト列で比べる）のうち、ディレクトリが実在して
+  `cachedCount > 0` のものを v2 に取り込む（v1 は書き換えない）。これが無いと、その
+  作品はタイル・ダウンロード一覧・設定の合計のどれにも出ず、消す操作もできないまま
+  容量だけを使っていた。新しいビルドで消した作品はディレクトリも消えているので
+  戻ってこない。v2 にある leaf は v2 の記録のまま（古いビルドが続きをダウンロード
+  していても数は v2 のまま。読むときはファイルの実在で決まる）。
 - スコープ（`host|email`）: 記録・ファイル・保存先は `lastScope`（`scopeChanged()` だけが
   動かす）のディレクトリで決める。`scopeProvider` が先に変わっても（トークン更新で
   アカウントが変わり、切り替えがまだ届いていない間）、保存は読み込んだスコープに行く。
@@ -864,9 +897,10 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   寸法が取れなかったページは、直前の実測値（既定 0.7）で仮配置してデコード時に直す
 - 縦スクロール（webtoon）モード、バックグラウンドダウンロード、ペアリーダーの
   新エンジン統合は未対応
-- 1 つのフォルダの中に、正規化だけが違う 2 つのページ名（NFC と NFD）があると、
-  ダウンロードしたファイルは端末の APFS（正規化を区別しない）で同じ名前になり、
-  後のページが前のページを上書きする（フォルダの単位は別ディレクトリなので起きない）
+- 1 つのフォルダの中に、正規化だけが違う 2 つのページ名（NFC と NFD）があるとき、
+  この扱いを入れる前にダウンロードした分は 1 つのファイルを共有したまま（記録に
+  `hashedNames` が無いので一覧のままの場所を見る）。消してダウンロードし直すと
+  別々のファイルになる
 - NFC と NFD のフォルダを並べた UI テストの fixture は作れない。macOS の APFS が
   2 つ目の作成を「File exists」で断るため（CI も macOS）。区別は単体テスト
   （`ServerPathTests` / `ServerPathIdentityTests`）で確かめる
@@ -947,6 +981,11 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   （スクリプトのコメント参照。判定は変えていない）。
   実行時間はジョブサマリに記録される（macOS 分は ubuntu の約10倍のため、
   required 化の判断材料とする）。
+  テストのあと、同じ DerivedData に Release のシミュレータ向けビルドを作り、
+  `scripts/ios-release-hooks-check.sh` でテスト用の入口（`-testToken`・
+  `-uitestReset`・`testSeed`）が Release に無く、Debug に有ることを確かめる
+  （「認証」の節）。ローカルでも同じ `xcodebuild build -configuration Release
+  -sdk iphonesimulator … CODE_SIGNING_ALLOWED=NO` とスクリプトで再現できる。
   **SDK ゲート**: アプリは iOS 27 SDK のシンボル
   （`ExternalNonInteractiveAccessory` / `sceneAccessory`、
   `ios/Bookq/External/`）を使うため、runner の iPhoneOS SDK が 27 未満

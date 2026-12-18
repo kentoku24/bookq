@@ -122,6 +122,40 @@ final class OfflineStorageNameTests: XCTestCase {
                           OfflineStorageName.pageFile("x/" + nfd + String(repeating: "あ", count: 300)))
     }
 
+    // MARK: - Normalization twins
+
+    /// APFS keeps NFC and NFD spellings of a name as one file; the server
+    /// lists them as two pages. Every spelling of such a group is a twin —
+    /// whatever the order — and nothing else is.
+    func testNormalizationTwinsAreEverySpellingOfASharedName() {
+        let a = nfc + ".jpg", b = nfd + ".jpg"
+        let twins = OfflineStorageName.normalizationTwins(["x.jpg", a, "y.jpg", b, a])
+        XCTAssertEqual(twins.map { Array($0.utf8) }, [Array(a.utf8), Array(b.utf8)])
+        XCTAssertEqual(OfflineStorageName.normalizationTwins([b, "x.jpg", a]).map { Array($0.utf8) },
+                       [Array(b.utf8), Array(a.utf8)], "listing order")
+        // One spelling alone, however it is spelled, stays as listed.
+        XCTAssertEqual(OfflineStorageName.normalizationTwins([a, "x.jpg"]), [])
+        XCTAssertEqual(OfflineStorageName.normalizationTwins([b, b]), [])
+        // Twins inside a subdirectory name too ("sub" is one path on disk).
+        let subA = nfc + "/p.jpg", subB = nfd + "/p.jpg"
+        XCTAssertEqual(OfflineStorageName.normalizationTwins([subA, subB, nfd + "/q.jpg"]).count, 2)
+        // Case is not folded: on the device APFS is case-sensitive.
+        XCTAssertEqual(OfflineStorageName.normalizationTwins(["A.jpg", "a.jpg"]), [])
+        XCTAssertEqual(OfflineStorageName.normalizationTwins([]), [])
+    }
+
+    func testHashedPageFileIsPerSpelling() {
+        let a = OfflineStorageName.pageFile(nfc + ".jpg", hashed: true)
+        let b = OfflineStorageName.pageFile(nfd + ".jpg", hashed: true)
+        XCTAssertTrue(isHashed(a) && isHashed(b))
+        XCTAssertNotEqual(a, b)
+        XCTAssertEqual(OfflineStorageName.pageFile("sub/" + nfc + ".jpg", hashed: true),
+                       OfflineStorageName.hashed("sub/" + nfc + ".jpg"), "one file, no subdirectory")
+        XCTAssertEqual(Array(OfflineStorageName.pageFile(nfd + ".jpg").utf8), Array((nfd + ".jpg").utf8))
+        XCTAssertEqual(Array(OfflineStorageName.pageFile(nfd + ".jpg", hashed: false).utf8),
+                       Array((nfd + ".jpg").utf8))
+    }
+
     /// The APFS model, at its edges (each case measured on APFS).
     func testComponentLimitCountsDecomposedUTF16() {
         XCTAssertTrue(OfflineStorageName.fitsAsComponent(String(repeating: "a", count: 255)))

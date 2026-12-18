@@ -24,6 +24,13 @@ import Foundation
 /// too long, empty, "." or "..". The whole name then becomes one hashed
 /// file in the leaf directory. A name from the server's file system always
 /// fits; an archive entry need not.
+///
+/// APFS does not tell names apart that differ only in Unicode
+/// normalization: NFC "ガ.jpg" and NFD "ガ.jpg" are one file there, while
+/// the server lists them as two pages. A leaf listing both spellings
+/// (`normalizationTwins`) saves each of them as its own hashed file
+/// instead; the caller records which names those were and passes
+/// `hashed: true` for them. Every other name keeps the place it had.
 public enum OfflineStorageName {
     /// The most UTF-16 code units of a name's canonical decomposition one
     /// path component may have on APFS (measured: 255 kanji fit, 256 do
@@ -49,9 +56,34 @@ public enum OfflineStorageName {
     }
 
     /// Where page `name` is stored, relative to its leaf directory: the
-    /// name itself, or one fixed-length file name.
-    public static func pageFile(_ name: String) -> String {
-        ServerPath.components(name).allSatisfy(fitsAsComponent) ? name : hashed(name)
+    /// name itself, or one fixed-length file name — always the latter when
+    /// `hashed` (a name `normalizationTwins` returned).
+    public static func pageFile(_ name: String, hashed forceHashed: Bool = false) -> String {
+        !forceHashed && ServerPath.components(name).allSatisfy(fitsAsComponent)
+            ? name : hashed(name)
+    }
+
+    /// The names in a leaf's listing that a normalization-insensitive file
+    /// system would store as one file: every spelling (by bytes) whose
+    /// canonical form another, differently spelled name of the listing
+    /// shares. All of a group are returned, not all but the first, so the
+    /// result does not depend on the listing's order or on which spelling
+    /// an earlier download saved as listed. In listing order, each spelling
+    /// once; empty for nearly every leaf.
+    public static func normalizationTwins(_ names: [String]) -> [String] {
+        // Keyed by the canonical form's bytes: deliberately folding.
+        var spellings: [String: ServerPathSet] = [:]
+        for name in names {
+            spellings[canonicalKey(name), default: []].insert(name)
+        }
+        var seen = ServerPathSet()
+        return names.filter { name in
+            (spellings[canonicalKey(name)]?.count ?? 0) > 1 && seen.insert(name)
+        }
+    }
+
+    private static func canonicalKey(_ name: String) -> String {
+        ServerPath.key(name.precomposedStringWithCanonicalMapping)
     }
 
     /// The leaf directory naming every release has used: each UTF-8 byte
