@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import UIKit
 
 /// Perf-harness optimized image pipeline: compressed-byte disk cache,
@@ -313,19 +314,35 @@ final class OptimizedImageStore {
     }
 
     private nonisolated static func decode(data: Data) -> UIImage? {
-        guard let image = UIImage(data: data, scale: 1) else {
+        // ImageIO single-pass thumbnail decode. The previous implementation
+        // (UIImage(data:) then redraw through UIGraphicsImageRenderer at full
+        // size) rasterized twice and dropped EXIF orientation; a best-native
+        // pipeline decodes once, off-main, with orientation baked in. The
+        // rendition bytes are already server-right-sized for their display
+        // purpose, so no additional downscale is applied — MaxPixelSize is set
+        // to the source's own longest side, which selects the efficient
+        // decode path without reducing pixels below the rendition contract.
+        let started = Date()
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else {
             PerfHarness.shared.count("imageDecodeFailures")
             return nil
         }
-        let started = Date()
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let rendered = UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            PerfHarness.shared.count("imageDecodeFailures")
+            return nil
         }
         PerfHarness.shared.count("swiftuiDecodeMsTotal", amount: Date().timeIntervalSince(started) * 1000)
-        return rendered
+        return UIImage(cgImage: cg, scale: 1, orientation: .up)
     }
 
     private nonisolated static var diskRoot: URL {

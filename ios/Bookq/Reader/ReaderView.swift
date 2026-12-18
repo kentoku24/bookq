@@ -109,6 +109,13 @@ struct ReaderView: View {
                 viewportSize = size
                 if wasLandscape != isLandscape { onOrientationChange() }
             }
+            .onChange(of: pos) { _, newPos in
+                // Per-frame stall detection samples this at each display tick.
+                // Coalescing inside onChange is fine: the tick only needs the
+                // latest value at frame boundaries.
+                PerfHarness.shared.publishPosition(Double(newPos))
+            }
+            .onDisappear { PerfHarness.shared.publishPosition(nil) }
             .task { await load(viewport: geo.size) }
         }
         // Full-screen geometry: geo.size spans the unsafe regions too, so
@@ -999,6 +1006,7 @@ struct ReaderView: View {
         // (dt up to 0.2s) would otherwise overshoot posTarget and bounce
         // around it for several ticks before the dist<0.02 snap.
         pos += (diff > 0 ? 1 : -1) * min(speed * CGFloat(dt), dist)
+        PerfHarness.shared.publishPosition(Double(pos))
     }
 
     /// Side effects of arriving at `idx` — runs at turn START so the

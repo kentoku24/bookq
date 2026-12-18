@@ -302,14 +302,23 @@ struct FolderLevelView: View {
                         Color.clear.frame(height: 1).id("bookqPerfBottom")
                     }
                 } else {
-                    Color.clear.frame(height: 0).id("bookqPerfTop")
+                    // Scroll-driver sentinels exist only when the harness is
+                    // active: in a multi-child ScrollView builder every extra
+                    // child adds implicit inter-child spacing, so unconditional
+                    // sentinels would perturb the normal-mode layout they are
+                    // meant to leave untouched.
+                    if PerfHarness.shared.enabled {
+                        Color.clear.frame(height: 0).id("bookqPerfTop")
+                    }
                     // #folder-count equivalent
                     Text("\(items.count) 件")
                         .font(.caption2).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .padding(.horizontal, 12).padding(.top, 4)
                     gridRows(items: items, width: geo.size.width)
-                    Color.clear.frame(height: 1).id("bookqPerfBottom")
+                    if PerfHarness.shared.enabled {
+                        Color.clear.frame(height: 1).id("bookqPerfBottom")
+                    }
                 }
             }
             .task { startPerfScrollDriverIfNeeded(proxy: scrollProxy) }

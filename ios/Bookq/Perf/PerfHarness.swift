@@ -44,6 +44,11 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         /// `index` remains the pre-turn page used for causality/direction
         /// diagnostics; target preserves exact pairing across spacer pages.
         var target: Int? = nil
+        /// page-visible only: true when the page was already renderable at
+        /// input time (memory hit) and false when a fresh decode/bind produced
+        /// it. Hit and miss latencies measure different mechanisms (wakeup
+        /// quantization vs. actual loading) and must be aggregated separately.
+        var cacheHit: Bool? = nil
     }
 
     struct FrameSample: Codable {
@@ -55,6 +60,12 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var startT: CFTimeInterval
         var frameT: CFTimeInterval
         var dtMs: Double
+        /// Content position (reader strip pos in pages, or browse scroll
+        /// offset in points) sampled at this display callback. While an input
+        /// demands motion, frames whose position does not advance are hitches
+        /// no matter what the callback interval says — a renderer-independent
+        /// measurement the display clock alone cannot provide.
+        var pos: Double? = nil
     }
 
     struct DeviceInfo: Codable {
@@ -62,6 +73,13 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var os: String
         var refreshHz: Int
         var nativeVsync: Bool
+        /// NSProcessInfo thermal state (0 nominal … 3 critical) and low power
+        /// mode at both ends of the run. Thermal pressure invalidates cross-arm
+        /// comparison but is invisible in frame data alone.
+        var thermalStateStart: Int
+        var thermalStateEnd: Int
+        var lowPowerModeStart: Bool
+        var lowPowerModeEnd: Bool
     }
 
     struct ConfigInfo: Codable {
@@ -76,6 +94,12 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         var nativeVsync: Bool
         var cacheState: String
         var durationSec: Double
+        /// Runner-injected build configuration echo plus the compile-time
+        /// DEBUG fact (which cannot be self-misreported). Strict validation
+        /// requires Release so a Debug/-Onone artifact cannot pass as an
+        /// authoritative measurement.
+        var buildConfiguration: String
+        var debugCompiled: Bool
     }
 
     struct Payload: Codable {
@@ -112,7 +136,18 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     private var frames: [FrameSample] = []
     private var counters: [String: Double] = [:]
     private var counterBaseline: [String: Double]?
-    private var pendingVisible: Set<Int> = []
+    /// Queued page indices awaiting their next-display-callback visibility
+    /// flush. The value records origin: true when the page was already
+    /// renderable at input time (memory hit), false when a decode/bind made it
+    /// visible. First enqueue wins so a hit is never reclassified by a later
+    /// tier upgrade completing inside the same frame.
+    private var pendingVisible: [Int: Bool] = [:]
+    /// Latest published content position (reader strip pos or browse scroll
+    /// offset), sampled by every display tick. Written by view code on the
+    /// main thread, read inside the lock so the sample is race-free.
+    private var publishedPosition: Double?
+    private var thermalStateStart = 0
+    private var lowPowerModeStart = false
     private var pendingSettled: [Int] = []
     private var claimedDrivers: Set<String> = []
     private var displayLink: CADisplayLink?
@@ -122,6 +157,11 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     private var finished = false
     private var finishWorkItem: DispatchWorkItem?
     private var refreshHz = 60
+    /// Device facts are constant for the process but main-isolated in the SDK;
+    /// capture them on the main actor at start so payload assembly (which runs
+    /// off-main at finish) never touches UIDevice.
+    private var deviceModel = "unknown"
+    private var deviceOS = "unknown"
     private var harnessStartedAt: CFTimeInterval = 0
     /// Correctness failures are process-wide integrity signals even when an
     /// in-flight request/decode/write unwinds just after the frozen duration
@@ -132,6 +172,17 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         "networkFailures", "imageDecodeFailures", "diskFailures",
         "diskWriteFailures", "diskWriteDrainTimeouts", "diskKeyCollisions",
     ]
+
+    /// Compile-time build fact. Unlike the runner-injected buildConfiguration
+    /// echo this cannot be misreported by launch arguments: a DEBUG compile
+    /// is never a valid authoritative measurement regardless of flags.
+    static var debugCompiledFact: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
 
     static func argValue(_ key: String, in args: [String] = ProcessInfo.processInfo.arguments) -> String? {
         guard let idx = args.firstIndex(of: "-\(key)"), idx + 1 < args.count else { return nil }
@@ -153,10 +204,13 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         super.init()
     }
 
+    @MainActor
     func startIfNeeded() {
         guard enabled, !started else { return }
         started = true
         refreshHz = max(UIScreen.main.maximumFramesPerSecond, 1)
+        deviceModel = UIDevice.current.model
+        deviceOS = UIDevice.current.systemName + " " + UIDevice.current.systemVersion
         let proxy = DisplayLinkProxy()
         proxy.onTick = { [weak self] timestamp in
             self?.displayTick(timestamp)
@@ -173,6 +227,8 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         if optimizedPipeline {
             setCounter("diskEntriesAtStart", amount: Double(OptimizedImageStore.persistedEntryCount()))
         }
+        thermalStateStart = ProcessInfo.processInfo.thermalState.rawValue
+        lowPowerModeStart = ProcessInfo.processInfo.isLowPowerModeEnabled
         harnessStartedAt = now()
         mark("harness-start")
         let work = DispatchWorkItem { [weak self] in
@@ -227,7 +283,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         guard enabled, !finished else { return }
         lock.lock()
         events.append(Event(t: now(), type: "mark", name: "image-bound", index: index))
-        pendingVisible.insert(index)
+        if pendingVisible[index] == nil { pendingVisible[index] = false }
         lock.unlock()
     }
 
@@ -239,7 +295,17 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     func pageRenderable(index: Int) {
         guard enabled, !finished else { return }
         lock.lock()
-        pendingVisible.insert(index)
+        if pendingVisible[index] == nil { pendingVisible[index] = true }
+        lock.unlock()
+    }
+
+    /// Publish the current content position for per-frame sampling. Reader
+    /// strip pos (pages) or browse scroll offset (points); nil when neither
+    /// surface is active. Cheap enough to call on every animation step.
+    func publishPosition(_ pos: Double?) {
+        guard enabled else { return }
+        lock.lock()
+        publishedPosition = pos
         lock.unlock()
     }
 
@@ -277,7 +343,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         // Use receipt time for event causality while retaining timestamp deltas
         // as the display-interval measurement.
         let observedAt = CACurrentMediaTime()
-        var visible: [Int] = []
+        var visible: [(index: Int, cacheHit: Bool)] = []
         var settled: [Int] = []
         lock.lock()
         if let last = lastTimestamp {
@@ -285,19 +351,20 @@ final class PerfHarness: NSObject, @unchecked Sendable {
             frames.append(FrameSample(t: observedAt,
                                       startT: timestamp - dtMs / 1000,
                                       frameT: timestamp,
-                                      dtMs: dtMs))
+                                      dtMs: dtMs,
+                                      pos: publishedPosition))
         }
         lastTimestamp = timestamp
         if !pendingVisible.isEmpty {
-            visible = Array(pendingVisible)
+            visible = pendingVisible.map { ($0.key, $0.value) }
             pendingVisible.removeAll()
         }
         if !pendingSettled.isEmpty {
             settled = pendingSettled
             pendingSettled.removeAll()
         }
-        for idx in visible {
-            events.append(Event(t: observedAt, type: "mark", name: "page-visible", index: idx))
+        for item in visible {
+            events.append(Event(t: observedAt, type: "mark", name: "page-visible", index: item.index, cacheHit: item.cacheHit))
         }
         for idx in settled {
             events.append(Event(t: observedAt, type: "mark", name: "reader-settled", index: idx))
@@ -334,10 +401,14 @@ final class PerfHarness: NSObject, @unchecked Sendable {
             run: run,
             cacheState: Self.argValue("perfCacheState") ?? "unspecified",
             device: DeviceInfo(
-                model: UIDevice.current.model,
-                os: UIDevice.current.systemName + " " + UIDevice.current.systemVersion,
+                model: deviceModel,
+                os: deviceOS,
                 refreshHz: refreshHz,
-                nativeVsync: true),
+                nativeVsync: true,
+                thermalStateStart: thermalStateStart,
+                thermalStateEnd: ProcessInfo.processInfo.thermalState.rawValue,
+                lowPowerModeStart: lowPowerModeStart,
+                lowPowerModeEnd: ProcessInfo.processInfo.isLowPowerModeEnabled),
             config: ConfigInfo(
                 // Fixed measurement contract. device.refreshHz separately
                 // records what the current display actually exposes.
@@ -353,7 +424,9 @@ final class PerfHarness: NSObject, @unchecked Sendable {
                 concurrency: optimizedPipeline ? 4 : 0,
                 nativeVsync: true,
                 cacheState: Self.argValue("perfCacheState") ?? "unspecified",
-                durationSec: duration),
+                durationSec: duration,
+                buildConfiguration: Self.argValue("buildConfiguration") ?? "unspecified",
+                debugCompiled: Self.debugCompiledFact),
             events: eventsCopy,
             frames: framesCopy,
             counters: countersCopy,
