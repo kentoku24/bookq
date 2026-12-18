@@ -635,6 +635,15 @@ latencyや負荷中backlogの隠蔽が起きる。scheduled timeとの差を含�
   支配するため、runnerは `-buildConfiguration Release` を launch argとして注入し、
   SwiftUIは `#if DEBUG` compile-time factを、Unityは development-build flagを artifactに
   記録する。Releaseでない artifactは strict validationで invalid。
+  compile-time fact の存在自体も必須とする（fact を記録しない旧バイナリは
+  何としてビルドされたかを証明できず、absent=false 扱いは fail-open になる）。
+  なお Unity の documented platform constraint として **iOS simulator の playerは
+  常に development build になる**（Development Build 設定は物理デバイス targetにのみ
+  適用される）。このため artifact は compile-time の `simulatorBuilt` factを持ち、
+  development-build の invalidation は device 産 artifactにのみ適用し、逆方向に
+  device matrix では `--forbid-simulator` で simulator 産 artifactを invalidにする。
+  simulator smoke はあくまで harness 検証であり、採用判断の測定値ではない、という
+  既存の規律と整合する。
 
 simulator は開発用の sanity check、採用判断は physical iPhone が接続できた場合の
 結果を優先する。現時点では `Ken's 17` が Xcode 上 offline なので、実機結果が得られな
