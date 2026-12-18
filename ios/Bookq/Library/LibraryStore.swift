@@ -227,7 +227,9 @@ final class LibraryStore: ObservableObject {
         // No suspension between the check above and `load` setting
         // `loading` (both on the main actor), so no poll can slip in.
         await load(force: true, refreshVisibility: false)
-        await visibility?.refresh()
+        // Same for visibility: a GET the poll sent before the pull cannot
+        // answer it.
+        await visibility?.refresh(afterChange: true)
     }
 
     /// POST /api/v1/index/refresh (server rescan) then reload unconditionally.
