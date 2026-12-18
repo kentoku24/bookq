@@ -171,8 +171,12 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ページは `ReaderSession.pageRequest(_:)` が唯一の組み立て場所。箱は
   viewport × displayScale を 128px 単位に切り上げ（回転・微小なサイズ差で別デコードを
   作らない）。
-- 先読みは着地ごとに `PrefetchPlan.pages(around:)`（s, s+1, s-1, s+2, s-2, s+3, s+4）
-  を `ImagePipeline.prefetch` へ。表示中 spread は `.high`、保持中の隣接は `.normal`、
+- 先読みは着地ごとに `PrefetchPlan.pages(around:heading:)` を `ImagePipeline.prefetch`
+  へ。直前にめくった向き（`ReaderSession.prefetchHeading`）に 4 spread、逆向きに
+  2 spread を、近い順・めくった向きを先に並べる（前へ読むとき s, s+1, s-1, s+2, s-2,
+  s+3, s+4、戻り読みのとき s, s-1, s+1, s-2, s+2, s-3, s-4）。向きはタップ・キー・
+  スワイプでめくるたびに更新し、ページ一覧・スクラバー・章移動などのジャンプでは
+  前向きに戻す。表示中 spread は `.high`、保持中の隣接は `.normal`、
   現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
 - 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
   届いたら 0.15 秒フェードイン。

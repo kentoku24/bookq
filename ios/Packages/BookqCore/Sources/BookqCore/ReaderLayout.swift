@@ -164,30 +164,61 @@ public enum DecodeMath {
 
 /// Which pages to warm around the spread being read.
 public enum PrefetchPlan {
-    /// Global page indices to prefetch around `spread`, nearest first:
-    /// `s`, then for k = 1, 2, …: `s+k` (while k ≤ ahead) followed by
-    /// `s-k` (while k ≤ behind) — e.g. s, s+1, s-1, s+2, s-2, s+3, s+4
-    /// for the defaults. Each step checks forward before backward
-    /// because readers mostly move forward, and the pipeline serves
-    /// equal-priority work in submission order. `spread` is clamped into
-    /// the book first, out-of-range neighbours are skipped, and each
-    /// spread contributes its pages in order (spreads never hold
-    /// spacers). Duplicates are dropped keeping the first occurrence.
-    /// Empty for a work with no spreads.
+    /// Which way through the book the reader last turned — not the page
+    /// layout (`ReadingDirection`). The prefetch window leans this way, so
+    /// paging back through a book warms the pages before it as eagerly as
+    /// reading on warms the pages after it.
+    @frozen public enum Heading: Equatable, Sendable {
+        /// Towards higher spread indices (reading on).
+        case forward
+        /// Towards lower spread indices (paging back).
+        case backward
+
+        /// The heading of a move from spread `from` to spread `to`; nil
+        /// when the spread did not change.
+        public init?(from: Int, to: Int) {
+            if to > from {
+                self = .forward
+            } else if to < from {
+                self = .backward
+            } else {
+                return nil
+            }
+        }
+
+        /// +1 towards higher spread indices, -1 towards lower ones.
+        public var step: Int { self == .forward ? 1 : -1 }
+    }
+
+    /// Global page indices to prefetch around `spread`, nearest first.
+    /// `ahead` and `behind` count spreads relative to `heading`: `s`,
+    /// then for k = 1, 2, …: the k-th spread in the heading (while
+    /// k ≤ ahead) followed by the k-th spread against it (while
+    /// k ≤ behind). Heading forward with the defaults that is s, s+1,
+    /// s-1, s+2, s-2, s+3, s+4; heading backward it is the mirror image
+    /// s, s-1, s+1, s-2, s+2, s-3, s-4. Each step checks the heading
+    /// side first because the next turn most likely continues the last
+    /// one, and the pipeline serves equal-priority work in submission
+    /// order. `spread` is clamped into the book first, out-of-range
+    /// neighbours are skipped, and each spread contributes its pages in
+    /// order (spreads never hold spacers). Duplicates are dropped keeping
+    /// the first occurrence. Empty for a work with no spreads.
     public static func pages(around spread: Int, in work: ReaderWork,
+                             heading: Heading = .forward,
                              ahead: Int = 4, behind: Int = 2) -> [Int] {
         let n = work.spreads.count
         guard n > 0 else { return [] }
         let s = min(max(spread, 0), n - 1)
-        let forward = max(ahead, 0)
-        let backward = max(behind, 0)
+        let lead = max(ahead, 0)
+        let trail = max(behind, 0)
+        let step = heading.step
 
         var order = [s]
-        let reach = max(forward, backward)
+        let reach = max(lead, trail)
         if reach > 0 {
             for k in 1...reach {
-                if k <= forward { order.append(s + k) }
-                if k <= backward { order.append(s - k) }
+                if k <= lead { order.append(s + k * step) }
+                if k <= trail { order.append(s - k * step) }
             }
         }
 

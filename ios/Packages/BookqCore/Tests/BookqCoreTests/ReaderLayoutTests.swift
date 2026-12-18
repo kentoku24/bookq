@@ -319,6 +319,68 @@ final class ReaderLayoutTests: XCTestCase {
                                        pageMode: .single, spreadOffset: 0)
         XCTAssertEqual(PrefetchPlan.pages(around: 0, in: none), [])
         XCTAssertEqual(PrefetchPlan.pages(around: 0, in: book(0, mode: .spread)), [])
+        XCTAssertEqual(PrefetchPlan.pages(around: 0, in: none, heading: .backward), [])
+    }
+
+    func testPrefetchHeadingFromMove() {
+        XCTAssertEqual(PrefetchPlan.Heading(from: 3, to: 4), .forward)
+        XCTAssertEqual(PrefetchPlan.Heading(from: 3, to: 9), .forward)
+        XCTAssertEqual(PrefetchPlan.Heading(from: 4, to: 3), .backward)
+        XCTAssertEqual(PrefetchPlan.Heading(from: 9, to: 0), .backward)
+        XCTAssertNil(PrefetchPlan.Heading(from: 3, to: 3))
+        XCTAssertEqual(PrefetchPlan.Heading.forward.step, 1)
+        XCTAssertEqual(PrefetchPlan.Heading.backward.step, -1)
+    }
+
+    func testPrefetchHeadingBackwardMirrorsTheWindow() {
+        let w = book(10, mode: .single)
+        // s, s-1, s+1, s-2, s+2, s-3, s-4: four spreads the way the reader
+        // is paging, two the other way, the paging side first at each step.
+        XCTAssertEqual(PrefetchPlan.pages(around: 5, in: w, heading: .backward),
+                       [5, 4, 6, 3, 7, 2, 1])
+        // ahead/behind count along the heading.
+        XCTAssertEqual(PrefetchPlan.pages(around: 5, in: w, heading: .backward,
+                                          ahead: 1, behind: 3),
+                       [5, 4, 6, 7, 8])
+        // Forward is the default and keeps the original order.
+        XCTAssertEqual(PrefetchPlan.pages(around: 5, in: w, heading: .forward),
+                       PrefetchPlan.pages(around: 5, in: w))
+    }
+
+    func testPrefetchHeadingBackwardWarmsWhatForwardLeavesCold() {
+        // Paging back from spread 7: the forward window reaches only two
+        // spreads back (to 5), so a quick run of back turns outpaces it;
+        // heading backward it reaches four (to 3).
+        let w = book(10, mode: .single)
+        let forward = PrefetchPlan.pages(around: 7, in: w)
+        let backward = PrefetchPlan.pages(around: 7, in: w, heading: .backward)
+        for page in [3, 4] {
+            XCTAssertFalse(forward.contains(page), "page \(page)")
+            XCTAssertTrue(backward.contains(page), "page \(page)")
+        }
+        // The page just turned away from stays warm for a turn back.
+        XCTAssertTrue(backward.contains(8))
+    }
+
+    func testPrefetchHeadingBackwardAtEdges() {
+        let w = book(10, mode: .single)
+        XCTAssertEqual(PrefetchPlan.pages(around: 9, in: w, heading: .backward),
+                       [9, 8, 7, 6, 5])
+        XCTAssertEqual(PrefetchPlan.pages(around: 0, in: w, heading: .backward), [0, 1, 2])
+        XCTAssertEqual(PrefetchPlan.pages(around: 42, in: w, heading: .backward),
+                       [9, 8, 7, 6, 5])
+    }
+
+    func testPrefetchHeadingBackwardSpreadModeFlattensPages() {
+        // spreads [[0,1],[2,3],[4,5],[6,7],[8,9]]
+        let w = book(10, mode: .spread)
+        XCTAssertEqual(PrefetchPlan.pages(around: 2, in: w, heading: .backward),
+                       [4, 5, 2, 3, 6, 7, 0, 1, 8, 9])
+        // 3/3/2 offset 0: spreads [[0,1],[2],[4,5],[6],[8,9]], no spacers.
+        let chapters = threeChapters(mode: .spread, offset: 0)
+        let plan = PrefetchPlan.pages(around: 3, in: chapters, heading: .backward)
+        XCTAssertEqual(plan, [6, 4, 5, 8, 9, 2, 0, 1])
+        XCTAssertFalse(plan.contains { chapters.images[$0].isSpacer })
     }
 
     // MARK: - chapter helpers

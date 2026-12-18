@@ -95,6 +95,10 @@ final class ReaderSession {
     private(set) var chapterBanner: String?
     /// "Next" was pressed on the last spread.
     private(set) var endReached = false
+    /// Which way the last page turn went: the prefetch window leans that
+    /// way, so paging back through a book keeps the pages before it warm.
+    /// A jump (overview, scrubber, chapter keys) reads on forward again.
+    @ObservationIgnored private(set) var prefetchHeading: PrefetchPlan.Heading = .forward
     /// Shown on open (UI tests rely on it), hidden by the first page turn.
     var chromeVisible = true
     var overviewPresented = false
@@ -195,6 +199,13 @@ final class ReaderSession {
 
     var hasPreviousChapter: Bool {
         work?.previousChapterFirstPage(before: currentIdx) != nil
+    }
+
+    /// Pages kept warm around the current spread, nearest first and
+    /// leaning along `prefetchHeading`.
+    var prefetchPages: [Int] {
+        guard let work else { return [] }
+        return PrefetchPlan.pages(around: currentSpread, in: work, heading: prefetchHeading)
     }
 
     /// Measured → recorded by any earlier decode (AspectRatioStore) →
@@ -594,7 +605,7 @@ final class ReaderSession {
         guard let work, loadState == .ready, let page = work.images[safe: idx],
               !page.isSpacer else { return }
         move(toSpread: clampedSpread(work.spreadOf(idx), in: work), page: idx,
-             animated: animated, hidesChrome: false)
+             animated: animated, hidesChrome: false, isJump: true)
     }
 
     /// Scrubber release: one landing, no animation through the pages in
@@ -621,7 +632,7 @@ final class ReaderSession {
         let first = work.resumeGlobalIndex(chapterIdx: chapter, localIdx: 0)
         guard let page = work.images[safe: first], !page.isSpacer else { return }
         move(toSpread: clampedSpread(work.spreadOf(first), in: work), page: first,
-             animated: false, hidesChrome: true)
+             animated: false, hidesChrome: true, isJump: true)
     }
 
     /// End key: the current chapter's last spread (web Home/End parity —
@@ -630,7 +641,8 @@ final class ReaderSession {
         guard let work, loadState == .ready else { return }
         let range = work.chapterSpreadRange(work.chapterInfo(at: currentIdx).chapterIdx)
         guard work.spreads.indices.contains(range.hi) else { return }
-        move(toSpread: range.hi, animated: prefs.pageTurnAnimation, hidesChrome: true)
+        move(toSpread: range.hi, animated: prefs.pageTurnAnimation, hidesChrome: true,
+             isJump: true)
     }
 
     func toggleChrome() {
@@ -648,9 +660,11 @@ final class ReaderSession {
         goTo(page: first, animated: false)
     }
 
-    private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool) {
+    private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
+                      isJump: Bool = false) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
-        applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome)
+        applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
+                      isJump: isJump)
         if let engine {
             engine.scroll(to: s, animated: animated)
             // Animated moves land when the engine reports the settle.
@@ -661,10 +675,17 @@ final class ReaderSession {
     }
 
     /// Moves the reading position and runs the immediate (turn-start)
-    /// effects: chrome, end card, chapter banner.
+    /// effects: prefetch heading, chrome, end card, chapter banner. A turn
+    /// (tap, key, swipe) points the heading the way it went; a jump reads
+    /// on forward.
     private func applyPosition(spread s: Int, page idx: Int, in work: ReaderWork,
-                               hidesChrome: Bool) {
+                               hidesChrome: Bool, isJump: Bool = false) {
         let previousChapter = work.chapterInfo(at: currentIdx).chapterIdx
+        if isJump {
+            prefetchHeading = .forward
+        } else if let heading = PrefetchPlan.Heading(from: currentSpread, to: s) {
+            prefetchHeading = heading
+        }
         currentSpread = s
         currentIdx = idx
         if endReached {
@@ -757,10 +778,8 @@ final class ReaderSession {
     }
 
     private func prefetchAround() {
-        guard !closed, let work else { return }
-        let requests = PrefetchPlan.pages(around: currentSpread, in: work)
-            .compactMap { pageRequest($0) }
-        submitPrefetch(requests)
+        guard !closed, work != nil else { return }
+        submitPrefetch(prefetchPages.compactMap { pageRequest($0) })
     }
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
@@ -779,7 +798,7 @@ final class ReaderSession {
         guard !closed, loadState == .ready, let external = deps.external,
               let work else { return }
         var ratios = pageAR
-        for idx in PrefetchPlan.pages(around: currentSpread, in: work) where ratios[idx] == nil {
+        for idx in prefetchPages where ratios[idx] == nil {
             if let url = pageURL(idx), let ar = deps.pipeline.aspectRatio(for: url),
                ar.isFinite, ar > 0 {
                 ratios[idx] = ar
