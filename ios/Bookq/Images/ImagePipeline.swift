@@ -156,6 +156,9 @@ actor ImagePipeline {
     private let memory: ImageMemoryCache
     private let aspectRatios: AspectRatioStore
     private let diskRoot: URL
+    /// Bumped by `clearDiskCache`; a write issued before a clear is
+    /// dropped instead of landing in the emptied cache.
+    private let diskGeneration = ImageDiskGeneration()
 
     // MARK: Actor-isolated bookkeeping
 
@@ -244,6 +247,8 @@ actor ImagePipeline {
     private var decodeSlots = SlotLimiter(limit: ImagePipeline.decodeConcurrency)
     private var writesSinceTrimCheck = 0
     private var trimming = false
+    /// Leftovers of an interrupted clear are deleted once per process.
+    private var trashPurged = false
 
     /// Designated init — tests pass a temp `diskRoot` and nil
     /// `aspectRatioFile` (in-memory ratios).
@@ -282,6 +287,7 @@ actor ImagePipeline {
         memory.removeAll()
         Task {
             await self.abortStaleJobs()
+            await self.purgeDiskTrashOnce()
             await self.trimDiskIfNeeded()
         }
     }
@@ -399,12 +405,26 @@ actor ImagePipeline {
     }
 
     /// Deletes the byte cache of every scope (memory is separate — see
-    /// `clearMemory`).
+    /// `clearMemory`). The cache reads empty the moment the root is moved
+    /// aside, a write of bytes fetched before the clear is dropped, and a
+    /// deletion cut short is finished on the next launch
+    /// (`ImageDiskCache.clear`).
     func clearDiskCache() async {
         let root = diskRoot
+        let gate = diskGeneration
         writesSinceTrimCheck = 0
         await Task.detached(priority: .utility) {
-            ImageDiskCache.removeAll(root: root)
+            ImageDiskCache.clear(root: root, gate: gate)
+        }.value
+    }
+
+    /// Finishes a clear an earlier process did not complete.
+    private func purgeDiskTrashOnce() async {
+        guard !trashPurged else { return }
+        trashPurged = true
+        let root = diskRoot
+        await Task.detached(priority: .utility) {
+            ImageDiskCache.purgeTrash(root: root)
         }.value
     }
 
@@ -624,9 +644,11 @@ actor ImagePipeline {
             return data
         }
         try Task.checkCancellation()
-        // 2. Byte cache of this scope.
+        // 2. Byte cache of this scope. The generation is taken before the
+        //    bytes are, so bytes fetched across a clear are never stored.
         let root = diskRoot
         let scope = configuration.scope
+        let generation = diskGeneration.current
         if let data = await Task.detached(priority: .userInitiated, operation: {
             ImageDiskCache(root: root, scope: scope).read(url)
         }).value {
@@ -644,7 +666,7 @@ actor ImagePipeline {
             throw error
         }
         releaseSlot(.network)
-        persist(fetched, for: url, scope: scope, epoch: epoch)
+        persist(fetched, for: url, scope: scope, epoch: epoch, generation: generation)
         return fetched
     }
 
@@ -662,18 +684,22 @@ actor ImagePipeline {
     }
 
     /// Fire-and-forget atomic write of freshly fetched bytes. Skipped when
-    /// the epoch moved on (logout / server switch) or the bytes are not an
+    /// the epoch moved on (logout / server switch), the disk cache was
+    /// cleared since `generation` was taken, or the bytes are not an
     /// image — failures are never stored.
-    private func persist(_ data: Data, for url: URL, scope: String, epoch: UInt64) {
+    private func persist(_ data: Data, for url: URL, scope: String, epoch: UInt64,
+                         generation: UInt64) {
         let root = diskRoot
         let sync = self.sync
+        let gate = diskGeneration
         writesSinceTrimCheck += 1
         let checkTrim = writesSinceTrimCheck >= Self.writesPerTrimCheck
         if checkTrim { writesSinceTrimCheck = 0 }
         Task.detached(priority: .utility) {
             guard ImageDecoder.looksLikeImage(data),
                   sync.withLock({ $0.epoch }) == epoch else { return }
-            ImageDiskCache(root: root, scope: scope).write(data, for: url)
+            ImageDiskCache(root: root, scope: scope)
+                .write(data, for: url, generation: generation, gate: gate)
             if checkTrim { await self.trimDiskIfNeeded() }
         }
     }

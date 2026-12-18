@@ -268,6 +268,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   古い順に削る。scope は `host|email` — アカウント・サーバーごとに分かれる。
 - `configure`/`reset` で epoch を進め、それ以前に始まったジョブの結果はキャッシュに
   書かない。設定画面に画像キャッシュの容量と消去がある。
+- 消去（`ImageDiskCache.clear`）は世代を進めてから、ルートを `BookqImages.trash-<uuid>`
+  に改名して消す。改名した時点でキャッシュは空として読まれ、削除の途中でアプリが
+  終わっても、次の起動の最初の `configure` で残りを消し切る。書き込みは一時ファイルから
+  改名で置き、その改名を世代の確認と同じロックの中で行うので、消去より前に取得を
+  始めた画像の書き込みが消去のあとに戻ってくることはない。
 - `?w=1600` の「速い層」は廃止（`/view` は jpg/png では原本を返すため二重取得になっていた）。
 
 ## オフラインDL（web parity: `offline-core.js` + `storeAdapter.js`）

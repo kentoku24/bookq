@@ -243,6 +243,44 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(after, 0)
     }
 
+    /// A write issued before a clear (its generation taken before the
+    /// clear) is dropped instead of landing in the emptied cache, and the
+    /// cleared bytes stop being readable the moment the clear returns.
+    func testWriteIssuedBeforeClearIsDropped() throws {
+        let gate = ImageDiskGeneration()
+        let disk = ImageDiskCache(root: diskRoot, scope: "h|a@x")
+        let url = try Self.pageURL("a/1.png")
+        let png = Self.makePNG(width: 4, height: 6)
+        XCTAssertTrue(disk.write(png, for: url, generation: gate.current, gate: gate))
+        XCTAssertNotNil(disk.read(url))
+        let issuedBefore = gate.current
+        ImageDiskCache.clear(root: diskRoot, gate: gate)
+        XCTAssertNil(disk.read(url), "cleared bytes are still readable")
+        XCTAssertFalse(disk.write(png, for: url, generation: issuedBefore, gate: gate),
+                       "a write from before the clear came back")
+        XCTAssertNil(disk.read(url))
+        XCTAssertTrue(disk.write(png, for: url, generation: gate.current, gate: gate))
+        XCTAssertNotNil(disk.read(url))
+    }
+
+    /// A clear the app was killed in leaves the moved-aside root behind.
+    /// It no longer counts as cache, and the next launch (the first
+    /// configure) deletes it.
+    func testInterruptedClearIsFinishedOnNextLaunch() async throws {
+        let png = Self.makePNG(width: 4, height: 6)
+        let trash = root.appendingPathComponent(
+            "disk" + ImageDiskCache.trashInfix + "interrupted", isDirectory: true)
+        let scoped = trash.appendingPathComponent("0123456789abcdef", isDirectory: true)
+        try FileManager.default.createDirectory(at: scoped, withIntermediateDirectories: true)
+        try png.write(to: scoped.appendingPathComponent("page"))
+        let pipeline = makePipeline()
+        let usage = await pipeline.diskUsageBytes()
+        XCTAssertEqual(usage, 0)
+        pipeline.configure(Self.config(fetch: { _ in png }))
+        let purged = await waitUntil { !FileManager.default.fileExists(atPath: trash.path) }
+        XCTAssertTrue(purged, "the interrupted clear was not finished")
+    }
+
     /// .fit decodes at the box, not the source: 400×600 into 100×100 →
     /// long side ≤ 100 px, aspect kept, scale 1.
     func testFitDecodeIsDownsampled() async throws {
