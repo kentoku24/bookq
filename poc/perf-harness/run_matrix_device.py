@@ -530,7 +530,10 @@ def main() -> int:
         runner.run_matrix()
         for app in runner.apps.values():
             runner.terminate(app)
-        run_cmd(["python3", "poc/perf-harness/summarize.py", str(runner.out_dir)])
+        # Device-matrix context: simulator-built artifacts can never be valid
+        # physical-device measurements, so strict validation rejects them here
+        # even though the same artifacts are legitimate in simulator smoke.
+        run_cmd(["python3", "poc/perf-harness/summarize.py", "--forbid-simulator", str(runner.out_dir)])
         summary_path = runner.out_dir / "summary.json"
         summary = json.loads(summary_path.read_text())
         measured = [r for r in summary.get("runs", []) if not r.get("seed")]

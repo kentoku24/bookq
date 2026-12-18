@@ -50,6 +50,18 @@ static double gLastTimestamp = 0;
 static BookqVsyncTarget *gTarget = nil;
 
 
+extern "C" int UnitySimulatorBuilt() {
+#if TARGET_OS_SIMULATOR
+    // Compile-time fact: Unity iOS simulator players are always development
+    // builds (documented platform constraint), so strict validation must
+    // distinguish "simulator harness artifact" from "device measurement
+    // artifact" rather than rejecting development unconditionally.
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 extern "C" char *UnityLaunchArgsJoined() {
     // .NET/Unity iOS does not reliably forward argv into
     // Environment.GetCommandLineArgs(). NSProcessInfo still carries the real

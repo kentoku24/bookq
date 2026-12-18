@@ -142,8 +142,8 @@ def write_payload(tmp_path: Path, payload: dict) -> Path:
     return path
 
 
-def summarize_payload(tmp_path: Path, payload: dict) -> dict:
-    return summarize.summarize_run(write_payload(tmp_path, payload))
+def summarize_payload(tmp_path: Path, payload: dict, forbid_simulator: bool = False) -> dict:
+    return summarize.summarize_run(write_payload(tmp_path, payload), forbid_simulator=forbid_simulator)
 
 
 # --- baseline validity -----------------------------------------------------
@@ -192,6 +192,46 @@ def test_unity_development_build_invalid(tmp_path):
     row = summarize_payload(tmp_path, payload)
     assert not row["valid"]
     assert "unity-development-build-artifact" in row["invalidReasons"]
+
+
+def test_unity_simulator_development_build_accepted(tmp_path):
+    """Unity iOS simulator players are always development builds (documented
+    platform constraint), so a simulator harness artifact must not be
+    invalidated for the thing it cannot avoid."""
+    payload = make_payload(arm="unity-optimized")
+    payload["config"]["developmentBuild"] = True
+    payload["config"]["simulatorBuilt"] = True
+    row = summarize_payload(tmp_path, payload)
+    assert row["valid"], row.get("invalidReasons")
+
+
+def test_unity_device_development_build_still_invalid(tmp_path):
+    """A device-targeted player has no excuse: development means the build
+    hygiene failed regardless of the simulator escape hatch."""
+    payload = make_payload(arm="unity-optimized")
+    payload["config"]["developmentBuild"] = True
+    payload["config"]["simulatorBuilt"] = False
+    row = summarize_payload(tmp_path, payload)
+    assert not row["valid"]
+    assert "unity-development-build-artifact" in row["invalidReasons"]
+
+
+def test_forbid_simulator_rejects_simulator_built(tmp_path):
+    """Device-matrix context: simulator-built artifacts can never be valid
+    physical-device measurements."""
+    payload = make_payload(arm="unity-optimized")
+    payload["config"]["developmentBuild"] = True
+    payload["config"]["simulatorBuilt"] = True
+    row = summarize_payload(tmp_path, payload, forbid_simulator=True)
+    assert not row["valid"]
+    assert "simulator-built-artifact-in-device-matrix" in row["invalidReasons"]
+
+
+def test_forbid_simulator_keeps_device_artifacts_valid(tmp_path):
+    payload = make_payload(arm="unity-optimized")
+    payload["config"]["simulatorBuilt"] = False
+    row = summarize_payload(tmp_path, payload, forbid_simulator=True)
+    assert row["valid"], row.get("invalidReasons")
 
 
 # --- thermal / low power invalidation --------------------------------------

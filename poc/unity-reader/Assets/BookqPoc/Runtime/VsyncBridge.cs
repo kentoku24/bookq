@@ -13,7 +13,25 @@ public sealed class VsyncBridge : IDisposable {
     [DllImport("__Internal")] private static extern ulong UnityPerfPhysFootprintBytes();
     [DllImport("__Internal")] private static extern int UnityDeviceThermalState();
     [DllImport("__Internal")] private static extern bool UnityDeviceLowPowerMode();
+    [DllImport("__Internal")] private static extern int UnitySimulatorBuilt();
 #endif
+
+    /// Compile-time fact from the native plugin: true only when this player
+    /// binary was compiled for the iOS simulator. Unity iOS simulator players
+    /// are always development builds (documented platform constraint), so
+    /// strict validation uses this to distinguish simulator harness artifacts
+    /// from device measurement artifacts instead of rejecting development
+    /// unconditionally. Editor and device players both report false here;
+    /// only simulator players report true.
+    public static bool SimulatorBuilt {
+        get {
+#if UNITY_IOS && !UNITY_EDITOR
+            return UnitySimulatorBuilt() != 0;
+#else
+            return false;
+#endif
+        }
+    }
 
     private readonly double[] buffer = new double[512];
     private readonly double[] timestamps = new double[512];

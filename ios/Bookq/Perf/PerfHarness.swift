@@ -100,6 +100,7 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         /// authoritative measurement.
         var buildConfiguration: String
         var debugCompiled: Bool
+        var simulatorBuilt: Bool
     }
 
     struct Payload: Codable {
@@ -178,6 +179,19 @@ final class PerfHarness: NSObject, @unchecked Sendable {
     /// is never a valid authoritative measurement regardless of flags.
     static var debugCompiledFact: Bool {
         #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Compile-time simulator fact. Unity iOS simulator players are always
+    /// development builds by platform constraint, so strict validation scopes
+    /// build-hygiene rules by this fact instead of rejecting development
+    /// unconditionally; the device matrix then rejects simulator-built
+    /// artifacts in the inverse direction.
+    static var simulatorBuiltFact: Bool {
+        #if targetEnvironment(simulator)
         return true
         #else
         return false
@@ -426,7 +440,8 @@ final class PerfHarness: NSObject, @unchecked Sendable {
                 cacheState: Self.argValue("perfCacheState") ?? "unspecified",
                 durationSec: duration,
                 buildConfiguration: Self.argValue("buildConfiguration") ?? "unspecified",
-                debugCompiled: Self.debugCompiledFact),
+                debugCompiled: Self.debugCompiledFact,
+                simulatorBuilt: Self.simulatorBuiltFact),
             events: eventsCopy,
             frames: framesCopy,
             counters: countersCopy,

@@ -503,7 +503,7 @@ def counter_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def summarize_run(path: Path) -> dict[str, Any]:
+def summarize_run(path: Path, forbid_simulator: bool = False) -> dict[str, Any]:
     payload = sanitize(json.loads(path.read_text(encoding="utf-8")))
     row = {
         "file": path.name,
@@ -786,8 +786,18 @@ def summarize_run(path: Path) -> dict[str, Any]:
         invalid.append(f"build-configuration-not-release-{build_configuration or 'missing'}")
     if client == "swiftui" and bool(config.get("debugCompiled")):
         invalid.append("swiftui-debug-compiled-artifact")
-    if client == "unity" and bool(config.get("developmentBuild")):
+    # Unity iOS simulator players are ALWAYS development builds (documented
+    # platform constraint: the Development Build setting applies to physical
+    # device targets only). Rejecting development unconditionally would make
+    # every simulator harness artifact invalid, so the compile-time
+    # simulatorBuilt fact scopes the rule to device-produced artifacts. The
+    # inverse direction is covered by --forbid-simulator for the device matrix.
+    if client == "unity" and bool(config.get("developmentBuild")) and not bool(config.get("simulatorBuilt")):
         invalid.append("unity-development-build-artifact")
+    # Device-matrix context: a simulator-built artifact can never be a valid
+    # physical-device measurement. compile-time fact, cannot be misreported.
+    if forbid_simulator and bool(config.get("simulatorBuilt")):
+        invalid.append("simulator-built-artifact-in-device-matrix")
 
     # Thermal/power pressure clamps display rate and scheduler behavior on
     # physical devices. It is invisible in frame data but dominates cross-arm
@@ -1102,6 +1112,7 @@ def markdown(rows: list[dict[str, Any]], agg: list[dict[str, Any]], gates: dict[
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--forbid-simulator", action="store_true", help="device-matrix context: invalidate simulator-built artifacts (they can never be physical-device measurements)")
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     files = sorted(args.directory.glob("*.json"))
@@ -1115,7 +1126,7 @@ def main() -> None:
     skipped = []
     for path in files:
         try:
-            rows.append(summarize_run(path))
+            rows.append(summarize_run(path, forbid_simulator=getattr(args, "forbid_simulator", False)))
         except Exception as exc:
             skipped.append({"file": path.name, "error": str(exc)})
     validate_cross_artifact_consistency(rows)

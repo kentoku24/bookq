@@ -307,7 +307,8 @@ public sealed class PerfRecorder {
                 // Compile-time fact (cannot be self-misreported): Unity development
                 // builds change compilation/optimization and are never valid for
                 // the authoritative matrix.
-                developmentBuild = Debug.isDebugBuild
+                developmentBuild = Debug.isDebugBuild,
+                simulatorBuilt = VsyncBridge.SimulatorBuilt
             },
             events = eventsCopy,
             frames = framesCopy,
