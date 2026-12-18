@@ -41,9 +41,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// A single centre tap waits this long for a possible second tap
     /// (double-tap zoom) before toggling the chrome.
     nonisolated static let chromeToggleDelay: Duration = .milliseconds(250)
-    /// Spring stiffness of programmatic turns (rad/s, critically damped):
-    /// a one-spread turn visually lands in ≈ 0.25 s.
-    nonisolated static let springOmega: Double = 24
     /// Programmatic jumps farther than this hop next to the target first
     /// instead of streaming every page in between past the reader.
     nonisolated static let maxAnimatedSpreads: CGFloat = 2
@@ -498,24 +495,22 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
         let now = link.timestamp
         let previous = state.lastTimestamp ?? (now - link.duration)
-        let dt = min(max(now - previous, 0), 1.0 / 30)
         state.lastTimestamp = now
         let target = Double(strip.offsetX(of: state.target))
-        let displacement = Double(pagerScrollView.contentOffset.x) - target
-        let velocity = Double(state.velocity)
-        // Exact step of a critically damped spring: stable at any frame
-        // rate and settles without oscillating around the target spread.
-        let omega = Self.springOmega
-        let decay = exp(-omega * dt)
-        let nextDisplacement = (displacement + (velocity + omega * displacement) * dt) * decay
-        let nextVelocity = (velocity - omega * (velocity + omega * displacement) * dt) * decay
-        if abs(nextDisplacement) < 0.5, abs(nextVelocity) < 20 {
+        // Exact step of a critically damped spring (BookqCore, tested):
+        // stable at any frame rate, a hitch is clamped to one 1/30 s step,
+        // and it settles without oscillating around the target spread.
+        let next = PagerSpring.step(
+            PagerSpring.State(displacement: Double(pagerScrollView.contentOffset.x) - target,
+                              velocity: Double(state.velocity)),
+            dt: now - previous)
+        if next.isAtRest {
             finishChase(at: state.target)
             return
         }
-        state.velocity = CGFloat(nextVelocity)
+        state.velocity = CGFloat(next.velocity)
         chase = state
-        setPagerOffset(CGFloat(target + nextDisplacement))
+        setPagerOffset(CGFloat(target + next.displacement))
     }
 
     private func finishChase(at spread: Int) {

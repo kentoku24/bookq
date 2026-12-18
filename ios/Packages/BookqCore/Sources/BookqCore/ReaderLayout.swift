@@ -90,6 +90,68 @@ public struct PagerStrip: Equatable, Sendable {
     }
 }
 
+/// The critically damped spring that carries programmatic page turns
+/// (taps, keys, VoiceOver) to their spread. The engine runs one `step`
+/// per display-link frame on the strip's offset relative to the target
+/// spread's offset; a new tap only moves the target, so the spring keeps
+/// its velocity instead of restarting from rest.
+///
+/// Each step is the exact solution of x'' = -ω²x - 2ωx' over `dt`, not a
+/// numeric integration, so it is stable at any frame rate. The spring
+/// never crosses its target while `velocity + ω × displacement` has the
+/// sign of `displacement` (or is 0): the spring only decays that sum, a
+/// chase that starts from rest satisfies it, re-targeting further along
+/// the way only grows it, and re-targeting behind the strip (a reversal)
+/// satisfies it outright. The one move that can carry momentum briefly
+/// past the target is pulling a queued target back short of the strip's
+/// own travel (two quick turns, then one back).
+public enum PagerSpring {
+    /// Stiffness (rad/s). A one-spread turn visually lands in ≈ 0.25 s
+    /// and comes fully to rest in ≈ 0.35–0.45 s, depending on the width.
+    public static let omega: Double = 24
+    /// Longest frame integrated in one step. A display-link hitch longer
+    /// than this advances the turn by this much, so the strip slows down
+    /// with the hitch instead of jumping.
+    public static let maxFrameInterval: Double = 1.0 / 30
+    /// The spring stops once it is closer than this (pt) to the target…
+    public static let restDistance: Double = 0.5
+    /// …and slower than this (pt/s).
+    public static let restSpeed: Double = 20
+
+    public struct State: Equatable, Sendable {
+        /// Strip offset minus the target spread's offset (pt).
+        public var displacement: Double
+        /// d(displacement)/dt (pt/s).
+        public var velocity: Double
+
+        public init(displacement: Double, velocity: Double) {
+            self.displacement = displacement
+            self.velocity = velocity
+        }
+
+        /// Close and slow enough to snap onto the target and stop.
+        public var isAtRest: Bool {
+            abs(displacement) < PagerSpring.restDistance
+                && abs(velocity) < PagerSpring.restSpeed
+        }
+    }
+
+    /// `state` advanced by `dt` seconds. `dt` is clamped to
+    /// `0...maxFrameInterval`; a non-finite or non-positive `dt` (a
+    /// repeated or garbage frame timestamp) leaves the state unchanged.
+    public static func step(_ state: State, dt: Double,
+                            omega: Double = PagerSpring.omega) -> State {
+        guard dt.isFinite, dt > 0, omega.isFinite, omega > 0 else { return state }
+        let t = min(dt, maxFrameInterval)
+        let x = state.displacement
+        let v = state.velocity
+        let decay = exp(-omega * t)
+        let drive = v + omega * x
+        return State(displacement: (x + drive * t) * decay,
+                     velocity: (v - omega * drive * t) * decay)
+    }
+}
+
 /// What a single tap on the reader means.
 @frozen public enum TapIntent: Equatable, Sendable {
     case next

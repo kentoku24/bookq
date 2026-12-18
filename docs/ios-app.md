@@ -121,18 +121,21 @@ ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主�
 ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 ```
 
-純粋ロジック（`PagerStrip` の RTL/LTR スロット計算、`tapIntent` の 30/40/30
-ゾーン判定、`DecodeMath`、`PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift`
-にあり、`swift test` で検証する。
+純粋ロジック（`PagerStrip` の RTL/LTR スロット計算、`PagerSpring` のめくりのばね、
+`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、`PrefetchPlan`、章移動）は
+`BookqCore/ReaderLayout.swift` にあり、`swift test` で検証する。
 
 ### ページ送り
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
   OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 16`（写真アプリと同じ
   spread 間の溝）。spread s のスロットは `PagerStrip.slot(of:)`（RTL では右端が 0）。
-- タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリングで動かす。
-  連打は 1 回ごとに目標 spread を 1 つ進め、走っているスプリングの目標を差し替える
-  （止まってから動き直さない）。3 spread 以上の跳躍は目標の隣まで瞬間移動してから
+- タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
+  （`PagerSpring`、ω = 24。1 見開きが約 0.25 秒で見た目上着地し、約 0.35〜0.45 秒で
+  止まる）で動かす。1 ステップは厳密解で、表示リンクが詰まっても 1 回に進めるのは
+  1/30 秒ぶんまで（跳ばない）。連打は 1 回ごとに目標 spread を 1 つ進め、走っている
+  スプリングの目標を差し替える（止まってから動き直さない。同じ向きの連打と逆向きへの
+  差し替えでは目標を行き過ぎない）。3 spread 以上の跳躍は目標の隣まで瞬間移動してから
   動かす。Reduce Motion と `pageTurnAnimation=false` では即時切り替え。
 - タップ判定: 端は指を離した瞬間にめくる。中央は `doubleTapZoom` 有効時のみ 0.25 秒
   待ってクローム切替（2 回目が来たらダブルタップズームに譲る）。`tapForwardLeft`
