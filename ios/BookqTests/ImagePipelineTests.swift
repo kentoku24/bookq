@@ -631,6 +631,21 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(fullImage!.size.width * fullImage!.scale, 1200, accuracy: 1.5)
     }
 
+    func testHugeOriginalPageIsBoundedWhileZoomDetailRemains() async {
+        let huge = pngData(width: 5000, height: 1000)
+        let stub = FetchStub { _, _ in .data(huge, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let full = request("huge.png", purpose: .pageFull)
+
+        let image = await pipeline.load(full)
+
+        XCTAssertNotNil(image)
+        let longest = max(image!.size.width * image!.scale,
+                          image!.size.height * image!.scale)
+        XCTAssertLessThanOrEqual(longest, 4096.5)
+        XCTAssertGreaterThan(longest, 4000)
+    }
+
     func testCorruptOfflineBytesFallBackToNetwork() async throws {
         let root = tempRoot()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

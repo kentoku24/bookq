@@ -96,6 +96,7 @@ final class ImagePipeline: @unchecked Sendable {
     private let memory: ImageMemoryCache
     private let diskRoot: URL?
     private let diskCapacityBytes: Int64
+    private let globalDiskCapacityBytes: Int64
     private let revalidateAfter: TimeInterval
     private let networkGate: NetworkGate
     private let decodeGate: NetworkGate
@@ -143,7 +144,8 @@ final class ImagePipeline: @unchecked Sendable {
          memory: ImageMemoryCache = ImageMemoryCache(),
          revalidateAfter: TimeInterval = 24 * 60 * 60,
          networkLimit: Int = 4,
-         diskCapacityBytes: Int64 = 1_000_000_000) {
+         diskCapacityBytes: Int64 = 1_000_000_000,
+         globalDiskCapacityBytes: Int64 = 2_000_000_000) {
         self.diskRoot = diskRoot
         self.memory = memory
         self.revalidateAfter = revalidateAfter
@@ -153,6 +155,7 @@ final class ImagePipeline: @unchecked Sendable {
         // decodes, while reader pages can each allocate tens of MB.
         self.decodeGate = NetworkGate(limit: 1)
         self.diskCapacityBytes = diskCapacityBytes
+        self.globalDiskCapacityBytes = globalDiskCapacityBytes
     }
 
     /// Compressed image bytes are re-downloadable cache, not user data:
@@ -199,13 +202,14 @@ final class ImagePipeline: @unchecked Sendable {
     func configure(scope: String,
                    fetcher: @escaping Fetcher,
                    offlineResolver: OfflineResolver?) {
-        let cancel = locked { () -> (() -> Void)? in
+        let result: (cancel: (() -> Void)?, createdRoot: URL?) = locked {
             var cancels: [() -> Void] = []
             let changed = self.scope != scope
             if changed {
                 cancels.append(invalidateLocked())
                 self.scope = scope
             }
+            var createdRoot: URL?
             if diskScope != scope {
                 diskScope = scope
                 if let existing = diskCaches[scope] {
@@ -213,15 +217,31 @@ final class ImagePipeline: @unchecked Sendable {
                 } else {
                     let created = makeDiskCache(scope: scope)
                     diskCache = created
-                    if let created { diskCaches[scope] = created }
+                    if let created {
+                        diskCaches[scope] = created
+                        createdRoot = diskRoot
+                    }
                 }
             }
             self.fetcher = fetcher
             self.offlineResolver = offlineResolver
-            guard !cancels.isEmpty else { return nil }
-            return { cancels.forEach { $0() } }
+            let cancel: (() -> Void)?
+            if cancels.isEmpty {
+                cancel = nil
+            } else {
+                cancel = { cancels.forEach { $0() } }
+            }
+            return (cancel, createdRoot)
         }
-        cancel?()
+        result.cancel?()
+        // Bound total cache growth across old server/account scopes, not just
+        // the active scope's 1GB cap. Runs off the main path on scope creation.
+        if let root = result.createdRoot {
+            let globalLimit = self.globalDiskCapacityBytes
+            DispatchQueue.global(qos: .utility).async {
+                ImageDiskCache.trimGlobal(root: root, limitBytes: globalLimit)
+            }
+        }
     }
 
     /// Clear in-memory/in-flight bookkeeping while holding the lock and return
@@ -495,8 +515,10 @@ final class ImagePipeline: @unchecked Sendable {
         case .pageFast:
             return max(request.variantWidth ?? 1600, 1)
         case .pageFull:
-            // Full-fidelity reader pages must retain detail for zooming.
-            return nil
+            // Full-fidelity reader pages retain zoom detail, but bound very
+            // large original scans (e.g. 6000x9000) to a 4096px longest edge
+            // so one page cannot allocate hundreds of MB during decode.
+            return 4096
         }
     }
 

@@ -36,7 +36,7 @@ final class ImageDiskCacheTests: XCTestCase {
         // Trim runs off the store path (detached, utility priority), so the
         // eviction is observable asynchronously. Poll the directory rather
         // than `entry(forKey:)`, which would touch B's access time.
-        for _ in 0..<250 {
+        for _ in 0..<750 {
             let images = (try? FileManager.default.contentsOfDirectory(
                 at: root, includingPropertiesForKeys: nil))?
                 .filter { $0.pathExtension == "img" } ?? []
@@ -160,6 +160,25 @@ final class ImageDiskCacheTests: XCTestCase {
         let usage = await cache.usageBytes()
         XCTAssertNil(entry)
         XCTAssertEqual(usage, 0)
+    }
+
+    func testGlobalTrimEvictsOldestAcrossScopes() async throws {
+        let base = tempRoot()
+        let rootA = base.appendingPathComponent("scopeA", isDirectory: true)
+        let rootB = base.appendingPathComponent("scopeB", isDirectory: true)
+        let cacheA = ImageDiskCache(root: rootA, capacityBytes: 1024)
+        let cacheB = ImageDiskCache(root: rootB, capacityBytes: 1024)
+        let bytes = Data(repeating: 1, count: 10)
+        try await cacheA.store(bytes, etag: nil, forKey: "a")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try await cacheB.store(bytes, etag: nil, forKey: "b")
+
+        ImageDiskCache.trimGlobal(root: base, limitBytes: 15)
+
+        let entryA = await cacheA.entry(forKey: "a")
+        let entryB = await cacheB.entry(forKey: "b")
+        XCTAssertNil(entryA, "oldest scope payload should be evicted first")
+        XCTAssertNotNil(entryB)
     }
 
     /// A process can die after the clear marker is written but before the

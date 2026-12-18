@@ -139,7 +139,7 @@ actor ImageDiskCache {
         trimScheduled = true
         let root = self.root
         let capacity = self.capacityBytes
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .default).async { [weak self] in
             Self.trim(root: root, limit: capacity)
             Task { await self?.finishTrim() }
         }
@@ -192,6 +192,53 @@ actor ImageDiskCache {
         guard total > limit else { return }
         rows.sort { $0.accessed < $1.accessed }
         let target = Int64(Double(limit) * targetFraction)
+        for row in rows where total > target {
+            try? fm.removeItem(at: row.dataURL)
+            try? fm.removeItem(at: row.metaURL)
+            total -= row.bytes
+        }
+    }
+
+    /// Bound total compressed bytes across every server/account scope below
+    /// `root` (used when a new scope is opened). Entries are evicted oldest-
+    /// first by payload modification date; only `.img` size/date and sibling
+    /// `.json` paths are consulted, so no metadata parsing occurs.
+    static func trimGlobal(root: URL, limitBytes: Int64,
+                           targetFraction: Double = 0.8) {
+        let fm = FileManager.default
+        guard let scopeDirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]) else { return }
+        struct Row {
+            var dataURL: URL
+            var metaURL: URL
+            var bytes: Int64
+            var accessed: Date
+        }
+        var rows: [Row] = []
+        var total: Int64 = 0
+        for scope in scopeDirs {
+            guard (try? scope.resourceValues(
+                forKeys: [.isDirectoryKey]).isDirectory) == true,
+                let files = try? fm.contentsOfDirectory(
+                    at: scope,
+                    includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                    options: [.skipsHiddenFiles]) else { continue }
+            for url in files where url.pathExtension == "img" {
+                let values = try? url.resourceValues(
+                    forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let bytes = Int64(values?.fileSize ?? 0)
+                rows.append(Row(
+                    dataURL: url,
+                    metaURL: url.deletingPathExtension().appendingPathExtension("json"),
+                    bytes: bytes,
+                    accessed: values?.contentModificationDate ?? .distantPast))
+                total += bytes
+            }
+        }
+        guard total > limitBytes else { return }
+        rows.sort { $0.accessed < $1.accessed }
+        let target = Int64(Double(limitBytes) * targetFraction)
         for row in rows where total > target {
             try? fm.removeItem(at: row.dataURL)
             try? fm.removeItem(at: row.metaURL)
