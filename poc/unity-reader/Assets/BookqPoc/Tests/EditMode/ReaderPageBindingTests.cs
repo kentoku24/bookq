@@ -174,7 +174,13 @@ public sealed class ReaderPageBindingTests {
     }
 
     private static void SetControllerValue(ReaderController controller, string field, object value) {
-        typeof(ReaderController).GetField(field, InstanceFlags).SetValue(controller, value);
+        var f = typeof(ReaderController).GetField(field, InstanceFlags);
+        if (f != null) { f.SetValue(controller, value); return; }
+        // pos is a recording property (timestamped position history), not a
+        // plain field; route test writes through the property setter.
+        var prop = typeof(ReaderController).GetProperty(field, InstanceFlags);
+        Assert.NotNull(prop, $"no field or property named {field}");
+        prop.SetValue(controller, value);
     }
 
     private static void CancelAllPageLoads(IList pool) {

@@ -99,3 +99,81 @@ public sealed class PerfRecorderCausalityTests {
 
 
 }
+
+public sealed class PerfRecorderPositionHistoryTests {
+    private static List<PerfRecorder.FrameSample> Frames(PerfRecorder perf) {
+        var field = typeof(PerfRecorder).GetField("frames", BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(field);
+        return (List<PerfRecorder.FrameSample>)field.GetValue(perf);
+    }
+
+    // The position sample lands at some unknown instant inside the RecordPosition
+    // call, but always within [before, after] captured around it. Tests pick frame
+    // timestamps relative to those bounds instead of absolute offsets, which keeps
+    // them correct under any clock granularity.
+    private static double SpinUntil(PerfRecorder perf, double target) {
+        var spin = 0.0;
+        while (perf.Now < target) spin += 1.0;
+        return spin;
+    }
+
+    [Test]
+    public void PositionLookupPicksLatestSampleAtOrBeforeFrameTime() {
+        // Regression for the single-stamp design: native display samples drain
+        // in batches, and stamping all of them with the position at drain time
+        // misattributes pre-movement frames, corrupting stall measurement
+        // exactly during the hitches it exists to detect.
+        var perf = new PerfRecorder(new PocConfig());
+        var before1 = perf.Now;
+        perf.RecordPosition(4.0);
+        var after1 = perf.Now;
+        SpinUntil(perf, after1 + 0.02);
+        var before2 = perf.Now;
+        perf.RecordPosition(5.0);
+        var after2 = perf.Now;
+        SpinUntil(perf, after2 + 0.02);
+
+        // Frame in the gap between the two samples must carry the first position.
+        var gapMid = (after1 + before2) / 2.0;
+        perf.Frame(0.016f, gapMid, gapMid);
+        // Frame after the second sample must carry the second position.
+        perf.Frame(0.016f, after2 + 0.01, after2 + 0.01);
+        // Frame before any position sample must carry none.
+        perf.Frame(0.016f, before1 - 0.01, before1 - 0.01);
+
+        var frames = Frames(perf);
+        Assert.AreEqual(4.0, frames[frames.Count - 3].pos ?? -1, 0.000001, "gap frame");
+        Assert.AreEqual(5.0, frames[frames.Count - 2].pos ?? -1, 0.000001, "post-second-sample frame");
+        Assert.IsNull(frames[frames.Count - 1].pos, "frame predating any position sample must not invent one");
+    }
+
+    [Test]
+    public void BatchedDrainDoesNotBackdateLaterPositionOntoEarlierFrames() {
+        // The exact failure mode of the old design: positions advance while a
+        // hitch backlog accumulates, then one drain delivers several frames.
+        // Each frame must be evaluated against the position current at its own
+        // display timestamp, not the drain-time position.
+        var perf = new PerfRecorder(new PocConfig());
+        var before1 = perf.Now;
+        perf.RecordPosition(1.0);
+        var after1 = perf.Now;
+        SpinUntil(perf, after1 + 0.02);
+        var before2 = perf.Now;
+        perf.RecordPosition(2.0);
+        SpinUntil(perf, before2 + 0.02);
+
+        // One batched drain: three frames, two from before the advance, one after.
+        // In-gap frame times are fractions of the gap itself so they stay
+        // strictly inside (after1, before2) regardless of how wide it is.
+        var gap = before2 - after1;
+        perf.Frame(0.016f, after1 + gap * 0.3, after1 + gap * 0.3);
+        perf.Frame(0.016f, after1 + gap * 0.6, after1 + gap * 0.6);
+        perf.Frame(0.016f, before2 + 0.01, before2 + 0.01);
+
+        var frames = Frames(perf);
+        Assert.AreEqual(1.0, frames[frames.Count - 3].pos ?? -1, 0.000001);
+        Assert.AreEqual(1.0, frames[frames.Count - 2].pos ?? -1, 0.000001);
+        Assert.AreEqual(2.0, frames[frames.Count - 1].pos ?? -1, 0.000001,
+            "the post-advance frame is the only one that may carry the advanced position");
+    }
+}
