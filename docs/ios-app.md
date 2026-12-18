@@ -801,6 +801,19 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   セルが差し替わらないこと・作り直したグリッドで ID から位置が戻ること・先読みの
   中身）と UI テスト（項目を絞って戻したあとのタップが正しいタイルに届くこと＝
   #390 の回帰防止、長押しメニュー、引き下ろして更新）で確かめる。
+- 画像は `ImagePipelineTests`（取得とデコードのまとめ、エポック、ETag の再検証、
+  壊れたバイトからの回復、EXIF の向き（Orientation=6 の JPEG が表示用のデコードでも
+  原寸でも縦長になる）、用途ごとの縮小の上限（表紙・ページ・3 倍の拡大・原寸を
+  1 枚の大きい画像で）、ディスクキャッシュの LRU（更新時刻を明示的に決めて古い順に
+  消えること、読み込みが使用として数えられること））、`ImageMemoryCacheTests`、
+  `PageImageViewTests`。裏で走るディスクへの書き込みと再検証は、時間で待たず
+  `ImagePipeline.drainBackgroundWorkForTesting` で待ちきってから確かめる
+  （200ms 待つだけのテストは、書き込みが遅ければ保存されていても通ってしまう）。
+  `waitUntil` のポーリングは、取得が始まった・取り消しが届いたなど、待ちきる口の
+  無い出来事にだけ使う。EXIF・LRU・保存しない判定のテストは、それぞれ対応する
+  処理を壊した版で落ちることを確かめた。`ai/ios-reading-experience-rewrite`
+  b1d5b0fb の `RemoteImageLoaderTests`（向き・LRU・`flushPendingWorkForTesting`）と
+  `ai/ios-reading-ux-rewrite` ffc548a3 の用途ごとの縮小のテストの考え方を取り入れた。
 - 単体テストのホストはシミュレータの `UserDefaults.standard` を共有する。
   アプリを `-serverURL` 付きで起動したことのあるシミュレータでは値が残るため、
   `AppModelTests` は setUp で `serverURL` を消す（CI はスクリプトが専用シミュレータを
