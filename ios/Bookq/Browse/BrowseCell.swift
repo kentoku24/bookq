@@ -38,12 +38,17 @@ enum BrowseCellMetrics {
 
     static func itemWidth(collectionWidth: CGFloat,
                           layoutMode: AppConfig.LayoutMode,
-                          regular: Bool) -> CGFloat {
+                          regular: Bool,
+                          scale: CGFloat = 2) -> CGFloat {
         let available = max(collectionWidth - horizontalInset * 2, 1)
         let cols = columns(layoutMode: layoutMode, width: collectionWidth,
                            regular: regular)
         let gaps = spacing * CGFloat(max(cols - 1, 0))
-        return max(1, (available - gaps) / CGFloat(cols))
+        let raw = max(1, (available - gaps) / CGFloat(cols))
+        // Floor to the pixel grid so n columns never overflow the row by
+        // a sub-point rounding remainder in UICollectionViewFlowLayout.
+        let s = max(scale, 1)
+        return max(1, floor(raw * s) / s)
     }
 
     static func thumbHeight(layoutMode: AppConfig.LayoutMode) -> CGFloat {
@@ -55,9 +60,11 @@ enum BrowseCellMetrics {
     }
 
     static func size(for item: BrowseItem, layoutMode: AppConfig.LayoutMode,
-                     collectionWidth: CGFloat, regular: Bool) -> CGSize {
+                     collectionWidth: CGFloat, regular: Bool,
+                     scale: CGFloat = 2) -> CGSize {
         let width = itemWidth(collectionWidth: collectionWidth,
-                              layoutMode: layoutMode, regular: regular)
+                              layoutMode: layoutMode, regular: regular,
+                              scale: scale)
         switch layoutMode {
         case .tile:
             let coverH = width * 1.5
@@ -400,7 +407,6 @@ final class BrowseCell: UICollectionViewCell {
                    onTap: @escaping (BrowseItem) -> Void,
                    onOffline: @escaping (BrowseItem, UIView) -> Void,
                    onVisibility: @escaping (BrowseItem) -> Void) {
-        let layoutChanged = layout != layoutMode || self.item?.id != item.id
         self.item = item
         self.layoutMode = layout
         self.onTap = onTap
@@ -441,7 +447,10 @@ final class BrowseCell: UICollectionViewCell {
         progressStrip.setProgress(item.progress)
 
         setCover(url: item.coverURL, pixelSize: coverPixelSize)
-        if layoutChanged { setNeedsLayout() }
+        // Badges (offline / hidden) are positioned in layoutSubviews, and
+        // a same-id reconfigure can toggle them without changing the cell
+        // geometry. Always re-run layout so their frames leave `.zero`.
+        setNeedsLayout()
     }
 
     func refreshOffline(store: OfflineStore) {
@@ -457,7 +466,7 @@ final class BrowseCell: UICollectionViewCell {
            coverImageView.image != nil || imageTask != nil {
             return
         }
-        if imageURL == url, let image = coverImageView.image,
+        if imageURL == url, coverImageView.image != nil,
            let oldSize = imagePixelSize, oldSize >= pixelSize {
             return
         }
@@ -595,7 +604,7 @@ final class BrowseCell: UICollectionViewCell {
     }
 
     private func layoutBadges(in bounds: CGRect, compact: Bool = false) {
-        var x: CGFloat = compact ? 3 : 5
+        let x: CGFloat = compact ? 3 : 5
         let badgeH: CGFloat = compact ? 14 : 17
         var y: CGFloat = compact ? 3 : 5
         func sized(_ label: UILabel) -> CGSize {

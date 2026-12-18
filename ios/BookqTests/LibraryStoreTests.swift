@@ -295,6 +295,46 @@ final class LibraryStoreTests: XCTestCase {
                        "snapshot hidden roots stay fail-closed offline")
     }
 
+    /// Unicode canonical-equivalent folder names are distinct on the
+    /// server; the byte-exact index must keep both and resolve each one.
+    func testCanonicalEquivalentFoldersStayDistinct() async {
+        let nfc = "\u{30AC}"
+        let nfd = "\u{30AB}\u{3099}"
+        let nodes: [[String: Any]] = [
+            ["name": nfc, "type": "folder", "children": [
+                ["name": "p1.png", "type": "image"]]],
+            ["name": nfd, "type": "folder", "children": [
+                ["name": "p1.png", "type": "image"]]],
+        ]
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["kind": "tree", "nodes": nodes, "generation": 1])
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+        let folders = s.levelFolders(path: "")
+        XCTAssertEqual(folders.count, 2)
+        let first = s.node(at: nfc)
+        let second = s.node(at: nfd)
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(second)
+        XCTAssertEqual(Array((first?.name ?? "").utf8), Array(nfc.utf8))
+        XCTAssertEqual(Array((second?.name ?? "").utf8), Array(nfd.utf8))
+        let leaves = s.leafPaths(under: "")
+        XCTAssertEqual(leaves.count, 2)
+        XCTAssertNotEqual(Array(leaves[0].utf8), Array(leaves[1].utf8))
+    }
+
+    /// Offline leafPaths is memoized too and must refresh when download
+    /// records change (recordsRevision invalidates the derived index).
+    func testOfflineLeafPathsRefreshWhenRecordsChange() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        let initial = s.leafPaths(under: "")
+        XCTAssertFalse(initial.contains("ghost"))
+        s.offline?.testPut(leafRec("ghost"))
+        let after = s.leafPaths(under: "")
+        XCTAssertTrue(after.contains("ghost"),
+                      "record change must invalidate offline leaf memo")
+    }
 }
 
 /// AppModel.initialPageRef — web `_resolveInitialPageRef`/`_pickRef`
@@ -363,5 +403,6 @@ final class InitialPageRefTests: XCTestCase {
         XCTAssertNil(ref)
     }
 
-}
 
+
+}

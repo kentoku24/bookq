@@ -32,9 +32,10 @@ struct BrowseItem: Hashable {
         }
     }
 
-    static func coverURL(path: String, node: TreeNode, api: BookqAPI?) -> URL? {
+    static func coverURL(path: String, node: TreeNode, api: BookqAPI?,
+                         allowSprite: Bool = true) -> URL? {
         guard let api else { return nil }
-        if let thumbs = node.thumbs, thumbs.count >= 2,
+        if allowSprite, let thumbs = node.thumbs, thumbs.count >= 2,
            let spec = BrowseModel.multiThumbSpec(thumbs.count) {
             return api.thumbSpriteURL(folder: path,
                                       names: Array(thumbs.prefix(9)),
@@ -74,7 +75,7 @@ enum BrowseItemBuilder {
         let name = BrowseModel.splitDisplayName(node.name)
         let meta = metadataOverride ?? node.metadata
         return BrowseItem(
-            id: "folder|\(path)",
+            id: BrowsePathKey.stableID(prefix: "folder", path: path),
             kind: .folder,
             path: path,
             title: name.leaf,
@@ -104,14 +105,16 @@ enum BrowseItemBuilder {
     ) -> BrowseItem {
         let pres = visibility.presentation(
             path, editable: visibility.isTopLevel(path))
-        let leaves = library.leafPaths(under: path)
         return BrowseItem(
-            id: "self|\(path)",
+            id: BrowsePathKey.stableID(prefix: "self", path: path),
             kind: .selfTile,
             path: path,
             title: "このフォルダを読む",
             parentTitle: nil,
-            coverURL: BrowseItem.coverURL(path: path, node: node, api: api),
+            // A self-tile reads one folder; keep its single cover rather
+            // than turning it into a sibling-folder multi-thumb sprite.
+            coverURL: BrowseItem.coverURL(path: path, node: node, api: api,
+                                          allowSprite: false),
             progress: 0,
             metadataText: nil,
             unavailable: online.isOnline

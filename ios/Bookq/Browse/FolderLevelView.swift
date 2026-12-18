@@ -96,7 +96,7 @@ struct FolderLevelView: View {
             BrowseCollectionView(
                 items: items,
                 layoutMode: model.config.layoutMode,
-                scrollKey: "level:\(path)",
+                scrollKey: BrowsePathKey.stableID(prefix: "level", path: path),
                 offline: offline,
                 visibility: visibility,
                 onFolderTap: onFolderTap,

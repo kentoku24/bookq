@@ -34,15 +34,17 @@ final class LibraryStore: ObservableObject {
     private let api: BookqAPI
     private var etag: String?
     private var loadedOnce = false
+    private var pendingForceReload = false
     /// Path → node index and leaf-path memo rebuilt whenever the tree
     /// changes. Browse cells ask `leafPaths(under:)` / `node(at:)` on every
     /// visible-cell update; walking the tree per cell was O(cells × tree)
     /// on the main thread and showed up as scroll hitches.
-    private var nodeIndex: [String: TreeNode] = [:]
-    private var leafPathCache: [String: [String]] = [:]
+    private var nodeIndex: [BrowsePathKey: TreeNode] = [:]
+    private var leafPathCache: [BrowsePathKey: [String]] = [:]
     private var treeRevision = 0
     private var derivedRevision = -1
     private var derivedOfflineMode = false
+    private var derivedOfflineRevision = -1
 
     /// Snapshot of the last good tree — the web equivalent is the SW
     /// NetworkFirst cache of `/api/v1/tree`, which lets the PWA browse (and
@@ -64,9 +66,20 @@ final class LibraryStore: ObservableObject {
 
     /// Initial + incremental load. `force` bypasses the ETag/generation skip.
     func load(force: Bool = false) async {
-        guard !loading else { return }
+        if loading {
+            // A pull-to-refresh during an in-flight poll must not be
+            // silently dropped: run one forced reload after it finishes.
+            if force { pendingForceReload = true }
+            return
+        }
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            if pendingForceReload {
+                pendingForceReload = false
+                Task { [weak self] in await self?.load(force: true) }
+            }
+        }
         error = nil
         do {
             let result: TreeResult
@@ -233,13 +246,15 @@ final class LibraryStore: ObservableObject {
     /// (callers bump `derivedRevision` through `invalidateDerived`).
     private func ensureDerived(for tree: [TreeNode]) {
         let mode = offlineMode
-        if derivedRevision != treeRevision || derivedOfflineMode != mode {
+        let offlineRevision = mode ? (offline?.recordsRevision ?? 0) : 0
+        if derivedRevision != treeRevision || derivedOfflineMode != mode
+            || derivedOfflineRevision != offlineRevision {
             nodeIndex.removeAll(keepingCapacity: true)
             leafPathCache.removeAll(keepingCapacity: true)
             func walk(_ nodes: [TreeNode], _ parent: String) {
                 for n in nodes {
                     let full = BrowseModel.fullPath(parent, n.name)
-                    if n.isFolder { nodeIndex[full] = n }
+                    if n.isFolder { nodeIndex[BrowsePathKey(full)] = n }
                     if let children = n.children, !children.isEmpty {
                         walk(children, full)
                     }
@@ -248,16 +263,15 @@ final class LibraryStore: ObservableObject {
             walk(tree, "")
             derivedRevision = treeRevision
             derivedOfflineMode = mode
+            derivedOfflineRevision = offlineRevision
         }
     }
 
     func node(at path: String) -> TreeNode? {
         let tree = displayTree
-        guard !offlineMode, !path.isEmpty else {
-            return BrowseModel.node(at: path, in: tree)
-        }
         ensureDerived(for: tree)
-        return nodeIndex[path]
+        if let hit = nodeIndex[BrowsePathKey(path)] { return hit }
+        return BrowseModel.node(at: path, in: tree)
     }
 
     // MARK: - Offline predicates (spec §6 — web app.js parity)
@@ -271,7 +285,7 @@ final class LibraryStore: ObservableObject {
     func subtreeHasDownload(_ path: String) -> Bool {
         guard let recs = offline?.records, !path.isEmpty else { return false }
         return recs.contains { $0.value.cachedCount > 0
-            && ($0.key == path || $0.key.hasPrefix(path + "/")) }
+            && BrowsePathKey($0.key).isSameOrDescendant(of: path) }
     }
 
     /// A leaf's own record is present and non-empty (web `_isReadablePath`).
@@ -365,10 +379,9 @@ final class LibraryStore: ObservableObject {
     /// previously a full subtree walk each time.
     func leafPaths(under path: String = "") -> [String] {
         let currentTree = displayTree
-        if !offlineMode {
-            ensureDerived(for: currentTree)
-            if let hit = leafPathCache[path] { return hit }
-        }
+        ensureDerived(for: currentTree)
+        let cacheKey = BrowsePathKey(path)
+        if let hit = leafPathCache[cacheKey] { return hit }
         var out: [String] = []
         func walk(_ nodes: [TreeNode], _ parent: String) {
             for n in nodes where n.isFolder {
@@ -390,9 +403,7 @@ final class LibraryStore: ObservableObject {
             }
         }
         walk(start, path)
-        if !offlineMode {
-            leafPathCache[path] = out
-        }
+        leafPathCache[cacheKey] = out
         return out
     }
 }

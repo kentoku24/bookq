@@ -249,11 +249,13 @@ struct BrowseCollectionView: UIViewRepresentable {
             guard let item = itemMap[id], let offline else { return }
             let regular = cv.traitCollection.horizontalSizeClass == .regular
             let width = cv.bounds.width > 0 ? cv.bounds.width : 1
+            let scale = cv.traitCollection.displayScale
             let itemWidth = BrowseCellMetrics.itemWidth(
-                collectionWidth: width, layoutMode: layoutMode, regular: regular)
+                collectionWidth: width, layoutMode: layoutMode, regular: regular,
+                scale: scale)
             let px = BrowseCellMetrics.coverPixelSize(
                 layoutMode: layoutMode, itemWidth: itemWidth,
-                scale: cv.traitCollection.displayScale)
+                scale: scale)
             cell.configure(
                 item: item,
                 layout: layoutMode,
@@ -388,7 +390,8 @@ struct BrowseCollectionView: UIViewRepresentable {
                 ? collectionView.bounds.width : UIScreen.main.bounds.width
             return BrowseCellMetrics.size(
                 for: item, layoutMode: layoutMode,
-                collectionWidth: width, regular: regular)
+                collectionWidth: width, regular: regular,
+                scale: collectionView.traitCollection.displayScale)
         }
 
         func collectionView(_ collectionView: UICollectionView,
@@ -409,7 +412,8 @@ struct BrowseCollectionView: UIViewRepresentable {
             let regular = cv.traitCollection.horizontalSizeClass == .regular
             let width = cv.bounds.width > 0 ? cv.bounds.width : 1
             let itemWidth = BrowseCellMetrics.itemWidth(
-                collectionWidth: width, layoutMode: layoutMode, regular: regular)
+                collectionWidth: width, layoutMode: layoutMode, regular: regular,
+                scale: cv.traitCollection.displayScale)
             let px = BrowseCellMetrics.coverPixelSize(
                 layoutMode: layoutMode, itemWidth: itemWidth,
                 scale: cv.traitCollection.displayScale)
@@ -446,7 +450,8 @@ struct BrowseCollectionView: UIViewRepresentable {
                   }) else { return nil }
             let attr = cv.layoutAttributesForItem(at: first)
             let itemTop = attr?.frame.minY ?? cv.contentOffset.y
-            return .init(item: first.item,
+            return .init(itemID: itemIDs[first.item],
+                         fallbackItem: first.item,
                          offsetDelta: cv.contentOffset.y - itemTop)
         }
 
@@ -458,8 +463,11 @@ struct BrowseCollectionView: UIViewRepresentable {
         private func restorePendingIfNeeded() {
             guard let cv = collectionView,
                   let pending = pendingRestore,
-                  !itemIDs.isEmpty else { return }
-            let item = min(max(pending.item, 0), itemIDs.count - 1)
+                  !itemIDs.isEmpty,
+                  cv.bounds.width > 0, cv.bounds.height > 0 else { return }
+            let resolved = itemIDs.firstIndex(of: pending.itemID)
+                ?? pending.fallbackItem
+            let item = min(max(resolved, 0), itemIDs.count - 1)
             let ip = IndexPath(item: item, section: 0)
             cv.scrollToItem(at: ip, at: .top, animated: false)
             cv.layoutIfNeeded()
@@ -481,7 +489,10 @@ final class BrowseScrollMemory {
     static let shared = BrowseScrollMemory()
 
     struct Position: Equatable {
-        var item: Int
+        /// Stable diffable ID of the first visible item; survives list
+        /// insertions/reordering better than a raw index.
+        var itemID: String
+        var fallbackItem: Int
         var offsetDelta: CGFloat
     }
 
@@ -503,6 +514,15 @@ final class BrowseScrollMemory {
 final class BrowseCollectionUIView: UICollectionView {
     var onWidthChange: ((CGFloat) -> Void)?
     private var lastReportedWidth: CGFloat = 0
+
+    /// `UIScrollView` returns false for UIControls by default, so a drag
+    /// that starts on the full-cell tile button keeps tracking the button
+    /// and opens the folder instead of scrolling. Cancel controls as soon
+    /// as the scroll view wants to drag; taps without movement still fire.
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        if view is UIControl { return true }
+        return super.touchesShouldCancel(in: view)
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()

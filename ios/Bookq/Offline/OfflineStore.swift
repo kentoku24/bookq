@@ -25,7 +25,13 @@ final class OfflineStore: ObservableObject {
         case deleting, listing
     }
 
-    @Published private(set) var records: [String: LeafRecord] = [:]
+    @Published private(set) var records: [String: LeafRecord] = [:] {
+        didSet { recordsRevision &+= 1 }
+    }
+    /// Monotonic change counter for derived caches (LibraryStore's offline
+    /// tree index / leaf-path memo). Not published: mutation already fires
+    /// `records`'s objectWillChange.
+    private(set) var recordsRevision = 0
     @Published private(set) var downloading: Set<String> = []
     @Published private(set) var stopping: Set<String> = []
     @Published private(set) var listing: Set<String> = []
