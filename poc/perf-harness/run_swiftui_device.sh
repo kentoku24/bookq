@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Run the DEBUG SwiftUI perf matrix on a paired physical iPhone.
+# DEPRECATED single-arm bring-up helper — NOT an authoritative measurement path.
+# Use run_matrix_device.py for anything you intend to compare or report: it
+# interleaves all four arms, controls ordering/cooling, and feeds the strict
+# summarizer. This script remains only for quick single-arm debugging loops.
 #
 # Usage:
 #   ./poc/perf-harness/run_swiftui_device.sh <mac-http-backend-url> <udid> <out-dir> [runs] [cold|warm|hot]
 #
-# The script intentionally uses only synthetic fixture URLs. `warm` means
+# The script intentionally uses only synthetic fixture URLs. It builds Release
+# and injects -buildConfiguration so artifacts pass strict validation, but the
+# measurement protocol here (no arm interleaving, no ordering control) is not
+# the pre-registered one. `warm` means
 # reinstall → seeding run → kill → measured second launch; `cold` means
 # reinstall → measured first launch.
 set -euo pipefail
@@ -91,10 +97,12 @@ BUNDLE_ID=dev.bookq.reader.perf
 APP_PATH_FILE="$OUT_DIR/swiftui-app-path.txt"
 if [ "${SKIP_DEPLOY:-0}" != "1" ]; then
   echo "== build/install SwiftUI control app once (physical device)"
-  BOOKQ_DERIVED_DATA="${BOOKQ_DERIVED_DATA:-/Volumes/Sabrent2T/bookq-derived/device-perf}" \
+  : "${BOOKQ_DERIVED_DATA:?set BOOKQ_DERIVED_DATA to a machine-local writable directory (no committed default)}"
+  BOOKQ_DERIVED_DATA="$BOOKQ_DERIVED_DATA" \
   BOOKQ_APP_PATH_FILE="$APP_PATH_FILE" \
+  BOOKQ_PERF_COMPILE=1 \
   BOOKQ_PERF_INFOPLIST=1 \
-    ./scripts/ios-device-deploy.sh --dev --no-launch --udid "$UDID"
+    ./scripts/ios-device-deploy.sh --dev --release --no-launch --udid "$UDID"
 fi
 [ -s "$APP_PATH_FILE" ] || { echo "missing $APP_PATH_FILE; run without SKIP_DEPLOY first" >&2; exit 1; }
 APP_PATH="$(cat "$APP_PATH_FILE")"
@@ -182,6 +190,7 @@ launch_run() {
     --json-output "$LAST_LAUNCH_JSON" \
     "$BUNDLE_ID" -- \
     -perfHarness \
+    -buildConfiguration Release \
     -perfPipeline "$pipeline" \
     -perfScenario "$scenario" \
     -perfRun "$run" \

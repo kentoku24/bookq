@@ -344,9 +344,12 @@ def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     evts = sorted(events(payload), key=lambda e: float(e.get("t", 0)))
     input_names = {"tap-forward", "tap-backward", "drag-commit", "programmatic-drag-forward-commit", "programmatic-drag-backward-commit", "programmatic-drag-commit", "tap-neighbor", "tap-tile"}
     visible = []
+    visible_hits = []
+    visible_misses = []
     settled = []
     eligible_inputs = 0
     negative_latency_count = 0
+    dropped_inputs = 0
     for e in evts:
         if e.get("type") != "input" or e.get("name") not in input_names:
             continue
@@ -360,6 +363,20 @@ def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
             if visible_ms < 0:
                 negative_latency_count += 1
             visible.append(visible_ms)
+            # Hit/miss separation: a memory-hit page-visible measures wakeup
+            # quantization of the client's input processing, while a miss
+            # measures actual fetch+decode. Aggregating them together compares
+            # different mechanisms across arms, especially in hot cache state.
+            if pv.get("cacheHit") is True:
+                visible_hits.append(visible_ms)
+            elif pv.get("cacheHit") is False:
+                visible_misses.append(visible_ms)
+        else:
+            # Survivorship bias accounting: inputs whose target never became
+            # visible drop out of the latency distribution. Because slower
+            # arms drop more late responses, dropping is itself a (negative)
+            # performance signal and must be counted, not silently discarded.
+            dropped_inputs += 1
         if ps:
             settled_ms = (float(ps["t"]) - t) * 1000
             if settled_ms < 0:
@@ -382,12 +399,55 @@ def latency_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "inputToVisibleMedianMs": rnd(median(visible)),
         "inputToVisibleP95Ms": rnd(percentile(visible, 95)),
         "inputToVisibleCount": len(visible),
+        "inputToVisibleHitMedianMs": rnd(median(visible_hits)),
+        "inputToVisibleHitCount": len(visible_hits),
+        "inputToVisibleMissMedianMs": rnd(median(visible_misses)),
+        "inputToVisibleMissCount": len(visible_misses),
         "inputLatencyEligibleCount": eligible_inputs,
+        "inputLatencyDroppedCount": dropped_inputs,
+        "inputLatencyDroppedRatio": rnd(dropped_inputs / eligible_inputs, 4) if eligible_inputs else None,
         "negativeInputLatencyCount": negative_latency_count,
         "inputToSettledMedianMs": rnd(median(settled)),
         "inputToSettledP95Ms": rnd(percentile(settled, 95)),
         "inputToSettledCount": len(settled),
         "openDecomposition": decomposition,
+    }
+
+
+def position_stall_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    """Renderer-independent hitch evidence from per-frame content positions.
+
+    The display callback interval measures runloop pacing, not motion: a
+    callback can fire every 8.33ms while the strip position never advances
+    (SwiftUI's chase is driven by Task.sleep, not vsync). While an input
+    demands motion, frames whose content position does not change are stalls
+    no matter how regular the callback clock looks. The workload inputs are
+    identical across arms, so the no-advance ratio is comparable even though
+    legitimate inter-input pauses are included in it.
+    """
+    input_start, input_end = input_window_bounds(payload)
+    frames = []
+    for frame in payload.get("frames", []):
+        if not isinstance(frame, dict) or frame.get("pos") is None:
+            continue
+        try:
+            frames.append((float(frame.get("frameT") or frame.get("t", 0)), float(frame["pos"])))
+        except Exception:
+            continue
+    if input_start is not None and input_end is not None:
+        frames = [(t, pos) for t, pos in frames if input_start - 0.5 <= t <= input_end + 0.5]
+    if len(frames) < 2:
+        return {"positionStallFrameRatio": None, "positionStallFrameCount": 0, "positionSampleCount": len(frames)}
+    stall = 0
+    epsilon = 1e-4
+    for (_, prev_pos), (_, cur_pos) in zip(frames, frames[1:]):
+        if abs(cur_pos - prev_pos) < epsilon:
+            stall += 1
+    pairs = len(frames) - 1
+    return {
+        "positionStallFrameRatio": rnd(stall / pairs, 4) if pairs else None,
+        "positionStallFrameCount": stall,
+        "positionSampleCount": len(frames),
     }
 
 
@@ -462,6 +522,7 @@ def summarize_run(path: Path) -> dict[str, Any]:
     row.update(frame_metrics(payload))
     row.update(latency_metrics(payload))
     row.update(browse_tile_metrics(payload))
+    row.update(position_stall_metrics(payload))
     row["counters"] = counter_metrics(payload)
     raw_counter_payload = payload.get("counters") or {}
     row["rawCounters"] = {
@@ -714,6 +775,44 @@ def summarize_run(path: Path) -> dict[str, Any]:
                 invalid.append("warm-cache-produced-no-disk-hits")
         if cache_state == "hot" and memory_hits <= 0:
             invalid.append("hot-cache-produced-no-memory-hits")
+    # Build-configuration hygiene is part of the measurement contract, not
+    # informational metadata. Optimization level dominates frame cost, so a
+    # Debug/-Onone artifact must never pass as an authoritative measurement.
+    # debugCompiled (SwiftUI) and developmentBuild (Unity) are compile-time
+    # facts that cannot be misreported by launch arguments; the configuration
+    # echo is the runner's own attestation.
+    build_configuration = str(config.get("buildConfiguration") or "")
+    if build_configuration != "Release":
+        invalid.append(f"build-configuration-not-release-{build_configuration or 'missing'}")
+    if client == "swiftui" and bool(config.get("debugCompiled")):
+        invalid.append("swiftui-debug-compiled-artifact")
+    if client == "unity" and bool(config.get("developmentBuild")):
+        invalid.append("unity-development-build-artifact")
+
+    # Thermal/power pressure clamps display rate and scheduler behavior on
+    # physical devices. It is invisible in frame data but dominates cross-arm
+    # comparison, so pressured runs are invalid rather than noisy.
+    device_info = row.get("device") if isinstance(row.get("device"), dict) else {}
+    thermal_values = [device_info.get("thermalStateStart"), device_info.get("thermalStateEnd")]
+    if any(not isinstance(v, (int, float)) for v in thermal_values):
+        invalid.append("thermal-state-missing")
+    elif max(float(v) for v in thermal_values if isinstance(v, (int, float))) >= 2:
+        invalid.append("thermal-state-serious-or-critical")
+    if device_info.get("lowPowerModeStart") is True or device_info.get("lowPowerModeEnd") is True:
+        invalid.append("low-power-mode-enabled")
+    elif not isinstance(device_info.get("lowPowerModeStart"), bool) or not isinstance(device_info.get("lowPowerModeEnd"), bool):
+        invalid.append("low-power-mode-state-missing")
+
+    # Latency survivorship: inputs whose target never became visible are a
+    # negative performance signal, not missing data. If most inputs drop, the
+    # surviving latency distribution describes only the fast tail and the run
+    # cannot represent the arm. Lower drop ratios are still reported as a
+    # metric so cross-arm asymmetry is visible in the aggregate.
+    eligible = int(row.get("inputLatencyEligibleCount") or 0)
+    dropped = int(row.get("inputLatencyDroppedCount") or 0)
+    if eligible > 0 and dropped * 2 > eligible:
+        invalid.append(f"input-latency-majority-dropped-{dropped}-of-{eligible}")
+
     row["valid"] = not invalid
     if invalid:
         row["invalidReasons"] = invalid
@@ -772,6 +871,9 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for key in [
             "p50Ms", "p95Ms", "p99Ms", "maxMs", "missedVsyncEquivalents", "deadlineOverrunRate",
             "inputToVisibleMedianMs", "inputToVisibleP95Ms", "inputToSettledMedianMs", "inputToSettledP95Ms",
+            "inputToVisibleHitMedianMs", "inputToVisibleMissMedianMs",
+            "inputLatencyDroppedCount", "inputLatencyDroppedRatio",
+            "positionStallFrameRatio",
             "browseTileVisibleMedianMs", "browseTileVisibleP95Ms",
             "inputWindowP95Ms", "inputWindowP99Ms", "inputWindowMissedVsyncEquivalents", "inputWindowMissedVsyncRate", "inputWindowDeadlineOverrunRate",
         ]:
@@ -782,7 +884,165 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def markdown(rows: list[dict[str, Any]], agg: list[dict[str, Any]]) -> str:
+# --- Pre-registered decision gates -----------------------------------------
+# The gates below are the computation form of docs/.../2026-12-15-unity-ios-reader-poc-design.md.
+# They exist so the verdict is produced by the summarizer rather than by a
+# human reading medians after the fact. All cells are evaluated explicitly and
+# combined with AND: a single unmeasured or failed cell makes the gate
+# "unevaluated" rather than passed.
+
+GATE_SCENARIOS = ["reader-open", "reader-tap", "reader-swipe", "browse-scroll"]
+GATE_CACHE_STATES = ["cold", "warm", "hot"]
+
+
+def cell_key(row: dict[str, Any]) -> tuple:
+    return (str(row.get("arm")), str(row.get("scenario")), str(row.get("cacheState")))
+
+
+def median_of_valid(rows: list[dict[str, Any]], key: str) -> float | None:
+    vals = [float(r[key]) for r in rows
+            if r.get("valid") and not r.get("seed") and isinstance(r.get(key), (int, float))]
+    return median(vals)
+
+
+def evaluate_gates(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pre-registered gate computation over valid measured artifacts.
+
+    Effects decomposition per scenario x cache-state cell:
+      renderer effect  = unity-parity - swiftui-stock        (stock-like pipelines)
+      pipeline effect  = swiftui-optimized - swiftui-stock   (SwiftUI only)
+                     / unity-optimized - unity-parity        (Unity only)
+      interaction      = difference of those differences
+    "Improvement" for frame metrics means smaller values in the better arm.
+    """
+    by_cell: dict[tuple, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_cell.setdefault(cell_key(row), []).append(row)
+
+    def cell_median(arm: str, scenario: str, cache: str, key: str) -> float | None:
+        return median_of_valid(by_cell.get((arm, scenario, cache), []), key)
+
+    cells = []
+    for scenario in GATE_SCENARIOS:
+        for cache in GATE_CACHE_STATES:
+            record: dict[str, Any] = {"scenario": scenario, "cacheState": cache}
+            measured_any = False
+            for metric in ("inputWindowMissedVsyncRate", "inputWindowP99Ms", "inputToVisibleMissMedianMs", "inputToVisibleMedianMs", "positionStallFrameRatio"):
+                cell_vals = {}
+                for arm in ("swiftui-stock", "swiftui-optimized", "unity-parity", "unity-optimized"):
+                    v = cell_median(arm, scenario, cache, metric)
+                    cell_vals[arm] = v
+                    if v is not None:
+                        measured_any = True
+                record[metric] = cell_vals
+            record["measured"] = measured_any
+            # A cell only counts as complete when every arm contributed the
+            # primary frame metric — otherwise gate arithmetic compares a
+            # subset of arms and the verdict would shift with coverage rather
+            # than with renderer behavior.
+            primary = record.get("inputWindowMissedVsyncRate") or {}
+            record["complete"] = all(isinstance(primary.get(arm), (int, float)) for arm in
+                                     ("swiftui-stock", "swiftui-optimized", "unity-parity", "unity-optimized"))
+            cells.append(record)
+
+    def improvement(cell: dict[str, Any], metric: str, better_arm: str, baseline_arm: str) -> float | None:
+        """Fractional reduction of `metric` in better_arm vs baseline_arm.
+
+        Zero baselines are defined explicitly because frame metrics can sit at
+        the zero floor: both-zero means no effect (0.0), while a zero baseline
+        with a nonzero better arm is a regression, clamped to -1.0.
+        """
+        vals = cell.get(metric) or {}
+        base = vals.get(baseline_arm)
+        better = vals.get(better_arm)
+        if not isinstance(base, (int, float)) or not isinstance(better, (int, float)):
+            return None
+        if base <= 0:
+            if better <= 0:
+                return 0.0
+            return -1.0
+        return (base - better) / base
+
+    # Gate 1 (performance): unity-optimized vs swiftui-stock — missed-vsync
+    # rate reduced by >= 50% AND input-window p99 within 2 frame intervals
+    # (at 120Hz: <= 16.67ms) in every measured reader/browse cell.
+    g1_cells = []
+    for cell in cells:
+        if not cell["complete"]:
+            continue
+        red = improvement(cell, "inputWindowMissedVsyncRate", "unity-optimized", "swiftui-stock")
+        uo_p99 = (cell.get("inputWindowP99Ms") or {}).get("unity-optimized")
+        g1_cells.append({
+            "scenario": cell["scenario"], "cacheState": cell["cacheState"],
+            "missedVsyncReduction": rnd(red, 4) if red is not None else None,
+            "unityOptimizedP99Ms": uo_p99,
+            "pass": bool(red is not None and red >= 0.5 and isinstance(uo_p99, (int, float)) and uo_p99 <= 1000.0 / 60.0),
+        })
+
+    # Gate 2 (attribution): unity-optimized vs swiftui-optimized — >= 30%
+    # improvement in p99 OR input->visible miss median. Hot cache-state is
+    # excluded from the latency term by design: hit-dominated page-visible
+    # latency measures wakeup quantization of input processing, not loading.
+    g2_cells = []
+    for cell in cells:
+        if not cell["complete"]:
+            continue
+        p99_imp = improvement(cell, "inputWindowP99Ms", "unity-optimized", "swiftui-optimized")
+        lat_imp = None if cell["cacheState"] == "hot" else improvement(cell, "inputToVisibleMissMedianMs", "unity-optimized", "swiftui-optimized")
+        passed = (p99_imp is not None and p99_imp >= 0.3) or (lat_imp is not None and lat_imp >= 0.3)
+        g2_cells.append({
+            "scenario": cell["scenario"], "cacheState": cell["cacheState"],
+            "p99Improvement": rnd(p99_imp, 4) if p99_imp is not None else None,
+            "latencyMissImprovement": rnd(lat_imp, 4) if lat_imp is not None else None,
+            "pass": bool(passed),
+        })
+
+    # Gate 3 (ablation sanity): pipeline effect inside Unity. If unity-optimized
+    # does not improve over unity-parity, the optimized pipeline policy is not
+    # what helps in Unity — so any advantage of unity-optimized over the SwiftUI
+    # control is attributable to the renderer/runtime instead. The inverse
+    # reading in an earlier draft of the design document was wrong.
+    g3_cells = []
+    for cell in cells:
+        if not cell["complete"]:
+            continue
+        pipe_imp = improvement(cell, "inputWindowMissedVsyncRate", "unity-optimized", "unity-parity")
+        attribution = None
+        if pipe_imp is not None:
+            attribution = "pipeline-policy" if pipe_imp > 0 else "renderer-runtime"
+        g3_cells.append({
+            "scenario": cell["scenario"], "cacheState": cell["cacheState"],
+            "pipelineImprovementWithinUnity": rnd(pipe_imp, 4) if pipe_imp is not None else None,
+            "attribution": attribution,
+        })
+
+    measured_count = sum(1 for c in cells if c["measured"])
+    complete_count = sum(1 for c in cells if c["complete"])
+
+    def verdict(cell_passes: list[bool]) -> str:
+        # Fail-closed on coverage: a verdict is only meaningful when every
+        # pre-registered scenario x cache-state cell has complete four-arm
+        # data. Partial matrices are reported as diagnostics, never verdicts.
+        if complete_count < len(cells) or not cell_passes or len(cell_passes) < len(cells):
+            return "unevaluated"
+        return "pass" if all(cell_passes) else "fail"
+
+    g1_passes = [c["pass"] for c in g1_cells]
+    g2_passes = [c["pass"] for c in g2_cells]
+    return {
+        "performanceGate": {"verdict": verdict(g1_passes), "cells": g1_cells,
+                            "rule": "unity-optimized vs swiftui-stock: missed-vsync reduction >= 50% AND unity-optimized input-window p99 <= 16.67ms, all measured cells"},
+        "attributionGate": {"verdict": verdict(g2_passes), "cells": g2_cells,
+                            "rule": "unity-optimized vs swiftui-optimized: >= 30% improvement in input-window p99 OR input-to-visible miss median (hot excluded from latency), any measured cell consistent — AND across cells"},
+        "ablationSanity": {"cells": g3_cells,
+                           "rule": "no improvement of unity-optimized over unity-parity attributes the effect to renderer/runtime rather than pipeline policy"},
+        "measuredCellCount": measured_count,
+        "completeCellCount": complete_count,
+        "totalCellCount": len(cells),
+    }
+
+
+def markdown(rows: list[dict[str, Any]], agg: list[dict[str, Any]], gates: dict[str, Any] | None = None) -> str:
     lines = [
         "# Unity/SwiftUI reader PoC perf summary",
         "",
@@ -799,6 +1059,37 @@ def markdown(rows: list[dict[str, Any]], agg: list[dict[str, Any]]) -> str:
             f"{r.get('inputWindowMissedVsyncRateMedianOfRuns')} | {r.get('inputToVisibleMedianMsMedianOfRuns')} | "
             f"{r.get('imageNetworkBytesMedianOfRuns')} | {r.get('imageDiskHitsMedianOfRuns')} | {r.get('imageMemoryHitsMedianOfRuns')} | {r.get('imageDecodeFailuresMedianOfRuns')} |"
         )
+    lines += [
+        "",
+        "Hit/miss note: `input→visible` medians mix two mechanisms. The hit/miss split below separates memory-hit wakeup latency from miss (fetch+decode) latency; hot cache-state hit latency measures input-processing quantization, not loading, and is excluded from the attribution gate's latency term.",
+        "",
+        "| arm | scenario | cache | hit med ms | miss med ms | dropped inputs ratio | position stall ratio |",
+        "|---|---|---|---:|---:|---:|---:|",
+    ]
+    for r in agg:
+        lines.append(
+            f"| {r.get('arm')} | {r.get('scenario')} | {r.get('cacheState')} | {r.get('inputToVisibleHitMedianMsMedianOfRuns')} | {r.get('inputToVisibleMissMedianMsMedianOfRuns')} | "
+            f"{r.get('inputLatencyDroppedRatioMedianOfRuns')} | {r.get('positionStallFrameRatioMedianOfRuns')} |"
+        )
+    if gates:
+        lines += ["", "## Pre-registered gates", ""]
+        perf_gate = gates.get("performanceGate") or {}
+        attr_gate = gates.get("attributionGate") or {}
+        lines.append(f"1. performance gate: **{perf_gate.get('verdict', 'unevaluated')}** — {perf_gate.get('rule', '')}")
+        lines.append(f"2. attribution gate: **{attr_gate.get('verdict', 'unevaluated')}** — {attr_gate.get('rule', '')}")
+        lines.append(f"3. ablation sanity: {(gates.get('ablationSanity') or {}).get('rule', '')}")
+        lines.append("")
+        lines.append(f"measured cells: {gates.get('measuredCellCount', 0)} of {gates.get('totalCellCount', 0)} (scenario × cache-state). A gate is `unevaluated` until every cell has valid artifacts in all four arms; evaluation happens only over valid measured runs.")
+        lines.append("")
+        lines.append("| gate cell | scenario | cache | reduction/improvement | verdict |")
+        lines.append("|---|---|---|---:|---|")
+        for cell in perf_gate.get("cells", []):
+            lines.append(f"| performance | {cell.get('scenario')} | {cell.get('cacheState')} | missed-vsync reduction {cell.get('missedVsyncReduction')}, p99 {cell.get('unityOptimizedP99Ms')}ms | {'pass' if cell.get('pass') else 'fail'} |")
+        for cell in attr_gate.get("cells", []):
+            lines.append(f"| attribution | {cell.get('scenario')} | {cell.get('cacheState')} | p99 {cell.get('p99Improvement')}, latency-miss {cell.get('latencyMissImprovement')} | {'pass' if cell.get('pass') else 'fail'} |")
+        for cell in (gates.get("ablationSanity") or {}).get("cells", []):
+            lines.append(f"| ablation | {cell.get('scenario')} | {cell.get('cacheState')} | pipeline improvement within unity {cell.get('pipelineImprovementWithinUnity')} | {cell.get('attribution') or 'unevaluated'} |")
+        lines.append("")
     lines += ["", "## Runs", "", "| file | arm | scenario | cache | valid | invalid reasons | frames | p95 ms | p99 ms | input→visible med ms |", "|---|---|---|---|---:|---|---:|---:|---:|---:|"]
     for r in rows:
         reasons = ",".join(str(x) for x in r.get("invalidReasons", [])) or ""
@@ -829,9 +1120,10 @@ def main() -> None:
             skipped.append({"file": path.name, "error": str(exc)})
     validate_cross_artifact_consistency(rows)
     agg = aggregate(rows)
-    result = {"runs": rows, "aggregate": agg, "skipped": skipped}
+    gates = evaluate_gates(rows)
+    result = {"runs": rows, "aggregate": agg, "gates": gates, "skipped": skipped}
     (args.directory / "summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    (args.directory / "summary.md").write_text(markdown(rows, agg), encoding="utf-8")
+    (args.directory / "summary.md").write_text(markdown(rows, agg, gates), encoding="utf-8")
     valid_measured = [r for r in rows if r.get("valid") and not r.get("seed")]
     print(f"wrote {args.directory / 'summary.md'} ({len(rows)} runs, {len(valid_measured)} valid measured, {len(skipped)} skipped)")
     if not valid_measured:

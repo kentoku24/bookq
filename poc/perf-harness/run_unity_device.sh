@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# DEPRECATED single-arm bring-up helper — NOT an authoritative measurement path.
+# Use run_matrix_device.py for anything you intend to compare or report.
 # Run the Unity PoC perf matrix on a paired physical iPhone.
 #
 # Usage:
@@ -79,8 +81,10 @@ with urllib.request.urlopen(f"{server}/api/v1/version", timeout=3) as r:
 print(f"device endpoints ready: server={server} upload=http://{lan}:{port}/upload/<run-token>")
 PY
 
-XCODE_OUT="${UNITY_XCODE_OUT:-/Volumes/Sabrent2T/bookq-unity-builds/ios-xcode}"
-DERIVED="${BOOKQ_UNITY_DERIVED_DATA:-/Volumes/Sabrent2T/bookq-derived/unity-ios-poc-device}"
+: "${UNITY_XCODE_OUT:?set UNITY_XCODE_OUT to a machine-local writable directory (no committed default)}"
+: "${BOOKQ_UNITY_DERIVED_DATA:?set BOOKQ_UNITY_DERIVED_DATA to a machine-local writable directory (no committed default)}"
+XCODE_OUT="$UNITY_XCODE_OUT"
+DERIVED="$BOOKQ_UNITY_DERIVED_DATA"
 PROJECT="$XCODE_OUT/Unity-iPhone.xcodeproj"
 PERF_TEST_TOKEN="e30.eyJzdWIiOiJwZXJmQGV4YW1wbGUuY29tIiwibmFtZSI6IlBlcmYiLCJleHAiOjk5OTk5OTk5OTl9.sig"
 BUNDLE_ID=dev.bookq.unitypoc
@@ -95,14 +99,14 @@ fi
 APP_PATH_FILE="$OUT_DIR/unity-app-path.txt"
 if [ "${SKIP_XCODE_BUILD:-0}" != "1" ]; then
   echo "== xcodebuild Unity-iPhone (physical device)"
-  xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Debug \
+  xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Release \
     -destination "id=$UDID" -derivedDataPath "$DERIVED" \
     -allowProvisioningUpdates build >"$OUT_DIR/xcodebuild.log" 2>&1
 fi
-BUILD_DIR=$(xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Debug \
+BUILD_DIR=$(xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Release \
   -destination "id=$UDID" -derivedDataPath "$DERIVED" -showBuildSettings 2>/dev/null \
   | awk -F' = ' '/^ +TARGET_BUILD_DIR/ {print $2; exit}')
-PRODUCT=$(xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Debug \
+PRODUCT=$(xcodebuild -project "$PROJECT" -scheme Unity-iPhone -configuration Release \
   -destination "id=$UDID" -derivedDataPath "$DERIVED" -showBuildSettings 2>/dev/null \
   | awk -F' = ' '/^ +FULL_PRODUCT_NAME/ {print $2; exit}')
 APP_PATH="$BUILD_DIR/$PRODUCT"
@@ -191,6 +195,7 @@ launch_run() {
     --terminate-existing \
     --json-output "$LAST_LAUNCH_JSON" \
     "$BUNDLE_ID" -- \
+    -buildConfiguration Release \
     -perfPipeline "$pipeline" \
     -perfScenario "$scenario" \
     -perfRun "$run" \

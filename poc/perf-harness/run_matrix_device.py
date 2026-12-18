@@ -334,7 +334,7 @@ class MatrixRunner:
         path_file = self.out_dir / "swiftui-app-path.txt"
         if os.environ.get("SKIP_DEPLOY") != "1":
             env = os.environ.copy()
-            env["BOOKQ_DERIVED_DATA"] = os.environ.get("BOOKQ_DERIVED_DATA", "/Volumes/Sabrent2T/bookq-derived/device-perf")
+            env["BOOKQ_DERIVED_DATA"] = require_env("BOOKQ_DERIVED_DATA")
             env["BOOKQ_APP_PATH_FILE"] = str(path_file)
             env["BOOKQ_PERF_INFOPLIST"] = "1"
             env["BOOKQ_PERF_COMPILE"] = "1"
@@ -352,8 +352,8 @@ class MatrixRunner:
         self.apps["swiftui"] = DeviceApp("swiftui", SWIFT_BUNDLE, app_path)
 
     def build_unity(self) -> None:
-        xcode_out = Path(os.environ.get("UNITY_XCODE_OUT", "/Volumes/Sabrent2T/bookq-unity-builds/ios-xcode"))
-        derived = Path(os.environ.get("BOOKQ_UNITY_DERIVED_DATA", "/Volumes/Sabrent2T/bookq-derived/unity-ios-poc-device"))
+        xcode_out = Path(require_env("UNITY_XCODE_OUT"))
+        derived = Path(require_env("BOOKQ_UNITY_DERIVED_DATA"))
         project = xcode_out / "Unity-iPhone.xcodeproj"
         # The exported Xcode project is a snapshot of the C#/plugin sources.
         # Reusing it merely because the directory exists can silently measure
@@ -368,10 +368,14 @@ class MatrixRunner:
             # matrix and silently produce a SimulatorSDK Xcode project.
             unity_env.pop("BOOKQ_UNITY_IOS_SDK", None)
             run_cmd([
-                "unity", "build", "poc/unity-reader", "--target", "iOS",
-                "--execute-method", "PocBuild.BuildIos", "--output", str(xcode_out),
-                "--timeout", "1800", "--allow-dirty-build", "--no-banner",
-            ], env=unity_env, log_file=self.out_dir / "unity-project-generation.log")
+                unity_editor_bin(), "-batchmode", "-projectPath", "poc/unity-reader",
+                "-executeMethod", "PocBuild.BuildIos",
+                "-logFile", str(self.out_dir / "unity-editor.log"),
+                # PocBuild.BuildIos reads the output path from this env var; the
+                # CLI has no dedicated output flag.
+                "-quit",
+            ], env={**unity_env, "BOOKQ_UNITY_XCODE_OUT": str(xcode_out)},
+                log_file=self.out_dir / "unity-project-generation.log")
         if os.environ.get("SKIP_XCODE_BUILD") != "1":
             log("== xcodebuild Unity-iPhone (physical device)")
             run_cmd([
@@ -428,6 +432,10 @@ class MatrixRunner:
         if app.client == "swiftui":
             cmd.append("-perfHarness")
         cmd += [
+            # Attested into the artifact and fail-closed validated by the
+            # summarizer: only -configuration Release / BOOKQ_PERF Release
+            # builds may produce authoritative measurements.
+            "-buildConfiguration", "Release",
             "-perfPipeline", pipeline,
             "-perfScenario", scenario,
             "-perfRun", str(run_index),
@@ -490,7 +498,7 @@ class MatrixRunner:
                 ordered = ARMS[offset:] + ARMS[:offset]
                 for client, pipeline in ordered:
                     self.run_cell(client, pipeline, scenario, run_index)
-                    cooldown = int(os.environ.get("COOLDOWN_SEC", "3"))
+                    cooldown = int(os.environ.get("COOLDOWN_SEC", "10"))
                     if cooldown:
                         log(f"== cooldown {cooldown}s")
                         time.sleep(cooldown)

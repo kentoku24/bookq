@@ -122,6 +122,14 @@ if [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
   OVERRIDES+=(INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad=UIInterfaceOrientationPortrait)
 fi
 if [ -n "$PRD" ]; then
+  # Release invariant: BOOKQ_PERF enables unsigned TEST_MODE token injection
+  # and the measurement harness. It must never reach a production build, even
+  # by accident of environment inheritance — fail closed rather than rely on
+  # override ordering alone.
+  if [ "${BOOKQ_PERF_COMPILE:-0}" = "1" ] || [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
+    echo "refusing: BOOKQ_PERF_* must never be combined with a production (--prd) deploy" >&2
+    exit 2
+  fi
   BUNDLE_ID=dev.bookq.reader
   OVERRIDES=()
 fi

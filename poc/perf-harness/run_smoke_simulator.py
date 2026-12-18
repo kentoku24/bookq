@@ -163,6 +163,7 @@ class SmokeRunner:
                run_index: int, duration: int) -> None:
         bundle = SWIFT_BUNDLE if client == "swiftui" else UNITY_BUNDLE
         args = [
+            "-buildConfiguration", "Release",
             "-perfScenario", scenario,
             "-perfPipeline", pipeline,
             "-perfCacheState", cache_state,
@@ -275,11 +276,16 @@ class SmokeRunner:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--udid", default=os.environ.get("BOOKQ_PERF_SIM_UDID", "F6D0F0D4-A9C4-42C3-8495-702B68DFE350"))
+    parser.add_argument("--udid", default=os.environ.get("BOOKQ_PERF_SIM_UDID"),
+                        required="BOOKQ_PERF_SIM_UDID" not in os.environ,
+                        help="UDID of the dedicated perf measurement simulator. No committed default: simulator UDIDs are machine-local. Set BOOKQ_PERF_SIM_UDID or pass --udid.")
     parser.add_argument("--server-url", default=os.environ.get("BOOKQ_PERF_SERVER", "http://127.0.0.1:8095"))
-    parser.add_argument("--swift-app", type=Path, default=Path("/Volumes/Sabrent2T/bookq-derived/unity-poc-release-sim/Build/Products/Release-iphonesimulator/BookqPerf.app"))
-    parser.add_argument("--unity-app", type=Path, default=Path("/Volumes/Sabrent2T/bookq-derived/unity-ios-sim-validation/Build/Products/Release-iphonesimulator/BookqPoc.app"))
-    parser.add_argument("--unity-xcode-project", type=Path, default=Path("/Volumes/Sabrent2T/bookq-unity-builds/ios-xcode-sim-validation"))
+    parser.add_argument("--swift-app", type=Path, required=True,
+                        help="Path to a Release-iphonesimulator BookqPerf.app build product (machine-local, no committed default)")
+    parser.add_argument("--unity-app", type=Path, required=True,
+                        help="Path to a Release-iphonesimulator BookqPoc.app build product (machine-local, no committed default)")
+    parser.add_argument("--unity-xcode-project", type=Path, required=True,
+                        help="Path to the Unity-exported Xcode project used for Metal framebuffer validation (machine-local, no committed default)")
     parser.add_argument("--out-dir", type=Path, default=Path(time.strftime("/tmp/bookq-perf-smoke-artifacts-%Y%m%d-%H%M%S")))
     parser.add_argument("--run-start", type=int, default=300)
     return parser.parse_args()
@@ -302,6 +308,15 @@ def main() -> int:
     # The smoke target is a dedicated native-app measurement simulator, not
     # the PWA Safari flow. Boot it explicitly so artifact validation cannot
     # silently depend on whatever happened to be running beforehand.
+    preboot = run(["xcrun", "simctl", "list", "devices", "-j"], check=False)
+    was_booted = False
+    try:
+        for devices in json.loads(preboot.stdout or "{}").get("devices", {}).values():
+            for device in devices:
+                if device.get("udid") == args.udid:
+                    was_booted = device.get("state") == "Booted"
+    except (ValueError, AttributeError):
+        pass
     run(["xcrun", "simctl", "boot", args.udid], check=False)
     boot = run(["xcrun", "simctl", "bootstatus", args.udid, "-b"], check=False)
     if boot.returncode != 0:
@@ -315,6 +330,10 @@ def main() -> int:
         runner.terminate(SWIFT_BUNDLE)
         runner.terminate(UNITY_BUNDLE)
         runner.stop_collector()
+        if not was_booted:
+            # Leave the host as we found it: a booted measurement simulator
+            # keeps consuming host CPU and diagnostics after the run.
+            run(["xcrun", "simctl", "shutdown", args.udid], check=False)
 
 
 if __name__ == "__main__":
