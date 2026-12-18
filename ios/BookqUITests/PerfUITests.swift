@@ -48,12 +48,8 @@ final class PerfUITests: XCTestCase {
         app.assertExists(hud, within: 30, "perf HUD missing: -perfMonitor did not start it")
 
         // Browse → the work: the open is timed from this tap.
-        let folder = app.buttons["tile:\(drill)"]
-        app.assertExists(folder, within: 60)
-        folder.tap()
-        let tile = app.buttons["tile:\(work)"]
-        app.assertExists(tile, within: 30)
-        tile.tap()
+        reveal(app.buttons["tile:\(drill)"]).tap()
+        reveal(app.buttons["tile:\(work)"]).tap()
         app.assertExists(app.staticTexts["readerCounter"], within: 60, "reader never opened")
         pause(1)
 
@@ -98,6 +94,24 @@ final class PerfUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(measured + dropped, max(expected - 1, 1),
                                     "turns not measured: \(summary)")
         XCTAssertGreaterThan(measured, 0, "no turn completed: \(summary)")
+    }
+
+    /// The grid only holds the cells near the screen: scroll down until
+    /// the tile exists and can be tapped.
+    private func reveal(_ tile: XCUIElement) -> XCUIElement {
+        // The level is up once any of its tiles is (the root waits for the
+        // tree); a pushed level may still be sliding in on the first look.
+        let anyTile = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH 'tile:'")).firstMatch
+        app.assertExists(anyTile, within: 60, "no tiles in the grid")
+        for attempt in 0..<12 {
+            if tile.waitForExistence(timeout: attempt == 0 ? 10 : 2), tile.isHittable {
+                return tile
+            }
+            app.swipeUp()
+        }
+        app.assertExists(tile, within: 5, "\(tile) not found in the grid")
+        return tile
     }
 
     private func tap(atX x: CGFloat) {
