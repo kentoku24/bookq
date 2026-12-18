@@ -16,7 +16,7 @@ final class ProgressSyncTests: XCTestCase {
         // UserDefaults db — sweep the whole prefix or stale
         // `bookq_progress_v1:h|*` entries leak into scope tests.
         for key in UserDefaults.standard.dictionaryRepresentation().keys
-            where key.hasPrefix("bookq_progress_v1") {
+            where key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq_progress_v2") {
             UserDefaults.standard.removeObject(forKey: key)
         }
         api = StubURLProtocol.api()
@@ -411,6 +411,33 @@ final class ProgressSyncTests: XCTestCase {
 
         XCTAssertEqual(store.entry(for: pre)?.page, 1)
         XCTAssertEqual(store.entry(for: de)?.page, 8)
+    }
+
+    /// Switching builds must not lose positions written by an older build to
+    /// the scoped v1 key after our v2 key already exists: v2 merges newer
+    /// legacy entries without rewriting or deleting the legacy key.
+    func testV2AndLegacyScopedKeysRoundTripMerge() throws {
+        let scope = "h|merge@example.com"
+        let v1Key = "bookq_progress_v1:\(scope)"
+        let initial: [String: ReadingProgressStore.Entry] = [
+            "A": .init(page: 2, total: 10, ts: 100, title: nil)]
+        UserDefaults.standard.set(try JSONEncoder().encode(initial), forKey: v1Key)
+
+        let store = ReadingProgressStore(scopeProvider: { scope })
+        XCTAssertEqual(store.entry(for: "A")?.page, 2)
+
+        // Simulate an older build writing a newer A and a new B to v1.
+        let olderBuild: [String: ReadingProgressStore.Entry] = [
+            "A": .init(page: 5, total: 10, ts: 200, title: nil),
+            "B": .init(page: 1, total: 3, ts: 150, title: nil),
+        ]
+        UserDefaults.standard.set(try JSONEncoder().encode(olderBuild), forKey: v1Key)
+
+        let reloaded = ReadingProgressStore(scopeProvider: { scope })
+        XCTAssertEqual(reloaded.entry(for: "A")?.page, 5)
+        XCTAssertEqual(reloaded.entry(for: "B")?.page, 1)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: v1Key),
+                        "legacy v1 key must stay untouched for other builds")
     }
 
     /// The persistence migration accepts legacy raw-path keys, while the

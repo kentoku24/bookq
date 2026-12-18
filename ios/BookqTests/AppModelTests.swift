@@ -60,13 +60,13 @@ final class AppModelTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set("x", forKey: "bookq_progress_v1")
-        defaults.set("x", forKey: "bookq_progress_v1:host|a@b.c")
+        defaults.set("x", forKey: "bookq_progress_v2:host|a@b.c")
         defaults.set("x", forKey: "bookq.pairSync.v1.example.com")
         defaults.set(true, forKey: "originalImages")
         defaults.set("list", forKey: "browseLayout")
         defaults.set("http://localhost:8080", forKey: "serverURL")
         AppModel.wipeUITestState(in: defaults)
-        for key in ["bookq_progress_v1", "bookq_progress_v1:host|a@b.c",
+        for key in ["bookq_progress_v1", "bookq_progress_v2:host|a@b.c",
                     "bookq.pairSync.v1.example.com", "originalImages",
                     "browseLayout"] {
             XCTAssertNil(defaults.object(forKey: key), key)

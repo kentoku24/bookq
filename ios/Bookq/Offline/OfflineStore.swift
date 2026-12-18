@@ -147,9 +147,12 @@ private final class OfflineMediaPathIndex: @unchecked Sendable {
 }
 
 /// Per-work offline download store — `offline-core.js` + `storeAdapter.js`
-/// equivalent. One record per leaf folder. v2 page bytes live under
-/// `BookqOffline/pages-v2+sha256/<sha256(scope)>/<sha256(leaf)>/<sha256(page)>`;
-/// raw leaf directories remain only as the legacy compatibility shape.
+/// equivalent. One record per leaf folder. v2 page bytes live in a sibling
+/// `BookqOfflinePagesV2/<sha256(scope)>/<sha256(leaf)>/<sha256(page)>` store
+/// (outside `BookqOffline`, so older builds' legacy-directory migration can
+/// never move or discard them); raw leaf directories and `works.json` remain
+/// as the read-only legacy compatibility shape. New records go to
+/// `works-v2.json`, leaving legacy `works.json` untouched for older builds.
 @MainActor
 final class OfflineStore: ObservableObject {
     struct LeafRecord: Codable, Equatable {
@@ -209,6 +212,10 @@ final class OfflineStore: ObservableObject {
 
     private let fm = FileManager.default
     private let root: URL
+    /// v2 hashed page store, a sibling of `root`. Keeping it outside
+    /// `BookqOffline` prevents legacy builds' migration from mistaking it for
+    /// a pre-scope leaf folder.
+    private let pageRoot: URL
     /// Namespace per server+account ("host|owner") so a switch never
     /// exposes another server's or user's downloads.
     private let scopeProvider: () -> String
@@ -233,9 +240,8 @@ final class OfflineStore: ObservableObject {
     /// legacy page or archive member can therefore never collide with a
     /// fixed-length v2 filename, no matter what bytes its server name uses.
     private func pageScopeRoot(for scope: String) -> URL {
-        root.appendingPathComponent(
-            OfflinePathEncoding.pageStoreDirectoryName, isDirectory: true)
-            .appendingPathComponent(OfflinePathEncoding.hashKey(for: scope), isDirectory: true)
+        pageRoot.appendingPathComponent(
+            OfflinePathEncoding.hashKey(for: scope), isDirectory: true)
     }
 
     private var pageScopeRoot: URL { pageScopeRoot(for: activeScope) }
@@ -255,8 +261,11 @@ final class OfflineStore: ObservableObject {
         self.apiProvider = apiProvider
         self.originalImages = originalImages
         self.scopeProvider = scopeProvider
-        self.root = root ?? fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let resolvedRoot = root ?? fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("BookqOffline", isDirectory: true)
+        self.root = resolvedRoot
+        self.pageRoot = resolvedRoot.deletingLastPathComponent()
+            .appendingPathComponent(resolvedRoot.lastPathComponent + "PagesV2", isDirectory: true)
         lastScope = scopeProvider()
         migrateLegacyIfNeeded()
         load()
@@ -275,14 +284,16 @@ final class OfflineStore: ObservableObject {
               let items = try? fm.contentsOfDirectory(atPath: root.path) else { return }
         let dst = scopedRoot
         try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
-        let legacy = root.appendingPathComponent("works.json")
-        try? fm.moveItem(at: legacy, to: recordsURL)
+        // Leave the legacy `works.json` in place for older builds; load()
+        // reads it as a read-only fallback and writes our separate v2 file.
         for name in items
-        // Skip the active scope, other scopes ("<enc>%7C<enc>"), the
-        // anonymous scope, and the v2 page store. Legacy leaf encoding never
-        // emits raw "+", so that store root cannot be a legacy leaf dir.
-        where name != dst.lastPathComponent && !name.contains("%7C")
-            && name != "anon" && name != OfflinePathEncoding.pageStoreDirectoryName {
+        // Skip works.json, the active scope, other scopes
+        // ("<enc>%7C<enc>"), the anonymous scope, and the pre-existing
+        // in-root v2 page store from earlier builds. Legacy leaf encoding
+        // never emits raw "+", so that directory cannot be a legacy leaf.
+        where name != "works.json" && name != dst.lastPathComponent
+            && !name.contains("%7C") && name != "anon"
+            && name != OfflinePathEncoding.pageStoreDirectoryName {
             let src = root.appendingPathComponent(name, isDirectory: true)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: src.path, isDirectory: &isDir),
@@ -387,31 +398,83 @@ final class OfflineStore: ObservableObject {
     // MARK: - Records / persistence
 
     private func recordsURL(for scope: String) -> URL {
+        scopedRoot(for: scope).appendingPathComponent("works-v2.json")
+    }
+
+    /// Legacy records file written by main and older builds. Read-only.
+    private func legacyRecordsURL(for scope: String) -> URL {
         scopedRoot(for: scope).appendingPathComponent("works.json")
     }
 
     private var recordsURL: URL { recordsURL(for: activeScope) }
 
-    private func readRecords(for scope: String) -> (records: [String: LeafRecord], needsRewrite: Bool) {
-        guard let data = try? Data(contentsOf: recordsURL(for: scope)) else {
-            return ([:], false)
-        }
-        // v2 wraps the map explicitly. v1 files were bare dictionaries keyed
-        // by raw paths; migrate each authoritative `folder` into a byte-exact
-        // encoded key. Existing canonical collisions cannot be recovered, but
-        // new writes no longer create them.
+    private func isConcreteScope(_ scope: String) -> Bool {
+        guard let sep = scope.lastIndex(of: "|") else { return false }
+        return scope[scope.index(after: sep)...] != "anon"
+    }
+
+    private func decodeRecords(_ data: Data) -> (records: [String: LeafRecord], isV2: Bool)? {
         if let persisted = try? JSONDecoder().decode(PersistedRecords.self, from: data),
            persisted.version == 2 {
-            return (canonicalRecords(persisted.records), false)
+            return (canonicalRecords(persisted.records), true)
         }
         if let legacy = try? JSONDecoder().decode([String: LeafRecord].self, from: data) {
-            return (canonicalRecords(legacy), true)
+            return (canonicalRecords(legacy), false)
+        }
+        return nil
+    }
+
+    private func readRecords(for scope: String) -> (records: [String: LeafRecord], needsRewrite: Bool) {
+        if let data = try? Data(contentsOf: recordsURL(for: scope)),
+           let decoded = decodeRecords(data) {
+            return (decoded.records, !decoded.isV2)
+        }
+        // Read-only migration inputs: the scoped legacy works.json (main or
+        // the previous in-root v2 wrapper) is copied to works-v2.json on write
+        // but never modified, so switching builds cannot wipe it.
+        if let data = try? Data(contentsOf: legacyRecordsURL(for: scope)),
+           let decoded = decodeRecords(data) {
+            return (decoded.records, true)
         }
         return ([:], false)
     }
 
     private func load() {
-        let stored = readRecords(for: activeScope)
+        var stored = readRecords(for: activeScope)
+        // Merge records an older build wrote to the scoped legacy works.json
+        // while our works-v2.json already existed. The legacy file stays
+        // read-only; if it is newer than v2 it wins for keys it contains.
+        let legacyURL = legacyRecordsURL(for: activeScope)
+        if let legacyData = try? Data(contentsOf: legacyURL),
+           let legacy = decodeRecords(legacyData) {
+            let v2URL = recordsURL(for: activeScope)
+            let legacyDate = (try? legacyURL.resourceValues(
+                forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let v2Date = (try? v2URL.resourceValues(
+                forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let legacyWins = (legacyDate ?? .distantPast) > (v2Date ?? .distantPast)
+            var merged = stored.records
+            var changed = false
+            for (key, record) in legacy.records {
+                if let existing = merged[key] {
+                    if legacyWins, existing != record {
+                        merged[key] = record
+                        changed = true
+                    }
+                } else {
+                    merged[key] = record
+                    changed = true
+                }
+            }
+            if changed { stored = (merged, true) }
+        }
+        // Pre-scoping releases kept works.json directly under root. Read it
+        // as a fallback for a concrete account and keep it untouched for main.
+        if stored.records.isEmpty, isConcreteScope(activeScope),
+           let data = try? Data(contentsOf: root.appendingPathComponent("works.json")),
+           let decoded = decodeRecords(data) {
+            stored = (decoded.records, true)
+        }
         records = stored.records
         if stored.needsRewrite { persist() }
     }
@@ -725,10 +788,25 @@ final class OfflineStore: ObservableObject {
 
     /// Reader entry — bump lastReadAt for LRU ordering (getOldest parity).
     func touchRead(leaf: String) {
-        let k = key(for: leaf)
-        guard var rec = records[k] else { return }
-        rec.lastReadAt = nowMs()
-        records[k] = rec
+        touchRead(leaves: [leaf])
+    }
+
+    /// Batch variant for multi-chapter reader open: update every leaf in one
+    /// published mutation and one works-v2.json write instead of rewriting the
+    /// whole records file (and rebuilding download indexes) once per chapter.
+    func touchRead(leaves: [String]) {
+        let now = nowMs()
+        var updated = records
+        var changed = false
+        for leaf in leaves {
+            let k = key(for: leaf)
+            guard var rec = updated[k] else { continue }
+            rec.lastReadAt = now
+            updated[k] = rec
+            changed = true
+        }
+        guard changed else { return }
+        records = updated
         persist()
     }
 

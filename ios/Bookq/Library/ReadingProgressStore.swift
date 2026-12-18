@@ -6,12 +6,12 @@ import Foundation
 /// JSON, cap 50 newest). Wire-format mirrors the web: {page,total,ts} per
 /// path. `ProgressSync` handles the single remote slot.
 ///
-/// Storage is namespaced per server+account (#375, absorbs #265): the
-/// UserDefaults key is `bookq_progress_v1:<host>|<email>` via
-/// `scopeProvider`, the same scope OfflineStore uses, so a server or
-/// account switch can never push one identity's local progress under
-/// another. The pre-scope `bookq_progress_v1` key migrates once into a
-/// concrete account scope and is then removed.
+/// Storage is namespaced per server+account (#375, absorbs #265). New
+/// writes go to the separate v2 key `bookq_progress_v2:<host>|<email>` so
+/// older builds (which read/write `bookq_progress_v1:<scope>`) never treat
+/// the byte-exact encoded format as an empty store and overwrite it. The
+/// legacy scoped v1 key and pre-scope `bookq_progress_v1` key are read-only
+/// migration inputs and are never rewritten or removed when v2 can be used.
 @MainActor
 final class ReadingProgressStore: ObservableObject {
     struct Entry: Codable, Equatable {
@@ -34,7 +34,8 @@ final class ReadingProgressStore: ObservableObject {
     private let legacyKey = "bookq_progress_v1"
     private let scopeProvider: () -> String
     private var lastScope: String?
-    private var scopedKey: String { "\(legacyKey):\(scopeProvider())" }
+    private var scopedKey: String { "bookq_progress_v2:\(scopeProvider())" }
+    private var legacyScopedKey: String { "\(legacyKey):\(scopeProvider())" }
     private(set) var sync: ProgressSync?
 
     init(scopeProvider: @escaping () -> String = { "anon|anon" }) {
@@ -62,8 +63,11 @@ final class ReadingProgressStore: ObservableObject {
         guard let sep = s.lastIndex(of: "|"),
               s[s.index(after: sep)...] != "anon",
               UserDefaults.standard.data(forKey: scopedKey) == nil,
+              UserDefaults.standard.data(forKey: legacyScopedKey) == nil,
               let data = UserDefaults.standard.data(forKey: legacyKey) else { return }
-        UserDefaults.standard.set(data, forKey: scopedKey)
+        // Keep old builds working: the pre-scope key moves into the same
+        // legacy scoped v1 key main uses. Our v2 key is written separately.
+        UserDefaults.standard.set(data, forKey: legacyScopedKey)
         UserDefaults.standard.removeObject(forKey: legacyKey)
     }
 
@@ -77,23 +81,57 @@ final class ReadingProgressStore: ObservableObject {
         load()
     }
 
+    private func decodeLegacy(_ data: Data) -> [String: Entry]? {
+        if let persisted = try? JSONDecoder().decode(PersistedEntries.self, from: data),
+           persisted.version == 2 {
+            return canonicalEntries(persisted.entries, keysAreEncoded: true)
+        }
+        if let legacy = try? JSONDecoder().decode([String: Entry].self, from: data) {
+            return canonicalEntries(legacy, keysAreEncoded: false)
+        }
+        return nil
+    }
+
     func load() {
-        guard let data = UserDefaults.standard.data(forKey: scopedKey) else {
+        let legacyData = UserDefaults.standard.data(forKey: legacyScopedKey)
+        let legacyEntries = legacyData.flatMap(decodeLegacy)
+        if let data = UserDefaults.standard.data(forKey: scopedKey) {
+            // New byte-exact store. It is only ever written by this version.
+            var loaded: [String: Entry] = [:]
+            if let persisted = try? JSONDecoder().decode(PersistedEntries.self, from: data),
+               persisted.version == 2 {
+                loaded = canonicalEntries(persisted.entries, keysAreEncoded: true)
+            }
+            // Round-trip compatibility: if an older build wrote newer
+            // positions to its legacy key while our v2 key already existed,
+            // merge by newest timestamp without rewriting the legacy blob.
+            var changed = false
+            if let legacyEntries {
+                for (key, entry) in legacyEntries {
+                    if let current = loaded[key] {
+                        if entry.ts > current.ts {
+                            loaded[key] = entry
+                            changed = true
+                        }
+                    } else {
+                        loaded[key] = entry
+                        changed = true
+                    }
+                }
+            }
+            entries = loaded
+            if changed { save() }
+            return
+        }
+        // Read-only migration from the legacy scoped key. Older builds keep
+        // owning that key; we copy its positions into the separate v2 key and
+        // never rewrite the legacy blob (so switching back to main still works).
+        guard let legacyEntries else {
             entries = [:]
             return
         }
-        // v2 wraps the map explicitly so a raw legacy path can never be
-        // mistaken for an encoded key. v1 files were bare dictionaries keyed
-        // by the raw path; migrate those keys to byte-exact encoded keys.
-        if let persisted = try? JSONDecoder().decode(PersistedEntries.self, from: data),
-           persisted.version == 2 {
-            entries = canonicalEntries(persisted.entries, keysAreEncoded: true)
-        } else if let legacy = try? JSONDecoder().decode([String: Entry].self, from: data) {
-            entries = canonicalEntries(legacy, keysAreEncoded: false)
-            save()
-        } else {
-            entries = [:]
-        }
+        entries = legacyEntries
+        if !entries.isEmpty { save() }
     }
 
     private func canonicalEntries(_ input: [String: Entry],

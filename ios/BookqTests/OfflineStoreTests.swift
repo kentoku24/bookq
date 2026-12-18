@@ -205,8 +205,13 @@ final class OfflineStoreTests: XCTestCase {
                              scopeProvider: { "h1|a@x" }, root: root)
         XCTAssertEqual(s.record(for: leaf)?.cachedCount, 1)
         XCTAssertNotNil(s.localFileURL(folder: leaf, name: "p1.jpg"))
-        XCTAssertFalse(FileManager.default.fileExists(
+        // Legacy works.json stays untouched for older builds; the migrated
+        // records are written to the separate v2 file instead.
+        XCTAssertTrue(FileManager.default.fileExists(
             atPath: root.appendingPathComponent("works.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("h1%7Ca%40x")
+                .appendingPathComponent("works-v2.json").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: foreign.path))
     }
 
@@ -221,13 +226,30 @@ final class OfflineStoreTests: XCTestCase {
             thumb: nil, names: ["p1.jpg"], addedAt: 1, lastReadAt: 1)
         try JSONEncoder().encode(["w": rec])
             .write(to: root.appendingPathComponent("works.json"))
-        _ = OfflineStore(apiProvider: { nil },
-                         scopeProvider: { "h1|anon" }, root: root)
+        let s = OfflineStore(apiProvider: { nil },
+                             scopeProvider: { "h1|anon" }, root: root)
+        XCTAssertTrue(s.allRecords.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: root.appendingPathComponent("works.json").path))
     }
 
 
+
+    /// New v2 records/page bytes live in separately named locations so
+    /// switching back to main (which reads works.json and old leaf dirs under
+    /// BookqOffline) cannot interpret v2 as empty or migrate its page store.
+    func testNewStoreWritesSeparateV2FilesOutsideLegacyRoot() throws {
+        putRecord("w", cached: 1, total: 1, names: ["p.jpg"])
+        let scopeDir = root.appendingPathComponent("anon")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: scopeDir.appendingPathComponent("works-v2.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: scopeDir.appendingPathComponent("works.json").path))
+        let page = store.fileURL(folder: "w", name: "p.jpg")
+        XCTAssertFalse(page.path.hasPrefix(root.path + "/"),
+                       "v2 page store must live outside BookqOffline")
+        XCTAssertTrue(page.path.contains("PagesV2"))
+    }
 
     /// The shared v2 page store is scope-indexed internally and must never be
     /// claimed as one account's pre-scoping legacy leaf directory.

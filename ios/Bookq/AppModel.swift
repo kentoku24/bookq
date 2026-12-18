@@ -181,7 +181,11 @@ final class AppModel: ObservableObject {
         #if DEBUG
         return true
         #else
+        // Release perf runs must explicitly opt into TEST_MODE utilities in
+        // addition to starting a perf session; -perfSession alone must not
+        // make a distributed Release build accept -testToken/-uitestReset.
         return PerfRuntime.sessionID != nil
+            && ProcessInfo.processInfo.arguments.contains("-perfTestUtilities")
         #endif
     }
 
@@ -214,7 +218,8 @@ final class AppModel: ObservableObject {
     static func wipeUITestState(in defaults: UserDefaults = .standard,
                                 applicationSupport: URL? = nil) {
         for key in defaults.dictionaryRepresentation().keys {
-            if key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq.pairSync")
+            if key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq_progress_v2")
+                || key.hasPrefix("bookq.pairSync")
                 || key == "originalImages" || key == "browseLayout" {
                 defaults.removeObject(forKey: key)
             }
