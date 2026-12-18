@@ -318,6 +318,203 @@ final class LibraryStoreTests: XCTestCase {
                        "snapshot hidden roots stay fail-closed offline")
     }
 
+    // MARK: - Browse surface memo (offline and online)
+
+    private func bytes(_ paths: [String]) -> [[UInt8]] { paths.map { Array($0.utf8) } }
+
+    /// Offline the surface (snapshot + synthesized records) is built once
+    /// and every query of a render pass reads it — it used to be rebuilt
+    /// on each call.
+    func testOfflineSurfaceIsBuiltOncePerInput() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec("作品A"))
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        let before = s.browseBuilds
+        for _ in 0..<3 {
+            _ = s.levelFolders(path: "")
+            _ = s.selfTiles(path: "")
+            _ = s.node(at: "dl-only/ch-1")
+            _ = s.leafPaths(under: "dl-only")
+            _ = s.workReadable("series")
+            _ = s.folderMatches("ch")
+        }
+        XCTAssertEqual(s.browseBuilds, before + 1)
+        XCTAssertEqual(s.leafPaths(under: "dl-only"), ["dl-only/ch-1"])
+    }
+
+    /// Never a stale answer: a record that appears, changes its listing,
+    /// stops being usable or goes away shows in the next query.
+    func testOfflineSurfaceFollowsRecordChanges() async throws {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec("作品A"))
+        XCTAssertNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertFalse(s.leafPaths(under: "").contains("dl-only/ch-1"))
+
+        s.offline?.testPut(leafRec("dl-only/ch-1", ["p1.png"]))
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name), ["p1.png"])
+        XCTAssertTrue(s.leafPaths(under: "").contains("dl-only/ch-1"))
+        XCTAssertTrue(s.levelFolders(path: "").contains { $0.path == "dl-only" })
+
+        s.offline?.testPut(leafRec("dl-only/ch-1", ["p1.png", "p2.png"]))
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name),
+                       ["p1.png", "p2.png"], "a new listing reaches the synthesized leaf")
+
+        var unusable = leafRec("dl-only/ch-1")
+        unusable.cachedCount = 0
+        s.offline?.testPut(unusable)
+        XCTAssertNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertEqual(s.leafPaths(under: "dl-only"), [])
+        XCTAssertFalse(s.levelFolders(path: "").contains { $0.path == "dl-only" })
+
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        let offline = try XCTUnwrap(s.offline)
+        offline.delete(path: "dl-only/ch-1", leaves: ["dl-only/ch-1"])
+        for _ in 0..<100 where offline.records["dl-only/ch-1"] != nil {
+            await Task.yield()
+        }
+        XCTAssertNil(offline.records["dl-only/ch-1"])
+        XCTAssertNil(s.node(at: "dl-only/ch-1"), "a deleted record leaves the surface")
+        XCTAssertFalse(s.leafPaths(under: "").contains("dl-only/ch-1"))
+    }
+
+    /// Opening a chapter stamps `lastReadAt` (`touchRead`): the records
+    /// change, the surface does not, so it is not rebuilt.
+    func testReadStampDoesNotRebuildOfflineSurface() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        _ = s.levelFolders(path: "")
+        let builds = s.browseBuilds
+        let revision = s.offline?.recordsRevision
+        s.offline?.touchRead(leaf: "dl-only/ch-1")
+        XCTAssertNotEqual(s.offline?.recordsRevision, revision)
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        _ = s.leafPaths(under: "")
+        XCTAssertEqual(s.browseBuilds, builds)
+    }
+
+    /// The surface follows the online/offline gate both ways: online it
+    /// is the tree alone (nothing synthesized), offline the records are
+    /// back.
+    func testOnlineOfflineSwitchRebuildsSurface() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        let online = OnlineStatusStore(apiProvider: { nil }, probeTimeout: 0.05,
+                                       backoffs: [], maxAttempts: 1)
+        s.online = online
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertTrue(s.leafPaths(under: "").contains("dl-only/ch-1"))
+
+        online.reportSuccess()                     // .online
+        XCTAssertNil(s.node(at: "dl-only/ch-1"), "online: nothing synthesized")
+        XCTAssertFalse(s.leafPaths(under: "").contains("dl-only/ch-1"))
+        XCTAssertEqual(s.levelFolders(path: "").map(\.path).sorted(),
+                       ["series", "作品A", "作品B"].sorted())
+
+        let cycle = online.reportFail()            // .connecting = offline surface
+        XCTAssertEqual(online.state, .connecting)
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertTrue(s.leafPaths(under: "").contains("dl-only/ch-1"))
+        _ = await cycle?.value
+    }
+
+    /// A new tree while offline replaces the synthesized node with the
+    /// real one (the record's path is now in the snapshot).
+    func testTreeChangeWhileOfflineRebuildsSurface() async {
+        let first = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "a1.png", "type": "image"]]]]])
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "a1.png", "type": "image"]]],
+            ["name": "dl-only", "type": "folder", "children": [
+                ["name": "ch-1", "type": "folder", "children": [
+                    ["name": "real1.png", "type": "image"],
+                    ["name": "real2.png", "type": "image"]]]]]]])
+        StubURLProtocol.handler = { req in
+            req.url?.query?.contains("since=") == true ? second : first
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+        s.offline = offlineStore()
+        s.online = OnlineStatusStore(apiProvider: { nil })
+        s.offline?.testPut(leafRec("dl-only/ch-1", ["p1.png"]))
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name), ["p1.png"])
+
+        await s.load()
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name),
+                       ["real1.png", "real2.png"])
+        XCTAssertEqual(s.levelFolders(path: "dl-only").map(\.path), ["dl-only/ch-1"])
+    }
+
+    /// NFC and NFD records are two synthesized works; losing one leaves
+    /// the other.
+    func testOfflineSurfaceKeepsNFCAndNFDRecordsApart() async {
+        let nfc = "\u{30AC}"            // ガ
+        let nfd = "\u{30AB}\u{3099}"    // カ + combining dakuten
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec(nfc + "/v1"))
+        s.offline?.testPut(leafRec(nfd + "/v1"))
+        let synthesized = s.levelFolders(path: "").map(\.path)
+            .filter { !["series", "作品A", "作品B"].contains($0) }
+        XCTAssertEqual(Set(bytes(synthesized)), Set(bytes([nfc, nfd])))
+        XCTAssertEqual(bytes(s.leafPaths(under: nfd)), bytes([nfd + "/v1"]))
+
+        var gone = leafRec(nfc + "/v1")
+        gone.cachedCount = 0
+        s.offline?.testPut(gone)
+        XCTAssertNil(s.node(at: nfc + "/v1"))
+        XCTAssertEqual(bytes(s.leafPaths(under: nfd)), bytes([nfd + "/v1"]))
+        XCTAssertEqual(bytes(s.leafPaths(under: nfc)), [])
+    }
+
+    /// What the offline surface reads: usable records, their folder,
+    /// names and cover — by bytes. Read stamps and byte counts do not.
+    func testOfflineTreeInputsChanged() {
+        let nfc = "\u{30AC}", nfd = "\u{30AB}\u{3099}"
+        let base = leafRec("S/v1", ["p1.png", "p2.png"])
+        func changed(_ edit: (inout OfflineStore.LeafRecord) -> Void) -> Bool {
+            var rec = base
+            edit(&rec)
+            return LibraryStore.offlineTreeInputsChanged(from: ["S/v1": base],
+                                                         to: ["S/v1": rec])
+        }
+        XCTAssertFalse(changed { _ in })
+        XCTAssertFalse(changed { $0.lastReadAt = 99; $0.addedAt = 7 })
+        XCTAssertFalse(changed { $0.bytes = 1234; $0.pageCount = 9; $0.cachedCount = 1 })
+        XCTAssertTrue(changed { $0.cachedCount = 0 })
+        XCTAssertTrue(changed { $0.names = ["p1.png"] })
+        XCTAssertTrue(changed { $0.names = ["p1.png", "p3.png"] })
+        XCTAssertTrue(changed { $0.thumb = nil })
+        XCTAssertTrue(changed { $0.thumb = nfc }, "cover p1.png → ガ")
+        // Same `String`, other bytes.
+        var a = base, b = base
+        a.names = [nfc]; b.names = [nfd]
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(from: ["S/v1": a], to: ["S/v1": b]))
+        a.thumb = nfc; b.thumb = nfd; b.names = [nfc]
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(from: ["S/v1": a], to: ["S/v1": b]))
+
+        var unusable = leafRec("T")
+        unusable.cachedCount = 0
+        XCTAssertFalse(LibraryStore.offlineTreeInputsChanged(
+            from: ["S/v1": base], to: ["S/v1": base, "T": unusable]),
+            "an unusable record shows nowhere")
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(
+            from: ["S/v1": base], to: ["S/v1": base, "T": leafRec("T")]))
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(from: ["S/v1": base], to: [:]))
+    }
+
+    /// Online the memo outlives downloads: a record change is no input of
+    /// the online surface.
+    func testOnlineSurfaceIgnoresRecordChanges() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.online?.reportSuccess()
+        _ = s.levelFolders(path: "")
+        let builds = s.browseBuilds
+        s.offline?.testPut(leafRec("作品A"))
+        _ = s.levelFolders(path: "")
+        _ = s.leafPaths(under: "series")
+        XCTAssertEqual(s.browseBuilds, builds)
+    }
+
     // MARK: - Reader presentation pauses the poll (spec 7.1)
 
     /// A cover on screen stops the 3 s tree poll; dismissing resumes it —
