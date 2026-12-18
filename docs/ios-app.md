@@ -107,35 +107,56 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 スクロールやページ送りの引っかかりを無くすため、ブラウズとリーダーの描画ホットパスを
 UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigation のみ）。
 
-- **画像パイプライン (`Browse/RemoteImageView.swift`)**: `RemoteImageLoader` は
-  URL + rendition (`maxPixelSize`) 単位で in-flight dedupe、`NSCache`（cost = 実
-  ピクセル × 4）でキャッシュ。デコード・ダウンサンプルは `CGImageSource` を
-  detached task 上で実行し、main actor では一切デコードしない。サムネイルはセル
-  の表示サイズから `pixelSize` を決めてダウンサンプルし、リーダーのフル解像度
-  はフルデコードする。prefetch は単一の直列・低優先度ランナーに 50ms の合流
-  遅延を付けて実行し、可視画像のデコードやページ送りを圧迫しない。
+- **画像パイプライン (`Browse/RemoteImageView.swift`,
+  `Browse/RemoteImageDiskCache.swift`)**: `RemoteImageLoader` は URL + rendition
+  (`maxPixelSize`) 単位で in-flight dedupe、`NSCache`（cost = 実ピクセル × 4）で
+  キャッシュ。カバー 128MB とページ 384MB の別予算に分け、ページの連続表示で
+  カバーが追い出されないようにした。デコード・ダウンサンプルは `CGImageSource` を
+  detached task 上で実行し、main actor では一切デコードしない。フル解像度も
+  transform 付き thumbnail 経路（原本の長辺上限）を通し EXIF orientation を
+  反映する。ネットワーク取得バイトは `Caches/BookqImageCache` に
+  server+account スコープ別・512MB 全体 LRU で永続化し、再起動後の再取得を省く
+  （書き込み・トリムはメイン外、書き込み完了は表示を待たせない）。可視リクエストが
+  低優先度 prefetch と同じ URL に合流したら prefetch を中断して前景で取り直す。
+  prefetch は単一の直列・低優先度ランナーに 50ms の合流遅延を付けて実行する。
+  メモリ警告で両キャッシュを破棄。設定画面の「画像キャッシュをクリア」はメモリと
+  ディスクを実削除し、使用量も実値を表示する。
 - **ブラウズ (`Browse/BrowseCollectionView.swift`, `BrowseCell.swift`,
-  `BrowseItem.swift`)**: SwiftUI `LazyVStack` + `.id(items)` の再構築を廃止し、
-  `UICollectionView` + diffable data source の再利用セルへ。セルは純 UIKit
-  （AutoLayout なし）で、オフラインボタン・不可視トグル・進捗バーもネイティブ
-  描画。アイテム ID が安定している限り進捗/オフライン/可視性/ポーリング更新は
-  可視セルの in-place 再設定だけで済み、スクロール位置やデコード済みカバーを
-  破棄しない。`UICollectionViewDataSourcePrefetching` で画面外カバーを先読みし、
-  レベルごとのスクロール位置を `BrowseScrollMemory` に保存して戻り時復元する。
-  `LibraryStore` はツリー変更ごとにパスインデックスと `leafPaths` をメモ化し、
-  セルごとの O(tree) 走査を除去。引っ張って更新（pull-to-refresh）対応。
+  `BrowseItem.swift`, `BookqCore/BrowsePathKey.swift`)**: SwiftUI `LazyVStack` +
+  `.id(items)` の再構築を廃止し、`UICollectionView` + diffable data source の再利用
+  セルへ。セルは純 UIKit（AutoLayout なし）で、オフラインボタン・不可視トグル・
+  進捗バーもネイティブ描画。diffable ID とパス索引は UTF-8 バイト完全一致
+  （`BrowsePathKey`）で、Unicode 正規化等価な別フォルダを潰さない。アイテム ID が
+  安定している限り進捗/オフライン/可視性/ポーリング更新は可視セルの in-place
+  再設定だけで済み、スクロール位置やデコード済みカバーを破棄しない。再設定時は
+  バッジ配置のため必ず再レイアウトし、セル全体のタイルボタン上からドラッグしても
+  スクロールへ移行できる（`touchesShouldCancel`）。`UICollectionViewDataSourcePrefetching`
+  で画面外カバーを先読みし、レベルごとのスクロール位置を `BrowseScrollMemory` に
+  ID 基準で保存して戻り時復元する。`LibraryStore` はオンライン/オフライン両方で
+  パスインデックスと `leafPaths` をメモ化し、オフラインのレコード変更
+  （`recordsRevision`）で無効化する。引っ張って更新は進行中のポーリング完了後に
+  強制再取得する。アイテム幅はピクセルグリッドへ切り下げて列落ちを防ぐ。
 - **リーダー (`Reader/ReaderPagerView.swift`)**: SwiftUI の `Animatable` pager を
-  廃止し、UIKit の `ReaderPagerUIView` + `CADisplayLink`（最大 120Hz）で連続値
-  `pos` を駆動。`pos` の毎フレーム更新で SwiftUI body を再評価しない。ページは
+  廃止し、UIKit の `ReaderPagerUIView` + `CADisplayLink`（最大 120Hz、
+  `CADisableMinimumFrameDurationOnPhone` を Info.plist に設定）で連続値 `pos` を
+  駆動。`pos` の毎フレーム更新で SwiftUI body を再評価しない。ページは
   `UIScrollView` + `UIImageView` の `ZoomablePageView`（`UIHostingController`
-  なし）で、自作ピンチレコグナイザでアンカー保持ズームを実装。高速フリップ中は
+  なし）で、自作ピンチレコグナイザでタッチ点アンカー保持ズームを実装（
+  `PageTurnMath.zoomContentOffset`）。ページをめくったら離れたスプレッドのズームを
+  等倍へ戻し、めくりアニメーション中にドラッグを始めたら現在位置から引き継ぐ。
+  長距離ジャンプ（スライダー/一覧/End）は目標の 2 スプレッド手前まで瞬間移動して
+  から最後だけアニメーションし、途中スプレッドの画像を総取得しない。高速フリップ中は
   `/view/?w=1600` の fast rendition、静止後はフル解像度へ昇格し、既にフル解像度
   を表示済みなら降格再取得しない。現在±1 スプレッドをフル、先読みは fast を
   直列 prefetch。ランドスケープ 1 ページの左右余白プレビューとタップジャンプ、
   RTL、章跨ぎ、見開き、スライダー、キーボード、外部ディスプレイ投影は維持。
-- **テスト**: `RemoteImageLoaderTests` でダウンサンプル上限・rendition キー分離・
-  in-flight 合流・prefetch ヒットを検証。既存の `BookqTests` / `BookqUITests` は
-  そのまま通過する。
+- **テスト**: `RemoteImageLoaderTests`（ダウンサンプル上限・rendition キー分離・
+  in-flight 合流・prefetch ヒット・EXIF 回転・ディスクキャッシュ永続化/スコープ分離/
+  破損フォールバック/LRU）、`BrowseExperienceTests`（同一 ID 再設定のバッジ配置・
+  タイルボタンのスクロールキャンセル・列幅のピクセル丸め・self-tile 表紙・
+  正規化等価 ID）、`LibraryStoreTests`（バイト完全一致の索引・オフライン leaf メモ
+  無効化）、`ReaderModelTests`（ズームアンカー計算）を追加。`BookqCore` 98 件、
+  `BookqTests` 193 件が成功。
 
 ## リーダー仕様（web parity）
 
