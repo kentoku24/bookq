@@ -617,6 +617,24 @@ latencyや負荷中backlogの隠蔽が起きる。scheduled timeとの差を含�
   （request cancellation/coalescingと measurement probeで denominatorが一意に定まらないため、
    疑似 hit-rate を計算せず raw countと scenariosで比較する）
 - `phys_footprint` after soak
+- **position-per-frame stall ratio**（errata 2026-12-18追加）: 各 display callback で
+  reader strip pos（Unity/SwiftUI双方）を採取し、input window中に位置が進まなかった
+  frame の割合を集計する。display callback intervalは runloop pacingであって motionでは
+  なく、SwiftUI chaseが Task.sleep駆動・Unity chaseが Update駆動という駆動方式差を
+  「位置が実際に進んだか」という renderer非依存の指標で制御するため。browse scrollは
+  SwiftUI側に安価な連続位置の取得手段がなく reader scenarioのみが対象（制限として明記）。
+- **thermal state / low power mode**（errata 2026-12-18追加）: 実機ではthermal pressureが
+  display rateと schedulerを歪めるが frame dataからは見えない。run開始/終了時の
+  `NSProcessInfo.thermalState` と low power modeを両clientで記録し、serious以上または
+  low power modeのrunは summarizerが invalidにする。
+- **input drop counting**（errata 2026-12-18追加）: input→visible pairingで target pageが
+  結局 visibleにならなかった input は survivor biasそのものであり、個数・割合を
+  artifact metricとして必ず出す。過半数がdropした runは invalid。arm間でdrop率に
+  非対称がある場合、latency medianの差は過小評価バイアスを含むものとして解釈する。
+- **build configuration fail-closed**（errata 2026-12-18追加）: 最適化レベルは frame costを
+  支配するため、runnerは `-buildConfiguration Release` を launch argとして注入し、
+  SwiftUIは `#if DEBUG` compile-time factを、Unityは development-build flagを artifactに
+  記録する。Releaseでない artifactは strict validationで invalid。
 
 simulator は開発用の sanity check、採用判断は physical iPhone が接続できた場合の
 結果を優先する。現時点では `Ken's 17` が Xcode 上 offline なので、実機結果が得られな
@@ -632,8 +650,18 @@ PoC だけで全面移行を決めない。次を事前に固定する。
 2. **attribution gate**: `unity-optimized` が `swiftui-optimized` よりも、p99 frame
    intervalまたは page-visible medianで少なくとも 30% 改善する。改善しない場合は、
    全面移行ではなくネイティブ最適化を優先する。
+   （**pre-measurement errata 2026-12-18**: latency項は hit/miss を分離し、miss latency
+   のみを使う。hot cache state では page-visible の大半が memory hit であり、これは
+   画像 load ではなく入力処理の起動量子化（Unity Update境界 / SwiftUI Task優先度）を
+   測るため、renderer performance gateの証拠として使えない。hit latency は report されるが
+   gate には入らない。）
 3. **ablation sanity**: `unity-optimized` が `unity-parity` より改善しなければ、
-   効果は renderer ではなく pipeline policy にあると解釈する。
+   Unity 内で pipeline policy は効いていない。それでも `unity-optimized` が control を
+   上回るなら、その差は pipeline policy ではなく renderer/runtime に起因すると解釈する。
+   （**pre-measurement errata**: 初版は逆の「renderer ではなく pipeline policy にある」と
+   書かれていたが論理が逆転していた。外部レビュー指摘により、実機 matrix 実測前の
+   2026-12-18 に文言のみ修正した。threshold や数値の変更ではなく、帰属ルールの
+   誤記訂正である。実装上の正本は `poc/perf-harness/summarize.py` の `evaluate_gates`。）
 4. **UX correctness gate**: warm/hot経路で visible cellの再 fetch / re-decode による
    placeholder flickerがなく、conformance vector testsが greenで、decode failureを
    隠して得た勝ちではないこと。
@@ -643,6 +671,45 @@ PoC だけで全面移行を決めない。次を事前に固定する。
 5 runsは exploratory noiseを測る最低限であり、p99の統計的保証ではない。ばらつきが
 大きい場合は「再現しない」と記録し、runsを増やしても良いが、thresholdは結果を見て
 変えない。
+
+## Controlled deviations（比較の制御変数として意図的に残している差異）
+
+外部レビューで指摘された差異のうち、バグではなく測定設計上の意図的な選択であるものを
+ここに固定する。いずれも「productionそのまま」ではなく「何を測るか」を優先した選択であり、
+結果の解釈時に考慮する。
+
+1. **texture/memory budget は両arm 384 MiB**（production SwiftUI の NSCache は 512 MiB）。
+   cache capacityは hit/miss 比率を支配する競合変数なので、renderer比較では同一に揃える。
+   production-matching の追加計測は exploratory として扱う。
+2. **perf計測時の stock arm は bare `RemoteImageView`** であり、productionの
+   `ZoomableScrollView` の zoom/retry chromeを載せない。Unity PoCは bare page quad で
+   zoom/retry chromeを実装しないため、page描画経路を揃えるには chrome を外す必要がある。
+   これは「production UX の再現」ではなく「page画像 pipelineのrendering cost」の比較で
+   あるという設計の帰結。zoom等のchrome costは別途 production-matching の課題とする。
+3. **Unity compressed-disk hit は file URL経由の `DownloadHandlerTexture`**。
+   `Texture2D.LoadImage` は caller threadを同期blockするため、hit経路だけ意図的に
+   network経路と同じ worker decodeに寄せている（既知のリスク節の残留 confound参照）。
+4. **fixtureは synthetic であり実ライブラリの統計的代表ではない**。ページ寸法・
+   ファイルサイズ・EXIF分布・形式mixは実ライブラリと異なる。fixture v2で実測値に
+   基づく分布へ更新することを pre-matrix の残課題とする（下記）。
+5. **計測 transport は cleartext HTTP/1.1 over raw TCP loopback/forward**。
+   実利用は Tailscale HTTPS + HTTP/2 であり、h2 multiplexing・TLS offload・
+   server側 HTTP/2優先度は計測されない。両client同一transportで renderer差は
+   相殺されるが、絶対値の外挿はできない。fixture serverの h2対応は pre-matrix
+   の任意課題とする。
+
+## Pre-matrix remaining work（実機 matrix 前に完了させる課題）
+
+2026-12-18 の外部レビュー（discussion #736 内の3件）を受けて確定した残課題。
+いずれも実機 matrix の artifactを authoritative とみなすための前提条件。
+
+- [ ] fixture v2: 実ライブラリのページ寸法・バイトサイズ分布・EXIF orientation分布の
+  統計を取り、synthetic fixtureを代表性のある分布へ更新する（fixture更新は測定前に
+  凍結し、結果を見た後で変更しない）。
+- [ ] optimized arm decode path: `OptimizedImageStore` は ImageIO thumbnail decode
+  （single-pass、EXIF baked、off-main）へ移行済み — 2026-12-18対応済み。
+- [ ] transport: 可能なら fixture serverに HTTP/2 (または h2c) を入れ、transport差を
+  探索的に評価する。authoritative gateは現行 transportのまま固定し、外挿不可を明記する。
 
 ## 既知のリスク
 
@@ -657,10 +724,14 @@ PoC だけで全面移行を決めない。次を事前に固定する。
   `DownloadHandlerTexture` に寄せたが、iOS実機で同じ worker-thread decode semanticsに
   なるかは未検証。native ImageIO decode + `CreateExternalTexture` の実験 armが必要に
   なる可能性は残る。
-- SwiftUI optimized armは UIImage lazy decodeを変えられないため、Unity optimizedと
-  完全に同じ pipelineではない。Unity optimizedは `DownloadHandlerTexture.nativeData`
+- Unity optimizedは `DownloadHandlerTexture.nativeData`
   を display path 上で managed byte arrayへコピーしてから write-behindへ渡す必要があり、
   Swift側の既存 `Data` にはない小さな追加コストになる。この residual confoundは報告する。
+  （errata 2026-12-18: 初版の「SwiftUI optimized armは UIImage lazy decodeを変えられない」は
+  不正確だった — `OptimizedImageStore` は ImageIO thumbnail decodeへ移行済み。decode方式の
+  差異は残る: Unityは `DownloadHandlerTexture` の full-size worker decodeであり、ImageIO相当の
+  client-side downsample経路を持たない。rendition bytesが display目的に right-sized済みの
+  workloadではこの差は小さいが、gate解釈時に考慮する。）
 - `phys_footprint` は process-wideで、SwiftUI controlは production object graphを持つ一方、
   Unity PoCは auth/offline/search/dual-reader等を持たない。memory feasibility gateは
   image workloadの総量を見る信号にはなるが、full production parity後の絶対メモリを
