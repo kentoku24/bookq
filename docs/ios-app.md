@@ -260,7 +260,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   デコード前にヘッダから画素寸法を読み、`AspectRatioStore`
   （`Application Support/bookq-aspect-ratios.json`、キーは `url.path` なので
   `/view` と `/image` を同一視）に記録する。
-- メモリは `NSCache`（上限 min(物理メモリ/8, 384MB)、メモリ警告で破棄）。ディスクは
+- メモリは `ImageMemoryCache`（上限 min(物理メモリ/8, 384MB)、メモリ警告で破棄）。
+  表紙（`/thumb/`・`thumb-sprite`。ページ一覧のサムネイルも含む）に 1/4、ページ
+  （`/view/`・`/image/`）に残りを割り当て、別々の `NSCache` に入れるので、大きな
+  ページが表紙を追い出さない（`BookqCore.ImageCacheClass` / `ImageMemoryBudget`）。ディスクは
   `Caches/BookqImages/<sha256(scope) 先頭16>/<sha256(url)>`、1.5GB 超で 80% まで
   古い順に削る。scope は `host|email` — アカウント・サーバーごとに分かれる。
 - `configure`/`reset` で epoch を進め、それ以前に始まったジョブの結果はキャッシュに

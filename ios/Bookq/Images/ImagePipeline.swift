@@ -122,6 +122,8 @@ actor ImagePipeline {
     /// min(physical memory / 8, 384 MB): a screen-sized page is ~10–20 MB
     /// RGBA, so this holds the prefetch window plus the visible spread on
     /// every supported device without inviting jetsam on 4 GB phones.
+    /// `ImageMemoryCache` gives a quarter of it to thumbnails (covers) and
+    /// the rest to pages, so pages can never evict the library's covers.
     static var defaultMemoryLimitBytes: Int {
         min(Int(clamping: ProcessInfo.processInfo.physicalMemory / 8), 384 * 1024 * 1024)
     }
@@ -822,101 +824,5 @@ actor ImagePipeline {
         }
         if let url = error as? URLError, url.code == .cancelled { return .cancelled }
         return .unavailable(status: nil)
-    }
-}
-
-// MARK: - Memory cache
-
-/// Decoded bitmaps keyed by URL + target, plus a small per-URL index of
-/// which targets are cached so a request can be served by a larger
-/// decode of the same page. NSCache is thread-safe; the index has its own
-/// lock — hence `@unchecked Sendable`.
-final class ImageMemoryCache: @unchecked Sendable {
-    private final class Entry {
-        let image: DecodedImage
-        init(_ image: DecodedImage) { self.image = image }
-    }
-
-    /// Bounds the index; past this many URLs it is simply reset (lookups
-    /// then fall back to exact keys until it refills).
-    private static let maxIndexedURLs = 4096
-    private static let maxVariantsPerURL = 6
-
-    private let cache = NSCache<NSString, Entry>()
-    private let variants = OSAllocatedUnfairLock<[String: [ImageRequest.Target]]>(initialState: [:])
-
-    init(costLimit: Int) {
-        cache.totalCostLimit = max(costLimit, 1)
-    }
-
-    private static func key(_ urlKey: String, _ target: ImageRequest.Target) -> NSString {
-        // A space never appears in an absoluteString, so the join is unambiguous.
-        switch target {
-        case .fit(let width, let height): return "\(urlKey) fit:\(width)x\(height)" as NSString
-        case .original: return "\(urlKey) original" as NSString
-        }
-    }
-
-    func insert(_ image: DecodedImage, for request: ImageRequest) {
-        let urlKey = request.url.absoluteString
-        let px = image.pixelSize
-        let cost = max(Int(px.width * px.height * 4), 1)
-        cache.setObject(Entry(image), forKey: Self.key(urlKey, request.target), cost: cost)
-        let target = request.target
-        variants.withLock { index in
-            if index[urlKey] == nil, index.count >= Self.maxIndexedURLs {
-                index.removeAll(keepingCapacity: true)
-            }
-            var list = index[urlKey] ?? []
-            list.removeAll { $0 == target }
-            list.append(target)
-            if list.count > Self.maxVariantsPerURL {
-                list.removeFirst(list.count - Self.maxVariantsPerURL)
-            }
-            index[urlKey] = list
-        }
-    }
-
-    /// Exact hit, else the smallest cached decode of the same URL that
-    /// still covers the request.
-    func covering(_ request: ImageRequest) -> DecodedImage? {
-        let urlKey = request.url.absoluteString
-        if let exact = cache.object(forKey: Self.key(urlKey, request.target)) {
-            return exact.image
-        }
-        var best: DecodedImage?
-        for target in targets(for: urlKey) where target != request.target {
-            guard let entry = cache.object(forKey: Self.key(urlKey, target)),
-                  entry.image.covers(request.target) else { continue }
-            if let current = best, Self.area(current) <= Self.area(entry.image) { continue }
-            best = entry.image
-        }
-        return best
-    }
-
-    /// The most detailed cached decode of `url`, at any target.
-    func largest(for url: URL) -> DecodedImage? {
-        let urlKey = url.absoluteString
-        var best: DecodedImage?
-        for target in targets(for: urlKey) {
-            guard let entry = cache.object(forKey: Self.key(urlKey, target)) else { continue }
-            if let current = best, Self.area(current) >= Self.area(entry.image) { continue }
-            best = entry.image
-        }
-        return best
-    }
-
-    func removeAll() {
-        cache.removeAllObjects()
-        variants.withLock { $0.removeAll() }
-    }
-
-    private func targets(for urlKey: String) -> [ImageRequest.Target] {
-        variants.withLock { $0[urlKey] ?? [] }
-    }
-
-    private static func area(_ image: DecodedImage) -> CGFloat {
-        let px = image.pixelSize
-        return px.width * px.height
     }
 }
