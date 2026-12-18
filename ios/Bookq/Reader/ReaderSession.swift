@@ -574,6 +574,9 @@ final class ReaderSession {
     /// a turn. At the ends it gives feedback instead of moving.
     func turn(_ intent: TapIntent) {
         guard let work, loadState == .ready, !work.spreads.isEmpty else { return }
+        // Opt-in measurement times the turn from here, the input.
+        let perfStart = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
+        let target: Int
         switch intent {
         case .next:
             guard !work.isLastSpread(currentSpread) else {
@@ -583,19 +586,22 @@ final class ReaderSession {
                 edgeHaptic()
                 return
             }
-            move(toSpread: currentSpread + 1, animated: prefs.pageTurnAnimation,
-                 hidesChrome: true)
+            target = currentSpread + 1
         case .previous:
             guard currentSpread > 0 else {
                 edgeHaptic()
                 return
             }
-            move(toSpread: currentSpread - 1, animated: prefs.pageTurnAnimation,
-                 hidesChrome: true)
+            target = currentSpread - 1
         case .toggleChrome:
             toggleChrome()
+            return
         case .none:
-            break
+            return
+        }
+        move(toSpread: target, animated: prefs.pageTurnAnimation, hidesChrome: true)
+        if let perfStart {
+            PerfMonitor.shared?.turnBegan(toSpread: target, at: perfStart, input: .command)
         }
     }
 
@@ -872,6 +878,7 @@ final class ReaderSession {
     /// release the prefetch window. Idempotent.
     func close() {
         guard !closed else { return }
+        PerfMonitor.shared?.readerClosed()
         flush()
         closed = true
         loadGeneration += 1

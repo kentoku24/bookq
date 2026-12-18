@@ -245,5 +245,7 @@ struct RemoteImageView: View {
         failedURL = nil
         if fadeIn && !reduceMotion { fadeTick &+= 1 }
         onImageLoaded?(image.image)
+        // Opt-in measurement: a browse cell waiting for this cover is done.
+        PerfMonitor.shared?.coverShown(url)
     }
 }

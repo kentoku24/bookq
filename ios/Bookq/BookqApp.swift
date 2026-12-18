@@ -4,6 +4,11 @@ import SwiftUI
 struct BookqApp: App {
     @StateObject private var model = AppModel()
 
+    init() {
+        // Opt-in measurement (`-perfMonitor`); nil — and nothing runs — otherwise.
+        PerfMonitor.shared?.start()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()

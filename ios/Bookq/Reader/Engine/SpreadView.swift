@@ -101,6 +101,20 @@ final class SpreadView: UIView {
         for view in pageViews { view.setResolutionFactor(factor) }
     }
 
+    /// Every page has a bitmap up (the perf monitor's "shown").
+    var showsAllPages: Bool {
+        !pageViews.isEmpty && pageViews.allSatisfy { $0.displayedImage != nil }
+    }
+
+    /// Some page lies at least partly inside `rect` of `view` — on screen
+    /// when `rect` is the viewport (the perf monitor's "visible").
+    func hasPage(inside rect: CGRect, of view: UIView) -> Bool {
+        pageViews.contains { page in
+            let overlap = page.convert(page.bounds, to: view).intersection(rect)
+            return !overlap.isNull && overlap.width >= 1 && overlap.height >= 1
+        }
+    }
+
     /// Re-request every failed page (VoiceOver's 再読み込み action).
     func retryFailedPages() -> Bool {
         var any = false
