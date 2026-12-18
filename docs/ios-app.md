@@ -139,10 +139,21 @@ native フローは TEST_MODE でも Google OAuth を通る（`?client=native` �
 
 テスト用のトークン注入（`-testToken` / `BOOKQ_TEST_TOKEN`、`-testRefreshToken`）、
 `-uitestReset`（`BOOKQ_UI_TEST_RESET`）、`AuthManager.testSeed` は `#if DEBUG` の
-中にだけあり、Release ビルドには入らない。Release のシミュレータ向けビルドの
-実行ファイルに、`testSeed` / `injectedTestToken` / `uitestResetRequested` /
-`wipeUITest*` のシンボルと、環境変数名・ログの文字列が無いことを `nm` と
-`grep -a` で確かめた（Debug ビルドには有る）。Release でも効くのは
+中にだけあり、Release ビルドには入らない。単体テストも UI テストも Debug で動くので、
+これらを `#if DEBUG` の外へ出してもテストは落ちない。そこで CI（`ios.yml` の
+「Check Release build has no test hooks」）が、Release のシミュレータ向けビルドの
+`Bookq.app` の Mach-O に、`testSeed` / `injectedTestToken` /
+`injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` のシンボル
+（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
+`BOOKQ_UI_TEST_RESET` / `-testRefreshToken` とログの文字列が無いことを
+`scripts/ios-release-hooks-check.sh` で確かめる。同じ検査を、テストが作った Debug の
+`Bookq.app` には全部有ることとして流し（`--expect-present`）、関数や文字列の名前が
+変わって検査が空振りしていないことも確かめる（どちらの向きでも、常に有るはずの
+`AppModel` のシンボルと `BOOKQ_SERVER_URL` が見つからなければ失敗にする）。
+`#if DEBUG` を外した Release では検査が落ちることも確かめた。15 バイト以下の文字列
+（`-testToken`・`-uitestReset`）は -O で命令の即値になり、Release では有っても
+見つからない（Release でも使う `-serverURL` も見つからない）ので、それを読む関数の
+シンボルで見る。Release でも効くのは
 `-serverURL` / `BOOKQ_SERVER_URL` だけで、下の origin の束縛により、注入した
 接続先へ別のサーバーのトークンは送られない。
 
@@ -569,6 +580,8 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   `BOOKQ_PERF_MONITOR` の文字列は有り、`injectedTestToken` / `testSeed` /
   `uitestResetRequested` / `wipeUITest*` のシンボルと `BOOKQ_TEST_TOKEN` /
   `BOOKQ_UI_TEST_RESET` の文字列は無いことを `nm` と `grep -a` で確かめた。
+  後者は CI が `scripts/ios-release-hooks-check.sh` で毎回確かめる（上の
+  「テスト用のトークン注入」の段落）。
 
 ### 測る区間
 
@@ -931,6 +944,11 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   （スクリプトのコメント参照。判定は変えていない）。
   実行時間はジョブサマリに記録される（macOS 分は ubuntu の約10倍のため、
   required 化の判断材料とする）。
+  テストのあと、同じ DerivedData に Release のシミュレータ向けビルドを作り、
+  `scripts/ios-release-hooks-check.sh` でテスト用の入口（`-testToken`・
+  `-uitestReset`・`testSeed`）が Release に無く、Debug に有ることを確かめる
+  （「認証」の節）。ローカルでも同じ `xcodebuild build -configuration Release
+  -sdk iphonesimulator … CODE_SIGNING_ALLOWED=NO` とスクリプトで再現できる。
   **SDK ゲート**: アプリは iOS 27 SDK のシンボル
   （`ExternalNonInteractiveAccessory` / `sceneAccessory`、
   `ios/Bookq/External/`）を使うため、runner の iPhoneOS SDK が 27 未満
