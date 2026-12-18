@@ -858,7 +858,8 @@ struct ReaderView: View {
     // MARK: - Navigation
 
     private func beginPageTurn(direction: Int, targetSpread: Int,
-                               firstPage: Int? = nil) {
+                               firstPage: Int? = nil,
+                               preloadedImageURL: URL? = nil) {
         cancelActivePageTurn(reason: "superseded")
         let directionLabel = direction > 0 ? "forward" : "backward"
         activePageTurnToken = PerfMonitor.shared.begin(
@@ -884,6 +885,23 @@ struct ReaderView: View {
                 key: imageKey)
             activePageTurnImageKey = imageKey
             activePageTurnImagePage = firstPage
+            // A preloaded neighbour already has its image in memory, so its
+            // ZoomableImageView will not emit another onImageLoaded callback.
+            // Close the span immediately instead of leaving it open until the
+            // next turn cancels it (which would bias the metric to slow paths).
+            if let preloadedImageURL,
+               RemoteImageLoader.shared.image(
+                   for: preloadedImageURL, purpose: .pageFull) != nil,
+               PerfMonitor.shared.endDeferred(
+                   key: imageKey,
+                   meta: [
+                       "outcome": "firstImage",
+                       "page": String(firstPage),
+                       "preloaded": "1",
+                   ]) {
+                activePageTurnImageKey = nil
+                activePageTurnImagePage = nil
+            }
         }
     }
 
@@ -943,9 +961,13 @@ struct ReaderView: View {
         }
         if target != posTarget {
             if let direction = measuredTurnDirection {
+                let firstPage = work.spreads[safe: target]?.first
                 beginPageTurn(
                     direction: direction, targetSpread: target,
-                    firstPage: work.spreads[safe: target]?.first)
+                    firstPage: firstPage,
+                    preloadedImageURL: firstPage.map {
+                        imageURL(work: work, idx: $0, fast: false)
+                    } ?? nil)
             }
             if animated {
                 animatePos(to: target)

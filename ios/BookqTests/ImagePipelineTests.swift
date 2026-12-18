@@ -525,6 +525,31 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(secondCall.validator, "E1")
     }
 
+    /// A disk hit paints from stale bytes while revalidation runs in the
+    /// background. If the 304 completes before the decode stores the memory
+    /// entry, the new validation time must still win over the old payload's
+    /// fetchedAt (otherwise the next display triggers another conditional GET).
+    func testDiskHitRevalidationLeavesFreshValidationTimeInMemory() async throws {
+        let png = self.png
+        let stub = FetchStub { _, validator in
+            validator == nil ? .data(png, etag: "E1") : .notModified
+        }
+        let root = tempRoot()
+        let first = makePipeline(root: root, stub: stub, revalidateAfter: 1.0)
+        let req = request("a/1.png")
+        let initial = await first.load(req)
+        XCTAssertNotNil(initial)
+
+        let restarted = makePipeline(root: root, stub: stub, revalidateAfter: 1.0)
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+        let diskImage = await restarted.load(req)
+        XCTAssertNotNil(diskImage)
+        let revalidated = await waitUntil { await stub.count >= 2 }
+        XCTAssertTrue(revalidated)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(restarted.cachedImageNeedsRevalidation(for: req))
+    }
+
     func testChangedRevalidationInvalidatesMemoryForURL() async throws {
         let png = self.png
         let stub = FetchStub { _, validator in

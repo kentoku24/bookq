@@ -133,6 +133,11 @@ final class ImagePipeline: @unchecked Sendable {
     /// revalidating the same URL again so expired entries paint from cache
     /// instead of firing a validation request on every scroll/page display.
     private var revalidationBackoffUntil: [String: Date] = [:]
+    /// Latest successful validation time per URL. A disk hit schedules
+    /// revalidation asynchronously; if a 304 completes before the decode of the
+    /// old disk payload is stored, the memory entry must inherit this newer
+    /// timestamp rather than the payload's old fetchedAt.
+    private var validatedAt: [String: Date] = [:]
 
     init(diskRoot: URL?,
          memory: ImageMemoryCache = ImageMemoryCache(),
@@ -228,6 +233,7 @@ final class ImagePipeline: @unchecked Sendable {
         epoch += 1
         dataRevisions.removeAll()
         revalidationBackoffUntil.removeAll()
+        validatedAt.removeAll()
         memory.clear()
         var cancels: [() -> Void] = []
         for entry in imageTasks.values {
@@ -513,15 +519,23 @@ final class ImagePipeline: @unchecked Sendable {
         guard currentEpoch() == ticket,
               !Task.isCancelled else { return nil }
         _ = locked {
-            guard (dataRevisions[request.url.absoluteString] ?? 0) == payload.revision
+            let urlKey = request.url.absoluteString
+            guard (dataRevisions[urlKey] ?? 0) == payload.revision
             else { return false }
+            let validated = validatedAt[urlKey]
+            let fetchedAt: Date?
+            if let validated, validated > (payload.fetchedAt ?? .distantPast) {
+                fetchedAt = validated
+            } else {
+                fetchedAt = payload.fetchedAt
+            }
             memory.set(
                 prepared,
                 forKey: request.cacheKey,
                 url: request.url,
                 purpose: request.purpose,
                 etag: payload.etag,
-                fetchedAt: payload.fetchedAt)
+                fetchedAt: fetchedAt)
             return true
         }
         return prepared
@@ -795,15 +809,22 @@ final class ImagePipeline: @unchecked Sendable {
                 case .notModified:
                     await disk?.markValidated(
                         forKey: key, expectedGeneration: diskGeneration)
-                    memory.markValidated(forURL: url, at: Date())
-                    locked { revalidationBackoffUntil.removeValue(forKey: url.absoluteString) }
+                    let validated = Date()
+                    memory.markValidated(forURL: url, at: validated)
+                    locked {
+                        validatedAt[url.absoluteString] = validated
+                        revalidationBackoffUntil.removeValue(forKey: url.absoluteString)
+                    }
                     return .notModified
                 case .data(let data, let newETag):
                     try? await disk?.store(
                         data, etag: newETag, forKey: key,
                         expectedGeneration: diskGeneration)
                     let revision = bumpRevisionAndRemoveMemory(for: url)
-                    locked { revalidationBackoffUntil.removeValue(forKey: url.absoluteString) }
+                    locked {
+                        validatedAt[url.absoluteString] = Date()
+                        revalidationBackoffUntil.removeValue(forKey: url.absoluteString)
+                    }
                     return .changed(data, etag: newETag, revision: revision)
                 }
             } catch {
