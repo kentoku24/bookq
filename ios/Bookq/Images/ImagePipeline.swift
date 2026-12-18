@@ -515,6 +515,9 @@ actor ImagePipeline {
     /// Revalidations queued or running — for tests.
     var pendingRevalidationCount: Int { revalidations.count }
 
+    /// The revalidation pause as it stands — for tests.
+    var revalidationBackoffForTesting: RevalidationBackoff { revalidationBackoff }
+
     /// Waits until every disk write and revalidation started so far (and
     /// any they start in turn) has finished — for tests, which can then
     /// assert what reached the disk without polling or sleeping. A test
@@ -956,6 +959,11 @@ actor ImagePipeline {
     }
 
     /// The `If-None-Match` request, on a revalidation slot at low priority.
+    /// The pause is checked again once the slot is ours: stale covers read
+    /// together queue up to `maxPendingRevalidations` behind two slots, and
+    /// one already out may have found the server unreachable while the
+    /// rest waited. Such a revalidation is dropped without a request; its
+    /// bytes keep their stamp, so the next disk read asks again.
     private func conditionalFetch(id: UInt64, url: URL, etag: String,
                                   configuration: Configuration) async -> RevalidationOutcome {
         do {
@@ -964,6 +972,7 @@ actor ImagePipeline {
             return .abandoned
         }
         defer { releaseSlot(.revalidation) }
+        guard revalidationBackoff.allows(at: Date()) else { return .abandoned }
         do {
             switch try await configuration.fetch(url, etag) {
             case .notModified: return .keep
@@ -1008,7 +1017,7 @@ actor ImagePipeline {
         case .abandoned:
             return
         case .unreachable:
-            revalidationBackoff.recordFailure(at: Date())
+            recordUnreachable()
         case .keep:
             revalidationBackoff.recordSuccess()
             await Task.detached(priority: .utility) {
@@ -1033,7 +1042,7 @@ actor ImagePipeline {
             }.value
             switch verdict {
             case .notAnImage:
-                revalidationBackoff.recordFailure(at: Date())
+                recordUnreachable()
             case .stale:
                 break
             case .changed:
@@ -1050,6 +1059,15 @@ actor ImagePipeline {
     }
 
     private enum ReplaceVerdict: Sendable { case notAnImage, stale, changed, unchanged }
+
+    /// A revalidation did not reach the server: pause them all. One that
+    /// fails while the pause already holds was sent before it began (two
+    /// run at once) — the same outage, so it does not lengthen the pause.
+    private func recordUnreachable() {
+        let now = Date()
+        guard revalidationBackoff.allows(at: now) else { return }
+        revalidationBackoff.recordFailure(at: now)
+    }
 
     private func finishRevalidation(id: UInt64, url: URL) {
         if revalidations[url]?.id == id { revalidations[url] = nil }

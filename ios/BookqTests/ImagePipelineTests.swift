@@ -1001,6 +1001,47 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(conditional.value, 2, "revalidation stayed paused after the server answered")
     }
 
+    /// Stale covers read from disk all at once (a launch, a grid filling
+    /// up) queue more revalidations than there are slots. When one that
+    /// was already out finds the server unreachable, the ones still
+    /// waiting for a slot are not sent, and the failures of the ones that
+    /// were out together count once — they are the same outage.
+    func testQueuedRevalidationsAreNotSentOnceTheServerIsUnreachable() async throws {
+        let png = Self.makePNG(width: 4, height: 6)
+        let slots = ImagePipeline.revalidationConcurrency
+        let urls = try (0..<(slots + 2)).map { try Self.pageURL("queued/\($0).png") }
+        for (i, url) in urls.enumerated() {
+            seedDisk(png, etag: "\"e\(i)\"", age: 2 * Self.day, url: url)
+        }
+        let conditional = Counter()
+        let latch = Latch()
+        defer { latch.open() }
+        // An hour-long pause, so a slow host cannot outlast it mid-test.
+        let pipeline = makePipeline(
+            revalidationBackoff: RevalidationBackoff(base: 3600, cap: 4 * 3600))
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            guard etag != nil else { return .data(png, etag: "\"new\"") }
+            conditional.increment()
+            await latch.wait()
+            throw URLError(.notConnectedToInternet)
+        }))
+        for url in urls {
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+        }
+        let queued = await pipeline.pendingRevalidationCount
+        XCTAssertEqual(queued, urls.count, "every stale cover should have queued a revalidation")
+        let out = await waitUntil { conditional.value == slots }
+        XCTAssertTrue(out, "the first revalidations never went out")
+
+        latch.open()
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(conditional.value, slots,
+                       "a revalidation that waited for its slot was sent after the server was unreachable")
+        let backoff = await pipeline.revalidationBackoffForTesting
+        XCTAssertEqual(backoff.failures, 1, "failures that were out together lengthened the pause twice")
+        XCTAssertFalse(backoff.allows(at: Date()))
+    }
+
     /// A 404 to the conditional request is the server's answer about that
     /// image, not an outage: the cached bytes stay, the image is not asked
     /// about again for an interval, and other images keep revalidating.
