@@ -56,9 +56,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     var onClose: () -> Void
 
     private let rootView = ReaderRootView()
-    private let zoomScrollView = UIScrollView()
+    // The two scroll views are internal (not private) only so the layout
+    // tests can check their insets and offsets; nothing else touches them.
+    let zoomScrollView = UIScrollView()
     private let stripContainer = UIView()
-    private let pagerScrollView = PagerScrollView()
+    let pagerScrollView = PagerScrollView()
 
     private var strip = PagerStrip(count: 0, pitch: 0, direction: .rightToLeft)
     private var pageInset: CGFloat = 0

@@ -159,7 +159,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
   Home/End=章頭・章末、G=一覧、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
 - 縦=1 ページ、横=見開き（`landscapeSpread`）。見開きずらし（表紙単独）は
-  `spreadOffset`。モード切替・回転でも現在ページを保つ。章は兄弟 leaf を連結し、
+  `spreadOffset`。モード切替・回転でも現在ページを保つ。回転の途中に幅か高さが 0 の
+  サイズや縦横どちらでもない途中のサイズを通っても、拡大用とページング用の
+  scroll view は inset なし・等倍・現在 spread の位置で落ち着く（SwiftUI の viewport
+  通知と UIKit の bounds 変更がどちらの順で来ても。`ReaderPagerControllerTests`）。
+  章は兄弟 leaf を連結し、
   章境にスペーサーを入れて右ページ始まりに揃える（app.js と同じ式）。
 - 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
   「現在ページの fit 幅 + 10pt」にし、ページング用 scroll view を中央に置いて
