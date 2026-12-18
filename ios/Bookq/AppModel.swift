@@ -213,7 +213,8 @@ final class AppModel: ObservableObject {
     /// test launch anyway.
     static func wipeUITestState(in defaults: UserDefaults = .standard) {
         for key in defaults.dictionaryRepresentation().keys {
-            if key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq.pairSync")
+            if key.hasPrefix(ReadingProgressStore.storagePrefix)
+                || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
                 || key == "originalImages" || key == "browseLayout" {
                 defaults.removeObject(forKey: key)

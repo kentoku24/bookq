@@ -25,7 +25,8 @@ struct ContinueShelf: View {
     struct Item: Identifiable {
         let path: String
         let entry: ReadingProgressStore.Entry
-        var id: String { path }
+        /// By bytes: NFC and NFD spellings are two cards.
+        var id: String { ServerPath.key(path) }
     }
 
     var body: some View {
@@ -77,7 +78,7 @@ struct ContinueShelf: View {
                        workKey: (String) -> String,
                        limit: Int = maxCards)
         -> [(path: String, entry: ReadingProgressStore.Entry)] {
-        var seenWorks: Set<String> = []
+        var seenWorks: ServerPathSet = []
         var out: [(path: String, entry: ReadingProgressStore.Entry)] = []
         for (path, entry) in entries {
             guard entry.total > 0, include(path) else { continue }

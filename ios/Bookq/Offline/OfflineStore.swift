@@ -1,10 +1,20 @@
+import BookqCore
 import Combine
 import Foundation
 import UIKit
 
 /// Per-work offline download store — `offline-core.js` + `storeAdapter.js`
 /// equivalent. One record per leaf folder; page files live under
-/// `Documents/BookqOffline/<enc(folder)>/<name>`.
+/// `Documents/BookqOffline/<scope>/<enc(folder)>/<name>`.
+///
+/// Records, and every per-path state below, are keyed by the leaf path's
+/// bytes (`ServerPathMap` / `ServerPathSet`): NFC and NFD spellings of a
+/// folder are two works on the server and stay two records here. The leaf
+/// directory name percent-encodes those bytes, so the two never share a
+/// directory either. Records persist as `works-v2.json` (keys are
+/// `ServerPath.key`); a scope without one is read once from the v1
+/// `works.json` (raw-path keys, folded when decoded — a record v1 had
+/// already folded stays one) and v1 is left as it was for older builds.
 @MainActor
 final class OfflineStore: ObservableObject {
     struct LeafRecord: Codable, Equatable {
@@ -25,15 +35,15 @@ final class OfflineStore: ObservableObject {
         case deleting, listing
     }
 
-    @Published private(set) var records: [String: LeafRecord] = [:] {
+    @Published private(set) var records: ServerPathMap<LeafRecord> = [:] {
         didSet { refreshFileIndex() }
     }
-    @Published private(set) var downloading: Set<String> = []
-    @Published private(set) var stopping: Set<String> = []
-    @Published private(set) var listing: Set<String> = []
-    @Published private(set) var deleting: Set<String> = []
-    @Published private(set) var confirming: Set<String> = []
-    @Published private(set) var progressPct: [String: Double] = [:]
+    @Published private(set) var downloading: ServerPathSet = []
+    @Published private(set) var stopping: ServerPathSet = []
+    @Published private(set) var listing: ServerPathSet = []
+    @Published private(set) var deleting: ServerPathSet = []
+    @Published private(set) var confirming: ServerPathSet = []
+    @Published private(set) var progressPct: ServerPathMap<Double> = [:]
     /// Lightweight toast surface (DL完了/DL失敗/容量不足).
     @Published private(set) var toast: String?
 
@@ -44,8 +54,8 @@ final class OfflineStore: ObservableObject {
     /// this to `online.isOnline`. Defaults permissive for harnesses with
     /// no connectivity machine.
     var onlineProvider: () -> Bool = { true }
-    private var tasks: [String: Task<Void, Never>] = [:]
-    private var stopRequested: Set<String> = []
+    private var tasks: ServerPathMap<Task<Void, Never>> = [:]
+    private var stopRequested: ServerPathSet = []
     private var toastTask: Task<Void, Never>?
 
     private let fm = FileManager.default
@@ -101,8 +111,12 @@ final class OfflineStore: ObservableObject {
               let items = try? fm.contentsOfDirectory(atPath: root.path) else { return }
         let dst = scopedRoot
         try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
-        let legacy = root.appendingPathComponent("works.json")
-        try? fm.moveItem(at: legacy, to: recordsURL)
+        let legacy = root.appendingPathComponent(Self.v1RecordsFile)
+        // Into the scope's v1 file, as older builds do; `load` takes it to
+        // v2. A scope that already has v2 records would never read it.
+        if !fm.fileExists(atPath: recordsURL.path) {
+            try? fm.moveItem(at: legacy, to: v1RecordsURL)
+        }
         for name in items
         // Skip the active scope, other scopes ("<enc>%7C<enc>"), and the
         // anonymous scope — legacy leaf dirs never contain "%7C".
@@ -189,13 +203,13 @@ final class OfflineStore: ObservableObject {
         for prefix in ["/view/", "/image/", "/thumb/"] where encoded.hasPrefix(prefix) {
             guard let rel = String(encoded.dropFirst(prefix.count)).removingPercentEncoding
             else { return nil }
-            // Longest recorded leaf that prefixes the remote path.
+            // Longest recorded leaf that prefixes the remote path — by
+            // bytes, so an NFD leaf never claims its NFC sibling's pages.
             var best: (leaf: String, name: String)?
-            for leaf in leaves
-            where leaf.isEmpty || rel.hasPrefix(leaf + "/") {
-                let name = leaf.isEmpty
-                    ? rel : String(rel.dropFirst(leaf.count + 1))
-                if !name.isEmpty, (best?.leaf.count ?? -1) < leaf.count {
+            for leaf in leaves {
+                guard let name = leaf.isEmpty ? rel : ServerPath.relative(rel, under: leaf)
+                else { continue }
+                if !name.isEmpty, (best?.leaf.utf8.count ?? -1) < leaf.utf8.count {
                     best = (leaf, name)
                 }
             }
@@ -209,19 +223,56 @@ final class OfflineStore: ObservableObject {
 
     // MARK: - Records / persistence
 
-    private var recordsURL: URL { scopedRoot.appendingPathComponent("works.json") }
+    static let recordsFile = "works-v2.json"
+    /// Pre-v2 records (raw-path keys): read once, never written.
+    static let v1RecordsFile = "works.json"
+
+    /// The v2 file: records keyed by `ServerPath.key(folder)`.
+    private struct PersistedRecords: Codable {
+        var version: Int
+        var records: [String: LeafRecord]
+    }
+
+    private var recordsURL: URL { scopedRoot.appendingPathComponent(Self.recordsFile) }
+    private var v1RecordsURL: URL { scopedRoot.appendingPathComponent(Self.v1RecordsFile) }
 
     private func load() {
-        guard let data = try? Data(contentsOf: recordsURL),
+        if let data = try? Data(contentsOf: recordsURL) {
+            var loaded: ServerPathMap<LeafRecord> = [:]
+            if let decoded = try? JSONDecoder().decode(PersistedRecords.self, from: data),
+               decoded.version == 2 {
+                for (key, rec) in decoded.records {
+                    guard let leaf = ServerPath.path(forKey: key) else { continue }
+                    var rec = rec
+                    rec.folder = leaf
+                    loaded[leaf] = rec
+                }
+            }
+            records = loaded
+            return
+        }
+        // First load of this scope since v2: adopt works.json. Its keys are
+        // the leaf paths the old build looked directories up by, so the key
+        // (not the record's own `folder`) names the leaf.
+        guard let data = try? Data(contentsOf: v1RecordsURL),
               let decoded = try? JSONDecoder().decode([String: LeafRecord].self, from: data) else {
             records = [:]; return
         }
-        records = decoded
+        var migrated: ServerPathMap<LeafRecord> = [:]
+        for (leaf, rec) in decoded {
+            var rec = rec
+            rec.folder = leaf
+            migrated[leaf] = rec
+        }
+        records = migrated
+        persist()
     }
 
     private func persist() {
         try? fm.createDirectory(at: scopedRoot, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(records) {
+        var keyed: [String: LeafRecord] = [:]
+        for (leaf, rec) in records { keyed[ServerPath.key(leaf)] = rec }
+        if let data = try? JSONEncoder().encode(PersistedRecords(version: 2, records: keyed)) {
             try? data.write(to: recordsURL, options: .atomic)
         }
     }
@@ -255,13 +306,9 @@ final class OfflineStore: ObservableObject {
     /// Leaf-most leaves — drop leaves that are ancestors of other leaves
     /// (`_leafMost`: every path prefix ending at a "/" is an ancestor).
     private func leafMost(_ leaves: [String]) -> [String] {
-        var ancestors: Set<String> = []
+        var ancestors: ServerPathSet = []
         for lp in leaves {
-            var from = lp.startIndex
-            while let i = lp[from...].firstIndex(of: "/") {
-                ancestors.insert(String(lp[lp.startIndex..<i]))
-                from = lp.index(after: i)
-            }
+            for a in ServerPath.ancestors(of: lp) { ancestors.insert(a) }
         }
         return leaves.filter { !ancestors.contains($0) }
     }
@@ -284,7 +331,7 @@ final class OfflineStore: ObservableObject {
 
     func isFolderOffline(_ path: String, leaves: [String]) -> Bool {
         if records[path] != nil { return true }
-        if leaves.count > 1 || (leaves.count == 1 && leaves[0] != path) {
+        if leaves.count > 1 || (leaves.count == 1 && !ServerPath.same(leaves[0], path)) {
             return !leaves.isEmpty && leaves.allSatisfy { records[$0] != nil }
         }
         return false
@@ -351,7 +398,7 @@ final class OfflineStore: ObservableObject {
             listing.remove(path)
             progressPct[path] = nil
         }
-        var leafFiles: [String: [String]] = [:]
+        var leafFiles: ServerPathMap<[String]> = [:]
         var totalFiles = 0
         do {
             // Listing phase
@@ -395,7 +442,7 @@ final class OfflineStore: ObservableObject {
                         cached += 1
                         done += 1
                         progressPct[path] = Double(done) / Double(totalFiles)
-                        if leaf != path {
+                        if !ServerPath.same(leaf, path) {
                             progressPct[leaf] = Double(i + 1) / Double(names.count)
                         }
                     }
@@ -438,7 +485,7 @@ final class OfflineStore: ObservableObject {
         guard !deleting.contains(path) else { return }
         deleting.insert(path)
         confirming.remove(path)
-        let targets = Array(Set(leaves + [path]))
+        let targets = Array(ServerPathSet(leaves + [path]))
         // Bind to THIS scope's dirs now — dirURL() re-reads scopeProvider,
         // so resolving inside the Task could hit the next scope's dirs and
         // wipe a same-named work there. The stale-scope record is left

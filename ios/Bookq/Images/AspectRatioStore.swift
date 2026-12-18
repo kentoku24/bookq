@@ -1,3 +1,4 @@
+import BookqCore
 import Foundation
 import os
 
@@ -11,16 +12,19 @@ import os
 /// can call them on the main thread without an actor hop.
 ///
 /// Persisted as JSON with a 2 s debounced save, capped at
-/// `capacity` entries (oldest insertions dropped first).
+/// `capacity` entries (oldest insertions dropped first). Keys are the
+/// decoded URL path compared by bytes (`ServerPathKey`): a `String` key
+/// gave an NFD-named page its NFC twin's shape. The file stores the paths
+/// as JSON strings, which keep their bytes, so its format is unchanged.
 final class AspectRatioStore: Sendable {
     static let capacity = 20_000
     static let saveDelay: Duration = .seconds(2)
 
     private struct State: Sendable {
-        var ratios: [String: Double] = [:]
+        var ratios: [ServerPathKey: Double] = [:]
         /// Insertion order; live keys are `order[head...]`. A moving head
         /// keeps eviction O(1) instead of shifting the array per drop.
-        var order: [String] = []
+        var order: [ServerPathKey] = []
         var head = 0
         /// The file has been merged in (always true without a file). A
         /// save before the load would overwrite the file with only this
@@ -59,12 +63,12 @@ final class AspectRatioStore: Sendable {
     /// original rendition), so they share one entry. `/thumb/` keeps its
     /// own key: thumbnails are re-encoded and their rounding would
     /// overwrite the exact page ratio.
-    static func key(for url: URL) -> String {
+    static func key(for url: URL) -> ServerPathKey {
         let path = url.path
-        if path.hasPrefix("/view/") {
-            return "/image/" + path.dropFirst("/view/".count)
+        if let page = ServerPath.relative(path, under: "/view") {
+            return ServerPathKey("/image/" + page)
         }
-        return path
+        return ServerPathKey(path)
     }
 
     func ratio(for url: URL) -> Double? {
@@ -109,12 +113,13 @@ final class AspectRatioStore: Sendable {
             guard !s.loaded else { return false }
             s.loaded = true
             if let fileEntries {
-                var ratios: [String: Double] = [:]
-                var order: [String] = []
-                for (path, ratio) in zip(fileEntries.paths, fileEntries.ratios)
-                where ratio.isFinite && ratio > 0 && ratios[path] == nil {
-                    ratios[path] = ratio
-                    order.append(path)
+                var ratios: [ServerPathKey: Double] = [:]
+                var order: [ServerPathKey] = []
+                for (path, ratio) in zip(fileEntries.paths, fileEntries.ratios) {
+                    let key = ServerPathKey(path)
+                    guard ratio.isFinite, ratio > 0, ratios[key] == nil else { continue }
+                    ratios[key] = ratio
+                    order.append(key)
                 }
                 for key in s.order[s.head...] {
                     if ratios[key] == nil { order.append(key) }
@@ -141,9 +146,9 @@ final class AspectRatioStore: Sendable {
             s.saveScheduled = false
             guard s.loaded, s.dirty else { return nil }
             s.dirty = false
-            let paths = Array(s.order[s.head...])
-            return Persisted(version: 1, paths: paths,
-                             ratios: paths.map { s.ratios[$0] ?? 0 })
+            let keys = s.order[s.head...]
+            return Persisted(version: 1, paths: keys.map(\.path),
+                             ratios: keys.map { s.ratios[$0] ?? 0 })
         }
         guard let snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
         try? FileManager.default.createDirectory(

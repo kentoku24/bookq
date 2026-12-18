@@ -12,10 +12,12 @@ final class ReadingProgressFinishedTests: XCTestCase {
 
     override func setUp() async throws {
         UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
     }
 
     override func tearDown() async throws {
         UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
     }
 
     private func entry(_ page: Int, of total: Int, ts: Int, last: Int? = nil) -> Entry {

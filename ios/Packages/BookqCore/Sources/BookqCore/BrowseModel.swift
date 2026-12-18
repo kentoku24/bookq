@@ -28,15 +28,16 @@ public enum BrowseModel {
 
     /// Look up a node by composed path — mirrors `_find_tree_node` semantics:
     /// walk the tree comparing composed `full + "/" + name` against target.
-    /// Node names may contain "/" and are NEVER split.
+    /// Node names may contain "/" and are NEVER split. Compared by bytes
+    /// (`ServerPath`): NFC and NFD siblings are two nodes.
     public static func node(at path: String, in roots: [TreeNode]) -> TreeNode? {
         if path.isEmpty { return nil }
-        for node in roots where node.name == path {
+        for node in roots where ServerPath.same(node.name, path) {
             return node
         }
         for node in roots {
             let full = node.name
-            if path.hasPrefix(full + "/") {
+            if ServerPath.isDescendant(path, of: full) {
                 if let found = find(path, in: node.children ?? [], parent: full) {
                     return found
                 }
@@ -48,8 +49,8 @@ public enum BrowseModel {
     private static func find(_ path: String, in nodes: [TreeNode], parent: String) -> TreeNode? {
         for node in nodes {
             let full = parent + "/" + node.name
-            if full == path { return node }
-            if path.hasPrefix(full + "/"),
+            if ServerPath.same(full, path) { return node }
+            if ServerPath.isDescendant(path, of: full),
                let found = find(path, in: node.children ?? [], parent: full) {
                 return found
             }

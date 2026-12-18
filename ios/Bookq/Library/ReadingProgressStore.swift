@@ -7,11 +7,21 @@ import Foundation
 /// path. `ProgressSync` handles the single remote slot.
 ///
 /// Storage is namespaced per server+account (#375, absorbs #265): the
-/// UserDefaults key is `bookq_progress_v1:<host>|<email>` via
+/// UserDefaults key is `bookq_progress_v2:<host>|<email>` via
 /// `scopeProvider`, the same scope OfflineStore uses, so a server or
 /// account switch can never push one identity's local progress under
-/// another. The pre-scope `bookq_progress_v1` key migrates once into a
-/// concrete account scope and is then removed.
+/// another.
+///
+/// Entries are keyed by the path's bytes (`ServerPathMap`): the server
+/// tells NFC and NFD spellings of a folder apart, so they keep separate
+/// positions. v2 stores each path as its `ServerPath.key` (ASCII) — the
+/// v1 format (`bookq_progress_v1:<scope>`, a JSON object keyed by the raw
+/// path) folds the two spellings already when it is decoded. A scope with
+/// no v2 entry is read once from its v1 key and written as v2; v1 itself
+/// is never written, so an older build still reads what it had. Entries
+/// v1 had already folded together stay one entry. The pre-scope
+/// `bookq_progress_v1` key still moves into a concrete account's v1 key
+/// first (what older builds do too) and is then removed.
 @MainActor
 final class ReadingProgressStore: ObservableObject {
     struct Entry: Codable, Equatable {
@@ -33,13 +43,32 @@ final class ReadingProgressStore: ObservableObject {
         }
     }
 
-    @Published private(set) var entries: [String: Entry] = [:]
+    @Published private(set) var entries: ServerPathMap<Entry> = [:]
 
-    private let legacyKey = "bookq_progress_v1"
+    /// Every UserDefaults key this store has used starts with this
+    /// (`bookq_progress_v1`, `bookq_progress_v1:<scope>`,
+    /// `bookq_progress_v2:<scope>`) — what a full wipe removes.
+    nonisolated static let storagePrefix = "bookq_progress_v"
+    nonisolated private static let v1Prefix = "bookq_progress_v1"
+    nonisolated private static let v2Prefix = "bookq_progress_v2"
+
+    /// The v2 payload: `entries` keyed by `ServerPath.key(path)`.
+    private struct Persisted: Codable {
+        var version: Int
+        var entries: [String: Entry]
+    }
+
+    private let legacyKey = ReadingProgressStore.v1Prefix
     private let scopeProvider: () -> String
     private var lastScope: String?
-    private var scopedKey: String { "\(legacyKey):\(scopeProvider())" }
+    private var scopedKey: String { Self.storageKey(scope: scopeProvider()) }
+    private var scopedV1Key: String { Self.v1StorageKey(scope: scopeProvider()) }
     private(set) var sync: ProgressSync?
+
+    /// The UserDefaults key a scope's entries are stored under.
+    nonisolated static func storageKey(scope: String) -> String { "\(v2Prefix):\(scope)" }
+    /// The scope's pre-v2 key — read once when there is no v2 entry yet.
+    nonisolated static func v1StorageKey(scope: String) -> String { "\(v1Prefix):\(scope)" }
 
     init(scopeProvider: @escaping () -> String = { "anon|anon" }) {
         self.scopeProvider = scopeProvider
@@ -69,8 +98,10 @@ final class ReadingProgressStore: ObservableObject {
         guard let sep = s.lastIndex(of: "|"),
               s[s.index(after: sep)...] != "anon",
               UserDefaults.standard.data(forKey: scopedKey) == nil,
+              UserDefaults.standard.data(forKey: scopedV1Key) == nil,
               let data = UserDefaults.standard.data(forKey: legacyKey) else { return }
-        UserDefaults.standard.set(data, forKey: scopedKey)
+        // Into the scope's v1 key, as older builds do; `load` takes it to v2.
+        UserDefaults.standard.set(data, forKey: scopedV1Key)
         UserDefaults.standard.removeObject(forKey: legacyKey)
     }
 
@@ -86,16 +117,37 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     func load() {
-        guard let data = UserDefaults.standard.data(forKey: scopedKey),
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: scopedKey) {
+            var loaded: ServerPathMap<Entry> = [:]
+            if let decoded = try? JSONDecoder().decode(Persisted.self, from: data),
+               decoded.version == 2 {
+                for (key, entry) in decoded.entries {
+                    // A key `ServerPath.key` cannot have written is dropped,
+                    // never read as a raw path.
+                    if let path = ServerPath.path(forKey: key) { loaded[path] = entry }
+                }
+            }
+            entries = loaded
+            return
+        }
+        // First load of this scope since v2: adopt the v1 entries (raw path
+        // keys, already folded by the decoder) and store them as v2.
+        guard let data = defaults.data(forKey: scopedV1Key),
               let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
             entries = [:]
             return
         }
-        entries = decoded
+        var migrated: ServerPathMap<Entry> = [:]
+        for (path, entry) in decoded { migrated[path] = entry }
+        entries = migrated
+        save()
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(entries) {
+        var keyed: [String: Entry] = [:]
+        for (path, entry) in entries { keyed[ServerPath.key(path)] = entry }
+        if let data = try? JSONEncoder().encode(Persisted(version: 2, entries: keyed)) {
             UserDefaults.standard.set(data, forKey: scopedKey)
         }
     }
@@ -149,8 +201,8 @@ final class ReadingProgressStore: ObservableObject {
                               lastVisible: lastVisible)
         // cap 50 newest by ts (web behavior)
         if entries.count > 50 {
-            let sorted = entries.keys.sorted { (entries[$0]?.ts ?? 0) > (entries[$1]?.ts ?? 0) }
-            for k in sorted.dropFirst(50) { entries.removeValue(forKey: k) }
+            let sorted = entries.sorted { $0.value.ts > $1.value.ts }
+            for (k, _) in sorted.dropFirst(50) { entries.removeValue(forKey: k) }
         }
         save()
     }

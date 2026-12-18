@@ -534,7 +534,7 @@ final class LibraryStoreTests: XCTestCase {
                                     thumb: "p00.jpg", names: [],
                                     addedAt: added, lastReadAt: added)
         }
-        let records = [
+        let records: ServerPathMap<OfflineStore.LeafRecord> = [
             "Series/vol10": rec("Series/vol10", pages: 10, cached: 10, bytes: 200, added: 5),
             "Series/vol2": rec("Series/vol2", pages: 10, cached: 4, bytes: 100, added: 3),
             "Other": rec("Other", pages: 5, cached: 5, bytes: 50, added: 9),
@@ -563,7 +563,7 @@ final class LibraryStoreTests: XCTestCase {
     /// row must join that group instead of adding an empty row named
     /// after the author.
     func testInFlightSeriesDownloadJoinsItsLeavesGroup() {
-        let records = [
+        let records: ServerPathMap<OfflineStore.LeafRecord> = [
             "Author/Series/vol1": OfflineStore.LeafRecord(
                 folder: "Author/Series/vol1", pageCount: 3, cachedCount: 3,
                 bytes: 30, thumb: "p00.jpg", names: [], addedAt: 1, lastReadAt: 1),
@@ -589,7 +589,7 @@ final class ReadingProgressSyncSingleFlightTests: XCTestCase {
     override func setUp() async throws {
         StubURLProtocol.reset()
         for key in UserDefaults.standard.dictionaryRepresentation().keys
-            where key.hasPrefix("bookq_progress_v1") {
+            where key.hasPrefix(ReadingProgressStore.storagePrefix) {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
