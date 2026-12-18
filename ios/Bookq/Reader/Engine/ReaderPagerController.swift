@@ -887,6 +887,10 @@ extension ReaderPagerController: UIScrollViewDelegate {
 
     func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        if scrollView === pagerScrollView {
+            commitPagerRelease(velocity: velocity, targetContentOffset: targetContentOffset)
+            return
+        }
         guard scrollView === zoomScrollView, zoomed else { return }
         // Over-pull past a zoomed page's edge turns toward that edge
         // (manga: past the left edge = next).
@@ -908,6 +912,22 @@ extension ReaderPagerController: UIScrollViewDelegate {
             self.resetZoom(animated: false)
             self.session.turn(intent)
         }
+    }
+
+    /// Web commit rule for a released swipe (`PagerStrip.releaseSpread`):
+    /// a deliberate drag of min(10% of a slot, 70 pt) or a flick whose
+    /// projected end covers half a slot turns the page, where UIKit's own
+    /// paging would need the drag past the slot's midpoint (or a fast
+    /// enough flick). The pager stays `isPagingEnabled` — only the landing
+    /// it chose is moved. When the rule does not commit, UIKit's choice
+    /// stands. `velocity` is UIKit's, in points per millisecond.
+    private func commitPagerRelease(velocity: CGPoint,
+                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        guard !zoomed, strip.count > 0, strip.pitch > 0,
+              let spread = strip.releaseSpread(startOffsetX: dragStartOffset.x,
+                                               offsetX: pagerScrollView.contentOffset.x,
+                                               velocityX: velocity.x * 1000) else { return }
+        targetContentOffset.pointee.x = strip.offsetX(of: spread)
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {

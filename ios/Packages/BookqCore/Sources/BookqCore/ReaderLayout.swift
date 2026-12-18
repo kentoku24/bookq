@@ -88,6 +88,48 @@ public struct PagerStrip: Equatable, Sendable {
         let clamped = min(max(position.rounded(), 0), CGFloat(count - 1))
         return Int(clamped)
     }
+
+    /// The spread a paging drag comes to rest on under the web's commit
+    /// rule (`PageTurnMath.commitDirection`: a flick whose projected end
+    /// covers half a slot, or travel of min(10% of a slot, 70 pt)), or nil
+    /// when the rule does not commit — the scroll view's own paging then
+    /// decides, as before.
+    ///
+    /// `startOffsetX` is where the drag began, `offsetX` where the finger
+    /// let go and `velocityX` the release velocity (pt/s), all in
+    /// `contentOffset.x` terms. Travel and the projected coast
+    /// (`PageTurnMath.projectedDistance`) are measured towards higher
+    /// spreads, so the rule reads the same in both reading directions,
+    /// and against one slot (`pitch`) — the distance a turn moves the
+    /// strip. A committed release settles on the first spread past the
+    /// released position in the committed direction: a drag already more
+    /// than a slot along goes on to the next spread, and a flick back
+    /// against a short drag returns to the spread it started from.
+    /// Clamped into the book; nil for an empty strip or garbage input.
+    public func releaseSpread(startOffsetX: CGFloat, offsetX: CGFloat,
+                              velocityX: CGFloat) -> Int? {
+        guard count > 0, pitch > 0, startOffsetX.isFinite, offsetX.isFinite,
+              velocityX.isFinite else { return nil }
+        let start = spreadPosition(atOffsetX: startOffsetX)
+        let position = spreadPosition(atOffsetX: offsetX)
+        // Towards higher spreads: in RTL the offset shrinks as the book
+        // advances.
+        let forwardVelocity = direction == .rightToLeft ? -velocityX : velocityX
+        let translation = (position - start) * pitch
+        let predicted = translation + PageTurnMath.projectedDistance(velocity: forwardVelocity)
+        guard let commit = PageTurnMath.commitDirection(translation: translation,
+                                                        predicted: predicted,
+                                                        viewWidth: pitch) else { return nil }
+        // Within 0.1% of a slot is sitting on that spread (offset ÷ pitch
+        // rounding noise must not push a release on to the next one).
+        let tolerance: CGFloat = 0.001
+        let rounded = position.rounded()
+        let resting = abs(position - rounded) < tolerance ? rounded : position
+        var target = commit > 0 ? resting.rounded(.up) : resting.rounded(.down)
+        // A flick that has not moved the strip off its spread still turns.
+        if target == resting, abs(resting - start) < tolerance { target += CGFloat(commit) }
+        return Int(min(max(target, 0), CGFloat(count - 1)))
+    }
 }
 
 /// The critically damped spring that carries programmatic page turns

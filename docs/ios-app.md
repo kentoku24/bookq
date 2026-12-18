@@ -121,15 +121,24 @@ ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主�
 ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 ```
 
-純粋ロジック（`PagerStrip` の RTL/LTR スロット計算、`PagerSpring` のめくりのばね、
-`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、`PrefetchPlan`、章移動）は
-`BookqCore/ReaderLayout.swift` にあり、`swift test` で検証する。
+純粋ロジック（`PagerStrip` の RTL/LTR スロット計算と指を離したときの行き先、
+`PagerSpring` のめくりのばね、`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、
+`PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift` にあり、`swift test` で
+検証する。
 
 ### ページ送り
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
   OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 16`（写真アプリと同じ
   spread 間の溝）。spread s のスロットは `PagerStrip.slot(of:)`（RTL では右端が 0）。
+- 指を離したときの行き先は web と同じ確定の規則（`PageTurnMath.commitDirection`）で
+  決める（`PagerStrip.releaseSpread`）。予測移動量（ドラッグの移動量 + 離した速度を
+  UIScrollView の通常の減速で投影した距離 `PageTurnMath.projectedDistance`）が
+  スロット幅の 50% 以上のフリック、または移動量がスロット幅の 10% と 70pt の小さい方
+  以上なら、その向きで離した位置の次の spread へ進む（スロットの半分まで引かなくても
+  短いドラッグでめくれる）。`isPagingEnabled` のまま `scrollViewWillEndDragging` で
+  `targetContentOffset` だけを差し替え、規則が確定しないときは UIKit のページングに
+  任せる。
 - タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
   （`PagerSpring`、ω = 24。1 見開きが約 0.25 秒で見た目上着地し、約 0.35〜0.45 秒で
   止まる）で動かす。1 ステップは厳密解で、表示リンクが詰まっても 1 回に進めるのは
