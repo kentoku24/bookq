@@ -21,6 +21,9 @@ struct FolderTileView: View {
     var unavailable: Bool = false
     /// `/thumb` width bucket (ThumbWidth) for the cover's pixel size.
     var thumbWidth: Int = 400
+    /// Cover box (points) from `BrowseCover.coverSize` — decoded at this
+    /// size so the grid's cover prefetch hits the same request.
+    var coverSize: CGSize? = nil
 
     @EnvironmentObject private var model: AppModel
 
@@ -95,21 +98,9 @@ struct FolderTileView: View {
     // MARK: - Parts
 
     private var cover: some View {
-        RemoteImageView(url: coverURL, contentMode: .fill)
-    }
-
-    private var coverURL: URL? {
-        guard let api = model.api else { return nil }
-        if let thumbs = node.thumbs, thumbs.count >= 2,
-           let spec = BrowseModel.multiThumbSpec(thumbs.count) {
-            return api.thumbSpriteURL(folder: path,
-                                      names: Array(thumbs.prefix(9)),
-                                      rows: spec.rows,
-                                      w: thumbWidth)
-        }
-        guard let thumb = node.thumb, !thumb.isEmpty else { return nil }
-        // Root-level loose images have no parent folder; thumb is root-relative.
-        return api.thumbURL(folder: path, name: thumb, w: thumbWidth)
+        RemoteImageView(url: BrowseCover.folderURL(path: path, node: node, api: model.api,
+                                                   thumbWidth: thumbWidth),
+                        contentMode: .fill, decodeSize: coverSize)
     }
 
     private var displayName: (leaf: String, parent: String?) {

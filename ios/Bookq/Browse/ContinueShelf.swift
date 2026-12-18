@@ -8,8 +8,9 @@ import SwiftUI
 /// never a hidden root and never a path the tree no longer has.
 struct ContinueShelf: View {
     @ObservedObject var library: LibraryStore
-    /// The level's horizontal inset — the shelf scrolls edge to edge but
-    /// its first card lines up with the grid below.
+    /// The level's horizontal inset. The shelf is laid out edge to edge
+    /// (its row scrolls under the screen edges); the heading and the
+    /// first card line up with the grid below through this inset.
     var sideInset: CGFloat = 16
 
     @EnvironmentObject private var model: AppModel
@@ -32,6 +33,7 @@ struct ContinueShelf: View {
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "続きを読む")
+                    .padding(.horizontal, sideInset)
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(items) { card($0) }
@@ -40,7 +42,6 @@ struct ContinueShelf: View {
                 }
                 .scrollTargetBehavior(.viewAligned)
                 .contentMargins(.horizontal, sideInset, for: .scrollContent)
-                .padding(.horizontal, -sideInset)
                 .scrollClipDisabled()
             }
             .accessibilityElement(children: .contain)

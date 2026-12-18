@@ -38,6 +38,24 @@ final class AppModel: ObservableObject {
         navPath = (chain + [path]).map(BrowseRoute.level)
     }
 
+    /// Browse scroll positions that outlive their grid — the root's, which
+    /// search replaces while a query is live. Kept by item id, per account
+    /// scope (`browseScope`): another account or server reads nothing.
+    private var browseScroll = BrowseScrollMemory()
+
+    /// Same "host|email" string the image, offline and progress stores use.
+    private var browseScope: String {
+        Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
+    }
+
+    func browseAnchor(level: String) -> BrowseScrollAnchor? {
+        browseScroll.anchor(level: level, scope: browseScope)
+    }
+
+    func saveBrowseAnchor(_ anchor: BrowseScrollAnchor?, level: String) {
+        browseScroll.save(anchor, level: level, scope: browseScope)
+    }
+
     let config = AppConfig()
     let auth = AuthManager()
     /// Local reading positions — namespaced by host+account like
@@ -569,6 +587,7 @@ final class AppModel: ObservableObject {
     /// hidden-root set.
     func serverURLChanged() {
         auth.logout()
+        browseScroll.clear()
         visibility.accountChanged()
         configureAPI()
         offline.scopeChanged()
@@ -624,6 +643,7 @@ final class AppModel: ObservableObject {
 
     func logout() {
         auth.logout()
+        browseScroll.clear()
         // Drop decoded images and abort in-flight fetches — nothing
         // fetched with the signed-out account's token may land in a cache.
         // The pipeline is unconfigured now, so the next configureAPI must

@@ -69,11 +69,23 @@ final class LibraryStore: ObservableObject {
         restoreSnapshot()
     }
 
+    /// Callers of `reload()` waiting for the in-flight load to finish.
+    private var loadWaiters: [CheckedContinuation<Void, Never>] = []
+
     /// Initial + incremental load. `force` bypasses the ETag/generation skip.
-    func load(force: Bool = false) async {
+    /// A call made while another load runs returns at once (the poll and
+    /// the online recovery never stack requests) — `reload()` is the
+    /// entry point that must not be dropped. `refreshVisibility: false`
+    /// leaves the visibility GET to the caller (`reload` awaits its own).
+    func load(force: Bool = false, refreshVisibility: Bool = true) async {
         guard !loading else { return }
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            let waiters = loadWaiters
+            loadWaiters = []
+            for waiter in waiters { waiter.resume() }
+        }
         // Assign only on change: every @Published write re-renders the
         // whole browse grid, and a healthy 3 s poll would otherwise pay
         // for an error→nil write that changes nothing.
@@ -97,7 +109,7 @@ final class LibraryStore: ObservableObject {
                 break
             }
             republishTopLevel()
-            Task { await visibility?.refresh() }
+            if refreshVisibility { Task { await visibility?.refresh() } }
             if treeChanged {
                 saveSnapshot()
             }
@@ -196,6 +208,21 @@ final class LibraryStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Pull-to-refresh on a browse level: fetch the whole tree again
+    /// (not a `since` delta) and the visibility snapshot. A pull during a
+    /// running load (the 3 s poll, an online recovery) waits for it and
+    /// then fetches once more — that load may have been sent before the
+    /// change the user is pulling for, so it cannot stand in for this one.
+    func reload() async {
+        while loading {
+            await withCheckedContinuation { loadWaiters.append($0) }
+        }
+        // No suspension between the check above and `load` setting
+        // `loading` (both on the main actor), so no poll can slip in.
+        await load(force: true, refreshVisibility: false)
+        await visibility?.refresh()
     }
 
     /// POST /api/v1/index/refresh (server rescan) then reload unconditionally.

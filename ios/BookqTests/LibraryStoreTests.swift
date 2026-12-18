@@ -350,6 +350,76 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(s.isPolling)
     }
 
+    // MARK: - Pull to refresh
+
+    /// Requests to the tree endpoint, in order.
+    private func treeRequests() -> [URLRequest] {
+        StubURLProtocol.requests.map(\.request)
+            .filter { $0.url?.path == "/api/v1/tree" }
+    }
+
+    /// A pull on an idle store fetches the WHOLE tree again — never the
+    /// `since` delta the poll sends.
+    func testReloadForcesFullTreeFetch() async {
+        let env = StubURLProtocol.json(envelope(1))
+        StubURLProtocol.handler = { _ in env }
+        let s = LibraryStore(api: api())
+        await s.load()
+        await s.load()      // the poll: a delta
+        await s.reload()
+        let trees = treeRequests()
+        XCTAssertEqual(trees.count, 3)
+        XCTAssertEqual(trees[1].url?.query?.contains("since=1"), true, "poll sends the delta")
+        XCTAssertFalse(trees[2].url?.query?.contains("since") ?? false,
+                       "pull asks for the whole tree")
+        XCTAssertFalse(s.loading)
+    }
+
+    /// A pull while a load is in flight is not dropped (the plain
+    /// `load()` guard would): it waits for the running load, then
+    /// fetches once more — that load may have been sent before the change
+    /// the user is pulling for — and the second answer wins.
+    func testReloadDuringLoadWaitsThenFetchesAgain() async throws {
+        let gate = ResponseGate()
+        let first = StubURLProtocol.json(envelope(1))
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+            ["name": "作品B", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+        ]])
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/tree" else {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            // The first tree request is held until the test opens the gate.
+            if await gate.claimFirst() {
+                await gate.wait()
+                return first
+            }
+            return second
+        }
+        let s = LibraryStore(api: api())
+        let poll = Task { await s.load() }
+        var waited = 0
+        while treeRequests().isEmpty, waited < 500 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+            waited += 1
+        }
+        XCTAssertTrue(s.loading, "the first load is in flight")
+
+        let pull = Task { await s.reload() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(treeRequests().count, 1,
+                       "the pull waits instead of stacking a second request")
+
+        await gate.open()
+        await poll.value
+        await pull.value
+        XCTAssertEqual(treeRequests().count, 2, "the pull fetched again after the load")
+        XCTAssertEqual(s.generation, 2)
+        XCTAssertEqual(s.tree.map(\.name), ["作品A", "作品B"])
+        XCTAssertFalse(s.loading)
+    }
+
     // MARK: - Local folder-name search (spec 7.4)
 
     /// Series/vol1, Series/vol2, Other, and a name written with a
@@ -658,3 +728,29 @@ final class InitialPageRefTests: XCTestCase {
 
 }
 
+
+/// Holds the first stubbed response until `open()`. Opening before the
+/// handler reaches `wait()` is not lost (the flag is checked first).
+private actor ResponseGate {
+    private var claimed = false
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    /// true exactly once — for the request the gate holds.
+    func claimFirst() -> Bool {
+        defer { claimed = true }
+        return !claimed
+    }
+
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        opened = true
+        let pending = waiters
+        waiters = []
+        for waiter in pending { waiter.resume() }
+    }
+}
