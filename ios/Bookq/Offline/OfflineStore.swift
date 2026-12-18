@@ -17,6 +17,10 @@ import UIKit
 /// `ServerPath.key`); a scope without one is read once from the v1
 /// `works.json` (raw-path keys, folded when decoded — a record v1 had
 /// already folded stays one) and v1 is left as it was for older builds.
+///
+/// The store holds one scope at a time (`lastScope`, moved only by
+/// `scopeChanged()`): its records, files and saves all go to that scope's
+/// directory. A download stays with the scope that started it.
 @MainActor
 final class OfflineStore: ObservableObject {
     struct LeafRecord: Codable, Equatable {
@@ -56,7 +60,9 @@ final class OfflineStore: ObservableObject {
     /// this to `online.isOnline`. Defaults permissive for harnesses with
     /// no connectivity machine.
     var onlineProvider: () -> Bool = { true }
-    private var tasks: ServerPathMap<Task<Void, Never>> = [:]
+    /// The download the store tracks for each path.
+    private var tasks: ServerPathMap<Running> = [:]
+    private var nextDownloadID = 0
     private var stopRequested: ServerPathSet = []
     private var toastTask: Task<Void, Never>?
 
@@ -69,13 +75,15 @@ final class OfflineStore: ObservableObject {
     /// Namespace per server+account ("host|owner") so a switch never
     /// exposes another server's or user's downloads.
     private let scopeProvider: () -> String
-    private var lastScope: String?
+    /// The scope the records were loaded for. The provider can move ahead
+    /// of it (the account changes under a token refresh before the switch
+    /// reaches `scopeChanged()`); saves in between still belong here.
+    private var lastScope: String
 
     private var scopedRoot: URL {
-        let s = scopeProvider()
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-_.")
-        let enc = s.addingPercentEncoding(withAllowedCharacters: cs) ?? "anon"
+        let enc = lastScope.addingPercentEncoding(withAllowedCharacters: cs) ?? "anon"
         return root.appendingPathComponent(enc, isDirectory: true)
     }
 
@@ -107,7 +115,7 @@ final class OfflineStore: ObservableObject {
     /// concrete account scope — the anonymous scope must not claim a
     /// signed-in user's library (it would strand the data on logout).
     private func migrateLegacyIfNeeded() {
-        let s = lastScope ?? scopeProvider()
+        let s = lastScope
         guard let sep = s.lastIndex(of: "|"),
               s[s.index(after: sep)...] != "anon",
               let items = try? fm.contentsOfDirectory(atPath: root.path) else { return }
@@ -145,7 +153,9 @@ final class OfflineStore: ObservableObject {
         deleting = []
         confirming = []
         progressPct = [:]
-        tasks.values.forEach { $0.cancel() }
+        // Cancelled, not awaited: each one stops at its next check and
+        // keeps what it saved in its own scope (`runDownload`).
+        tasks.values.forEach { $0.task.cancel() }
         tasks = [:]
         stopRequested = []
         load()
@@ -245,7 +255,21 @@ final class OfflineStore: ObservableObject {
     private var v1RecordsURL: URL { scopedRoot.appendingPathComponent(Self.v1RecordsFile) }
 
     private func load() {
-        if let data = try? Data(contentsOf: recordsURL) {
+        let (loaded, fromV1) = Self.readRecords(in: scopedRoot)
+        records = loaded
+        if fromV1 { persist() }
+    }
+
+    private func persist() {
+        Self.writeRecords(records, in: scopedRoot)
+    }
+
+    /// The records saved in a scope's directory: its works-v2.json, or —
+    /// the first time a scope is read since v2 — v1's works.json
+    /// (`fromV1`, to be written back as v2).
+    private static func readRecords(in scopedRoot: URL)
+        -> (records: ServerPathMap<LeafRecord>, fromV1: Bool) {
+        if let data = try? Data(contentsOf: scopedRoot.appendingPathComponent(recordsFile)) {
             var loaded: ServerPathMap<LeafRecord> = [:]
             if let decoded = try? JSONDecoder().decode(PersistedRecords.self, from: data),
                decoded.version == 2 {
@@ -256,15 +280,14 @@ final class OfflineStore: ObservableObject {
                     loaded[leaf] = rec
                 }
             }
-            records = loaded
-            return
+            return (loaded, false)
         }
         // First load of this scope since v2: adopt works.json. Its keys are
         // the leaf paths the old build looked directories up by, so the key
         // (not the record's own `folder`) names the leaf.
-        guard let data = try? Data(contentsOf: v1RecordsURL),
+        guard let data = try? Data(contentsOf: scopedRoot.appendingPathComponent(v1RecordsFile)),
               let decoded = try? JSONDecoder().decode([String: LeafRecord].self, from: data) else {
-            records = [:]; return
+            return ([:], false)
         }
         var migrated: ServerPathMap<LeafRecord> = [:]
         for (leaf, rec) in decoded {
@@ -272,16 +295,15 @@ final class OfflineStore: ObservableObject {
             rec.folder = leaf
             migrated[leaf] = rec
         }
-        records = migrated
-        persist()
+        return (migrated, true)
     }
 
-    private func persist() {
-        try? fm.createDirectory(at: scopedRoot, withIntermediateDirectories: true)
+    private static func writeRecords(_ records: ServerPathMap<LeafRecord>, in scopedRoot: URL) {
+        try? FileManager.default.createDirectory(at: scopedRoot, withIntermediateDirectories: true)
         var keyed: [String: LeafRecord] = [:]
         for (leaf, rec) in records { keyed[ServerPath.key(leaf)] = rec }
         if let data = try? JSONEncoder().encode(PersistedRecords(version: 2, records: keyed)) {
-            try? data.write(to: recordsURL, options: .atomic)
+            try? data.write(to: scopedRoot.appendingPathComponent(recordsFile), options: .atomic)
         }
     }
 
@@ -360,6 +382,24 @@ final class OfflineStore: ObservableObject {
 
     // MARK: - Download
 
+    /// A download as the store tracks it.
+    private struct Running {
+        let id: Int
+        let task: Task<Void, Never>
+    }
+
+    /// What a download is bound to when it starts. `scopeChanged()` stops
+    /// tracking it at once, but the task runs on until its cancellation
+    /// reaches it (a page request in flight answers first): its pages and
+    /// records still go to `scope`'s directory, and its id tells it apart
+    /// from a later download of the same path.
+    private struct Job {
+        let id: Int
+        let path: String
+        let scope: String
+        let scopedRoot: URL
+    }
+
     /// `downloadWork` equivalent. Sequential per leaf and per file; abort
     /// keeps what landed as a partial record. Download start requires
     /// online (spec §6) — offline taps surface the toast instead.
@@ -372,7 +412,10 @@ final class OfflineStore: ObservableObject {
         listing.insert(path)
         stopRequested.remove(path)
         showToast(nil)
-        tasks[path] = Task { await self.runDownload(path: path, leaves: leaves) }
+        nextDownloadID += 1
+        let job = Job(id: nextDownloadID, path: path, scope: lastScope, scopedRoot: scopedRoot)
+        tasks[path] = Running(id: job.id,
+                              task: Task { await self.runDownload(job, leaves: leaves) })
     }
 
     /// Tap while downloading → abort, keep partial (web single-tap stop).
@@ -380,11 +423,19 @@ final class OfflineStore: ObservableObject {
         guard downloading.contains(path) else { return }
         stopping.insert(path)
         stopRequested.insert(path)
-        tasks[path]?.cancel()
+        tasks[path]?.task.cancel()
     }
 
-    private func checkAbort(_ path: String) throws {
-        if Task.isCancelled || stopRequested.contains(path) {
+    /// The store still tracks `job` — false from the moment a scope switch
+    /// dropped it, before its cancellation has arrived.
+    private func isCurrent(_ job: Job) -> Bool {
+        tasks[job.path]?.id == job.id
+    }
+
+    /// Before every request: a job the store no longer tracks never sends
+    /// one, so it cannot reach the next account's API client.
+    private func checkAbort(_ job: Job) throws {
+        if Task.isCancelled || !isCurrent(job) || stopRequested.contains(job.path) {
             throw CancellationError()
         }
     }
@@ -398,39 +449,47 @@ final class OfflineStore: ObservableObject {
         return n.domain == NSURLErrorDomain && n.code == NSURLErrorCancelled
     }
 
-    private func runDownload(path: String, leaves: [String]) async {
+    private func runDownload(_ job: Job, leaves: [String]) async {
+        let path = job.path
         defer {
-            tasks[path] = nil
-            downloading.remove(path)
-            stopping.remove(path)
-            listing.remove(path)
-            progressPct[path] = nil
+            // Only the tracked download clears its path's state: after a
+            // scope switch the path can belong to the next scope's download.
+            if isCurrent(job) {
+                tasks[path] = nil
+                downloading.remove(path)
+                stopping.remove(path)
+                listing.remove(path)
+                progressPct[path] = nil
+            }
         }
         var leafFiles: ServerPathMap<[String]> = [:]
         var totalFiles = 0
         do {
             // Listing phase
             for leaf in leaves {
-                try checkAbort(path)
+                try checkAbort(job)
                 guard let api else { throw CancellationError() }
                 let names = try await api.images(folder: leaf)
                 leafFiles[leaf] = names
                 totalFiles += names.count
             }
+            try checkAbort(job)
             listing.remove(path)
             if totalFiles == 0 { showToast("DL失敗: 画像が見つかりません"); return }
 
             var done = 0
             for leaf in leaves {
                 guard let names = leafFiles[leaf], !names.isEmpty else { continue }
-                try fm.createDirectory(at: dirURL(for: leaf),
+                try fm.createDirectory(at: Self.dirURL(for: leaf, in: job.scopedRoot),
                                        withIntermediateDirectories: true)
                 var bytes: Int64 = 0
                 var cached = 0
                 do {
                     for (i, name) in names.enumerated() {
-                        try checkAbort(path)
-                        let dest = fileURL(folder: leaf, name: name)
+                        try checkAbort(job)
+                        // Resolved before the request: a page that answers
+                        // after a scope switch still lands in its own scope.
+                        let dest = Self.fileURL(folder: leaf, name: name, in: job.scopedRoot)
                         if fm.fileExists(atPath: dest.path) {
                             bytes += (try? dest.resourceValues(forKeys: [.fileSizeKey])
                                         .fileSize).map(Int64.init) ?? 0
@@ -449,17 +508,21 @@ final class OfflineStore: ObservableObject {
                         }
                         cached += 1
                         done += 1
-                        progressPct[path] = Double(done) / Double(totalFiles)
-                        if !ServerPath.same(leaf, path) {
-                            progressPct[leaf] = Double(i + 1) / Double(names.count)
+                        // The page is saved either way; the progress shows
+                        // only while the store still tracks the job.
+                        if isCurrent(job) {
+                            progressPct[path] = Double(done) / Double(totalFiles)
+                            if !ServerPath.same(leaf, path) {
+                                progressPct[leaf] = Double(i + 1) / Double(names.count)
+                            }
                         }
                     }
-                    putRecord(leaf: leaf, pageCount: names.count, cached: cached,
+                    putRecord(job, leaf: leaf, pageCount: names.count, cached: cached,
                               bytes: bytes, thumb: names.first, names: names)
                 } catch {
                     if isAbort(error) {
                         if cached > 0 {
-                            putRecord(leaf: leaf, pageCount: names.count, cached: cached,
+                            putRecord(job, leaf: leaf, pageCount: names.count, cached: cached,
                                       bytes: bytes, thumb: names.first, names: names)
                         }
                         throw CancellationError()
@@ -467,25 +530,38 @@ final class OfflineStore: ObservableObject {
                     throw error
                 }
             }
-            showToast("DL完了")
+            if isCurrent(job) { showToast("DL完了") }
         } catch let e where isAbort(e) {
             // aborted — partial records already written
         } catch let e as NSError where e.domain == NSCocoaErrorDomain
                     && e.code == NSFileWriteOutOfSpaceError {
-            showToast("容量不足のため中断")
+            if isCurrent(job) { showToast("容量不足のため中断") }
         } catch {
-            showToast("DL失敗")
+            if isCurrent(job) { showToast("DL失敗") }
         }
     }
 
-    private func putRecord(leaf: String, pageCount: Int, cached: Int,
+    /// Records what `job` saved for `leaf`, in the job's scope: the records
+    /// in memory while the store still holds that scope, else that scope's
+    /// works-v2.json, where its next visit reads it (the pages are in that
+    /// scope's directory already). Never the records of a scope the job
+    /// did not start in.
+    private func putRecord(_ job: Job, leaf: String, pageCount: Int, cached: Int,
                            bytes: Int64, thumb: String?, names: [String]) {
-        let old = records[leaf]
-        records[leaf] = LeafRecord(
-            folder: leaf, pageCount: pageCount, cachedCount: cached,
-            bytes: bytes, thumb: thumb, names: names,
-            addedAt: old?.addedAt ?? nowMs(), lastReadAt: nowMs())
-        persist()
+        let now = nowMs()
+        func record(replacing old: LeafRecord?) -> LeafRecord {
+            LeafRecord(folder: leaf, pageCount: pageCount, cachedCount: cached,
+                       bytes: bytes, thumb: thumb, names: names,
+                       addedAt: old?.addedAt ?? now, lastReadAt: now)
+        }
+        if job.scope == lastScope {
+            records[leaf] = record(replacing: records[leaf])
+            persist()
+            return
+        }
+        var stored = Self.readRecords(in: job.scopedRoot).records
+        stored[leaf] = record(replacing: stored[leaf])
+        Self.writeRecords(stored, in: job.scopedRoot)
     }
 
     /// `deleteWork` equivalent — every leaf record + the folder key itself.
@@ -494,9 +570,9 @@ final class OfflineStore: ObservableObject {
         deleting.insert(path)
         confirming.remove(path)
         let targets = Array(ServerPathSet(leaves + [path]))
-        // Bind to THIS scope's dirs now — dirURL() re-reads scopeProvider,
-        // so resolving inside the Task could hit the next scope's dirs and
-        // wipe a same-named work there. The stale-scope record is left
+        // Bind to THIS scope's dirs now — the store can move to the next
+        // scope before the Task runs, and resolving there would wipe a
+        // same-named work of that scope. The stale-scope record is left
         // behind on purpose: pruneOrphans() drops it on the next visit.
         let dirs = targets.map { dirURL(for: $0) }
         let scope = lastScope

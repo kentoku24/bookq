@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import Bookq
 
@@ -573,5 +574,136 @@ final class OfflineStoreTests: XCTestCase {
         await waitUntil { s.records[leaf] == nil && !s.deleting.contains(leaf) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyDir.path))
         XCTAssertEqual(try Data(contentsOf: v1URL), v1, "v1 stays as the older build wrote it")
+    }
+
+    // MARK: - A download belongs to the scope that started it
+
+    /// Opened from the test; the async stub handler waits on it.
+    private final class Gate: Sendable {
+        private let isOpen = OSAllocatedUnfairLock(initialState: false)
+        func open() { isOpen.withLock { $0 = true } }
+        func wait() async {
+            while !isOpen.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+    }
+
+    /// Counts calls from the stub's loading threads.
+    private final class Counter: Sendable {
+        private let value = OSAllocatedUnfairLock(initialState: 0)
+        func next() -> Int { value.withLock { $0 += 1; return $0 } }
+    }
+
+    /// Answers the listing at once (from the second listing on, only after
+    /// `laterListings` opens) and p1 at once; every other page waits for
+    /// `pages`.
+    nonisolated private static func heldPagesHandler(pages: Gate, laterListings: Gate)
+        -> @Sendable (URLRequest) async -> StubURLProtocol.Response {
+        let listings = Counter()
+        return { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v1/images" {
+                if listings.next() > 1 { await laterListings.wait() }
+                return StubURLProtocol.json(["folder": "w",
+                                             "images": ["p1.jpg", "p2.jpg", "p3.jpg"]])
+            }
+            if !path.hasSuffix("p1.jpg") { await pages.wait() }
+            return .init(status: 200, body: Data([1]))
+        }
+    }
+
+    private func scopeStore(_ scope: String) -> OfflineStore {
+        OfflineStore(apiProvider: { nil }, scopeProvider: { scope }, root: root)
+    }
+
+    /// Switching accounts cancels the running download, but the task runs
+    /// on until the cancellation reaches it — and its partial record used
+    /// to land in the NEW account's records and works-v2.json. What it got
+    /// belongs to the account that started it: kept there, invisible here.
+    func testScopeSwitchKeepsPartialDownloadInStartingScope() async throws {
+        let pages = Gate(), listings = Gate()
+        defer { pages.open(); listings.open() }
+        StubURLProtocol.asyncHandler = Self.heldPagesHandler(pages: pages,
+                                                             laterListings: listings)
+        var scope = "h|a@x"
+        let api = StubURLProtocol.api()
+        let s = OfflineStore(apiProvider: { api }, scopeProvider: { scope }, root: root)
+        s.download(path: "w", leaves: ["w"])
+        let p1A = s.fileURL(folder: "w", name: "p1.jpg")
+        await waitUntil { FileManager.default.fileExists(atPath: p1A.path) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: p1A.path))
+
+        scope = "h|b@x"
+        s.scopeChanged()
+        await waitUntil { self.scopeStore("h|a@x").records["w"] != nil || s.records["w"] != nil }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(s.records["w"], "the new account sees none of the previous one's download")
+        XCTAssertTrue(s.downloading.isEmpty)
+        XCTAssertTrue(s.progressPct.isEmpty)
+        XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .idle)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: s.dirURL(for: "w").path))
+
+        let a = scopeStore("h|a@x")
+        XCTAssertEqual(a.records["w"]?.cachedCount, 1)
+        XCTAssertNotNil(a.localFileURL(folder: "w", name: "p1.jpg"))
+        scope = "h|a@x"
+        s.scopeChanged()
+        XCTAssertEqual(s.records["w"]?.cachedCount, 1)
+        XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .partial)
+    }
+
+    /// The cancelled task's cleanup used to clear the bookkeeping of a
+    /// download of the same path the next account had already started:
+    /// that one then showed idle and could no longer be stopped.
+    func testCancelledDownloadLeavesNextScopesDownloadOfSamePathAlone() async throws {
+        let pages = Gate(), listings = Gate()
+        defer { pages.open(); listings.open() }
+        StubURLProtocol.asyncHandler = Self.heldPagesHandler(pages: pages,
+                                                             laterListings: listings)
+        var scope = "h|a@x"
+        let api = StubURLProtocol.api()
+        let s = OfflineStore(apiProvider: { api }, scopeProvider: { scope }, root: root)
+        s.download(path: "w", leaves: ["w"])
+        let p1A = s.fileURL(folder: "w", name: "p1.jpg")
+        await waitUntil { FileManager.default.fileExists(atPath: p1A.path) }
+
+        scope = "h|b@x"
+        s.scopeChanged()
+        s.download(path: "w", leaves: ["w"])   // its listing is held
+        XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .listing)
+        await waitUntil { self.scopeStore("h|a@x").records["w"] != nil || s.records["w"] != nil }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .listing,
+                       "the next account's download is still tracked")
+
+        s.stop(path: "w")
+        await waitUntil { !s.downloading.contains("w") }
+        XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .idle)
+        XCTAssertNil(s.records["w"])
+    }
+
+    /// The records in memory belong to the scope they were loaded for
+    /// until scopeChanged() moves the store. A save in between — the
+    /// account changed under a token refresh before the switch reached the
+    /// store — wrote them into the next account's works-v2.json.
+    func testSaveBeforeScopeChangedStaysInLoadedScope() throws {
+        var scope = "h|a@x"
+        let s = OfflineStore(apiProvider: { nil }, scopeProvider: { scope }, root: root)
+        try FileManager.default.createDirectory(at: s.dirURL(for: "w"),
+                                                withIntermediateDirectories: true)
+        try Data([1]).write(to: s.fileURL(folder: "w", name: "p.jpg"))
+        s.testPut(.init(folder: "w", pageCount: 1, cachedCount: 1, bytes: 1,
+                        thumb: nil, names: ["p.jpg"], addedAt: 1, lastReadAt: 1))
+        scope = "h|b@x"
+        s.touchRead(leaf: "w")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root
+            .appendingPathComponent("h%7Cb%40x")
+            .appendingPathComponent(OfflineStore.recordsFile).path))
+        s.scopeChanged()
+        XCTAssertTrue(s.records.isEmpty)
+        scope = "h|a@x"
+        s.scopeChanged()
+        XCTAssertNotNil(s.records["w"])
     }
 }
