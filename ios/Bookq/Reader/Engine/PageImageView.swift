@@ -42,6 +42,11 @@ final class PageImageView: UIView {
     private var spinnerTask: Task<Void, Never>?
     private(set) var failed = false
 
+    /// The bitmap on screen; nil while the page is an empty frame.
+    var displayedImage: UIImage? { imageView.image }
+    /// The ⚠ + 再読み込み overlay is up (only ever over an empty frame).
+    var isShowingFailure: Bool { !failureStack.isHidden }
+
     var frameColor: UIColor = UIColor(white: 0.12, alpha: 1) {
         didSet { applyFrameColor() }
     }
