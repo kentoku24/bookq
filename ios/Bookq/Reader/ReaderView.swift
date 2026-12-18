@@ -61,6 +61,11 @@ struct ReaderView: View {
     /// when the chase actually settles, making repeated-turn latency visible
     /// without changing production behavior when perf mode is off.
     @State private var activePageTurnToken: String?
+    /// Tap/key → target page image loaded span (first paint proxy) for the
+    /// current turn. Kept separate from the settle span so input-to-first-
+    /// image latency is visible independently of the chase duration.
+    @State private var activePageTurnImageKey: String?
+    @State private var activePageTurnImagePage: Int?
     /// Last accepted movement direction in spread-index space. The adaptive
     /// preheater keeps this corridor biased until a reverse turn replaces it.
     @State private var prefetchDirection = 1
@@ -333,6 +338,7 @@ struct ReaderView: View {
         return ZoomableImageView(
             url: url,
             fast: fast,
+            fullURL: imageURL(work: work, idx: idx, fast: false),
             retryable: true,
             onImageLoaded: { img in
                 let ar = img.size.width / max(img.size.height, 1)
@@ -341,6 +347,14 @@ struct ReaderView: View {
                 PerfMonitor.shared.endDeferred(
                     key: "reader|\(path)",
                     meta: ["outcome": "firstImage", "page": String(idx)])
+                if idx == activePageTurnImagePage,
+                   let imageKey = activePageTurnImageKey,
+                   PerfMonitor.shared.endDeferred(
+                       key: imageKey,
+                       meta: ["outcome": "firstImage", "page": String(idx)]) {
+                    activePageTurnImageKey = nil
+                    activePageTurnImagePage = nil
+                }
             },
             onZoomChange: { z in
                 if z { zoomedPages.insert(idx) } else { zoomedPages.remove(idx) }
@@ -843,16 +857,34 @@ struct ReaderView: View {
 
     // MARK: - Navigation
 
-    private func beginPageTurn(direction: Int, targetSpread: Int) {
+    private func beginPageTurn(direction: Int, targetSpread: Int,
+                               firstPage: Int? = nil) {
         cancelActivePageTurn(reason: "superseded")
+        let directionLabel = direction > 0 ? "forward" : "backward"
         activePageTurnToken = PerfMonitor.shared.begin(
             "bookq.ux.readerPageTurn",
             key: "\(path)#\(targetSpread)",
             animation: true,
             meta: [
-                "direction": direction > 0 ? "forward" : "backward",
+                "direction": directionLabel,
                 "targetSpread": String(targetSpread),
             ])
+        if let firstPage {
+            let imageKey = "pageTurnFirstImage|\(path)#\(targetSpread)"
+            PerfMonitor.shared.deferEnd(
+                PerfMonitor.shared.begin(
+                    "bookq.ux.pageTurnFirstImage",
+                    key: "\(path)#\(targetSpread)",
+                    animation: true,
+                    meta: [
+                        "direction": directionLabel,
+                        "targetSpread": String(targetSpread),
+                        "targetPage": String(firstPage),
+                    ]),
+                key: imageKey)
+            activePageTurnImageKey = imageKey
+            activePageTurnImagePage = firstPage
+        }
     }
 
     private func finishActivePageTurn() {
@@ -862,9 +894,15 @@ struct ReaderView: View {
     }
 
     private func cancelActivePageTurn(reason: String) {
-        guard let token = activePageTurnToken else { return }
-        PerfMonitor.shared.cancel(token, reason: reason)
-        activePageTurnToken = nil
+        if let token = activePageTurnToken {
+            PerfMonitor.shared.cancel(token, reason: reason)
+            activePageTurnToken = nil
+        }
+        if let key = activePageTurnImageKey {
+            PerfMonitor.shared.cancelDeferred(key: key, reason: reason)
+            activePageTurnImageKey = nil
+            activePageTurnImagePage = nil
+        }
     }
 
     /// Spread-granularity turn — web navTurn/goNext/goPrev. Every turn
@@ -905,7 +943,9 @@ struct ReaderView: View {
         }
         if target != posTarget {
             if let direction = measuredTurnDirection {
-                beginPageTurn(direction: direction, targetSpread: target)
+                beginPageTurn(
+                    direction: direction, targetSpread: target,
+                    firstPage: work.spreads[safe: target]?.first)
             }
             if animated {
                 animatePos(to: target)
@@ -1177,8 +1217,9 @@ struct ReaderView: View {
                 let names = try await namesForLeaf(ch.fullPath)
                 chapters[i].images = names.map { PageRef(name: $0, folder: ch.fullPath) }
             }
-            // Leaf reads update LRU timestamps (web lastReadAt).
-            for ch in chapters { offline.touchRead(leaf: ch.fullPath) }
+            // Leaf reads update LRU timestamps (web lastReadAt) in one batch
+            // write rather than rewriting works-v2.json per chapter.
+            offline.touchRead(leaves: chapters.map(\.fullPath))
 
             let w = ReaderWork.assemble(clickedPath: path, chapters: chapters,
                                       pageMode: openMode, spreadOffset: spreadOffset)

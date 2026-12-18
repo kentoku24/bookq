@@ -179,23 +179,34 @@ final class ZoomableImageContainerView: UIView, UIScrollViewDelegate {
 struct ZoomableImageView: UIViewRepresentable {
     var url: URL?
     var fast: Bool
+    /// Full-quality URL for the same page. Used as a no-downgrade guard: if
+    /// the page was already displayed at full quality, starting a turn must
+    /// not replace it with the fast rendition and fetch the page again.
+    var fullURL: URL? = nil
     var retryable: Bool = true
     var onImageLoaded: ((UIImage) -> Void)? = nil
     var onZoomChange: ((Bool) -> Void)? = nil
     var onPinchOut: (() -> Void)? = nil
     var onPinchState: ((Bool) -> Void)? = nil
 
-    private var request: ImageRequest? {
+    private func makeRequest(url: URL?, purpose: ImageRequest.Purpose) -> ImageRequest? {
         guard let url else { return nil }
         let width = URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?
             .first { $0.name == "w" }?
             .value
             .flatMap(Int.init)
-        return ImageRequest(
-            url: url,
-            purpose: fast ? .pageFast : .pageFull,
-            variantWidth: width)
+        return ImageRequest(url: url, purpose: purpose, variantWidth: width)
+    }
+
+    private var request: ImageRequest? {
+        guard let fastRequest = makeRequest(
+            url: url, purpose: fast ? .pageFast : .pageFull) else { return nil }
+        guard fast, let fullURL,
+              let fullRequest = makeRequest(url: fullURL, purpose: .pageFull),
+              RemoteImageLoader.shared.image(for: fullURL, purpose: .pageFull) != nil
+        else { return fastRequest }
+        return fullRequest
     }
 
     func makeUIView(context: Context) -> ZoomableImageContainerView {

@@ -277,13 +277,15 @@ final class LibraryStore: ObservableObject {
 
     /// Any usable download record at all.
     func hasAnyDownload() -> Bool {
-        offline?.allRecords.contains { $0.cachedCount > 0 } ?? false
+        offline?.records.values.contains { $0.cachedCount > 0 } ?? false
     }
 
-    /// `path`'s subtree (incl. its own record) holds a download.
+    /// `path`'s subtree (incl. its own record) holds a download. Iterates the
+    /// records dictionary directly — `allRecords` sorts on every call, which
+    /// made offline browse/body updates O(items × records log records).
     func subtreeHasDownload(_ path: String) -> Bool {
         guard let offline, !path.isEmpty else { return false }
-        return offline.allRecords.contains { rec in
+        return offline.records.values.contains { rec in
             rec.cachedCount > 0
                 && (BrowseModel.pathEquals(rec.folder, path)
                     || BrowseModel.pathHasPrefix(rec.folder, path + "/"))

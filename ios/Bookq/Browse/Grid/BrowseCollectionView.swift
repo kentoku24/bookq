@@ -2,6 +2,13 @@ import BookqCore
 import SwiftUI
 import UIKit
 
+/// UICollectionView that lets scrolling cancel button tracking inside cells.
+/// UIScrollView's default returns false for UIControl descendants, which
+/// leaves a full-cell button tracking after the finger has started scrolling.
+final class BrowseCollectionSurface: UICollectionView {
+    override func touchesShouldCancel(in view: UIView) -> Bool { true }
+}
+
 /// SwiftUI shell around a UICollectionView browse surface. Diffable data
 /// keeps identity stable, cells are reused, and UIKit prefetching warms cover
 /// bytes ahead of visibility without rebuilding the whole grid.
@@ -22,7 +29,7 @@ struct BrowseCollectionView: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.layoutMode = layoutMode
         coordinator.minimumColumnWidth = minimumColumnWidth
-        let collectionView = UICollectionView(
+        let collectionView = BrowseCollectionSurface(
             frame: .zero,
             collectionViewLayout: coordinator.makeLayout())
         collectionView.backgroundColor = .systemBackground
@@ -124,7 +131,11 @@ struct BrowseCollectionView: UIViewRepresentable {
             if !changedIDs.isEmpty, var current = dataSource?.snapshot() {
                 let valid = changedIDs.filter { current.itemIdentifiers.contains($0) }
                 if !valid.isEmpty {
-                    current.reloadItems(valid)
+                    // Reconfigure in place instead of reloading: reloadItems
+                    // dequeues a replacement cell and drops cover pixels / the
+                    // in-flight touch on the offline button during progress
+                    // updates. reconfigureItems updates the existing cell.
+                    current.reconfigureItems(valid)
                     dataSource?.apply(current, animatingDifferences: false)
                 }
             }

@@ -101,6 +101,10 @@ final class BrowseItemCell: UICollectionViewCell {
         [titleLabel, subtitleLabel, metadataLabel].forEach {
             $0.adjustsFontForContentSizeCategory = true
             $0.isUserInteractionEnabled = false
+            // The cell's main button already exposes the title as its
+            // accessibility label; keep sublabels out of VoiceOver so the
+            // title is not announced twice.
+            $0.isAccessibilityElement = false
             textStack.addArrangedSubview($0)
         }
 
