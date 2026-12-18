@@ -33,16 +33,9 @@ final class ImageDiskCacheTests: XCTestCase {
 
         try await cache.store(bytes, etag: nil, forKey: "c")
 
-        // Trim runs off the store path (detached, utility priority), so the
-        // eviction is observable asynchronously. Poll the directory rather
-        // than `entry(forKey:)`, which would touch B's access time.
-        for _ in 0..<750 {
-            let images = (try? FileManager.default.contentsOfDirectory(
-                at: root, includingPropertiesForKeys: nil))?
-                .filter { $0.pathExtension == "img" } ?? []
-            if images.count <= 2 { break }
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
+        // Trim runs off the store path; wait for its completion hook instead
+        // of polling the directory/timeouts so the test is deterministic.
+        await cache.waitForPendingTrim()
         let finalA = await cache.entry(forKey: "a")
         let finalB = await cache.entry(forKey: "b")
         let finalC = await cache.entry(forKey: "c")
