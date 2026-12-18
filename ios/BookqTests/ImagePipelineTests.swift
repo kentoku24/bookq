@@ -32,6 +32,11 @@ final class ImagePipelineTests: XCTestCase {
 
     private var diskRoot: URL { root.appendingPathComponent("disk", isDirectory: true) }
 
+    /// Sleep for a stub fetch that only cancellation may end. Far longer
+    /// than any test waits, so a loaded host cannot let it finish on its
+    /// own and turn "was cancelled" into "completed".
+    nonisolated private static let untilCancelled: UInt64 = 60_000_000_000
+
     private func makePipeline() -> ImagePipeline {
         ImagePipeline(diskRoot: diskRoot, memoryLimitBytes: 64 * 1024 * 1024,
                       aspectRatioFile: nil)
@@ -67,7 +72,11 @@ final class ImagePipelineTests: XCTestCase {
     }
 
     /// Polls `condition` every 10 ms until it holds or `timeout` passes.
-    private func waitUntil(timeout: TimeInterval = 3,
+    /// The limit is only a ceiling for a condition that never comes true
+    /// — a condition that holds returns at the next poll, so a generous
+    /// value costs nothing on a quiet host. 3 s timed out at 3.2–3.5 s
+    /// on a host running several builds at once (loadavg > 100).
+    private func waitUntil(timeout: TimeInterval = 30,
                            _ condition: @Sendable () async -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -141,7 +150,7 @@ final class ImagePipelineTests: XCTestCase {
         let pipeline = makePipeline()
         pipeline.configure(Self.config(fetch: { _ in
             calls.increment()
-            try await Task.sleep(nanoseconds: 2_000_000_000)
+            try await Task.sleep(nanoseconds: Self.untilCancelled)
             return png
         }))
         let request = ImageRequest(url: try Self.pageURL("a/1.png"), target: .original)
@@ -364,7 +373,7 @@ final class ImagePipelineTests: XCTestCase {
         pipeline.configure(Self.config(fetch: { _ in
             calls.increment()
             do {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
+                try await Task.sleep(nanoseconds: Self.untilCancelled)
             } catch {
                 fetchCancelled.increment()
                 throw error
@@ -404,7 +413,7 @@ final class ImagePipelineTests: XCTestCase {
         slow.configure(Self.config(fetch: { _ in
             calls.increment()
             do {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
+                try await Task.sleep(nanoseconds: Self.untilCancelled)
             } catch {
                 fetchCancelled.increment()
                 throw error
