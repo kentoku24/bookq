@@ -102,12 +102,15 @@ final class AppModel: ObservableObject {
         // stored value for that one session — the next cold start falls
         // back to the stale one. Writing it through @AppStorage makes the
         // injected URL persist.
-        if let injected = Self.injectedServerURL(),
-           injected != config.serverURLString {
+        let injectedURL = Self.injectedServerURL()
+        if let injected = injectedURL, injected != config.serverURLString {
             print("[bookq] serverURL injected → \(injected)")
             config.serverURLString = injected
         }
-        auth.restore()
+        // An injected URL repoints the app without the logout every other
+        // server switch performs: the stored pair is restored only when it
+        // was minted by the server the app now points at.
+        auth.restore(boundTo: config.baseURL, allowUnbound: injectedURL == nil)
         // Definitive session death (refresh rejected 400/401) — Android
         // AppModel.sessionExpired parity: a live Ready session drops to
         // Login; AuthManager already ran logout().
@@ -124,7 +127,8 @@ final class AppModel: ObservableObject {
             auth.testSeed(TokenPair(TokenPairResponse(
                 access_token: token, token_type: "Bearer",
                 expires_in: 3600,
-                refresh_token: Self.injectedTestRefreshToken() ?? "")))
+                refresh_token: Self.injectedTestRefreshToken() ?? "")),
+                origin: config.baseURL)
         }
         // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
         // every launch starts from clean persisted state. Local keys are
