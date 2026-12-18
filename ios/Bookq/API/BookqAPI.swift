@@ -312,22 +312,40 @@ final class BookqAPI: Sendable {
         encodedURL(encodedPath, query: query)
     }
 
-    /// Authenticated image fetch used by `RemoteImageView` and the
-    /// offline downloader. Reader pages and archive entries can be tens of
-    /// MB, and solid-RAR page extraction decompresses every preceding entry
+    /// Authenticated image GET — the image pipeline's fetch. Passing
+    /// `ifNoneMatch` (the ETag the disk cache holds) makes it conditional:
+    /// an unchanged image answers 304 → `.notModified`, without a body.
+    /// viewer-rs sends an ETag with every `/image`, `/view` and `/thumb`
+    /// 200 and answers a matching If-None-Match with 304 (after the auth
+    /// check, so the Bearer rides along — and a 401 is refreshed once like
+    /// any request). Reader pages and archive entries can be tens of MB,
+    /// and solid-RAR page extraction decompresses every preceding entry
     /// server-side — far beyond the 60s default request timeout.
-    func imageData(url: URL) async throws -> Data {
+    func imageFetch(url: URL, ifNoneMatch: String? = nil) async throws -> ImageFetchResult {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 300
         if let token = tokenProvider() {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
+        if let ifNoneMatch {
+            req.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
+        }
         let (data, resp) = try await send(req)
+        if ifNoneMatch != nil, resp.statusCode == 304 { return .notModified }
         guard resp.statusCode == 200 else {
             throw APIError.status(resp.statusCode)
         }
-        return data
+        return .data(data, etag: resp.value(forHTTPHeaderField: "ETag"))
+    }
+
+    /// Unconditional image bytes — the offline downloader.
+    func imageData(url: URL) async throws -> Data {
+        switch try await imageFetch(url: url) {
+        case .data(let data, _): return data
+        // Not sent without If-None-Match; kept a failure all the same.
+        case .notModified: throw APIError.status(304)
+        }
     }
 
     // MARK: - Reading position / visibility
@@ -452,6 +470,14 @@ enum TreeResult {
     /// `kind` is "tree" (full) or "children" (shallow); generation always
     /// present in v1 envelopes.
     case nodes(kind: String, nodes: [TreeNode], generation: Int, etag: String?)
+    case notModified
+}
+
+/// One image GET (`BookqAPI.imageFetch`).
+enum ImageFetchResult: Sendable, Equatable {
+    /// 200: the bytes and the ETag the server sent with them.
+    case data(Data, etag: String?)
+    /// 304 to a conditional request: the cached bytes are still current.
     case notModified
 }
 

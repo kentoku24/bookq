@@ -173,4 +173,50 @@ final class BookqAPITests: XCTestCase {
         try? await apiWithReporter(v).health()
         XCTAssertEqual(v.ok, 0); XCTAssertEqual(v.fail, 0)
     }
+
+    /// Image GET: a 200 hands back the ETag; with `ifNoneMatch` the ETag
+    /// rides If-None-Match (next to the Bearer) and a 304 maps to
+    /// `.notModified`. The offline downloader's `imageData` stays
+    /// unconditional.
+    func testImageFetchIsConditionalWithIfNoneMatch() async throws {
+        StubURLProtocol.handler = { req in
+            if req.value(forHTTPHeaderField: "If-None-Match") == "\"e1\"" {
+                return StubURLProtocol.Response(status: 304, body: Data())
+            }
+            return StubURLProtocol.Response(status: 200, body: Data([1, 2, 3]),
+                                            headers: ["ETag": "\"e1\""])
+        }
+        let api = BookqAPI(baseURL: URL(string: "http://unit.test")!,
+                           session: StubURLProtocol.session(),
+                           tokenProvider: { "t1" })
+        let url = api.pageURL(folder: "a", name: "1.png", original: false)
+
+        let fresh = try await api.imageFetch(url: url)
+        XCTAssertEqual(fresh, .data(Data([1, 2, 3]), etag: "\"e1\""))
+        XCTAssertNil(StubURLProtocol.requests.last?.request
+            .value(forHTTPHeaderField: "If-None-Match"))
+
+        let again = try await api.imageFetch(url: url, ifNoneMatch: "\"e1\"")
+        XCTAssertEqual(again, .notModified)
+        let sent = try XCTUnwrap(StubURLProtocol.requests.last?.request)
+        XCTAssertEqual(sent.value(forHTTPHeaderField: "If-None-Match"), "\"e1\"")
+        XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer t1")
+
+        let bytes = try await api.imageData(url: url)
+        XCTAssertEqual(bytes, Data([1, 2, 3]))
+        XCTAssertNil(StubURLProtocol.requests.last?.request
+            .value(forHTTPHeaderField: "If-None-Match"))
+    }
+
+    /// Any other status is an error carrying the status, conditional or not.
+    func testImageFetchMapsOtherStatuses() async throws {
+        StubURLProtocol.handler = { _ in StubURLProtocol.Response(status: 404, body: Data()) }
+        let url = StubURLProtocol.api().pageURL(folder: "a", name: "gone.png", original: true)
+        do {
+            _ = try await StubURLProtocol.api().imageFetch(url: url, ifNoneMatch: "\"e1\"")
+            XCTFail("expected a status error")
+        } catch APIError.status(let status) {
+            XCTAssertEqual(status, 404)
+        }
+    }
 }

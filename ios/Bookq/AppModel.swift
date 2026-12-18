@@ -340,7 +340,9 @@ final class AppModel: ObservableObject {
         let offlineFiles = offline.fileIndex
         ImagePipeline.shared.configure(ImagePipeline.Configuration(
             scope: scope,
-            fetch: { url in try await handle.imageData(url: url) },
+            fetch: { url, ifNoneMatch in
+                try await handle.imageFetch(url: url, ifNoneMatch: ifNoneMatch)
+            },
             offlineFile: { url in
                 // SW cache-first equivalent: a downloaded page wins over
                 // the network. Resolved from the store's thread-safe
@@ -663,10 +665,10 @@ final class ImageAPIHandle: Sendable {
         api.withLock { $0 = newValue }
     }
 
-    func imageData(url: URL) async throws -> Data {
+    func imageFetch(url: URL, ifNoneMatch: String?) async throws -> ImageFetchResult {
         guard let current = api.withLock({ $0 }) else {
             throw ImagePipelineError.notConfigured
         }
-        return try await current.imageData(url: url)
+        return try await current.imageFetch(url: url, ifNoneMatch: ifNoneMatch)
     }
 }

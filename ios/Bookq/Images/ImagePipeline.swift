@@ -86,6 +86,13 @@ enum ImagePipelineError: Error, Equatable {
 /// background thread — the main thread never decodes and never does file
 /// I/O for an image.
 ///
+/// Bytes served from the disk cache are re-checked with the server in the
+/// background once a day (`If-None-Match` with the stored ETag) — the
+/// caller gets the cached bytes at once and never waits for it. A 304
+/// moves the stamp forward; changed bytes replace the cached ones and
+/// every decode of the old bytes is dropped (stale-while-revalidate: what
+/// is on screen stays, the next load shows the new image).
+///
 /// The actor only does bookkeeping (job tables, waiter lists, slot
 /// queues). File reads/writes, hashing and decoding run in detached
 /// tasks, and the network fetch is an awaited nonisolated closure, so the
@@ -95,8 +102,10 @@ actor ImagePipeline {
         /// "host|email" — the same scope string the offline and progress
         /// stores use.
         var scope: String
-        /// `BookqAPI.imageData` (Bearer + one 401 refresh).
-        var fetch: @Sendable (URL) async throws -> Data
+        /// `BookqAPI.imageFetch` (Bearer + one 401 refresh). The second
+        /// argument is the ETag to send as `If-None-Match` — nil for a
+        /// plain fetch, the cached ETag for a revalidation.
+        var fetch: @Sendable (URL, String?) async throws -> ImageFetchResult
         /// Downloaded pages (`OfflineFileIndex.candidateFile(for:)`). May
         /// name a file that does not exist; a failed read falls through to
         /// the byte cache and the network. Must not hop to the main actor.
@@ -122,6 +131,8 @@ actor ImagePipeline {
     /// min(physical memory / 8, 384 MB): a screen-sized page is ~10–20 MB
     /// RGBA, so this holds the prefetch window plus the visible spread on
     /// every supported device without inviting jetsam on 4 GB phones.
+    /// `ImageMemoryCache` gives a quarter of it to thumbnails (covers) and
+    /// the rest to pages, so pages can never evict the library's covers.
     static var defaultMemoryLimitBytes: Int {
         min(Int(clamping: ProcessInfo.processInfo.physicalMemory / 8), 384 * 1024 * 1024)
     }
@@ -133,6 +144,14 @@ actor ImagePipeline {
     static let writesPerTrimCheck = 32
     static let networkConcurrency = 6
     static let decodeConcurrency = 3
+    /// Conditional requests in flight at once. They have their own slots,
+    /// so a burst of stale covers never holds the network slots visible
+    /// pages wait for.
+    static let revalidationConcurrency = 2
+    /// Revalidations queued or running at once. A stale disk hit past this
+    /// is not re-checked this time; the next time it is read from disk
+    /// tries again.
+    static let maxPendingRevalidations = 64
     /// A byte fetch whose last waiter left survives this long before it
     /// is cancelled — a view that re-requests the same URL at a new size
     /// (cancel old task, start new one) must not restart the download.
@@ -154,6 +173,9 @@ actor ImagePipeline {
     private let memory: ImageMemoryCache
     private let aspectRatios: AspectRatioStore
     private let diskRoot: URL
+    /// Bumped by `clearDiskCache`; a write issued before a clear is
+    /// dropped instead of landing in the emptied cache.
+    private let diskGeneration = ImageDiskGeneration()
 
     // MARK: Actor-isolated bookkeeping
 
@@ -175,6 +197,14 @@ actor ImagePipeline {
         }
     }
 
+    /// A data job's result: the bytes, and the version of the URL's bytes
+    /// (`ImageMemoryCache.version(for:)`) taken before they were read — the
+    /// decodes made from them are stored under that version.
+    private struct LoadedBytes: Sendable {
+        let data: Data
+        let version: UInt64
+    }
+
     private final class DataJob {
         let id: UInt64
         let url: URL
@@ -183,7 +213,7 @@ actor ImagePipeline {
         /// that created it, so prefetch fetches run nearest-first.
         let seq: UInt64
         var priority: ImagePriority
-        var waiters: [UInt64: CheckedContinuation<Data, any Error>] = [:]
+        var waiters: [UInt64: CheckedContinuation<LoadedBytes, any Error>] = [:]
         var task: Task<Void, Never>?
         var graceTask: Task<Void, Never>?
 
@@ -196,7 +226,34 @@ actor ImagePipeline {
         }
     }
 
-    private enum SlotKind: Sendable { case network, decode }
+    /// A background conditional request for bytes served from the disk
+    /// cache. Nobody waits on it, so it is not cancelled when a view goes
+    /// away — only when the epoch moves on.
+    private final class RevalidationJob {
+        let id: UInt64
+        let epoch: UInt64
+        var task: Task<Void, Never>?
+
+        init(id: UInt64, epoch: UInt64) {
+            self.id = id
+            self.epoch = epoch
+        }
+    }
+
+    /// What a revalidation learned.
+    private enum RevalidationOutcome: Sendable {
+        /// 304, or another answer about this image (404, …): keep the
+        /// cached bytes; they are not asked about again for an interval.
+        case keep
+        /// 200 with a body (maybe the same bytes under a new ETag).
+        case replaced(Data, etag: String?)
+        /// No answer: pause every revalidation (`RevalidationBackoff`).
+        case unreachable
+        /// Cancelled (scope change, logout).
+        case abandoned
+    }
+
+    private enum SlotKind: Sendable { case network, decode, revalidation }
 
     private struct SlotRequest {
         let ticket: UInt64
@@ -240,12 +297,21 @@ actor ImagePipeline {
     private var prefetchSet: Set<ImageRequest> = []
     private var networkSlots = SlotLimiter(limit: ImagePipeline.networkConcurrency)
     private var decodeSlots = SlotLimiter(limit: ImagePipeline.decodeConcurrency)
+    private var revalidationSlots = SlotLimiter(limit: ImagePipeline.revalidationConcurrency)
+    private var revalidations: [URL: RevalidationJob] = [:]
+    private var revalidationBackoff: RevalidationBackoff
+    private let revalidationPolicy = ImageRevalidationPolicy()
     private var writesSinceTrimCheck = 0
     private var trimming = false
+    /// Leftovers of an interrupted clear are deleted once per process.
+    private var trashPurged = false
 
-    /// Designated init — tests pass a temp `diskRoot` and nil
-    /// `aspectRatioFile` (in-memory ratios).
-    init(diskRoot: URL, memoryLimitBytes: Int, aspectRatioFile: URL?) {
+    /// Designated init — tests pass a temp `diskRoot`, nil
+    /// `aspectRatioFile` (in-memory ratios) and, where the pause length
+    /// matters, a `revalidationBackoff` with a long base.
+    init(diskRoot: URL, memoryLimitBytes: Int, aspectRatioFile: URL?,
+         revalidationBackoff: RevalidationBackoff = RevalidationBackoff()) {
+        self.revalidationBackoff = revalidationBackoff
         let memory = ImageMemoryCache(costLimit: memoryLimitBytes)
         self.memory = memory
         self.diskRoot = diskRoot
@@ -280,6 +346,7 @@ actor ImagePipeline {
         memory.removeAll()
         Task {
             await self.abortStaleJobs()
+            await self.purgeDiskTrashOnce()
             await self.trimDiskIfNeeded()
         }
     }
@@ -396,13 +463,30 @@ actor ImagePipeline {
         }.value
     }
 
+    /// Revalidations queued or running — for tests.
+    var pendingRevalidationCount: Int { revalidations.count }
+
     /// Deletes the byte cache of every scope (memory is separate — see
-    /// `clearMemory`).
+    /// `clearMemory`). The cache reads empty the moment the root is moved
+    /// aside, a write of bytes fetched before the clear is dropped, and a
+    /// deletion cut short is finished on the next launch
+    /// (`ImageDiskCache.clear`).
     func clearDiskCache() async {
         let root = diskRoot
+        let gate = diskGeneration
         writesSinceTrimCheck = 0
         await Task.detached(priority: .utility) {
-            ImageDiskCache.removeAll(root: root)
+            ImageDiskCache.clear(root: root, gate: gate)
+        }.value
+    }
+
+    /// Finishes a clear an earlier process did not complete.
+    private func purgeDiskTrashOnce() async {
+        guard !trashPurged else { return }
+        trashPurged = true
+        let root = diskRoot
+        await Task.detached(priority: .utility) {
+            ImageDiskCache.purgeTrash(root: root)
         }.value
     }
 
@@ -455,14 +539,16 @@ actor ImagePipeline {
 
     private func runDecodeJob(id: UInt64, request: ImageRequest, epoch: UInt64) async {
         let result: Result<DecodedImage, any Error>
+        var version: UInt64 = 0
         do {
-            let data = try await bytes(for: request, decodeJobID: id, epoch: epoch)
+            let loaded = try await bytes(for: request, decodeJobID: id, epoch: epoch)
+            version = loaded.version
             let (priority, seq) = order(ofDecodeJob: id, request)
             try await acquireSlot(.decode, ticket: id, priority: priority, seq: seq)
             let decoded: DecodedImage
             do {
                 decoded = try await Self.decodeDetached(
-                    data, request: request, priority: priority, ratios: aspectRatios)
+                    loaded.data, request: request, priority: priority, ratios: aspectRatios)
             } catch {
                 releaseSlot(.decode)
                 throw error
@@ -472,7 +558,7 @@ actor ImagePipeline {
         } catch {
             result = .failure(error)
         }
-        finishDecodeJob(id: id, request: request, epoch: epoch, result: result)
+        finishDecodeJob(id: id, request: request, epoch: epoch, version: version, result: result)
     }
 
     private static func decodeDetached(_ data: Data, request: ImageRequest,
@@ -486,7 +572,7 @@ actor ImagePipeline {
     }
 
     private func finishDecodeJob(id: UInt64, request: ImageRequest, epoch: UInt64,
-                                 result: Result<DecodedImage, any Error>) {
+                                 version: UInt64, result: Result<DecodedImage, any Error>) {
         var job: DecodeJob?
         if let live = decodeJobs[request], live.id == id {
             job = live
@@ -498,11 +584,14 @@ actor ImagePipeline {
         case .success(let image):
             // Even an orphaned job (its waiters cancelled) keeps the
             // bitmap when the epoch still matches — the work is done.
-            let stored = storeInMemory(image, for: request, epoch: epoch)
-            for continuation in waiters.values {
-                if stored {
-                    continuation.resume(returning: image)
-                } else {
+            switch storeInMemory(image, for: request, epoch: epoch, version: version) {
+            case .stored, .superseded:
+                // Superseded: the server replaced the bytes while this
+                // decoded. The waiters still get what they asked for
+                // (stale-while-revalidate); only the cache refuses it.
+                for continuation in waiters.values { continuation.resume(returning: image) }
+            case .staleEpoch:
+                for continuation in waiters.values {
                     continuation.resume(throwing: ImagePipelineError.cancelled)
                 }
             }
@@ -513,16 +602,19 @@ actor ImagePipeline {
         }
     }
 
+    private enum StoreOutcome { case stored, superseded, staleEpoch }
+
     /// Inserts under the epoch lock: a `configure`/`reset` racing this
     /// call either happens first (epoch mismatch → not stored) or after
-    /// (its memory purge removes the entry).
+    /// (its memory purge removes the entry). The memory cache refuses
+    /// the image when the URL's bytes were replaced after `version` was
+    /// taken.
     private func storeInMemory(_ image: DecodedImage, for request: ImageRequest,
-                               epoch: UInt64) -> Bool {
+                               epoch: UInt64, version: UInt64) -> StoreOutcome {
         let memory = self.memory
-        return sync.withLock { s -> Bool in
-            guard s.epoch == epoch else { return false }
-            memory.insert(image, for: request)
-            return true
+        return sync.withLock { s -> StoreOutcome in
+            guard s.epoch == epoch else { return .staleEpoch }
+            return memory.insert(image, for: request, version: version) ? .stored : .superseded
         }
     }
 
@@ -548,7 +640,7 @@ actor ImagePipeline {
 
     /// Waits for the URL's bytes as one waiter of its (shared) data job.
     private func bytes(for request: ImageRequest, decodeJobID: UInt64,
-                       epoch: UInt64) async throws -> Data {
+                       epoch: UInt64) async throws -> LoadedBytes {
         if Task.isCancelled { throw CancellationError() }
         let (priority, seq) = order(ofDecodeJob: decodeJobID, request)
         guard let job = dataJob(for: request.url, priority: priority, seq: seq, epoch: epoch)
@@ -558,7 +650,7 @@ actor ImagePipeline {
         let waiterID = makeID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<Data, any Error>) in
+                (continuation: CheckedContinuation<LoadedBytes, any Error>) in
                 guard dataJobs[url]?.id == jobID else {
                     continuation.resume(throwing: ImagePipelineError.cancelled)
                     return
@@ -602,10 +694,14 @@ actor ImagePipeline {
 
     private func runDataJob(id: UInt64, url: URL, epoch: UInt64,
                             configuration: Configuration) async {
-        let result: Result<Data, any Error>
+        // Before any byte is read: a replacement landing after this point
+        // makes the decodes of these bytes stale (`ImageMemoryCache`).
+        let version = memory.version(for: url)
+        let result: Result<LoadedBytes, any Error>
         do {
-            result = .success(try await loadBytes(
-                jobID: id, url: url, epoch: epoch, configuration: configuration))
+            let data = try await loadBytes(
+                jobID: id, url: url, epoch: epoch, configuration: configuration)
+            result = .success(LoadedBytes(data: data, version: version))
         } catch {
             result = .failure(error)
         }
@@ -622,28 +718,40 @@ actor ImagePipeline {
             return data
         }
         try Task.checkCancellation()
-        // 2. Byte cache of this scope.
+        // 2. Byte cache of this scope. The generation is taken before the
+        //    bytes are, so bytes fetched across a clear are never stored.
         let root = diskRoot
         let scope = configuration.scope
-        if let data = await Task.detached(priority: .userInitiated, operation: {
+        let generation = diskGeneration.current
+        if let cached = await Task.detached(priority: .userInitiated, operation: {
             ImageDiskCache(root: root, scope: scope).read(url)
         }).value {
-            return data
+            // Served now; re-checked in the background when due.
+            revalidateIfDue(url: url, cached: cached, epoch: epoch,
+                            generation: generation, configuration: configuration)
+            return cached.data
         }
         try Task.checkCancellation()
         // 3. Network.
         let (priority, seq) = order(ofDataJob: jobID, url)
         try await acquireSlot(.network, ticket: jobID, priority: priority, seq: seq)
-        let fetched: Data
+        let fetched: ImageFetchResult
         do {
-            fetched = try await configuration.fetch(url)
+            fetched = try await configuration.fetch(url, nil)
         } catch {
             releaseSlot(.network)
             throw error
         }
         releaseSlot(.network)
-        persist(fetched, for: url, scope: scope, epoch: epoch)
-        return fetched
+        // A 304 answers only a conditional request; without a validator
+        // there is nothing to fall back on.
+        guard case .data(let data, let etag) = fetched else {
+            throw ImagePipelineError.unavailable(status: 304)
+        }
+        // The server answered: whatever paused revalidation is over.
+        revalidationBackoff.recordSuccess()
+        persist(data, etag: etag, for: url, scope: scope, epoch: epoch, generation: generation)
+        return data
     }
 
     private func order(ofDataJob id: UInt64, _ url: URL) -> (ImagePriority, UInt64) {
@@ -660,24 +768,167 @@ actor ImagePipeline {
     }
 
     /// Fire-and-forget atomic write of freshly fetched bytes. Skipped when
-    /// the epoch moved on (logout / server switch) or the bytes are not an
+    /// the epoch moved on (logout / server switch), the disk cache was
+    /// cleared since `generation` was taken, or the bytes are not an
     /// image — failures are never stored.
-    private func persist(_ data: Data, for url: URL, scope: String, epoch: UInt64) {
+    private func persist(_ data: Data, etag: String?, for url: URL, scope: String,
+                         epoch: UInt64, generation: UInt64) {
         let root = diskRoot
         let sync = self.sync
-        writesSinceTrimCheck += 1
-        let checkTrim = writesSinceTrimCheck >= Self.writesPerTrimCheck
-        if checkTrim { writesSinceTrimCheck = 0 }
+        let gate = diskGeneration
+        let checkTrim = countWriteForTrim()
         Task.detached(priority: .utility) {
             guard ImageDecoder.looksLikeImage(data),
                   sync.withLock({ $0.epoch }) == epoch else { return }
-            ImageDiskCache(root: root, scope: scope).write(data, for: url)
+            ImageDiskCache(root: root, scope: scope).write(
+                data, etag: etag, validatedAt: Date(), for: url,
+                generation: generation, gate: gate)
             if checkTrim { await self.trimDiskIfNeeded() }
         }
     }
 
+    /// Counts one cache write; true on every `writesPerTrimCheck`-th, when
+    /// the writer should check the disk size afterwards.
+    private func countWriteForTrim() -> Bool {
+        writesSinceTrimCheck += 1
+        guard writesSinceTrimCheck >= Self.writesPerTrimCheck else { return false }
+        writesSinceTrimCheck = 0
+        return true
+    }
+
+    // MARK: - Revalidation
+
+    /// Starts a background conditional request for bytes just served from
+    /// the disk cache, when they are due (`ImageRevalidationPolicy`) and
+    /// revalidation is not paused after the server could not be reached
+    /// (`RevalidationBackoff`). One per URL at a time. Never delays the
+    /// caller — it already has the cached bytes.
+    private func revalidateIfDue(url: URL, cached: ImageDiskCache.Entry, epoch: UInt64,
+                                 generation: UInt64, configuration: Configuration) {
+        let now = Date()
+        guard let etag = cached.etag,
+              revalidationPolicy.needsRevalidation(
+                etag: etag, validatedAt: cached.validatedAt, now: now),
+              revalidationBackoff.allows(at: now) else { return }
+        if let existing = revalidations[url] {
+            if existing.epoch == epoch { return }
+            abortRevalidation(existing, url: url)
+        }
+        guard revalidations.count < Self.maxPendingRevalidations else { return }
+        let id = makeID()
+        let job = RevalidationJob(id: id, epoch: epoch)
+        revalidations[url] = job
+        let cachedBytes = cached.data
+        job.task = Task(priority: .utility) {
+            let outcome = await self.conditionalFetch(
+                id: id, url: url, etag: etag, configuration: configuration)
+            await self.apply(outcome, url: url, cachedBytes: cachedBytes, epoch: epoch,
+                             generation: generation, scope: configuration.scope)
+            self.finishRevalidation(id: id, url: url)
+        }
+    }
+
+    /// The `If-None-Match` request, on a revalidation slot at low priority.
+    private func conditionalFetch(id: UInt64, url: URL, etag: String,
+                                  configuration: Configuration) async -> RevalidationOutcome {
+        do {
+            try await acquireSlot(.revalidation, ticket: id, priority: .low, seq: id)
+        } catch {
+            return .abandoned
+        }
+        defer { releaseSlot(.revalidation) }
+        do {
+            switch try await configuration.fetch(url, etag) {
+            case .notModified: return .keep
+            case .data(let data, let freshETag): return .replaced(data, etag: freshETag)
+            }
+        } catch {
+            return Self.revalidationOutcome(of: error)
+        }
+    }
+
+    private static func revalidationOutcome(of error: any Error) -> RevalidationOutcome {
+        if error is CancellationError { return .abandoned }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return .abandoned }
+        if let api = error as? APIError {
+            switch api {
+            case .status(let status), .unauthorized(let status):
+                return RevalidationFailure.classify(status: status) == .answered
+                    ? .keep : .unreachable
+            case .decode, .protocolError:
+                return .unreachable
+            }
+        }
+        return .unreachable
+    }
+
+    /// Records what the revalidation learned — in the backoff, on disk,
+    /// and (for replaced bytes) in memory. Nothing is written once the
+    /// epoch moved on: the request ran under the previous account.
+    private func apply(_ outcome: RevalidationOutcome, url: URL, cachedBytes: Data,
+                       epoch: UInt64, generation: UInt64, scope: String) async {
+        guard currentEpoch == epoch, !Task.isCancelled else { return }
+        let disk = ImageDiskCache(root: diskRoot, scope: scope)
+        let gate = diskGeneration
+        let sync = self.sync
+        switch outcome {
+        case .abandoned:
+            return
+        case .unreachable:
+            revalidationBackoff.recordFailure(at: Date())
+        case .keep:
+            revalidationBackoff.recordSuccess()
+            await Task.detached(priority: .utility) {
+                guard sync.withLock({ $0.epoch }) == epoch else { return }
+                disk.markValidated(url, at: Date(), generation: generation, gate: gate)
+            }.value
+        case .replaced(let fresh, let freshETag):
+            let checkTrim = countWriteForTrim()
+            let verdict = await Task.detached(priority: .utility) { () -> ReplaceVerdict in
+                // A 200 that is not an image is a proxy or portal page,
+                // not the server answering for this image.
+                guard ImageDecoder.looksLikeImage(fresh) else { return .notAnImage }
+                guard sync.withLock({ $0.epoch }) == epoch else { return .stale }
+                let changed = fresh != cachedBytes
+                let stored = disk.write(fresh, etag: freshETag, validatedAt: Date(), for: url,
+                                        generation: generation, gate: gate)
+                if !stored && changed {
+                    // Do not keep serving bytes the server has replaced.
+                    disk.remove(url, generation: generation, gate: gate)
+                }
+                return changed ? .changed : .unchanged
+            }.value
+            switch verdict {
+            case .notAnImage:
+                revalidationBackoff.recordFailure(at: Date())
+            case .stale:
+                break
+            case .changed:
+                revalidationBackoff.recordSuccess()
+                // After the disk write: a load from now on reads the new
+                // bytes, and a decode of the old ones still in flight is
+                // refused by the memory cache.
+                memory.invalidate(url)
+            case .unchanged:
+                revalidationBackoff.recordSuccess()
+            }
+            if checkTrim { await trimDiskIfNeeded() }
+        }
+    }
+
+    private enum ReplaceVerdict: Sendable { case notAnImage, stale, changed, unchanged }
+
+    private func finishRevalidation(id: UInt64, url: URL) {
+        if revalidations[url]?.id == id { revalidations[url] = nil }
+    }
+
+    private func abortRevalidation(_ job: RevalidationJob, url: URL) {
+        if revalidations[url]?.id == job.id { revalidations[url] = nil }
+        job.task?.cancel()
+    }
+
     private func finishDataJob(id: UInt64, url: URL, epoch: UInt64,
-                               result: Result<Data, any Error>) {
+                               result: Result<LoadedBytes, any Error>) {
         guard let job = dataJobs[url], job.id == id else { return }
         dataJobs[url] = nil
         job.graceTask?.cancel()
@@ -686,9 +937,9 @@ actor ImagePipeline {
         let current = currentEpoch == epoch
         for continuation in waiters.values {
             switch result {
-            case .success(let data):
+            case .success(let bytes):
                 if current {
-                    continuation.resume(returning: data)
+                    continuation.resume(returning: bytes)
                 } else {
                     continuation.resume(throwing: ImagePipelineError.cancelled)
                 }
@@ -728,11 +979,16 @@ actor ImagePipeline {
     }
 
     /// After `configure`/`reset`: every job of an older epoch is cancelled
-    /// and its waiters released with `.cancelled`.
+    /// and its waiters released with `.cancelled`. The revalidation pause
+    /// is lifted too — the new scope may well be another server.
     private func abortStaleJobs() async {
         let epoch = currentEpoch
         for job in Array(decodeJobs.values) where job.epoch != epoch { abortDecodeJob(job) }
         for job in Array(dataJobs.values) where job.epoch != epoch { abortDataJob(job) }
+        for (url, job) in revalidations where job.epoch != epoch {
+            abortRevalidation(job, url: url)
+        }
+        revalidationBackoff.recordSuccess()
     }
 
     // MARK: - Concurrency slots
@@ -741,6 +997,7 @@ actor ImagePipeline {
         switch kind {
         case .network: return body(&networkSlots)
         case .decode: return body(&decodeSlots)
+        case .revalidation: return body(&revalidationSlots)
         }
     }
 
@@ -822,101 +1079,5 @@ actor ImagePipeline {
         }
         if let url = error as? URLError, url.code == .cancelled { return .cancelled }
         return .unavailable(status: nil)
-    }
-}
-
-// MARK: - Memory cache
-
-/// Decoded bitmaps keyed by URL + target, plus a small per-URL index of
-/// which targets are cached so a request can be served by a larger
-/// decode of the same page. NSCache is thread-safe; the index has its own
-/// lock — hence `@unchecked Sendable`.
-final class ImageMemoryCache: @unchecked Sendable {
-    private final class Entry {
-        let image: DecodedImage
-        init(_ image: DecodedImage) { self.image = image }
-    }
-
-    /// Bounds the index; past this many URLs it is simply reset (lookups
-    /// then fall back to exact keys until it refills).
-    private static let maxIndexedURLs = 4096
-    private static let maxVariantsPerURL = 6
-
-    private let cache = NSCache<NSString, Entry>()
-    private let variants = OSAllocatedUnfairLock<[String: [ImageRequest.Target]]>(initialState: [:])
-
-    init(costLimit: Int) {
-        cache.totalCostLimit = max(costLimit, 1)
-    }
-
-    private static func key(_ urlKey: String, _ target: ImageRequest.Target) -> NSString {
-        // A space never appears in an absoluteString, so the join is unambiguous.
-        switch target {
-        case .fit(let width, let height): return "\(urlKey) fit:\(width)x\(height)" as NSString
-        case .original: return "\(urlKey) original" as NSString
-        }
-    }
-
-    func insert(_ image: DecodedImage, for request: ImageRequest) {
-        let urlKey = request.url.absoluteString
-        let px = image.pixelSize
-        let cost = max(Int(px.width * px.height * 4), 1)
-        cache.setObject(Entry(image), forKey: Self.key(urlKey, request.target), cost: cost)
-        let target = request.target
-        variants.withLock { index in
-            if index[urlKey] == nil, index.count >= Self.maxIndexedURLs {
-                index.removeAll(keepingCapacity: true)
-            }
-            var list = index[urlKey] ?? []
-            list.removeAll { $0 == target }
-            list.append(target)
-            if list.count > Self.maxVariantsPerURL {
-                list.removeFirst(list.count - Self.maxVariantsPerURL)
-            }
-            index[urlKey] = list
-        }
-    }
-
-    /// Exact hit, else the smallest cached decode of the same URL that
-    /// still covers the request.
-    func covering(_ request: ImageRequest) -> DecodedImage? {
-        let urlKey = request.url.absoluteString
-        if let exact = cache.object(forKey: Self.key(urlKey, request.target)) {
-            return exact.image
-        }
-        var best: DecodedImage?
-        for target in targets(for: urlKey) where target != request.target {
-            guard let entry = cache.object(forKey: Self.key(urlKey, target)),
-                  entry.image.covers(request.target) else { continue }
-            if let current = best, Self.area(current) <= Self.area(entry.image) { continue }
-            best = entry.image
-        }
-        return best
-    }
-
-    /// The most detailed cached decode of `url`, at any target.
-    func largest(for url: URL) -> DecodedImage? {
-        let urlKey = url.absoluteString
-        var best: DecodedImage?
-        for target in targets(for: urlKey) {
-            guard let entry = cache.object(forKey: Self.key(urlKey, target)) else { continue }
-            if let current = best, Self.area(current) >= Self.area(entry.image) { continue }
-            best = entry.image
-        }
-        return best
-    }
-
-    func removeAll() {
-        cache.removeAllObjects()
-        variants.withLock { $0.removeAll() }
-    }
-
-    private func targets(for urlKey: String) -> [ImageRequest.Target] {
-        variants.withLock { $0[urlKey] ?? [] }
-    }
-
-    private static func area(_ image: DecodedImage) -> CGFloat {
-        let px = image.pixelSize
-        return px.width * px.height
     }
 }
