@@ -23,6 +23,8 @@ actor ImageDiskCache {
     private let capacityBytes: Int64
     private let fileManager: FileManager
     private(set) var mutationGeneration = 0
+    private var trimScheduled = false
+    private var approximateTotalBytes: Int64?
 
     private var clearingMarkerURL: URL {
         root.deletingLastPathComponent()
@@ -49,10 +51,6 @@ actor ImageDiskCache {
 
     private func metadataURL(for key: String) -> URL {
         root.appendingPathComponent(baseName(for: key) + ".json")
-    }
-
-    private func metadataURL(forDataURL url: URL) -> URL {
-        url.deletingPathExtension().appendingPathExtension("json")
     }
 
     private func readMetadata(_ url: URL) -> Metadata? {
@@ -89,14 +87,16 @@ actor ImageDiskCache {
               let data = try? Data(contentsOf: dataURL),
               meta.byteCount == data.count else { return nil }
 
-        var touched = meta
-        touched.accessedAt = Date().timeIntervalSince1970
-        try? writeMetadata(touched, to: metaURL)
+        // Touch the payload's modification date (a cheap metadata syscall)
+        // instead of rewriting the JSON metadata on every read. Background
+        // trim uses this date for LRU ordering, avoiding hot-path JSON I/O.
+        let now = Date()
+        try? fileManager.setAttributes([.modificationDate: now], ofItemAtPath: dataURL.path)
         return DiskImageEntry(
             data: data,
             etag: meta.etag,
             fetchedAt: Date(timeIntervalSince1970: meta.fetchedAt),
-            accessedAt: Date(timeIntervalSince1970: touched.accessedAt))
+            accessedAt: now)
     }
 
     /// Read plus the actor mutation generation that produced it. Pipeline
@@ -122,7 +122,81 @@ actor ImageDiskCache {
             fetchedAt: now,
             accessedAt: now,
             byteCount: data.count), to: metadataURL(for: key))
-        trimIfNeeded()
+        if approximateTotalBytes == nil {
+            approximateTotalBytes = totalImageBytes()
+        }
+        approximateTotalBytes = (approximateTotalBytes ?? 0) + Int64(data.count)
+        if (approximateTotalBytes ?? 0) > capacityBytes {
+            scheduleTrim()
+        }
+    }
+
+    /// Trimming walks the directory and deletes files. It must never block the
+    /// store/read path that a visible image is waiting on, so it runs detached
+    /// at utility priority; only one trim is in flight per scoped cache.
+    private func scheduleTrim() {
+        guard !trimScheduled else { return }
+        trimScheduled = true
+        let root = self.root
+        let capacity = self.capacityBytes
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            Self.trim(root: root, limit: capacity)
+            Task { await self?.finishTrim() }
+        }
+    }
+
+    private func finishTrim() {
+        trimScheduled = false
+        approximateTotalBytes = nil
+    }
+
+    private func totalImageBytes() -> Int64 {
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]) else { return 0 }
+        return files.reduce(0) { total, url in
+            guard url.pathExtension == "img" else { return total }
+            return total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    /// Off-actor LRU trim. Only `.img` file sizes and modification dates are
+    /// inspected; JSON metadata is not read (nor needed) on the trim path.
+    private static func trim(root: URL, limit: Int64, targetFraction: Double = 0.8) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]) else { return }
+
+        struct Row {
+            var dataURL: URL
+            var metaURL: URL
+            var bytes: Int64
+            var accessed: Date
+        }
+
+        var rows: [Row] = []
+        var total: Int64 = 0
+        for url in files where url.pathExtension == "img" {
+            let values = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let bytes = Int64(values?.fileSize ?? 0)
+            rows.append(Row(
+                dataURL: url,
+                metaURL: url.deletingPathExtension().appendingPathExtension("json"),
+                bytes: bytes,
+                accessed: values?.contentModificationDate ?? .distantPast))
+            total += bytes
+        }
+        guard total > limit else { return }
+        rows.sort { $0.accessed < $1.accessed }
+        let target = Int64(Double(limit) * targetFraction)
+        for row in rows where total > target {
+            try? fm.removeItem(at: row.dataURL)
+            try? fm.removeItem(at: row.metaURL)
+            total -= row.bytes
+        }
     }
 
     /// A 304 still proves freshness. Move validation/access time forward so
@@ -188,37 +262,4 @@ actor ImageDiskCache {
         try removeAll()
     }
 
-    private func trimIfNeeded() {
-        guard let files = try? fileManager.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]) else { return }
-
-        struct Row {
-            var dataURL: URL
-            var metaURL: URL
-            var bytes: Int64
-            var accessedAt: TimeInterval
-        }
-
-        var rows: [Row] = []
-        var total: Int64 = 0
-        for url in files where url.pathExtension == "img" {
-            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            let meta = readMetadata(metadataURL(forDataURL: url))
-            rows.append(Row(
-                dataURL: url,
-                metaURL: metadataURL(forDataURL: url),
-                bytes: size,
-                accessedAt: meta?.accessedAt ?? 0))
-            total += size
-        }
-
-        rows.sort { $0.accessedAt < $1.accessedAt }
-        for row in rows where total > capacityBytes {
-            try? fileManager.removeItem(at: row.dataURL)
-            try? fileManager.removeItem(at: row.metaURL)
-            total -= row.bytes
-        }
-    }
 }

@@ -64,9 +64,10 @@ final class ImagePipelineTests: XCTestCase {
     }
 
     private func request(_ path: String,
-                         purpose: ImageRequest.Purpose = .pageFull) -> ImageRequest {
+                         purpose: ImageRequest.Purpose = .pageFull,
+                         variantWidth: Int? = nil) -> ImageRequest {
         ImageRequest(url: URL(string: "https://example.test/view/\(path)")!,
-                     purpose: purpose)
+                     purpose: purpose, variantWidth: variantWidth)
     }
 
     private func waitUntil(
@@ -577,6 +578,86 @@ final class ImagePipelineTests: XCTestCase {
         let count = await stub.count
         XCTAssertEqual(count, 3,
                        "the second clear must empty the active cache instead of resurrecting the pre-restart namespace")
+    }
+
+    func testCoverAndFastDecodeDownsampleWhileFullKeepsSourceSize() async {
+        let large = pngData(width: 1200, height: 600)
+        let stub = FetchStub { _, _ in .data(large, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let cover = ImageRequest(
+            url: URL(string: "https://example.test/thumb/cover.png?w=400")!,
+            purpose: .cover, variantWidth: 400)
+        let fast = request("p.png", purpose: .pageFast, variantWidth: 300)
+        let full = request("p.png", purpose: .pageFull)
+
+        let coverImage = await pipeline.load(cover)
+        let fastImage = await pipeline.load(fast)
+        let fullImage = await pipeline.load(full)
+
+        XCTAssertNotNil(coverImage)
+        let coverEdge = max(coverImage!.size.width * coverImage!.scale,
+                            coverImage!.size.height * coverImage!.scale)
+        XCTAssertLessThanOrEqual(coverEdge, 1024.5)
+        XCTAssertNotNil(fastImage)
+        let fastEdge = max(fastImage!.size.width * fastImage!.scale,
+                           fastImage!.size.height * fastImage!.scale)
+        XCTAssertLessThanOrEqual(fastEdge, 300.5)
+        XCTAssertNotNil(fullImage)
+        XCTAssertEqual(fullImage!.size.width * fullImage!.scale, 1200, accuracy: 1.5)
+    }
+
+    func testCorruptOfflineBytesFallBackToNetwork() async throws {
+        let root = tempRoot()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let broken = root.appendingPathComponent("broken-page.bin")
+        try Data([0, 1, 2, 3]).write(to: broken)
+        let png = self.png
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, offlineResolver: { _ in broken })
+        let req = request("a/page.png")
+
+        let image = await pipeline.load(req)
+
+        XCTAssertNotNil(image, "corrupt offline bytes must not permanently block the page")
+        let count = await stub.count
+        XCTAssertEqual(count, 1, "network fallback fetches exactly once")
+    }
+
+    func testVisibleLoadRaisesPriorityOfExistingPrefetchTask() async {
+        let png = self.png
+        let stub = FetchStub { url, _ in
+            if url.absoluteString.contains("blocker") {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            return .data(png, etag: nil)
+        }
+        let pipeline = makePipeline(
+            root: tempRoot(), stub: stub, networkLimit: 1)
+        let blocker = request("blocker.png")
+        let target = request("target.png")
+        let low = request("low.png")
+
+        let blockerTask = Task { await pipeline.warm(blocker) }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        pipeline.prefetch([target], namespace: "reader-decode", decode: true)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let lowTask = Task { await pipeline.warm(low) }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let visibleTask = Task { await pipeline.load(target) }
+
+        let image = await visibleTask.value
+        await blockerTask.value
+        await lowTask.value
+
+        XCTAssertNotNil(image)
+        let calls = await stub.calls.map(\.url)
+        let targetIndex = calls.firstIndex(of: target.url.absoluteString)
+        let lowIndex = calls.firstIndex(of: low.url.absoluteString)
+        XCTAssertNotNil(targetIndex)
+        XCTAssertNotNil(lowIndex)
+        XCTAssertTrue(targetIndex! < lowIndex!,
+                      "visible target must overtake queued low-priority warm: \(calls)")
     }
 
 }
