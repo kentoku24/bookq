@@ -146,7 +146,10 @@ def make_handler(state: CollectorState):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--host", default="0.0.0.0")
+    # Loopback default: uploads carry a per-run unguessable token but the
+    # fixture server behind the measured traffic has no auth. Binding LAN by
+    # default would expose the measurement apparatus to the network.
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--token", required=True)
     args = parser.parse_args()
