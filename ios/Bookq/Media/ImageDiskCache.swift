@@ -51,6 +51,8 @@ actor ImageDiskCache {
     private var writesDuringInitialEstimate: [URL: Int64] = [:]
     private var initialEstimateWaiters: [CheckedContinuation<Void, Never>] = []
     private var activeTrimToken: ImageDiskTrimToken?
+    private let initialScanHookForTesting: (@Sendable () async -> Void)?
+    private let trimSnapshotHookForTesting: (@Sendable () async -> Void)?
 
     private var clearingMarkerURL: URL {
         root.deletingLastPathComponent()
@@ -59,15 +61,21 @@ actor ImageDiskCache {
 
     init(root: URL,
          capacityBytes: Int64 = 1_000_000_000,
-         fileManager: FileManager = .default) {
+         fileManager: FileManager = .default,
+         initialScanHookForTesting: (@Sendable () async -> Void)? = nil,
+         trimSnapshotHookForTesting: (@Sendable () async -> Void)? = nil) {
         self.root = root
         self.capacityBytes = capacityBytes
         self.fileManager = fileManager
+        self.initialScanHookForTesting = initialScanHookForTesting
+        self.trimSnapshotHookForTesting = trimSnapshotHookForTesting
         // Measure an existing directory off the actor. The first store after
         // launch/scope creation must not block the network permit on a
         // synchronous directory walk of thousands of files.
         let root = self.root
+        let scanHook = self.initialScanHookForTesting
         Task.detached(priority: .utility) { [weak self] in
+            if let scanHook { await scanHook() }
             let sizes = Self.scanImageSizes(root: root)
             await self?.finishInitialEstimate(sizes)
         }
@@ -103,19 +111,28 @@ actor ImageDiskCache {
     /// directory removal, complete that removal inside the actor before any
     /// read/write. The marker is tiny and is written before deletion starts,
     /// so an interrupted clear cannot resurrect stale bytes on next launch.
-    private func recoverInterruptedClearIfNeeded() {
-        guard fileManager.fileExists(atPath: clearingMarkerURL.path) else { return }
-        try? removeAll()
+    /// Reset every estimate/trim bookkeeping item that a clear invalidates.
+    /// Used both by an explicit clear and by recovery of a clear interrupted
+    /// in a previous process.
+    private func resetForClearState() {
+        activeTrimToken?.cancel()
+        bytesWrittenDuringTrim = 0
+        approximateTotalBytes = 0
         if initialEstimatePending {
-            // A scan launched in init may have sampled the files that the
-            // interrupted clear was supposed to remove. Start fresh instead.
+            // A scan launched in init may have sampled files that the clear
+            // was supposed to remove. Start fresh instead.
             initialEstimatePending = false
             writesDuringInitialEstimate.removeAll()
-            approximateTotalBytes = 0
             let waiters = initialEstimateWaiters
             initialEstimateWaiters.removeAll()
             waiters.forEach { $0.resume() }
         }
+    }
+
+    private func recoverInterruptedClearIfNeeded() {
+        guard fileManager.fileExists(atPath: clearingMarkerURL.path) else { return }
+        try? removeAll()
+        resetForClearState()
     }
 
     private var interruptedClearActive: Bool {
@@ -239,9 +256,19 @@ actor ImageDiskCache {
         activeTrimToken = token
         let root = self.root
         let capacity = self.capacityBytes
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let remaining = Self.trim(root: root, limit: capacity, token: token)
-            Task { await self?.finishTrim(remaining: remaining, token: token) }
+        let snapshotHook = trimSnapshotHookForTesting
+        Task.detached(priority: .utility) { [weak self] in
+            let snapshot = Self.collectTrimRows(root: root)
+            if let snapshotHook { await snapshotHook() }
+            let remaining: Int64?
+            if let snapshot {
+                remaining = Self.evictOldest(
+                    rows: snapshot.rows, total: snapshot.total,
+                    limit: capacity, targetFraction: 0.8, token: token)
+            } else {
+                remaining = nil
+            }
+            await self?.finishTrim(remaining: remaining, token: token)
         }
     }
 
@@ -325,16 +352,14 @@ actor ImageDiskCache {
     /// Returns the remaining payload bytes after trimming (nil if the
     /// directory could not be read), so the actor can update its estimate
     /// without another directory scan.
-    @discardableResult
-    private static func trim(root: URL, limit: Int64,
-                             targetFraction: Double = 0.8,
-                             token: ImageDiskTrimToken? = nil) -> Int64? {
+    private static func collectTrimRows(
+        root: URL
+    ) -> (rows: [TrimRow], total: Int64)? {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]) else { return nil }
-
         var rows: [TrimRow] = []
         var total: Int64 = 0
         for url in files where url.pathExtension == "img" {
@@ -342,8 +367,17 @@ actor ImageDiskCache {
             rows.append(row)
             total += row.bytes
         }
-        return evictOldest(rows: rows, total: total, limit: limit,
-                           targetFraction: targetFraction, token: token)
+        return (rows, total)
+    }
+
+    @discardableResult
+    private static func trim(root: URL, limit: Int64,
+                             targetFraction: Double = 0.8,
+                             token: ImageDiskTrimToken? = nil) -> Int64? {
+        guard let snapshot = collectTrimRows(root: root) else { return nil }
+        return evictOldest(rows: snapshot.rows, total: snapshot.total,
+                           limit: limit, targetFraction: targetFraction,
+                           token: token)
     }
 
     /// Bound total compressed bytes across every server/account scope below
@@ -432,16 +466,7 @@ actor ImageDiskCache {
     /// already-enqueued pre-clear writes no-ops once they reach the actor.
     func clear() throws {
         mutationGeneration += 1
-        activeTrimToken?.cancel()
-        bytesWrittenDuringTrim = 0
-        approximateTotalBytes = 0
-        if initialEstimatePending {
-            initialEstimatePending = false
-            writesDuringInitialEstimate.removeAll()
-            let waiters = initialEstimateWaiters
-            initialEstimateWaiters.removeAll()
-            waiters.forEach { $0.resume() }
-        }
+        resetForClearState()
         try fileManager.createDirectory(
             at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: clearingMarkerURL, options: .atomic)

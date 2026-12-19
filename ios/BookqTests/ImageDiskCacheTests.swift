@@ -156,28 +156,92 @@ final class ImageDiskCacheTests: XCTestCase {
     }
 
     /// The first estimate after cache creation is scanned off the actor and
-    /// reconciled with writes that arrive while the scan is in flight.
-    func testInitialEstimateReconcilesExistingFilesAndConcurrentWrite() async throws {
+    /// reconciles a same-size overwrite that happened during the scan. A
+    /// double-counted estimate would exceed capacity and evict an entry.
+    func testInitialEstimateReconcilesOverwriteDuringBlockedScan() async throws {
         let root = tempRoot()
         let seed = ImageDiskCache(root: root, capacityBytes: 1_000_000)
         let bytes = Data(repeating: 1, count: 10)
-        try await seed.store(bytes, etag: nil, forKey: "oldest")
+        try await seed.store(bytes, etag: nil, forKey: "a")
         try await Task.sleep(nanoseconds: 20_000_000)
-        try await seed.store(bytes, etag: nil, forKey: "older")
+        try await seed.store(bytes, etag: nil, forKey: "b")
+        await seed.waitForInitialEstimate()
 
-        // Capacity 25 with 10+10 existing + 10 new = 30: the initial estimate
-        // must schedule a trim, and trim must evict only the oldest entry.
-        let cache = ImageDiskCache(root: root, capacityBytes: 25)
-        try await cache.store(Data(repeating: 2, count: 10), etag: nil, forKey: "new")
+        let scanGate = DiskTestGate()
+        let cache = ImageDiskCache(
+            root: root, capacityBytes: 25,
+            initialScanHookForTesting: { await scanGate.enterAndWait() })
+        await scanGate.waitUntilEntered()
+        // Overwrite an existing payload with the same byte count while the
+        // initial scan is paused. The correct total stays 20 (capacity 25).
+        let replacement = Data(repeating: 2, count: 10)
+        try await cache.store(replacement, etag: nil, forKey: "a")
+        await scanGate.release()
         await cache.waitForInitialEstimate()
         await cache.waitForPendingTrim()
 
-        let oldest = await cache.entry(forKey: "oldest")
-        let older = await cache.entry(forKey: "older")
-        let new = await cache.entry(forKey: "new")
-        XCTAssertNil(oldest)
-        XCTAssertNotNil(older)
-        XCTAssertNotNil(new)
+        let a = await cache.entry(forKey: "a")
+        let b = await cache.entry(forKey: "b")
+        XCTAssertEqual(a?.data, replacement)
+        XCTAssertNotNil(b, "same-size overwrite must not be double counted into a trim")
+    }
+
+    /// A clear while a trim snapshot is paused cancels that trim before it
+    /// deletes anything; a file rewritten to an old snapshot path survives.
+    func testClearDuringTrimCancelsStaleSnapshotDeletion() async throws {
+        let root = tempRoot()
+        let snapshotGate = DiskTestGate()
+        let cache = ImageDiskCache(
+            root: root, capacityBytes: 25,
+            trimSnapshotHookForTesting: { await snapshotGate.enterAndWait() })
+        await cache.waitForInitialEstimate()
+        let bytes = Data(repeating: 1, count: 10)
+        try await cache.store(bytes, etag: nil, forKey: "a")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try await cache.store(bytes, etag: nil, forKey: "b")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try await cache.store(bytes, etag: nil, forKey: "c")
+        await snapshotGate.waitUntilEntered()
+
+        try await cache.clear()
+        let replacement = Data(repeating: 2, count: 5)
+        try await cache.store(replacement, etag: nil, forKey: "a")
+        await snapshotGate.release()
+        await cache.waitForPendingTrim()
+
+        let entry = await cache.entry(forKey: "a")
+        XCTAssertEqual(entry?.data, replacement,
+                       "canceled trim must not delete a post-clear rewrite")
+    }
+
+    /// Recovering an interrupted clear also cancels an active trim and resets
+    /// the estimate so a rewritten file is neither counted stale nor deleted.
+    func testInterruptedClearRecoveryCancelsActiveTrim() async throws {
+        let root = tempRoot()
+        let snapshotGate = DiskTestGate()
+        let cache = ImageDiskCache(
+            root: root, capacityBytes: 25,
+            trimSnapshotHookForTesting: { await snapshotGate.enterAndWait() })
+        await cache.waitForInitialEstimate()
+        let bytes = Data(repeating: 1, count: 10)
+        try await cache.store(bytes, etag: nil, forKey: "a")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try await cache.store(bytes, etag: nil, forKey: "b")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try await cache.store(bytes, etag: nil, forKey: "c")
+        await snapshotGate.waitUntilEntered()
+
+        let marker = root.deletingLastPathComponent()
+            .appendingPathComponent(".\(root.lastPathComponent).clearing")
+        try Data().write(to: marker)
+        let replacement = Data(repeating: 3, count: 5)
+        try await cache.store(replacement, etag: nil, forKey: "a")
+        await snapshotGate.release()
+        await cache.waitForPendingTrim()
+
+        let entry = await cache.entry(forKey: "a")
+        XCTAssertEqual(entry?.data, replacement,
+                       "recovered clear must cancel the old snapshot trim")
     }
 
     func testGlobalTrimEvictsOldestAcrossScopes() async throws {
@@ -222,4 +286,32 @@ final class ImageDiskCacheTests: XCTestCase {
         XCTAssertEqual(rewritten?.data, Data([4, 5, 6]))
     }
 
+}
+
+private actor DiskTestGate {
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var entered = false
+    private var released = false
+
+    func enterAndWait() async {
+        entered = true
+        let waiters = enteredWaiters
+        enteredWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { enteredWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
 }
