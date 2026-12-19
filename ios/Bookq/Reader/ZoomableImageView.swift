@@ -184,7 +184,7 @@ struct ZoomableImageView: UIViewRepresentable {
     /// not replace it with the fast rendition and fetch the page again.
     var fullURL: URL? = nil
     var retryable: Bool = true
-    var onImageLoaded: ((UIImage) -> Void)? = nil
+    var onImageLoaded: ((UIImage, ImageRequest.Purpose) -> Void)? = nil
     var onZoomChange: ((Bool) -> Void)? = nil
     var onPinchOut: (() -> Void)? = nil
     var onPinchState: ((Bool) -> Void)? = nil
@@ -241,7 +241,7 @@ struct ZoomableImageView: UIViewRepresentable {
     final class Coordinator {
         private(set) var request: ImageRequest?
         var retryable = true
-        var onImageLoaded: ((UIImage) -> Void)?
+        var onImageLoaded: ((UIImage, ImageRequest.Purpose) -> Void)?
         private var task: Task<Void, Never>?
 
         func load(_ request: ImageRequest?, in view: ZoomableImageContainerView) {
@@ -255,7 +255,7 @@ struct ZoomableImageView: UIViewRepresentable {
             if let cached = RemoteImageLoader.shared.image(
                 for: request.url, purpose: request.purpose) {
                 view.setImage(cached)
-                notify(cached)
+                notify(cached, purpose: request.purpose)
                 if !RemoteImageLoader.shared.needsRevalidation(
                     for: request.url, purpose: request.purpose) {
                     return
@@ -272,7 +272,7 @@ struct ZoomableImageView: UIViewRepresentable {
                       let view else { return }
                 if let image {
                     view.setImage(image)
-                    self.notify(image)
+                    self.notify(image, purpose: request.purpose)
                 } else {
                     view.showFailure(retryable: self.retryable)
                 }
@@ -287,10 +287,10 @@ struct ZoomableImageView: UIViewRepresentable {
             task?.cancel()
         }
 
-        private func notify(_ image: UIImage) {
+        private func notify(_ image: UIImage, purpose: ImageRequest.Purpose) {
             guard let onImageLoaded else { return }
             DispatchQueue.main.async {
-                onImageLoaded(image)
+                onImageLoaded(image, purpose)
             }
         }
     }

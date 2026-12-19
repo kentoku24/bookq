@@ -75,6 +75,9 @@ struct PerfSessionMeta: Codable {
     var configuration: String
     var fixture: String?
     var redactPaths: Bool
+    /// UIScreen maximum refresh rate at session start (60/120). Report uses
+    /// 1000/maxRefreshHz as expected frame time instead of measured p50.
+    var maxRefreshHz: Int
 }
 
 /// Measurement-only UX performance recorder. The recorder is runtime-gated:
@@ -365,7 +368,8 @@ final class PerfMonitor: ObservableObject {
             systemVersion: UIDevice.current.systemVersion,
             configuration: configuration.configuration,
             fixture: configuration.fixture,
-            redactPaths: configuration.redactPaths)
+            redactPaths: configuration.redactPaths,
+            maxRefreshHz: max(UIScreen.main.maximumFramesPerSecond, 1))
     }
 
     /// Write the complete in-memory session. Flush happens only on explicit

@@ -181,7 +181,7 @@ def load_sessions(root):
     return records
 
 
-def aggregate_events(events, frames):
+def aggregate_events(events, frames, max_refresh_hz=None):
     spans = {}
     for name in SPANS:
         vals = [e.get("durationMs") for e in events
@@ -200,10 +200,14 @@ def aggregate_events(events, frames):
     all_dt = [f.get("dtMs", 0) for f in frames]
     scroll_dt = [f.get("dtMs", 0) for f in frames if f.get("scroll")]
     scroll_stats = stats(scroll_dt)
-    # Judge hitches against the session's own expected frame interval (p50),
-    # at 1.5x. A fixed 33.4ms threshold misses a dropped 60Hz frame (33.33ms)
-    # and also misclassifies ProMotion 120Hz frames; p90 can hide a <10% tail.
-    expected_frame = max(1.0, scroll_stats.get("p50") or 16.7)
+    # Expected frame interval comes from the display's max refresh rate when
+    # recorded. Falling back to the session's measured p50 lets a slow UI
+    # redefine its own deadline; using the max refresh rate keeps 120Hz
+    # budgets honest even when the app only reaches 60Hz.
+    if max_refresh_hz and float(max_refresh_hz) > 0:
+        expected_frame = 1000.0 / float(max_refresh_hz)
+    else:
+        expected_frame = max(1.0, scroll_stats.get("p50") or 16.7)
     hitch_threshold = expected_frame * 1.5
     hitches = [v for v in scroll_dt if v > hitch_threshold]
     hitch_ms = sum(max(0, v - expected_frame) for v in hitches)
@@ -212,6 +216,7 @@ def aggregate_events(events, frames):
         "frames": len(frames),
         "all": stats(all_dt),
         "scroll": scroll_stats,
+        "maxRefreshHz": int(max_refresh_hz) if max_refresh_hz else None,
         "expectedFrameMs": expected_frame,
         "hitchThresholdMs": hitch_threshold,
         "scrollHitchCount": len(hitches),
@@ -231,10 +236,21 @@ def aggregate_records(records):
         bucket["events"].extend(r["events"])
         bucket["frames"].extend(r["frames"])
         bucket["sessions"] += 1
+    def refresh_rate(rows):
+        hz = [int(r["meta"].get("maxRefreshHz") or 0) for r in rows]
+        hz = [v for v in hz if v > 0]
+        return max(hz) if hz else None
+
+    scenario_records_map = {}
+    for r in records:
+        scenario_records_map.setdefault(r["meta"]["scenario"], []).append(r)
     return {
-        "all": aggregate_events(all_events, all_frames),
+        "all": aggregate_events(all_events, all_frames, refresh_rate(records)),
         "byScenario": {
-            name: {**aggregate_events(v["events"], v["frames"]), "sessions": v["sessions"]}
+            name: {**aggregate_events(
+                v["events"], v["frames"],
+                refresh_rate(scenario_records_map.get(name, []))),
+                "sessions": v["sessions"]}
             for name, v in sorted(by_scenario.items())
         },
     }
@@ -330,8 +346,31 @@ def normalize_metrics(records, xctest_metrics):
 
     for metric_id, spec in METRICS.items():
         scenario = spec["scenario"]
+        extra = {}
         if metric_id == "coverLoad.duration_ms":
             app_values = cover_values(records)
+        elif metric_id == "pageTurnFirstImage.duration_ms":
+            # Preloaded pages have near-zero wait regardless of decode speed;
+            # keep them out of the comparable first-image latency metric.
+            app_values = []
+            preloaded_tiers = {}
+            for r in scenario_records(records, scenario):
+                for e in r["events"]:
+                    if (e.get("type") == "span"
+                            and e.get("name") == spec["span"]
+                            and e.get("durationMs") is not None
+                            and e.get("meta", {}).get("outcome")
+                                not in ("cancelled", "failed")):
+                        meta = e.get("meta", {})
+                        if meta.get("preloaded") == "1":
+                            tier = meta.get("tier") or "unknown"
+                            preloaded_tiers[tier] = preloaded_tiers.get(tier, 0) + 1
+                        else:
+                            app_values.append(e["durationMs"])
+            extra = {
+                "preloadedExcludedCount": sum(preloaded_tiers.values()),
+                "preloadedExcludedByTier": preloaded_tiers,
+            }
         else:
             app_values = []
             for r in scenario_records(records, scenario):
@@ -342,14 +381,18 @@ def normalize_metrics(records, xctest_metrics):
             "label": spec["label"],
             "source": "xctest-signpost" if xvals.get(metric_id) else "in-app-jsonl",
             "appCount": len(app_values),
+            **extra,
         }
 
     scroll_events = []
     scroll_frames = []
-    for r in scenario_records(records, "scroll"):
+    scroll_records = scenario_records(records, "scroll")
+    for r in scroll_records:
         scroll_events.extend(r["events"])
         scroll_frames.extend(r["frames"])
-    scroll_agg = aggregate_events(scroll_events, scroll_frames)["frames"]
+    scroll_hz = [int(r["meta"].get("maxRefreshHz") or 0) for r in scroll_records]
+    scroll_hz = max([v for v in scroll_hz if v > 0], default=None)
+    scroll_agg = aggregate_events(scroll_events, scroll_frames, scroll_hz)["frames"]
     ratio = scroll_agg.get("scrollHitchTimeRatio")
     normalized["scroll.hitchTimeRatio"] = {
         **stats([ratio] if ratio is not None else []),

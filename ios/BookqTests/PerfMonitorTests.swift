@@ -100,6 +100,9 @@ final class PerfMonitorTests: XCTestCase {
             with: Data(contentsOf: dir.appendingPathComponent("session.json"))) as? [String: Any]
         XCTAssertEqual(meta?["schema"] as? Int, 1)
         XCTAssertEqual(meta?["fixture"] as? String, "ios-perf-v1")
+        let maxRefresh = meta?["maxRefreshHz"] as? Int
+        XCTAssertNotNil(maxRefresh)
+        XCTAssertGreaterThan(maxRefresh ?? 0, 0)
     }
 
 

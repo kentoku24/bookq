@@ -15,6 +15,9 @@ struct VerticalSlider: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var dragging = false
+    /// GestureState is guaranteed by SwiftUI to reset when the gesture is
+    /// cancelled (not only onEnded), so use it to unwind edit state too.
+    @GestureState private var gestureActive = false
     private let thumbDiameter: CGFloat = 26
     private let trackWidth: CGFloat = 4
     /// Hit-strip width centered on the track. The rail column is wider
@@ -48,6 +51,7 @@ struct VerticalSlider: View {
             }
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($gestureActive) { _, active, _ in active = true }
                     .onChanged { v in
                         if !dragging {
                             dragging = true
@@ -63,6 +67,12 @@ struct VerticalSlider: View {
                         }
                     }
             )
+            .onChange(of: gestureActive) { _, active in
+                if !active, dragging {
+                    dragging = false
+                    onEditingChanged(false)
+                }
+            }
             .frame(maxWidth: .infinity)
         }
         .opacity(enabled ? 1 : 0.35)
