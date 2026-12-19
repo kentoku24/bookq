@@ -1,6 +1,40 @@
 import BookqCore
 import SwiftUI
 
+/// Cache key for the per-level cell models. Revisions are cheap integers
+/// bumped by the owning stores; unrelated SwiftUI updates (scroll, pair/toast
+/// state) keep the same key and reuse the built models instead of rebuilding
+/// every cell.
+struct BrowseLevelCacheKey: Equatable {
+    var path: String
+    var query: String
+    var layoutRaw: String
+    var apiBaseURL: URL?
+    var libraryRevision: Int
+    var progressRevision: Int
+    var offlineRevision: Int
+    var visibilityHidden: Set<String>
+    var visibilityShowAll: Bool
+    var visibilityTopLevelRevision: Int
+}
+
+@MainActor
+final class BrowseLevelCache: ObservableObject {
+    private var cachedKey: BrowseLevelCacheKey?
+    private var cachedItems: [BrowseCellModel] = []
+    private(set) var buildCount = 0
+
+    func items(for key: BrowseLevelCacheKey,
+               build: () -> [BrowseCellModel]) -> [BrowseCellModel] {
+        if key == cachedKey { return cachedItems }
+        let built = build()
+        cachedKey = key
+        cachedItems = built
+        buildCount += 1
+        return built
+    }
+}
+
 /// One browse level: reusable collection cells for folder tiles + "read
 /// self" tiles for mixed children. Mirrors `render.js` tile ordering
 /// (folders, then images) while UIKit owns reuse, diffing, and prefetch.
@@ -22,6 +56,7 @@ struct FolderLevelView: View {
     @State private var query = ""
     @State private var saveError: String?
     @State private var partialOffline: BrowsePartialOfflineSelection?
+    @StateObject private var levelCache = BrowseLevelCache()
 
     var body: some View {
         if searchExternal {
@@ -112,8 +147,21 @@ struct FolderLevelView: View {
 
     private func grid(folders: [(path: String, node: TreeNode)],
                       selfTiles: [(path: String, node: TreeNode)]) -> some View {
-        let items = folders.map { folderModel(path: $0.path, node: $0.node) }
-            + selfTiles.map { selfTileModel(path: $0.path, node: $0.node) }
+        let key = BrowseLevelCacheKey(
+            path: path,
+            query: query,
+            layoutRaw: model.config.layoutMode.rawValue,
+            apiBaseURL: model.api?.baseURL,
+            libraryRevision: library.contentRevision,
+            progressRevision: progress.revision,
+            offlineRevision: offline.viewRevision,
+            visibilityHidden: visibility.hiddenRoots,
+            visibilityShowAll: visibility.showAll,
+            visibilityTopLevelRevision: visibility.topLevelRevision)
+        let items = levelCache.items(for: key) {
+            folders.map { folderModel(path: $0.path, node: $0.node) }
+                + selfTiles.map { selfTileModel(path: $0.path, node: $0.node) }
+        }
         return BrowseCollectionView(
             items: items,
             layoutMode: model.config.layoutMode,

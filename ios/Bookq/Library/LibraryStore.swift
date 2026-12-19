@@ -57,6 +57,10 @@ final class LibraryStore: ObservableObject {
     private var derivedDirty = true
     private var derivedTree: [TreeNode] = []
     private var derivedIndex: BrowseIndex?
+    /// Monotonic counter bumped whenever tree/offline/online inputs change so
+    /// browse views can cache their per-cell models across unrelated SwiftUI
+    /// updates (e.g. scrolling, pair/status changes).
+    private(set) var contentRevision = 0
     private var offlineRecordsCancellable: AnyCancellable?
     private var onlineStateCancellable: AnyCancellable?
     private(set) var derivedBuildCount = 0
@@ -253,6 +257,7 @@ final class LibraryStore: ObservableObject {
 
     private func invalidateDerived() {
         derivedDirty = true
+        contentRevision &+= 1
     }
 
     /// Cached structural snapshot + index. LibraryStore is MainActor-confined,

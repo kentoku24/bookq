@@ -24,7 +24,10 @@ final class ReadingProgressStore: ObservableObject {
     /// Keys are `ServerPathEncoding` ASCII keys, never raw server paths.
     /// Use `entry(for:)` for path lookup; iterating code must decode the key
     /// before displaying or transmitting it.
-    @Published private(set) var entries: [String: Entry] = [:]
+    @Published private(set) var entries: [String: Entry] = [:] {
+        didSet { revision &+= 1 }
+    }
+    private(set) var revision = 0
 
     private struct PersistedEntries: Codable {
         var version: Int

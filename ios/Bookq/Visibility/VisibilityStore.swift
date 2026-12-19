@@ -56,6 +56,7 @@ final class VisibilityStore: ObservableObject {
     /// never re-apply after the reset.
     private var accountEpoch = 0
     private var topLevel: Set<String> = []
+    private(set) var topLevelRevision = 0
 
     private let apiProvider: () -> BookqAPI?
     private let fm = FileManager.default
@@ -368,7 +369,12 @@ final class VisibilityStore: ObservableObject {
 
     /// Top-level nodes that may be hidden/unhidden (server checks tree
     /// membership on hide; ancestor matches are never editable).
-    func setTopLevelPaths(_ paths: [String]) { topLevel = Set(paths) }
+    func setTopLevelPaths(_ paths: [String]) {
+        let next = Set(paths)
+        guard next != topLevel else { return }
+        topLevel = next
+        topLevelRevision &+= 1
+    }
     func isTopLevel(_ path: String) -> Bool { topLevel.contains(path) }
 
     /// Navigation gate: pending while the judgment is unknown (loading, or

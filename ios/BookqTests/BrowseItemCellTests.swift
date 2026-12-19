@@ -100,6 +100,32 @@ final class BrowseItemCellTests: XCTestCase {
             "text stack \(textStack.frame) must not run underneath visibility control \(visibility.frame)")
     }
 
+    func testProgressOnlyReconfigureKeepsLayoutConstraints() {
+        let cell = BrowseItemCell(frame: CGRect(x: 0, y: 0, width: 120, height: 230))
+        let model = browseModel(coverURL: nil, layout: .tile)
+        cell.configure(model: model, onOpen: {}, onOffline: {}, onVisibility: {})
+        let before = cell.contentView.constraints.map(ObjectIdentifier.init)
+
+        var progressOnly = model
+        progressOnly.progress = 0.6
+        cell.configure(model: progressOnly, onOpen: {}, onOffline: {}, onVisibility: {})
+
+        XCTAssertEqual(cell.contentView.constraints.map(ObjectIdentifier.init), before,
+                       "progress-only update must not deactivate/rebuild mode constraints")
+
+        var layoutChanged = progressOnly
+        layoutChanged.layoutRaw = AppConfig.LayoutMode.list.rawValue
+        cell.configure(model: layoutChanged, onOpen: {}, onOffline: {}, onVisibility: {})
+        XCTAssertNotEqual(cell.contentView.constraints.map(ObjectIdentifier.init), before,
+                          "layout-mode change must rebuild mode constraints")
+    }
+
+    func testCollectionSurfaceCancelsTouchesDuringScroll() {
+        let surface = BrowseCollectionSurface(
+            frame: .zero, collectionViewLayout: UICollectionViewFlowLayout())
+        XCTAssertTrue(surface.touchesShouldCancel(in: UIView()))
+    }
+
     private func coverImageView(in cell: BrowseItemCell) -> UIImageView? {
         cell.contentView.subviews
             .compactMap { $0 as? UIImageView }

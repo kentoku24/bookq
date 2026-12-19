@@ -58,6 +58,9 @@ struct BrowseCollectionView: UIViewRepresentable {
 
         private var dataSource: UICollectionViewDiffableDataSource<Section, String>?
         private var modelsById: [String: BrowseCellModel] = [:]
+        private var appliedItems: [BrowseCellModel] = []
+        private var appliedLayoutMode: AppConfig.LayoutMode?
+        private var appliedMinimumColumnWidth: CGFloat?
         private var hasFiredFirstContent = false
         private var emptyLabel: UILabel?
 
@@ -128,22 +131,34 @@ struct BrowseCollectionView: UIViewRepresentable {
             }
             let ids = uniqueItems.map(\.id)
             modelsById = Dictionary(uniqueKeysWithValues: uniqueItems.map { ($0.id, $0) })
-            var snapshot = NSDiffableDataSourceSnapshot<Section, String>()
-            snapshot.appendSections([.main])
-            snapshot.appendItems(ids, toSection: .main)
-            dataSource?.apply(snapshot, animatingDifferences: false)
+            // SwiftUI can re-run updateUIView on unrelated parent updates
+            // (scroll/perf/pair state). Avoid rebuilding the diffable snapshot
+            // when every model and layout input is unchanged.
+            let needsApply = uniqueItems != appliedItems
+                || appliedLayoutMode != layoutMode
+                || appliedMinimumColumnWidth != minimumColumnWidth
+                || layoutChanged
+            if needsApply {
+                appliedItems = uniqueItems
+                appliedLayoutMode = layoutMode
+                appliedMinimumColumnWidth = minimumColumnWidth
+                var snapshot = NSDiffableDataSourceSnapshot<Section, String>()
+                snapshot.appendSections([.main])
+                snapshot.appendItems(ids, toSection: .main)
+                dataSource?.apply(snapshot, animatingDifferences: false)
 
-            let changedIDs = ids.filter { id in
-                guard let old = oldModels[id], let new = modelsById[id] else { return false }
-                return old != new
-            }
-            if !changedIDs.isEmpty, var current = dataSource?.snapshot() {
-                // changedIDs came from the ids just applied above, so every
-                // one exists in the snapshot. Filtering with
-                // current.itemIdentifiers.contains(_:) rebuilt the identifier
-                // array per item and was O(n^2) on layout-mode switches.
-                current.reconfigureItems(changedIDs)
-                dataSource?.apply(current, animatingDifferences: false)
+                let changedIDs = ids.filter { id in
+                    guard let old = oldModels[id], let new = modelsById[id] else { return false }
+                    return old != new
+                }
+                if !changedIDs.isEmpty, var current = dataSource?.snapshot() {
+                    // changedIDs came from the ids just applied above, so every
+                    // one exists in the snapshot. Filtering with
+                    // current.itemIdentifiers.contains(_:) rebuilt the identifier
+                    // array per item and was O(n^2) on layout-mode switches.
+                    current.reconfigureItems(changedIDs)
+                    dataSource?.apply(current, animatingDifferences: false)
+                }
             }
 
             updateEmptyState(collectionView, itemCount: ids.count)
