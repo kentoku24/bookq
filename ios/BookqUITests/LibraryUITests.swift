@@ -155,6 +155,42 @@ final class LibraryUITests: XCTestCase {
                          within: 15, "downloads empty state missing")
     }
 
+    /// A download's state reaches every view that shows it: the tile's
+    /// button, the library menu's storage row and the ダウンロード tab.
+    /// `OfflineStore` is observed per property, so a view re-renders only
+    /// for what it read — one that stopped reading what it shows would
+    /// keep showing the state before the download.
+    func testDownloadReachesTheButtonTheMenuAndTheDownloadsTab() throws {
+        app.assertExists(tile("Other"), within: 60)
+        let button = app.buttons["offlineBtn:Other"]
+        app.assertExists(button, within: 15, "download button missing")
+        XCTAssertEqual(button.label, "ダウンロード")
+        button.tap()
+        let finished = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "完了（タップで削除確認）"),
+            object: button)
+        XCTAssertEqual(XCTWaiter().wait(for: [finished], timeout: 30), .completed,
+                       "the button never showed the finished download (label: \(button.label))")
+
+        app.buttons["layoutMenuBtn"].tap()
+        let storage = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label BEGINSWITH %@", "オフライン: 1 件")).firstMatch
+        app.assertExists(storage, within: 10, "the library menu does not count the download")
+        // A tap outside closes the menu; it does not reach what is below.
+        app.navigationBars.firstMatch
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        app.assertGone(storage, within: 10, "the library menu did not close")
+
+        app.tapTab("ダウンロード")
+        let row = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@", "downloadRow:")).firstMatch
+        app.assertExists(row, within: 15, "the downloads tab does not list the download")
+        let complete = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label CONTAINS %@", "完了"), object: row)
+        XCTAssertEqual(XCTWaiter().wait(for: [complete], timeout: 10), .completed,
+                       "the downloads row does not show it finished (label: \(row.label))")
+    }
+
     // MARK: - Browse grid (UICollectionView + hosted cells)
 
     private var counter: XCUIElement { app.staticTexts["readerCounter"] }
