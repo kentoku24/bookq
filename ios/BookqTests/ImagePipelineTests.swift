@@ -705,6 +705,46 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(fullImage!.size.width * fullImage!.scale, 2400, accuracy: 1.5)
     }
 
+    /// Existing scopes can each grow under their 1GB cap while the total
+    /// exceeds the global cap; periodic writes must catch that without a new
+    /// scope ever being created.
+    func testPeriodicGlobalTrimEvictsOldestScopeAcrossWrites() async throws {
+        let png = self.png
+        let bytes = Int64(png.count)
+        let root = tempRoot()
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = ImagePipeline(
+            diskRoot: root,
+            networkLimit: 1,
+            diskCapacityBytes: bytes * 10,
+            globalDiskCapacityBytes: bytes + bytes / 2,
+            globalTrimWriteInterval: 1)
+        let fetcher: ImagePipeline.Fetcher = { url, validator in
+            try await stub.fetch(url, validator: validator)
+        }
+        pipeline.configure(scope: "scope-a", fetcher: fetcher, offlineResolver: nil)
+        let reqA = request("a.png")
+        let firstA = await pipeline.load(reqA)
+        XCTAssertNotNil(firstA)
+        await pipeline.waitForGlobalTrimForTesting()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        pipeline.configure(scope: "scope-b", fetcher: fetcher, offlineResolver: nil)
+        await pipeline.waitForGlobalTrimForTesting()
+        let reqB = request("b.png")
+        let firstB = await pipeline.load(reqB)
+        XCTAssertNotNil(firstB)
+        await pipeline.waitForGlobalTrimForTesting()
+
+        // Total 2N exceeded the 1.5N global cap; A is the oldest payload.
+        pipeline.clearMemoryAndInFlight()
+        _ = await pipeline.load(reqA)
+        let calls = await stub.calls.map(\.url)
+        XCTAssertEqual(calls.filter { $0 == reqA.url.absoluteString }.count, 2,
+                       "oldest scope payload should be evicted by periodic global trim")
+        XCTAssertEqual(calls.filter { $0 == reqB.url.absoluteString }.count, 1)
+    }
+
     /// Prefetch/warm paths must not create URL priority tokens before a task
     /// exists: memory hits and offline file hits leave no tasks to prune them.
     func testPrefetchAndWarmHitsDoNotLeavePriorityTokens() async throws {

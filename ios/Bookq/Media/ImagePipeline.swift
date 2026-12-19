@@ -120,6 +120,7 @@ final class ImagePipeline: @unchecked Sendable {
     private let diskRoot: URL?
     private let diskCapacityBytes: Int64
     private let globalDiskCapacityBytes: Int64
+    private let globalTrimWriteInterval: Int
     private let revalidateAfter: TimeInterval
     private let networkGate: NetworkGate
     private let decodeGate: NetworkGate
@@ -164,13 +165,17 @@ final class ImagePipeline: @unchecked Sendable {
     /// old disk payload is stored, the memory entry must inherit this newer
     /// timestamp rather than the payload's old fetchedAt.
     private var validatedAt: [String: Date] = [:]
+    private var diskWritesSinceGlobalTrim = 0
+    private var globalTrimScheduled = false
+    private var globalTrimWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(diskRoot: URL?,
          memory: ImageMemoryCache = ImageMemoryCache(),
          revalidateAfter: TimeInterval = 24 * 60 * 60,
          networkLimit: Int = 4,
          diskCapacityBytes: Int64 = 1_000_000_000,
-         globalDiskCapacityBytes: Int64 = 2_000_000_000) {
+         globalDiskCapacityBytes: Int64 = 2_000_000_000,
+         globalTrimWriteInterval: Int = 32) {
         self.diskRoot = diskRoot
         self.memory = memory
         self.revalidateAfter = revalidateAfter
@@ -181,6 +186,7 @@ final class ImagePipeline: @unchecked Sendable {
         self.decodeGate = NetworkGate(limit: 1)
         self.diskCapacityBytes = diskCapacityBytes
         self.globalDiskCapacityBytes = globalDiskCapacityBytes
+        self.globalTrimWriteInterval = max(1, globalTrimWriteInterval)
     }
 
     /// Compressed image bytes are re-downloadable cache, not user data:
@@ -278,11 +284,73 @@ final class ImagePipeline: @unchecked Sendable {
         result.cancel?()
         // Bound total cache growth across old server/account scopes, not just
         // the active scope's 1GB cap. Runs off the main path on scope creation.
-        if let root = result.createdRoot {
-            let globalLimit = self.globalDiskCapacityBytes
-            DispatchQueue.global(qos: .utility).async {
-                ImageDiskCache.trimGlobal(root: root, limitBytes: globalLimit)
+        if result.createdRoot != nil {
+            triggerGlobalTrim()
+        }
+    }
+
+    /// Coalesced background trim across every scope. Triggered on scope
+    /// creation and after enough disk writes that existing scopes can grow
+    /// past the global cap without a new scope ever being opened.
+    private func triggerGlobalTrim() {
+        let plan: (root: URL, limit: Int64)? = locked {
+            guard let root = diskRoot, !globalTrimScheduled else { return nil }
+            globalTrimScheduled = true
+            diskWritesSinceGlobalTrim = 0
+            return (root, globalDiskCapacityBytes)
+        }
+        if let plan { startGlobalTrim(plan) }
+    }
+
+    private func noteDiskWriteAndMaybePlanGlobalTrim() -> (root: URL, limit: Int64)? {
+        locked {
+            guard diskRoot != nil, globalTrimWriteInterval > 0 else { return nil }
+            diskWritesSinceGlobalTrim += 1
+            guard !globalTrimScheduled,
+                  diskWritesSinceGlobalTrim >= globalTrimWriteInterval,
+                  let root = diskRoot else { return nil }
+            diskWritesSinceGlobalTrim = 0
+            globalTrimScheduled = true
+            return (root, globalDiskCapacityBytes)
+        }
+    }
+
+    private func startGlobalTrim(_ plan: (root: URL, limit: Int64)) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            ImageDiskCache.trimGlobal(root: plan.root, limitBytes: plan.limit)
+            self?.finishGlobalTrim()
+        }
+    }
+
+    private func finishGlobalTrim() {
+        let outcome: (next: (root: URL, limit: Int64)?,
+                      waiters: [CheckedContinuation<Void, Never>]) = locked {
+            globalTrimScheduled = false
+            if let root = diskRoot,
+               diskWritesSinceGlobalTrim >= globalTrimWriteInterval {
+                diskWritesSinceGlobalTrim = 0
+                globalTrimScheduled = true
+                return ((root, globalDiskCapacityBytes), [])
             }
+            let waiters = globalTrimWaiters
+            globalTrimWaiters.removeAll()
+            return (nil, waiters)
+        }
+        outcome.waiters.forEach { $0.resume() }
+        if let next = outcome.next { startGlobalTrim(next) }
+    }
+
+    /// Test seam: waits until no coalesced global trim is queued/running.
+    func waitForGlobalTrimForTesting() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let scheduled: Bool = locked {
+                if globalTrimScheduled {
+                    globalTrimWaiters.append(continuation)
+                    return true
+                }
+                return false
+            }
+            if !scheduled { continuation.resume() }
         }
     }
 
@@ -815,6 +883,9 @@ final class ImagePipeline: @unchecked Sendable {
                     try? await disk?.store(
                         data, etag: etag, forKey: urlKey,
                         expectedGeneration: diskGeneration)
+                    if let plan = self.noteDiskWriteAndMaybePlanGlobalTrim() {
+                        self.startGlobalTrim(plan)
+                    }
                     let revision = bumpRevision(for: request.url)
                     return ImageDataPayload(
                         data: data,
