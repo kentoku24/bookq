@@ -91,6 +91,8 @@ private actor NetworkGate {
         }
     }
 
+    var waitingCount: Int { waiters.count }
+
     func release() {
         guard let next = waiters.min(by: { lhs, rhs in
             let lp = lhs.value.token.priority
@@ -137,6 +139,7 @@ final class ImagePipeline: @unchecked Sendable {
         var id: UUID
         var urlKey: String
         var waiters: Set<UUID>
+        var started = false
         var task: Task<UIImage?, Never>
     }
 
@@ -168,6 +171,7 @@ final class ImagePipeline: @unchecked Sendable {
     private var diskWritesSinceGlobalTrim = 0
     private var globalTrimScheduled = false
     private var globalTrimWaiters: [CheckedContinuation<Void, Never>] = []
+    private var decodeStartHookForTesting: (@Sendable (ImageRequest) async -> Void)?
 
     init(diskRoot: URL?,
          memory: ImageMemoryCache = ImageMemoryCache(),
@@ -553,7 +557,8 @@ final class ImagePipeline: @unchecked Sendable {
             let ticket = epoch
             let task = Task<UIImage?, Never> {
                 let result = await self.performLoad(
-                    request, token: token, priority: priority, epoch: ticket)
+                    request, key: key, id: id,
+                    token: token, priority: priority, epoch: ticket)
                 self.finishImageTask(key: key, id: id)
                 return result
             }
@@ -563,11 +568,25 @@ final class ImagePipeline: @unchecked Sendable {
         }
     }
 
+    private func markImageTaskStarted(key: String, id: UUID) {
+        locked {
+            guard imageTasks[key]?.id == id else { return }
+            imageTasks[key]?.started = true
+        }
+    }
+
     private func releaseImageWaiter(key: String, waiter: UUID) {
         let cancel: (() -> Void)? = locked {
             guard var entry = imageTasks[key],
                   entry.waiters.remove(waiter) != nil else { return nil }
             if entry.waiters.isEmpty {
+                if entry.started {
+                    // Decode already began: let it finish and publish to
+                    // memory so the next plan/visible load reuses the bitmap
+                    // instead of decoding the page again.
+                    imageTasks[key] = entry
+                    return nil
+                }
                 imageTasks.removeValue(forKey: key)
                 prunePriorityTokenLocked(for: entry.urlKey)
                 let task = entry.task
@@ -588,6 +607,8 @@ final class ImagePipeline: @unchecked Sendable {
     }
 
     private func performLoad(_ request: ImageRequest,
+                             key: String,
+                             id: UUID,
                              token: ImagePriorityToken,
                              priority: Int,
                              epoch ticket: Int) async -> UIImage? {
@@ -599,7 +620,8 @@ final class ImagePipeline: @unchecked Sendable {
             request,
             payload: payload,
             token: token,
-            epoch: ticket) {
+            epoch: ticket,
+            imageTask: (key, id)) {
             return decoded
         }
         // A corrupt/unreadable offline download must not permanently wedge a
@@ -615,15 +637,17 @@ final class ImagePipeline: @unchecked Sendable {
             request,
             payload: networkPayload,
             token: token,
-            epoch: ticket)
+            epoch: ticket,
+            imageTask: (key, id))
     }
 
     /// Upper bound for one decoded page rendition. The page memory cache is
-    /// 320MiB; 12MP × 4 bytes ≈ 48MB per page lets a spread-mode preheat
-    /// corridor of 6 pages (≈288MB) fit without evicting itself, while still
-    /// preserving tall portrait pages (12MP gives e.g. 2828×4243 for a
-    /// 6000×9000 original instead of squeezing to a 4096 long edge).
-    static let maxDecodedPagePixels = 12_000_000
+    /// 320MiB; 10MP × 4 bytes ≈ 40MB per page lets a spread-mode full
+    /// corridor of 6 pages (240MB) plus a concurrent 1600-wide fast corridor
+    /// (≈92MB) fit without evicting itself, while still preserving tall
+    /// portrait pages (10MP gives e.g. 2582×3873 for a 6000×9000 original
+    /// instead of squeezing to a 4096 long edge).
+    static let maxDecodedPagePixels = 10_000_000
 
     private static func decodeLimits(
         for request: ImageRequest
@@ -653,10 +677,16 @@ final class ImagePipeline: @unchecked Sendable {
     private func decodeAndStore(_ request: ImageRequest,
                                 payload: ImageDataPayload,
                                 token: ImagePriorityToken,
-                                epoch ticket: Int) async -> UIImage? {
+                                epoch ticket: Int,
+                                imageTask: (key: String, id: UUID)? = nil) async -> UIImage? {
         let limits = Self.decodeLimits(for: request)
+        let hook = locked { decodeStartHookForTesting }
         let decoded: UIImage?? = await withDecodePermit(token: token) {
-            ImageDecoder.decode(
+            if let imageTask {
+                self.markImageTaskStarted(key: imageTask.key, id: imageTask.id)
+            }
+            if let hook { await hook(request) }
+            return ImageDecoder.decode(
                 payload.data,
                 maxWidth: limits.maxWidth,
                 pixelBudget: limits.pixelBudget)
@@ -1096,6 +1126,20 @@ final class ImagePipeline: @unchecked Sendable {
 
     func priorityTokenCountForTesting() -> Int {
         locked { priorityTokens.count }
+    }
+
+    func setDecodeStartHookForTesting(
+        _ hook: (@Sendable (ImageRequest) async -> Void)?
+    ) {
+        locked { decodeStartHookForTesting = hook }
+    }
+
+    func networkWaitingCountForTesting() async -> Int {
+        await networkGate.waitingCount
+    }
+
+    func priorityOfQueuedDataTaskForTesting(urlKey: String) -> Int? {
+        locked { priorityTokens[urlKey]?.priority }
     }
 
     private func currentEpoch() -> Int {

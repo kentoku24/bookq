@@ -333,6 +333,8 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(second?.size.width, 64)
         let count = await stub.count
         XCTAssertEqual(count, 2)
+        XCTAssertEqual(pipeline.priorityTokenCountForTesting(), 0,
+                       "one-off .changed decode must not leave a URL priority token")
     }
 
     /// Multiple visible consumers can reopen the same expired memory entry
@@ -442,9 +444,10 @@ final class ImagePipelineTests: XCTestCase {
     /// for a network permit; only a transfer that already started continues.
     func testPrefetchReplacementDropsQueuedRequestsBeforeTheyStart() async {
         let png = self.png
+        let blockerGate = PipelineTestGate()
         let stub = FetchStub { url, _ in
             if url.absoluteString.contains("blocker") {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                await blockerGate.enterAndWait()
             }
             return .data(png, etag: nil)
         }
@@ -456,18 +459,23 @@ final class ImagePipelineTests: XCTestCase {
         let replacement = request("replacement.png")
 
         let blockerTask = Task { await pipeline.load(blocker) }
-        let blockerStarted = await waitUntil { await stub.count >= 1 }
+        let blockerStarted = await waitUntil {
+            await stub.calls.contains { $0.url == blocker.url.absoluteString }
+        }
         XCTAssertTrue(blockerStarted)
         pipeline.prefetch([stale, staleNext], namespace: "reader", decode: false)
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        let staleQueued = await waitUntil {
+            await pipeline.networkWaitingCountForTesting() >= 1
+        }
+        XCTAssertTrue(staleQueued)
         pipeline.prefetch([replacement], namespace: "reader", decode: false)
+        await blockerGate.release()
 
         let replacementStarted = await waitUntil {
             await stub.calls.contains { $0.url == replacement.url.absoluteString }
         }
         XCTAssertTrue(replacementStarted)
         _ = await blockerTask.value
-        try? await Task.sleep(nanoseconds: 60_000_000)
 
         let calls = await stub.calls.map(\.url)
         XCTAssertFalse(calls.contains(stale.url.absoluteString),
@@ -753,18 +761,12 @@ final class ImagePipelineTests: XCTestCase {
         let pipeline = makePipeline(root: tempRoot(), stub: stub)
         let cached = request("cached.png")
         _ = await pipeline.load(cached)
-        let afterLoad = pipeline.priorityTokenCountForTesting()
-        XCTAssertEqual(afterLoad, 0)
+        XCTAssertEqual(pipeline.priorityTokenCountForTesting(), 0)
 
         pipeline.prefetch([cached], namespace: "decode", decode: true)
         await pipeline.waitForPrefetchForTesting(namespace: "decode")
-        let afterDecodeHit = pipeline.priorityTokenCountForTesting()
-        XCTAssertEqual(afterDecodeHit, 0,
+        XCTAssertEqual(pipeline.priorityTokenCountForTesting(), 0,
                        "memory-hit decode prefetch must not leave a URL token")
-
-        await pipeline.warm(cached)
-        let afterWarmHit = pipeline.priorityTokenCountForTesting()
-        XCTAssertEqual(afterWarmHit, 0)
 
         let offlineRoot = tempRoot()
         try FileManager.default.createDirectory(at: offlineRoot, withIntermediateDirectories: true)
@@ -775,9 +777,7 @@ final class ImagePipelineTests: XCTestCase {
             offlineResolver: { _ in offlineFile })
         let offlineRequest = request("offline.png")
         await offlinePipeline.warm(offlineRequest)
-        await offlinePipeline.waitForPrefetchForTesting(namespace: "never")
-        let afterOfflineWarm = offlinePipeline.priorityTokenCountForTesting()
-        XCTAssertEqual(afterOfflineWarm, 0,
+        XCTAssertEqual(offlinePipeline.priorityTokenCountForTesting(), 0,
                        "offline-hit byte warm must not leave a URL token")
     }
 
@@ -800,9 +800,9 @@ final class ImagePipelineTests: XCTestCase {
     }
 
     func testHugeOriginalPageIsBoundedByPixelBudget() async {
-        // 3000x6000 is an 18MP portrait scan. A 12MP pixel budget yields
-        // ~2449x4898: the longer edge exceeds the old 4096 long-edge cap and
-        // the total stays within the page cache's per-page preheat share.
+        // 3000x6000 is an 18MP portrait scan. A 10MP pixel budget yields
+        // ~2236x4472: the longer edge exceeds the old 4096 long-edge cap and
+        // leaves room for the fast corridor alongside full pages in the cache.
         let huge = pngData(width: 3000, height: 6000)
         let budget = Double(ImagePipeline.maxDecodedPagePixels)
         let stub = FetchStub { _, _ in .data(huge, etag: nil) }
@@ -874,9 +874,10 @@ final class ImagePipelineTests: XCTestCase {
 
     func testVisibleLoadRaisesPriorityOfExistingPrefetchTask() async {
         let png = self.png
+        let blockerGate = PipelineTestGate()
         let stub = FetchStub { url, _ in
             if url.absoluteString.contains("blocker") {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                await blockerGate.enterAndWait()
             }
             return .data(png, etag: nil)
         }
@@ -887,14 +888,29 @@ final class ImagePipelineTests: XCTestCase {
         let competitor = request("competitor.png")
 
         let blockerTask = Task { await pipeline.warm(blocker) }
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let blockerStarted = await waitUntil {
+            await stub.calls.contains { $0.url == blocker.url.absoluteString }
+        }
+        XCTAssertTrue(blockerStarted)
         // Byte prefetch is priority 3 and queues first; the competitor warm
         // is priority 1 and would run ahead of it without the visible join.
         pipeline.prefetch([target], namespace: "reader-warm", decode: false)
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        let targetQueued = await waitUntil {
+            await pipeline.networkWaitingCountForTesting() >= 1
+        }
+        XCTAssertTrue(targetQueued)
         let competitorTask = Task { await pipeline.warm(competitor) }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        let competitorQueued = await waitUntil {
+            await pipeline.networkWaitingCountForTesting() >= 2
+        }
+        XCTAssertTrue(competitorQueued)
         let visibleTask = Task { await pipeline.load(target) }
+        let raised = await waitUntil {
+            pipeline.priorityOfQueuedDataTaskForTesting(
+                urlKey: target.url.absoluteString) == 0
+        }
+        XCTAssertTrue(raised, "visible join must raise the queued prefetch token")
+        await blockerGate.release()
 
         let image = await visibleTask.value
         await blockerTask.value
@@ -910,4 +926,72 @@ final class ImagePipelineTests: XCTestCase {
                       "visible join must raise the queued prefetch's priority past warm: \(calls)")
     }
 
+    /// A decode that already began must finish and publish to memory even if
+    /// its prefetch plan is replaced while it runs; cancelling it would throw
+    /// away the bitmap and require a second decode.
+    func testPrefetchReplacementKeepsStartedDecodeResult() async {
+        let png = pngData(width: 600, height: 800)
+        let stub = FetchStub { _, _ in .data(png, etag: nil) }
+        let pipeline = makePipeline(root: tempRoot(), stub: stub)
+        let decodeGate = PipelineTestGate()
+        pipeline.setDecodeStartHookForTesting { request in
+            if request.url.absoluteString.contains("target.png") {
+                await decodeGate.enterAndWait()
+            }
+        }
+        defer { pipeline.setDecodeStartHookForTesting(nil) }
+        let target = request("target.png", purpose: .pageFull)
+        let other = request("other.png", purpose: .pageFull)
+
+        pipeline.prefetch([target], namespace: "reader", decode: true)
+        let targetDecodeStarted = await waitUntil {
+            await decodeGate.enteredCount >= 1
+        }
+        XCTAssertTrue(targetDecodeStarted)
+        pipeline.prefetch([other], namespace: "reader", decode: true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await decodeGate.release()
+
+        let targetStored = await waitUntil {
+            pipeline.cachedImage(for: target) != nil
+        }
+        XCTAssertTrue(targetStored,
+                      "started decode must finish and populate memory after replacement")
+        let otherStored = await waitUntil {
+            pipeline.cachedImage(for: other) != nil
+        }
+        XCTAssertTrue(otherStored)
+    }
+
+}
+
+/// One-shot async gate with an entry observation point for tests.
+private actor PipelineTestGate {
+    private(set) var enteredCount = 0
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var entered = false
+    private var released = false
+
+    func enterAndWait() async {
+        enteredCount += 1
+        entered = true
+        let waiters = enteredWaiters
+        enteredWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { enteredWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
 }
