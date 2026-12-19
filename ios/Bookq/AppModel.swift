@@ -77,13 +77,14 @@ final class AppModel: ObservableObject {
         // AppModel.sessionExpired parity: a live Ready session drops to
         // Login; AuthManager already ran logout().
         auth.onSessionExpired = { [weak self] in self?.sessionDidExpire() }
-        #if DEBUG
+        #if DEBUG || BOOKQ_PERF
         // `BOOKQ_TEST_TOKEN` env or `-testToken <jwt>` argv seeds a dummy
         // pair for simulator/dev runs against BOOKQ_TEST_MODE servers,
         // which accept any Bearer — only the JWT `sub` claim is decoded
         // client-side to build AuthUser. Seeded after restore() so it
-        // wins over a stale Keychain pair. Debug-only: a release build
-        // must never accept an injected credential.
+        // wins over a stale Keychain pair. BOOKQ_PERF is a narrow throwaway
+        // measurement build flag; normal release/distribution builds must
+        // never accept an injected credential.
         if let token = Self.injectedTestToken() {
             print("[bookq] test token injected")
             auth.testSeed(TokenPair(TokenPairResponse(
@@ -124,7 +125,7 @@ final class AppModel: ObservableObject {
         return v.isEmpty ? nil : v
     }
 
-    #if DEBUG
+    #if DEBUG || BOOKQ_PERF
     /// `BOOKQ_TEST_TOKEN` env var or `-testToken <jwt>` argv pair, or nil.
     static func injectedTestToken() -> String? {
         if let e = ProcessInfo.processInfo.environment["BOOKQ_TEST_TOKEN"]?
@@ -232,8 +233,15 @@ final class AppModel: ObservableObject {
         self.library?.online = online
         RemoteImageLoader.shared.api = api
         RemoteImageLoader.shared.clear()  // server switch: stale images must not resolve
-        RemoteImageLoader.shared.offlineResolver = { [weak offline] in
-            offline?.localFileURL(remoteURL: $0)
+        if PerfHarness.shared.enabled {
+            // Offline files are a third local cache tier outside the controlled
+            // memory/disk image-cache experiment. Never let a reused or polluted
+            // measurement install satisfy controlled image traffic from them.
+            RemoteImageLoader.shared.offlineResolver = nil
+        } else {
+            RemoteImageLoader.shared.offlineResolver = { [weak offline] in
+                offline?.localFileURL(remoteURL: $0)
+            }
         }
         progress.attach(ProgressSync(api: api))
         configurePair()
@@ -302,6 +310,15 @@ final class AppModel: ObservableObject {
         guard let api else { phase = .onboarding; return }
         bootError = nil
         phase = .ready
+        if PerfHarness.shared.enabled {
+            // Version/auth probing, pair resume, health probes and other
+            // production service traffic are outside the controlled image
+            // workload. The injected TEST_MODE token already puts the app
+            // into Ready; extra requests would only add nondeterministic
+            // network contention that the Unity PoC does not have.
+            print("[bookq] boot: ready (perf harness; probe skipped)")
+            return
+        }
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
         do {
             _ = try await Self.withTimeout(seconds: 15) { try await api.version() }
@@ -320,7 +337,12 @@ final class AppModel: ObservableObject {
                 try? await api.deleteReadingPosition()
             }
             #endif
-            Task { await progress.syncWithServer() }
+            // Reading-position sync is production state outside the renderer/
+            // pipeline comparison surface and can otherwise overlap the first
+            // measured input window in perf launches.
+            if !PerfHarness.shared.enabled {
+                Task { await progress.syncWithServer() }
+            }
             pair.bootResume()
             print("[bookq] boot: probe ok")
         } catch APIError.unauthorized {

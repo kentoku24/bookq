@@ -29,7 +29,7 @@ final class LibraryStore: ObservableObject {
 
     /// Connectivity gate for browse filtering — `connecting` shares the
     /// offline presentation (spec §6).
-    private var offlineMode: Bool { online?.isOnline == false }
+    private var offlineMode: Bool { !PerfHarness.shared.enabled && online?.isOnline == false }
 
     private let api: BookqAPI
     private var etag: String?
@@ -50,7 +50,12 @@ final class LibraryStore: ObservableObject {
         snapshotURL = FileManager.default.urls(for: .applicationSupportDirectory,
                                                in: .userDomainMask)[0]
             .appendingPathComponent("tree-\(key).json")
-        restoreSnapshot()
+        // Perf cache-state isolation covers image caches only. A seed run must
+        // not hand the measured run a warmer tree snapshot than cold/hot runs
+        // or the Unity control have; the tree is always fetched afresh in perf mode.
+        if !PerfHarness.shared.enabled {
+            restoreSnapshot()
+        }
     }
 
     /// Initial + incremental load. `force` bypasses the ETag/generation skip.
@@ -78,8 +83,10 @@ final class LibraryStore: ObservableObject {
                 break
             }
             republishTopLevel()
-            Task { await visibility?.refresh() }
-            if treeChanged {
+            if !PerfHarness.shared.enabled {
+                Task { await visibility?.refresh() }
+            }
+            if treeChanged && !PerfHarness.shared.enabled {
                 saveSnapshot()
             }
         } catch {
@@ -264,7 +271,8 @@ final class LibraryStore: ObservableObject {
         // spec §9 fail-open: offline with no visibility snapshot, the
         // fail-closed isVisible would hide even downloaded works — the
         // download filter below is already the stricter gate.
-        if let vis = visibility, !vis.showAll,
+        if !PerfHarness.shared.enabled,
+           let vis = visibility, !vis.showAll,
            !vis.failOpen(isOnline: !offlineMode) {
             entries = entries.filter { vis.isVisible($0.path) }
         }
@@ -282,7 +290,8 @@ final class LibraryStore: ObservableObject {
     /// even when the snapshot lost the loose images.
     func selfTiles(path: String) -> [(path: String, node: TreeNode)] {
         var tiles = BrowseModel.selfTiles(at: path, in: displayTree)
-        if let vis = visibility, !vis.showAll,
+        if !PerfHarness.shared.enabled,
+           let vis = visibility, !vis.showAll,
            !vis.failOpen(isOnline: !offlineMode) {
             tiles = tiles.filter { $0.path.isEmpty || vis.isVisible($0.path) }
         }

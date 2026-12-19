@@ -24,15 +24,16 @@ Build `ios/Bookq` for a paired physical device and install + launch it. One scri
 |---|---|---|---|
 | **prd** `Bookq.app` | `--prd` | `dev.bookq.reader` | **`main` = `origin/main` のみ** |
 | dev `BookqDev.app` (default) | (none) / `--dev` | `dev.bookq.reader.dev` | 任意ブランチ・worktree |
+| perf `BookqPerf.app` | `BOOKQ_PERF_INFOPLIST=1` (+ matrix は `BOOKQ_PERF_COMPILE=1`) | `dev.bookq.reader.perf` | 任意ブランチ・worktree |
 
 - prd deploy: main checkout で `git fetch origin && git merge --ff-only origin/main` してから `./scripts/ios-device-deploy.sh --prd`。スクリプトが `HEAD == origin/main` と tracked 差分なしを強制する (緊急回避: `BOOKQ_PRD_SKIP_MAIN_CHECK=1`)。
 - dev deploy: 作業中の worktree/ブランチからそのまま `./scripts/ios-device-deploy.sh`。
-- 両アプリは bundle ID が別なので同一端末に共存可 (ストレージ/Keychain も分離)。
+- 各アプリは bundle ID が別なので同一端末に共存可 (ストレージ/Keychain も分離)。perf variant は fresh-install 計測が dev app の offline download/state を消さないようにするための専用 identity であり、通常の開発/確認には使わない。
 
 ## Flow
 
 1. **Device up**: iPhone paired (USB or same network), unlocked once, Developer Mode on (`設定 → プライバシーとセキュリティ → デベロッパモード`). Script auto-picks the single physical + paired + booted device; errors with a list if ambiguous.
-2. **Run**: `./scripts/ios-device-deploy.sh` from the repo root (any worktree). Builds `Bookq` scheme for `id=<udid>` with `-allowProvisioningUpdates`, resolves the `.app` via `-showBuildSettings`, then `devicectl install` + `process launch`.
+2. **Run**: `./scripts/ios-device-deploy.sh` from the repo root (any worktree). Builds `Bookq` scheme for `id=<udid>` with `-allowProvisioningUpdates`, resolves the `.app` via `-showBuildSettings`, verifies its built `CFBundleIdentifier` matches the requested variant **before install**, then `devicectl install` + `process launch`.
 3. **Verify**: launch line prints `Launched application with dev.bookq.reader`. For UI verification use the on-device UI directly or `xcrun devicectl` — there is no screenshot/idb path for physical devices.
 
 ## Constraints

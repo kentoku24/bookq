@@ -9,12 +9,24 @@ set -euo pipefail
 #   3. -showBuildSettings で .app の実パスを特定 (DerivedData の hash 非依存)
 #   4. devicectl install + launch
 # 既定は開発用バリアント BookqDev (dev.bookq.reader.dev / BookqDev.app) —
-# 通常版とストレージ/Keychain/進捗が分離され同時インストール可。
+# 通常版とストレージ/Keychain/進捗が分離され同時インストール可。perf buildは
+# さらに dev.bookq.reader.perf / BookqPerf.app を使い、fresh-install が通常の
+# 開発版コンテナ（offline download等）を消さないようにする。
 # --prd で通常版 (dev.bookq.reader / Bookq.app) をデプロイする。
 # Personal Team プロビジョニングは 7 日で期限切れ。初回のみ端末側で
 # 設定 → 一般 → VPNとデバイス管理 で開発元の信頼が必要。
 
+INVOCATION_CWD=$PWD
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# BOOKQ_APP_PATH_FILE is consumed by the perf runners. Resolve caller-relative
+# paths before entering ios/; otherwise the app path lands under ios/<out>.
+if [ -n "${BOOKQ_APP_PATH_FILE:-}" ]; then
+  case "$BOOKQ_APP_PATH_FILE" in
+    /*) ;;
+    *) BOOKQ_APP_PATH_FILE="$INVOCATION_CWD/$BOOKQ_APP_PATH_FILE" ;;
+  esac
+  export BOOKQ_APP_PATH_FILE
+fi
 cd "$REPO_ROOT/ios"
 
 # .env 解決 — dev.sh と同じ規約。worktree には .env が無いので
@@ -83,8 +95,41 @@ if [ -n "$PRD" ] && [ -z "${BOOKQ_PRD_SKIP_MAIN_CHECK:-}" ]; then
 fi
 
 BUNDLE_ID=dev.bookq.reader.dev
-OVERRIDES=(PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" PRODUCT_NAME=BookqDev)
+PRODUCT_NAME=BookqDev
+# The throwaway perf matrix needs a narrow local-network ATS exception on
+# physical devices, but that exception must not become part of the normal app.
+# It also gets its own bundle identifier because every measured cell starts
+# from a fresh install; deleting dev.bookq.reader.dev would destroy offline
+# downloads and other user data in the ordinary development app.
+if [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
+  BUNDLE_ID=dev.bookq.reader.perf
+  PRODUCT_NAME=BookqPerf
+fi
+OVERRIDES=(PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" PRODUCT_NAME="$PRODUCT_NAME")
+if [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
+  OVERRIDES+=(INFOPLIST_FILE=Bookq/Info-Perf.plist)
+  if [ "${BOOKQ_PERF_COMPILE:-0}" = "1" ]; then
+    # Authoritative perf measurements use Release optimization but still need
+    # the launch-arg harness and TEST_MODE token injection. BOOKQ_PERF gates
+    # only those hooks; ordinary Release builds do not define it.
+    OVERRIDES+=(SWIFT_ACTIVE_COMPILATION_CONDITIONS=BOOKQ_PERF)
+  fi
+  # Reader spread mode and tile aspect depend on orientation. The perf matrix
+  # fixes the device to portrait single-page mode so renderer comparisons do
+  # not depend on how the phone happened to be held. Landscape/spread remains
+  # a production UX concern outside this first measurement slice.
+  OVERRIDES+=(INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone=UIInterfaceOrientationPortrait)
+  OVERRIDES+=(INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad=UIInterfaceOrientationPortrait)
+fi
 if [ -n "$PRD" ]; then
+  # Release invariant: BOOKQ_PERF enables unsigned TEST_MODE token injection
+  # and the measurement harness. It must never reach a production build, even
+  # by accident of environment inheritance — fail closed rather than rely on
+  # override ordering alone.
+  if [ "${BOOKQ_PERF_COMPILE:-0}" = "1" ] || [ "${BOOKQ_PERF_INFOPLIST:-0}" = "1" ]; then
+    echo "refusing: BOOKQ_PERF_* must never be combined with a production (--prd) deploy" >&2
+    exit 2
+  fi
   BUNDLE_ID=dev.bookq.reader
   OVERRIDES=()
 fi
@@ -131,21 +176,40 @@ fi
 
 # == 2. build ==
 echo "== build ($CONFIG/$VARIANT → id=$UDID)"
+XCB_DERIVED=()
+if [ -n "${BOOKQ_DERIVED_DATA:-}" ]; then
+  XCB_DERIVED=(-derivedDataPath "$BOOKQ_DERIVED_DATA")
+fi
 xcodebuild -project Bookq.xcodeproj -scheme Bookq \
   -destination "id=$UDID" -configuration "$CONFIG" \
+  ${XCB_DERIVED[@]+"${XCB_DERIVED[@]}"} \
   -allowProvisioningUpdates "${OVERRIDES[@]+"${OVERRIDES[@]}"}" build | tail -3
 
 # == 3. .app 特定 (showBuildSettings で確実に — DerivedData hash を grep しない) ==
 BUILD_DIR=$(xcodebuild -project Bookq.xcodeproj -scheme Bookq \
   -destination "id=$UDID" -configuration "$CONFIG" -showBuildSettings \
+  ${XCB_DERIVED[@]+"${XCB_DERIVED[@]}"} \
   "${OVERRIDES[@]+"${OVERRIDES[@]}"}" \
   | awk -F' = ' '/^ +TARGET_BUILD_DIR/ {print $2; exit}')
 PRODUCT=$(xcodebuild -project Bookq.xcodeproj -scheme Bookq \
   -destination "id=$UDID" -configuration "$CONFIG" -showBuildSettings \
+  ${XCB_DERIVED[@]+"${XCB_DERIVED[@]}"} \
   "${OVERRIDES[@]+"${OVERRIDES[@]}"}" \
   | awk -F' = ' '/^ +FULL_PRODUCT_NAME/ {print $2; exit}')
 APP="$BUILD_DIR/$PRODUCT"
 [ -d "$APP" ] || { echo "error: $APP が見つかりません" >&2; exit 1; }
+echo "== app: $APP"
+# Verify the exact artifact before install, not merely before the later
+# uninstall/reinstall measurement loop. A wrong PRODUCT_BUNDLE_IDENTIFIER
+# override must never replace the ordinary development app binary.
+ACTUAL_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" 2>/dev/null || true)
+if [ "$ACTUAL_BUNDLE_ID" != "$BUNDLE_ID" ]; then
+  echo "error: built bundle identifier mismatch: expected $BUNDLE_ID, got ${ACTUAL_BUNDLE_ID:-<unreadable>}" >&2
+  exit 1
+fi
+if [ -n "${BOOKQ_APP_PATH_FILE:-}" ]; then
+  printf '%s' "$APP" > "$BOOKQ_APP_PATH_FILE"
+fi
 
 # == 4. install ==
 echo "== install → $UDID"

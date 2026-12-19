@@ -20,6 +20,8 @@ struct FolderTileView: View {
     /// spec §6 `.off-unavail` — offline/connecting + no download record:
     /// greyscale + dimmed + "オフライン" badge (tap rejected upstream).
     var unavailable: Bool = false
+    /// DEBUG perf-harness tile ordinal (-1 in ordinary use).
+    var perfIndex: Int = -1
 
     @EnvironmentObject private var model: AppModel
 
@@ -95,14 +97,18 @@ struct FolderTileView: View {
     }
 
     private var cover: some View {
-        RemoteImageView(url: coverURL, contentMode: .fill)
-            .clipped()
+        RemoteImageView(url: coverURL, contentMode: .fill) { _ in
+            if perfIndex >= 0 { PerfHarness.shared.imageBound(index: perfIndex) }
+        }
+        .clipped()
     }
 
     private var coverURL: URL? {
         guard let api = model.api else { return nil }
         let pathIsEmpty = path.isEmpty
-        if let thumbs = node.thumbs, thumbs.count >= 2,
+        // The comparison PoC scopes browse covers to single /thumb requests on
+        // both renderers; thumb-sprite composition is outside the controlled workload.
+        if !PerfHarness.shared.enabled, let thumbs = node.thumbs, thumbs.count >= 2,
            let spec = BrowseModel.multiThumbSpec(thumbs.count) {
             return api.thumbSpriteURL(folder: path,
                                       names: Array(thumbs.prefix(9)),

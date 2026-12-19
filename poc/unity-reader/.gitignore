@@ -1,0 +1,13 @@
+Library
+Library/
+Temp/
+Logs/
+obj/
+UserSettings/
+Build/
+Builds/
+*.csproj
+*.sln
+*.user
+MemoryCaptures/
+crashlytics-build.properties

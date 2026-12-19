@@ -26,15 +26,41 @@ final class RemoteImageLoader: ObservableObject {
         // 128MB cap meant full-res pages could never stay cached and
         // every revisit paid a refetch+redecode. 512MB holds a few
         // spreads; NSCache still evicts under real memory pressure.
-        cache.totalCostLimit = 512 * 1024 * 1024
+        cache.totalCostLimit = PerfHarness.shared.enabled ? 384 * 1024 * 1024 : 512 * 1024 * 1024
+    }
+
+    /// Queued/active image requests in the currently selected pipeline. The
+    /// browse driver uses this as a startup-quiescence gate; it is measurement
+    /// instrumentation only and does not alter loading behavior.
+    var pendingImageRequests: Int {
+        if PerfHarness.shared.optimizedPipeline {
+            return OptimizedImageStore.shared.pendingImageRequests
+        }
+        return inFlight.count
+    }
+
+    /// Optimized write-behind cache commits. Stock has no disk tier, so zero
+    /// is the correct controlled value there.
+    var pendingDiskWrites: Int {
+        PerfHarness.shared.optimizedPipeline ? OptimizedImageStore.pendingDiskWriteCount : 0
     }
 
     func image(for url: URL) -> UIImage? {
-        cache.object(forKey: url.absoluteString as NSString)
+        if PerfHarness.shared.optimizedPipeline {
+            return OptimizedImageStore.shared.cachedImage(for: url)
+        }
+        guard let hit = cache.object(forKey: url.absoluteString as NSString) else { return nil }
+        return hit
     }
 
-    func load(_ url: URL) async -> UIImage? {
-        if let hit = image(for: url) { return hit }
+    func load(_ url: URL, priority: Int = 80) async -> UIImage? {
+        if PerfHarness.shared.optimizedPipeline {
+            return await OptimizedImageStore.shared.load(url, priority: priority)
+        }
+        if let hit = image(for: url) {
+            PerfHarness.shared.count("imageMemoryHits")
+            return hit
+        }
         if let existing = inFlight[url] { return await existing.value }
         let epoch = cacheEpoch
         let task = Task<UIImage?, Never> { [api, offlineResolver, fetcher] in
@@ -42,6 +68,7 @@ final class RemoteImageLoader: ObservableObject {
                let img = UIImage(contentsOfFile: local.path) {
                 guard self.cacheEpoch == epoch else { return nil }
                 let cost = Int(img.size.width * img.size.height * 4)
+                PerfHarness.shared.count("imageBytesBound", amount: Double(cost))
                 self.cache.setObject(img, forKey: url.absoluteString as NSString, cost: cost)
                 return img
             }
@@ -53,12 +80,21 @@ final class RemoteImageLoader: ObservableObject {
                     guard let api else { return nil }
                     data = try await api.imageData(url: url)
                 }
-                guard let img = UIImage(data: data, scale: 1) else { return nil }
+                if PerfHarness.shared.enabled {
+                    PerfHarness.shared.count("imageNetworkBytes", amount: Double(data.count))
+                }
+                guard let img = UIImage(data: data, scale: 1) else {
+                    PerfHarness.shared.count("imageDecodeFailures")
+                    return nil
+                }
                 guard self.cacheEpoch == epoch else { return nil }
                 let cost = Int(img.size.width * img.size.height * 4)
+                PerfHarness.shared.count("imageBytesBound", amount: Double(cost))
                 self.cache.setObject(img, forKey: url.absoluteString as NSString, cost: cost)
                 return img
             } catch {
+                PerfHarness.shared.count(error is CancellationError || (error as? URLError)?.code == .cancelled
+                                         ? "cancelledRequests" : "networkFailures")
                 return nil
             }
         }
@@ -84,8 +120,10 @@ struct RemoteImageView: View {
     /// re-runs the load. Grid covers stay badge-only — they sit inside
     /// Buttons, where a nested control can't live.
     var retryable: Bool = false
+    var priority: Int = 80
     var onImageLoaded: ((UIImage) -> Void)? = nil
     @State private var image: UIImage?
+    @State private var pinnedURL: URL?
     @State private var failed = false
     /// Bumped by retry() — `.task(id:)` refires and load() runs again.
     @State private var retryTick = 0
@@ -117,18 +155,21 @@ struct RemoteImageView: View {
             .resizable()
             .aspectRatio(contentMode: contentMode)
             .overlay {
-                // A failed fetch must read differently from an in-flight
-                // load: filled orange triangle vs the quiet book glyph.
-                Image(systemName: failed
-                      ? "exclamationmark.triangle.fill" : "book.closed")
-                    .font(failed ? .title3 : .body)
-                    .foregroundStyle(failed ? .orange : .secondary)
-                    .opacity((image ?? cached) == nil ? 1 : 0)
+                if !PerfHarness.shared.enabled {
+                    // A failed fetch must read differently from an in-flight
+                    // load: filled orange triangle vs the quiet book glyph.
+                    Image(systemName: failed
+                          ? "exclamationmark.triangle.fill" : "book.closed")
+                        .font(failed ? .title3 : .body)
+                        .foregroundStyle(failed ? .orange : .secondary)
+                        .opacity((image ?? cached) == nil ? 1 : 0)
+                }
             }
             // Kept as a separate overlay so the retry Button never shares
             // the status icon's view identity (hit-test stability).
             .overlay(alignment: .bottom) {
-                if failed && retryable && (image ?? cached) == nil {
+                if !PerfHarness.shared.enabled,
+                   failed && retryable && (image ?? cached) == nil {
                     Button("再読み込み") { retry() }
                         .font(.caption2)
                         .buttonStyle(.bordered)
@@ -137,6 +178,26 @@ struct RemoteImageView: View {
                 }
             }
             .task(id: LoadKey(url: url, tick: retryTick)) { await load() }
+            .onAppear { updatePin(for: url) }
+            .onDisappear { releasePin() }
+            .onChange(of: url) { _, newURL in updatePin(for: newURL) }
+    }
+
+    private func updatePin(for newURL: URL?) {
+        ensurePin(for: newURL)
+    }
+
+    private func ensurePin(for newURL: URL?) {
+        guard PerfHarness.shared.optimizedPipeline, pinnedURL != newURL else { return }
+        if let old = pinnedURL { OptimizedImageStore.shared.unpin(old) }
+        pinnedURL = newURL
+        if let newURL { OptimizedImageStore.shared.pin(newURL) }
+    }
+
+    private func releasePin() {
+        guard PerfHarness.shared.optimizedPipeline, let old = pinnedURL else { return }
+        pinnedURL = nil
+        OptimizedImageStore.shared.unpin(old)
     }
 
     /// Tap-to-retry for `retryable` pages — clears the failure badge and
@@ -155,7 +216,11 @@ struct RemoteImageView: View {
         // No cover URL = absent thumb (web shows the neutral placeholder);
         // ⚠️ is reserved for a fetch that actually failed.
         guard let url else { return }
-        let img = await RemoteImageLoader.shared.load(url)
+        // Pin before the first suspension. Otherwise an over-budget completion
+        // can evict this visible image in the narrow window before onAppear's
+        // pin is installed.
+        ensurePin(for: url)
+        let img = await RemoteImageLoader.shared.load(url, priority: priority)
         // `.task(id: url)` cancels this task when the url changes (tier
         // flip, spread regroup). The awaited loader call still returns —
         // without this guard a slow stale fetch would overwrite the newer
