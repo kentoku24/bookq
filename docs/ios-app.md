@@ -278,6 +278,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   スプリングの目標を差し替える（止まってから動き直さない。同じ向きの連打と逆向きへの
   差し替えでは目標を行き過ぎない）。3 spread 以上の跳躍は目標の隣まで瞬間移動してから
   動かす。Reduce Motion と `pageTurnAnimation=false` では即時切り替え。
+  スライドで送るかどうかは、指が帯を引いている間（`isDragging`）だけ止める。
+  `isTracking` では判定しない: 端のタップは、タップの認識器がまだ指を離す前の
+  タッチの中で `turn` を呼ぶので、`isTracking` で止めるとタップのめくりだけが
+  毎回即時切り替えになり、前へ進んだのか戻ったのかが見分けられなくなる
+  （UI テスト `testTapTurnSlides` で固定）。
 - タップ判定: 端は指を離した瞬間にめくる。中央は `doubleTapZoom` 有効時のみ 0.25 秒
   待ってクローム切替（2 回目が来たらダブルタップズームに譲る）。`tapForwardLeft`
   で左右の意味を入れ替える。指で内容を 8pt 以上動かしたタッチ、または離した瞬間の

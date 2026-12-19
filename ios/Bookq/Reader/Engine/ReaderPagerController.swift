@@ -64,6 +64,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private var strip = PagerStrip(count: 0, pitch: 0, direction: .rightToLeft)
     private var pageInset: CGFloat = 0
+    #if DEBUG
+    /// Programmatic turns that slid to rest (read via `-uitestTurnProbe`).
+    private var slidTurns = 0
+    #endif
     private var peekActive = false
     private var layoutSize: CGSize = .zero
     private var needsRebuild = true
@@ -264,8 +268,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             return
         }
         if zoomed { resetZoom(animated: false) }
+        // `isDragging`, not `isTracking`: a tap-zone turn runs from the tap
+        // recognizer while its own finger is still down on the pager
+        // (`isTracking` is true until the scroll view sees the touch end),
+        // so gating on tracking made every tap turn an instant cut.
         let animate = animated && view.window != nil
-            && !UIAccessibility.isReduceMotionEnabled && !pagerScrollView.isTracking
+            && !UIAccessibility.isReduceMotionEnabled && !pagerScrollView.isDragging
         guard animate else {
             jump(to: spread)
             if animated { session.engineDidSettle(on: spread) }
@@ -536,6 +544,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         stopChase()
         setPagerOffset(strip.offsetX(of: spread))
         reportedSpread = spread
+        #if DEBUG
+        slidTurns += 1
+        #endif
         session.engineDidSettle(on: spread)
         didSettleLocally()
     }
@@ -632,9 +643,20 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.accessibilityLabel = counter.isEmpty ? "ページ" : "ページ \(counter)"
         // Zoom is announced too: a swipe pans instead of turning while it
         // lasts. The UI tests read this to see that a pinch zoomed.
-        pagerScrollView.accessibilityValue = [session.chapterTitle, zoomed ? "拡大中" : nil]
+        var parts = [session.chapterTitle, zoomed ? "拡大中" : nil]
+        #if DEBUG
+        // `-uitestTurnProbe` (Debug only): how many programmatic turns
+        // slid to rest, for the UI test that pins tap turns to a slide.
+        if Self.turnProbe { parts.append("slid:\(slidTurns)") }
+        #endif
+        pagerScrollView.accessibilityValue = parts
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "、")
     }
+
+    #if DEBUG
+    private static let turnProbe =
+        ProcessInfo.processInfo.arguments.contains("-uitestTurnProbe")
+    #endif
 
     private func accessibilityTurn(_ intent: TapIntent) {
         guard session.loadState == .ready else { return }

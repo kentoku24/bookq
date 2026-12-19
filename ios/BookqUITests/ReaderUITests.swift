@@ -85,6 +85,27 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// A tap-zone turn slides to the next page instead of cutting to it, so
+    /// the reader can see which way it went. The tap runs while its finger
+    /// is still on the pager; gating the slide on `isTracking` made every
+    /// tap turn an instant cut. `-uitestTurnProbe` makes the pager count
+    /// slid turns in its accessibility value.
+    func testTapTurnSlides() throws {
+        app.terminate()
+        UITestSupport.launch(app, extraArguments: ["-uitestTurnProbe"])
+        openVol1Reader()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        let slid = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND value CONTAINS %@", "readerPager", "slid:1")).firstMatch
+        app.assertExists(slid, within: 10, "the tap turn did not slide")
+        // Back to page 1: the reading position syncs to the shared test
+        // server, and the next test that opens vol1 would resume on page 2.
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
+    }
+
     /// Web commit rule (`PagerStrip.releaseSpread`): a slow drag of about a
     /// fifth of the width — well short of the half page UIKit's own paging
     /// needs — turns the page, in manga order (finger to the right =
