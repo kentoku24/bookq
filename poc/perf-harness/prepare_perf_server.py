@@ -20,11 +20,11 @@ VALID_EXACT = {"format_work", "archive_work.zip"}
 # A small identity vector from fixture-manifest.json. Fetching originals and
 # comparing hashes proves the server is not merely rooted at a lookalike tree.
 FIXTURE_HASH_VECTORS = {
-    "reader_stress/series/ch-01/p001.jpg": (891923, "5cc6ce75ebba22d6ae79bab31caed102f6c158d9c6d9ed7d16735e3c92d2df2f"),
-    "reader_stress/series/ch-12/p008.jpg": (899705, "8fb662fde0b92a9d8dc8da75553b973dad25c99a65b0126f958052adc181131a"),
-    "format_work/p003.webp": (451118, "43dc0c285137849d9fb17c9eb7420119555603f83beb2a3e1d80bf14f607bacc"),
-    "grid_work_001/p001.jpg": (235339, "2dba75c99a9e9f80a7f3f25692950047d044eaa8d61ca15ef57edc5e2f2cc2cf"),
-    "grid_work_120/p002.jpg": (237029, "da72dcffe0d54b8738b5bb526643f749b6c20c1c970854b774f11589a7149fe1"),
+    "reader_stress/series/ch-01/p001.webp": (268692, "8682d6fdc48029e5fabb1bea6181a0cdf9a0ab17ec94fd7ed908e699fc32a516"),
+    "reader_stress/series/ch-12/p008.webp": (202078, "0bf2102caa11563667a6e31ec7b5f3cd08f0ecf168aa62a9b83601973816ba30"),
+    "format_work/p003.webp": (192368, "206c1b8de1aa7bb61cdef689a75131e559bc166bac7b82b9368f6d01203a7e7d"),
+    "grid_work_001/p001.jpg": (410461, "edd6bf98ab1dbbe606d29b2cfd9db395e92ac8df1600ab0f979206291624aee5"),
+    "grid_work_120/p002.webp": (318932, "5b012a1b5bdc69bc9ac1e88e02a53049fdad8a744a3304e3f7ec7c268e310f69"),
 }
 
 
@@ -111,26 +111,57 @@ def main() -> int:
         print(identity_error, file=sys.stderr)
         return 2
 
+    # Warm URLs are derived from the server's own tree, never from assumed
+    # file names: fixture v2 mixes formats per chapter/work, so hardcoding
+    # extensions would 404 and — worse — silently under-warm one arm's input
+    # set. Node names are path segments; intermediate concatenated names
+    # (e.g. "series/ch-01" from single-child flattening) already contain
+    # slashes and join cleanly.
+    def walk_images(node, prefix: str) -> list[str]:
+        out = []
+        here = f"{prefix}/{node.get('name', '')}" if prefix else node.get("name", "")
+        children = node.get("children") or []
+        if not children and node.get("type") == "image":
+            out.append(here)
+        for child in children:
+            out.extend(walk_images(child, here))
+        return out
+
+    nodes = payload.get("nodes", [])
+    by_name = {n.get("name", ""): n for n in nodes}
+
     urls: list[tuple[str, str]] = []
-    for ch in range(1, 13):
-        for page in range(1, 10):
-            rel = f"reader_stress/series/ch-{ch:02d}/p{page:03d}.jpg"
+    reader_root = by_name.get("reader_stress")
+    if reader_root:
+        for rel in walk_images(reader_root, ""):
             urls.append((f"/view/{encoded(rel)}?w=1600", "reader"))
-    for idx, ext in enumerate(["jpg", "png", "webp", "gif", "jpg", "png", "webp", "gif"], start=1):
-        rel = f"format_work/p{idx:03d}.{ext}"
-        urls.append((f"/view/{encoded(rel)}?w=1600", "format"))
-        # Stock/parity arms upgrade settled pages to the no-width tier. For
-        # passthrough types this is cheap, but webp enters the server's
-        # normalized full-rendition cache; warm that cache too rather than
-        # assigning first-generation latency to whichever arm runs first.
-        urls.append((f"/view/{encoded(rel)}", "format-full"))
-    for work in range(1, args.thumbs + 1):
-        rel = f"grid_work_{work:03d}/p001.jpg"
-        urls.append((f"/thumb/{encoded(rel)}?w=400", "thumb"))
+    format_root = by_name.get("format_work")
+    if format_root:
+        for rel in walk_images(format_root, ""):
+            urls.append((f"/view/{encoded(rel)}?w=1600", "format"))
+            # Stock/parity arms upgrade settled pages to the no-width tier. For
+            # passthrough types this is cheap, but webp/avif enter the server's
+            # normalized full-rendition cache; warm that cache too rather than
+            # assigning first-generation latency to whichever arm runs first.
+            urls.append((f"/view/{encoded(rel)}", "format-full"))
+    thumb_count = 0
+    for name in sorted(by_name):
+        if not name.startswith(VALID_PREFIXES):
+            continue
+        if thumb_count >= args.thumbs:
+            break
+        images = walk_images(by_name[name], "")
+        if images:
+            urls.append((f"/thumb/{encoded(images[0])}?w=400", "thumb"))
+            thumb_count += 1
     # Warm the archive cover as well; otherwise the first client arm alone pays
     # zip extraction/cache-generation latency even though server cache state is
     # supposed to be a shared constant across arms.
-    urls.append(("/thumb/archive_work.zip/p001.jpg?w=400", "thumb"))
+    archive_root = by_name.get("archive_work.zip")
+    if archive_root:
+        archive_images = walk_images(archive_root, "")
+        if archive_images:
+            urls.append((f"/thumb/{encoded(archive_images[0])}?w=400", "thumb"))
 
     failures = []
     format_types = []

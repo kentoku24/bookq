@@ -73,6 +73,38 @@ def require_bundle_identifier(app_path: Path, expected: str) -> None:
             "refusing to uninstall or launch the wrong app container")
 
 
+def require_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"required environment variable {name} is not set")
+    return value
+
+
+def unity_editor_bin() -> str:
+    """Resolve the Unity editor binary without machine-specific hardcoding.
+
+    UNITY_EDITOR_BIN is the supported override (required for non-standard
+    installs such as external drives). Otherwise scan the standard Hub
+    install locations; /Volumes is globbed because Hub allows custom install
+    directories and the only wrong answer here is a silent miss.
+    """
+    override = os.environ.get("UNITY_EDITOR_BIN")
+    if override:
+        if Path(override).exists():
+            return override
+        raise RuntimeError(f"UNITY_EDITOR_BIN does not exist: {override}")
+    candidates: list[Path] = []
+    for base in [Path("/Applications/Unity/Hub/Editor")] + sorted(Path("/Volumes").glob("*/Unity/Hub/Editor")):
+        if base.is_dir():
+            candidates.extend(sorted(base.glob("*/Unity.app/Contents/MacOS/Unity")))
+    if not candidates:
+        raise RuntimeError(
+            "Unity editor not found; set UNITY_EDITOR_BIN to the editor binary "
+            "(e.g. <hub>/Editor/<version>/Unity.app/Contents/MacOS/Unity)")
+    # Newest version last in sorted order; prefer it for reproducibility.
+    return str(candidates[-1])
+
+
 def artifact_arm_for(client: str, pipeline: str) -> str:
     if client == "unity" and pipeline == "stock":
         return "unity-parity"

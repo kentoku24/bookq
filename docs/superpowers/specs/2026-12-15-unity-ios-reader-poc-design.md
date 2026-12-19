@@ -712,9 +712,22 @@ PoC だけで全面移行を決めない。次を事前に固定する。
 2026-12-18 の外部レビュー（discussion #736 内の3件）を受けて確定した残課題。
 いずれも実機 matrix の artifactを authoritative とみなすための前提条件。
 
-- [ ] fixture v2: 実ライブラリのページ寸法・バイトサイズ分布・EXIF orientation分布の
+- [x] fixture v2: 実ライブラリのページ寸法・バイトサイズ分布・EXIF orientation分布の
   統計を取り、synthetic fixtureを代表性のある分布へ更新する（fixture更新は測定前に
   凍結し、結果を見た後で変更しない）。
+  **完了 2026-12-19**: 実ライブラリ全 scan（166,080 images、header-only probe、
+  名前を出さない aggregate のみ — `poc/perf-fixture/library-stats-2026-12-18.json`）に
+  基づき `make_fixture.py` を distribution-driven に書き換えた。実測分布の要点:
+  中央値ページは 1125x1600（v1 の固定 2000x3000 は正規化有利に偏っていた — IER
+  レビュー指摘の通り）、format mix は jpeg 60% / webp 29% / avif 10% / png 1.2%、
+  EXIF orientation は実質 100% orient-1。fixture v2 の到達 fidelity:
+  format mix jpeg 58.4% / webp 29.5% / avif 9.3%（per-chapter/work clustering で再現）、
+  寸法 p50 1180x1610（target 1125x1600 — bucket rounding でやや重いが許容）、
+  jpeg bpp p50 0.20（target 0.22）。EXIF は bulk population を real と同じく
+  orient-1 のみとし、format_work に orientation-6 sentinel を1件残して
+  decode path を sentinel で検証可能にした。暖機 URL はサーバ tree から導出する
+  ように修正（extension 仮定は v2 で破綻した）。fixture は manifest-digest
+  `c3d0d55d…` で凍結。
 - [ ] optimized arm decode path: `OptimizedImageStore` は ImageIO thumbnail decode
   （single-pass、EXIF baked、off-main）へ移行済み — 2026-12-18対応済み。
 - [ ] transport: 可能なら fixture serverに HTTP/2 (または h2c) を入れ、transport差を
