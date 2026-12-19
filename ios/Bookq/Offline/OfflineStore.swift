@@ -194,23 +194,39 @@ final class OfflineStore: ObservableObject {
     /// `allRecords` so canonical-equivalent Unicode paths cannot collapse.
     @Published private(set) var records: [String: LeafRecord] = [:] {
         didSet {
+            viewRevision &+= 1
             mediaPathIndex.update(
                 scopedRoot: scopedRoot,
                 pageScopeRoot: pageScopeRoot,
                 leaves: records.values.map(\.folder).sorted())
         }
     }
+    /// Bumped on every published offline UI-state change for browse model
+    /// cache keys.
+    private(set) var viewRevision = 0
 
     private struct PersistedRecords: Codable {
         var version: Int
         var records: [String: LeafRecord]
     }
-    @Published private(set) var downloading: Set<String> = []
-    @Published private(set) var stopping: Set<String> = []
-    @Published private(set) var listing: Set<String> = []
-    @Published private(set) var deleting: Set<String> = []
-    @Published private(set) var confirming: Set<String> = []
-    @Published private(set) var progressPct: [String: Double] = [:]
+    @Published private(set) var downloading: Set<String> = [] {
+        didSet { viewRevision &+= 1 }
+    }
+    @Published private(set) var stopping: Set<String> = [] {
+        didSet { viewRevision &+= 1 }
+    }
+    @Published private(set) var listing: Set<String> = [] {
+        didSet { viewRevision &+= 1 }
+    }
+    @Published private(set) var deleting: Set<String> = [] {
+        didSet { viewRevision &+= 1 }
+    }
+    @Published private(set) var confirming: Set<String> = [] {
+        didSet { viewRevision &+= 1 }
+    }
+    @Published private(set) var progressPct: [String: Double] = [:] {
+        didSet { viewRevision &+= 1 }
+    }
     /// Lightweight toast surface (DL完了/DL失敗/容量不足).
     @Published private(set) var toast: String?
 
@@ -292,6 +308,7 @@ final class OfflineStore: ObservableObject {
         lastScope = scopeProvider()
         migrateLegacyIfNeeded()
         load()
+        migrateEarlierInRootV2PagesIfNeeded()
         pruneOrphans()
     }
 
@@ -343,7 +360,47 @@ final class OfflineStore: ObservableObject {
         tasks = [:]
         stopRequested = []
         load()
+        migrateEarlierInRootV2PagesIfNeeded()
         pruneOrphans()
+    }
+
+    /// Move pages written by the earlier in-root v2 layout
+    /// (`BookqOffline/pages-v2+sha256/<scope>/<leaf>/<page>`) into the
+    /// current external `pages-v2+sha256` sibling store once per scope.
+    /// Existing new-store files win; records keep the exact folder/name so
+    /// hashing is reversible from `LeafRecord.names`. Old empty leaf/scope
+    /// directories are removed afterwards, leaving other scopes untouched.
+    private func migrateEarlierInRootV2PagesIfNeeded() {
+        let oldScopeRoot = OfflinePathEncoding.legacyInRootV2ScopeRoot(
+            scopedRoot: scopedRoot, pageScopeRoot: pageScopeRoot)
+        guard fm.fileExists(atPath: oldScopeRoot.path) else { return }
+        for rec in records.values {
+            let oldLeaf = OfflinePathEncoding.pageLeafURL(
+                pageScopeRoot: oldScopeRoot, leaf: rec.folder)
+            guard fm.fileExists(atPath: oldLeaf.path) else { continue }
+            let newLeaf = pageLeafURL(for: rec.folder)
+            try? fm.createDirectory(at: newLeaf, withIntermediateDirectories: true)
+            for name in rec.names {
+                let key = OfflinePathEncoding.hashKey(for: name)
+                let oldFile = oldLeaf.appendingPathComponent(key)
+                let newFile = newLeaf.appendingPathComponent(key)
+                guard fm.fileExists(atPath: oldFile.path),
+                      !fm.fileExists(atPath: newFile.path) else { continue }
+                try? fm.moveItem(at: oldFile, to: newFile)
+            }
+            if let left = try? fm.contentsOfDirectory(atPath: oldLeaf.path),
+               left.isEmpty {
+                try? fm.removeItem(at: oldLeaf)
+            }
+        }
+        removeIfEmpty(oldScopeRoot)
+        removeIfEmpty(oldScopeRoot.deletingLastPathComponent())
+    }
+
+    private func removeIfEmpty(_ directory: URL) {
+        guard let left = try? fm.contentsOfDirectory(atPath: directory.path),
+              left.isEmpty else { return }
+        try? fm.removeItem(at: directory)
     }
 
     // MARK: - Paths

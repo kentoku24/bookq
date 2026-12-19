@@ -191,6 +191,34 @@ final class ImagePipeline: @unchecked Sendable {
         self.diskCapacityBytes = diskCapacityBytes
         self.globalDiskCapacityBytes = globalDiskCapacityBytes
         self.globalTrimWriteInterval = max(1, globalTrimWriteInterval)
+        if let diskRoot,
+           diskRoot.standardizedFileURL == Self.defaultDiskRoot().standardizedFileURL {
+            Self.removeLegacyDiskCacheIfNeeded()
+        }
+    }
+
+    /// Older builds persisted media bytes under Application Support. Remove
+    /// that backup-eligible directory once now that the cache lives under
+    /// Caches (best effort, off the main path).
+    static func removeLegacyDiskCacheIfNeeded() {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        removeLegacyDiskCache(in: support, fileManager: fm, background: true)
+    }
+
+    static func removeLegacyDiskCache(in applicationSupport: URL,
+                                      fileManager: FileManager = .default,
+                                      background: Bool = false) {
+        let legacy = applicationSupport.appendingPathComponent(
+            "BookqImageCache", isDirectory: true)
+        guard fileManager.fileExists(atPath: legacy.path) else { return }
+        if background {
+            DispatchQueue.global(qos: .utility).async {
+                try? fileManager.removeItem(at: legacy)
+            }
+        } else {
+            try? fileManager.removeItem(at: legacy)
+        }
     }
 
     /// Compressed image bytes are re-downloadable cache, not user data:
@@ -317,9 +345,11 @@ final class ImagePipeline: @unchecked Sendable {
     /// past the global cap without a new scope ever being opened.
     private func triggerGlobalTrim() {
         let plan: GlobalTrimPlan? = locked {
-            guard !globalTrimScheduled, let plan = globalTrimPlanLocked() else {
-                return nil
-            }
+            // With a single scope its own 1GB cap already bounds total bytes;
+            // scanning the whole cache after every N writes would evict nothing.
+            guard diskCaches.count > 1,
+                  !globalTrimScheduled,
+                  let plan = globalTrimPlanLocked() else { return nil }
             globalTrimScheduled = true
             diskWritesSinceGlobalTrim = 0
             return plan
@@ -331,7 +361,8 @@ final class ImagePipeline: @unchecked Sendable {
         locked {
             guard diskRoot != nil, globalTrimWriteInterval > 0 else { return nil }
             diskWritesSinceGlobalTrim += 1
-            guard !globalTrimScheduled,
+            guard diskCaches.count > 1,
+                  !globalTrimScheduled,
                   diskWritesSinceGlobalTrim >= globalTrimWriteInterval,
                   let plan = globalTrimPlanLocked() else { return nil }
             diskWritesSinceGlobalTrim = 0
@@ -353,7 +384,8 @@ final class ImagePipeline: @unchecked Sendable {
         let outcome: (next: GlobalTrimPlan?,
                       waiters: [CheckedContinuation<Void, Never>]) = locked {
             globalTrimScheduled = false
-            if diskWritesSinceGlobalTrim >= globalTrimWriteInterval,
+            if diskCaches.count > 1,
+               diskWritesSinceGlobalTrim >= globalTrimWriteInterval,
                let plan = globalTrimPlanLocked() {
                 diskWritesSinceGlobalTrim = 0
                 globalTrimScheduled = true
@@ -1174,6 +1206,10 @@ final class ImagePipeline: @unchecked Sendable {
 
     func priorityOfQueuedDataTaskForTesting(urlKey: String) -> Int? {
         locked { priorityTokens[urlKey]?.priority }
+    }
+
+    func revalidationTaskCountForTesting() -> Int {
+        locked { revalidationTasks.count }
     }
 
     private func currentEpoch() -> Int {

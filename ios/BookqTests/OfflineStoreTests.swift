@@ -273,7 +273,50 @@ final class OfflineStoreTests: XCTestCase {
             thumb: nil, names: ["p.jpg"], addedAt: 1, lastReadAt: 1))
         let reloaded = OfflineStore(apiProvider: { nil }, scopeProvider: { "anon" }, root: root)
         XCTAssertEqual(reloaded.record(for: "w")?.cachedCount, 1)
-        XCTAssertEqual(reloaded.localFileURL(folder: "w", name: "p.jpg")?.path, oldFile.path)
+        let newFile = reloaded.fileURL(folder: "w", name: "p.jpg")
+        XCTAssertEqual(reloaded.localFileURL(folder: "w", name: "p.jpg")?.path, newFile.path)
+        XCTAssertEqual(try Data(contentsOf: newFile), Data([7]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldFile.path),
+                       "earlier in-root v2 page should be migrated into the external store")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("pages-v2+sha256").path),
+            "empty earlier v2 root should be cleaned up")
+    }
+
+    /// Migration must not overwrite a newer external-store page and must leave
+    /// other scopes in the earlier in-root store intact.
+    func testEarlierInRootV2MigrationPreservesNewerAndOtherScopes() throws {
+        func hash(_ value: String) -> String {
+            SHA256.hash(data: Data(value.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        let oldRoot = root.appendingPathComponent("pages-v2+sha256")
+        let oldLeaf = oldRoot.appendingPathComponent(hash("anon"))
+            .appendingPathComponent(hash("w"))
+        try FileManager.default.createDirectory(at: oldLeaf, withIntermediateDirectories: true)
+        let oldFile = oldLeaf.appendingPathComponent(hash("p.jpg"))
+        try Data([1]).write(to: oldFile)
+        let otherScopeLeaf = oldRoot.appendingPathComponent(hash("h|other"))
+        try FileManager.default.createDirectory(at: otherScopeLeaf, withIntermediateDirectories: true)
+        let otherFile = otherScopeLeaf.appendingPathComponent(hash("q.jpg"))
+        try Data([2]).write(to: otherFile)
+
+        let store = OfflineStore(apiProvider: { nil }, scopeProvider: { "anon" }, root: root)
+        store.testPut(OfflineStore.LeafRecord(
+            folder: "w", pageCount: 1, cachedCount: 1, bytes: 1,
+            thumb: nil, names: ["p.jpg"], addedAt: 1, lastReadAt: 1))
+        // Newer external-store file already exists and wins.
+        let newFile = store.fileURL(folder: "w", name: "p.jpg")
+        try FileManager.default.createDirectory(
+            at: newFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([9]).write(to: newFile)
+
+        let reloaded = OfflineStore(apiProvider: { nil }, scopeProvider: { "anon" }, root: root)
+        XCTAssertEqual(try Data(contentsOf: reloaded.fileURL(folder: "w", name: "p.jpg")), Data([9]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldFile.path),
+                      "unmoved old file remains readable fallback when new exists")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path),
+                      "other scopes in the old in-root store must not be removed")
     }
 
     /// The shared v2 page store is scope-indexed internally and must never be

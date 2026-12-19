@@ -632,6 +632,42 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertFalse(restarted.cachedImageNeedsRevalidation(for: req))
     }
 
+    /// A disk decode blocked past the 304 completion must still inherit the
+    /// fresh validation time (no second conditional request on next display).
+    func testDiskDecodeFinishingAfter304KeepsValidationTime() async throws {
+        let png = self.png
+        let stub = FetchStub { _, validator in
+            validator == nil ? .data(png, etag: "E1") : .notModified
+        }
+        let root = tempRoot()
+        let seeded = makePipeline(root: root, stub: stub, revalidateAfter: 0.05)
+        let req = request("race.png")
+        let first = await seeded.load(req)
+        XCTAssertNotNil(first)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        let restarted = makePipeline(root: root, stub: stub, revalidateAfter: 0.05)
+        let decodeGate = PipelineTestGate()
+        restarted.setDecodeStartHookForTesting { request in
+            if request.url == req.url { await decodeGate.enterAndWait() }
+        }
+        defer { restarted.setDecodeStartHookForTesting(nil) }
+        let loadTask = Task { await restarted.load(req) }
+        let decodeStarted = await waitUntil { await decodeGate.enteredCount >= 1 }
+        XCTAssertTrue(decodeStarted)
+        let revalidated = await waitUntil {
+            await stub.calls.contains { $0.validator == "E1" }
+                && restarted.revalidationTaskCountForTesting() == 0
+        }
+        XCTAssertTrue(revalidated)
+        await decodeGate.release()
+
+        let image = await loadTask.value
+        XCTAssertNotNil(image)
+        XCTAssertFalse(restarted.cachedImageNeedsRevalidation(for: req),
+                       "decode completed after 304 must retain the fresh validation time")
+    }
+
     func testChangedRevalidationInvalidatesMemoryForURL() async throws {
         let png = self.png
         let stub = FetchStub { _, validator in
@@ -755,6 +791,21 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(calls.filter { $0 == reqA.url.absoluteString }.count, 2,
                        "oldest scope payload should be evicted by periodic global trim")
         XCTAssertEqual(calls.filter { $0 == reqB.url.absoluteString }.count, 1)
+    }
+
+    func testLegacyApplicationSupportDiskCacheIsRemovedOnCleanup() throws {
+        let support = tempRoot()
+        let legacy = support.appendingPathComponent("BookqImageCache", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: legacy.appendingPathComponent("scope"), withIntermediateDirectories: true)
+        try Data([1]).write(to: legacy.appendingPathComponent("scope/a.img"))
+        let sibling = support.appendingPathComponent("keep.txt")
+        try Data([2]).write(to: sibling)
+
+        ImagePipeline.removeLegacyDiskCache(in: support)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sibling.path))
     }
 
     /// Prefetch/warm paths must not create URL priority tokens before a task
