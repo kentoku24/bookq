@@ -447,7 +447,7 @@ infra_failure() {
   # Messages that can coexist with a functional failure (install/lost
   # connection/background assertion) are checked only in the xcresult
   # all-failures-infra pass below, never by a raw console grep.
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|test runner crashed|died unexpectedly" "$log" && return 0
+  grep -qE "Failed to clone device|remained in Creating|test runner crashed|died unexpectedly|com\.apple\.CoreSimulator\.|CoreSimulator\.SimError|CoreSimulatorService" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
@@ -455,6 +455,7 @@ INFRA = re.compile(
     r"does not have a process ID|[Ff]ailed to launch|[Uu]nable to launch|"
     r"[Ff]ailed to terminate|[Ll]ost connection|[Ff]ailed to install|"
     r"Failed to get background assertion|"
+    r"com\.apple\.CoreSimulator\.|CoreSimulator\.SimError|"
     r"testmanagerd|process exited", re.I)
 try:
     root = json.load(sys.stdin)
@@ -527,11 +528,15 @@ for attempt in 1 2; do
     break
   fi
   echo "== infra error on attempt $attempt — retrying once"
-  # xcodebuild refuses to reuse an existing -resultBundlePath; the
-  # attempt-1 bundle holds only the infra failure, so drop it. Perf sessions
-  # live in the app data container, so remove the app too — otherwise the
-  # retry report would mix measurements from two independent test runs.
-  rm -rf "$BUNDLE"
+  # xcodebuild refuses to reuse an existing -resultBundlePath. Preserve the
+  # attempt-1 evidence (diagnosing what was retried needs it) under a sibling
+  # name instead of deleting it. Perf sessions live in the app data
+  # container, so remove the app too — otherwise the retry report would mix
+  # measurements from two independent test runs.
+  if [ -d "$BUNDLE" ]; then
+    rm -rf "$RESULTS/tests.attempt1.xcresult"
+    mv "$BUNDLE" "$RESULTS/tests.attempt1.xcresult"
+  fi
   if [ "${IOS_PERF_ONLY:-0}" = "1" ]; then
     xcrun simctl uninstall "$UDID" dev.bookq.reader 2>/dev/null || true
   fi
