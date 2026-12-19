@@ -286,55 +286,78 @@ final class ImagePipeline: @unchecked Sendable {
             return (cancel, createdRoot)
         }
         result.cancel?()
-        // Bound total cache growth across old server/account scopes, not just
-        // the active scope's 1GB cap. Runs off the main path on scope creation.
+        // Bound total cache growth across inactive server/account scopes,
+        // not just the active scope's 1GB cap. Runs off the main path on
+        // scope creation and periodically after disk writes.
         if result.createdRoot != nil {
             triggerGlobalTrim()
         }
     }
 
-    /// Coalesced background trim across every scope. Triggered on scope
+    private struct GlobalTrimPlan: Sendable {
+        var root: URL
+        var limit: Int64
+        var excluding: URL?
+    }
+
+    /// Active scope is excluded from global trimming: its own actor cache
+    /// browses/clears it with generation checks and keeps its estimate.
+    private func globalTrimPlanLocked() -> GlobalTrimPlan? {
+        guard let root = diskRoot else { return nil }
+        let active = (diskScope ?? scope).map {
+            root.appendingPathComponent(Self.scopedDirectoryName($0),
+                                        isDirectory: true)
+        }
+        return GlobalTrimPlan(root: root, limit: globalDiskCapacityBytes,
+                              excluding: active)
+    }
+
+    /// Coalesced background trim across inactive scopes. Triggered on scope
     /// creation and after enough disk writes that existing scopes can grow
     /// past the global cap without a new scope ever being opened.
     private func triggerGlobalTrim() {
-        let plan: (root: URL, limit: Int64)? = locked {
-            guard let root = diskRoot, !globalTrimScheduled else { return nil }
+        let plan: GlobalTrimPlan? = locked {
+            guard !globalTrimScheduled, let plan = globalTrimPlanLocked() else {
+                return nil
+            }
             globalTrimScheduled = true
             diskWritesSinceGlobalTrim = 0
-            return (root, globalDiskCapacityBytes)
+            return plan
         }
         if let plan { startGlobalTrim(plan) }
     }
 
-    private func noteDiskWriteAndMaybePlanGlobalTrim() -> (root: URL, limit: Int64)? {
+    private func noteDiskWriteAndMaybePlanGlobalTrim() -> GlobalTrimPlan? {
         locked {
             guard diskRoot != nil, globalTrimWriteInterval > 0 else { return nil }
             diskWritesSinceGlobalTrim += 1
             guard !globalTrimScheduled,
                   diskWritesSinceGlobalTrim >= globalTrimWriteInterval,
-                  let root = diskRoot else { return nil }
+                  let plan = globalTrimPlanLocked() else { return nil }
             diskWritesSinceGlobalTrim = 0
             globalTrimScheduled = true
-            return (root, globalDiskCapacityBytes)
+            return plan
         }
     }
 
-    private func startGlobalTrim(_ plan: (root: URL, limit: Int64)) {
+    private func startGlobalTrim(_ plan: GlobalTrimPlan) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            ImageDiskCache.trimGlobal(root: plan.root, limitBytes: plan.limit)
+            ImageDiskCache.trimGlobal(
+                root: plan.root, limitBytes: plan.limit,
+                excludingScopeDirectory: plan.excluding)
             self?.finishGlobalTrim()
         }
     }
 
     private func finishGlobalTrim() {
-        let outcome: (next: (root: URL, limit: Int64)?,
+        let outcome: (next: GlobalTrimPlan?,
                       waiters: [CheckedContinuation<Void, Never>]) = locked {
             globalTrimScheduled = false
-            if let root = diskRoot,
-               diskWritesSinceGlobalTrim >= globalTrimWriteInterval {
+            if diskWritesSinceGlobalTrim >= globalTrimWriteInterval,
+               let plan = globalTrimPlanLocked() {
                 diskWritesSinceGlobalTrim = 0
                 globalTrimScheduled = true
-                return ((root, globalDiskCapacityBytes), [])
+                return (plan, [])
             }
             let waiters = globalTrimWaiters
             globalTrimWaiters.removeAll()
@@ -910,10 +933,14 @@ final class ImagePipeline: @unchecked Sendable {
                     // Disk persistence is an optimization. A full/broken cache
                     // directory must never turn otherwise valid network bytes
                     // into an image-load failure.
-                    try? await disk?.store(
-                        data, etag: etag, forKey: urlKey,
-                        expectedGeneration: diskGeneration)
-                    if let plan = self.noteDiskWriteAndMaybePlanGlobalTrim() {
+                    var stored = false
+                    if let disk {
+                        stored = (try? await disk.store(
+                            data, etag: etag, forKey: urlKey,
+                            expectedGeneration: diskGeneration)) ?? false
+                    }
+                    if stored,
+                       let plan = self.noteDiskWriteAndMaybePlanGlobalTrim() {
                         self.startGlobalTrim(plan)
                     }
                     let revision = bumpRevision(for: request.url)
@@ -1034,9 +1061,16 @@ final class ImagePipeline: @unchecked Sendable {
                     memory.markValidated(forURL: url, at: validated)
                     return .notModified
                 case .data(let data, let newETag):
-                    try? await disk?.store(
-                        data, etag: newETag, forKey: key,
-                        expectedGeneration: diskGeneration)
+                    var stored = false
+                    if let disk {
+                        stored = (try? await disk.store(
+                            data, etag: newETag, forKey: key,
+                            expectedGeneration: diskGeneration)) ?? false
+                    }
+                    if stored,
+                       let plan = self.noteDiskWriteAndMaybePlanGlobalTrim() {
+                        self.startGlobalTrim(plan)
+                    }
                     let revision = bumpRevisionAndRemoveMemory(for: url)
                     locked {
                         validatedAt[url.absoluteString] = Date()

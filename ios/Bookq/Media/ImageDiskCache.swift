@@ -169,11 +169,12 @@ actor ImageDiskCache {
         (entry(forKey: key), mutationGeneration)
     }
 
+    @discardableResult
     func store(_ data: Data, etag: String?, forKey key: String,
-               expectedGeneration: Int? = nil) throws {
-        guard expectedGeneration == nil || expectedGeneration == mutationGeneration else { return }
+               expectedGeneration: Int? = nil) throws -> Bool {
+        guard expectedGeneration == nil || expectedGeneration == mutationGeneration else { return false }
         recoverInterruptedClearIfNeeded()
-        guard !interruptedClearActive else { return }
+        guard !interruptedClearActive else { return false }
         try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         try data.write(to: dataURL(for: key), options: .atomic)
         let now = Date().timeIntervalSince1970
@@ -199,6 +200,7 @@ actor ImageDiskCache {
                 scheduleTrim()
             }
         }
+        return true
     }
 
     /// Test/diagnostic seam for the background init scan.
@@ -315,6 +317,7 @@ actor ImageDiskCache {
         var metaURL: URL
         var bytes: Int64
         var accessed: Date
+        var evictable = true
     }
 
     private static func trimRow(for url: URL) -> TrimRow {
@@ -340,6 +343,7 @@ actor ImageDiskCache {
         for row in rows.sorted(by: { $0.accessed < $1.accessed })
             where remaining > target {
             if token?.isCancelled == true { break }
+            guard row.evictable else { continue }
             guard (try? fm.removeItem(at: row.dataURL)) != nil else { continue }
             try? fm.removeItem(at: row.metaURL)
             remaining -= row.bytes
@@ -380,12 +384,18 @@ actor ImageDiskCache {
                            token: token)
     }
 
-    /// Bound total compressed bytes across every server/account scope below
-    /// `root` (used when a new scope is opened). Entries are evicted oldest-
-    /// first by payload modification date; only `.img` size/date and sibling
-    /// `.json` paths are consulted, so no metadata parsing occurs.
+    /// Bound total compressed bytes across the inactive server/account
+    /// scopes below `root`. Used both when a new scope is opened and after
+    /// enough writes for existing scopes to grow past the global cap. The
+    /// active scope is excluded because its own 1GB actor trim owns it and
+    /// keeps its estimate coherent (and may be cleared concurrently). Entries
+    /// are evicted oldest-first by payload modification date; only `.img`
+    /// size/date and sibling `.json` paths are consulted, so no metadata
+    /// parsing occurs.
     static func trimGlobal(root: URL, limitBytes: Int64,
-                           targetFraction: Double = 0.8) {
+                           targetFraction: Double = 0.8,
+                           excludingScopeDirectory: URL? = nil) {
+        let excluded = excludingScopeDirectory?.standardizedFileURL
         let fm = FileManager.default
         guard let scopeDirs = try? fm.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey],
@@ -399,8 +409,14 @@ actor ImageDiskCache {
                     at: scope,
                     includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
                     options: [.skipsHiddenFiles]) else { continue }
+            // Active-scope bytes count toward the global total but are never
+            // deleted here; its own actor trim owns them and keeps its
+            // estimate coherent with clears.
+            let canEvict = excluded == nil
+                || scope.standardizedFileURL != excluded
             for url in files where url.pathExtension == "img" {
-                let row = trimRow(for: url)
+                var row = trimRow(for: url)
+                row.evictable = canEvict
                 rows.append(row)
                 total += row.bytes
             }

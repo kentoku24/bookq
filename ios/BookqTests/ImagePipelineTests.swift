@@ -744,8 +744,12 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertNotNil(firstB)
         await pipeline.waitForGlobalTrimForTesting()
 
-        // Total 2N exceeded the 1.5N global cap; A is the oldest payload.
+        // Total 2N exceeded the 1.5N global cap (scope-b active, scope-a
+        // inactive); A is the oldest payload. Switch back to scope-a so a
+        // surviving disk entry would be a cache hit there; only an evicted
+        // entry causes the second network fetch asserted below.
         pipeline.clearMemoryAndInFlight()
+        pipeline.configure(scope: "scope-a", fetcher: fetcher, offlineResolver: nil)
         _ = await pipeline.load(reqA)
         let calls = await stub.calls.map(\.url)
         XCTAssertEqual(calls.filter { $0 == reqA.url.absoluteString }.count, 2,
