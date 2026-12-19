@@ -288,7 +288,7 @@ final class OfflineStore {
 
     // MARK: - Records / persistence
 
-    static let recordsFile = "works-v2.json"
+    nonisolated static let recordsFile = "works-v2.json"
     /// Pre-v2 records (raw-path keys): read once, never written.
     static let v1RecordsFile = "works.json"
 
@@ -304,11 +304,24 @@ final class OfflineStore {
     private func load() {
         let (loaded, fromV1) = Self.readRecords(in: scopedRoot)
         records = loaded
-        if fromV1 { persist() }
+        if fromV1 { persist(now: true) }
     }
 
-    private func persist() {
-        Self.writeRecords(records, in: scopedRoot)
+    /// Writes the records to `works-v2.json` off the main actor
+    /// (`OfflineRecordsWriter`): the whole file is encoded each time and
+    /// grows with every leaf downloaded (1.2 MB and ~13 ms on the
+    /// simulator at 1000 leaves), once per leaf of a download and once
+    /// per chapter of a work opened. `now` waits until it is on disk —
+    /// the launch-time writes, which were synchronous before.
+    private func persist(now: Bool = false) {
+        OfflineRecordsWriter.shared.write(records, in: scopedRoot)
+        if now { OfflineRecordsWriter.shared.flush() }
+    }
+
+    /// Waits until every records write is on disk — when the app goes to
+    /// the background, where it can be ended without another chance.
+    func flushPendingWrites() {
+        OfflineRecordsWriter.shared.flush()
     }
 
     /// The records saved in a scope's directory, and whether any came from
@@ -322,6 +335,9 @@ final class OfflineStore {
     /// works.json itself is never written.
     private static func readRecords(in scopedRoot: URL)
         -> (records: ServerPathMap<LeafRecord>, fromV1: Bool) {
+        // A write still queued (this store's, or the last store of this
+        // scope's) lands first.
+        OfflineRecordsWriter.shared.flush()
         let v1 = readV1Records(in: scopedRoot)
         guard let data = try? Data(contentsOf: scopedRoot.appendingPathComponent(recordsFile))
         else { return (v1 ?? [:], v1 != nil) }
@@ -362,7 +378,7 @@ final class OfflineStore {
         return records
     }
 
-    private static func writeRecords(_ records: ServerPathMap<LeafRecord>, in scopedRoot: URL) {
+    nonisolated static func writeRecords(_ records: ServerPathMap<LeafRecord>, in scopedRoot: URL) {
         try? FileManager.default.createDirectory(at: scopedRoot, withIntermediateDirectories: true)
         var keyed: [String: LeafRecord] = [:]
         for (leaf, rec) in records { keyed[ServerPath.key(leaf)] = rec }
@@ -381,7 +397,7 @@ final class OfflineStore {
             }
             records.removeValue(forKey: k); dirty = true
         }
-        if dirty { persist() }
+        if dirty { persist(now: true) }
     }
 
     var totalBytes: Int64 { records.values.reduce(0) { $0 + $1.bytes } }
@@ -392,7 +408,7 @@ final class OfflineStore {
     /// Test hook — inject a record without a download.
     func testPut(_ rec: LeafRecord) {
         records[rec.folder] = rec
-        persist()
+        persist(now: true)
     }
 
     // MARK: - State machine (getOfflineBtnState + isFolderOffline + partial)
@@ -649,7 +665,7 @@ final class OfflineStore {
         }
         var stored = Self.readRecords(in: job.scopedRoot).records
         stored[leaf] = record(replacing: stored[leaf])
-        Self.writeRecords(stored, in: job.scopedRoot)
+        OfflineRecordsWriter.shared.write(stored, in: job.scopedRoot)
     }
 
     /// `deleteWork` equivalent — every leaf record + the folder key itself.
@@ -685,13 +701,26 @@ final class OfflineStore {
         return present.isEmpty ? nil : present
     }
 
-    /// Reader entry — bump lastReadAt for LRU ordering (getOldest parity).
-    func touchRead(leaf: String) {
-        guard var rec = records[leaf] else { return }
-        rec.lastReadAt = nowMs()
-        records[leaf] = rec
+    /// Reader entry — bump lastReadAt for LRU ordering (getOldest parity),
+    /// for every chapter of the opened work at once: one change of the
+    /// records (one rebuild of the file index, one notification) and one
+    /// write, not one per chapter.
+    func touchRead(leaves: [String]) {
+        let now = nowMs()
+        var next = records
+        var changed = false
+        for leaf in leaves {
+            guard var rec = next[leaf] else { continue }
+            rec.lastReadAt = now
+            next[leaf] = rec
+            changed = true
+        }
+        guard changed else { return }
+        records = next
         persist()
     }
+
+    func touchRead(leaf: String) { touchRead(leaves: [leaf]) }
 
     // MARK: - Confirm-delete (double-tap) + toast
 
@@ -718,5 +747,39 @@ final class OfflineStore {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             _ = await MainActor.run { self?.toast = nil }
         }
+    }
+}
+
+/// Writes the offline records (`works-v2.json`) off the main actor. One
+/// serial queue for every store and scope: writes land in the order they
+/// were made, and a read (`OfflineStore.readRecords`) first waits for the
+/// queue. A write still waiting is replaced by a newer one of the same
+/// scope, so a burst (a chapter at a time) costs one encode of the file.
+final class OfflineRecordsWriter: @unchecked Sendable {
+    static let shared = OfflineRecordsWriter()
+
+    private let queue = DispatchQueue(label: "dev.bookq.offline.records", qos: .utility)
+    private let lock = NSLock()
+    /// The newest records not yet written, per scope directory. Guarded
+    /// by `lock`; a key present means a write for it is queued.
+    private var pending: [URL: ServerPathMap<OfflineStore.LeafRecord>] = [:]
+
+    func write(_ records: ServerPathMap<OfflineStore.LeafRecord>, in scopedRoot: URL) {
+        let queued = lock.withLock { () -> Bool in
+            let queued = pending[scopedRoot] != nil
+            pending[scopedRoot] = records
+            return queued
+        }
+        guard !queued else { return }
+        queue.async { [self] in
+            guard let latest = lock.withLock({ pending.removeValue(forKey: scopedRoot) })
+            else { return }
+            OfflineStore.writeRecords(latest, in: scopedRoot)
+        }
+    }
+
+    /// Returns once every write queued so far is on disk.
+    func flush() {
+        queue.sync {}
     }
 }

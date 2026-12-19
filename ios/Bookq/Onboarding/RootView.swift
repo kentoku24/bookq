@@ -25,6 +25,10 @@ struct RootView: View {
             if ph == .active {
                 model.online.foregrounded()
                 model.foregrounded()
+            } else if ph == .background {
+                // Offline records are written off the main actor; one
+                // still queued must land before the app can be ended.
+                model.offline.flushPendingWrites()
             }
         }
     }

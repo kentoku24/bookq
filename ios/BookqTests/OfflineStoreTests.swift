@@ -410,6 +410,39 @@ final class OfflineStoreTests: XCTestCase {
         await waitUntil { !s.downloading.contains("w") }
     }
 
+    // MARK: - Records written off the main actor
+
+    /// Opening a work stamps every chapter it holds: one change of the
+    /// records — one notification, one file-index rebuild, one write of
+    /// works-v2.json — not one per chapter.
+    func testTouchReadStampsEveryChapterAtOnce() {
+        let chapters = ["w/1", "w/2", "w/3"]
+        for ch in chapters { putRecord(ch, cached: 1, total: 1) }
+        let before = store.recordsRevision
+        store.touchRead(leaves: chapters + ["not-downloaded"])
+        XCTAssertEqual(store.recordsRevision, before + 1)
+        for ch in chapters {
+            XCTAssertGreaterThan(store.records[ch]?.lastReadAt ?? 0, 1, ch)
+        }
+        XCTAssertNil(store.records["not-downloaded"])
+    }
+
+    /// The records are written off the main actor. A store that reads the
+    /// scope next — a relaunch, a switch back to the account — waits for
+    /// what is queued and sees the newest records, not an older file.
+    func testQueuedRecordWritesLandBeforeTheNextRead() throws {
+        let leaf = "w/1"
+        try FileManager.default.createDirectory(at: store.dirURL(for: leaf),
+                                                withIntermediateDirectories: true)
+        putRecord(leaf, cached: 1, total: 1)
+        for _ in 0..<20 { store.touchRead(leaves: [leaf]) }
+        let newest = try XCTUnwrap(store.records[leaf]?.lastReadAt)
+        XCTAssertNotEqual(newest, 1)
+
+        let relaunched = OfflineStore(apiProvider: { nil }, root: root)
+        XCTAssertEqual(relaunched.records[leaf]?.lastReadAt, newest)
+    }
+
     // MARK: - abort semantics (test_download_button 03/04 parity)
 
     /// Single-tap stop mid-download keeps the pages already on disk as a

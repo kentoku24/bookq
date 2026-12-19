@@ -856,6 +856,16 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   ダウンロード中の hitch が待機で約 12 倍、読書で約 4 倍になり、速い回線ではダウンロード
   そのものも主スレッドで頭打ちになっていた（44.7 ページ/秒。観測をやめると 405）。
   オフライン中の階層の絞り込みは `recordsRevision` を読むので、記録が変われば描き直す。
+- 主スレッドの外で行うこと: ページの保存（保存済みかの確認・取得・`createDirectory`・
+  アトミックな書き込み）は `OfflineStore.savePage`（nonisolated）で行い、主スレッドに
+  戻るのはページの数と進捗だけ。`works-v2.json` の書き込みは `OfflineRecordsWriter`
+  （全ストア・全スコープで 1 本の直列キュー）が行う。書き込みは作った順に着き、
+  まだ待っている書き込みは同じスコープの新しいもので置き換わる。記録を読む
+  `readRecords`（起動・スコープの切り替え・別スコープへの記録）はキューを待ってから
+  読むので、古いファイルを読まない。起動時の移行の書き込みと `pruneOrphans` は今までどおり
+  書き終わるまで待つ。アプリがバックグラウンドに入るとき（`RootView`）もキューを待つ。
+  作品を開いたときの `lastReadAt` は全章をまとめて 1 回だけ書き換える
+  （`touchRead(leaves:)`）。
 - オフライン起動: ツリーは最終成功取得を Application Support に snapshot
   (`tree-<host>.json`)。boot probe（`/api/v1/version`）失敗でも snapshot があれば `.ready` で
   ライブラリを開き、ダウンロード済み作品を読める（web の SW cache parity）。

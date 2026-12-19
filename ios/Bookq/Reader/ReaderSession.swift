@@ -313,7 +313,7 @@ final class ReaderSession {
         }
         guard generation == loadGeneration, !closed else { return }
         // Leaf reads update LRU timestamps (web lastReadAt).
-        for chapter in chapters { deps.offline.touchRead(leaf: chapter.fullPath) }
+        deps.offline.touchRead(leaves: chapters.map(\.fullPath))
 
         let mode = pageMode
         if mode != .spread { spreadOffset = 0 }
