@@ -782,6 +782,9 @@ final class OfflineStoreTests: XCTestCase {
                         thumb: nil, names: ["p.jpg"], addedAt: 1, lastReadAt: 1))
         scope = "h|b@x"
         s.touchRead(leaf: "w")
+        // The write is queued off the main actor: without waiting for it,
+        // the check below would pass before any file was written.
+        s.flushPendingWrites()
         XCTAssertFalse(FileManager.default.fileExists(atPath: root
             .appendingPathComponent("h%7Cb%40x")
             .appendingPathComponent(OfflineStore.recordsFile).path))
