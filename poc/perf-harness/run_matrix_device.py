@@ -352,7 +352,14 @@ class MatrixRunner:
              "--host", self.lan, "--port", str(self.collector_port), "--token", self.upload_token],
             cwd=ROOT, stdout=collector_log, stderr=subprocess.STDOUT)
         self.forwarder = subprocess.Popen(
-            ["python3", "poc/perf-harness/tcp_forward.py", "--listen-port", str(self.proxy_port), "--target-url", self.server_url],
+            # The device can only reach the Mac over LAN, so this forwarder
+            # must bind the LAN interface explicitly — the loopback default
+            # exists to protect casual manual runs, not the device matrix
+            # whose entire purpose is serving a physical client. Binding the
+            # specific LAN address rather than 0.0.0.0 keeps the exposure as
+            # narrow as the measurement allows.
+            ["python3", "poc/perf-harness/tcp_forward.py", "--listen-host", self.lan,
+             "--listen-port", str(self.proxy_port), "--target-url", self.server_url],
             cwd=ROOT, stdout=forwarder_log, stderr=subprocess.STDOUT)
         time.sleep(0.5)
         for name, proc in (("collector", self.collector), ("tcp forwarder", self.forwarder)):
