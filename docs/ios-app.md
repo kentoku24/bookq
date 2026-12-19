@@ -261,8 +261,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 ### ページ送り
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
-  OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 16`（写真アプリと同じ
-  spread 間の溝）。spread s のスロットは `PagerStrip.slot(of:)`（RTL では右端が 0）。
+  OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 1px`
+  （`ReaderPagerController.gutter(scale:)`。spread 間の溝は 1 デバイスピクセルで、
+  見開きの 2 ページの間 `ReaderSession.pageGap(scale:)` と同じ。それより広いと、
+  めくるたびに暗い帯が横切って見える）。spread s のスロットは `PagerStrip.slot(of:)`
+  （RTL では右端が 0）。
 - 指を離したときの行き先は web と同じ確定の規則（`PageTurnMath.commitDirection`）で
   決める（`PagerStrip.releaseSpread`）。予測移動量（ドラッグの移動量 + 離した速度を
   UIScrollView の通常の減速で投影した距離 `PageTurnMath.projectedDistance`）が
@@ -303,7 +306,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   章は兄弟 leaf を連結し、
   章境にスペーサーを入れて右ページ始まりに揃える（app.js と同じ式）。
 - 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
-  「現在ページの fit 幅 + 10pt」にし、ページング用 scroll view を中央に置いて
+  「現在ページの fit 幅 + 1px」にし、ページング用 scroll view を中央に置いて
   `clipsToBounds=false` にする。左右の余白に前後ページが見え、スワイプで帯ごと動く。
 
 ### ズーム・一覧

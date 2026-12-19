@@ -48,8 +48,11 @@ final class ReaderSession {
 
     // MARK: Tuning
 
-    /// Gap between the two pages of a spread (web `GAP_INNER`).
-    nonisolated static let pageGap: CGFloat = 5
+    /// One device pixel at `scale`: the seam between the two pages of a
+    /// spread, between neighbouring spreads while they slide, and around the
+    /// landscape peek page. A hairline is enough to tell pages apart, and
+    /// anything wider shows as a dark bar sliding through on every turn.
+    nonisolated static func pageGap(scale: CGFloat) -> CGFloat { 1 / max(scale, 1) }
     /// Aspect ratio assumed before any page has been measured.
     nonisolated static let defaultAspectRatio: CGFloat = 0.7
     /// Debounce between landing on a page and recording it — a burst of

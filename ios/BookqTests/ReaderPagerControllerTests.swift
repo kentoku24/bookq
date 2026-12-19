@@ -152,9 +152,16 @@ final class ReaderPagerControllerTests: XCTestCase {
         let shown = pager.subviews.compactMap { $0 as? SpreadView }
             .filter { $0.spreadIndex == s }
         XCTAssertEqual(shown.count, 1, "\(label): current spread views", file: file, line: line)
-        XCTAssertEqual(shown.first?.frame,
-                       CGRect(x: pager.contentOffset.x, y: 0, width: pitch, height: size.height),
-                       "\(label): current spread frame", file: file, line: line)
+        // The slot pitch carries a one-pixel gutter (1/3 pt at 3×), so slot
+        // origins are sums of fractions: compare within rounding, not bits.
+        let frame = shown.first?.frame ?? .null
+        let expected = CGRect(x: pager.contentOffset.x, y: 0, width: pitch, height: size.height)
+        for (got, want, part) in [(frame.minX, expected.minX, "x"), (frame.minY, expected.minY, "y"),
+                                  (frame.width, expected.width, "width"),
+                                  (frame.height, expected.height, "height")] {
+            XCTAssertEqual(got, want, accuracy: 1e-6,
+                           "\(label): current spread frame \(part)", file: file, line: line)
+        }
     }
 
     // MARK: - Tests
@@ -210,7 +217,8 @@ final class ReaderPagerControllerTests: XCTestCase {
 
             resize(session, controller, through: Self.toPortrait, viewportFirst: viewportFirst)
             XCTAssertEqual(controller.pagerScrollView.bounds.width,
-                           Self.portrait.width + ReaderPagerController.gutter)
+                           Self.portrait.width + ReaderPagerController.gutter(
+                               scale: controller.view.traitCollection.displayScale))
             try assertSettled(session, controller, at: Self.portrait, "peek portrait")
             XCTAssertEqual(session.currentIdx, 4)
         }

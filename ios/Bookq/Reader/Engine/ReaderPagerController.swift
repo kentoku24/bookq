@@ -25,12 +25,13 @@ import UIKit
 final class ReaderPagerController: UIViewController, ReaderEngine {
     // MARK: Tuning
 
-    /// Dark gap between neighbouring spreads while swiping (Photos-style:
-    /// each slot is wider than the screen by this much).
-    nonisolated static let gutter: CGFloat = 16
-    /// Gap between the centred page and its neighbours in the landscape
-    /// single-page peek strip (#496).
-    nonisolated static let peekGap: CGFloat = 10
+    /// Gap between neighbouring spreads while they slide (each slot is wider
+    /// than the screen by this much), and between the centred page and its
+    /// neighbours in the landscape single-page peek strip (#496): one device
+    /// pixel, the same seam as between the pages of a spread.
+    nonisolated static func gutter(scale: CGFloat) -> CGFloat {
+        ReaderSession.pageGap(scale: scale)
+    }
     nonisolated static let maxZoom: CGFloat = 4
     nonisolated static let doubleTapZoomScale: CGFloat = 2.5
     /// Pinch-in that ends at or below this absolute scale (from 1×) opens
@@ -322,23 +323,24 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let work = session.work
         let count = work?.spreads.count ?? 0
         let direction = session.prefs.direction
+        let gutter = Self.gutter(scale: view.traitCollection.displayScale)
         if session.prefs.landscapePeek, size.width >= size.height,
            work?.pageMode == .single, count > 1,
            let page = work?.spreads[safe: spread]?.first {
             let fit = ReaderWork.spreadFit(ars: [session.aspectRatio(ofPage: page)],
-                                           gap: ReaderSession.pageGap, in: size)
-            let pitch = min(fit.width + Self.peekGap, size.width + Self.gutter)
+                                           gap: gutter, in: size)
+            let pitch = min(fit.width + gutter, size.width + gutter)
             return Geometry(
                 strip: PagerStrip(count: count, pitch: pitch, direction: direction),
                 pagerFrame: CGRect(x: (size.width - pitch) / 2, y: 0,
                                    width: pitch, height: size.height),
                 inset: max((pitch - fit.width) / 2, 0), peek: true)
         }
-        let pitch = size.width + Self.gutter
+        let pitch = size.width + gutter
         return Geometry(
             strip: PagerStrip(count: count, pitch: pitch, direction: direction),
-            pagerFrame: CGRect(x: -Self.gutter / 2, y: 0, width: pitch, height: size.height),
-            inset: Self.gutter / 2, peek: false)
+            pagerFrame: CGRect(x: -gutter / 2, y: 0, width: pitch, height: size.height),
+            inset: gutter / 2, peek: false)
     }
 
     /// Full (re)build: geometry, offset at `target`, fresh spread views.

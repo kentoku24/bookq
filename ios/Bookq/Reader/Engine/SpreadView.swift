@@ -139,9 +139,9 @@ final class SpreadView: UIView {
         let box = bounds.insetBy(dx: style.horizontalInset, dy: 0)
         guard box.width > 0, box.height > 0, !pageViews.isEmpty,
               aspectRatios.count == pageViews.count else { return }
-        let fit = ReaderWork.spreadFit(ars: aspectRatios, gap: ReaderSession.pageGap,
-                                       in: box.size)
         let scale = max(traitCollection.displayScale, 1)
+        let gap = ReaderSession.pageGap(scale: scale)
+        let fit = ReaderWork.spreadFit(ars: aspectRatios, gap: gap, in: box.size)
         func align(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
         var x = box.minX + (box.width - fit.width) / 2
         let y = align(box.minY + (box.height - fit.height) / 2)
@@ -154,7 +154,7 @@ final class SpreadView: UIView {
             let minX = align(x)
             pageViews[i].frame = CGRect(x: minX, y: y, width: align(x + width) - minX,
                                         height: height)
-            x += width + ReaderSession.pageGap
+            x += width + gap
         }
     }
 }
