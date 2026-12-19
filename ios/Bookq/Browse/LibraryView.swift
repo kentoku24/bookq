@@ -69,20 +69,9 @@ struct LibraryView: View {
         }
         .task {
             // spec §7: the tree already renders from its snapshot — start
-            // ONE connection cycle and let the state machine own every
-            // subsequent online transition (onChange below). A dead
-            // server never blocks this first paint.
+            // ONE connection cycle. AppModel owns the online-recovery edge
+            // so an already-proven boot probe is never thrown away here.
             online.start()
-            // Already online (view remount): onChange only fires on
-            // transitions, so prime the same reconciliation directly.
-            if online.isOnline { onlineRecovered() }
-        }
-        .onChange(of: online.state) { _, st in
-            // spec §3/§7: online recovery re-syncs and resumes polling;
-            // leaving online suspends the fill poll (no offline
-            // auto-retry — the next cycle is explicit/foreground only).
-            if st == .online { onlineRecovered() }
-            else { model.library?.stopPolling() }
         }
         .overlay {
             // Error overlay only when there is nothing to show — a failed
@@ -330,27 +319,17 @@ struct LibraryView: View {
     }
 
     /// spec §7 online reconciliation — everything the web's
-    /// `connectivity → online` handler re-runs after a recovery: tree
-    /// reload + fill poll, visibility/facets re-fetch, a re-search when
-    /// a query is live, and reading-position sync.
-    private func onlineRecovered() {
-        Task {
-            await model.library?.load()
-            model.library?.startPolling()
-            await visibility.refresh()
-            await search.loadFacets()
-            if search.active { await search.search() }
-            await model.progress.syncWithServer()
-        }
-    }
-
     /// `guardPath` — pending judgments queue behind a refresh; positive-
     /// hidden paths never open the reader in normal mode.
     private func openWork(_ path: String) {
+        let perfToken = PerfMonitor.shared.begin(
+            "bookq.ux.readerOpen", key: path, animation: true,
+            meta: ["path": path])
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse.
         if pair.role == .leader && pair.paired {
+            PerfMonitor.shared.cancel(perfToken, reason: "pairedLeaderPick")
             Task { _ = await pair.pickWork(folder: path) }
             return
         }
@@ -359,6 +338,7 @@ struct LibraryView: View {
         if !online.isOnline,
            model.library?.workReadable(path) != true {
             visNotice = "オフラインのため読めません"
+            PerfMonitor.shared.cancel(perfToken, reason: "offlineUnreadable")
             return
         }
         // spec §9 fail-open: offline with no snapshot, pending can never
@@ -370,14 +350,40 @@ struct LibraryView: View {
         case .pending:
             Task {
                 await visibility.refresh()
-                guard visibility.guardPath(path) != .hidden else { return }
-                model.openReader = BrowseRoute.reader(path)
+                guard visibility.guardPath(path) != .hidden else {
+                    PerfMonitor.shared.cancel(perfToken, reason: "hiddenAfterRefresh")
+                    return
+                }
+                acceptReaderOpen(path, perfToken: perfToken)
             }
         case .hidden:
+            PerfMonitor.shared.cancel(perfToken, reason: "hidden")
             return
         case .allow:
-            model.openReader = BrowseRoute.reader(path)
+            acceptReaderOpen(path, perfToken: perfToken)
         }
+    }
+
+    private func acceptReaderOpen(_ path: String, perfToken: String?) {
+        PerfMonitor.shared.deferEnd(perfToken, key: "reader|\(path)")
+        preheatReaderOpen(path)
+        model.openReader = BrowseRoute.reader(path)
+    }
+
+    private func preheatReaderOpen(_ path: String) {
+        guard let api = model.api else { return }
+        var requests: [ImageRequest] = []
+        if let tree = model.library?.tree,
+           let node = BrowseModel.node(at: path, in: tree) {
+            requests = ReaderPreheater.openRequests(
+                api: api,
+                node: node,
+                folder: path,
+                savedPage: model.progress.entry(for: path)?.page ?? 0,
+                originalImages: model.config.originalImages)
+        }
+        ImagePipeline.shared.prefetch(
+            requests, namespace: ReaderPreheater.decodeNamespace, decode: true)
     }
 
     /// Paired-reader cover binding: opens on phase→reading once per

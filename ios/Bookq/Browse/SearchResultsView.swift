@@ -2,9 +2,8 @@ import BookqCore
 import SwiftUI
 
 /// Global search results — `renderSearchTiles/List/Cards` equivalent.
-/// Results render through the same FolderTileView cells as the browse grid
-/// (cover via tree node lookup, metadata badges, progress, offline +
-/// visibility buttons as sibling controls).
+/// Results render through the same reusable collection surface as browse,
+/// sharing covers, metadata, progress, offline, and visibility controls.
 struct SearchResultsView: View {
     @ObservedObject var search: SearchModel
     @ObservedObject var library: LibraryStore
@@ -16,51 +15,37 @@ struct SearchResultsView: View {
     @EnvironmentObject private var visibility: VisibilityStore
     @Environment(\.horizontalSizeClass) private var hSize
     @State private var saveError: String?
+    @State private var partialOffline: SearchPartialOfflineSelection?
 
     var body: some View {
-        // `_visibleResults` — raw results filtered by the visibility
-        // predicate on every render (late responses / mode switches stay
-        // consistent).
+        // Raw results are filtered by the visibility predicate on every
+        // render (late responses / mode switches stay consistent).
         let visible = search.results.filter { visibility.isVisible($0.folder_path) }
-        GeometryReader { geo in
-            ScrollView {
-                Text("\(visible.count) 件")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, 12).padding(.top, 4)
-                // Manual row-chunked grid with an explicit cell width —
-                // LazyVGrid/flexible HStack children under .searchable
-                // receive shifting proposals and end up with stale/unequal
-                // frames. GeometryReader outside the ScrollView gives a
-                // bounded width, so the cell width is deterministic.
-                let cols = model.config.layoutMode == .tile
-                    ? (hSize == .regular ? 5 : 3) : 1
-                let w = (geo.size.width - 16 - 8 * CGFloat(cols - 1))
-                    / CGFloat(cols)
-                LazyVStack(spacing: 8) {
-                    ForEach(Array(stride(from: 0, to: visible.count, by: cols)),
-                            id: \.self) { start in
-                        HStack(alignment: .top, spacing: 8) {
-                            ForEach(visible[start..<min(start + cols, visible.count)],
-                                    id: \.folder_path) { r in
-                                cell(r).frame(width: w, alignment: .top)
-                            }
-                            ForEach(0..<max(0, start + cols - visible.count),
-                                    id: \.self) { _ in
-                                Color.clear.frame(width: w, height: 0)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+        BrowseCollectionView(
+            items: visible.map { cellModel(for: $0) },
+            layoutMode: model.config.layoutMode,
+            minimumColumnWidth: hSize == .regular ? 150 : 110,
+            countText: "\(visible.count) 件",
+            emptyText: "一致する結果がありません",
+            onOpen: { cell in open(cell.path) },
+            onOffline: { cell in handleOfflineTap(cell) },
+            onVisibility: { cell in handleVisibilityTap(cell) }
+        )
+        .confirmationDialog(
+            partialDialogTitle,
+            isPresented: partialDialogPresented,
+            titleVisibility: .visible
+        ) {
+            if let selection = partialOffline {
+                Button("続きをダウンロード") {
+                    offline.download(path: selection.path, leaves: selection.leaves)
                 }
-                .id(visible.map(\.folder_path))
-                .padding(8)
-                if visible.isEmpty {
-                    Text("一致する結果がありません")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity).padding(.top, 40)
+                Button("削除 (\(offline.partialProgress(leaves: selection.leaves).cached) ページ)",
+                       role: .destructive) {
+                    offline.delete(path: selection.path, leaves: selection.leaves)
                 }
             }
+            Button("キャンセル", role: .cancel) {}
         }
         .overlay(alignment: .bottomLeading) {
             OnlineStatusBadge()
@@ -83,51 +68,93 @@ struct SearchResultsView: View {
         }
     }
 
-    /// One result cell — tile + sibling visibility/offline controls.
-    @ViewBuilder
-    private func cell(_ r: ComicMetadata) -> some View {
-        let path = r.folder_path
-        let node = library.node(at: path) ?? placeholder(r)
-        let leaves = library.leafPaths(under: path)
-        let pres = visibility.presentation(
-            path, editable: visibility.isTopLevel(path))
-        let rowMode = model.config.layoutMode != .tile
-        ZStack(alignment: .topTrailing) {
-            ZStack(alignment: rowMode ? .topTrailing : .bottomTrailing) {
-                Button { open(path) } label: {
-                    FolderTileView(
-                        path: path, node: node,
-                        layout: model.config.layoutMode,
-                        progress: progress.progress(for: path, leaves: leaves),
-                        leaves: leaves, meta: r, vis: pres)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("tile:\(path)")
-                if pres?.toggle == true {
-                    VisibilityEyeButton(
-                        path: path,
-                        hidden: pres?.hidden == true,
-                        onError: { saveError = $0 })
-                        .padding(EdgeInsets(top: 5, leading: 5,
-                                            bottom: 5,
-                                            trailing: rowMode ? 44 : 5))
-                }
-            }
-            if !leaves.isEmpty {
-                OfflineButton(path: path, leaves: leaves, store: offline)
-                    .padding(5)
-            }
-        }
+    private var partialDialogPresented: Binding<Bool> {
+        Binding(
+            get: { partialOffline != nil },
+            set: { presented in
+                if !presented { partialOffline = nil }
+            })
     }
+
+    private var partialDialogTitle: String {
+        guard let selection = partialOffline else { return "" }
+        let progress = offline.partialProgress(leaves: selection.leaves)
+        return "一部ダウンロード済み (\(progress.cached)/\(progress.total) ページ)"
+    }
+
+    // MARK: - Cell model
+
+    private func cellModel(for result: ComicMetadata) -> BrowseCellModel {
+        let path = result.folder_path
+        let node = library.node(at: path) ?? placeholder(result)
+        let leaves = library.leafPaths(under: path)
+        let presentation = visibility.presentation(
+            path, editable: visibility.isTopLevel(path))
+        let partial = offline.partialProgress(leaves: leaves)
+        return BrowseCellModel.make(
+            path: path,
+            node: node,
+            kind: .searchResult,
+            layout: model.config.layoutMode,
+            api: model.api,
+            progress: progress.progress(for: path, leaves: leaves),
+            metadata: result,
+            visibility: presentation,
+            unavailable: false,
+            showsOfflineButton: !leaves.isEmpty,
+            offlineState: offline.buttonState(path, leaves: leaves),
+            offlineProgress: offline.progressFraction(for: path) ?? partial.pct,
+            offlineCached: partial.cached,
+            offlineTotal: partial.total)
+    }
+
+    /// Result folder not present in the tree (index built vs. tree drift) —
+    /// render a name-only placeholder tile.
+    private func placeholder(_ result: ComicMetadata) -> TreeNode {
+        TreeNode(name: result.folder_name, type: "folder")
+    }
+
+    // MARK: - Actions
 
     private func open(_ path: String) {
         search.clear()          // web clears the input on result-tap
         onOpen(path)
     }
 
-    /// Result folder not present in the tree (index built vs. tree drift) —
-    /// render a name-only placeholder tile.
-    private func placeholder(_ r: ComicMetadata) -> TreeNode {
-        TreeNode(name: r.folder_name, type: "folder")
+    private func handleOfflineTap(_ cell: BrowseCellModel) {
+        let leaves = library.leafPaths(under: cell.path)
+        guard !leaves.isEmpty else { return }
+        switch offline.buttonState(cell.path, leaves: leaves) {
+        case .idle:
+            offline.download(path: cell.path, leaves: leaves)
+        case .downloading, .listing:
+            offline.stop(path: cell.path)
+        case .partial:
+            partialOffline = SearchPartialOfflineSelection(path: cell.path, leaves: leaves)
+        case .complete, .confirmDelete:
+            offline.armConfirm(cell.path) {
+                offline.delete(path: cell.path, leaves: leaves)
+            }
+        case .stopping, .deleting:
+            break
+        }
     }
+
+    private func handleVisibilityTap(_ cell: BrowseCellModel) {
+        Task {
+            do {
+                let match = visibility.hiddenMatch(cell.path)
+                let target = (match?.kind == .self_) ? match!.key : cell.path
+                try await visibility.setHidden(target, hidden: !cell.visibilityHidden)
+            } catch {
+                saveError = "保存失敗"
+            }
+        }
+    }
+}
+
+/// Parent-hosted partial-download selection for search cells.
+private struct SearchPartialOfflineSelection: Hashable {
+    var path: String
+    var leaves: [String]
 }

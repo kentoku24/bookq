@@ -74,15 +74,36 @@ public enum PageTurnMath {
     public static let overshootDamping: CGFloat = 0.3
     /// Base flip-through rate (spreads/sec) when `pos` chases
     /// `posTarget` — must exceed a ~10 taps/s input burst or `pos`
-    /// falls behind permanently; the per-target ease (`dist/0.12`)
-    /// still lands single turns gently. Long jumps scale up ×(dist/3),
-    /// capped ×10.
+    /// falls behind permanently; the terminal ease still lands single
+    /// turns gently. Long jumps scale up ×(dist/3), capped ×10.
     public static let chaseSpreadsPerSecond: CGFloat = 12
+    /// Terminal exponential ease time constant. 0.075s lands a single
+    /// spread in roughly the web track's 300ms transition; the older
+    /// 0.12s constant measured ~470ms because the last 2% dominated the
+    /// settle time even though the visible motion was nearly finished.
+    public static let chaseTerminalEaseSeconds: CGFloat = 0.075
     /// `/view/?w=` width for in-flight pages — ~1.3× an iPhone's 3×
     /// viewport, so fast-tier bitmaps decode ~4× cheaper than the
     /// 2560px default while flip-through stays sharp enough to read
     /// motion. Settled spreads upgrade to the full rendition.
     public static let fastPageWidth = 1600
+
+    /// One chase tick toward `target`, clamped so a large/hitchy `dt`
+    /// cannot overshoot and bounce around the destination. Speed scales
+    /// with remaining distance for long jumps and eases exponentially in
+    /// the terminal part of a single turn.
+    public static func chaseStep(pos: CGFloat, target: CGFloat,
+                                 dt: TimeInterval) -> CGFloat {
+        let diff = target - pos
+        let dist = abs(diff)
+        if dist < 0.02 { return target }
+        guard dt > 0 else { return pos }
+        let scaled = chaseSpreadsPerSecond
+            * min(max(dist / 3, 1), 10)
+        let speed = min(scaled, dist / chaseTerminalEaseSeconds)
+        let step = min(speed * CGFloat(dt), dist)
+        return pos + (diff > 0 ? 1 : -1) * step
+    }
 
     /// Direction verdict: nil until the drag is clearly horizontal
     /// (|dx| > decideDistance and |dx| > |dy|). +1 = forward (drag right),
@@ -137,6 +158,41 @@ public enum PageTurnMath {
 
 }
 
+/// Pure state machine for a chapter slider drag. While editing, thumb moves
+/// only update `preview`; the caller commits once on `endEditing()`. Values
+/// set outside a drag (VoiceOver adjustable steps, programmatic resets) are
+/// returned immediately so they keep their existing behavior.
+public struct ReaderSliderScrub: Equatable, Sendable {
+    public private(set) var isEditing = false
+    public private(set) var preview: Double?
+
+    public init() {}
+
+    public mutating func beginEditing() {
+        isEditing = true
+    }
+
+    /// Returns a value to commit immediately, or nil when it was stored as
+    /// the in-drag preview.
+    @discardableResult
+    public mutating func setValue(_ value: Double) -> Double? {
+        if isEditing {
+            preview = value
+            return nil
+        }
+        preview = nil
+        return value
+    }
+
+    /// Ends the drag and returns the final preview to commit, if any.
+    public mutating func endEditing() -> Double? {
+        isEditing = false
+        let value = preview
+        preview = nil
+        return value
+    }
+}
+
 public struct ReaderWork: Equatable {
     public var clickedPath: String
     public var images: [PageRef]             // global, including spacers
@@ -161,7 +217,7 @@ public struct ReaderWork: Equatable {
             for n in nodes where n.isFolder {
                 let full = parent.isEmpty ? n.name : parent + "/" + n.name
                 for c in n.children ?? [] {
-                    if full + "/" + c.name == path {
+                    if BrowseModel.pathEquals(full + "/" + c.name, path) {
                         return (n.children ?? []).map { ($0, full + "/" + $0.name) }
                     }
                 }

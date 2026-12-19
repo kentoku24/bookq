@@ -47,6 +47,8 @@ final class VisibilityStore: ObservableObject {
     private var hiddenNorm: [String: String] = [:]   // normKey → original
     private var appliedSig = ""
     private var refreshTask: Task<Void, Never>?
+    private var refreshTaskID: UUID?
+    private var queuedRefresh = false
     private var coalesceTask: Task<Void, Never>?
     private var convergenceSent = false
     /// Bumped on account/server switch — in-flight refreshes whose
@@ -54,6 +56,7 @@ final class VisibilityStore: ObservableObject {
     /// never re-apply after the reset.
     private var accountEpoch = 0
     private var topLevel: Set<String> = []
+    private(set) var topLevelRevision = 0
 
     private let apiProvider: () -> BookqAPI?
     private let fm = FileManager.default
@@ -126,6 +129,10 @@ final class VisibilityStore: ObservableObject {
         status = .loading
         lastError = nil
         coalesceTask?.cancel()
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshTaskID = nil
+        queuedRefresh = false
         accountEpoch += 1
         objectWillChange.send()
     }
@@ -183,9 +190,49 @@ final class VisibilityStore: ObservableObject {
 
     // MARK: - Network
 
-    /// `refresh()` — one in-flight GET; queued refresh coalesces (400ms).
+    /// `refresh()` — one in-flight GET. Concurrent observers share that
+    /// pass, while a state-changing trigger during the pass sets one dirty
+    /// bit; the chain then runs exactly one follow-up so a pre-change
+    /// response is never mistaken for the post-change convergence pass.
     func refresh() async {
+        await refresh(stateChanged: false)
+    }
+
+    private func refresh(stateChanged: Bool) async {
+        if stateChanged { queuedRefresh = true }
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let id = UUID()
+        let epoch = accountEpoch
+        refreshTaskID = id
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            repeat {
+                // The pass about to start is authoritative for every change
+                // queued before this point; only later triggers re-set it.
+                self.queuedRefresh = false
+                await self.performRefresh()
+            } while self.queuedRefresh && self.accountEpoch == epoch
+            if self.refreshTaskID == id {
+                self.refreshTask = nil
+                self.refreshTaskID = nil
+            }
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    private func performRefresh() async {
         guard let api = apiProvider() else { status = .error; lastError = .fetch; return }
+        let perfToken = PerfMonitor.shared.begin("bookq.ux.visibilityRefresh")
+        defer {
+            PerfMonitor.shared.end(perfToken, meta: [
+                "outcome": status.rawValue,
+                "hiddenRoots": String(hiddenRoots.count),
+            ])
+        }
         let cached = owner.flatMap { readCache(owner: $0) }
         let prevStatus = status
         let epoch = accountEpoch
@@ -247,7 +294,7 @@ final class VisibilityStore: ObservableObject {
         coalesceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            await self?.refresh()
+            await self?.refresh(stateChanged: true)
         }
     }
 
@@ -255,7 +302,7 @@ final class VisibilityStore: ObservableObject {
     func retry() {
         lastError = nil
         objectWillChange.send()
-        Task { await refresh() }
+        Task { await refresh(stateChanged: true) }
     }
 
     // MARK: - Predicates
@@ -322,7 +369,12 @@ final class VisibilityStore: ObservableObject {
 
     /// Top-level nodes that may be hidden/unhidden (server checks tree
     /// membership on hide; ancestor matches are never editable).
-    func setTopLevelPaths(_ paths: [String]) { topLevel = Set(paths) }
+    func setTopLevelPaths(_ paths: [String]) {
+        let next = Set(paths)
+        guard next != topLevel else { return }
+        topLevel = next
+        topLevelRevision &+= 1
+    }
     func isTopLevel(_ path: String) -> Bool { topLevel.contains(path) }
 
     /// Navigation gate: pending while the judgment is unknown (loading, or
@@ -417,7 +469,7 @@ final class VisibilityStore: ObservableObject {
                 // Owner the page booted under is stale — pull the server's
                 // authoritative owner/snapshot instead of writing elsewhere.
                 status = .error; lastError = .owner
-                Task { await refresh() }
+                Task { await refresh(stateChanged: true) }
                 throw SaveError.conflict
             }
             lastError = .save; throw SaveError.save

@@ -1,6 +1,29 @@
 import BookqCore
 import SwiftUI
 
+/// Lock-protected API scope counter readable from arbitrary network tasks.
+/// Incrementing is atomic with invalidating the previous scope; the scoped
+/// BookqAPI captures the generation and refuses later credential-bearing
+/// network legs after replacement.
+private final class APIScopeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation = 0
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        generation += 1
+        return generation
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+}
+
 /// Top-level app state machine: configure server → authenticate → browse.
 @MainActor
 final class AppModel: ObservableObject {
@@ -60,6 +83,23 @@ final class AppModel: ObservableObject {
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
     private(set) var api: BookqAPI?
     private(set) var library: LibraryStore?
+    /// Recovery is normally edge-driven (offline/connecting → online), but a
+    /// successful boot/login probe can prove reachability while the machine is
+    /// already online — then no fresh edge exists. Scope numbering coalesces
+    /// that direct probe-driven trigger with the edge for one API scope while
+    /// still forcing a new pass after configureAPI replaces the library.
+    private var recoveryScope = 0
+    private var recoveryLaunchedScope: Int?
+    private let apiScopeBox = APIScopeBox()
+
+    /// Network-leg result of the background boot probe. Keeping this as a
+    /// small Sendable value lets the `/version` request start off the main
+    /// actor while all phase/state mutations remain MainActor-owned.
+    enum BootProbeResult: Equatable, Sendable {
+        case loaded
+        case unauthorized
+        case failed(String)
+    }
 
     init() {
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
@@ -77,38 +117,49 @@ final class AppModel: ObservableObject {
         // AppModel.sessionExpired parity: a live Ready session drops to
         // Login; AuthManager already ran logout().
         auth.onSessionExpired = { [weak self] in self?.sessionDidExpire() }
-        #if DEBUG
-        // `BOOKQ_TEST_TOKEN` env or `-testToken <jwt>` argv seeds a dummy
-        // pair for simulator/dev runs against BOOKQ_TEST_MODE servers,
-        // which accept any Bearer — only the JWT `sub` claim is decoded
-        // client-side to build AuthUser. Seeded after restore() so it
-        // wins over a stale Keychain pair. Debug-only: a release build
-        // must never accept an injected credential.
-        if let token = Self.injectedTestToken() {
-            print("[bookq] test token injected")
-            auth.testSeed(TokenPair(TokenPairResponse(
-                access_token: token, token_type: "Bearer",
-                expires_in: 3600,
-                refresh_token: Self.injectedTestRefreshToken() ?? "")))
+        if Self.measurementUtilitiesAllowed() {
+            // `BOOKQ_TEST_TOKEN` env or `-testToken <jwt>` argv seeds a dummy
+            // pair for simulator/dev runs against BOOKQ_TEST_MODE servers,
+            // which accept any Bearer — only the JWT `sub` claim is decoded
+            // client-side to build AuthUser. Seeded after restore() so it
+            // wins over a stale Keychain pair. Debug-only: a release build
+            // must never accept an injected credential; performance harnesses
+            // explicitly opt into the same TEST_MODE-only path in Release.
+            if let token = Self.injectedTestToken() {
+                print("[bookq] test token injected")
+                auth.testSeed(TokenPair(TokenPairResponse(
+                    access_token: token, token_type: "Bearer",
+                    expires_in: 3600,
+                    refresh_token: Self.injectedTestRefreshToken() ?? "")))
+            }
+            // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
+            // every launch starts from clean persisted state. Local keys are
+            // wiped here, before configureAPI() lazily initialises the
+            // stores that read them; server-side positions are deleted in
+            // boot() ahead of the first syncWithServer().
+            if Self.uitestResetRequested() {
+                Self.wipeUITestState()
+                Self.wipeUITestOfflineDownloads()
+                print("[bookq] uitest reset: local state wiped")
+            }
         }
-        // `-uitestReset` / `BOOKQ_UI_TEST_RESET` — UI tests set this so
-        // every launch starts from clean persisted state. Local keys are
-        // wiped here, before configureAPI() lazily initialises the
-        // stores that read them; server-side positions are deleted in
-        // boot() ahead of the first syncWithServer().
-        if Self.uitestResetRequested() {
-            Self.wipeUITestState()
-            Self.wipeUITestOfflineDownloads()
-            print("[bookq] uitest reset: local state wiped")
+        if let token = PerfMonitor.shared.begin(
+            "bookq.ux.initialGrid", animation: true) {
+            PerfMonitor.shared.deferEnd(token, key: "initialGrid")
         }
-        #endif
         if config.baseURL != nil {
             configureAPI()
-            Task { await boot() }
+            // Offline-first means the library phase is not gated on even
+            // the first hop to the main actor's boot task.
+            phase = .ready
+            scheduleBoot()
         }
         // spec §6 gate: a download may only START while online — deletion
         // stays a local operation in every state.
         offline.onlineProvider = { [weak self] in self?.online.isOnline ?? false }
+        online.onStateChange = { [weak self] state in
+            self?.handleOnlineStateChange(state)
+        }
     }
 
     /// `BOOKQ_SERVER_URL` env var or `-serverURL <url>` argv pair, or nil.
@@ -124,7 +175,20 @@ final class AppModel: ObservableObject {
         return v.isEmpty ? nil : v
     }
 
-    #if DEBUG
+    /// TEST_MODE utilities are compile-included in every configuration but
+    /// execute only in Debug or in an explicitly launched perf session.
+    static func measurementUtilitiesAllowed() -> Bool {
+        #if DEBUG
+        return true
+        #else
+        // Release perf runs must explicitly opt into TEST_MODE utilities in
+        // addition to starting a perf session; -perfSession alone must not
+        // make a distributed Release build accept -testToken/-uitestReset.
+        return PerfRuntime.sessionID != nil
+            && ProcessInfo.processInfo.arguments.contains("-perfTestUtilities")
+        #endif
+    }
+
     /// `BOOKQ_TEST_TOKEN` env var or `-testToken <jwt>` argv pair, or nil.
     static func injectedTestToken() -> String? {
         if let e = ProcessInfo.processInfo.environment["BOOKQ_TEST_TOKEN"]?
@@ -151,12 +215,21 @@ final class AppModel: ObservableObject {
     /// test methods — reading positions (all account scopes), pair-sync
     /// snapshots, and layout prefs. `serverURL` is kept: it is
     /// re-injected via `-serverURL` on every test launch anyway.
-    static func wipeUITestState(in defaults: UserDefaults = .standard) {
+    static func wipeUITestState(in defaults: UserDefaults = .standard,
+                                applicationSupport: URL? = nil) {
         for key in defaults.dictionaryRepresentation().keys {
-            if key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq.pairSync")
+            if key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq_progress_v2")
+                || key.hasPrefix("bookq.pairSync")
                 || key == "originalImages" || key == "browseLayout" {
                 defaults.removeObject(forKey: key)
             }
+        }
+        let support = applicationSupport ?? FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        for item in (try? FileManager.default.contentsOfDirectory(
+            at: support, includingPropertiesForKeys: nil)) ?? []
+        where item.lastPathComponent.hasPrefix("tree-") && item.pathExtension == "json" {
+            try? FileManager.default.removeItem(at: item)
         }
     }
 
@@ -192,10 +265,11 @@ final class AppModel: ObservableObject {
         let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
     }
-    #endif
 
     /// (Re)build the API client after a server URL change or login.
     func configureAPI() {
+        let apiScope = apiScopeBox.increment()
+        recoveryScope = apiScope
         guard let base = config.baseURL else {
             api = nil
             library = nil
@@ -224,19 +298,34 @@ final class AppModel: ObservableObject {
                                },
                                unreachable: { [weak self] in
                                    Task { @MainActor in self?.online.reportFail() }
-                               }))
+                               }),
+                           credentialScopeValidator: { [box = apiScopeBox] in
+                               box.value == apiScope
+                           })
         self.api = api
         self.library = LibraryStore(api: api)
         self.library?.visibility = visibility
         self.library?.offline = offline
         self.library?.online = online
-        RemoteImageLoader.shared.api = api
-        RemoteImageLoader.shared.clear()  // server switch: stale images must not resolve
-        RemoteImageLoader.shared.offlineResolver = { [weak offline] in
-            offline?.localFileURL(remoteURL: $0)
-        }
+        RemoteImageLoader.shared.configure(
+            scope: Self.mediaScope(baseURL: base, email: auth.user?.email),
+            api: api,
+            offlineResolver: { [weak offline] in
+                offline?.mediaFileURL(remoteURL: $0)
+            })
         progress.attach(ProgressSync(api: api))
         configurePair()
+    }
+
+
+    /// Stable media-cache scope: scheme/host/port plus account identity.
+    /// Access-token rotation must not reset warm media; a server/account
+    /// change must never share it.
+    static func mediaScope(baseURL: URL, email: String?) -> String {
+        let scheme = baseURL.scheme ?? "unknown"
+        let host = baseURL.host ?? baseURL.absoluteString
+        let port = baseURL.port.map(String.init) ?? "default"
+        return "\(scheme)|\(host)|\(port)|\(email ?? "anon")"
     }
 
     /// PairStore providers — injected per API rebuild so a server switch
@@ -263,7 +352,7 @@ final class AppModel: ObservableObject {
         await Self.initialPageRef(
             folder: folder, tree: library?.tree ?? [],
             images: { try? await self.api?.images(folder: folder) },
-            savedPage: progress.entries[folder]?.page)
+            savedPage: progress.entry(for: folder)?.page)
     }
 
     /// Pure core of `resolveInitialPageRef` — extracted for tests (web
@@ -289,6 +378,51 @@ final class AppModel: ObservableObject {
         return PairPageRef(folder: folder, name: names[idx])
     }
 
+    private func handleOnlineStateChange(_ state: OnlineStatusStore.State) {
+        if state == .online {
+            // A login response can prove reachability while the login screen
+            // is still presented. That edge belongs to the old API scope;
+            // didLogin() primes recovery after the replacement library exists.
+            if phase == .ready { onlineRecovered() }
+        } else {
+            // A later recovery edge in the same API scope is a fresh episode
+            // and must be allowed to reconcile again.
+            if recoveryLaunchedScope == recoveryScope {
+                recoveryLaunchedScope = nil
+            }
+            library?.stopPolling()
+        }
+    }
+
+    /// Online recovery is model-owned, not view-owned: a boot/foreground
+    /// probe can prove reachability before LibraryView exists, and the tree
+    /// load must overlap that first render instead of waiting for it. Repeat
+    /// triggers for the same online episode/API scope share one pass; direct
+    /// boot/login triggers therefore do not duplicate the edge-driven pass.
+    private func onlineRecovered() {
+        guard recoveryLaunchedScope != recoveryScope else { return }
+        recoveryLaunchedScope = recoveryScope
+        let library = self.library
+        let visibility = self.visibility
+        let search = self.search
+        let progress = self.progress
+        Task {
+            // These reconciliations read independent server resources. Keep
+            // their network legs concurrent; only the order-dependent fill
+            // poll waits for the tree pass to finish.
+            let treeTask = Task { await library?.load() }
+            let visibilityTask = Task { await visibility.refresh() }
+            let facetsTask = Task { await search.loadFacets() }
+            let progressTask = Task { await progress.syncWithServer() }
+            await treeTask.value
+            library?.startPolling()
+            await visibilityTask.value
+            await facetsTask.value
+            if search.active { await search.search() }
+            await progressTask.value
+        }
+    }
+
     /// spec §7 offline-first boot: never gate the UI on a probe — the
     /// library renders its snapshot immediately (`.ready`) and the
     /// version/auth probe runs in the background. 401 still routes to
@@ -300,11 +434,70 @@ final class AppModel: ObservableObject {
     /// default ~75 s connection timeout).
     func boot() async {
         guard let api else { phase = .onboarding; return }
+        await performBoot(api: api, probe: Self.startBootProbe(api: api))
+    }
+
+    /// Start the cold boot's version probe immediately, without waiting for
+    /// the main actor's first layout pass. The network leg is actor-free;
+    /// `performBoot` below remains the sole state-mutation boundary.
+    private func scheduleBoot() {
+        guard let api else { phase = .onboarding; return }
+        let probe = Self.startBootProbe(api: api)
+        Task { await performBoot(api: api, probe: probe) }
+    }
+
+    /// Run only the `/api/v1/version` network leg off-actor. Its 2xx still
+    /// flows through `BookqAPI`'s connectivity reporter, so a fast boot
+    /// probe can prove reachability before the health cycle finishes.
+    nonisolated static func probeBootVersion(api: BookqAPI) async -> BootProbeResult {
+        do {
+            _ = try await withTimeout(seconds: 15) { try await api.version() }
+            return .loaded
+        } catch APIError.unauthorized {
+            return .unauthorized
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// Detached probe task used at process launch: URLSession setup and the
+    /// first TCP/TLS handshake overlap SpringBoard/SwiftUI startup instead
+    /// of queuing behind them.
+    nonisolated static func startBootProbe(api: BookqAPI) -> Task<BootProbeResult, Never> {
+        Task.detached(priority: .userInitiated) {
+            await probeBootVersion(api: api)
+        }
+    }
+
+    /// Await a boot probe while recording exactly that wait. Post-probe
+    /// account/download reconciliation is deliberately outside the span.
+    private func awaitBootProbe(
+        _ probe: Task<BootProbeResult, Never>, token: String?
+    ) async -> BootProbeResult {
+        var outcome = "error"
+        defer { PerfMonitor.shared.end(token, meta: ["outcome": outcome]) }
+        let result = await probe.value
+        switch result {
+        case .loaded: outcome = "loaded"
+        case .unauthorized: outcome = "unauthorized"
+        case .failed: outcome = "error"
+        }
+        return result
+    }
+
+    /// MainActor boundary for boot-probe state mutations. The API instance
+    /// is identity-checked so a server switch cannot let an older probe
+    /// reconcile downloads/progress into the replacement scope.
+    private func performBoot(
+        api: BookqAPI, probe: Task<BootProbeResult, Never>
+    ) async {
+        guard self.api === api else { return }
         bootError = nil
         phase = .ready
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
-        do {
-            _ = try await Self.withTimeout(seconds: 15) { try await api.version() }
+        let perfToken = PerfMonitor.shared.begin("bookq.ux.bootProbe")
+        switch await awaitBootProbe(probe, token: perfToken) {
+        case .loaded:
             // Account switch — the previous user's per-account state
             // (visibility, offline records) must not bleed through. The
             // store itself knows the previous owner (auth.user is nil
@@ -313,22 +506,26 @@ final class AppModel: ObservableObject {
             visibility.accountChanged(knownOwner: auth.user?.email)
             offline.scopeChanged()
             progress.scopeChanged()
-            #if DEBUG
-            if Self.uitestResetRequested() {
+            if Self.measurementUtilitiesAllowed(), Self.uitestResetRequested() {
                 // Positions live server-side too — wipe before the sync
                 // below repopulates local entries from remote.
                 try? await api.deleteReadingPosition()
             }
-            #endif
+            // `/version` itself proved reachability even when its reporter
+            // callback has not reached the MainActor yet (or no transition
+            // exists because the machine was already online). The scope
+            // coalescer makes this a no-op when the edge already started the
+            // same pass, while a server switch/login still gets recovery.
+            onlineRecovered()
             Task { await progress.syncWithServer() }
             pair.bootResume()
             print("[bookq] boot: probe ok")
-        } catch APIError.unauthorized {
+        case .unauthorized:
             phase = .login
             print("[bookq] boot: unauthorized → login")
-        } catch {
-            bootError = error.localizedDescription
-            print("[bookq] boot: probe failed → stays ready (offline): \(error)")
+        case .failed(let message):
+            bootError = message
+            print("[bookq] boot: probe failed → stays ready (offline): \(message)")
         }
     }
 
@@ -336,7 +533,7 @@ final class AppModel: ObservableObject {
     private struct BootTimeout: Error {}
 
     /// Race `work` against a deadline; the loser is cancelled.
-    private static func withTimeout<T: Sendable>(
+    nonisolated private static func withTimeout<T: Sendable>(
         seconds: UInt64,
         work: @escaping @Sendable () async throws -> T
     ) async throws -> T {
@@ -377,7 +574,7 @@ final class AppModel: ObservableObject {
         configureAPI()
         offline.scopeChanged()
         progress.scopeChanged()
-        Task { await boot() }
+        scheduleBoot()
     }
 
     /// Definitive session death — only a live Ready session drops to
@@ -407,6 +604,11 @@ final class AppModel: ObservableObject {
         offline.scopeChanged()
         progress.scopeChanged()
         phase = .ready
+        // Login itself is a successful network exchange and often arrives
+        // while OnlineStatusStore is still `.online` from before the login
+        // sheet. No fresh edge will fire for the rebuilt library, so prime
+        // the same model-owned recovery pass here.
+        onlineRecovered()
     }
 
     func logout() {

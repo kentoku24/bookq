@@ -16,7 +16,7 @@ final class ProgressSyncTests: XCTestCase {
         // UserDefaults db — sweep the whole prefix or stale
         // `bookq_progress_v1:h|*` entries leak into scope tests.
         for key in UserDefaults.standard.dictionaryRepresentation().keys
-            where key.hasPrefix("bookq_progress_v1") {
+            where key.hasPrefix("bookq_progress_v1") || key.hasPrefix("bookq_progress_v2") {
             UserDefaults.standard.removeObject(forKey: key)
         }
         api = StubURLProtocol.api()
@@ -186,7 +186,7 @@ final class ProgressSyncTests: XCTestCase {
         let store = ReadingProgressStore()
         store.attach(sync)
         store.record(path: "A", page: 3, total: 10)
-        XCTAssertEqual(store.entries["A"]?.page, 3)
+        XCTAssertEqual(store.entry(for: "A")?.page, 3)
         await waitPuts(1)
     }
 
@@ -198,11 +198,11 @@ final class ProgressSyncTests: XCTestCase {
         let store = ReadingProgressStore()
         store.attach(sync)
         store.record(path: "A", page: 3, total: 10)
-        let ts1 = store.entries["A"]?.ts
+        let ts1 = store.entry(for: "A")?.ts
         try? await Task.sleep(nanoseconds: 20_000_000)
         // Close-flush without moving: no ts bump, no second PUT.
         store.record(path: "A", page: 3, total: 10)
-        XCTAssertEqual(store.entries["A"]?.ts, ts1)
+        XCTAssertEqual(store.entry(for: "A")?.ts, ts1)
         await waitPuts(1)
         try? await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/reading-positions"), 1)
@@ -233,7 +233,7 @@ final class ProgressSyncTests: XCTestCase {
         store.attach(sync)
         store.mergeRemote(path: "A", page: 7, total: 10, ts: 999)
         try? await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(store.entries["A"]?.page, 7)
+        XCTAssertEqual(store.entry(for: "A")?.page, 7)
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/reading-positions"), 0)
     }
 
@@ -250,7 +250,7 @@ final class ProgressSyncTests: XCTestCase {
         store.entries // silence
         store.mergeRemote(path: "A", page: 1, total: 10, ts: 100)
         await store.syncWithServer()
-        XCTAssertEqual(store.entries["A"]?.page, 8)
+        XCTAssertEqual(store.entry(for: "A")?.page, 8)
     }
 
     /// Boot merge: local newer → pushed to server.
@@ -274,7 +274,7 @@ final class ProgressSyncTests: XCTestCase {
         store.attach(sync)
         store.mergeRemote(path: "A", page: 2, total: 10, ts: 50)
         await store.syncWithServer()
-        XCTAssertEqual(store.entries["A"]?.page, 2)
+        XCTAssertEqual(store.entry(for: "A")?.page, 2)
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/reading-positions"), 1)
     }
 
@@ -303,8 +303,8 @@ final class ProgressSyncTests: XCTestCase {
             store.mergeRemote(path: "F\(i)", page: 0, total: 10, ts: i)
         }
         XCTAssertEqual(store.entries.count, 50)
-        XCTAssertNil(store.entries["F0"])
-        XCTAssertNotNil(store.entries["F59"])
+        XCTAssertNil(store.entry(for: "F0"))
+        XCTAssertNotNil(store.entry(for: "F59"))
     }
 
     // MARK: - Account scoping (#375 / #265)
@@ -323,7 +323,29 @@ final class ProgressSyncTests: XCTestCase {
         store.mergeRemote(path: "A", page: 9, total: 10, ts: 2)
         account = "alice@example.com"
         store.scopeChanged()
-        XCTAssertEqual(store.entries["A"]?.page, 3)   // alice's, not bob's
+        XCTAssertEqual(store.entry(for: "A")?.page, 3)   // alice's, not bob's
+    }
+
+
+
+    /// v1 keys are raw server paths, not percent-encoding instructions.
+    /// A literal `%20` in the folder name must remain the same bytes after
+    /// migration rather than collapsing into a space-containing work.
+    func testLegacyPercentLiteralPathMigratesByteExactly() throws {
+        let scopeKey = "bookq_progress_v1:h|percent@example.com"
+        let legacy: [String: ReadingProgressStore.Entry] = [
+            "A%20folder": .init(page: 6, total: 10, ts: 9, title: nil)]
+        UserDefaults.standard.set(try JSONEncoder().encode(legacy), forKey: scopeKey)
+
+        let store = ReadingProgressStore(
+            scopeProvider: { "h|percent@example.com" })
+        XCTAssertEqual(store.entry(for: "A%20folder")?.page, 6)
+        XCTAssertNil(store.entry(for: "A folder"))
+
+        let reloaded = ReadingProgressStore(
+            scopeProvider: { "h|percent@example.com" })
+        XCTAssertEqual(reloaded.entry(for: "A%20folder")?.page, 6)
+        XCTAssertNil(reloaded.entry(for: "A folder"))
     }
 
     /// Legacy `bookq_progress_v1` migrates once into a concrete account
@@ -336,7 +358,7 @@ final class ProgressSyncTests: XCTestCase {
 
         let store = ReadingProgressStore(
             scopeProvider: { "h|carol@example.com" })
-        XCTAssertEqual(store.entries["W"]?.page, 4)
+        XCTAssertEqual(store.entry(for: "W")?.page, 4)
         XCTAssertNil(UserDefaults.standard.data(forKey: "bookq_progress_v1"))
     }
 
@@ -352,4 +374,108 @@ final class ProgressSyncTests: XCTestCase {
         _ = ReadingProgressStore(scopeProvider: { "h|anon" })
         XCTAssertNotNil(UserDefaults.standard.data(forKey: "bookq_progress_v1"))
     }
+
+    /// Server paths are UTF-8 byte identities. Canonically equivalent
+    /// precomposed/decomposed works must keep independent positions even
+    /// though Swift String dictionary equality would collapse raw keys.
+    func testCanonicalEquivalentProgressPathsRemainDistinct() {
+        let pre = "Works/ガ"
+        let de = "Works/カ\u{3099}"
+        let store = ReadingProgressStore()
+
+        store.mergeRemote(path: pre, page: 6, total: 10, ts: 100)
+        store.mergeRemote(path: de, page: 3, total: 10, ts: 200)
+
+        XCTAssertEqual(store.entry(for: pre)?.page, 6)
+        XCTAssertEqual(store.entry(for: de)?.page, 3)
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertEqual(store.lastRead?.path, de)
+    }
+
+    /// Remote merge must also use byte identity: a newer position for the
+    /// decomposed path must not overwrite the precomposed sibling.
+    func testRemoteMergeDoesNotCrossCanonicalEquivalentPaths() async {
+        let pre = "Works/ガ"
+        let de = "Works/カ\u{3099}"
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": [["folder": de, "page": 8,
+                                                       "total": 10, "ts": 9999]]])
+                : StubURLProtocol.json([:])
+        }
+        let store = ReadingProgressStore()
+        store.attach(sync)
+        store.mergeRemote(path: pre, page: 1, total: 10, ts: 100)
+
+        await store.syncWithServer()
+
+        XCTAssertEqual(store.entry(for: pre)?.page, 1)
+        XCTAssertEqual(store.entry(for: de)?.page, 8)
+    }
+
+    /// Switching builds must not lose positions written by an older build to
+    /// the scoped v1 key after our v2 key already exists: v2 merges newer
+    /// legacy entries without rewriting or deleting the legacy key.
+    func testV2AndLegacyScopedKeysRoundTripMerge() throws {
+        let scope = "h|merge@example.com"
+        let v1Key = "bookq_progress_v1:\(scope)"
+        let initial: [String: ReadingProgressStore.Entry] = [
+            "A": .init(page: 2, total: 10, ts: 100, title: nil)]
+        UserDefaults.standard.set(try JSONEncoder().encode(initial), forKey: v1Key)
+
+        let store = ReadingProgressStore(scopeProvider: { scope })
+        XCTAssertEqual(store.entry(for: "A")?.page, 2)
+
+        // Simulate an older build writing a newer A and a new B to v1.
+        let olderBuild: [String: ReadingProgressStore.Entry] = [
+            "A": .init(page: 5, total: 10, ts: 200, title: nil),
+            "B": .init(page: 1, total: 3, ts: 150, title: nil),
+        ]
+        UserDefaults.standard.set(try JSONEncoder().encode(olderBuild), forKey: v1Key)
+
+        let reloaded = ReadingProgressStore(scopeProvider: { scope })
+        XCTAssertEqual(reloaded.entry(for: "A")?.page, 5)
+        XCTAssertEqual(reloaded.entry(for: "B")?.page, 1)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: v1Key),
+                        "legacy v1 key must stay untouched for other builds")
+    }
+
+    /// The persistence migration accepts legacy raw-path keys, while the
+    /// server-facing newest-record push decodes the stored key back to the
+    /// exact original UTF-8 path rather than sending the ASCII storage key.
+    func testNewestPushUsesOriginalUnicodePathAfterKeyMigration() async throws {
+        let de = "Works/カ\u{3099}"
+        let scoped = "bookq_progress_v1:h|unicode@example.com"
+        let legacy: [String: ReadingProgressStore.Entry] = [
+            de: .init(page: 4, total: 10, ts: 500, title: nil)]
+        UserDefaults.standard.set(try JSONEncoder().encode(legacy), forKey: scoped)
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": []])
+                : StubURLProtocol.json([:])
+        }
+        let store = ReadingProgressStore(scopeProvider: { "h|unicode@example.com" })
+        store.attach(sync)
+
+        XCTAssertEqual(store.entry(for: de)?.page, 4)
+        await store.syncWithServer()
+        for _ in 0..<200 {
+            if StubURLProtocol.requests.contains(where: {
+                $0.request.httpMethod == "PUT"
+                    && $0.request.url?.path == "/api/v1/reading-positions"
+            }) { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let rec = StubURLProtocol.requests.last {
+            $0.request.httpMethod == "PUT"
+                && $0.request.url?.path == "/api/v1/reading-positions"
+        }
+        XCTAssertNotNil(rec)
+        let components = rec?.request.url.flatMap {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)
+        }
+        XCTAssertEqual(components?.queryItems?.first(where: { $0.name == "folder" })?.value, de)
+    }
+
 }

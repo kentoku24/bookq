@@ -172,4 +172,56 @@ final class VisibilityStoreTests: XCTestCase {
         XCTAssertTrue(s2.isHidden("x"))
         XCTAssertTrue(s2.hasSnapshot)
     }
+
+    /// Startup can race `.task` priming with the online-transition observer.
+    /// Those overlapping recovery paths must share one GET — the store
+    /// contract says refresh is one-in-flight plus a coalesced queued pass.
+    func testConcurrentRefreshCoalescesToOneGET() async {
+        StubURLProtocol.reset()
+        StubURLProtocol.asyncHandler = { _ in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            return StubURLProtocol.json([
+                "owner": "o1", "revision": 1, "hiddenRoots": [],
+            ])
+        }
+        defer { StubURLProtocol.reset() }
+        let api = StubURLProtocol.api()
+        let s = VisibilityStore(apiProvider: { api }, cacheDir: dir)
+
+        async let first: Void = s.refresh()
+        async let second: Void = s.refresh()
+        await first
+        await second
+
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/folder-visibility"), 1)
+    }
+
+    /// A state-changing trigger that arrives while the first GET is still
+    /// in flight must queue exactly one later pass. Merely awaiting the
+    /// already-running GET would apply a pre-toggle snapshot and lose the
+    /// convergence pass the 400ms scheduler exists to provide.
+    func testRefreshTriggeredDuringFlightRunsOneQueuedPass() async {
+        StubURLProtocol.reset()
+        StubURLProtocol.asyncHandler = { _ in
+            if StubURLProtocol.hits(path: "api/v1/folder-visibility") == 1 {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+            }
+            return StubURLProtocol.json([
+                "owner": "o1", "revision": 1, "hiddenRoots": [],
+            ])
+        }
+        defer { StubURLProtocol.reset() }
+        let api = StubURLProtocol.api()
+        let s = VisibilityStore(apiProvider: { api }, cacheDir: dir)
+
+        let first = Task { await s.refresh() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        s.showAll = true              // schedules the 400ms re-refresh
+        await first.value
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/folder-visibility"), 2)
+    }
+
+
 }

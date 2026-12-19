@@ -16,6 +16,11 @@ final class OnlineStatusStore: ObservableObject {
 
     @Published private(set) var state: State = .offline
 
+    /// Exact transition edge observer. Repeated assignments (notably a
+    /// probe completing after reportSuccess already landed online) are not
+    /// recovery edges and deliberately do not fire.
+    var onStateChange: ((State) -> Void)?
+
     /// Compat accessor — true only while `.online`.
     var online: Bool { state == .online }
     var isOnline: Bool { state == .online }
@@ -44,6 +49,11 @@ final class OnlineStatusStore: ObservableObject {
     /// Boot trigger — the first render is offline-first; start ONE cycle.
     /// No polling: spec §3 retires the old 30 s health loop.
     func start() {
+        // The boot probe may already have proven reachability before the
+        // first view task runs. That verdict is a real network response —
+        // throwing it away would serialize startup behind a redundant
+        // health cycle for no correctness gain.
+        guard state != .online else { return }
         _ = connect()
     }
 
@@ -69,7 +79,7 @@ final class OnlineStatusStore: ObservableObject {
     @discardableResult
     func connect() -> Task<Bool, Never> {
         if state == .connecting, let cycle { return cycle }
-        state = .connecting
+        transition(to: .connecting)
         cycleGen += 1
         let g = cycleGen
         let t = Task<Bool, Never> { [weak self] in
@@ -78,8 +88,8 @@ final class OnlineStatusStore: ObservableObject {
             guard g == self.cycleGen else { return self.state == .online }
             // A reportSuccess may have landed 'online' already — don't
             // demote it.
-            if ok { self.state = .online }
-            else if self.state == .connecting { self.state = .offline }
+            if ok { self.transition(to: .online) }
+            else if self.state == .connecting { self.transition(to: .offline) }
             self.cycle = nil
             return self.state == .online
         }
@@ -103,7 +113,16 @@ final class OnlineStatusStore: ObservableObject {
 
     /// A real response proves reachability — even mid-cycle (spec §5).
     func reportSuccess() {
-        if state != .online { state = .online }
+        transition(to: .online)
+    }
+
+    /// One edge emission per actual transition. The callback is synchronous
+    /// and MainActor-isolated like the store itself; recovery work starts
+    /// tasks rather than running inside the state mutation.
+    private func transition(to newState: State) {
+        guard state != newState else { return }
+        state = newState
+        onStateChange?(newState)
     }
 
     private func runAttempts() async -> Bool {
@@ -123,10 +142,16 @@ final class OnlineStatusStore: ObservableObject {
     /// the flip to offline.
     private func probe() async -> Bool {
         guard let api = apiProvider() else { return false }
+        let perfToken = PerfMonitor.shared.begin("bookq.ux.connectivityProbe")
+        var outcome = "error"
+        defer {
+            PerfMonitor.shared.end(perfToken, meta: ["outcome": outcome])
+        }
         do {
             try await Self.withTimeout(seconds: probeTimeout) {
                 try await api.health(onlineCheck: true)
             }
+            outcome = "online"
             return true
         } catch {
             return false

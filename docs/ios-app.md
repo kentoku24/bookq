@@ -119,7 +119,10 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   とのユーザ報告で置き換え。1 つの式で両方向を表現するため、ドラッグ中
   の指の反転は向きの再判定なしに `pos` が原点を通って戻るだけで
   処理できる。`PageTurnMath` 純粋関数がドラッグデルタ・端ラバーバンド・
-  コミット方向判定を担当。
+  コミット方向判定を担当。`pos` のチェイスは `ChaseDisplayLink`
+  （CADisplayLink）が vsync ごとに進め、SwiftUI の sleep ループではない。
+  ページャーは VoiceOver の adjustable 要素（`readerPager`）として
+  上/下スワイプで次/前ページへ移動できる。
   ドラッグと ←/→ キーは**章をまたぐ**（本全体 `[0, spreads.count-1]`
   にクランプ、両端のみラバーバンド→バウンスバック）。タップゾーン・
   スワイプ・矢印キーの全ページ送り操作が章跨ぎ可 — エピソード間の
@@ -152,6 +155,11 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   を `ReaderWork` に実装）。RTL: 右端=章の最初のページ、左端=最後の
   ページ。章をまたいだ時点で範囲が新しい章に追従する。スライダーから
   他エピソードへは飛べない（ジャンプはページ送りのみ）。
+  ドラッグ中は `ReaderSliderScrub` でプレビュー値とカウンタの行き先
+  ページだけを更新し、離したときに 1 回だけアニメーションなしで着地
+  する（途中スプレッドの画像を要求しない）。回転・サイズ変更・
+  バックグラウンド移行・ビュー破棄で編集状態をリセットする。
+  VoiceOver の adjustable 操作はドラッグ外の値変更として即時確定する。
 - 連打は合流しない: タップ毎に `posTarget` が 1 spread 進み、`pos` が
   定速チェイスで追従する。10 taps/s 程度でも各タップが 1 ページ送りとして
   計上され、ページは連続値を通って高速にめくれる（アニメーションの
@@ -203,6 +211,11 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   `?since=<gen>` 差分）。手動「再読み込み」は /api/v1/index/refresh + 強制再取得。
 - 隠しルート: GET で読み取り、トップレベルでフィルタ +
   「隠しルートを表示」トグル（web の 全表示 相当）。hide/unhide 操作 UI は Phase 5。
+- セルモデルのキャッシュ: `FolderLevelView` は `BrowseLevelCache` で
+  library/progress/offline/visibility の revision と layout/API/query をキーに
+  モデル配列を保持し、スクロールや無関係な SwiftUI 更新では作り直さない。
+  `BrowseCollectionView.Coordinator` もモデル・レイアウト入力が同一なら
+  diffable snapshot の apply と再設定を省略する。
 
 ## オフラインDL（web parity: `offline-core.js` + `storeAdapter.js`）
 
@@ -214,7 +227,9 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 - 列挙: leaf フォルダをツリーから展開（親が直接画像を持つ場合は自身も leaf）。
   各 leaf を `/api/v1/images?folder=` で listing → `/view/`（原本設定時 `/image/`）で
   `Documents/BookqOffline/<enc(folder)>/<name>` へ逐次保存。
-  records は leaf 毎に works.json へ永続化 {pageCount,cachedCount,bytes,names,…}。
+  records は leaf 毎に works-v2.json へ永続化 {pageCount,cachedCount,bytes,names,…}。
+  旧 in-root v2 ページストア（`BookqOffline/pages-v2+sha256/...`）は
+  起動/スコープ切替時に外部署名ストアへ移行し、空になった旧ディレクトリを片付ける。
 - 読み出し: `RemoteImageLoader` が remote URL (`/view/`,`/image/`,`/thumb/`) を
   folder+name に戻してローカル優先（SW cache-first 相当）。Reader の leaf
   listing も `/api/v1/images` 失敗時は record の names ∩ 実在ファイルで代替。
@@ -330,3 +345,12 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   コンパイルには SDK 自体が必要）。イメージが再指向・退行した場合の
   安全網としてゲートは残してある。
   ローカル再現は `.github/scripts/ios-ui-test.sh`。
+
+
+## 計測（PerfMonitor / PerfUITests）
+
+- 計測は `-perfSession` / `-perfHUD` / 環境変数でのみ有効。`PerfSessionMeta` に
+  `maxRefreshHz` を記録し、`scripts/perf/ios_report.py` は期待フレーム長を
+  最大リフレッシュレート（1000 / maxRefreshHz）から算出する。
+- `bookq.ux.pageTurnFirstImage` は `preloaded`（1/0）と `tier`（full/fast）を
+  記録し、プリロード済みスパンは主要レイテンシ指標から除外して別カウントする。
