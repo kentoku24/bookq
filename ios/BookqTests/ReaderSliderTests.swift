@@ -38,4 +38,43 @@ final class ReaderSliderTests: XCTestCase {
         XCTAssertEqual(preview, 1)
         XCTAssertEqual(ReaderView.counterText(work: w, displayIdx: preview), "2 / 3")
     }
+
+    /// Slider values are chapter-local; the preview counter must map them
+    /// through chapterSliderToIdx rather than treating them as global pages.
+    func testCrossChapterCounterMapsPreviewFromSecondChapter() {
+        let c1 = ReaderChapter(name: "c1", fullPath: "w/ch1",
+                               images: (0..<3).map { PageRef(name: "\($0).jpg", folder: "w/ch1") })
+        let c2 = ReaderChapter(name: "c2", fullPath: "w/ch2",
+                               images: (0..<4).map { PageRef(name: "\($0).jpg", folder: "w/ch2") })
+        let w = work(chapters: [c1, c2])
+        let chapter2Start = w.boundaries[1]
+        let preview = ReaderView.sliderPreviewPageIndex(
+            work: w, preview: 2, currentIdx: chapter2Start)
+        let expectedPage = w.chapterSliderToIdx(2, at: chapter2Start)
+        XCTAssertEqual(preview, expectedPage)
+        XCTAssertEqual(ReaderView.counterText(work: w, displayIdx: preview), "3 / 4")
+    }
+
+    /// Spread mode: slider value 1 selects spread 1 whose first page is
+    /// global index 2, not global page 1.
+    func testSpreadCounterMapsPreviewToSpreadFirstPage() {
+        let w = ReaderWork.assemble(
+            clickedPath: "w",
+            chapters: [
+                ReaderChapter(name: "w", fullPath: "w",
+                              images: (0..<5).map { PageRef(name: "\($0).jpg", folder: "w") }),
+            ],
+            pageMode: .spread,
+            spreadOffset: 0)
+        let preview = ReaderView.sliderPreviewPageIndex(
+            work: w, preview: 1, currentIdx: 0)
+        XCTAssertEqual(preview, 2)
+        XCTAssertEqual(ReaderView.counterText(work: w, displayIdx: preview), "3 / 5")
+    }
+
+    func testActiveSliderPreviewPrefersRailThenHorizontal() {
+        XCTAssertEqual(ReaderView.activeSliderPreview(rail: 2, horizontal: 1), 2)
+        XCTAssertEqual(ReaderView.activeSliderPreview(rail: nil, horizontal: 1), 1)
+        XCTAssertNil(ReaderView.activeSliderPreview(rail: nil, horizontal: nil))
+    }
 }

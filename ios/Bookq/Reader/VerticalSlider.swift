@@ -13,6 +13,7 @@ struct VerticalSlider: View {
     /// Called at drag start/end so readers can defer page jumps until release.
     var onEditingChanged: (Bool) -> Void = { _ in }
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var dragging = false
     private let thumbDiameter: CGFloat = 26
     private let trackWidth: CGFloat = 4
@@ -39,6 +40,12 @@ struct VerticalSlider: View {
             }
             .frame(width: hitWidth, height: geo.size.height)
             .contentShape(Rectangle())
+            .onChange(of: geo.size) { _, _ in
+                if dragging {
+                    dragging = false
+                    onEditingChanged(false)
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
@@ -60,6 +67,12 @@ struct VerticalSlider: View {
         }
         .opacity(enabled ? 1 : 0.35)
         .onDisappear { dragging = false }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, dragging {
+                dragging = false
+                onEditingChanged(false)
+            }
+        }
         .accessibilityElement()
         .accessibilityLabel("ページスライダー")
         .accessibilityValue("\(Int(value))")

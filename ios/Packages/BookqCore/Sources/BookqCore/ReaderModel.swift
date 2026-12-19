@@ -168,8 +168,6 @@ public struct ReaderSliderScrub: Equatable, Sendable {
 
     public init() {}
 
-    public var displayValue: Double? { preview }
-
     public mutating func beginEditing() {
         isEditing = true
     }
@@ -192,11 +190,6 @@ public struct ReaderSliderScrub: Equatable, Sendable {
         let value = preview
         preview = nil
         return value
-    }
-
-    public mutating func reset() {
-        isEditing = false
-        preview = nil
     }
 }
 

@@ -600,7 +600,7 @@ final class ReaderModelTests: XCTestCase {
     func testSliderScrubDefersPreviewUntilDragEnds() {
         var scrub = ReaderSliderScrub()
         XCTAssertFalse(scrub.isEditing)
-        XCTAssertNil(scrub.displayValue)
+        XCTAssertNil(scrub.preview)
 
         // VoiceOver / non-drag set commits immediately.
         XCTAssertEqual(scrub.setValue(1), 1)
@@ -610,7 +610,7 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertTrue(scrub.isEditing)
         XCTAssertNil(scrub.setValue(2))
         XCTAssertNil(scrub.setValue(3))
-        XCTAssertEqual(scrub.displayValue, 3)
+        XCTAssertEqual(scrub.preview, 3)
         XCTAssertNil(scrub.setValue(4))
         XCTAssertEqual(scrub.endEditing(), 4)
         XCTAssertNil(scrub.preview)
@@ -621,9 +621,7 @@ final class ReaderModelTests: XCTestCase {
 
         scrub.beginEditing()
         XCTAssertNil(scrub.setValue(5))
-        scrub.reset()
-        XCTAssertFalse(scrub.isEditing)
-        XCTAssertNil(scrub.displayValue)
+        XCTAssertEqual(scrub.endEditing(), 5)
         XCTAssertEqual(scrub.setValue(6), 6)
     }
 }

@@ -126,6 +126,7 @@ struct ReaderView: View {
         .onChange(of: lastAR) { _, _ in publishExternal() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                resetSliderScrubState()
                 saveCurrentPosition()
                 progress.sync?.flush()
             }
@@ -801,9 +802,6 @@ struct ReaderView: View {
         }
     }
 
-    /// Landscape chapter slider — same chapter-scoped value math as
-    /// `sliderRow`, rendered vertically in the rail (top = chapter
-    /// start, bottom = chapter end).
     private func resetSliderScrubState() {
         sliderScrub = ReaderSliderScrub()
         railSliderScrub = ReaderSliderScrub()
@@ -812,7 +810,9 @@ struct ReaderView: View {
     private func commitSliderValue(_ v: Double, in work: ReaderWork) {
         if let idx = work.chapterSliderToIdx(
             Int(v.rounded()), at: currentIdx) {
-            snapTo(idx, in: work)
+            // Land immediately: an animated chase would pass through
+            // intermediate spreads and request their fast renditions.
+            snapTo(idx, in: work, animated: false)
         }
     }
 
@@ -862,10 +862,16 @@ struct ReaderView: View {
         return min(max(idx, 0), max(work.images.count - 1, 0))
     }
 
+    static func activeSliderPreview(rail: Double?, horizontal: Double?) -> Double? {
+        rail ?? horizontal
+    }
+
     private func previewPageIndex(in work: ReaderWork) -> Int {
         Self.sliderPreviewPageIndex(
             work: work,
-            preview: railSliderScrub.preview ?? sliderScrub.preview,
+            preview: Self.activeSliderPreview(
+                rail: railSliderScrub.preview,
+                horizontal: sliderScrub.preview),
             currentIdx: currentIdx)
     }
 
@@ -893,6 +899,7 @@ struct ReaderView: View {
         .onDisappear {
             railSliderScrub = ReaderSliderScrub()
         }
+        .id(viewportSize.height)
     }
 
     /// Chapter-local slider (web `syncChapterSlider` family): the range
@@ -927,6 +934,7 @@ struct ReaderView: View {
         .onDisappear {
             sliderScrub = ReaderSliderScrub()
         }
+        .id(viewportSize.width)
     }
 
     /// `idx+1 / total` — real index, or chapter-local when cross-chapter.
