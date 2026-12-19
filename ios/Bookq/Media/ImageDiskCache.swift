@@ -205,17 +205,23 @@ actor ImageDiskCache {
             total += finalBytes
         }
         approximateTotalBytes = total
-        let waiters = initialEstimateWaiters
-        initialEstimateWaiters.removeAll()
-        waiters.forEach { $0.resume() }
         if total > capacityBytes {
             scheduleTrim()
         }
+        let waiters = initialEstimateWaiters
+        initialEstimateWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
-    /// Wait for the currently scheduled background trim (if any) to finish.
-    /// Test/diagnostic hook; production callers never block on trimming.
+    /// Wait for the initial usage scan and then any scheduled background
+    /// trim (if any) to finish. Test/diagnostic hook; production callers
+    /// never block on trimming.
     func waitForPendingTrim() async {
+        if initialEstimatePending {
+            await withCheckedContinuation { continuation in
+                initialEstimateWaiters.append(continuation)
+            }
+        }
         guard trimScheduled else { return }
         await withCheckedContinuation { continuation in
             trimWaiters.append(continuation)
