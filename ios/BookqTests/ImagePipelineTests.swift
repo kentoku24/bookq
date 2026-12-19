@@ -949,7 +949,6 @@ final class ImagePipelineTests: XCTestCase {
         }
         XCTAssertTrue(targetDecodeStarted)
         pipeline.prefetch([other], namespace: "reader", decode: true)
-        try? await Task.sleep(nanoseconds: 50_000_000)
         await decodeGate.release()
 
         let targetStored = await waitUntil {
