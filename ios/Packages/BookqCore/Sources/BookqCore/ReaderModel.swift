@@ -158,6 +158,48 @@ public enum PageTurnMath {
 
 }
 
+/// Pure state machine for a chapter slider drag. While editing, thumb moves
+/// only update `preview`; the caller commits once on `endEditing()`. Values
+/// set outside a drag (VoiceOver adjustable steps, programmatic resets) are
+/// returned immediately so they keep their existing behavior.
+public struct ReaderSliderScrub: Equatable, Sendable {
+    public private(set) var isEditing = false
+    public private(set) var preview: Double?
+
+    public init() {}
+
+    public var displayValue: Double? { preview }
+
+    public mutating func beginEditing() {
+        isEditing = true
+    }
+
+    /// Returns a value to commit immediately, or nil when it was stored as
+    /// the in-drag preview.
+    @discardableResult
+    public mutating func setValue(_ value: Double) -> Double? {
+        if isEditing {
+            preview = value
+            return nil
+        }
+        preview = nil
+        return value
+    }
+
+    /// Ends the drag and returns the final preview to commit, if any.
+    public mutating func endEditing() -> Double? {
+        isEditing = false
+        let value = preview
+        preview = nil
+        return value
+    }
+
+    public mutating func reset() {
+        isEditing = false
+        preview = nil
+    }
+}
+
 public struct ReaderWork: Equatable {
     public var clickedPath: String
     public var images: [PageRef]             // global, including spacers

@@ -596,4 +596,34 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertNil(frames.prev)
         XCTAssertNotNil(frames.next)
     }
+
+    func testSliderScrubDefersPreviewUntilDragEnds() {
+        var scrub = ReaderSliderScrub()
+        XCTAssertFalse(scrub.isEditing)
+        XCTAssertNil(scrub.displayValue)
+
+        // VoiceOver / non-drag set commits immediately.
+        XCTAssertEqual(scrub.setValue(1), 1)
+        XCTAssertNil(scrub.preview)
+
+        scrub.beginEditing()
+        XCTAssertTrue(scrub.isEditing)
+        XCTAssertNil(scrub.setValue(2))
+        XCTAssertNil(scrub.setValue(3))
+        XCTAssertEqual(scrub.displayValue, 3)
+        XCTAssertNil(scrub.setValue(4))
+        XCTAssertEqual(scrub.endEditing(), 4)
+        XCTAssertNil(scrub.preview)
+        XCTAssertFalse(scrub.isEditing)
+
+        // A drag that ends twice / has no pending value returns nil.
+        XCTAssertNil(scrub.endEditing())
+
+        scrub.beginEditing()
+        XCTAssertNil(scrub.setValue(5))
+        scrub.reset()
+        XCTAssertFalse(scrub.isEditing)
+        XCTAssertNil(scrub.displayValue)
+        XCTAssertEqual(scrub.setValue(6), 6)
+    }
 }

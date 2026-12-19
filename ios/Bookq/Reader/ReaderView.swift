@@ -69,6 +69,10 @@ struct ReaderView: View {
     /// Last accepted movement direction in spread-index space. The adaptive
     /// preheater keeps this corridor biased until a reverse turn replaces it.
     @State private var prefetchDirection = 1
+    /// Slider drags update only the preview; the single `snapTo` happens on
+    /// release so scrubbing does not load every intermediate spread.
+    @State private var sliderScrub = ReaderSliderScrub()
+    @State private var railSliderScrub = ReaderSliderScrub()
     /// Drives `pos` toward `posTarget` at a steady flip rate (see
     /// `animatePos`). `pos` stays the honest visual position — written
     /// per tick — so the pager simply renders whatever `pos` shows.
@@ -93,6 +97,7 @@ struct ReaderView: View {
                 let wasLandscape = viewportSize.width >= viewportSize.height
                 let isLandscape = size.width >= size.height
                 viewportSize = size
+                resetSliderScrubState()
                 if wasLandscape != isLandscape { onOrientationChange() }
             }
             .task { await load(viewport: geo.size) }
@@ -106,6 +111,7 @@ struct ReaderView: View {
         .statusBarHidden(!showChrome)
         .overlay(alignment: .top) { if showChrome { chrome } }
         .onDisappear {
+            resetSliderScrubState()
             chaseTask?.cancel()
             cancelActivePageTurn(reason: "readerClosed")
             saveCurrentPosition()
@@ -798,21 +804,95 @@ struct ReaderView: View {
     /// Landscape chapter slider — same chapter-scoped value math as
     /// `sliderRow`, rendered vertically in the rail (top = chapter
     /// start, bottom = chapter end).
+    private func resetSliderScrubState() {
+        sliderScrub = ReaderSliderScrub()
+        railSliderScrub = ReaderSliderScrub()
+    }
+
+    private func commitSliderValue(_ v: Double, in work: ReaderWork) {
+        if let idx = work.chapterSliderToIdx(
+            Int(v.rounded()), at: currentIdx) {
+            snapTo(idx, in: work)
+        }
+    }
+
+    private func setSliderScrubValue(_ v: Double, rail: Bool, in work: ReaderWork) {
+        var scrub = rail ? railSliderScrub : sliderScrub
+        let committed = scrub.setValue(v)
+        if rail { railSliderScrub = scrub } else { sliderScrub = scrub }
+        if let committed { commitSliderValue(committed, in: work) }
+    }
+
+    private func beginSliderScrub(rail: Bool) {
+        if rail {
+            var scrub = railSliderScrub
+            scrub.beginEditing()
+            railSliderScrub = scrub
+        } else {
+            var scrub = sliderScrub
+            scrub.beginEditing()
+            sliderScrub = scrub
+        }
+    }
+
+    private func endSliderScrub(rail: Bool, in work: ReaderWork) {
+        let committed: Double?
+        if rail {
+            var scrub = railSliderScrub
+            committed = scrub.endEditing()
+            railSliderScrub = scrub
+        } else {
+            var scrub = sliderScrub
+            committed = scrub.endEditing()
+            sliderScrub = scrub
+        }
+        if let committed { commitSliderValue(committed, in: work) }
+    }
+
+    /// Page index shown in the counter while a slider preview is active.
+    /// The actual landing/turn still waits for release.
+    static func sliderPreviewPageIndex(work: ReaderWork,
+                                       preview: Double?,
+                                       currentIdx: Int) -> Int {
+        guard let preview,
+              let idx = work.chapterSliderToIdx(Int(preview.rounded()),
+                                                at: currentIdx) else {
+            return currentIdx
+        }
+        return min(max(idx, 0), max(work.images.count - 1, 0))
+    }
+
+    private func previewPageIndex(in work: ReaderWork) -> Int {
+        Self.sliderPreviewPageIndex(
+            work: work,
+            preview: railSliderScrub.preview ?? sliderScrub.preview,
+            currentIdx: currentIdx)
+    }
+
+    /// Landscape chapter slider — same chapter-scoped value math as
+    /// `sliderRow`, rendered vertically in the rail (top = chapter
+    /// start, bottom = chapter end).
     private func verticalSliderRow(_ work: ReaderWork) -> some View {
         let span = work.chapterSliderMax(at: currentIdx)
         return VerticalSlider(
             value: Binding(
-                get: { Double(work.idxToChapterSlider(currentIdx)) },
-                set: { v in
-                    if let idx = work.chapterSliderToIdx(
-                        Int(v.rounded()), at: currentIdx) {
-                        snapTo(idx, in: work)
-                    }
-                }),
+                get: { railSliderScrub.preview
+                    ?? Double(work.idxToChapterSlider(currentIdx)) },
+                set: { v in setSliderScrubValue(v, rail: true, in: work) }),
             range: 0...Double(max(span, 1)),
-            enabled: span > 0
+            enabled: span > 0,
+            onEditingChanged: { editing in
+                if editing {
+                    beginSliderScrub(rail: true)
+                } else {
+                    endSliderScrub(rail: true, in: work)
+                }
+            }
         )
         .accessibilityIdentifier("readerSlider")
+        .onDisappear {
+            railSliderScrub = ReaderSliderScrub()
+        }
     }
 
     /// Chapter-local slider (web `syncChapterSlider` family): the range
@@ -825,15 +905,18 @@ struct ReaderView: View {
         let span = work.chapterSliderMax(at: currentIdx)
         return Slider(
             value: Binding(
-                get: { Double(work.idxToChapterSlider(currentIdx)) },
-                set: { v in
-                    if let idx = work.chapterSliderToIdx(
-                        Int(v.rounded()), at: currentIdx) {
-                        snapTo(idx, in: work)
-                    }
-                }),
+                get: { sliderScrub.preview
+                    ?? Double(work.idxToChapterSlider(currentIdx)) },
+                set: { v in setSliderScrubValue(v, rail: false, in: work) }),
             in: 0...Double(max(span, 1)),
-            step: 1
+            step: 1,
+            onEditingChanged: { editing in
+                if editing {
+                    beginSliderScrub(rail: false)
+                } else {
+                    endSliderScrub(rail: false, in: work)
+                }
+            }
         )
         .disabled(span <= 0)
         .environment(\.layoutDirection, .rightToLeft)
@@ -841,18 +924,26 @@ struct ReaderView: View {
         .padding(.bottom, 30)
         .tint(.white)
         .accessibilityIdentifier("readerSlider")
+        .onDisappear {
+            sliderScrub = ReaderSliderScrub()
+        }
     }
 
     /// `idx+1 / total` — real index, or chapter-local when cross-chapter.
-    private var counterText: String {
-        guard let work else { return "" }
-        let real = work.realIndex(at: currentIdx)
+    static func counterText(work: ReaderWork, displayIdx: Int) -> String {
+        let real = work.realIndex(at: displayIdx)
         if work.isCrossChapter {
-            let info = work.chapterInfo(at: currentIdx)
+            let info = work.chapterInfo(at: displayIdx)
             let total = work.chapters[info.chapterIdx].images.count
             return "\(info.localIdx + 1) / \(total)"
         }
         return "\(real + 1) / \(work.realCount)"
+    }
+
+    private var counterText: String {
+        guard let work else { return "" }
+        return Self.counterText(
+            work: work, displayIdx: previewPageIndex(in: work))
     }
 
     // MARK: - Navigation
