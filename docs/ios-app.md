@@ -904,7 +904,11 @@ cold のめくりを測るには先読みより速くめくる必要があり、
 - `ExternalDisplayRootView`/`ExternalReaderView` は端末リーダーと同じ
   規則で描画（外部 geometry から pageMode 決定、`work.withMode` で
   spread 再構成、`ReaderWork.spreadFit` 共有、読む方向は `Presentation.direction`、
-  chrome/gesture なし）。画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
+  chrome/gesture なし）。見開きの 2 ページの間と横向き単ページの左右の
+  隣ページとの間は、外部ディスプレイの 1 デバイスピクセル
+  （`ExternalReaderView.gap(scale:)`、SwiftUI の `displayScale` から。端末の
+  リーダーの `ReaderSession.pageGap(scale:)` と同じ規則）。
+  画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。
 - `ReaderSession` が `Presentation`（work/currentIdx/pageAR/spreadOffset/

@@ -85,6 +85,13 @@ private struct ScreenProbe: UIViewRepresentable {
 /// settled neighbours only, since the projection has no pager position.
 struct ExternalReaderView: View {
     let p: ExternalDisplayStore.Presentation
+    /// The external screen's own scale (the projection window lives on it).
+    @Environment(\.displayScale) private var displayScale
+
+    /// One device pixel of the external screen: the seam between the two
+    /// pages of a spread and around the side previews — the same hairline
+    /// as the device reader (`ReaderSession.pageGap(scale:)`).
+    static func gap(scale: CGFloat) -> CGFloat { ReaderSession.pageGap(scale: scale) }
 
     var body: some View {
         GeometryReader { geo in
@@ -121,13 +128,14 @@ struct ExternalReaderView: View {
         // `neighborFrames` lays out manga order (previous on the right).
         // Left-to-right books mirror it: feed the sides swapped and swap
         // the answer back so `prev`/`next` keep their meaning.
+        let gap = Self.gap(scale: displayScale)
         let frames: (prev: CGRect?, next: CGRect?)
         if p.direction == .rightToLeft {
             frames = ReaderWork.neighborFrames(
-                curAR: curAR, prevAR: prevAR, nextAR: nextAR, in: size)
+                curAR: curAR, prevAR: prevAR, nextAR: nextAR, in: size, gap: gap)
         } else {
             let mirrored = ReaderWork.neighborFrames(
-                curAR: curAR, prevAR: nextAR, nextAR: prevAR, in: size)
+                curAR: curAR, prevAR: nextAR, nextAR: prevAR, in: size, gap: gap)
             frames = (mirrored.next, mirrored.prev)
         }
         @ViewBuilder
@@ -161,7 +169,7 @@ struct ExternalReaderView: View {
     }
 
     private func spreadCell(ext: ReaderWork, pages: [Int], in size: CGSize) -> some View {
-        let gap: CGFloat = 5
+        let gap = Self.gap(scale: displayScale)
         let ars = pages.map { p.pageAR[$0] ?? p.lastAR }
         let fit = ReaderWork.spreadFit(ars: ars, gap: gap, in: size)
         return HStack(spacing: gap) {
