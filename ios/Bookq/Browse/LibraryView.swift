@@ -12,7 +12,6 @@ import SwiftUI
 /// so the field is useful in every state.
 struct LibraryView: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var offline: OfflineStore
     @EnvironmentObject private var online: OnlineStatusStore
     @EnvironmentObject private var search: SearchModel
     @EnvironmentObject private var visibility: VisibilityStore
@@ -181,11 +180,7 @@ struct LibraryView: View {
                 Button { Task { await model.library?.refresh() } } label: {
                     Label("再読み込み", systemImage: "arrow.clockwise")
                 }
-                if offline.workCount > 0 {
-                    Divider()
-                    // #storage-text equivalent (static menu row)
-                    Text(offlineLabel)
-                }
+                OfflineStorageMenuRow()
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -232,12 +227,6 @@ struct LibraryView: View {
                                  ? "全表示モード（再読み込みで解除）"
                                  : "通常モードに戻しました")
             }
-    }
-
-    private var offlineLabel: String {
-        let size = ByteCountFormatter.string(fromByteCount: offline.totalBytes,
-                                             countStyle: .file)
-        return "オフライン: \(offline.workCount) 件・\(size)"
     }
 
     private var layoutBinding: Binding<AppConfig.LayoutMode> {
@@ -343,4 +332,19 @@ enum BrowseRoute: Hashable {
 
 extension BrowseRoute: Identifiable {
     var id: String { ServerPath.key(path) }
+}
+
+/// #storage-text equivalent (static menu row). Its own view so that only
+/// it reads the records: the library view itself — and the navigation
+/// stack it holds — does not re-render each time a download records a
+/// chapter.
+private struct OfflineStorageMenuRow: View {
+    @Environment(OfflineStore.self) private var offline
+
+    var body: some View {
+        if offline.workCount > 0 {
+            Divider()
+            Text("オフライン: \(offline.workCount) 件・\(ByteCountFormatter.string(fromByteCount: offline.totalBytes, countStyle: .file))")
+        }
+    }
 }

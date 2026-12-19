@@ -6,7 +6,6 @@ import SwiftUI
 /// to free it. Rows group the per-leaf offline records by work.
 struct DownloadsView: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var offline: OfflineStore
 
     var body: some View {
         NavigationStack {
@@ -41,7 +40,7 @@ private struct DownloadsList: View {
     @ObservedObject var library: LibraryStore
 
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     @EnvironmentObject private var progress: ReadingProgressStore
     @Environment(\.displayScale) private var displayScale
     @State private var pendingDelete: DownloadGroup?
@@ -195,14 +194,9 @@ private struct DownloadsList: View {
 
     @ViewBuilder
     private func stateView(_ group: DownloadGroup) -> some View {
-        if let pct = inFlightProgress(group) {
-            VStack(alignment: .leading, spacing: 3) {
-                ProgressView(value: pct)
-                    .tint(Theme.accent)
-                Text("ダウンロード中 \(Int((pct * 100).rounded()))%")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(Theme.accent)
-            }
+        let active = activeDownloads(group)
+        if !active.isEmpty {
+            DownloadRowProgress(paths: active)
         } else if group.isComplete {
             Label("完了", systemImage: "checkmark.circle.fill")
                 .font(.caption.weight(.semibold))
@@ -226,13 +220,6 @@ private struct DownloadsList: View {
         }.sorted()
     }
 
-    private func inFlightProgress(_ group: DownloadGroup) -> Double? {
-        let active = activeDownloads(group)
-        guard !active.isEmpty else { return nil }
-        let values = active.compactMap { offline.progressPct[$0] }
-        return values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
-    }
-
     private func coverURL(_ group: DownloadGroup) -> URL? {
         guard let api = model.api, let leaf = group.coverLeaf,
               let name = group.coverName else { return nil }
@@ -251,5 +238,27 @@ private struct DownloadsList: View {
             ?? group.leaves.first
         guard let target else { return }
         model.openWork(target, sourceID: sourceID)
+    }
+}
+
+/// A downloads row's bar while its work downloads. Its own view so that
+/// only it follows `progressPct`, which a download writes for every page:
+/// the list — which regroups every record (`downloadGroups()`) — renders
+/// again when a download starts, stops or records a chapter, not per page.
+private struct DownloadRowProgress: View {
+    /// The downloads feeding the row (`DownloadsList.activeDownloads`).
+    let paths: [String]
+    @Environment(OfflineStore.self) private var offline
+
+    var body: some View {
+        let values = paths.compactMap { offline.progressPct[$0] }
+        let pct = values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
+        VStack(alignment: .leading, spacing: 3) {
+            ProgressView(value: pct)
+                .tint(Theme.accent)
+            Text("ダウンロード中 \(Int((pct * 100).rounded()))%")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(Theme.accent)
+        }
     }
 }

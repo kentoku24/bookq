@@ -17,7 +17,7 @@ struct FolderLevelView: View {
     @EnvironmentObject private var online: OnlineStatusStore
     @EnvironmentObject private var visibility: VisibilityStore
     @EnvironmentObject private var progress: ReadingProgressStore
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     @State private var query = ""
     @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?

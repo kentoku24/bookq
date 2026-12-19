@@ -844,6 +844,18 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   `%` を含むファイル名も一致する）。Reader の leaf listing も `/api/v1/images`
   失敗時は record の names ∩ 実在ファイルで代替し、オフラインのダウンロード済み
   作品は listing を 4 秒で打ち切って開く。
+- ダウンロード中の描き直し: `OfflineStore` は `@Observable` で、ビューは読んだ
+  プロパティが変わったときだけ描き直す。ダウンロードはページごとに `progressPct` を
+  書くので、それを読むのは進捗リングを出しているボタン（`OfflineButton` はリングを
+  出す間だけ読む）とダウンロード画面の行のバー（`DownloadRowProgress`）だけにする。
+  ライブラリの階層・メニューの容量表示（`OfflineStorageMenuRow`）・リーダーは
+  進捗を読まないので、ページでは描き直さない。`ObservableObject` だったときは、
+  1 ページごとにストアを持つ全ビューが無効になり、各階層がグリッドを組み直して
+  （`BrowseGridCoordinator.update`。全項目の signature・差分・header の reconfigure）、
+  リーダーの下でも走り続けていた。シミュレータでの計測（1228 作品・Debug）では、
+  ダウンロード中の hitch が待機で約 12 倍、読書で約 4 倍になり、速い回線ではダウンロード
+  そのものも主スレッドで頭打ちになっていた（44.7 ページ/秒。観測をやめると 405）。
+  オフライン中の階層の絞り込みは `recordsRevision` を読むので、記録が変われば描き直す。
 - オフライン起動: ツリーは最終成功取得を Application Support に snapshot
   (`tree-<host>.json`)。boot probe（`/api/v1/version`）失敗でも snapshot があれば `.ready` で
   ライブラリを開き、ダウンロード済み作品を読める（web の SW cache parity）。

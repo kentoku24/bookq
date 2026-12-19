@@ -80,7 +80,7 @@ private struct ReaderZoomSource: ViewModifier {
 
 private struct ShellToast: ViewModifier {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {

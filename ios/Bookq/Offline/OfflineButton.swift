@@ -9,7 +9,9 @@ import SwiftUI
 struct OfflineButton: View {
     let path: String
     let leaves: [String]
-    @ObservedObject var store: OfflineStore
+    /// Observed per property (`@Observable`): a button re-renders for its
+    /// own state, and follows `progressPct` only while it shows the ring.
+    let store: OfflineStore
 
     @State private var showPartialSheet = false
     /// Set inside the browse grid: its cells are UIKit-hosted
@@ -162,7 +164,7 @@ extension View {
 
 private struct OfflinePartialDialog: ViewModifier {
     @Binding var prompt: OfflinePartialPrompt?
-    @ObservedObject var store: OfflineStore
+    let store: OfflineStore
 
     func body(content: Content) -> some View {
         let p = prompt.map { store.partialProgress(leaves: $0.leaves) }

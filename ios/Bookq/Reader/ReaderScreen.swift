@@ -15,7 +15,7 @@ struct ReaderScreen: View {
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var progress: ReadingProgressStore
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     /// Environment objects are not available in `init`, so the session is
     /// created on the first body pass and kept for the view's lifetime.
     @State private var holder = SessionHolder()

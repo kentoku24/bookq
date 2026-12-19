@@ -14,7 +14,7 @@ struct BookqApp: App {
             RootView()
                 .environmentObject(model)
                 .environmentObject(model.progress)
-                .environmentObject(model.offline)
+                .environment(model.offline)
                 .environmentObject(model.visibility)
                 .environmentObject(model.search)
                 .environmentObject(model.pair)

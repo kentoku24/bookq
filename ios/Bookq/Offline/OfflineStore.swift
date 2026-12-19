@@ -1,6 +1,6 @@
 import BookqCore
-import Combine
 import Foundation
+import Observation
 import UIKit
 
 /// Per-work offline download store — `offline-core.js` + `storeAdapter.js`
@@ -26,8 +26,17 @@ import UIKit
 /// The store holds one scope at a time (`lastScope`, moved only by
 /// `scopeChanged()`): its records, files and saves all go to that scope's
 /// directory. A download stays with the scope that started it.
+///
+/// Observed per property (`@Observable`), not as one object: a view
+/// re-renders only for what it read. A download writes `progressPct`
+/// for every page, and as an `ObservableObject` each write invalidated
+/// every view holding the store — the whole browse level rebuilt its
+/// grid (`BrowseGridCoordinator.update`) once per page, under the reader
+/// too. Now only a view that read the progress (the downloading
+/// button, the downloads row) follows it.
 @MainActor
-final class OfflineStore: ObservableObject {
+@Observable
+final class OfflineStore {
     struct LeafRecord: Codable, Equatable {
         var folder: String
         var pageCount: Int
@@ -56,7 +65,7 @@ final class OfflineStore: ObservableObject {
         case deleting, listing
     }
 
-    @Published private(set) var records: ServerPathMap<LeafRecord> = [:] {
+    private(set) var records: ServerPathMap<LeafRecord> = [:] {
         didSet {
             recordsRevision &+= 1
             refreshFileIndex()
@@ -64,16 +73,17 @@ final class OfflineStore: ObservableObject {
     }
     /// Bumped on every change to `records`. What is derived from them
     /// (LibraryStore's offline browse surface) compares this number
-    /// instead of the records on every read.
+    /// instead of the records on every read — and, read in a body while
+    /// offline, re-renders the level when a record changes.
     private(set) var recordsRevision = 0
-    @Published private(set) var downloading: ServerPathSet = []
-    @Published private(set) var stopping: ServerPathSet = []
-    @Published private(set) var listing: ServerPathSet = []
-    @Published private(set) var deleting: ServerPathSet = []
-    @Published private(set) var confirming: ServerPathSet = []
-    @Published private(set) var progressPct: ServerPathMap<Double> = [:]
+    private(set) var downloading: ServerPathSet = []
+    private(set) var stopping: ServerPathSet = []
+    private(set) var listing: ServerPathSet = []
+    private(set) var deleting: ServerPathSet = []
+    private(set) var confirming: ServerPathSet = []
+    private(set) var progressPct: ServerPathMap<Double> = [:]
     /// Lightweight toast surface (DL完了/DL失敗/容量不足).
-    @Published private(set) var toast: String?
+    private(set) var toast: String?
 
     private let apiProvider: () -> BookqAPI?
     private let originalImages: () -> Bool
@@ -81,12 +91,12 @@ final class OfflineStore: ObservableObject {
     /// spec §6: a download may only START while online — AppModel wires
     /// this to `online.isOnline`. Defaults permissive for harnesses with
     /// no connectivity machine.
-    var onlineProvider: () -> Bool = { true }
+    @ObservationIgnored var onlineProvider: () -> Bool = { true }
     /// The download the store tracks for each path.
-    private var tasks: ServerPathMap<Running> = [:]
-    private var nextDownloadID = 0
-    private var stopRequested: ServerPathSet = []
-    private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var tasks: ServerPathMap<Running> = [:]
+    @ObservationIgnored private var nextDownloadID = 0
+    @ObservationIgnored private var stopRequested: ServerPathSet = []
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
 
     private let fm = FileManager.default
     private let root: URL
@@ -100,7 +110,7 @@ final class OfflineStore: ObservableObject {
     /// The scope the records were loaded for. The provider can move ahead
     /// of it (the account changes under a token refresh before the switch
     /// reaches `scopeChanged()`); saves in between still belong here.
-    private var lastScope: String
+    @ObservationIgnored private var lastScope: String
 
     private var scopedRoot: URL {
         var cs = CharacterSet.alphanumerics

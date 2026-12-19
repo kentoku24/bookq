@@ -124,7 +124,7 @@ private struct ImageQualitySection: View {
 
 private struct StorageSections: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     /// `ImagePipeline` byte-cache size; nil while it is being measured
     /// (a directory walk, done off-main by the pipeline).
     @State private var imageCacheBytes: Int64?

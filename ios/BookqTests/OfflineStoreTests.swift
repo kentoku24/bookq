@@ -1,3 +1,4 @@
+import Observation
 import os
 import XCTest
 @testable import Bookq
@@ -357,6 +358,57 @@ final class OfflineStoreTests: XCTestCase {
     }
 
     // MARK: confirm arm consumes second tap
+
+    // MARK: - What a page of a download re-renders
+
+    /// A download writes `progressPct` for every page. Only a reader of
+    /// that progress — the downloading button, the downloads row — may
+    /// hear of it: as an `ObservableObject` the store told every view
+    /// holding it, and each browse level rebuilt its whole grid once per
+    /// page (under the reader, too). An idle tile's state, the records
+    /// and the download set change only when a download starts, records
+    /// a chapter or ends.
+    func testPageProgressNotifiesOnlyProgressReaders() async throws {
+        let names = (1...8).map { String(format: "p%02d.jpg", $0) }
+        StubURLProtocol.handler = { req in
+            if req.url?.path == "/api/v1/images" {
+                return StubURLProtocol.json(["folder": "w", "images": names])
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+            return .init(status: 200, body: Data([1]))
+        }
+        let s = wiredStore()
+        s.download(path: "w", leaves: ["w"])
+        await waitUntil { s.progressPct["w"] != nil }
+        let first = try XCTUnwrap(s.progressPct["w"])
+
+        let others = OSAllocatedUnfairLock(initialState: 0)
+        let progress = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = s.buttonState("other", leaves: ["other"])
+            _ = s.records
+            _ = s.downloading
+            _ = s.recordsRevision
+            _ = s.toast
+        } onChange: {
+            others.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = s.progressPct["w"]
+        } onChange: {
+            progress.withLock { $0 += 1 }
+        }
+        await waitUntil { progress.withLock { $0 } > 0 }
+        XCTAssertEqual(progress.withLock { $0 }, 1, "the next page reaches the progress reader")
+        let now = try XCTUnwrap(s.progressPct["w"])
+        XCTAssertGreaterThan(now, first)
+        XCTAssertLessThan(now, 1, "the leaf is still downloading")
+        XCTAssertEqual(others.withLock { $0 }, 0,
+                       "a page must not reach readers of anything but the progress")
+
+        s.stop(path: "w")
+        await waitUntil { !s.downloading.contains("w") }
+    }
 
     // MARK: - abort semantics (test_download_button 03/04 parity)
 

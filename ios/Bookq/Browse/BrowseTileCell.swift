@@ -18,7 +18,7 @@ struct BrowseTileCell: View {
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var progress: ReadingProgressStore
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     @EnvironmentObject private var visibility: VisibilityStore
     /// Observed here, not through `library`: the grid reconfigures a cell
     /// only when its item changes, and nothing else publishes when only
@@ -166,7 +166,7 @@ struct SelfTileCell: View {
     @ObservedObject var library: LibraryStore
 
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     /// Observed for the greying — see `BrowseTileCell.online`.
     @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.displayScale) private var displayScale

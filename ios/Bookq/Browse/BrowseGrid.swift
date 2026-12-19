@@ -86,7 +86,7 @@ private struct BrowseCellEnvironmentModifier: ViewModifier {
         content
             .environmentObject(env.model)
             .environmentObject(env.progress)
-            .environmentObject(env.offline)
+            .environment(env.offline)
             .environmentObject(env.visibility)
             .environmentObject(env.online)
             .environment(\.readerZoomNamespace, env.zoomNamespace)

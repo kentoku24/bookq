@@ -13,7 +13,7 @@ struct SearchResultsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var visibility: VisibilityStore
     @EnvironmentObject private var progress: ReadingProgressStore
-    @EnvironmentObject private var offline: OfflineStore
+    @Environment(OfflineStore.self) private var offline
     @EnvironmentObject private var online: OnlineStatusStore
     @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?
