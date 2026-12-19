@@ -561,22 +561,11 @@ final class OfflineStore {
                         // after a scope switch still lands in its own scope.
                         let dest = Self.fileURL(folder: leaf, name: name,
                                                 hashed: hashed.contains(name), in: job.scopedRoot)
-                        if fm.fileExists(atPath: dest.path) {
-                            bytes += (try? dest.resourceValues(forKeys: [.fileSizeKey])
-                                        .fileSize).map(Int64.init) ?? 0
-                        } else {
-                            guard let api else { throw CancellationError() }
-                            let url = api.pageURL(folder: leaf, name: name,
-                                                  original: originalImages())
-                            let data = try await api.imageData(url: url)
-                            // Archive inner dirs (name = "sub/p1.jpg") —
-                            // leaf dir alone doesn't cover them.
-                            try fm.createDirectory(
-                                at: dest.deletingLastPathComponent(),
-                                withIntermediateDirectories: true)
-                            try data.write(to: dest, options: .atomic)
-                            bytes += Int64(data.count)
-                        }
+                        let api = self.api
+                        bytes += try await Self.savePage(
+                            at: dest, api: api,
+                            url: api?.pageURL(folder: leaf, name: name,
+                                              original: originalImages()))
                         cached += 1
                         done += 1
                         // The page is saved either way; the progress shows
@@ -612,6 +601,30 @@ final class OfflineStore {
         } catch {
             if isCurrent(job) { showToast("DL失敗") }
         }
+    }
+
+    /// One page of a download, off the main actor: the check for a copy
+    /// already saved, the request and the write (`createDirectory`, an
+    /// atomic `write` — open, write, fsync, rename). On the main actor
+    /// they cost ~1 ms a page on the simulator and held back the next
+    /// request while the main thread was busy. Returns the page's bytes.
+    /// A page that has to be fetched with no API client ends the download
+    /// as a cancel, as before.
+    nonisolated private static func savePage(at dest: URL, api: BookqAPI?,
+                                             url: URL?) async throws -> Int64 {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dest.path) {
+            return (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                .map(Int64.init) ?? 0
+        }
+        guard let api, let url else { throw CancellationError() }
+        let data = try await api.imageData(url: url)
+        // Archive inner dirs (name = "sub/p1.jpg") — the leaf directory
+        // alone doesn't cover them.
+        try fm.createDirectory(at: dest.deletingLastPathComponent(),
+                               withIntermediateDirectories: true)
+        try data.write(to: dest, options: .atomic)
+        return Int64(data.count)
     }
 
     /// Records what `job` saved for `leaf`, in the job's scope: the records
