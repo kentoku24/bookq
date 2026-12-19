@@ -20,16 +20,19 @@ struct OfflineButton: View {
     /// the grid and presented from there.
     @Environment(\.offlinePartialPrompt) private var partialPrompt
 
-    private var state: OfflineStore.BtnState {
-        store.buttonState(path, leaves: leaves)
-    }
-
     private var pct: Double {
         if let p = store.progressPct[path] { return p }
         return store.partialProgress(leaves: leaves).pct
     }
 
     var body: some View {
+        // Once per render: the state walks the work's leaves and their
+        // records (`partialProgress`), and the ring, glyph, colour and
+        // label all read it — as a computed property it was walked five
+        // times, and the dialog's title twice more on every render.
+        let state = store.buttonState(path, leaves: leaves)
+        // Only while the dialog is up; its title and delete label share it.
+        let partial = showPartialSheet ? store.partialProgress(leaves: leaves) : nil
         Button(action: tapped) {
             ZStack {
                 Circle()
@@ -52,9 +55,9 @@ struct OfflineButton: View {
                             .frame(width: 7, height: 7)
                     }
                 } else {
-                    Image(systemName: icon)
+                    Image(systemName: Self.icon(state))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(iconColor)
+                        .foregroundStyle(Self.iconColor(state))
                 }
             }
             .frame(width: 44, height: 44)
@@ -62,19 +65,19 @@ struct OfflineButton: View {
         }
         .buttonStyle(.plain)
         .confirmationDialog(
-            "一部ダウンロード済み (\(store.partialProgress(leaves: leaves).cached)/\(store.partialProgress(leaves: leaves).total) ページ)",
+            "一部ダウンロード済み (\(partial?.cached ?? 0)/\(partial?.total ?? 0) ページ)",
             isPresented: $showPartialSheet, titleVisibility: .visible
         ) {
             Button("続きをダウンロード") { store.download(path: path, leaves: leaves) }
-            Button("削除 (\(store.partialProgress(leaves: leaves).cached) ページ)",
+            Button("削除 (\(partial?.cached ?? 0) ページ)",
                    role: .destructive) { store.delete(path: path, leaves: leaves) }
             Button("キャンセル", role: .cancel) {}
         }
-        .accessibilityLabel(accessibility)
+        .accessibilityLabel(Self.accessibility(state))
         .accessibilityIdentifier("offlineBtn:\(path)")
     }
 
-    private var icon: String {
+    static func icon(_ state: OfflineStore.BtnState) -> String {
         switch state {
         case .idle: return "arrow.down"
         case .partial: return "arrow.down.circle"
@@ -85,7 +88,7 @@ struct OfflineButton: View {
         }
     }
 
-    private var iconColor: Color {
+    static func iconColor(_ state: OfflineStore.BtnState) -> Color {
         switch state {
         case .complete: return .green
         case .confirmDelete: return .red
@@ -94,7 +97,7 @@ struct OfflineButton: View {
         }
     }
 
-    private var accessibility: String {
+    static func accessibility(_ state: OfflineStore.BtnState) -> String {
         switch state {
         case .idle: return "ダウンロード"
         case .downloading: return "ダウンロード中（タップで停止）"
@@ -107,8 +110,9 @@ struct OfflineButton: View {
         }
     }
 
+    /// Read afresh at the tap, not from the last render.
     private func tapped() {
-        switch state {
+        switch store.buttonState(path, leaves: leaves) {
         case .idle:
             store.download(path: path, leaves: leaves)
         case .downloading, .listing:
