@@ -248,6 +248,38 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// A server that sends no `sizes` key at all (this tree's server) is
+    /// asked once: the answer has nothing to learn, so neither the
+    /// neighbour nor the retry on entering it is asked — they used to be,
+    /// three listings for nothing in a two-chapter work. Archives and PDFs
+    /// are never asked: their pages are not measured.
+    func testServerWithoutSizesIsAskedOnce() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? noSizes : notFound
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { !self.listingFolders(host: host).isEmpty }
+        for _ in 0..<4 { s.turn(.next) }   // into ch2 and on
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(listingFolders(host: host), ["Lib/Series/ch1"])
+        s.close()
+
+        // The next work on the same server does not ask either.
+        let again = await loaded("Lib/Series/ch2", api: StubURLProtocol.api(host: host))
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(listingFolders(host: host), ["Lib/Series/ch1"])
+        again.close()
+
+        XCTAssertTrue(ReaderSession.isArchiveLeaf("Lib/Book.CBZ"))
+        XCTAssertTrue(ReaderSession.isArchiveLeaf("Lib/Book.zip/sub"))
+        XCTAssertTrue(ReaderSession.isArchiveLeaf("scan.pdf"))
+        XCTAssertFalse(ReaderSession.isArchiveLeaf("Lib/Series/ch1"))
+        XCTAssertFalse(ReaderSession.isArchiveLeaf("Lib/zip"))
+    }
+
     /// `/api/v1/images` folders asked of `host`, in request order.
     private func listingFolders(host: String) -> [String] {
         StubURLProtocol.requests.compactMap { rec -> String? in

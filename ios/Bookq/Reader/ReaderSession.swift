@@ -134,6 +134,38 @@ final class ReaderSession {
     /// plus one retry when the reader enters its chapter (a cold folder's
     /// first answer is partial while the server is still measuring).
     @ObservationIgnored private var sizeAttempts: ServerPathMap<Int> = [:]
+    /// Servers (base URL) whose listing of a plain folder came back with
+    /// no `sizes` key at all — the server of this tree: the field comes
+    /// with a server change (#735) that is not merged. Asking one again
+    /// only costs requests (one listing per chapter and neighbour, another
+    /// on entering it, nothing learned), so no reader of this process asks
+    /// it again.
+    private static var serversWithoutSizes: Set<String> = []
+    /// Attempts after which a leaf is never asked again.
+    private static let maxSizeAttempts = 2
+
+    /// An archive or PDF (or a folder inside one): the server never
+    /// measures its pages, so its listing has no `sizes`, ever.
+    nonisolated static func isArchiveLeaf(_ leaf: String) -> Bool {
+        let suffixes = [".zip", ".cbz", ".rar", ".cbr", ".epub", ".pdf"]
+        return leaf.split(separator: "/").contains { component in
+            let c = component.lowercased()
+            return suffixes.contains { c.hasSuffix($0) }
+        }
+    }
+
+    /// Notes a listing that has no `sizes` key: that leaf is not asked
+    /// again, and a plain folder's marks its server as one that does not
+    /// send sizes. Returns whether the server was marked.
+    @discardableResult
+    private func noteMissingSizes(_ listing: ImagesResponse, leaf: String, api: BookqAPI) -> Bool {
+        guard listing.sizes == nil else { return false }
+        sizeAttempts[leaf] = Self.maxSizeAttempts
+        guard !Self.isArchiveLeaf(leaf) else { return false }
+        Self.serversWithoutSizes.insert(api.baseURL.absoluteString)
+        return true
+    }
+
     /// Chapter the last size request was made from (retry trigger).
     @ObservationIgnored private var sizeChapter: Int?
     /// In-flight size requests, cancelled on close.
@@ -300,6 +332,7 @@ final class ReaderSession {
                 adoptPageSizes(listing, leaf: leaf)
                 sizeAttempts[leaf, default: 0] += 1
                 if listing.hasCompleteSizes { sizedLeaves.insert(leaf) }
+                noteMissingSizes(listing, leaf: leaf, api: api)
             }
         } catch {
             guard generation == loadGeneration, !closed else { return }
@@ -413,7 +446,8 @@ final class ReaderSession {
     /// Background and best-effort: failures (offline, an old server without
     /// `sizes`) leave the header-learned path as it was.
     private func requestPageSizes() {
-        guard !closed, loadState == .ready, let work, let api = deps.api else { return }
+        guard !closed, loadState == .ready, let work, let api = deps.api,
+              !Self.serversWithoutSizes.contains(api.baseURL.absoluteString) else { return }
         let current = work.chapterInfo(at: currentIdx).chapterIdx
         let entered = current != sizeChapter
         sizeChapter = current
@@ -421,7 +455,7 @@ final class ReaderSession {
         let leaves = [current, current + 1, current - 1]
             .compactMap { work.chapters[safe: $0]?.fullPath }
             .filter { leaf in
-                guard !sizedLeaves.contains(leaf) else { return false }
+                guard !sizedLeaves.contains(leaf), !Self.isArchiveLeaf(leaf) else { return false }
                 switch sizeAttempts[leaf, default: 0] {
                 case 0: return true
                 // One retry on entering the chapter: by now the server has
@@ -439,6 +473,9 @@ final class ReaderSession {
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
                 guard let listing else { continue }
+                // No key at all: nothing to learn here, and from a plain
+                // folder nothing to learn from this server.
+                if self.noteMissingSizes(listing, leaf: leaf, api: api) { return }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
                 guard self.adoptPageSizes(listing, leaf: leaf) else { continue }
                 self.engine?.pageGeometryChanged()
