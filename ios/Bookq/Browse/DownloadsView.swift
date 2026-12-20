@@ -89,11 +89,8 @@ private struct DownloadsList: View {
             .scrollContentBackground(.hidden)
             .offlineDeleteConfirmation($pendingDelete) { request in
                 // A download may have started between the swipe and this
-                // answer; deleting under it would let it write the records
-                // back with pages missing.
-                if activeDownloads(key: request.path).isEmpty {
-                    offline.delete(path: request.path, leaves: request.leaves)
-                }
+                // answer: `delete` refuses then, and says so.
+                offline.delete(path: request.path, leaves: request.leaves)
             }
         }
     }
