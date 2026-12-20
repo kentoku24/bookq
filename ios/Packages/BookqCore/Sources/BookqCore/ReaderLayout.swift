@@ -75,6 +75,27 @@ public struct PagerStrip: Equatable, Sendable {
         }
     }
 
+    /// The spread whose slot holds content x-coordinate `x` — what a tap
+    /// at `x` landed on — or nil outside the content (a margin with no
+    /// page) or for a degenerate strip.
+    public func spread(atContentX x: CGFloat) -> Int? {
+        guard count > 0, pitch > 0, x.isFinite, x >= 0, x < contentWidth else { return nil }
+        let slot = min(Int(x / pitch), count - 1)
+        switch direction {
+        case .rightToLeft: return count - 1 - slot
+        case .leftToRight: return slot
+        }
+    }
+
+    /// A tap at content x-coordinate `x` of a peek strip: one turn toward
+    /// the spread it landed on when that is not `current` (however far),
+    /// else nil — the current page itself, or a margin with no page, where
+    /// the tap zones decide.
+    public func turn(towardContentX x: CGFloat, from current: Int) -> TapIntent? {
+        guard let s = spread(atContentX: x), s != current else { return nil }
+        return s > current ? .next : .previous
+    }
+
     /// Spreads to keep built around continuous position `position`. A
     /// clipped strip keeps ±2 ready for the next swipe; its extra views
     /// lie off screen. A peek strip (landscape single page, #496) draws

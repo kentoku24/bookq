@@ -197,6 +197,32 @@ final class ReaderUITests: XCTestCase {
         expectCounter("3 / 3")
     }
 
+    /// Landscape single page shows the neighbours in the margins; a tap on
+    /// one goes to it (main's "tap the page you see"). Part of each margin
+    /// lies in the centre zone (frac 0.30–0.35 here), where the tap only
+    /// toggled the chrome.
+    func testTapOnAPeekingNeighbourGoesToIt() throws {
+        openVol1Reader()
+        expectCounter("1 / 3")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        expectCounter("1 / 3")
+        let spread = app.buttons["readerSpreadToggle"]
+        app.assertExists(spread, within: 10, "landscape rail missing")
+        if (spread.value as? String) == "オン" { spread.tap() }
+        let single = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "readerSpreadToggle", "オフ")).firstMatch
+        app.assertExists(single, within: 10, "spread view did not turn off")
+        // The page (2:3) is ~35% of the width, centred: frac 0.32 is the
+        // left margin — the next page in a right-to-left book.
+        tap(atX: 0.32)
+        expectCounter("2 / 3")
+        // And the right margin is the previous page; back to page 1 so the
+        // next test resumes there.
+        tap(atX: 0.68)
+        expectCounter("1 / 3")
+    }
+
     /// A hardware keyboard's G opens and closes the overview with Shift
     /// too (capital G), as main and the web read the key — only the bare
     /// g did.

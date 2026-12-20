@@ -756,6 +756,17 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         // A short flick can stay inside the tap's movement tolerance while
         // the pager already pages: the swipe is the gesture, not a tap.
         guard !touchPannedContent, !isFlicking else { return }
+        // Landscape single page: a tap on a neighbour showing in a margin
+        // goes to that neighbour, whatever the zones say there (main's
+        // "tap the page you see"). Part of each margin lies in the centre
+        // zone, and with the direction and tapForwardLeft crossed the
+        // zones point the other way.
+        if peekActive, !zoomed,
+           let intent = strip.turn(towardContentX: recognizer.location(in: pagerScrollView).x,
+                                   from: session.currentSpread) {
+            session.turn(intent)
+            return
+        }
         let width = max(rootView.bounds.width, 1)
         let frac = Double(recognizer.location(in: rootView).x / width)
         switch tapIntent(frac: frac, tapForwardLeft: session.prefs.tapForwardLeft,

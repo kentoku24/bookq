@@ -310,6 +310,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
   「現在ページの fit 幅 + 1px」にし、ページング用 scroll view を中央に置いて
   `clipsToBounds=false` にする。左右の余白に前後ページが見え、スワイプで帯ごと動く。
+  余白に見えている隣ページをタップすると、タップのゾーンより先にそのページへ 1 つめくる
+  （`PagerStrip.turn(towardContentX:from:)`。main の「見えているページをタップ」）。
+  止まっているときに作るのは見せる隣（±1）だけで、動いている間は入ってくるページも作る
+  （`PagerStrip.materializedSpreads`。±2 を作ると 2 つ先のページの端が画面の両端に出た）。
 
 ### ズーム・一覧
 

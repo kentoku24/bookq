@@ -162,6 +162,27 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertNil(strip.materializedSpreads(around: .nan, peek: true))
     }
 
+    /// A tap on a peeking neighbour turns one step toward it, in both
+    /// reading directions; the current page and empty margins are left to
+    /// the tap zones.
+    func testTurnTowardTappedNeighbour() {
+        let rtl = PagerStrip(count: 5, pitch: 100, direction: .rightToLeft)
+        // RTL: spread 2 sits in slot 2 (x 200..<300); spread 3 is to its left.
+        XCTAssertEqual(rtl.spread(atContentX: 150), 3)
+        XCTAssertEqual(rtl.turn(towardContentX: 150, from: 2), .next)
+        XCTAssertEqual(rtl.turn(towardContentX: 350, from: 2), .previous)
+        XCTAssertNil(rtl.turn(towardContentX: 250, from: 2), "the current page: zones decide")
+        XCTAssertEqual(rtl.turn(towardContentX: 50, from: 2), .next, "farther still: one turn")
+        XCTAssertNil(rtl.turn(towardContentX: -10, from: 4), "an empty margin")
+        XCTAssertNil(rtl.turn(towardContentX: 500, from: 0), "past the end")
+
+        let ltr = PagerStrip(count: 5, pitch: 100, direction: .leftToRight)
+        XCTAssertEqual(ltr.turn(towardContentX: 350, from: 2), .next)
+        XCTAssertEqual(ltr.turn(towardContentX: 150, from: 2), .previous)
+        XCTAssertNil(PagerStrip(count: 0, pitch: 100, direction: .leftToRight)
+            .spread(atContentX: 10))
+    }
+
     // MARK: - tapIntent
 
     func testTapIntentForwardLeft() {
