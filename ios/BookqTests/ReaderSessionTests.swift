@@ -251,6 +251,10 @@ final class ReaderSessionTests: XCTestCase {
         await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 1 }
         XCTAssertNotEqual(s.aspectRatio(ofPage: 3), 1.5, accuracy: 1e-6,
                           "the answer to a listing asked before the clear")
+        // The leaf is not counted as sized: the next landing asks again.
+        s.turn(.next)
+        await waitUntil(timeout: 3) { abs(s.aspectRatio(ofPage: 3) - 1.5) < 1e-6 }
+        XCTAssertEqual(listingFolders(host: host), ["Other", "Other"])
         s.close()
     }
 

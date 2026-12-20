@@ -373,7 +373,13 @@ final class ReaderSession {
                     sizeAttempts[leaf, default: 0] += 1
                     noteServerAnswer(listing, leaf: leaf, retry: false)
                 }
-                if listing.hasCompleteSizes { sizedLeaves.insert(leaf) }
+                if deps.pipeline.aspectRatioGeneration != ratioGeneration {
+                    // Ratios cleared since the ask: nothing was recorded,
+                    // so the leaf is not done — ask it again later.
+                    if fromServer { giveBack([leaf][...]) }
+                } else if listing.hasCompleteSizes {
+                    sizedLeaves.insert(leaf)
+                }
             }
         } catch {
             guard generation == loadGeneration, !closed else { return }
@@ -545,6 +551,12 @@ final class ReaderSession {
                 if self.sizesUnavailable {
                     self.giveBack(leaves[(i + 1)...])
                     return
+                }
+                if self.deps.pipeline.aspectRatioGeneration != ratioGeneration {
+                    // Ratios cleared since the ask (`adoptPageSizes` recorded
+                    // nothing): the leaf is not done, so it is asked again.
+                    self.giveBack(leaves[i...i])
+                    continue
                 }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
                 guard self.adoptPageSizes(listing, leaf: leaf, ratioGeneration: ratioGeneration)
