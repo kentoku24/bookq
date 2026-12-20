@@ -95,7 +95,7 @@ struct SearchResultsView: View {
                     onSaveError: { saveError = $0 })
                     .offlinePartialDialog($partialPrompt, store: offline)
                     .offlineDeleteConfirmation($deleteRequest) { request in
-                        guard !offline.downloading.contains(request.path) else { return }
+                        guard library.activeDownloads(touching: request.path).isEmpty else { return }
                         offline.delete(path: request.path, leaves: request.leaves)
                     }
             }

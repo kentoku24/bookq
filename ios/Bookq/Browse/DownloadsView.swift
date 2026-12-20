@@ -223,11 +223,7 @@ private struct DownloadsList: View {
     /// itself), any of its leaves, or an ancestor folder whose download
     /// spans several works.
     private func activeDownloads(key: String) -> [String] {
-        offline.downloading.filter { path in
-            ServerPath.same(path, key)
-                || ServerPath.same(library.inFlightWorkKey(for: path), key)
-                || ServerPath.isDescendant(key, of: path)
-        }.sorted()
+        library.activeDownloads(touching: key)
     }
 
     private func coverURL(_ group: DownloadGroup) -> URL? {

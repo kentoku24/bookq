@@ -767,6 +767,22 @@ final class LibraryStoreTests: XCTestCase {
                        "showAll lists it, so it can still be deleted")
     }
 
+    /// A delete waits for every download that writes into the work: its
+    /// own, a leaf's under it (the tile's check saw only the path itself,
+    /// so deleting a series under a running volume let the volume write a
+    /// record back with its pages gone), an ancestor's, and one landing in it.
+    func testDownloadTouchesTheWorkItWritesInto() {
+        XCTAssertTrue(LibraryStore.download("S", touches: "S", landsIn: "S"))
+        XCTAssertTrue(LibraryStore.download("S/vol2", touches: "S", landsIn: "S"))
+        XCTAssertTrue(LibraryStore.download("S/vol2", touches: "S", landsIn: "Other"),
+                      "a leaf under the work, whatever its group")
+        XCTAssertTrue(LibraryStore.download("Lib", touches: "Lib/S", landsIn: "Lib/A"),
+                      "an ancestor's download spans the work")
+        XCTAssertFalse(LibraryStore.download("T/vol1", touches: "S", landsIn: "T"))
+        XCTAssertFalse(LibraryStore.download("Series2", touches: "Series", landsIn: "Series2"),
+                       "a sibling sharing the prefix is not under it")
+    }
+
     /// The ⋯ menu, Settings and the Downloads tab heading show one count:
     /// works with saved pages (a 2-volume series is 1, not 2 leaf records),
     /// hidden works left out like the rows, a download still waiting for

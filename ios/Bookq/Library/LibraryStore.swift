@@ -635,6 +635,27 @@ final class LibraryStore: ObservableObject {
         return vis
     }
 
+    /// Downloads that write into `key`'s records: the path itself, an
+    /// ancestor whose download spans it, one of its leaves, or one that
+    /// lands its records under it. Deleting `key` while one runs lets it
+    /// write the records back with pages missing — every delete (the
+    /// Downloads tab, a tile's menu) checks this, not the path alone.
+    func activeDownloads(touching key: String) -> [String] {
+        guard let offline else { return [] }
+        return offline.downloading.filter { path in
+            Self.download(path, touches: key, landsIn: inFlightWorkKey(for: path))
+        }.sorted()
+    }
+
+    /// Pure core of `activeDownloads(touching:)`.
+    nonisolated static func download(_ path: String, touches key: String,
+                                     landsIn workKey: String) -> Bool {
+        ServerPath.same(path, key)
+            || ServerPath.same(workKey, key)
+            || ServerPath.isDescendant(key, of: path)
+            || ServerPath.isDescendant(path, of: key)
+    }
+
     /// The group a download started on `path` lands its records in: its
     /// first leaf's work key. A series (or an author holding several
     /// series) is not keyed by the tapped folder's parent — that would add
