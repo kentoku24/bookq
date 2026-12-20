@@ -387,6 +387,31 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// A server that sent the key once (#735) is never given up on: a
+    /// retry that comes back without it (a folder still not measured) does
+    /// not end the asking, as it would for an old server.
+    func testAServerThatSentTheKeyIsNeverGivenUp() async {
+        let partial = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"],
+                                            "sizes": [["w": 10, "h": 15], NSNull()]])
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            return req.url?.query?.hasSuffix("ch1") == true ? partial : noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) {
+            s.answeredLeaves.contains("Lib/Series/ch1") && s.answeredLeaves.contains("Lib/Series/ch2")
+        }
+        for _ in 0..<3 { s.turn(.next) }   // into ch2: its retry, still no key
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(listingFolders(host: host).filter { $0 == "Lib/Series/ch2" }.count, 2)
+        XCTAssertFalse(s.sizesUnavailable, "the server sent the key for ch1")
+        s.close()
+    }
+
     /// A keyed answer that lands after another task's answer stopped the
     /// asking lifts the stop: its sizes are kept and the asking goes on.
     func testAKeyedAnswerAfterTheStopLiftsIt() async {
