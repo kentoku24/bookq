@@ -348,22 +348,61 @@ final class RemoteImageLoaderTests: XCTestCase {
                        "late fetch must not write after clear")
     }
 
-    /// removeAll waits for a running trim and keeps writes made after clear.
+    /// removeAll waits for a running trim (paused here after it listed the
+    /// cache and before it deletes anything), and a write after clear
+    /// survives it. Without the wait the clear finishes while the trim is
+    /// still held, and the trim can delete a file rewritten at the same
+    /// path after the clear.
     func testRemoveAllWaitsForPendingTrim() async {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("disk-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let disk = RemoteImageDiskCache(root: root, byteLimit: 16,
                                         trimInterval: 1)
+        let gate = RemoteImageTrimGate()
+        await disk.setTrimGateForTesting(gate)
         let url = URL(string: "https://x.example/image/a/trim-race.jpg")!
         let fileURL = disk.fileURL(for: url, scope: "s")
         await disk.write(Data(repeating: 1, count: 32), to: fileURL)
-        await disk.removeAll()
+        await gate.waitUntilEntered()
+
+        let finished = LockedFlag()
+        let clear = Task {
+            await disk.removeAll()
+            finished.set()
+        }
+        await disk.waitUntilClearingForTesting()
+        // Let a clear that does not wait for its trim finish and report.
+        for _ in 0..<20 { await Task.yield() }
+        let stillClearing = await disk.isClearingForTesting
+        XCTAssertTrue(stillClearing, "removeAll finished while its trim was paused")
+        XCTAssertFalse(finished.isSet, "removeAll finished while its trim was paused")
+
+        gate.release()
+        await clear.value
+        XCTAssertTrue(finished.isSet)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
 
         // A write after removeAll completes must survive the awaited trim.
+        await disk.setTrimGateForTesting(nil)
         await disk.write(Data([1]), to: fileURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+}
+
+/// Thread-safe completion flag for a task that reports from another actor.
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
     }
 }
 

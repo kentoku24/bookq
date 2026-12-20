@@ -62,8 +62,14 @@ struct ReaderView: View {
                 let wasLandscape = viewportSize.width >= viewportSize.height
                 let isLandscape = size.width >= size.height
                 viewportSize = size
-                resetSliderEditingState()
-                if wasLandscape != isLandscape { onOrientationChange() }
+                // Only an orientation change interrupts a drag (it swaps
+                // the chrome). A size change of the same orientation
+                // (split view) must not drop the editing flag while the
+                // drag continues, or every value change would commit.
+                if wasLandscape != isLandscape {
+                    resetSliderEditingState()
+                    onOrientationChange()
+                }
             }
             .task { await load(viewport: geo.size) }
         }
@@ -90,6 +96,10 @@ struct ReaderView: View {
         .onChange(of: lastAR) { _, _ in publishExternal() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                // A drag gesture is cancelled when the app leaves the
+                // foreground; a cancelled gesture may never deliver its
+                // end callback, so the editing state is reset here too.
+                resetSliderEditingState()
                 saveCurrentPosition()
                 progress.sync?.flush()
             }
@@ -517,11 +527,21 @@ struct ReaderView: View {
         return min(max(idx, 0), max(work.images.count - 1, 0))
     }
 
-    private func previewPageIndex(in work: ReaderWork) -> Int {
-        Self.sliderPreviewPageIndex(
-            work: work,
-            preview: railSliderPreview ?? sliderPreview,
-            currentIdx: currentIdx)
+    /// Which page the counter names while a slider is active: the page
+    /// under the rail's preview (it wins when both are set), else the
+    /// slider's, else `currentIdx`. Pure so the wiring is testable.
+    static func previewPageIndex(work: ReaderWork, railPreview: Double?,
+                                 preview: Double?, currentIdx: Int) -> Int {
+        sliderPreviewPageIndex(work: work, preview: railPreview ?? preview,
+                               currentIdx: currentIdx)
+    }
+
+    /// Counter text for a drag state (pure; the view passes its state).
+    static func counterText(work: ReaderWork, railPreview: Double?,
+                            preview: Double?, currentIdx: Int) -> String {
+        counterText(work: work, displayIdx: previewPageIndex(
+            work: work, railPreview: railPreview, preview: preview,
+            currentIdx: currentIdx))
     }
 
     private func verticalSliderRow(_ work: ReaderWork) -> some View {
@@ -610,8 +630,8 @@ struct ReaderView: View {
 
     private var counterText: String {
         guard let work else { return "" }
-        return Self.counterText(
-            work: work, displayIdx: previewPageIndex(in: work))
+        return Self.counterText(work: work, railPreview: railSliderPreview,
+                                preview: sliderPreview, currentIdx: currentIdx)
     }
 
     // MARK: - Navigation

@@ -14,7 +14,12 @@ struct VerticalSlider: View {
     /// scrubbing does not load every intermediate spread.
     var onEditingChanged: (Bool) -> Void = { _ in }
 
-    @State private var dragging = false
+    /// Whether the current drag is being edited (deferred commit). Cleared
+    /// by `onEnded`, or by `@GestureState` resetting on cancellation.
+    @State private var editing = false
+    /// Becomes true while the drag is active; SwiftUI resets it to false
+    /// when the gesture ends OR is cancelled, which ends the edit.
+    @GestureState private var dragActive = false
 
     private let thumbDiameter: CGFloat = 26
     private let trackWidth: CGFloat = 4
@@ -43,17 +48,18 @@ struct VerticalSlider: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($dragActive) { _, active, _ in active = true }
                     .onChanged { v in
-                        if !dragging {
-                            dragging = true
+                        if !editing {
+                            editing = true
                             onEditingChanged(true)
                         }
                         update(v.location.y, height: geo.size.height)
                     }
                     .onEnded { v in
                         update(v.location.y, height: geo.size.height)
-                        if dragging {
-                            dragging = false
+                        if editing {
+                            editing = false
                             onEditingChanged(false)
                         }
                     }
@@ -61,7 +67,15 @@ struct VerticalSlider: View {
             .frame(maxWidth: .infinity)
         }
         .opacity(enabled ? 1 : 0.35)
-        .onDisappear { dragging = false }
+        // A cancelled drag resets `dragActive` without calling `onEnded`;
+        // end the edit here so the caller commits and clears its preview.
+        .onChange(of: dragActive) { _, active in
+            if !active, editing {
+                editing = false
+                onEditingChanged(false)
+            }
+        }
+        .onDisappear { editing = false }
         .accessibilityElement()
         .accessibilityLabel("ページスライダー")
         .accessibilityValue("\(Int(value))")

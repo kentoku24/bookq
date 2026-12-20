@@ -39,7 +39,11 @@ actor RemoteImageDiskCache {
     private var writesSinceTrim = 0
     private var trimInProgress = false
     private var trimTask: Task<Void, Never>?
+    /// Test seam: pauses a trim before it deletes anything (see
+    /// `RemoteImageTrimGate`).
+    private var trimGate: RemoteImageTrimGate?
     private var clearing = false
+    private var clearingWaiters: [CheckedContinuation<Void, Never>] = []
     private nonisolated let clearGeneration = DiskClearGeneration()
     private let fm = FileManager.default
 
@@ -103,12 +107,13 @@ actor RemoteImageDiskCache {
             let disk = self
             let generationBox = self.clearGeneration
             let generation = generationBox.value
+            let gate = self.trimGate
             let task = Task.detached(priority: .utility) {
-                let remaining = Self.trim(
+                Self.trim(
                     root: root, limit: limit,
                     clearGeneration: generationBox,
-                    expectedClearGeneration: generation)
-                _ = remaining
+                    expectedClearGeneration: generation,
+                    pause: gate)
                 await disk.finishTrim()
             }
             trimTask = task
@@ -132,6 +137,9 @@ actor RemoteImageDiskCache {
     func removeAll() async {
         clearGeneration.increment()
         clearing = true
+        let waiters = clearingWaiters
+        clearingWaiters = []
+        for waiter in waiters { waiter.resume() }
         let pending = trimTask
         pending?.cancel()
         await pending?.value
@@ -139,6 +147,22 @@ actor RemoteImageDiskCache {
         try? fm.removeItem(at: root)
         clearing = false
     }
+
+    /// Test seams: pause a trim before it deletes anything, and observe a
+    /// `removeAll()` that has started clearing.
+    func setTrimGateForTesting(_ gate: RemoteImageTrimGate?) {
+        trimGate = gate
+    }
+
+    /// Returns once a `removeAll()` has started clearing (it is waiting for
+    /// the trim it cancelled). Returns at once when one already started.
+    func waitUntilClearingForTesting() async {
+        if clearing { return }
+        await withCheckedContinuation { clearingWaiters.append($0) }
+    }
+
+    /// True while a `removeAll()` is clearing (waiting for its trim).
+    var isClearingForTesting: Bool { clearing }
 
     func totalBytes() -> Int64 {
         Self.directorySize(root)
@@ -168,7 +192,8 @@ actor RemoteImageDiskCache {
     /// cap after crossing it. Runs off the loading path.
     private nonisolated static func trim(root: URL, limit: Int64,
                                           clearGeneration: DiskClearGeneration? = nil,
-                                          expectedClearGeneration: Int? = nil) {
+                                          expectedClearGeneration: Int? = nil,
+                                          pause: RemoteImageTrimGate? = nil) {
         guard limit > 0 else { return }
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [
@@ -187,6 +212,9 @@ actor RemoteImageDiskCache {
             total += size
         }
         guard total > limit else { return }
+        // After the listing and before the first deletion: a test can hold
+        // a clear here to make it overlap the trim.
+        pause?.pause()
         let target = limit * 8 / 10
         files.sort { $0.date < $1.date }
         for file in files {
@@ -200,5 +228,46 @@ actor RemoteImageDiskCache {
                 total -= file.size
             }
         }
+    }
+}
+
+/// Test seam for the clear/trim race: the trim calls `pause()` after it has
+/// listed the cache and before it deletes anything; it blocks there until
+/// the test calls `release()`. `waitUntilEntered()` waits until it got
+/// there, so the test does not rely on timing.
+final class RemoteImageTrimGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hasEntered = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private let proceed = DispatchSemaphore(value: 0)
+
+    /// Called by the trim, on its detached (synchronous) task.
+    func pause() {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            hasEntered = true
+            let waiting = enteredWaiters
+            enteredWaiters = []
+            return waiting
+        }
+        for waiter in waiters { waiter.resume() }
+        // A bounded wait: a test that fails before releasing the gate must
+        // not leave this detached thread blocked forever.
+        _ = proceed.wait(timeout: .now() + 10)
+    }
+
+    /// Waits until the trim has reached the pause.
+    func waitUntilEntered() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = lock.withLock { () -> Bool in
+                if hasEntered { return true }
+                enteredWaiters.append(continuation)
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    func release() {
+        proceed.signal()
     }
 }

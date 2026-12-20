@@ -121,8 +121,11 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   （転送済みバイトを捨てない）。prefetch は単一の直列・低優先度ランナーに 50ms の
   合流遅延を付けて実行する。ディスク書き込みは取得開始時に読んだクリア世代を伴い、
   `removeAll()` は実行中の trim を止めて完了を待ってから削除する（clear 後の遅延
-  書き込み・trim による再削除を防ぐ）。メモリ警告で両キャッシュを破棄。設定画面の
-  「画像キャッシュをクリア」はメモリとディスクを実削除し、使用量は合計を実値で表示する。
+  書き込み・trim による再削除を防ぐ）。trim は削除の前に取り消しとクリア世代を確認
+  して中断する。テストでは trim の列挙後・削除前に止める `RemoteImageTrimGate` で
+  この競合を再現し、clear が trim を待つことを確かめる。メモリ警告で両キャッシュを
+  破棄。設定画面の「画像キャッシュをクリア」はメモリとディスクを実削除し、使用量は
+  合計を実値で表示する。
 - **ブラウズ (`Browse/BrowseCollectionView.swift`, `BrowseCell.swift`,
   `BrowseItem.swift`, `BookqCore/BrowsePathKey.swift`)**: SwiftUI `LazyVStack` +
   `.id(items)` の再構築を廃止し、`UICollectionView` + diffable data source の再利用
@@ -152,8 +155,10 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   から最後だけアニメーションし、途中スプレッドの画像を総取得しない。ページスライダーは
   ドラッグ中はつまみ/プレビュー値だけを更新し、カウンタはプレビューの行き先を表示、
   離したときに 1 回だけジャンプする（途中スプレッドのセル/画像を読み込まない）。
-  回転やビュー破棄でドラッグ状態が残らないよう編集フラグ/プレビューをリセットする。
-  高速フリップ中は
+  回転やビュー破棄、アプリが非アクティブになったときは編集フラグ/プレビューを
+  リセットする。縦スライダーは `@GestureState` でドラッグの取り消し（`onEnded` が
+  来ない場合）も検出して編集を終える。同じ向きのサイズ変更（分割表示）では
+  ドラッグ中の編集状態を落とさない。高速フリップ中は
   `/view/?w=1600` の fast rendition、静止後はフル解像度へ昇格し、既にフル解像度
   を表示済みなら降格再取得しない。現在±1 スプレッドをフル、先読みは fast を
   直列 prefetch。ランドスケープ 1 ページの左右余白プレビューとタップジャンプ、
@@ -166,7 +171,8 @@ UIKit ネイティブ実装へ移した（SwiftUI は chrome / sheet / navigatio
   正規化等価 ID・実 FlowLayout の列数）、`LibraryStoreTests`（バイト完全一致の索引・
   オフライン leaf メモ無効化・pull-to-refresh の待機）、`ReaderModelTests`（bounds 座標を
   含むズームアンカー変換）、`ReaderCounterTests`（スライダードラッグ中のプレビュー
-  ページ番号）を追加。`BookqCore` 100 件、`BookqTests` 201 件が成功。
+  ページ番号。章のずれ・見開きの着地・レール優先の配線）を追加。`BookqCore` 100 件、
+  `BookqTests` 204 件が成功。
 
 ## リーダー仕様（web parity）
 
