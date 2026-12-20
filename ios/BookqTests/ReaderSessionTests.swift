@@ -458,7 +458,9 @@ final class ReaderSessionTests: XCTestCase {
                 return failed
             }
             if query.hasSuffix("c8") {               // slower, then lifts the stop
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                // A wide margin past c5's failure: the order is set by these
+                // delays alone (a failure leaves no answer to wait on).
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 return sized
             }
             return noSizes
