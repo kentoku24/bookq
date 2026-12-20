@@ -467,6 +467,29 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// A re-ask answered with an empty folder (emptied since the tree was
+    /// read) decides nothing either, and does not block the next one.
+    func testAnEmptyReAskLetsTheNextLandingAskAnother() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let empty = StubURLProtocol.json(["folder": "x", "images": [String]()])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let asks = LockedCounter()
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            return asks.next() == 9 ? empty : noSizes   // the first re-ask: empty
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await jumpThroughManyAsking(s, host: host)
+        s.goTo(page: manyPage(s, "c3"), animated: false)
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 9 && !s.sizeProbeSent }
+        XCTAssertFalse(s.sizesUnavailable, "an empty folder decides nothing")
+        s.goTo(page: manyPage(s, "c9"), animated: false)
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        XCTAssertEqual(listingFolders(host: host).count, 10)
+        s.close()
+    }
+
     /// Re-asks that all fail use up the answered leaves one by one; with
     /// none left, nothing more is sent, and nothing is decided either —
     /// failures are no evidence of an old server.

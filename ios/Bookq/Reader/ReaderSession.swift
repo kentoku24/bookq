@@ -554,12 +554,11 @@ final class ReaderSession {
                 }
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
-                guard let listing else {
-                    // A failed probe decides nothing: the next landing may
-                    // ask another answered leaf.
-                    if isProbe { self.sizeProbeSent = false }
-                    continue
-                }
+                // The re-ask is back, whatever it decides: one that decides
+                // nothing (it failed, or the folder came back empty) lets
+                // the next landing ask another answered leaf.
+                if isProbe { self.sizeProbeSent = false }
+                guard let listing else { continue }
                 self.noteServerAnswer(listing, leaf: leaf, retry: retries.contains(leaf))
                 if self.sizesUnavailable {
                     self.giveBack(leaves[(i + 1)...], probe: false)
