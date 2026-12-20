@@ -112,6 +112,20 @@ final class OfflineStore {
     /// reaches `scopeChanged()`); saves in between still belong here.
     @ObservationIgnored private var lastScope: String
 
+    /// Deleted chapter directories wait here to be removed off the main
+    /// actor. A sibling of `root`, not inside it: `migrateLegacyIfNeeded`
+    /// moves any non-scope directory under `root` into a scope.
+    private var trashRoot: URL {
+        root.deletingLastPathComponent()
+            .appendingPathComponent(root.lastPathComponent + ".trash", isDirectory: true)
+    }
+
+    /// Removes one trashed directory tree; runs off the main actor. A seam
+    /// for tests (which thread it runs on).
+    @ObservationIgnored var removeTree: @Sendable (URL) -> Void = { url in
+        try? FileManager.default.removeItem(at: url)
+    }
+
     private var scopedRoot: URL {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-_.")
@@ -135,6 +149,11 @@ final class OfflineStore {
         load()
         pruneOrphans()
         refreshFileIndex()
+        // What a delete left when the app ended before it was removed.
+        let trash = trashRoot
+        Task.detached(priority: .background) {
+            try? FileManager.default.removeItem(at: trash)
+        }
     }
 
     private func refreshFileIndex() {
@@ -685,19 +704,36 @@ final class OfflineStore {
         deleting.insert(path)
         confirming.remove(path)
         let targets = Array(ServerPathSet(leaves + [path]))
-        // Bind to THIS scope's dirs now — the store can move to the next
-        // scope before the Task runs, and resolving there would wipe a
-        // same-named work of that scope. The stale-scope record is left
-        // behind on purpose: pruneOrphans() drops it on the next visit.
-        let dirs = targets.map { dirURL(for: $0) }
-        let scope = lastScope
-        Task {
-            defer { deleting.remove(path); showToast("削除しました") }
-            for (i, t) in targets.enumerated() {
-                if lastScope == scope { records[t] = nil }
-                try? fm.removeItem(at: dirs[i])
+        // The records and the directories go now, on the main actor: each
+        // directory is renamed into the trash (one rename, however many
+        // pages), so from here readers find nothing and a new download of
+        // the same path starts a fresh directory. Only the removal of the
+        // trashed trees — file I/O that grows with the work — runs off the
+        // main actor. Being synchronous, this also binds to this scope.
+        var next = records
+        var trashed: [URL] = []
+        try? fm.createDirectory(at: trashRoot, withIntermediateDirectories: true)
+        for t in targets {
+            next[t] = nil
+            let dir = dirURL(for: t)
+            guard fm.fileExists(atPath: dir.path) else { continue }
+            let dest = trashRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            if (try? fm.moveItem(at: dir, to: dest)) != nil {
+                trashed.append(dest)
+            } else {
+                try? fm.removeItem(at: dir)   // could not move it aside
             }
-            if lastScope == scope { persist() }
+        }
+        records = next
+        persist()
+        let remove = removeTree
+        let aside = trashed
+        Task {
+            await Task.detached(priority: .utility) {
+                for dir in aside { remove(dir) }
+            }.value
+            deleting.remove(path)
+            showToast("削除しました")
         }
     }
 

@@ -443,6 +443,35 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(relaunched.records[leaf]?.lastReadAt, newest)
     }
 
+    // MARK: - Delete off the main actor
+
+    /// A delete takes the record and the directory away at once, and
+    /// removes the directory's files off the main actor: a large work's
+    /// file I/O froze the main thread for its whole length.
+    func testDeleteMovesTheFilesAsideAtOnceAndRemovesThemOffMain() async throws {
+        let s = OfflineStore(apiProvider: { nil }, root: root)
+        let onMain = OSAllocatedUnfairLock(initialState: [Bool]())
+        s.removeTree = { url in
+            onMain.withLock { $0.append(Thread.isMainThread) }
+            try? FileManager.default.removeItem(at: url)
+        }
+        try FileManager.default.createDirectory(at: s.dirURL(for: "w"),
+                                                withIntermediateDirectories: true)
+        try Data([1]).write(to: s.fileURL(folder: "w", name: "p1.jpg"))
+        s.testPut(.init(folder: "w", pageCount: 1, cachedCount: 1, bytes: 1,
+                        thumb: "p1.jpg", names: ["p1.jpg"], addedAt: 1, lastReadAt: 1))
+
+        s.delete(path: "w", leaves: ["w"])
+        // Synchronously: no await between the call and these.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: s.dirURL(for: "w").path))
+        XCTAssertNil(s.records["w"])
+        XCTAssertTrue(s.deleting.contains("w"))
+
+        await waitUntil { !s.deleting.contains("w") }
+        XCTAssertEqual(s.toast, "削除しました")
+        XCTAssertEqual(onMain.withLock { $0 }, [false], "the tree was removed off the main thread")
+    }
+
     // MARK: - No delete under a running download
 
     /// Deleting a series while one of its volumes downloads is refused
