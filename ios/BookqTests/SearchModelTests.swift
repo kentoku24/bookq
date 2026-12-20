@@ -172,6 +172,29 @@ final class SearchModelTests: XCTestCase {
         XCTAssertTrue(model.active, "search mode stays engaged")
     }
 
+    /// An offline search clears `searching` itself: an older search still
+    /// waiting on the server has a stale generation and never clears it,
+    /// and the screen sat on 「検索中…」 instead of the offline notice.
+    func testOfflineSearchEndsTheSearchingAnOlderOneLeft() async {
+        var online = true
+        StubURLProtocol.handler = { _ in
+            Thread.sleep(forTimeInterval: 1.0)
+            return StubURLProtocol.json(self.searchBody(["x"]))
+        }
+        let m = SearchModel(apiProvider: { self.api }, isOnline: { online })
+        let older = Task { await m.search("a") }
+        for _ in 0..<200 where !m.searching {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(m.searching)
+        online = false
+        await m.search("b")
+        XCTAssertFalse(m.searching)
+        XCTAssertEqual(m.serverStatus, .skipped)
+        await older.value
+        XCTAssertFalse(m.searching)
+    }
+
     /// The artist/tag chips reach the folder-name matcher with the query,
     /// so it can judge them before its match limit.
     func testChipsReachTheFolderMatcher() async {
@@ -201,6 +224,7 @@ final class SearchModelTests: XCTestCase {
         let offline = SearchModel(apiProvider: { self.api }, isOnline: { false })
         await offline.search("c")
         XCTAssertEqual(offline.serverStatus, .skipped, "offline: folder names only")
+        XCTAssertFalse(offline.searching, "an offline search is done at once")
         await offline.search("")
         XCTAssertEqual(offline.serverStatus, .idle)
     }

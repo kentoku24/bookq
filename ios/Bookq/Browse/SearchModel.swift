@@ -96,6 +96,9 @@ final class SearchModel: ObservableObject {
         guard isOnline(), let api = apiProvider() else {
             dropStaleResults(for: query)
             serverStatus = .skipped
+            // An older search still waiting on the server never clears
+            // the flag (its generation is stale): this one is done.
+            searching = false
             return
         }
         serverStatus = .idle

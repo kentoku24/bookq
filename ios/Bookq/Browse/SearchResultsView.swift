@@ -70,7 +70,8 @@ struct SearchResultsView: View {
                 .padding(.horizontal, 24)
             } else {
                 BrowseGrid(
-                    header: SearchNotice.when(search.serverStatus, search: search),
+                    header: SearchNotice.when(search.serverStatus, search: search,
+                                              keptWorks: !server.isEmpty),
                     sections: [
                         BrowseGridSection(id: "server", title: "作品",
                                           trailing: "\(server.count) 件", items: server),
@@ -155,13 +156,19 @@ struct SearchResultsView: View {
 /// did not run: the folder-name matches below are then all there is.
 private struct SearchNotice: View {
     static let offlineText = "オフライン: ダウンロード済みのフォルダ名だけを検索しています"
+    /// Offline, with works the same query found before still listed: the
+    /// works are from then, only the folder names are fresh.
+    static let offlineKeptText = "オフライン: 作品は前回の検索の結果です"
 
     let status: SearchModel.ServerStatus
     let search: SearchModel
+    var keptWorks = false
 
     /// The notice, or none when the works search answered (or is out).
-    static func when(_ status: SearchModel.ServerStatus, search: SearchModel) -> SearchNotice? {
-        status == .failed || status == .skipped ? SearchNotice(status: status, search: search) : nil
+    static func when(_ status: SearchModel.ServerStatus, search: SearchModel,
+                     keptWorks: Bool) -> SearchNotice? {
+        status == .failed || status == .skipped
+            ? SearchNotice(status: status, search: search, keptWorks: keptWorks) : nil
     }
 
     var body: some View {
@@ -178,7 +185,7 @@ private struct SearchNotice: View {
             .foregroundStyle(Theme.secondaryText)
             .padding(.horizontal, BrowseGridCoordinator.sideInset)
         case .skipped:
-            Text(Self.offlineText)
+            Text(keptWorks ? Self.offlineKeptText : Self.offlineText)
                 .font(.caption)
                 .foregroundStyle(Theme.secondaryText)
                 .frame(maxWidth: .infinity, alignment: .leading)
