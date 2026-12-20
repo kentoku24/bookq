@@ -125,8 +125,10 @@ private struct ImageQualitySection: View {
 private struct StorageSections: View {
     @EnvironmentObject private var model: AppModel
     @Environment(OfflineStore.self) private var offline
-    /// Observed so a hide/unhide recounts (hidden works are not counted).
+    /// Observed so a hide/unhide recounts (hidden works are not counted),
+    /// and so does a change of connectivity (it decides the gate).
     @EnvironmentObject private var visibility: VisibilityStore
+    @EnvironmentObject private var online: OnlineStatusStore
     /// `ImagePipeline` byte-cache size; nil while it is being measured
     /// (a directory walk, done off-main by the pipeline).
     @State private var imageCacheBytes: Int64?

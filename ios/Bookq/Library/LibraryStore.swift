@@ -600,10 +600,14 @@ final class LibraryStore: ObservableObject {
     /// title, a row that then did nothing when tapped (`openWork` refuses
     /// a hidden path). showAll lists them, and deletes them, as before.
     func downloadGroups() -> [DownloadGroup] {
+        downloadGroups(filtered: true)
+    }
+
+    private func downloadGroups(filtered: Bool) -> [DownloadGroup] {
         guard let offline else { return [] }
         var records = offline.records
         var inFlight = offline.downloading
-        if let gate = visibilityGate {
+        if filtered, let gate = visibilityGate {
             var visible: ServerPathMap<OfflineStore.LeafRecord> = [:]
             for (leaf, rec) in records where gate.isVisible(leaf) { visible[leaf] = rec }
             records = visible
@@ -623,7 +627,14 @@ final class LibraryStore: ObservableObject {
     /// with in-flight rows included), so one download of a 3-volume series
     /// read 3 in one place and 1 in another.
     func downloadSummary() -> DownloadGroup.Summary {
-        DownloadGroup.summary(downloadGroups())
+        // Until the hidden roots are known (online, no snapshot yet) the
+        // fail-closed gate hides everything, and the count read 0 works,
+        // 0 bytes: count what is on the device instead (the Downloads tab
+        // shows its 読込中… meanwhile).
+        if let gate = visibilityGate, gate.blockedState != .none {
+            return DownloadGroup.summary(downloadGroups(filtered: false))
+        }
+        return DownloadGroup.summary(downloadGroups())
     }
 
     /// The visibility store when it filters (normal mode, a judgment that

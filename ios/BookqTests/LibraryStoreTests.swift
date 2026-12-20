@@ -767,6 +767,26 @@ final class LibraryStoreTests: XCTestCase {
                        "showAll lists it, so it can still be deleted")
     }
 
+    /// Until the hidden roots are known (online, no snapshot) the count is
+    /// what is on the device — the fail-closed gate hid every work, and
+    /// Settings and the ⋯ menu read 0 works. The Downloads tab's list
+    /// stays empty meanwhile (it shows 読込中… instead).
+    func testDownloadSummaryCountsEverythingWhileHiddenRootsArePending() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = OfflineStore(apiProvider: { nil }, root:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("off-\(UUID().uuidString)", isDirectory: true))
+        s.offline?.testPut(leafRec("Series/vol1"))
+        s.offline?.testPut(leafRec("Other"))
+        let visibility = VisibilityStore(apiProvider: { nil }, cacheDir:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        s.visibility = visibility
+        XCTAssertNotEqual(visibility.blockedState, .none, "no snapshot yet")
+        XCTAssertTrue(s.downloadGroups().isEmpty, "the list waits for the judgment")
+        XCTAssertEqual(s.downloadSummary(), DownloadGroup.Summary(works: 2, bytes: 2))
+    }
+
     /// A delete waits for every download that writes into the work: its
     /// own, a leaf's under it (the tile's check saw only the path itself,
     /// so deleting a series under a running volume let the volume write a
