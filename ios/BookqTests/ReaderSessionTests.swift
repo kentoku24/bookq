@@ -715,14 +715,17 @@ final class ReaderSessionTests: XCTestCase {
 
     /// A burst of turns saves during the burst: the save armed by its first
     /// turn is not pushed back by the next ones.
+    /// Animated turns that never land (the recording engine reports no
+    /// settle), as in a burst: the turns' own saves land during it, each
+    /// with the page the counter showed when it fired.
     func testABurstOfTurnsSavesWhileItGoesOn() async {
         let s = await loaded("Long", engine: RecordingEngine())
-        let start = Date()
-        var page = 2
-        while Date().timeIntervalSince(start) < 1.2 {
-            s.goTo(page: page, animated: false)
-            page = page == 2 ? 3 : 2
+        for _ in 0..<12 {
+            s.turn(.next)
             try? await Task.sleep(nanoseconds: 100_000_000)
+            if let saved = progress.entries["Long"]?.page {
+                XCTAssertLessThanOrEqual(saved, s.currentIdx)
+            }
         }
         XCTAssertNotNil(progress.entries["Long"], "saved during the burst, not only after it")
         s.close()
