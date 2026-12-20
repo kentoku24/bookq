@@ -56,6 +56,9 @@ struct BrowseTileCell: View {
             .buttonStyle(.plain)
             .accessibilityLabel(name)
             .accessibilityValue(fraction > 0 ? "\(Int((min(fraction, 1) * 100).rounded()))% 読了" : "")
+            // The dimming alone says nothing to VoiceOver (the web marks
+            // it aria-disabled); the tile stays tappable for the notice.
+            .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
             .accessibilityIdentifier("tile:\(path)")
             .accessibilityAddTraits(.isButton)
             .contextMenu { menu(leaves: leaves, pres: pres) }

@@ -115,6 +115,25 @@ final class AppModelTests: XCTestCase {
         model.openWork("Series/vol1")
         XCTAssertNil(model.openReader)
         XCTAssertEqual(model.notice, "オフラインのため読めません")
+        XCTAssertTrue(model.noticeIsError, "a refusal shows as an error")
+    }
+
+    /// The shell shows the newer of the download toast and the notice: a
+    /// toast left from a download hid the refusal the user just caused.
+    func testShellShowsTheNewerOfToastAndNotice() {
+        let early = Date(timeIntervalSince1970: 100)
+        let late = Date(timeIntervalSince1970: 200)
+        XCTAssertEqual(ShellToast.shown(toast: "削除しました", toastAt: early,
+                                        notice: "オフラインのため読めません",
+                                        noticeAt: late)?.text,
+                       "オフラインのため読めません")
+        XCTAssertEqual(ShellToast.shown(toast: "削除しました", toastAt: late,
+                                        notice: "オフラインのため読めません",
+                                        noticeAt: early)?.text, "削除しました")
+        XCTAssertEqual(ShellToast.shown(toast: nil, toastAt: .distantPast,
+                                        notice: "n", noticeAt: early)?.fromNotice, true)
+        XCTAssertNil(ShellToast.shown(toast: nil, toastAt: .distantPast,
+                                      notice: nil, noticeAt: .distantPast))
     }
 
     /// The presentation host's report is kept so a LibraryStore built

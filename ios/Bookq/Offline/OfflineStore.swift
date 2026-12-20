@@ -84,6 +84,9 @@ final class OfflineStore {
     private(set) var progressPct: ServerPathMap<Double> = [:]
     /// Lightweight toast surface (DL完了/DL失敗/容量不足).
     private(set) var toast: String?
+    /// When `toast` was last set: the shell shows whichever of this and
+    /// the app's notice is newer.
+    private(set) var toastAt: Date = .distantPast
 
     private let apiProvider: () -> BookqAPI?
     private let originalImages: () -> Bool
@@ -806,6 +809,7 @@ final class OfflineStore {
 
     private func showToast(_ msg: String?) {
         toast = msg
+        if msg != nil { toastAt = Date() }
         toastTask?.cancel()
         guard msg != nil else { return }
         toastTask = Task { [weak self] in

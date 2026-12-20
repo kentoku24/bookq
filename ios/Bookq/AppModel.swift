@@ -28,6 +28,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var pairSuppressedEpoch: Int?
     /// Transient one-line feedback (offline-unreadable, showAll toggle).
     @Published private(set) var notice: String?
+    /// The notice is a refusal (shown as an error, for longer).
+    @Published private(set) var noticeIsError = false
+    /// When `notice` was last set (see `OfflineStore.toastAt`).
+    @Published private(set) var noticeAt: Date = .distantPast
 
     func pushLevel(_ path: String) {
         navPath.append(.level(path))
@@ -422,7 +426,12 @@ final class AppModel: ObservableObject {
         // spec §6: an unreadable work never opens while offline/connecting
         // — the web openWork-intent guard (greyed tiles' promise kept).
         if !online.isOnline, library?.workReadable(path) != true {
-            showNotice("オフラインのため読めません")
+            // The web's wording and its error toast; felt and spoken too,
+            // so a glance away from the screen does not miss it.
+            let text = "オフラインのため読めません"
+            showNotice(text, isError: true)
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            UIAccessibility.post(notification: .announcement, argument: text)
             return
         }
         // spec §9 fail-open: offline with no snapshot, pending can never
@@ -476,14 +485,19 @@ final class AppModel: ObservableObject {
     }
 
     /// One-line toast; a newer notice replaces the older one and restarts
-    /// the 2 s clock (the previous auto-clear must not cut it short).
-    func showNotice(_ text: String) {
+    /// its clock (the previous auto-clear must not cut it short). An error
+    /// (a refused action) stays 5 s, as the web's error toast; others 2 s.
+    func showNotice(_ text: String, isError: Bool = false) {
         notice = text
+        noticeIsError = isError
+        noticeAt = Date()
         noticeTask?.cancel()
+        let seconds: UInt64 = isError ? 5 : 2
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             self?.notice = nil
+            self?.noticeIsError = false
         }
     }
 

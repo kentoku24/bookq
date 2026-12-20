@@ -78,20 +78,42 @@ private struct ReaderZoomSource: ViewModifier {
     }
 }
 
-private struct ShellToast: ViewModifier {
+struct ShellToast: ViewModifier {
     @EnvironmentObject private var model: AppModel
     @Environment(OfflineStore.self) private var offline
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// The newer of the offline store's toast and the app's notice: a
+    /// lingering download toast hid a refusal the user had just caused.
+    static func shown(toast: String?, toastAt: Date, notice: String?,
+                      noticeAt: Date) -> (text: String, fromNotice: Bool)? {
+        switch (toast, notice) {
+        case let (t?, n?): return noticeAt >= toastAt ? (n, true) : (t, false)
+        case let (t?, nil): return (t, false)
+        case let (nil, n?): return (n, true)
+        case (nil, nil): return nil
+        }
+    }
+
     func body(content: Content) -> some View {
-        let text = offline.toast ?? model.notice
+        let shown = Self.shown(toast: offline.toast, toastAt: offline.toastAt,
+                               notice: model.notice, noticeAt: model.noticeAt)
+        let text = shown?.text
+        let isError = shown?.fromNotice == true && model.noticeIsError
         content
             .overlay(alignment: .bottom) {
                 if let text {
                     Text(text)
                         .font(.subheadline)
+                        .foregroundStyle(isError ? Color.white : Color.primary)
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background {
+                            if isError {
+                                Capsule().fill(Color.red.opacity(0.85))
+                            } else {
+                                Capsule().fill(.ultraThinMaterial)
+                            }
+                        }
                         .overlay(Capsule().strokeBorder(Theme.hairline))
                         .padding(.bottom, 24)
                         .transition(reduceMotion
