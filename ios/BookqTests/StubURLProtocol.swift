@@ -116,11 +116,3 @@ final class StubURLProtocol: URLProtocol {
         return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
     }
 }
-
-/// Thread-safe call counter for async stub handlers.
-final class LockedCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var n = 0
-    /// Increments and returns the new count.
-    func next() -> Int { lock.lock(); defer { lock.unlock() }; n += 1; return n }
-}
