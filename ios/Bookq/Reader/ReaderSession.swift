@@ -179,6 +179,9 @@ final class ReaderSession {
     /// Server answers handled by `noteServerAnswer` (tests wait on it: the
     /// stub records a request before it answers).
     @ObservationIgnored private(set) var sizeAnswersHandled = 0
+    /// Size asks that failed (no listing). Tests wait on it: a failure
+    /// reaches no `noteServerAnswer`.
+    @ObservationIgnored private(set) var sizeAsksFailed = 0
 
     /// Records an answer the server sent for `leaf` — a first one or the
     /// retry — and decides `sizesUnavailable`.
@@ -534,7 +537,10 @@ final class ReaderSession {
                 }
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
-                guard let listing else { continue }
+                guard let listing else {
+                    self.sizeAsksFailed += 1
+                    continue
+                }
                 self.noteServerAnswer(listing, leaf: leaf, retry: retries.contains(leaf))
                 if self.sizesUnavailable {
                     self.giveBack(leaves[(i + 1)...])

@@ -419,11 +419,13 @@ final class ReaderSessionTests: XCTestCase {
         let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
                                           "sizes": [["w": 10, "h": 15]]])
         let notFound = StubURLProtocol.json([:], status: 404)
-        // Async: a sleeping sync handler would hold every other answer too.
+        // c3's answer waits for the gate: the order is set, not timed.
+        let c3Gate = AsyncGate()
+        defer { c3Gate.resume() }
         StubURLProtocol.asyncHandler = { req in
             guard req.url?.path == "/api/v1/images" else { return notFound }
             if req.url?.query?.hasSuffix("c3") == true {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                await c3Gate.wait()
                 return sized
             }
             return noSizes
@@ -431,9 +433,11 @@ final class ReaderSessionTests: XCTestCase {
         let host = "sizes-\(UUID().uuidString.lowercased())"
         let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
         await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
-        s.goTo(page: manyPage(s, "c3"), animated: false)   // c3 (slow, sized), then c4
+        s.goTo(page: manyPage(s, "c3"), animated: false)   // c3 (held, sized), then c4
         s.goTo(page: manyPage(s, "c2"), animated: false)   // the retry of c2: no key
         await waitUntil(timeout: 3) { s.sizesUnavailable }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c4"))
+        c3Gate.resume()
         await waitUntil(timeout: 3) { !s.sizesUnavailable }
         await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c4") }
         s.close()
@@ -447,10 +451,12 @@ final class ReaderSessionTests: XCTestCase {
         let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
                                           "sizes": [["w": 10, "h": 15]]])
         let notFound = StubURLProtocol.json([:], status: 404)
+        let c5Gate = AsyncGate()
+        defer { c5Gate.resume() }
         StubURLProtocol.asyncHandler = { req in
             guard req.url?.path == "/api/v1/images" else { return notFound }
             if req.url?.query?.hasSuffix("c5") == true {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                await c5Gate.wait()
                 return sized
             }
             return noSizes
@@ -458,9 +464,12 @@ final class ReaderSessionTests: XCTestCase {
         let host = "sizes-\(UUID().uuidString.lowercased())"
         let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
         await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
-        s.goTo(page: manyPage(s, "c5"), animated: false)   // c5 (slow, sized), c6, c4
+        s.goTo(page: manyPage(s, "c5"), animated: false)   // c5 (held, sized), c6, c4
         s.goTo(page: manyPage(s, "c2"), animated: false)   // c2's retry stops it; c3 unasked
         await waitUntil(timeout: 3) { s.sizesUnavailable }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c3"))
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c6"))
+        c5Gate.resume()
         await waitUntil(timeout: 3) { !s.sizesUnavailable }  // c5's key lifts the stop
         await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c4") }
         XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c3"))
@@ -478,17 +487,17 @@ final class ReaderSessionTests: XCTestCase {
                                           "sizes": [["w": 10, "h": 15]]])
         let notFound = StubURLProtocol.json([:], status: 404)
         let failed = StubURLProtocol.json([:], status: 500)
+        let c5Gate = AsyncGate(), c8Gate = AsyncGate()
+        defer { c5Gate.resume(); c8Gate.resume() }
         StubURLProtocol.asyncHandler = { req in
             guard req.url?.path == "/api/v1/images" else { return notFound }
             let query = req.url?.query ?? ""
-            if query.hasSuffix("c5") {               // slow, then fails
-                try? await Task.sleep(nanoseconds: 500_000_000)
+            if query.hasSuffix("c5") {               // held, then fails
+                await c5Gate.wait()
                 return failed
             }
-            if query.hasSuffix("c8") {               // slower, then lifts the stop
-                // A wide margin past c5's failure: the order is set by these
-                // delays alone (a failure leaves no answer to wait on).
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if query.hasSuffix("c8") {               // held, then lifts the stop
+                await c8Gate.wait()
                 return sized
             }
             return noSizes
@@ -500,6 +509,12 @@ final class ReaderSessionTests: XCTestCase {
         s.goTo(page: manyPage(s, "c8"), animated: false)   // c8 (sized), then c9, c7
         s.goTo(page: manyPage(s, "c2"), animated: false)   // c2's retry stops the asking
         await waitUntil(timeout: 3) { s.sizesUnavailable }
+        c5Gate.resume()
+        // c5's task found the asking stopped and gave c6 and c4 back.
+        await waitUntil(timeout: 3) { s.sizeAsksFailed == 1 }
+        XCTAssertTrue(s.sizesUnavailable)
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c6"))
+        c8Gate.resume()
         await waitUntil(timeout: 3) { !s.sizesUnavailable }  // c8's key, after c5 failed
         await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c7") }
         XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c6"), "given back, not asked")
