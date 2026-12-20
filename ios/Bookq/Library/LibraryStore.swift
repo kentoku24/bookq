@@ -545,8 +545,13 @@ final class LibraryStore: ObservableObject {
     /// at most `limit`. Applies the same gates as the browse grid: hidden
     /// roots stay hidden (unless showAll / fail-open), and while offline
     /// only branches holding a download survive — so it works without a
-    /// network and never offers a work that cannot be read.
-    func folderMatches(_ query: String, limit: Int = 100) -> [FolderMatch] {
+    /// network and never offers a work that cannot be read. The search's
+    /// artist/tag chips are judged here too (`BrowseModel.matchesFacets`),
+    /// before a match counts toward `limit`: filtering the first 100
+    /// afterwards dropped a matching folder that came later, or emptied
+    /// the section.
+    func folderMatches(_ query: String, limit: Int = 100,
+                       artists: Set<String> = [], tags: Set<String> = []) -> [FolderMatch] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
             .precomposedStringWithCanonicalMapping
         guard !needle.isEmpty, limit > 0 else { return [] }
@@ -571,7 +576,8 @@ final class LibraryStore: ObservableObject {
                 let full = BrowseModel.fullPath(parent, n.name)
                 if let vis, !vis.isVisible(full) { continue }
                 if let downloaded, !downloaded.contains(full) { continue }
-                if Self.nameMatches(n.name, normalizedQuery: needle) {
+                if Self.nameMatches(n.name, normalizedQuery: needle),
+                   BrowseModel.matchesFacets(n.subtreeFacets, artists: artists, tags: tags) {
                     out.append(FolderMatch(path: full, node: n, chain: chain))
                 }
                 walk(n.children ?? [], full, chain + [full])

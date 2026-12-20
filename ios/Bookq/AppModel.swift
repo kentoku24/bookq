@@ -84,7 +84,9 @@ final class AppModel: ObservableObject {
     private(set) lazy var search = SearchModel(
         apiProvider: { [weak self] in self?.api },
         showAll: { [weak self] in self?.visibility.showAll ?? false },
-        localMatcher: { [weak self] q in self?.library?.folderMatches(q) ?? [] },
+        localMatcher: { [weak self] q, artists, tags in
+            self?.library?.folderMatches(q, artists: artists, tags: tags) ?? []
+        },
         isOnline: { [weak self] in self?.online.isOnline ?? false })
     /// External-display projection (USB-C → monitor). Singleton shared
     /// with the scene delegate, which cannot receive environment objects.

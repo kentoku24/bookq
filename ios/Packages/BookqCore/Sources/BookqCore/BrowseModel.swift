@@ -9,7 +9,6 @@ public enum BrowseModel {
         parent.isEmpty ? name : parent + "/" + name
     }
 
-    /// `folderHasOnlyImages`: children exist and every child is type "image".
     /// Whether a folder passes the search's artist/tag chips, judged on
     /// its `subtree_facets` — web `nodeMatchesFilters`: within a key any
     /// chip may match (OR), across keys all must (AND), each a case-
@@ -27,6 +26,7 @@ public enum BrowseModel {
         return group(facets["artists"], artists) && group(facets["tags"], tags)
     }
 
+    /// `folderHasOnlyImages`: children exist and every child is type "image".
     public static func hasOnlyImages(_ node: TreeNode) -> Bool {
         guard let children = node.children, !children.isEmpty else { return false }
         return children.allSatisfy { $0.isImage }

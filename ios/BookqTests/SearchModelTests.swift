@@ -128,7 +128,7 @@ final class SearchModelTests: XCTestCase {
     func testLocalMatchesEngageSearchOffline() async {
         let offlineModel = SearchModel(
             apiProvider: { self.api },
-            localMatcher: { q in [self.folder("Series/\(q)")] },
+            localMatcher: { q, _, _ in [self.folder("Series/\(q)")] },
             isOnline: { false })
         await offlineModel.search("vol")
         XCTAssertTrue(offlineModel.active)
@@ -143,7 +143,7 @@ final class SearchModelTests: XCTestCase {
             StubURLProtocol.json(self.searchBody(["x"]))
         }
         let both = SearchModel(apiProvider: { self.api },
-                               localMatcher: { _ in [self.folder("Series/vol1")] })
+                               localMatcher: { _, _, _ in [self.folder("Series/vol1")] })
         await both.search("vol")
         XCTAssertEqual(both.results.count, 1)
         XCTAssertEqual(both.localMatches.count, 1)
@@ -172,23 +172,20 @@ final class SearchModelTests: XCTestCase {
         XCTAssertTrue(model.active, "search mode stays engaged")
     }
 
-    /// The artist/tag chips narrow the folder-name matches too: a folder
-    /// whose subtree facets miss a chip is left out, one without facets
-    /// cannot be judged and is left out; with no chips all match.
-    func testChipsNarrowFolderNameMatches() async {
-        let hokusai = FolderMatch(path: "A", node: TreeNode(
-            name: "A", type: "folder", subtreeFacets: ["artists": ["Hokusai"], "tags": []]),
-                                  chain: [])
-        let plain = folder("B")
-        let local = SearchModel(apiProvider: { nil }, localMatcher: { _ in [hokusai, plain] })
-        await local.search("x")
-        XCTAssertEqual(local.localMatches.map(\.path), ["A", "B"])
+    /// The artist/tag chips reach the folder-name matcher with the query,
+    /// so it can judge them before its match limit.
+    func testChipsReachTheFolderMatcher() async {
+        var seen: [(String, Set<String>, Set<String>)] = []
+        let local = SearchModel(apiProvider: { nil }, localMatcher: { q, artists, tags in
+            seen.append((q, artists, tags))
+            return []
+        })
         local.artists = ["hokusai"]
+        local.tags = ["landscape"]
         await local.search("x")
-        XCTAssertEqual(local.localMatches.map(\.path), ["A"])
-        local.artists = ["hiroshige"]
-        await local.search("x")
-        XCTAssertTrue(local.localMatches.isEmpty)
+        XCTAssertEqual(seen.last?.0, "x")
+        XCTAssertEqual(seen.last?.1, ["hokusai"])
+        XCTAssertEqual(seen.last?.2, ["landscape"])
     }
 
     /// The results screen tells a failed or skipped works search from one
@@ -211,7 +208,7 @@ final class SearchModelTests: XCTestCase {
     /// clear() also empties the local matches.
     func testClearDropsLocalMatches() async {
         let local = SearchModel(apiProvider: { nil },
-                                localMatcher: { _ in [self.folder("Other")] })
+                                localMatcher: { _, _, _ in [self.folder("Other")] })
         await local.search("oth")
         XCTAssertEqual(local.localMatches.count, 1)
         local.clear()

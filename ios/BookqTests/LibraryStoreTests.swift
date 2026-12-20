@@ -699,6 +699,23 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(s.folderMatches("other").map(\.path), ["Other"])
     }
 
+    /// The chips are judged before a match counts toward the limit: the
+    /// only folder carrying the artist is the 150th name match, and the
+    /// first 100 then filtered (the earlier order) lost it.
+    func testFolderMatchesJudgeChipsBeforeTheLimit() async {
+        var nodes: [[String: Any]] = (0..<149).map { i in
+            ["name": String(format: "vol%03d", i), "type": "folder",
+             "children": [["name": "p.jpg", "type": "image"]]]
+        }
+        nodes.append(["name": "vol149", "type": "folder",
+                      "subtree_facets": ["artists": ["Hokusai"], "tags": [String]()],
+                      "children": [["name": "p.jpg", "type": "image"]]])
+        let s = await loadedOnlineStore(nodes)
+        XCTAssertEqual(s.folderMatches("vol").count, 100, "without chips: the first 100")
+        XCTAssertEqual(s.folderMatches("vol", artists: ["hokusai"]).map(\.path), ["vol149"])
+        XCTAssertTrue(s.folderMatches("vol", artists: ["hiroshige"]).isEmpty)
+    }
+
     // MARK: - Hierarchy helpers
 
     /// Parents come from the tree — a flattened root node ("A/B" as one

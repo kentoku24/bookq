@@ -40,7 +40,9 @@ final class SearchModel: ObservableObject {
 
     private let apiProvider: () -> BookqAPI?
     private let showAll: () -> Bool
-    private let localMatcher: (String) -> [FolderMatch]
+    /// Folder-name matches for a query, with the artist/tag chips applied
+    /// before the match limit (`LibraryStore.folderMatches`).
+    private let localMatcher: (String, Set<String>, Set<String>) -> [FolderMatch]
     private let isOnline: () -> Bool
     private var searchGen = 0
     private var facetGen = 0
@@ -51,7 +53,7 @@ final class SearchModel: ObservableObject {
 
     init(apiProvider: @escaping () -> BookqAPI?,
          showAll: @escaping () -> Bool = { false },
-         localMatcher: @escaping (String) -> [FolderMatch] = { _ in [] },
+         localMatcher: @escaping (String, Set<String>, Set<String>) -> [FolderMatch] = { _, _, _ in [] },
          isOnline: @escaping () -> Bool = { true }) {
         self.apiProvider = apiProvider
         self.showAll = showAll
@@ -89,9 +91,7 @@ final class SearchModel: ObservableObject {
         }
         // The chips narrow the folder-name matches too (web
         // `nodeMatchesFilters`), not only the works the server returns.
-        localMatches = localMatcher(query).filter {
-            BrowseModel.matchesFacets($0.node.subtreeFacets, artists: artists, tags: tags)
-        }
+        localMatches = localMatcher(query, artists, tags)
         active = true
         guard isOnline(), let api = apiProvider() else {
             dropStaleResults(for: query)
