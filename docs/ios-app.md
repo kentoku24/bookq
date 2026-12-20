@@ -316,8 +316,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   めくりの途中で bounds が動いても、続けて叩いたタップが同じ向きにめくる
   （main の「見えているページをタップ」）。
   次のスワイプのために ±2 を作っておき、隣（±1）より外の画面は背景色の帯で覆う
-  （`leftCurtain`・`rightCurtain`。幅は画面の半分 − `PagerStrip.peekWindowHalfWidth`、
-  ズーム中は外す）。帯が無いと 2 つ先のページの端が画面の両端に細く出て、±1 だけを作ると
+  （`leftCurtain`・`rightCurtain`。幅は画面の半分 − `PagerStrip.peekWindowHalfWidth`。
+  1 倍のときだけ出し、拡大中も、一覧へ向かう 1 倍未満のピンチ中も外す）。帯が無いと 2 つ先のページの端が画面の両端に細く出て、±1 だけを作ると
   めくり始めにそのページが端に急に現れていた。
 
 ### ズーム・一覧
