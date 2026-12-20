@@ -22,6 +22,9 @@ final class OfflineStoreTests: XCTestCase {
     override func tearDown() async throws {
         StubURLProtocol.reset()
         try? FileManager.default.removeItem(at: root)
+        // The store's trash is a sibling of `root` (`<root>.trash`).
+        try? FileManager.default.removeItem(at: root.deletingLastPathComponent()
+            .appendingPathComponent(root.lastPathComponent + ".trash", isDirectory: true))
     }
 
     private func putRecord(_ leaf: String, cached: Int, total: Int,
