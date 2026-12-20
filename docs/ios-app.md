@@ -504,6 +504,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （回転など）でも同じ仕組みで位置を保つ。
 - タイル: 2:3 カバー + 下端の進捗バー、題名、親名、44pt のダウンロードボタン。
   長押しメニューは 読む / 最初から読む / ダウンロード・削除・停止 / 非表示・表示。
+  削除は、ダウンロード画面と同じ確認（「題名」を削除しますか？ と消える容量。
+  `offlineDeleteConfirmation`）を挟む。グリッドのセルは UIKit がホストするので、確認は
+  階層・検索の画面が出す（`OfflineDeletePromptAction`）。
   タイル/リスト/カード切替（永続化）、マルチサムネ、単一子 flatten、self-tile は従来どおり。
 - シリーズヘッダ（`seriesHeader`）: 直下に作品がある階層の先頭。「N 冊」/「全 N 話」、
   読了数、主ボタン（`seriesPrimaryBtn`）は「続きから読む (<leaf> p.N)」または

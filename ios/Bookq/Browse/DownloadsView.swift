@@ -47,7 +47,7 @@ private struct DownloadsList: View {
     @EnvironmentObject private var visibility: VisibilityStore
     @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.displayScale) private var displayScale
-    @State private var pendingDelete: DownloadGroup?
+    @State private var pendingDelete: OfflineDeleteRequest?
 
     private static let thumbHeight: CGFloat = 84
 
@@ -87,33 +87,15 @@ private struct DownloadsList: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .confirmationDialog(
-                deleteTitle,
-                isPresented: Binding(
-                    get: { pendingDelete != nil },
-                    set: { if !$0 { pendingDelete = nil } }),
-                titleVisibility: .visible,
-                presenting: pendingDelete
-            ) { group in
-                Button("削除", role: .destructive) {
-                    // A download may have started between the swipe and
-                    // this answer; deleting under it would let it write
-                    // the records back with pages missing.
-                    if activeDownloads(group).isEmpty {
-                        offline.delete(path: group.key, leaves: group.leaves)
-                    }
-                    pendingDelete = nil
+            .offlineDeleteConfirmation($pendingDelete) { request in
+                // A download may have started between the swipe and this
+                // answer; deleting under it would let it write the records
+                // back with pages missing.
+                if activeDownloads(key: request.path).isEmpty {
+                    offline.delete(path: request.path, leaves: request.leaves)
                 }
-                Button("キャンセル", role: .cancel) { pendingDelete = nil }
-            } message: { group in
-                Text("\(ByteCountFormatter.string(fromByteCount: group.bytes, countStyle: .file)) が端末から削除されます。")
             }
         }
-    }
-
-    private var deleteTitle: String {
-        guard let pendingDelete else { return "" }
-        return "「\(WorkTitle.of(pendingDelete.key, in: library).title)」を削除しますか？"
     }
 
     /// Same count as the ⋯ menu and Settings (`DownloadGroup.summary`).
@@ -188,12 +170,14 @@ private struct DownloadsList: View {
     /// back (the tile's button offers stop-only in that state, too).
     @ViewBuilder
     private func rowAction(_ group: DownloadGroup, tinted: Bool) -> some View {
-        let active = activeDownloads(group)
+        let active = activeDownloads(key: group.key)
         if active.isEmpty {
             // Not role .destructive in the swipe: that animates the row
             // away before the confirmation is answered.
             Button(role: tinted ? nil : .destructive) {
-                pendingDelete = group
+                pendingDelete = OfflineDeleteRequest(
+                    path: group.key, leaves: group.leaves,
+                    title: WorkTitle.of(group.key, in: library).title, bytes: group.bytes)
             } label: {
                 Label("削除", systemImage: "trash")
             }
@@ -220,7 +204,7 @@ private struct DownloadsList: View {
 
     @ViewBuilder
     private func stateView(_ group: DownloadGroup) -> some View {
-        let active = activeDownloads(group)
+        let active = activeDownloads(key: group.key)
         if !active.isEmpty {
             DownloadRowProgress(paths: active)
         } else if group.isComplete {
@@ -238,11 +222,11 @@ private struct DownloadsList: View {
     /// Downloads feeding this group: the tapped path (often the group key
     /// itself), any of its leaves, or an ancestor folder whose download
     /// spans several works.
-    private func activeDownloads(_ group: DownloadGroup) -> [String] {
+    private func activeDownloads(key: String) -> [String] {
         offline.downloading.filter { path in
-            ServerPath.same(path, group.key)
-                || ServerPath.same(library.inFlightWorkKey(for: path), group.key)
-                || ServerPath.isDescendant(group.key, of: path)
+            ServerPath.same(path, key)
+                || ServerPath.same(library.inFlightWorkKey(for: path), key)
+                || ServerPath.isDescendant(key, of: path)
         }.sorted()
     }
 

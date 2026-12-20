@@ -270,6 +270,46 @@ final class LibraryUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// 削除 in a tile's long-press menu asks first, like the Downloads tab
+    /// (it removed the download at once): キャンセル keeps it, 削除 removes it.
+    func testLongPressDeleteAsksFirst() throws {
+        app.assertExists(tile("Other"), within: 60)
+        let button = app.buttons["offlineBtn:Other"]
+        app.assertExists(button, within: 15, "download button missing")
+        button.tap()
+        let finished = NSPredicate(format: "label == %@", "完了（タップで削除確認）")
+        XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(
+            predicate: finished, object: button)], timeout: 30), .completed,
+                       "the download did not finish (label: \(button.label))")
+
+        let question = app.staticTexts["「Other」を削除しますか？"]
+        tile("Other").press(forDuration: 1.2)
+        let menuDelete = app.buttons["削除"]
+        app.assertExists(menuDelete, within: 10, "long-press menu lacks 削除")
+        menuDelete.tap()
+        app.assertExists(question, within: 10, "削除 did not ask first")
+        // On iPhone the dialog is a popover by the tile with no cancel
+        // button: a tap outside it (the empty grid below) cancels.
+        let cancel = app.buttons["キャンセル"].firstMatch
+        if cancel.exists {
+            cancel.tap()
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+        }
+        app.assertGone(question, within: 10, "the confirmation did not close")
+        XCTAssertEqual(button.label, "完了（タップで削除確認）", "キャンセル deleted the download")
+
+        tile("Other").press(forDuration: 1.2)
+        app.assertExists(menuDelete, within: 10, "long-press menu lacks 削除")
+        menuDelete.tap()
+        app.assertExists(question, within: 10, "削除 did not ask first")
+        app.buttons["削除"].firstMatch.tap()
+        let removed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "ダウンロード"), object: button)
+        XCTAssertEqual(XCTWaiter().wait(for: [removed], timeout: 15), .completed,
+                       "confirmed 削除 did not remove the download (label: \(button.label))")
+    }
+
     /// Pull to refresh on a level: the control runs (tree + visibility
     /// re-fetch) and the grid stays usable afterwards.
     func testPullToRefreshKeepsGridUsable() throws {

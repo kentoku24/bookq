@@ -77,6 +77,9 @@ struct BrowseCellEnvironment {
     /// Receives a partial download's choice — presented by the level
     /// view, not from inside a hosted cell.
     var partialPrompt: OfflinePartialPromptAction? = nil
+    /// Receives a delete request from a cell's menu — confirmed by the
+    /// level view, for the same reason.
+    var deletePrompt: OfflineDeletePromptAction? = nil
 }
 
 private struct BrowseCellEnvironmentModifier: ViewModifier {
@@ -91,6 +94,7 @@ private struct BrowseCellEnvironmentModifier: ViewModifier {
             .environmentObject(env.online)
             .environment(\.readerZoomNamespace, env.zoomNamespace)
             .environment(\.offlinePartialPrompt, env.partialPrompt)
+            .environment(\.offlineDeletePrompt, env.deletePrompt)
             .tint(Theme.accent)
     }
 }

@@ -25,6 +25,10 @@ struct BrowseTileCell: View {
     /// connectivity flips (BrowseGrid).
     @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.displayScale) private var displayScale
+    /// Set inside the browse grid: the level view confirms a delete.
+    @Environment(\.offlineDeletePrompt) private var deletePrompt
+    /// The confirmation this cell shows itself when nothing hosts it.
+    @State private var pendingDelete: OfflineDeleteRequest?
 
     var body: some View {
         let layout = model.config.layoutMode
@@ -69,6 +73,22 @@ struct BrowseTileCell: View {
             if !leaves.isEmpty {
                 OfflineButton(path: path, leaves: leaves, store: offline)
             }
+        }
+        .offlineDeleteConfirmation($pendingDelete) { request in
+            guard !offline.downloading.contains(request.path) else { return }
+            offline.delete(path: request.path, leaves: request.leaves)
+        }
+    }
+
+    /// 削除 from the menu is confirmed first, like the Downloads tab — it
+    /// removed a whole series at once.
+    private func requestDelete(leaves: [String]) {
+        let request = OfflineDeleteRequest.make(path: path, leaves: leaves,
+                                                offline: offline, library: library)
+        if let deletePrompt {
+            deletePrompt.perform(request)
+        } else {
+            pendingDelete = request
         }
     }
 
@@ -127,11 +147,11 @@ struct BrowseTileCell: View {
             Button { offline.download(path: path, leaves: leaves) } label: {
                 Label("ダウンロード", systemImage: "arrow.down.circle")
             }
-            Button(role: .destructive) { offline.delete(path: path, leaves: leaves) } label: {
+            Button(role: .destructive) { requestDelete(leaves: leaves) } label: {
                 Label("削除", systemImage: "trash")
             }
         case .complete, .confirmDelete:
-            Button(role: .destructive) { offline.delete(path: path, leaves: leaves) } label: {
+            Button(role: .destructive) { requestDelete(leaves: leaves) } label: {
                 Label("削除", systemImage: "trash")
             }
         case .downloading, .listing:

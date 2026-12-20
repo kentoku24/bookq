@@ -17,6 +17,7 @@ struct SearchResultsView: View {
     @EnvironmentObject private var online: OnlineStatusStore
     @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?
+    @State private var deleteRequest: OfflineDeleteRequest?
 
     var body: some View {
         // `_visibleResults` — raw results filtered by the visibility
@@ -66,10 +67,17 @@ struct SearchResultsView: View {
                         visibility: visibility, online: online, api: model.api,
                         partialPrompt: OfflinePartialPromptAction(token: "search") {
                             partialPrompt = $0
+                        },
+                        deletePrompt: OfflineDeletePromptAction(token: "search") {
+                            deleteRequest = $0
                         }),
                     onFolderTap: { open($0.path, node: $0.node, chain: $0.chain) },
                     onSaveError: { saveError = $0 })
                     .offlinePartialDialog($partialPrompt, store: offline)
+                    .offlineDeleteConfirmation($deleteRequest) { request in
+                        guard !offline.downloading.contains(request.path) else { return }
+                        offline.delete(path: request.path, leaves: request.leaves)
+                    }
             }
         }
         .background(Theme.canvas)

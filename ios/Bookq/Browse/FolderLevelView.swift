@@ -21,6 +21,7 @@ struct FolderLevelView: View {
     @State private var query = ""
     @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?
+    @State private var deleteRequest: OfflineDeleteRequest?
 
     private static let sideInset = BrowseGridCoordinator.sideInset
 
@@ -89,6 +90,9 @@ struct FolderLevelView: View {
                 visibility: visibility, online: online, api: model.api,
                 partialPrompt: OfflinePartialPromptAction(token: "level|\(path)") {
                     partialPrompt = $0
+                },
+                deletePrompt: OfflineDeletePromptAction(token: "level|\(path)") {
+                    deleteRequest = $0
                 }),
             onFolderTap: { onFolderTap(path: $0.path, node: $0.node) },
             onSaveError: { saveError = $0 },
@@ -99,6 +103,10 @@ struct FolderLevelView: View {
             // live; its position comes back when search closes.
             scrollMemoryLevel: path.isEmpty && searchExternal ? "" : nil)
             .offlinePartialDialog($partialPrompt, store: offline)
+            .offlineDeleteConfirmation($deleteRequest) { request in
+                guard !offline.downloading.contains(request.path) else { return }
+                offline.delete(path: request.path, leaves: request.leaves)
+            }
     }
 
     /// Everything above the tiles: 続きを読む (root), the series header,
