@@ -154,10 +154,15 @@ final class OfflineStore {
         load()
         pruneOrphans()
         refreshFileIndex()
-        // What a delete left when the app ended before it was removed.
-        let trash = trashRoot
-        Task.detached(priority: .background) {
-            try? FileManager.default.removeItem(at: trash)
+        // What a delete left when the app ended before it was removed: the
+        // trash's entries, one by one — never the trash itself, which a
+        // delete made right after launch may be moving a directory into.
+        let leftovers = (try? fm.contentsOfDirectory(at: trashRoot,
+                                                     includingPropertiesForKeys: nil)) ?? []
+        if !leftovers.isEmpty {
+            Task.detached(priority: .background) {
+                for entry in leftovers { try? FileManager.default.removeItem(at: entry) }
+            }
         }
     }
 
@@ -726,6 +731,9 @@ final class OfflineStore {
             let dest = trashRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
             if (try? fm.moveItem(at: dir, to: dest)) != nil {
                 trashed.append(dest)
+            } else if (try? fm.createDirectory(at: trashRoot, withIntermediateDirectories: true))
+                        != nil, (try? fm.moveItem(at: dir, to: dest)) != nil {
+                trashed.append(dest)          // the trash had gone; made again
             } else {
                 try? fm.removeItem(at: dir)   // could not move it aside
             }

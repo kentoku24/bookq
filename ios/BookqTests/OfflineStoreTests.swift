@@ -448,6 +448,20 @@ final class OfflineStoreTests: XCTestCase {
     /// A delete takes the record and the directory away at once, and
     /// removes the directory's files off the main actor: a large work's
     /// file I/O froze the main thread for its whole length.
+    /// Leftovers of a delete the app did not finish are removed at launch,
+    /// entry by entry: the trash itself stays for the deletes to come.
+    func testLaunchRemovesTheTrashLeftoversButKeepsTheTrash() async throws {
+        let trash = root.deletingLastPathComponent()
+            .appendingPathComponent(root.lastPathComponent + ".trash", isDirectory: true)
+        let leftover = trash.appendingPathComponent("old", isDirectory: true)
+        try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
+        try Data([1]).write(to: leftover.appendingPathComponent("p1.jpg"))
+        _ = OfflineStore(apiProvider: { nil }, root: root)
+        await waitUntil { !FileManager.default.fileExists(atPath: leftover.path) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trash.path))
+    }
+
     func testDeleteMovesTheFilesAsideAtOnceAndRemovesThemOffMain() async throws {
         let s = OfflineStore(apiProvider: { nil }, root: root)
         let onMain = OSAllocatedUnfairLock(initialState: [Bool]())
