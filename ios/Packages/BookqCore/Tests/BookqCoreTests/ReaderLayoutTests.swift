@@ -143,6 +143,25 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertEqual(negative.contentWidth, 0)
     }
 
+    /// A clipped strip keeps ±2 around the position; a peek strip at rest
+    /// keeps only the neighbours meant to show (±1) — the ±2 slots drew a
+    /// sliver at each screen edge — and in motion the slots on both sides.
+    func testMaterializedSpreads() {
+        let strip = PagerStrip(count: 10, pitch: 273, direction: .rightToLeft)
+        XCTAssertEqual(strip.materializedSpreads(around: 5, peek: false), 3...7)
+        XCTAssertEqual(strip.materializedSpreads(around: 5, peek: true), 4...6)
+        XCTAssertEqual(strip.materializedSpreads(around: 5.0000001, peek: true), 4...6,
+                       "a settled offset a hair off the slot is at rest")
+        XCTAssertEqual(strip.materializedSpreads(around: 5.5, peek: true), 4...7)
+        XCTAssertEqual(strip.materializedSpreads(around: 0, peek: true), 0...1)
+        XCTAssertEqual(strip.materializedSpreads(around: 9, peek: false), 7...9)
+        XCTAssertEqual(strip.materializedSpreads(around: -1, peek: true), 0...0,
+                       "a bounce past the start keeps the first spread")
+        XCTAssertNil(PagerStrip(count: 0, pitch: 273, direction: .rightToLeft)
+            .materializedSpreads(around: 0, peek: true))
+        XCTAssertNil(strip.materializedSpreads(around: .nan, peek: true))
+    }
+
     // MARK: - tapIntent
 
     func testTapIntentForwardLeft() {

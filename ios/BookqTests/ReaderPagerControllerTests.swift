@@ -223,4 +223,20 @@ final class ReaderPagerControllerTests: XCTestCase {
             XCTAssertEqual(session.currentIdx, 4)
         }
     }
+
+    /// At rest the peek strip builds only the neighbours it shows. It
+    /// built ±2 like a clipped strip, and with `clipsToBounds` off the
+    /// pages two away drew a sliver at each screen edge (~12 pt here).
+    func testPeekStripAtRestBuildsOnlyTheShownNeighbours() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        func built() -> Set<Int> {
+            Set(controller.pagerScrollView.subviews.compactMap { ($0 as? SpreadView)?.spreadIndex })
+        }
+        XCTAssertEqual(built(), [2, 3, 4, 5, 6], "a clipped strip keeps ±2 ready")
+        resize(session, controller, through: Self.toLandscape, viewportFirst: false)
+        try assertSettled(session, controller, at: Self.landscape, "peek landscape")
+        XCTAssertEqual(built(), [3, 4, 5], "peek at rest: the shown neighbours only")
+    }
 }

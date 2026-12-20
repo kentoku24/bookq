@@ -391,8 +391,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
     }
 
-    /// Keep spreads within ±2 of the visible position materialized; the
-    /// rest go back to the pool.
+    /// Keep the spreads around the visible position materialized
+    /// (`PagerStrip.materializedSpreads`: ±2, or the shown neighbours of a
+    /// peek strip); the rest go back to the pool.
     private func updateVisibleSpreads() {
         guard let work = session.work, strip.count > 0, strip.pitch > 0 else {
             for view in spreadViews.values { recycle(view) }
@@ -401,10 +402,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
         let raw = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
         guard raw.isFinite else { return }
-        let position = min(max(raw, -3), CGFloat(strip.count + 2))
-        let lo = max(Int(position.rounded(.down)) - 2, 0)
-        let hi = min(Int(position.rounded(.up)) + 2, strip.count - 1)
-        let wanted: Set<Int> = lo <= hi ? Set(lo...hi) : []
+        let wanted: Set<Int> = strip.materializedSpreads(around: raw, peek: peekActive)
+            .map { Set($0) } ?? []
         for (s, view) in spreadViews where !wanted.contains(s) {
             recycle(view)
             spreadViews[s] = nil

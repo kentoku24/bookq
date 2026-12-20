@@ -75,6 +75,25 @@ public struct PagerStrip: Equatable, Sendable {
         }
     }
 
+    /// Spreads to keep built around continuous position `position`. A
+    /// clipped strip keeps ±2 ready for the next swipe; its extra views
+    /// lie off screen. A peek strip (landscape single page, #496) draws
+    /// its slots in the margins, so at rest it keeps exactly the
+    /// neighbours meant to show (±1) — ±2 left a sliver of the page two
+    /// away at each screen edge (~12 pt on an iPhone in landscape). In
+    /// motion it keeps one more slot on each side of the position, the
+    /// ones sliding into view. nil for an empty strip.
+    public func materializedSpreads(around position: CGFloat, peek: Bool) -> ClosedRange<Int>? {
+        guard count > 0, position.isFinite else { return nil }
+        var p = min(max(position, -3), CGFloat(count + 2))
+        // A settled offset can land a hair off the slot.
+        if abs(p - p.rounded()) < 0.001 { p = p.rounded() }
+        let radius = peek ? 1 : 2
+        let lo = max(Int(p.rounded(.down)) - radius, 0)
+        let hi = min(Int(p.rounded(.up)) + radius, count - 1)
+        return lo <= hi ? lo...hi : nil
+    }
+
     /// Spread nearest to `x`, clamped to `0...count-1` (0 for an empty
     /// strip). The engine reports a spread change as soon as this flips,
     /// i.e. when a drag crosses the midpoint between two slots.
