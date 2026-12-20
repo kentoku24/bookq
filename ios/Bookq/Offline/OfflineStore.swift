@@ -690,6 +690,12 @@ final class OfflineStore {
         }
     }
 
+    /// Every page of `leaf` was saved: its record names the whole chapter.
+    func isFullyDownloaded(leaf: String) -> Bool {
+        guard let rec = records[leaf] else { return false }
+        return rec.pageCount > 0 && rec.cachedCount >= rec.pageCount
+    }
+
     /// Cached image names for offline reading — listing ∩ existing files.
     func downloadedNames(leaf: String) -> [String]? {
         guard let rec = records[leaf] else { return nil }

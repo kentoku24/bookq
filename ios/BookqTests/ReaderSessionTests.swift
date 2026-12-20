@@ -248,6 +248,29 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// A partly downloaded chapter opened online waits for the listing
+    /// even past the 4 s cap: capped, a slow server opened a short chapter
+    /// of only the saved pages. A fully downloaded one, or any offline,
+    /// still opens from the saved pages after the cap.
+    func testPartialDownloadOnlineWaitsForTheListing() async throws {
+        let names = ["a.jpg", "b.jpg", "c.jpg"]
+        let slow = StubURLProtocol.json(["folder": "Loose", "images": names])
+        StubURLProtocol.handler = { req in
+            if req.url?.path == "/api/v1/images" { Thread.sleep(forTimeInterval: 4.5) }
+            return slow
+        }
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
+                                                withIntermediateDirectories: true)
+        try Data([1]).write(to: offline.fileURL(folder: "Loose", name: "a.jpg"))
+        offline.testPut(.init(folder: "Loose", pageCount: 3, cachedCount: 1, bytes: 1,
+                              thumb: "a.jpg", names: names, addedAt: 1, lastReadAt: 1))
+        XCTAssertFalse(offline.isFullyDownloaded(leaf: "Loose"))
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.work?.images.count, 3, "the whole chapter, not the saved page")
+        s.close()
+    }
+
     /// A server that sends no `sizes` key at all (this tree's server) is
     /// asked once: the answer has nothing to learn, so neither the
     /// neighbour nor the retry on entering it is asked — they used to be,

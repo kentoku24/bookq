@@ -255,7 +255,7 @@ ReaderView.swift / VerticalSlider.swift   削除
 }
 ```
 
-- **読み込み**: 従来の `ReaderView.load` と同じ手順。`ReaderWork.chapters(for:in:)` → 空章は `/api/v1/images` (失敗時はダウンロード済みの名前) → `assemble` → 保存位置から `resumeGlobalIndex`。**オフラインでダウンロード済みの作品は、ネットワークを待たずにダウンロード済みの名前で開く** (`api.images` を 4 秒で打ち切る)。
+- **読み込み**: 従来の `ReaderView.load` と同じ手順。`ReaderWork.chapters(for:in:)` → 空章は `/api/v1/images` (失敗時はダウンロード済みの名前) → `assemble` → 保存位置から `resumeGlobalIndex`。**オフラインでダウンロード済みの作品は、ネットワークを待たずにダウンロード済みの名前で開く** (`api.images` を 4 秒で打ち切る。章の全ページを保存してあるときか、端末がオフラインのときだけ。オンラインで一部だけ保存した章は listing を待つ)。
 - **保存**: 従来と同じ意味。複数章なら `chapter.fullPath` と章ローカルのページ、単章なら `path` と `currentIdx`。着地から 500ms 後に `progress.record`。`flush()` は scenePhase が非 active になったときと閉じるときに呼ぶ。
 - **ページ送り**: `turn(.next)` は次の spread へ進める。読み進める方向はタップ時点で `currentSpread` に反映し、エンジンには `scroll(to:animated:)` を命じる (連打は 1 回ごとに 1 spread)。最後の spread での `.next` は `endReached = true` と軽いハプティクス。最初の spread での `.previous` はハプティクスだけ。
 - **章**: `currentIdx` の章が変わったら `chapterBanner` に章名を 1.5 秒出し、selection ハプティクスを鳴らす。

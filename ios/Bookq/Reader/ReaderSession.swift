@@ -405,8 +405,15 @@ final class ReaderSession {
     /// the request is capped and the downloaded names stand in (no sizes).
     private func listing(forLeaf leaf: String, api: BookqAPI) async throws -> ImagesResponse {
         let downloaded = deps.offline.downloadedNames(leaf: leaf)
+        // The wait is capped only when the saved pages are the whole
+        // chapter, or the device is offline. A partial download opened
+        // online waits for the real listing, as main did: capped, a slow
+        // server opened a short chapter of only the saved pages, without a
+        // word, and saved that short total with the reading position.
+        let capWait = downloaded != nil
+            && (deps.offline.isFullyDownloaded(leaf: leaf) || !deps.offline.onlineProvider())
         do {
-            if downloaded != nil {
+            if capWait {
                 return try await Self.cappedListing(leaf, api: api, cap: Self.offlineListingCap)
             }
             return try await api.imageListing(folder: leaf)
