@@ -127,33 +127,71 @@ struct SeriesHeader: View {
 
     // MARK: - Primary action
 
-    /// Newest unfinished position anywhere under this series.
-    private var inProgress: (path: String, entry: ReadingProgressStore.Entry)? {
-        library.leafPaths(under: path)
-            .compactMap { leaf in progress.entries[leaf].map { (leaf, $0) } }
-            .filter { $0.1.total > 0 && !$0.1.isFinished }
-            .max { $0.1.ts < $1.1.ts }
+    /// What the one button does, by how far the series is read.
+    enum Primary: Equatable {
+        /// A volume in progress (the newest): resume it where it was left.
+        case resume(path: String, page: Int)
+        /// Nothing read yet: start the first volume.
+        case start(path: String)
+        /// Some volumes finished, none in progress: the first unread one —
+        /// not the first volume again.
+        case next(path: String)
+        /// Every volume finished: read again from the first.
+        case reread(path: String)
+
+        var path: String {
+            switch self {
+            case .resume(let p, _), .start(let p), .next(let p), .reread(let p): return p
+            }
+        }
+    }
+
+    /// `works` in display order; `leaves` every leaf under the series (a
+    /// volume in progress may be a chapter inside one).
+    static func primary(works: [String], leaves: [String],
+                        entry: (String) -> ReadingProgressStore.Entry?) -> Primary? {
+        if let resume = leaves
+            .compactMap({ leaf in entry(leaf).map { (leaf, $0) } })
+            .filter({ $0.1.total > 0 && !$0.1.isFinished })
+            .max(by: { $0.1.ts < $1.1.ts }) {
+            return .resume(path: resume.0, page: resume.1.page)
+        }
+        guard let first = works.first else { return nil }
+        let finished = works.map { w in entry(w).map { $0.total > 0 && $0.isFinished } ?? false }
+        if !finished.contains(true) { return .start(path: first) }
+        if let i = finished.firstIndex(of: false) { return .next(path: works[i]) }
+        return .reread(path: first)
+    }
+
+    private var primary: Primary? {
+        Self.primary(works: works.map(\.path), leaves: library.leafPaths(under: path),
+                     entry: { progress.entries[$0] })
+    }
+
+    private func leafName(_ p: String) -> String {
+        BrowseModel.splitDisplayName(library.node(at: p)?.name ?? WorkTitle.lastComponent(p)).leaf
     }
 
     private var primaryButton: some View {
-        let resume = inProgress
+        let action = primary
         let label: String
-        if let resume {
-            let leaf = BrowseModel.splitDisplayName(
-                library.node(at: resume.path)?.name
-                    ?? WorkTitle.lastComponent(resume.path)).leaf
-            label = "続きから読む (\(leaf) p.\(resume.entry.page + 1))"
-        } else {
-            label = "最初から読む"
+        switch action {
+        case .resume(let p, let page)?: label = "続きから読む (\(leafName(p)) p.\(page + 1))"
+        case .start(let p)?: label = "読み始める (\(leafName(p)))"
+        case .next(let p)?: label = "次を読む (\(leafName(p)))"
+        case .reread?, nil: label = "最初から読む"
         }
         return Button {
-            if let resume {
-                model.openWork(resume.path, sourceID: "series:\(path)")
-            } else if let first = works.first {
-                model.openWork(first.path, fromStart: true, sourceID: "series:\(path)")
+            switch action {
+            case .resume(let p, _)?:
+                model.openWork(p, sourceID: "series:\(path)")
+            case .start(let p)?, .next(let p)?, .reread(let p)?:
+                model.openWork(p, fromStart: true, sourceID: "series:\(path)")
+            case nil:
+                break
             }
         } label: {
-            Label(label, systemImage: resume == nil ? "book" : "book.fill")
+            Label(label, systemImage: { if case .resume? = action { return "book.fill" }; return "book" }())
                 .font(.headline)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
