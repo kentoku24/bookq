@@ -587,6 +587,32 @@ final class ImagePipelineTests: XCTestCase {
                        "a save scheduled before the logout writes nothing")
     }
 
+    /// A decode that began before a clear records nothing after it (the
+    /// cleared file came back with the page's path), and switching to
+    /// another scope forgets the ratios like a logout.
+    func testRatiosFromBeforeAClearAndAnotherScopeAreDropped() throws {
+        let file = root.appendingPathComponent("ratios-gen.json")
+        let url = try Self.pageURL("a/4.png")
+        let store = AspectRatioStore(fileURL: file)
+        store.loadNow()
+        let before = store.generation
+        store.removeAll()
+        store.record(pixelSize: CGSize(width: 10, height: 20), for: url, generation: before)
+        XCTAssertNil(store.ratio(for: url), "measured before the clear: dropped")
+        store.record(pixelSize: CGSize(width: 10, height: 20), for: url,
+                     generation: store.generation)
+        XCTAssertEqual(store.ratio(for: url), 0.5)
+
+        let pipeline = ImagePipeline(diskRoot: diskRoot, memoryLimitBytes: 64 * 1024 * 1024,
+                                     aspectRatioFile: nil)
+        pipeline.configure(Self.config(scope: "h|a@x", fetch: { _ in Data() }))
+        pipeline.recordPixelSize(CGSize(width: 10, height: 20), for: url)
+        pipeline.configure(Self.config(scope: "h|a@x", fetch: { _ in Data() }))
+        XCTAssertNotNil(pipeline.aspectRatio(for: url), "the same scope keeps them")
+        pipeline.configure(Self.config(scope: "other|b@y", fetch: { _ in Data() }))
+        XCTAssertNil(pipeline.aspectRatio(for: url), "another scope forgets them")
+    }
+
     /// HTTP failures map to `.unavailable(status:)` and are never cached:
     /// the next request fetches again.
     func testFailureMapsStatusAndIsNotCached() async throws {

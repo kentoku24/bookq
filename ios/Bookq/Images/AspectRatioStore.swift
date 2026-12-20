@@ -32,6 +32,9 @@ final class AspectRatioStore: Sendable {
         var loaded = false
         var dirty = false
         var saveScheduled = false
+        /// Bumped by `removeAll`: a decode that started before it records
+        /// nothing (its page belongs to what was cleared).
+        var generation: UInt64 = 0
     }
 
     private struct Persisted: Codable, Sendable {
@@ -76,15 +79,21 @@ final class AspectRatioStore: Sendable {
         return state.withLock { $0.ratios[key] }
     }
 
-    func record(pixelSize: CGSize, for url: URL) {
+    /// The current generation, for `record(…, generation:)`.
+    var generation: UInt64 { state.withLock { $0.generation } }
+
+    /// `generation`: the store's generation when the work that measured
+    /// the page began; a `removeAll` since then drops the record.
+    func record(pixelSize: CGSize, for url: URL, generation: UInt64? = nil) {
         guard pixelSize.width > 0, pixelSize.height > 0 else { return }
-        record(Double(pixelSize.width / pixelSize.height), for: url)
+        record(Double(pixelSize.width / pixelSize.height), for: url, generation: generation)
     }
 
-    func record(_ ratio: Double, for url: URL) {
+    func record(_ ratio: Double, for url: URL, generation: UInt64? = nil) {
         guard ratio.isFinite, ratio > 0 else { return }
         let key = Self.key(for: url)
         let shouldSchedule = state.withLock { s -> Bool in
+            if let generation, generation != s.generation { return false }
             if let old = s.ratios[key], abs(old - ratio) < 1e-6 { return false }
             if s.ratios[key] == nil { s.order.append(key) }
             s.ratios[key] = ratio
@@ -151,6 +160,7 @@ final class AspectRatioStore: Sendable {
             s.head = 0
             s.loaded = true
             s.dirty = false
+            s.generation &+= 1
         }
         if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
     }

@@ -414,12 +414,20 @@ actor ImagePipeline {
     /// previous epoch are cancelled asynchronously; their waiters get
     /// `.cancelled` and their results are never written to any cache.
     nonisolated func configure(_ configuration: Configuration) {
-        sync.withLock { s in
+        let previousScope = sync.withLock { s -> String? in
+            let previous = s.configuration?.scope
             s.epoch &+= 1
             s.configuration = configuration
             s.undecodableFromServer = [:]
+            return previous
         }
         memory.removeAll()
+        // Another server or account in this process: the page ratios (not
+        // kept per scope; a path's shape on one server says nothing of the
+        // same path on another) go, as with a logout.
+        if let previousScope, previousScope != configuration.scope {
+            aspectRatios.removeAll()
+        }
         Task {
             await self.abortStaleJobs()
             await self.purgeDiskTrashOnce()
@@ -692,8 +700,12 @@ actor ImagePipeline {
         let (priority, seq) = order(ofDecodeJob: jobID, request)
         try await acquireSlot(.decode, ticket: jobID, priority: priority, seq: seq)
         defer { releaseSlot(.decode) }
+        // Measured before a logout or a cache clear that lands mid-decode,
+        // the ratio is not recorded (it would write the cleared file back).
+        let generation = aspectRatios.generation
         return try await Self.decodeDetached(
-            loaded.data, request: request, priority: priority, ratios: aspectRatios)
+            loaded.data, request: request, priority: priority, ratios: aspectRatios,
+            generation: generation)
     }
 
     /// Bytes that do not decode: the source to read next, or nil to give
@@ -741,10 +753,11 @@ actor ImagePipeline {
 
     private static func decodeDetached(_ data: Data, request: ImageRequest,
                                        priority: ImagePriority,
-                                       ratios: AspectRatioStore) async throws -> DecodedImage {
+                                       ratios: AspectRatioStore,
+                                       generation: UInt64) async throws -> DecodedImage {
         try await Task.detached(priority: priority.taskPriority) {
             try ImageDecoder.decode(data, target: request.target) { size in
-                ratios.record(pixelSize: size, for: request.url)
+                ratios.record(pixelSize: size, for: request.url, generation: generation)
             }
         }.value
     }
