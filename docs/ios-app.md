@@ -932,7 +932,9 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   chrome/gesture なし）。見開きの 2 ページの間と横向き単ページの左右の
   隣ページとの間は、外部ディスプレイの 1 デバイスピクセル
   （`ExternalReaderView.gap(scale:)`、SwiftUI の `displayScale` から。端末の
-  リーダーの `ReaderSession.pageGap(scale:)` と同じ規則）。
+  リーダーの `ReaderSession.pageGap(scale:)` と同じ規則）。横向き単ページの
+  隣ページは、読書設定「単ページで前後のページを見せる」（`Presentation.landscapePeek`）が
+  オンの間だけ出す（`ExternalReaderView.showsNeighbors`）。
   画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。

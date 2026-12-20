@@ -17,6 +17,23 @@ final class ExternalDisplayTests: XCTestCase {
                      spreadOffset: 0, landscapeSpread: true, urlFor: { _ in nil })
     }
 
+    // MARK: - Neighbour pages
+
+    /// A single landscape page shows its neighbours only while the
+    /// reader's 「単ページで前後のページを見せる」 is on — the projection drew
+    /// them regardless of the setting.
+    func testNeighboursFollowTheReaderSetting() {
+        let landscape = CGSize(width: 1920, height: 1080)
+        XCTAssertTrue(ExternalReaderView.showsNeighbors(
+            pageMode: .single, landscapePeek: true, in: landscape))
+        XCTAssertFalse(ExternalReaderView.showsNeighbors(
+            pageMode: .single, landscapePeek: false, in: landscape))
+        XCTAssertFalse(ExternalReaderView.showsNeighbors(
+            pageMode: .spread, landscapePeek: true, in: landscape))
+        XCTAssertFalse(ExternalReaderView.showsNeighbors(
+            pageMode: .single, landscapePeek: true, in: CGSize(width: 1080, height: 1920)))
+    }
+
     // MARK: - Page seams
 
     /// The projection's seams (between the pages of a spread, around the

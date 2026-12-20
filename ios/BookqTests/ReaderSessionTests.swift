@@ -566,6 +566,18 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(external.presentation?.currentIdx, 3, "a burst reaches the display too")
     }
 
+    /// The neighbour setting reaches the external display, and changing it
+    /// re-publishes — the projection kept showing neighbours with it off.
+    func testNeighbourSettingReachesTheExternalDisplay() async {
+        let external = ExternalDisplayStore()
+        let s = await loaded("Long", external: external, engine: RecordingEngine())
+        XCTAssertEqual(external.presentation?.landscapePeek, prefs.landscapePeek)
+        s.setLandscapePeek(false)
+        XCTAssertEqual(external.presentation?.landscapePeek, false)
+        s.setLandscapePeek(true)
+        XCTAssertEqual(external.presentation?.landscapePeek, true)
+    }
+
     // MARK: - Layout mode
 
     func testModeChangeKeepsPage() async {

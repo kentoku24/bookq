@@ -93,12 +93,20 @@ struct ExternalReaderView: View {
     /// as the device reader (`ReaderSession.pageGap(scale:)`).
     static func gap(scale: CGFloat) -> CGFloat { ReaderSession.pageGap(scale: scale) }
 
+    /// The previous and next pages beside a single landscape page — only
+    /// while the reader's neighbour setting is on (it was drawn regardless,
+    /// so turning it off on the device left it on the screen).
+    static func showsNeighbors(pageMode: ReaderPageMode, landscapePeek: Bool, in size: CGSize) -> Bool {
+        landscapePeek && pageMode == .single && size.width >= size.height
+    }
+
     var body: some View {
         GeometryReader { geo in
             let ext = externalWork(in: geo.size)
             let s = ext.spreadOf(p.currentIdx)
             ZStack {
-                if ext.pageMode == .single, geo.size.width >= geo.size.height {
+                if Self.showsNeighbors(pageMode: ext.pageMode,
+                                       landscapePeek: p.landscapePeek, in: geo.size) {
                     neighborCells(ext: ext, around: s, in: geo.size)
                 }
                 spreadCell(ext: ext, pages: ext.spreads[safe: s] ?? [],

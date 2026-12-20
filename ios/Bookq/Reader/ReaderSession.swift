@@ -529,6 +529,7 @@ final class ReaderSession {
         prefs.landscapePeek = on
         guard loadState == .ready else { return }
         engine?.reloadLayout(scrollTo: currentSpread)
+        publishExternal()
     }
 
     func setBackground(_ background: ReaderBackground) {
@@ -846,7 +847,8 @@ final class ReaderSession {
             urlFor: { page in
                 api?.pageURL(folder: page.folder, name: page.name, original: original)
             },
-            direction: prefs.direction))
+            direction: prefs.direction,
+            landscapePeek: prefs.landscapePeek))
     }
 
     // MARK: - Progress

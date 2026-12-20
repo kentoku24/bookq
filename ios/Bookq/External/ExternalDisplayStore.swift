@@ -28,6 +28,10 @@ final class ExternalDisplayStore: ObservableObject {
         /// page — follows the reader's direction setting so the projection
         /// never shows a left-to-right book in manga order.
         var direction: ReadingDirection = .rightToLeft
+        /// The reader's 「単ページで前後のページを見せる」: a single-page
+        /// landscape projection shows its neighbours only while it is on,
+        /// like the device.
+        var landscapePeek: Bool = true
     }
 
     /// A display is attached and the accessory can present — drives
