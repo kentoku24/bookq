@@ -41,17 +41,36 @@ struct SearchResultsView: View {
                 Group {
                     if search.searching {
                         ProgressView("検索中…")
+                    } else if search.serverStatus == .failed {
+                        // Not "nothing matches": the works index never answered.
+                        VStack(spacing: 12) {
+                            Text("作品の検索に失敗しました")
+                                .font(.callout)
+                                .foregroundStyle(Theme.secondaryText)
+                            Button("再試行") { Task { await search.search() } }
+                                .frame(minHeight: 44)
+                                .accessibilityIdentifier("searchRetry")
+                        }
                     } else {
-                        Text("一致する結果がありません")
-                            .font(.callout)
-                            .foregroundStyle(Theme.secondaryText)
+                        VStack(spacing: 8) {
+                            Text("一致する結果がありません")
+                                .font(.callout)
+                                .foregroundStyle(Theme.secondaryText)
+                            if search.serverStatus == .skipped {
+                                Text(SearchNotice.offlineText)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.secondaryText)
+                            }
+                        }
                     }
                 }
+                .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .padding(.top, 56)
+                .padding(.horizontal, 24)
             } else {
-                BrowseGrid<EmptyView>(
-                    header: nil,
+                BrowseGrid(
+                    header: SearchNotice.when(search.serverStatus, search: search),
                     sections: [
                         BrowseGridSection(id: "server", title: "作品",
                                           trailing: "\(server.count) 件", items: server),
@@ -129,5 +148,43 @@ struct SearchResultsView: View {
     /// render a name-only placeholder tile.
     private func placeholder(_ r: ComicMetadata) -> TreeNode {
         TreeNode(name: r.folder_name, type: "folder")
+    }
+}
+
+/// One line above the search results when the works half of the search
+/// did not run: the folder-name matches below are then all there is.
+private struct SearchNotice: View {
+    static let offlineText = "オフライン: ダウンロード済みのフォルダ名だけを検索しています"
+
+    let status: SearchModel.ServerStatus
+    let search: SearchModel
+
+    /// The notice, or none when the works search answered (or is out).
+    static func when(_ status: SearchModel.ServerStatus, search: SearchModel) -> SearchNotice? {
+        status == .failed || status == .skipped ? SearchNotice(status: status, search: search) : nil
+    }
+
+    var body: some View {
+        switch status {
+        case .failed:
+            HStack(spacing: 12) {
+                Text("作品の検索に失敗しました")
+                Spacer(minLength: 0)
+                Button("再試行") { Task { await search.search() } }
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("searchRetry")
+            }
+            .font(.caption)
+            .foregroundStyle(Theme.secondaryText)
+            .padding(.horizontal, BrowseGridCoordinator.sideInset)
+        case .skipped:
+            Text(Self.offlineText)
+                .font(.caption)
+                .foregroundStyle(Theme.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, BrowseGridCoordinator.sideInset)
+        case .idle, .ok:
+            EmptyView()
+        }
     }
 }

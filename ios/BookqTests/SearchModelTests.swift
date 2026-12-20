@@ -172,6 +172,23 @@ final class SearchModelTests: XCTestCase {
         XCTAssertTrue(model.active, "search mode stays engaged")
     }
 
+    /// The results screen tells a failed or skipped works search from one
+    /// that found nothing: all three left the results empty, and the
+    /// screen said 「一致する結果がありません」 for each.
+    func testServerStatusTellsFailureAndOfflineFromNoMatch() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json(self.searchBody([])) }
+        await model.search("a")
+        XCTAssertEqual(model.serverStatus, .ok, "searched, nothing found")
+        StubURLProtocol.handler = { _ in StubURLProtocol.Response(status: 500, body: Data()) }
+        await model.search("b")
+        XCTAssertEqual(model.serverStatus, .failed)
+        let offline = SearchModel(apiProvider: { self.api }, isOnline: { false })
+        await offline.search("c")
+        XCTAssertEqual(offline.serverStatus, .skipped, "offline: folder names only")
+        await offline.search("")
+        XCTAssertEqual(offline.serverStatus, .idle)
+    }
+
     /// clear() also empties the local matches.
     func testClearDropsLocalMatches() async {
         let local = SearchModel(apiProvider: { nil },

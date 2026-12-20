@@ -22,6 +22,21 @@ final class SearchModel: ObservableObject {
     @Published var artists: Set<String> = []
     @Published var tags: Set<String> = []
     @Published private(set) var facets: Facets?
+    /// What became of the server half of the current search. The results
+    /// screen tells "searched, nothing found" apart from a server search
+    /// that failed or was skipped offline — both used to read 「一致する
+    /// 結果がありません」, as if the library had no such work.
+    @Published private(set) var serverStatus: ServerStatus = .idle
+
+    enum ServerStatus: Equatable {
+        /// No query, or the server call is still out.
+        case idle
+        case ok
+        /// The server answered with an error, or gave up building its index.
+        case failed
+        /// Offline (or no API client): only the local folder names were searched.
+        case skipped
+    }
 
     private let apiProvider: () -> BookqAPI?
     private let showAll: () -> Bool
@@ -69,32 +84,42 @@ final class SearchModel: ObservableObject {
         guard !query.isEmpty else {
             active = false; results = []; localMatches = []; searching = false
             resultsQuery = nil
+            serverStatus = .idle
             return
         }
         localMatches = localMatcher(query)
         active = true
         guard isOnline(), let api = apiProvider() else {
             dropStaleResults(for: query)
+            serverStatus = .skipped
             return
         }
+        serverStatus = .idle
         searching = true
         defer { if gen == searchGen { searching = false } }
         do {
             guard let res = try await api.search(
                 q: query, artist: artists.sorted(), tag: tags.sorted(),
                 includeHidden: showAll()) else {
-                if gen == searchGen { dropStaleResults(for: query) }
+                if gen == searchGen {
+                    dropStaleResults(for: query)
+                    serverStatus = .failed
+                }
                 return
             }
             // Post-decode staleness check (web re-checks after res.json())
             guard gen == searchGen else { return }
             results = res.results
             resultsQuery = query
+            serverStatus = .ok
         } catch {
             // Web keeps prior results on error — but only while they
             // still answer this query; otherwise they would sit beside
             // the new local matches as if they belonged to it.
-            if gen == searchGen { dropStaleResults(for: query) }
+            if gen == searchGen {
+                dropStaleResults(for: query)
+                serverStatus = .failed
+            }
         }
     }
 
@@ -138,6 +163,7 @@ final class SearchModel: ObservableObject {
         active = false
         results = []
         localMatches = []
+        serverStatus = .idle
         resultsQuery = nil
         searching = false
     }
