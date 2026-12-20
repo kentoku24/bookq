@@ -481,11 +481,18 @@ actor ImagePipeline {
         aspectRatios.ratio(for: url).map { CGFloat($0) }
     }
 
+    /// The ratio store's generation: read it before asking the server for
+    /// sizes and pass it to `recordPixelSize`.
+    nonisolated var aspectRatioGeneration: UInt64 { aspectRatios.generation }
+
     /// Records a page's pixel size learned without decoding it (the
     /// server's `/api/v1/images` `sizes`), so layout knows the page's shape
-    /// before its bytes arrive.
-    nonisolated func recordPixelSize(_ size: CGSize, for url: URL) {
-        aspectRatios.record(pixelSize: size, for: url)
+    /// before its bytes arrive. `generation` is `aspectRatioGeneration` as
+    /// read before the request went out: an answer that lands after a cache
+    /// clear, a logout or a switch of scope records nothing (read at record
+    /// time it would always be current, so the caller reads it).
+    nonisolated func recordPixelSize(_ size: CGSize, for url: URL, generation: UInt64) {
+        aspectRatios.record(pixelSize: size, for: url, generation: generation)
     }
 
     nonisolated func clearMemory() {

@@ -226,6 +226,34 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// Sizes from a listing asked before a cache clear (or a logout, or a
+    /// switch of server) are not recorded when the answer lands after it:
+    /// the cleared ratios came back, for another server's pages too.
+    func testSizesAskedBeforeAClearAreNotRecordedAfterIt() async {
+        let names = (0..<4).map { String(format: "p%02d.jpg", $0) }
+        let listing = StubURLProtocol.json([
+            "folder": "Other", "images": names,
+            "sizes": Array(repeating: ["w": 1500, "h": 1000], count: names.count),
+        ])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let gate = AsyncGate()
+        defer { gate.resume() }
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            await gate.wait()
+            return listing
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Other", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { self.listingFolders(host: host) == ["Other"] }
+        await pipeline.clearDiskCache()
+        gate.resume()
+        await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 1 }
+        XCTAssertNotEqual(s.aspectRatio(ofPage: 3), 1.5, accuracy: 1e-6,
+                          "the answer to a listing asked before the clear")
+        s.close()
+    }
+
     /// A cross-chapter work asks for the current chapter and its neighbours,
     /// and retries a partial answer once when the reader enters that chapter.
     func testCrossChapterAsksNeighboursAndRetriesOnEntry() async {

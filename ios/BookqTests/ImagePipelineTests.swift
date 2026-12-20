@@ -572,13 +572,15 @@ final class ImagePipelineTests: XCTestCase {
         let url = try Self.pageURL("a/3.png")
         let pipeline = ImagePipeline(diskRoot: diskRoot, memoryLimitBytes: 64 * 1024 * 1024,
                                      aspectRatioFile: file)
-        pipeline.recordPixelSize(CGSize(width: 20, height: 40), for: url)
+        pipeline.recordPixelSize(CGSize(width: 20, height: 40), for: url,
+                                 generation: pipeline.aspectRatioGeneration)
         XCTAssertNotNil(pipeline.aspectRatio(for: url))
         await pipeline.clearDiskCache()
         XCTAssertNil(pipeline.aspectRatio(for: url), "a cache clear forgets the ratios")
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
 
-        pipeline.recordPixelSize(CGSize(width: 20, height: 40), for: url)
+        pipeline.recordPixelSize(CGSize(width: 20, height: 40), for: url,
+                                 generation: pipeline.aspectRatioGeneration)
         XCTAssertNotNil(pipeline.aspectRatio(for: url))
         pipeline.reset()
         XCTAssertNil(pipeline.aspectRatio(for: url), "a logout forgets them too")
@@ -606,11 +608,18 @@ final class ImagePipelineTests: XCTestCase {
         let pipeline = ImagePipeline(diskRoot: diskRoot, memoryLimitBytes: 64 * 1024 * 1024,
                                      aspectRatioFile: nil)
         pipeline.configure(Self.config(scope: "h|a@x", fetch: { _ in Data() }))
-        pipeline.recordPixelSize(CGSize(width: 10, height: 20), for: url)
+        pipeline.recordPixelSize(CGSize(width: 10, height: 20), for: url,
+                                 generation: pipeline.aspectRatioGeneration)
         pipeline.configure(Self.config(scope: "h|a@x", fetch: { _ in Data() }))
         XCTAssertNotNil(pipeline.aspectRatio(for: url), "the same scope keeps them")
         pipeline.configure(Self.config(scope: "other|b@y", fetch: { _ in Data() }))
         XCTAssertNil(pipeline.aspectRatio(for: url), "another scope forgets them")
+
+        // Sizes from a listing asked before a clear land after it: dropped.
+        let asked = pipeline.aspectRatioGeneration
+        pipeline.configure(Self.config(scope: "third|c@z", fetch: { _ in Data() }))
+        pipeline.recordPixelSize(CGSize(width: 10, height: 20), for: url, generation: asked)
+        XCTAssertNil(pipeline.aspectRatio(for: url), "a listing asked before the switch")
     }
 
     /// HTTP failures map to `.unavailable(status:)` and are never cached:

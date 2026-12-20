@@ -354,6 +354,7 @@ final class ReaderSession {
             return
         }
         var (chapters, _) = ReaderWork.chapters(for: path, in: deps.tree)
+        let ratioGeneration = deps.pipeline.aspectRatioGeneration
         do {
             for i in chapters.indices where chapters[i].images.isEmpty {
                 let leaf = chapters[i].fullPath
@@ -361,7 +362,7 @@ final class ReaderSession {
                 chapters[i].images = listing.images.map { PageRef(name: $0, folder: leaf) }
                 // Sizes that came with the listing shape the very first
                 // layout — no page lands at a guessed ratio.
-                adoptPageSizes(listing, leaf: leaf)
+                adoptPageSizes(listing, leaf: leaf, ratioGeneration: ratioGeneration)
                 // Only a server answer is the leaf's first ask: after the
                 // downloaded-names stand-in, the next ask is still a first
                 // one, not the retry that can end the asking.
@@ -520,6 +521,7 @@ final class ReaderSession {
         })
         for leaf in leaves { sizeAttempts[leaf, default: 0] += 1 }
         let generation = loadGeneration
+        let ratioGeneration = deps.pipeline.aspectRatioGeneration
         sizeTasks.append(Task { [weak self] in
             for (i, leaf) in leaves.enumerated() {
                 guard self?.isLive(generation) == true else { return }
@@ -539,7 +541,8 @@ final class ReaderSession {
                     return
                 }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
-                guard self.adoptPageSizes(listing, leaf: leaf) else { continue }
+                guard self.adoptPageSizes(listing, leaf: leaf, ratioGeneration: ratioGeneration)
+                else { continue }
                 self.engine?.pageGeometryChanged()
                 self.publishExternal()
             }
@@ -564,7 +567,8 @@ final class ReaderSession {
     /// Records every known page size of `listing` in the aspect-ratio
     /// store. Returns whether any page's shape was new or different.
     @discardableResult
-    private func adoptPageSizes(_ listing: ImagesResponse, leaf: String) -> Bool {
+    private func adoptPageSizes(_ listing: ImagesResponse, leaf: String,
+                                ratioGeneration: UInt64) -> Bool {
         guard let sizes = listing.sizes, sizes.count == listing.images.count,
               let api = deps.api else { return false }
         var learned = false
@@ -574,7 +578,8 @@ final class ReaderSession {
             let ratio = CGFloat(size.w) / CGFloat(size.h)
             if let known = deps.pipeline.aspectRatio(for: url),
                abs(known - ratio) <= ratio * Self.ratioTolerance { continue }
-            deps.pipeline.recordPixelSize(CGSize(width: size.w, height: size.h), for: url)
+            deps.pipeline.recordPixelSize(CGSize(width: size.w, height: size.h), for: url,
+                                          generation: ratioGeneration)
             learned = true
         }
         return learned
