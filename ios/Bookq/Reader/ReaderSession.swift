@@ -512,12 +512,12 @@ final class ReaderSession {
            firstAnswersWithoutSizes.count >= Self.firstAnswersWithoutSizesLimit {
             // No new leaf: one answered leaf, the current one first, is
             // asked again, and that retry decides (`sizesUnavailable`).
-            guard !sizeProbeSent else { return }
-            guard let probe = ([currentLeaf].compactMap { $0 } + Array(answeredLeaves))
-                .first(where: retriable) else {
-                sizesUnavailable = true
-                return
-            }
+            // With none left to ask (each had its two asks, failed ones
+            // too) nothing is sent — and nothing is decided: only an
+            // answer without the key stops the asking.
+            guard !sizeProbeSent,
+                  let probe = ([currentLeaf].compactMap { $0 } + Array(answeredLeaves))
+                      .first(where: retriable) else { return }
             sizeProbeSent = true
             leaves = [probe]
             isProbe = true

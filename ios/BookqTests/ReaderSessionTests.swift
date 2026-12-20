@@ -467,6 +467,30 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// Re-asks that all fail use up the answered leaves one by one; with
+    /// none left, nothing more is sent, and nothing is decided either —
+    /// failures are no evidence of an old server.
+    func testReAsksThatAllFailNeitherStopNorGoOn() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let failed = StubURLProtocol.json([:], status: 500)
+        let asks = LockedCounter()
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            return asks.next() > 8 ? failed : noSizes   // the connection drops
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await jumpThroughManyAsking(s, host: host)
+        for i in 0..<10 {
+            s.goTo(page: manyPage(s, i.isMultiple(of: 2) ? "c3" : "c9"), animated: false)
+            await waitUntil(timeout: 3) { !s.sizeProbeSent }
+        }
+        XCTAssertEqual(listingFolders(host: host).count, 16, "8 first asks, each leaf re-asked once")
+        XCTAssertFalse(s.sizesUnavailable)
+        s.close()
+    }
+
     /// A task stopped before it asked all its leaves gives their counts
     /// back: once a keyed answer lifts the stop, a leaf it never asked is
     /// asked again as a neighbour.
