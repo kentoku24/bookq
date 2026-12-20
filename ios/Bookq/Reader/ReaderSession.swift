@@ -62,6 +62,9 @@ final class ReaderSession {
     /// A downloaded work never waits longer than this for a fresh listing
     /// before opening from the downloaded page names.
     nonisolated static let offlineListingCap: Duration = .seconds(4)
+    /// Ceiling on the listing wait for a partly downloaded chapter opened
+    /// online (see `listing(forLeaf:)`).
+    nonisolated static let partialListingCap: Duration = .seconds(15)
     /// Two aspect ratios this close (relative) are the same page shape:
     /// header sizes and a downsampled decode differ only by rounding.
     nonisolated static let ratioTolerance: CGFloat = 0.002
@@ -407,17 +410,20 @@ final class ReaderSession {
     private func listing(forLeaf leaf: String,
                          api: BookqAPI) async throws -> (ImagesResponse, fromServer: Bool) {
         let downloaded = deps.offline.downloadedNames(leaf: leaf)
-        // The wait is capped only when the saved pages are the whole
+        // The short cap holds only when the saved pages are the whole
         // chapter, or the device is offline. A partial download opened
-        // online waits for the real listing, as main did: capped, a slow
-        // server opened a short chapter of only the saved pages, without a
-        // word, and saved that short total with the reading position.
-        let capWait = downloaded != nil
-            && (deps.offline.isFullyDownloaded(leaf: leaf) || !deps.offline.onlineProvider())
+        // online waits for the real listing: capped at 4 s, a slow server
+        // opened a short chapter of only the saved pages, without a word,
+        // and saved that short total with the reading position. It still
+        // has a ceiling (`partialListingCap`): a network that died before
+        // the status noticed would otherwise hold the open for the
+        // request's own 60 s timeout before the saved pages stood in.
+        let cap: Duration? = downloaded == nil ? nil
+            : (deps.offline.isFullyDownloaded(leaf: leaf) || !deps.offline.onlineProvider())
+                ? Self.offlineListingCap : Self.partialListingCap
         do {
-            if capWait {
-                return (try await Self.cappedListing(leaf, api: api, cap: Self.offlineListingCap),
-                        true)
+            if let cap {
+                return (try await Self.cappedListing(leaf, api: api, cap: cap), true)
             }
             return (try await api.imageListing(folder: leaf), true)
         } catch {
