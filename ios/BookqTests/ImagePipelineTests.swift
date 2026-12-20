@@ -487,18 +487,58 @@ final class ImagePipelineTests: XCTestCase {
         try store()
         // Just over the limit, trimmed back to the limit: one entry goes.
         let total = ImageDiskCache.totalSize(root: diskRoot)
-        ImageDiskCache.trim(root: diskRoot, limit: total - 1, targetFraction: 1)
+        ImageDiskCache.trim(root: diskRoot, limit: total - 1, targetFraction: 1, gate: gate)
         XCTAssertEqual(kept(), [false, true, true], "the oldest entry did not go first")
 
         try store()
         _ = disk.read(urls[0])
-        ImageDiskCache.trim(root: diskRoot, limit: total - 1, targetFraction: 1)
+        ImageDiskCache.trim(root: diskRoot, limit: total - 1, targetFraction: 1, gate: gate)
         XCTAssertEqual(kept(), [true, false, true], "a read did not count as a use")
 
         // Under the limit nothing is touched.
         try store()
-        ImageDiskCache.trim(root: diskRoot, limit: total, targetFraction: 0.1)
+        ImageDiskCache.trim(root: diskRoot, limit: total, targetFraction: 0.1, gate: gate)
         XCTAssertEqual(kept(), [true, true, true])
+    }
+
+    /// A trim that listed the cache before a clear does not delete what was
+    /// written after it at the same path (same URL, fetched again).
+    func testTrimDoesNotDeleteWhatWasWrittenAfterAClear() throws {
+        let gate = ImageDiskGeneration()
+        let disk = self.disk
+        let root = diskRoot
+        let url = try Self.pageURL("trim/a.png")
+        let bytes = Data(repeating: 7, count: 10_000)
+        XCTAssertTrue(disk.write(bytes, etag: nil, validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
+        let total = ImageDiskCache.totalSize(root: root)
+        ImageDiskCache.trim(root: root, limit: total - 1, targetFraction: 0, gate: gate,
+                            willRemove: { _ in
+            ImageDiskCache.clear(root: root, gate: gate)
+            XCTAssertTrue(disk.write(bytes, etag: nil, validatedAt: Date(), for: url,
+                                     generation: gate.current, gate: gate))
+        })
+        XCTAssertNotNil(disk.read(url), "the old trim deleted a file written after the clear")
+    }
+
+    /// A trim does not delete bytes a revalidation put at the path after
+    /// the listing: they are another file than the one listed.
+    func testTrimKeepsBytesReplacedAfterItListedThem() throws {
+        let gate = ImageDiskGeneration()
+        let disk = self.disk
+        let root = diskRoot
+        let url = try Self.pageURL("trim/b.png")
+        XCTAssertTrue(disk.write(Data(repeating: 7, count: 10_000), etag: nil,
+                                 validatedAt: Date(), for: url,
+                                 generation: gate.current, gate: gate))
+        let total = ImageDiskCache.totalSize(root: root)
+        let fresh = Data(repeating: 9, count: 10_000)
+        ImageDiskCache.trim(root: root, limit: total - 1, targetFraction: 0, gate: gate,
+                            willRemove: { _ in
+            XCTAssertTrue(disk.write(fresh, etag: "v2", validatedAt: Date(), for: url,
+                                     generation: gate.current, gate: gate))
+        })
+        XCTAssertEqual(disk.read(url)?.data, fresh)
     }
 
     /// A downloaded page wins over the network, and is not copied into

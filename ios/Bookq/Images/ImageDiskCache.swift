@@ -190,6 +190,10 @@ struct ImageDiskCache: Sendable {
         var url: URL
         var bytes: Int64
         var modified: Date
+        /// The file as listed: a later file at the same path (written
+        /// after a clear, or a revalidation's replacement) is another one.
+        var inode: UInt64
+        var device: Int32
     }
 
     /// Every regular file under `root`, across all scope directories.
@@ -208,8 +212,11 @@ struct ImageDiskCache: Sendable {
             guard let values = try? item.resourceValues(forKeys: keySet),
                   values.isRegularFile == true else { continue }
             let bytes = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+            var info = Darwin.stat()
+            guard lstat(item.path, &info) == 0 else { continue }
             out.append(FileRecord(url: item, bytes: bytes,
-                             modified: values.contentModificationDate ?? .distantPast))
+                                  modified: values.contentModificationDate ?? .distantPast,
+                                  inode: UInt64(info.st_ino), device: info.st_dev))
         }
         return out
     }
@@ -222,7 +229,15 @@ struct ImageDiskCache: Sendable {
     /// When the whole cache exceeds `limit`, delete least-recently-used
     /// files until it is at or below `limit * targetFraction` (headroom so
     /// the very next write does not trigger another full scan).
-    static func trim(root: URL, limit: Int64, targetFraction: Double) {
+    ///
+    /// Each delete runs under `gate`, like every write: a clear since the
+    /// listing ends the trim (the listed paths may hold files written after
+    /// the clear), and a file replaced at its path since the listing (a
+    /// revalidation's new bytes) is not the one listed, so it stays.
+    /// `willRemove` runs before each delete, for tests only.
+    static func trim(root: URL, limit: Int64, targetFraction: Double,
+                     gate: ImageDiskGeneration, willRemove: ((URL) -> Void)? = nil) {
+        let generation = gate.current
         var items = entries(under: root)
         var total = items.reduce(0) { $0 + $1.bytes }
         guard total > limit else { return }
@@ -232,9 +247,15 @@ struct ImageDiskCache: Sendable {
         while total > target, index < items.count {
             let item = items[index]
             index += 1
-            if (try? FileManager.default.removeItem(at: item.url)) != nil {
-                total -= item.bytes
+            willRemove?(item.url)
+            let removed = gate.ifCurrent(generation) { () -> Bool in
+                var info = Darwin.stat()
+                guard lstat(item.url.path, &info) == 0, UInt64(info.st_ino) == item.inode,
+                      info.st_dev == item.device else { return false }
+                return unlink(item.url.path) == 0
             }
+            guard let removed else { return }   // cleared since the listing
+            if removed { total -= item.bytes }
         }
     }
 

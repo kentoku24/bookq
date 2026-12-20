@@ -1295,9 +1295,10 @@ actor ImagePipeline {
         guard !trimming else { return }
         trimming = true
         let root = diskRoot
+        let gate = diskGeneration
         await Task.detached(priority: .utility) {
             ImageDiskCache.trim(root: root, limit: ImagePipeline.diskLimitBytes,
-                                targetFraction: ImagePipeline.diskTrimFraction)
+                                targetFraction: ImagePipeline.diskTrimFraction, gate: gate)
         }.value
         trimming = false
     }
