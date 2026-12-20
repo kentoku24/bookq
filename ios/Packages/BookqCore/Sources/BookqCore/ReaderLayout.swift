@@ -267,17 +267,33 @@ public func tapIntent(frac: Double, tapForwardLeft: Bool, zoomed: Bool) -> TapIn
 /// size (instead of a full 4000px scan) is what keeps page turns from
 /// paying for megabytes of bitmap the screen cannot show.
 public enum DecodeMath {
-    /// Pixel size of `source` aspect-fitted into `box` (both in pixels).
-    /// Never upscales — upscaling costs memory and adds no detail. The
-    /// result is rounded to whole pixels and at least 1×1. When either
-    /// size has a non-positive (or non-finite) dimension there is
-    /// nothing meaningful to fit, so `source` comes back unchanged.
+    /// Most pixels one decode may produce: 12 MP, 48 MB as RGBA. The box
+    /// alone has no ceiling — a 3× iPhone zoomed 3× asks for 3840×8064,
+    /// and a 4000×6000 scan fits it at 22 MP (88 MB) a page, two of them
+    /// in a spread. 12 MP keeps two zoomed pages within a third of the
+    /// 288 MB page budget, so the 1× prefetch window is not evicted; no
+    /// display-size (1×) decode reaches it — a 13" iPad's portrait page
+    /// is about 6 MP — so only deep zoom is capped.
+    public static let maxDecodePixels: CGFloat = 12_000_000
+
+    /// Pixel size of `source` aspect-fitted into `box` (both in pixels),
+    /// at most `maxDecodePixels`. Never upscales — upscaling costs memory
+    /// and adds no detail. The result is rounded to whole pixels and at
+    /// least 1×1. When either size has a non-positive (or non-finite)
+    /// dimension there is nothing meaningful to fit, so `source` comes
+    /// back unchanged.
     public static func fitPixelSize(source: CGSize, box: CGSize) -> CGSize {
         let dims = [source.width, source.height, box.width, box.height]
         guard dims.allSatisfy({ $0.isFinite && $0 > 0 }) else { return source }
-        let scale = min(box.width / source.width, box.height / source.height, 1)
-        let width = max((source.width * scale).rounded(), 1)
-        let height = max((source.height * scale).rounded(), 1)
+        let pixelCap = (maxDecodePixels / (source.width * source.height)).squareRoot()
+        let scale = min(box.width / source.width, box.height / source.height, 1, pixelCap)
+        var width = max((source.width * scale).rounded(), 1)
+        var height = max((source.height * scale).rounded(), 1)
+        if width * height > maxDecodePixels {
+            // Rounding up on both sides can cross the cap by a row.
+            width = max((source.width * scale).rounded(.down), 1)
+            height = max((source.height * scale).rounded(.down), 1)
+        }
         return CGSize(width: width, height: height)
     }
 

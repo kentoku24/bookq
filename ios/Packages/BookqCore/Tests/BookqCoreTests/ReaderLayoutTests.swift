@@ -256,6 +256,23 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertEqual(tall, CGSize(width: 819, height: 1170))
     }
 
+    /// A deep zoom on a 3× phone asks for a box a large scan fits whole:
+    /// the decode is capped at `maxDecodePixels`, keeping the shape.
+    func testFitIsCappedAtMaxDecodePixels() {
+        let source = CGSize(width: 4000, height: 6000)
+        let box = CGSize(width: 3840, height: 8064)   // 1280×2688 px, zoomed 3×
+        let fit = DecodeMath.fitPixelSize(source: source, box: box)
+        XCTAssertLessThanOrEqual(fit.width * fit.height, DecodeMath.maxDecodePixels)
+        XCTAssertGreaterThan(fit.width * fit.height, DecodeMath.maxDecodePixels * 0.99)
+        XCTAssertEqual(fit.width / fit.height, 4000.0 / 6000.0, accuracy: 0.002)
+        XCTAssertEqual(CGFloat(DecodeMath.maxPixelSize(source: source, box: box)),
+                       max(fit.width, fit.height).rounded(.up))
+        // A display-size box on the largest screen stays under the cap.
+        let ipad = DecodeMath.fitPixelSize(source: CGSize(width: 3000, height: 4000),
+                                           box: CGSize(width: 2176, height: 2816))
+        XCTAssertEqual(ipad, CGSize(width: 2112, height: 2816))
+    }
+
     func testFitNeverUpscales() {
         let small = CGSize(width: 800, height: 600)
         XCTAssertEqual(DecodeMath.fitPixelSize(source: small,

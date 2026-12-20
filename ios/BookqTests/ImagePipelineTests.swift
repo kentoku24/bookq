@@ -422,6 +422,24 @@ final class ImagePipelineTests: XCTestCase {
     /// 3× that box (`PageImageView.zoomedRequest`), and only `.original`
     /// decodes every source pixel. One 2400×3200 source, larger than every
     /// box, through all four.
+    /// A zoomed page decodes at most `maxDecodePixels`, and that capped
+    /// bitmap still serves a smaller box of the same page (covers agrees).
+    func testZoomedDecodeIsCappedAtMaxDecodePixels() async throws {
+        let png = Self.makePNG(width: 4000, height: 4000)   // 16 MP
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in png }))
+        let url = try Self.pageURL("a/huge.png")
+        let page = ImageRequest(url: url, target: .fit(width: 1408, height: 1408))
+        let zoomed = PageImageView.zoomedRequest(page, factor: DecodeMath.maxZoomResolutionFactor)
+        let image = try await pipeline.image(zoomed)
+        let px = Self.pixelSize(image)
+        // ImageIO sizes by the long side; the short one may round up.
+        XCTAssertLessThanOrEqual(px.width * px.height, DecodeMath.maxDecodePixels * 1.002)
+        XCTAssertNotNil(pipeline.cached(ImageRequest(url: url, target: .fit(width: 3840,
+                                                                            height: 3840))),
+                        "the capped decode covers a box it was capped from")
+    }
+
     func testDecodeSizeIsCappedPerPurpose() async throws {
         let png = Self.makePNG(width: 2400, height: 3200)
         let pipeline = makePipeline()
