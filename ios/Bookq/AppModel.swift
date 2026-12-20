@@ -414,7 +414,7 @@ final class AppModel: ObservableObject {
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse.
         if pair.role == .leader && pair.paired {
-            Task { _ = await pair.pickWork(folder: path) }
+            Task { _ = await pair.pickWork(folder: path, fromStart: fromStart) }
             return
         }
         // spec §6: an unreadable work never opens while offline/connecting
@@ -503,8 +503,8 @@ final class AppModel: ObservableObject {
     /// PairStore providers — injected per API rebuild so a server switch
     /// can never resolve pages or veto picks against the wrong backend.
     private func configurePair() {
-        pair.openWorkResolver = { [weak self] folder in
-            await self?.resolveInitialPageRef(folder)
+        pair.openWorkResolver = { [weak self] folder, fromStart in
+            await self?.resolveInitialPageRef(folder, fromStart: fromStart)
         }
         pair.visibilityBlocks = { [weak self] path in
             self?.visibility.guardPath(path) == .hidden
@@ -519,12 +519,13 @@ final class AppModel: ObservableObject {
 
     /// `_resolveInitialPageRef` — leaf folders take all children, mixed
     /// folders image children only, others fall back to /api/v1/images.
-    /// Index = saved resume page clamped into range (web _pickRef).
-    func resolveInitialPageRef(_ folder: String) async -> PairPageRef? {
+    /// Index = saved resume page clamped into range (web _pickRef), or
+    /// the first page for `fromStart`.
+    func resolveInitialPageRef(_ folder: String, fromStart: Bool = false) async -> PairPageRef? {
         await Self.initialPageRef(
             folder: folder, tree: library?.tree ?? [],
             images: { try? await self.api?.images(folder: folder) },
-            savedPage: progress.entries[folder]?.page)
+            savedPage: fromStart ? nil : progress.entries[folder]?.page)
     }
 
     /// Pure core of `resolveInitialPageRef` — extracted for tests (web

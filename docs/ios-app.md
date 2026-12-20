@@ -418,7 +418,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - リーダーの表示は `MainTabView` の `fullScreenCover(item:)` 1 か所に統一
   （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。作品を開く経路は全て
   `AppModel.openWork` を通る（ペア leader の OPEN_WORK、オフライン可読判定、
-  非表示ルートの判定）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
+  非表示ルートの判定）。「最初から読む」（`fromStart`）はペアの OPEN_WORK にも渡り、
+  共有の作品を最初のページで開く（`PairStore.pickWork(folder:fromStart:)`）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
   で拡大遷移する（iOS 18 以降。Reduce Motion と iOS 17 では通常の遷移）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
   画像スコープ確認 → `progress.syncWithServer()`（single-flight）。
