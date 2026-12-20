@@ -224,19 +224,28 @@ final class ReaderPagerControllerTests: XCTestCase {
         }
     }
 
-    /// At rest the peek strip builds only the neighbours it shows. It
-    /// built ±2 like a clipped strip, and with `clipsToBounds` off the
-    /// pages two away drew a sliver at each screen edge (~12 pt here).
-    func testPeekStripAtRestBuildsOnlyTheShownNeighbours() async throws {
+    /// The peek strip keeps ±2 built for the next swipe and covers the
+    /// screen beyond its neighbours with background bands, so the pages two
+    /// away never show a sliver at the edges (~12 pt here) nor pop in when
+    /// a turn begins. Portrait (no peek) has no bands.
+    func testPeekStripCoversThePagesBeyondTheNeighbours() async throws {
         prefs.landscapeSpread = false
         prefs.landscapePeek = true
         let (session, controller) = try await openReader(page: 4, size: Self.portrait)
         func built() -> Set<Int> {
             Set(controller.pagerScrollView.subviews.compactMap { ($0 as? SpreadView)?.spreadIndex })
         }
-        XCTAssertEqual(built(), [2, 3, 4, 5, 6], "a clipped strip keeps ±2 ready")
+        XCTAssertEqual(built(), [2, 3, 4, 5, 6])
+        XCTAssertTrue(controller.leftCurtain.isHidden && controller.rightCurtain.isHidden)
         resize(session, controller, through: Self.toLandscape, viewportFirst: false)
         try assertSettled(session, controller, at: Self.landscape, "peek landscape")
-        XCTAssertEqual(built(), [3, 4, 5], "peek at rest: the shown neighbours only")
+        XCTAssertEqual(built(), [2, 3, 4, 5, 6], "built for the next swipe")
+        let pitch = controller.pagerScrollView.bounds.width
+        let side = Self.landscape.width / 2 - pitch * 1.5
+        XCTAssertGreaterThan(side, 0, "this size leaves room for the pages two away")
+        XCTAssertFalse(controller.leftCurtain.isHidden)
+        XCTAssertEqual(controller.leftCurtain.frame.maxX, side, accuracy: 1e-6)
+        XCTAssertEqual(controller.rightCurtain.frame.minX, Self.landscape.width - side,
+                       accuracy: 1e-6)
     }
 }

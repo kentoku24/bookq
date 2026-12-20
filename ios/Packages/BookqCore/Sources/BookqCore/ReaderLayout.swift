@@ -96,24 +96,22 @@ public struct PagerStrip: Equatable, Sendable {
         onLeft == (direction == .rightToLeft) ? .next : .previous
     }
 
-    /// Spreads to keep built around continuous position `position`. A
-    /// clipped strip keeps ±2 ready for the next swipe; its extra views
-    /// lie off screen. A peek strip (landscape single page, #496) draws
-    /// its slots in the margins, so at rest it keeps exactly the
-    /// neighbours meant to show (±1) — ±2 left a sliver of the page two
-    /// away at each screen edge (~12 pt on an iPhone in landscape). In
-    /// motion it keeps one more slot on each side of the position, the
-    /// ones sliding into view. nil for an empty strip.
-    public func materializedSpreads(around position: CGFloat, peek: Bool) -> ClosedRange<Int>? {
+    /// Spreads to keep built around continuous position `position`: ±2,
+    /// so the next swipe finds its pages ready. A peek strip shows its
+    /// slots in the margins and covers the screen beyond its neighbours
+    /// (`peekWindowHalfWidth`): building only ±1 there made the page two
+    /// away pop in at the edge when a turn began. nil for an empty strip.
+    public func materializedSpreads(around position: CGFloat) -> ClosedRange<Int>? {
         guard count > 0, position.isFinite else { return nil }
-        var p = min(max(position, -3), CGFloat(count + 2))
-        // A settled offset can land a hair off the slot.
-        if abs(p - p.rounded()) < 0.001 { p = p.rounded() }
-        let radius = peek ? 1 : 2
-        let lo = max(Int(p.rounded(.down)) - radius, 0)
-        let hi = min(Int(p.rounded(.up)) + radius, count - 1)
+        let p = min(max(position, -3), CGFloat(count + 2))
+        let lo = max(Int(p.rounded(.down)) - 2, 0)
+        let hi = min(Int(p.rounded(.up)) + 2, count - 1)
         return lo <= hi ? lo...hi : nil
     }
+
+    /// Half the width a peek strip shows: the current slot and one
+    /// neighbour on each side. Beyond it the engine covers the screen.
+    public var peekWindowHalfWidth: CGFloat { pitch * 1.5 }
 
     /// Spread nearest to `x`, clamped to `0...count-1` (0 for an empty
     /// strip). The engine reports a spread change as soon as this flips,

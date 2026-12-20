@@ -109,6 +109,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var overviewOpenedByPinch = false
 
     private let tapRecognizer = UITapGestureRecognizer()
+    /// Peek strip (#496): bands of the reader background over the screen
+    /// beyond the two neighbours, where the pages two away (kept built for
+    /// the next swipe) would otherwise show a sliver at each edge. Pages
+    /// sliding in come out from under a band's edge instead of appearing.
+    let leftCurtain = UIView()
+    let rightCurtain = UIView()
     private let overviewPinchRecognizer = UIPinchGestureRecognizer()
     private let edgeFeedback = UIImpactFeedbackGenerator(style: .medium)
 
@@ -146,6 +152,13 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomScrollView.backgroundColor = .clear
         zoomScrollView.isAccessibilityElement = false
         rootView.addSubview(zoomScrollView)
+        for curtain in [leftCurtain, rightCurtain] {
+            curtain.backgroundColor = ReaderBackground.black.uiColor
+            curtain.isUserInteractionEnabled = false
+            curtain.isAccessibilityElement = false
+            curtain.isHidden = true
+            rootView.addSubview(curtain)
+        }
 
         stripContainer.backgroundColor = .clear
         stripContainer.clipsToBounds = false
@@ -212,6 +225,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     // MARK: - Host inputs
 
     func apply(background: ReaderBackground) {
+        leftCurtain.backgroundColor = background.uiColor
+        rightCurtain.backgroundColor = background.uiColor
         let color = Self.frameColor(for: background.uiColor)
         guard color != frameColor else { return }
         frameColor = color
@@ -364,6 +379,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         spreadViews.removeAll()
         reportedSpread = target
         updateVisibleSpreads()
+        updateCurtains()
         updateAccessibility()
         if settlingChase { session.engineDidSettle(on: target) }
         if let monitor = PerfMonitor.shared {
@@ -391,9 +407,23 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
     }
 
-    /// Keep the spreads around the visible position materialized
-    /// (`PagerStrip.materializedSpreads`: ±2, or the shown neighbours of a
-    /// peek strip); the rest go back to the pool.
+    /// Covers the screen beyond `PagerStrip.peekWindowHalfWidth` while the
+    /// peek strip shows at 1× (zoomed, the content is scaled and the bands
+    /// would hide it).
+    private func updateCurtains() {
+        let width = layoutSize.width
+        let side = peekActive && !zoomed
+            ? max(0, width / 2 - strip.peekWindowHalfWidth) : 0
+        leftCurtain.isHidden = side <= 0
+        rightCurtain.isHidden = side <= 0
+        guard side > 0 else { return }
+        leftCurtain.frame = CGRect(x: 0, y: 0, width: side, height: layoutSize.height)
+        rightCurtain.frame = CGRect(x: width - side, y: 0, width: side,
+                                    height: layoutSize.height)
+    }
+
+    /// Keep the spreads within ±2 of the visible position materialized
+    /// (`PagerStrip.materializedSpreads`); the rest go back to the pool.
     private func updateVisibleSpreads() {
         guard let work = session.work, strip.count > 0, strip.pitch > 0 else {
             for view in spreadViews.values { recycle(view) }
@@ -402,8 +432,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
         let raw = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
         guard raw.isFinite else { return }
-        let wanted: Set<Int> = strip.materializedSpreads(around: raw, peek: peekActive)
-            .map { Set($0) } ?? []
+        let wanted: Set<Int> = strip.materializedSpreads(around: raw).map { Set($0) } ?? []
         for (s, view) in spreadViews where !wanted.contains(s) {
             recycle(view)
             spreadViews[s] = nil
@@ -565,6 +594,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomScrollView.isScrollEnabled = isZoomedNow
         guard isZoomedNow != zoomed else { return }
         zoomed = isZoomedNow
+        updateCurtains()
         session.engineZoomChanged(isZoomedNow)
         if !isZoomedNow { setResolutionFactor(1) }
         updateAccessibility()
