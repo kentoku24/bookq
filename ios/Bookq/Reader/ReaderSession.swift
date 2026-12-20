@@ -137,6 +137,11 @@ final class ReaderSession {
     /// plus one retry when the reader enters its chapter (a cold folder's
     /// first answer is partial while the server is still measuring).
     @ObservationIgnored private var sizeAttempts: ServerPathMap<Int> = [:]
+    /// Leaves whose first server answer has arrived. A next ask is a retry
+    /// only for these: one sent while the first is still on its way, or
+    /// after it failed, is still a first ask (by the time that one is
+    /// answered the server may not have measured the folder yet).
+    @ObservationIgnored private var answeredLeaves: ServerPathSet = []
     /// Some answer carried a `sizes` key: the server measures (#735), and a
     /// missing key only means a folder it has not measured yet.
     @ObservationIgnored private var serverSendsSizes = false
@@ -168,6 +173,7 @@ final class ReaderSession {
     /// Records an answer the server sent for `leaf` — a first one or the
     /// retry — and decides `sizesUnavailable`.
     private func noteServerAnswer(_ listing: ImagesResponse, leaf: String, retry: Bool) {
+        if !retry { answeredLeaves.insert(leaf) }
         if listing.sizes != nil { serverSendsSizes = true }
         guard !serverSendsSizes, !listing.images.isEmpty,
               !Self.isArchiveLeaf(leaf) else { return }
@@ -497,7 +503,9 @@ final class ReaderSession {
                 }
             }
         guard !leaves.isEmpty else { return }
-        let retries = ServerPathSet(leaves.filter { sizeAttempts[$0, default: 0] == 1 })
+        let retries = ServerPathSet(leaves.filter {
+            sizeAttempts[$0, default: 0] == 1 && answeredLeaves.contains($0)
+        })
         for leaf in leaves { sizeAttempts[leaf, default: 0] += 1 }
         let generation = loadGeneration
         sizeTasks.append(Task { [weak self] in

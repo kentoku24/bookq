@@ -308,6 +308,30 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertFalse(ReaderSession.isArchiveLeaf("Lib/zip"))
     }
 
+    /// Entering a chapter while its first ask is still on its way asks it
+    /// again, but that ask is not a retry: its answer may come before the
+    /// server measured the folder, so it must not end the asking.
+    func testAnAskBeforeTheFirstAnswerIsNotARetry() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            if req.url?.query?.contains("ch2") == true { Thread.sleep(forTimeInterval: 0.3) }
+            return noSizes
+        }
+        progress.record(path: "Lib/Series/ch1", page: 2, total: 3)
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        s.turn(.next)                      // into ch2 before its first answer
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        // The two tasks race, so only the set of asks is fixed.
+        XCTAssertEqual(listingFolders(host: host).sorted(),
+                       ["Lib/Series/ch1", "Lib/Series/ch2", "Lib/Series/ch2"])
+        XCTAssertFalse(s.sizesUnavailable, "two first answers decide nothing")
+        s.close()
+    }
+
     /// Jumping to far chapters asks new leaves and never retries one, so
     /// an old server's first answers end the asking too: after
     /// `firstAnswersWithoutSizesLimit` (6) of them, nothing more is asked.
