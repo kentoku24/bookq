@@ -544,7 +544,10 @@ final class ReaderSession {
         let generation = loadGeneration
         sizeTasks.append(Task { [weak self] in
             for leaf in leaves {
-                guard self?.isLive(generation) == true else { return }
+                // Another task's answer may have stopped the asking while
+                // this one waited to start, or after its last ask failed:
+                // send nothing more then.
+                guard self?.isLive(generation) == true, self?.sizesUnavailable == false else { return }
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
                 guard let listing else {
