@@ -731,8 +731,10 @@ final class ReaderSession {
                       isJump: isJump)
         if let engine {
             engine.scroll(to: s, animated: animated)
-            // Animated moves land when the engine reports the settle.
-            if !animated { landed() }
+            // Animated moves land when the engine reports the settle; until
+            // then the turn-start effects keep the display and the prefetch
+            // window with the counter. An instant move lands right here.
+            if animated { scheduleTurnStartEffects() } else { landed() }
         } else {
             landed()
         }
@@ -761,27 +763,33 @@ final class ReaderSession {
            let name = work.chapters[safe: chapter]?.name {
             announceChapter(name)
         }
-        scheduleTurnStartEffects()
     }
 
-    /// Runs the turn-start effects that need not ride the acknowledging
-    /// frame, one run-loop hop later and once for a burst: the external
-    /// display moves with the counter (main's rule — it used to wait for
-    /// the strip to settle, ~0.4 s after each tap, and not at all through
-    /// a burst of taps), and the prefetch window moves to the new position
-    /// so a burst reads ahead of where it is going. `landed()` repeats
-    /// both at the settle (cheap; it also brings ratios learned in flight).
+    /// The effects of a turn that has started but not yet settled: the
+    /// external display moves with the counter (main's rule — it used to
+    /// wait for the strip to settle, ~0.4 s after each tap, and not at all
+    /// through a burst of taps, whose spring never settles in between),
+    /// and the prefetch window moves to where the reader is going. Run a
+    /// frame later, past the commit of the frame that acknowledged the
+    /// input (a main-actor hop alone runs before it); moves within that
+    /// frame share one run. The display is only published to while one is
+    /// connected — `landed()` keeps the presentation current for one that
+    /// attaches later, and repeats both at the settle.
     private func scheduleTurnStartEffects() {
         guard !turnStartPending else { return }
         turnStartPending = true
         Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.turnStartDelay)
             guard let self else { return }
             self.turnStartPending = false
             guard !self.closed else { return }
             self.prefetchAround()
-            self.publishExternal()
+            if self.deps.external?.connected == true { self.publishExternal() }
         }
     }
+
+    /// About one frame at 60 Hz (`scheduleTurnStartEffects`).
+    nonisolated static let turnStartDelay: Duration = .milliseconds(16)
 
     private func setChromeVisible(_ visible: Bool) {
         guard chromeVisible != visible else { return }
@@ -810,6 +818,7 @@ final class ReaderSession {
         guard let work, loadState == .ready, s != currentSpread,
               let first = work.spreads[safe: s]?.first else { return }
         applyPosition(spread: s, page: first, in: work, hidesChrome: userInitiated)
+        scheduleTurnStartEffects()
     }
 
     /// The strip came to rest on `s` (end of a swipe or an animated turn).

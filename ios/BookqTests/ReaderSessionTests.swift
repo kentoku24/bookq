@@ -602,6 +602,7 @@ final class ReaderSessionTests: XCTestCase {
     /// between). main published at turn start.
     func testExternalDisplayFollowsTheTurnBeforeTheStripSettles() async {
         let external = ExternalDisplayStore()
+        external.markAccessoryPresented()
         let engine = RecordingEngine()
         let s = await loaded("Long", external: external, engine: engine)
         XCTAssertEqual(external.presentation?.currentIdx, 0)
@@ -614,6 +615,20 @@ final class ReaderSessionTests: XCTestCase {
         s.turn(.next)
         await waitUntil(timeout: 1) { external.presentation?.currentIdx == 3 }
         XCTAssertEqual(external.presentation?.currentIdx, 3, "a burst reaches the display too")
+    }
+
+    /// With no display connected a turn does not publish until it settles
+    /// (no projection to keep up with; `landed()` keeps the presentation
+    /// current for a display that attaches later).
+    func testTurnStartDoesNotPublishWithoutADisplay() async {
+        let external = ExternalDisplayStore()
+        let engine = RecordingEngine()
+        let s = await loaded("Long", external: external, engine: engine)
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(external.presentation?.currentIdx, 0, "nothing on a screen to follow")
+        s.engineDidSettle(on: 1)
+        XCTAssertEqual(external.presentation?.currentIdx, 1, "the settle keeps it current")
     }
 
     /// The neighbour setting reaches the external display, and changing it
