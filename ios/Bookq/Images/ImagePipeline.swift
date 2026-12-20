@@ -697,12 +697,13 @@ actor ImagePipeline {
     /// called off never counts its bytes as broken.
     private func decode(_ loaded: LoadedBytes, request: ImageRequest,
                         jobID: UInt64) async throws -> DecodedImage {
+        // Read before the slot: a logout or a cache clear while this waits
+        // for a decode slot, or while it decodes, keeps its ratio from
+        // being recorded (it would write the cleared file back).
+        let generation = aspectRatios.generation
         let (priority, seq) = order(ofDecodeJob: jobID, request)
         try await acquireSlot(.decode, ticket: jobID, priority: priority, seq: seq)
         defer { releaseSlot(.decode) }
-        // Measured before a logout or a cache clear that lands mid-decode,
-        // the ratio is not recorded (it would write the cleared file back).
-        let generation = aspectRatios.generation
         return try await Self.decodeDetached(
             loaded.data, request: request, priority: priority, ratios: aspectRatios,
             generation: generation)
