@@ -203,8 +203,8 @@ private struct VersionSection: View {
 /// while Settings is open.
 private struct OfflineStorageTotal: View {
     @ObservedObject var library: LibraryStore
-    /// Observed here too: a hide/unhide or a change of connectivity
-    /// recounts (they decide which works count).
+    /// Observed here, the only place that counts: a hide/unhide or a
+    /// change of connectivity recounts (they decide which works count).
     @EnvironmentObject private var visibility: VisibilityStore
     @EnvironmentObject private var online: OnlineStatusStore
 
