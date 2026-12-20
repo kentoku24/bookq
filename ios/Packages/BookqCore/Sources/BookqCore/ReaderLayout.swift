@@ -232,6 +232,55 @@ public enum PagerSpring {
     }
 }
 
+/// One programmatic turn in motion: the spring's exact state, kept here
+/// instead of read back from the scroll view every frame. A scroll view
+/// rounds its offset to device pixels, so fed back, the last steps — each
+/// under a pixel — were rounded away: the strip sat a pixel or two short of
+/// its page with the spring never at rest, and the turn never finished
+/// (every turn on a 120 Hz screen; at any rate on a 1× one).
+public struct PagerChase: Equatable, Sendable {
+    /// The spread the turn heads for.
+    public private(set) var target: Int
+    /// d(offset)/dt (pt/s).
+    public private(set) var velocity: Double
+    /// Offset minus the target's offset (pt); nil until the next step takes
+    /// it from where the strip is (a new turn, a new target, a jump).
+    public private(set) var displacement: Double?
+
+    public init(target: Int) {
+        self.target = target
+        velocity = 0
+        displacement = nil
+    }
+
+    /// A further turn while this one slides: the momentum carries over and
+    /// the distance is measured anew from where the strip is.
+    public mutating func retarget(_ spread: Int) {
+        target = spread
+        displacement = nil
+    }
+
+    /// The strip was moved by other means (a jump closer to the target):
+    /// start over from rest where it now is.
+    public mutating func restart() {
+        velocity = 0
+        displacement = nil
+    }
+
+    /// Advances by `dt`. `offset` (the strip's) is read only when no exact
+    /// displacement is held. Returns the offset to show, or nil once at rest
+    /// — the caller then snaps the strip onto `targetOffset`.
+    public mutating func step(offset: Double, targetOffset: Double, dt: Double) -> Double? {
+        let start = PagerSpring.State(displacement: displacement ?? (offset - targetOffset),
+                                      velocity: velocity)
+        let next = PagerSpring.step(start, dt: dt)
+        guard !next.isAtRest else { return nil }
+        displacement = next.displacement
+        velocity = next.velocity
+        return targetOffset + next.displacement
+    }
+}
+
 /// What a single tap on the reader means.
 @frozen public enum TapIntent: Equatable, Sendable {
     case next

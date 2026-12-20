@@ -106,6 +106,40 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// Rapid taps on a turn zone turn one page per tap, even while the
+    /// previous turn is still sliding, and every slide comes to rest on its
+    /// page. The first turn runs at a third of its speed
+    /// (`-uitestSlowFirstTurn`): XCUITest spaces its gestures ~0.4 s apart,
+    /// about a whole turn, so this puts the second tap mid-slide. The
+    /// second tap lasts 0.12 s and moves 2 pt, as a thumb's does.
+    func testRapidTapsTurnOnePagePerTap() throws {
+        app.terminate()
+        UITestSupport.launch(app, extraArguments: ["-uitestTurnProbe", "-uitestSlowFirstTurn"])
+        openVol1Reader()
+        expectCounter("1 / 3")
+        func rapidPair(atX x: CGFloat) {
+            let spot = app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5))
+            spot.tap()
+            spot.press(forDuration: 0.12, thenDragTo: spot.withOffset(CGVector(dx: 2, dy: 0)),
+                       withVelocity: 40, thenHoldForDuration: 0)
+        }
+        let pager = element("readerPager")
+        func slid(_ n: Int) -> NSPredicate {
+            NSPredicate(format: "value CONTAINS %@", "slid:\(n)")
+        }
+        rapidPair(atX: 0.15)
+        expectCounter("3 / 3")
+        // The retargeted slide came to rest (it used to stop a pixel short).
+        let firstRest = expectation(for: slid(1), evaluatedWith: pager)
+        wait(for: [firstRest], timeout: 10)
+        rapidPair(atX: 0.85)
+        expectCounter("1 / 3")
+        // At full speed the second tap may land after its slide: 2 or 3.
+        let secondRest = expectation(
+            for: NSPredicate(format: "value MATCHES %@", ".*slid:[23].*"), evaluatedWith: pager)
+        wait(for: [secondRest], timeout: 10)
+    }
+
     /// Web commit rule (`PagerStrip.releaseSpread`): a slow drag of about a
     /// fifth of the width — well short of the half page UIKit's own paging
     /// needs — turns the page, in manga order (finger to the right =

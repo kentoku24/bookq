@@ -191,4 +191,68 @@ final class PagerSpringTests: XCTestCase {
         XCTAssertFalse(PagerSpring.State(displacement: 0, velocity: 25).isAtRest)
         XCTAssertFalse(PagerSpring.State(displacement: 0, velocity: -25).isAtRest)
     }
+
+    // MARK: - PagerChase (a turn drawn on a pixel-rounded scroll view)
+
+    /// What a scroll view does to an offset: round it to device pixels.
+    private static func rounded(_ x: Double, scale: Double) -> Double {
+        (x * scale).rounded() / scale
+    }
+
+    /// Reading the turn's position back from the rounded offset — what the
+    /// pager did — stalls short of rest on a 120 Hz 3× screen: the last
+    /// steps are each under a pixel and rounded away. Pins the cause.
+    func testSpringFedRoundedOffsetsNeverSettlesAt120Hz() {
+        var offset = 440.0
+        var velocity = 0.0
+        var settled = false
+        for _ in 0..<600 {
+            let next = PagerSpring.step(.init(displacement: offset, velocity: velocity),
+                                        dt: 1.0 / 120)
+            if next.isAtRest { settled = true; break }
+            offset = Self.rounded(next.displacement, scale: 3)
+            velocity = next.velocity
+        }
+        XCTAssertFalse(settled, "if this settles, the stall is gone from PagerSpring itself")
+    }
+
+    /// The turn keeps the spring's exact state and only writes rounded
+    /// offsets: it comes to rest within half a second at every common
+    /// refresh rate and scale, from a turn either way.
+    func testChaseSettlesOnRoundedOffsetsAtEveryRateAndScale() {
+        for hz in [60.0, 90, 120, 240] {
+            for scale in [1.0, 2, 3] {
+                for start in [440.0, -440, 880] {
+                    var chase = PagerChase(target: 1)
+                    var shown = start            // the scroll view's (rounded) offset
+                    var frames = 0
+                    while let next = chase.step(offset: shown, targetOffset: 0, dt: 1 / hz) {
+                        shown = Self.rounded(next, scale: scale)
+                        frames += 1
+                        if frames > Int(hz) { break }
+                    }
+                    XCTAssertLessThanOrEqual(Double(frames), hz / 2,
+                                             "\(hz) Hz \(scale)× from \(start)")
+                }
+            }
+        }
+    }
+
+    /// A further turn mid-slide keeps the momentum and measures the new
+    /// distance from where the strip is; a jump starts over from rest.
+    func testChaseRetargetKeepsMomentumAndRestartStops() {
+        var chase = PagerChase(target: 1)
+        _ = chase.step(offset: 440, targetOffset: 0, dt: 1.0 / 60)
+        let moving = chase.velocity
+        XCTAssertNotEqual(moving, 0)
+        chase.retarget(2)
+        XCTAssertEqual(chase.target, 2)
+        XCTAssertNil(chase.displacement, "measured anew from the strip")
+        XCTAssertEqual(chase.velocity, moving)
+        let next = chase.step(offset: 300, targetOffset: -440, dt: 1.0 / 60)
+        XCTAssertNotNil(next)
+        chase.restart()
+        XCTAssertEqual(chase.velocity, 0)
+        XCTAssertNil(chase.displacement)
+    }
 }

@@ -96,9 +96,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var isCovered = false
 
     private struct Chase {
-        var target: Int
-        var velocity: CGFloat
+        var motion: PagerChase
         var lastTimestamp: CFTimeInterval?
+        var target: Int { motion.target }
     }
     private var chase: Chase?
     private var displayLink: CADisplayLink?
@@ -524,14 +524,17 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     // MARK: - Programmatic turns (spring chase)
 
     private func startChase(to spread: Int) {
+        #if DEBUG
+        if chase != nil { slowTurn = false }   // `-uitestSlowFirstTurn`
+        #endif
         stopDeceleration()
-        var state = chase ?? Chase(target: spread, velocity: 0, lastTimestamp: nil)
-        state.target = spread
+        var state = chase ?? Chase(motion: PagerChase(target: spread), lastTimestamp: nil)
+        state.motion.retarget(spread)
         let position = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
         let distance = CGFloat(spread) - position
         if abs(distance) > Self.maxAnimatedSpreads {
             setPagerOffset(offsetX(atPosition: CGFloat(spread) - (distance > 0 ? 1 : -1)))
-            state.velocity = 0
+            state.motion.restart()
         }
         chase = state
         updatePriorities()
@@ -543,31 +546,37 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             stopChase()
             return
         }
+        // A tap on the pager mid-slide starts UIKit's own paging snap toward
+        // the page nearest then (often the one being left). Left running,
+        // it fought the slide and, outlasting it, dragged the strip back —
+        // the session followed (`reportNearestSpread`) and the tap's turn
+        // was undone. The slide owns the strip while it runs.
+        stopDeceleration()
         let now = link.timestamp
         let previous = state.lastTimestamp ?? (now - link.duration)
         state.lastTimestamp = now
         let target = Double(strip.offsetX(of: state.target))
         // Exact step of a critically damped spring (BookqCore, tested):
         // stable at any frame rate, a hitch is clamped to one 1/30 s step,
-        // and it settles without oscillating around the target spread.
-        let next = PagerSpring.step(
-            PagerSpring.State(displacement: Double(pagerScrollView.contentOffset.x) - target,
-                              velocity: Double(state.velocity)),
-            dt: now - previous)
-        if next.isAtRest {
+        // and it settles without oscillating around the target spread. The
+        // state is the spring's own, never the pixel-rounded offset read
+        // back (`PagerChase`).
+        guard let offset = state.motion.step(offset: Double(pagerScrollView.contentOffset.x),
+                                             targetOffset: target,
+                                             dt: (now - previous) * chaseTimeScale) else {
             finishChase(at: state.target)
             PerfMonitor.shared?.checkReader(during: link)
             return
         }
-        state.velocity = CGFloat(next.velocity)
         chase = state
-        setPagerOffset(CGFloat(target + next.displacement))
+        setPagerOffset(CGFloat(offset))
         // This frame's move is shown with the frame this callback prepares.
         PerfMonitor.shared?.checkReader(during: link)
     }
 
     private func finishChase(at spread: Int) {
         stopChase()
+        stopDeceleration()   // a paging snap must not move it on afterwards
         setPagerOffset(strip.offsetX(of: spread))
         reportedSpread = spread
         #if DEBUG
@@ -668,6 +677,14 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     #if DEBUG
     private static let turnProbe =
         ProcessInfo.processInfo.arguments.contains("-uitestTurnProbe")
+    /// `-uitestSlowFirstTurn` (Debug only): the first programmatic turn runs
+    /// at a third of its speed, and every turn after it at full speed. A UI
+    /// test's next gesture comes ~0.4 s after the last — about a whole
+    /// turn — so this puts it mid-slide, with what it starts at real speed.
+    private var slowTurn = ProcessInfo.processInfo.arguments.contains("-uitestSlowFirstTurn")
+    private var chaseTimeScale: Double { slowTurn ? 0.3 : 1 }
+    #else
+    private var chaseTimeScale: Double { 1 }
     #endif
 
     private func accessibilityTurn(_ intent: TapIntent) {
