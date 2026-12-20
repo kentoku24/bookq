@@ -642,14 +642,32 @@ final class ReaderSessionTests: XCTestCase {
         await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 2 }
     }
 
-    func testAnimatedTurnSavesOnlyAfterSettle() async {
+    /// The resume point follows the counter: an animated turn saves its
+    /// target without waiting for the strip to settle (web snapTo parity),
+    /// so a process ended before the settle does not resume a page back.
+    func testAnAnimatedTurnSavesItsTargetBeforeTheSettle() async {
         let engine = RecordingEngine()
         let s = await loaded("Other", engine: engine)
         s.turn(.next)
-        try? await Task.sleep(nanoseconds: 800_000_000)
-        XCTAssertNil(progress.entries["Other"], "an in-flight turn has not landed yet")
-        s.engineDidSettle(on: 1)
+        XCTAssertEqual(engine.scrolls.last, .init(spread: 1, animated: true))
+        XCTAssertEqual(s.counterText, "2 / 4")
+        // The recording engine never reports a landing.
         await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    /// A burst of turns saves during the burst: the save armed by its first
+    /// turn is not pushed back by the next ones.
+    func testABurstOfTurnsSavesWhileItGoesOn() async {
+        let s = await loaded("Long", engine: RecordingEngine())
+        let start = Date()
+        var page = 2
+        while Date().timeIntervalSince(start) < 1.2 {
+            s.goTo(page: page, animated: false)
+            page = page == 2 ? 3 : 2
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNotNil(progress.entries["Long"], "saved during the burst, not only after it")
+        s.close()
     }
 
     // MARK: - Prefetch heading

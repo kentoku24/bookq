@@ -786,6 +786,11 @@ final class ReaderSession {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
+        // The resume point follows the counter from the turn's start, as the
+        // web's snapTo does: waiting for the strip to settle let a process
+        // ended mid-turn (a crash, a kill without a scene change) resume
+        // one page back.
+        scheduleSave()
         if let engine {
             let landingsBefore = landings
             engine.scroll(to: s, animated: animated)
@@ -982,12 +987,17 @@ final class ReaderSession {
 
     // MARK: - Progress
 
+    /// Saves `saveDelay` after the first request of a burst. An armed save
+    /// reads `currentIdx` when it fires, so a further turn or the landing
+    /// must not push it back: re-arming made a burst of turns save only
+    /// after its end, and a turn only after tap + settle + the delay.
     private func scheduleSave() {
-        saveTask?.cancel()
+        guard saveTask == nil else { return }
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: Self.saveDelay)
-            guard !Task.isCancelled else { return }
-            self?.saveNow()
+            guard !Task.isCancelled, let self else { return }
+            self.saveTask = nil
+            self.saveNow()
         }
     }
 
