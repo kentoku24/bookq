@@ -156,7 +156,11 @@ private struct StorageSections: View {
         .task { imageCacheBytes = await ImagePipeline.shared.diskUsageBytes() }
 
         Section("オフライン保存") {
-            LabeledContent("合計", value: offlineText)
+            if let library = model.library {
+                OfflineStorageTotal(library: library)
+            } else {
+                LabeledContent("合計", value: offlineText)
+            }
         }
     }
 
@@ -168,11 +172,10 @@ private struct StorageSections: View {
     /// The same count as the ⋯ menu and the Downloads tab
     /// (`LibraryStore.downloadSummary`); before a library exists, the
     /// records themselves.
+    /// Before a library exists: the records themselves.
     private var offlineText: String {
-        let summary = model.library?.downloadSummary()
-            ?? DownloadGroup.Summary(works: offline.workCount, bytes: offline.totalBytes)
-        let size = ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file)
-        return "\(summary.works) 作品・\(size)"
+        let size = ByteCountFormatter.string(fromByteCount: offline.totalBytes, countStyle: .file)
+        return "\(offline.workCount) 作品・\(size)"
     }
 }
 
@@ -197,5 +200,23 @@ private struct VersionSection: View {
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
         return "\(short) (\(build))"
+    }
+}
+
+/// 「オフライン保存 合計」 — the count the ⋯ menu and the Downloads tab show
+/// (`LibraryStore.downloadSummary`). Its own view so it observes the
+/// library: works are grouped by the tree, which a refresh can change
+/// while Settings is open.
+private struct OfflineStorageTotal: View {
+    @ObservedObject var library: LibraryStore
+    /// Observed here too: a hide/unhide or a change of connectivity
+    /// recounts (they decide which works count).
+    @EnvironmentObject private var visibility: VisibilityStore
+    @EnvironmentObject private var online: OnlineStatusStore
+
+    var body: some View {
+        let summary = library.downloadSummary()
+        let size = ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file)
+        LabeledContent("合計", value: "\(summary.works) 作品・\(size)")
     }
 }
