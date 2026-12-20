@@ -387,6 +387,33 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// A keyed answer that lands after another task's answer stopped the
+    /// asking lifts the stop: its sizes are kept and the asking goes on.
+    func testAKeyedAnswerAfterTheStopLiftsIt() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
+                                          "sizes": [["w": 10, "h": 15]]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        // Async: a sleeping sync handler would hold every other answer too.
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            if req.url?.query?.hasSuffix("c3") == true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                return sized
+            }
+            return noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c3"), animated: false)   // c3 (slow, sized), then c4
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // the retry of c2: no key
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        await waitUntil(timeout: 3) { !s.sizesUnavailable }
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c4") }
+        s.close()
+    }
+
     /// Global index of a Lib/Many chapter's page (spacers sit between).
     private func manyPage(_ s: ReaderSession, _ chapter: String) -> Int {
         s.work?.images.firstIndex { !$0.isSpacer && $0.folder == "Lib/Many/\(chapter)" } ?? -1

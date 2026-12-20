@@ -183,7 +183,13 @@ final class ReaderSession {
     /// retry — and decides `sizesUnavailable`.
     private func noteServerAnswer(_ listing: ImagesResponse, leaf: String, retry: Bool) {
         if !retry { answeredLeaves.insert(leaf) }
-        if listing.sizes != nil { serverSendsSizes = true }
+        if listing.sizes != nil {
+            // A server that sends the key is never given up on — not even
+            // when the key lands after another task's answer stopped the
+            // asking: the stop is lifted and this answer's sizes are kept.
+            serverSendsSizes = true
+            sizesUnavailable = false
+        }
         guard !serverSendsSizes, !listing.images.isEmpty,
               !Self.isArchiveLeaf(leaf) else { return }
         if retry {
