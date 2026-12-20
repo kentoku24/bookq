@@ -85,14 +85,13 @@ struct ShellToast: ViewModifier {
 
     /// The newer of the offline store's toast and the app's notice: a
     /// lingering download toast hid a refusal the user had just caused.
+    /// The stamps outlive the texts, so one overtaken by a newer one stays
+    /// down even after the newer one clears (its own clock may run longer).
     static func shown(toast: String?, toastAt: Date, notice: String?,
                       noticeAt: Date) -> (text: String, fromNotice: Bool)? {
-        switch (toast, notice) {
-        case let (t?, n?): return noticeAt >= toastAt ? (n, true) : (t, false)
-        case let (t?, nil): return (t, false)
-        case let (nil, n?): return (n, true)
-        case (nil, nil): return nil
-        }
+        if let notice, noticeAt >= toastAt { return (notice, true) }
+        if let toast, toastAt > noticeAt { return (toast, false) }
+        return nil
     }
 
     func body(content: Content) -> some View {

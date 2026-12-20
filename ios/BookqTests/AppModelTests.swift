@@ -134,6 +134,11 @@ final class AppModelTests: XCTestCase {
                                         notice: "n", noticeAt: early)?.fromNotice, true)
         XCTAssertNil(ShellToast.shown(toast: nil, toastAt: .distantPast,
                                       notice: nil, noticeAt: .distantPast))
+        // Overtaken, then the newer one clears first: the older stays down.
+        XCTAssertNil(ShellToast.shown(toast: "削除しました", toastAt: early,
+                                      notice: nil, noticeAt: late))
+        XCTAssertNil(ShellToast.shown(toast: nil, toastAt: late,
+                                      notice: "オフラインのため読めません", noticeAt: early))
     }
 
     /// The presentation host's report is kept so a LibraryStore built
