@@ -141,7 +141,7 @@ final class ReaderSession {
     /// only for these: one sent while the first is still on its way, or
     /// after it failed, is still a first ask (by the time that one is
     /// answered the server may not have measured the folder yet).
-    @ObservationIgnored private var answeredLeaves: ServerPathSet = []
+    @ObservationIgnored private(set) var answeredLeaves: ServerPathSet = []
     /// Some answer carried a `sizes` key: the server measures (#735), and a
     /// missing key only means a folder it has not measured yet.
     @ObservationIgnored private var serverSendsSizes = false

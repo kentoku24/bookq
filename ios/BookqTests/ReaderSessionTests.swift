@@ -288,10 +288,13 @@ final class ReaderSessionTests: XCTestCase {
         }
         let host = "sizes-\(UUID().uuidString.lowercased())"
         let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
-        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 2 }
-        for _ in 0..<3 { s.turn(.next) }   // into ch2
         // The stub records a request before answering it: wait for the
-        // retry's answer itself, or ch1 could be entered before it lands.
+        // answers themselves. Entering ch2 before its first answer lands
+        // makes that ask a first one, not the retry.
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Series/ch2") }
+        for _ in 0..<3 { s.turn(.next) }   // into ch2
+        // Likewise, ch1 entered before the retry's answer lands would be
+        // retried too.
         await waitUntil(timeout: 3) { s.sizesUnavailable }
         s.turn(.next)
         s.turn(.previous)
