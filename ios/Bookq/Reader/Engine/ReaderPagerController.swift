@@ -412,11 +412,14 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     /// Covers the screen beyond `PagerStrip.peekWindowHalfWidth` while the
-    /// peek strip shows at 1× (zoomed, the content is scaled and the bands
-    /// would hide it).
+    /// peek strip shows at 1× — not while zoomed in (the content is scaled
+    /// and the bands would hide it), nor under a pinch below 1× on its way
+    /// to the overview (the shrinking strip pulls the pages two away in,
+    /// and fixed bands would cut them straight down).
     private func updateCurtains() {
         let width = layoutSize.width
-        let side = peekActive && !zoomed
+        let atOneX = abs(zoomScrollView.zoomScale - 1) <= 0.01
+        let side = peekActive && atOneX
             ? max(0, width / 2 - strip.peekWindowHalfWidth) : 0
         leftCurtain.isHidden = side <= 0
         rightCurtain.isHidden = side <= 0
@@ -998,6 +1001,8 @@ extension ReaderPagerController: UIScrollViewDelegate {
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard scrollView === zoomScrollView else { return }
         syncZoomState()
+        // Below 1× (a pinch toward the overview) `zoomed` stays false.
+        if peekActive { updateCurtains() }
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?,
