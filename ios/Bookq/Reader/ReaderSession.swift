@@ -133,9 +133,11 @@ final class ReaderSession {
     /// Leaves whose page sizes are all known (a complete `sizes` answer).
     /// By bytes, like every leaf key: NFC and NFD siblings are two chapters.
     @ObservationIgnored private var sizedLeaves: ServerPathSet = []
-    /// Size requests sent per leaf this session: a leaf is asked once,
-    /// plus one retry when the reader enters its chapter (a cold folder's
-    /// first answer is partial while the server is still measuring).
+    /// Size requests per leaf this session, at most two: the first ask (as
+    /// the current chapter or a neighbour) and one retry when the reader
+    /// enters its chapter (a cold folder's first answer is partial while
+    /// the server is still measuring). Counted before a task sends; what
+    /// it never sends goes back (`giveBack`).
     @ObservationIgnored private var sizeAttempts: ServerPathMap<Int> = [:]
     /// Leaves whose first server answer has arrived. A next ask is a retry
     /// only for these: one sent while the first is still on its way, or
@@ -145,30 +147,19 @@ final class ReaderSession {
     /// Some answer carried a `sizes` key: the server measures (#735), and a
     /// missing key only means a folder it has not measured yet.
     @ObservationIgnored private var serverSendsSizes = false
-    /// Plain, non-empty folders whose first server answer had no `sizes` key.
-    @ObservationIgnored private var firstAnswersWithoutSizes: ServerPathSet = []
-    /// That many first answers without the key, from a server that never
-    /// sent it, and no new leaf is asked: jumps to far chapters ask new
-    /// leaves without ever retrying one. Instead one answered leaf is asked
-    /// again (`sizeProbeSent`), as a retry, and its answer decides.
-    private static let firstAnswersWithoutSizesLimit = 6
-    /// The retry asked once `firstAnswersWithoutSizesLimit` is reached is
-    /// on its way (one at a time). One that decides nothing — it failed, or
-    /// the folder came back empty — lets the next landing ask another
-    /// answered leaf; the one asked has had its two asks.
-    @ObservationIgnored private(set) var sizeProbeSent = false
     /// The session stops asking. Only for a server that never sent the key
     /// (the server of this tree: the key comes with #735, not merged), and
-    /// only from server answers for plain, non-empty folders (never the
+    /// only from a server answer for a plain, non-empty folder (never the
     /// downloaded-names stand-in): when a retry — the ask on entering a
-    /// chapter, or the one asked at `firstAnswersWithoutSizesLimit`, after
-    /// the leaf's first answer — has no key either. By then #735 has
-    /// usually measured the folder; when it has not (its measuring jobs
-    /// all busy, a slow disk) the session falls back to learning ratios at
-    /// decode, as with an old server, and the next session asks again. A
-    /// first answer alone decides nothing: the first batch — current
-    /// chapter and both neighbours — would otherwise end the asking before
-    /// any retry.
+    /// chapter, after the leaf's first answer — has no key either. By then
+    /// #735 has usually measured the folder; when it has not (its
+    /// measuring jobs all busy, a slow disk) the session falls back to
+    /// learning ratios at decode, as with an old server, and the next
+    /// session asks again. A first answer alone decides nothing: the first
+    /// batch — current chapter and both neighbours — would otherwise end
+    /// the asking before any retry. So an old server is asked each leaf
+    /// once at most until a retry happens: 2–3 asks reading on, one per
+    /// new chapter jumping around (never more than the chapters).
     @ObservationIgnored private(set) var sizesUnavailable = false
 
     /// An archive or PDF (or a folder inside one): the server never
@@ -197,13 +188,9 @@ final class ReaderSession {
             serverSendsSizes = true
             sizesUnavailable = false
         }
-        guard !serverSendsSizes, !listing.images.isEmpty,
+        guard retry, !serverSendsSizes, !listing.images.isEmpty,
               !Self.isArchiveLeaf(leaf) else { return }
-        if retry {
-            sizesUnavailable = true
-        } else {
-            firstAnswersWithoutSizes.insert(leaf)
-        }
+        sizesUnavailable = true
     }
 
     /// Chapter the last size request was made from (retry trigger).
@@ -497,7 +484,8 @@ final class ReaderSession {
     // MARK: - Page sizes
 
     /// Asks the server for the page sizes of the current chapter and its
-    /// neighbours (`/api/v1/images` `sizes`), once per leaf. Chapters built
+    /// neighbours (`/api/v1/images` `sizes`), once per leaf plus one retry
+    /// on entering its chapter (`sizeAttempts`). Chapters built
     /// from the tree carry names only, so without this every unseen page is
     /// laid out at a guessed ratio and re-laid out when its image arrives.
     /// Background and best-effort: failures (offline, an old server without
@@ -509,40 +497,18 @@ final class ReaderSession {
         let entered = current != sizeChapter
         sizeChapter = current
         let currentLeaf = work.chapters[safe: current]?.fullPath
-        let retriable = { (leaf: String) in
-            self.answeredLeaves.contains(leaf) && self.sizeAttempts[leaf, default: 0] == 1
-                && !self.sizedLeaves.contains(leaf) && !Self.isArchiveLeaf(leaf)
-        }
-        let leaves: [String]
-        let isProbe: Bool
-        if !serverSendsSizes,
-           firstAnswersWithoutSizes.count >= Self.firstAnswersWithoutSizesLimit {
-            // No new leaf: one answered leaf, the current one first, is
-            // asked again, and that retry decides (`sizesUnavailable`).
-            // With none left to ask (each had its two asks, failed ones
-            // too) nothing is sent — and nothing is decided: only an
-            // answer without the key stops the asking.
-            guard !sizeProbeSent,
-                  let probe = ([currentLeaf].compactMap { $0 } + Array(answeredLeaves))
-                      .first(where: retriable) else { return }
-            sizeProbeSent = true
-            leaves = [probe]
-            isProbe = true
-        } else {
-            leaves = [current, current + 1, current - 1]
-                .compactMap { work.chapters[safe: $0]?.fullPath }
-                .filter { leaf in
-                    guard !sizedLeaves.contains(leaf), !Self.isArchiveLeaf(leaf) else { return false }
-                    switch sizeAttempts[leaf, default: 0] {
-                    case 0: return true
-                    // One retry on entering the chapter: by now the server has
-                    // finished measuring what its first answer left out.
-                    case 1: return entered && currentLeaf.map { ServerPath.same(leaf, $0) } == true
-                    default: return false
-                    }
+        let leaves = [current, current + 1, current - 1]
+            .compactMap { work.chapters[safe: $0]?.fullPath }
+            .filter { leaf in
+                guard !sizedLeaves.contains(leaf), !Self.isArchiveLeaf(leaf) else { return false }
+                switch sizeAttempts[leaf, default: 0] {
+                case 0: return true
+                // One retry on entering the chapter: by now the server has
+                // finished measuring what its first answer left out.
+                case 1: return entered && currentLeaf.map { ServerPath.same(leaf, $0) } == true
+                default: return false
                 }
-            isProbe = false
-        }
+            }
         guard !leaves.isEmpty else { return }
         let retries = ServerPathSet(leaves.filter {
             sizeAttempts[$0, default: 0] == 1 && answeredLeaves.contains($0)
@@ -556,19 +522,15 @@ final class ReaderSession {
                 // this one waited to start, or after its last ask failed:
                 // send nothing more then.
                 if self?.sizesUnavailable == true {
-                    self?.giveBack(leaves[i...], probe: isProbe)
+                    self?.giveBack(leaves[i...])
                     return
                 }
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
-                // The re-ask is back, whatever it decides: one that decides
-                // nothing (it failed, or the folder came back empty) lets
-                // the next landing ask another answered leaf.
-                if isProbe { self.sizeProbeSent = false }
                 guard let listing else { continue }
                 self.noteServerAnswer(listing, leaf: leaf, retry: retries.contains(leaf))
                 if self.sizesUnavailable {
-                    self.giveBack(leaves[(i + 1)...], probe: false)
+                    self.giveBack(leaves[(i + 1)...])
                     return
                 }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
@@ -583,11 +545,10 @@ final class ReaderSession {
     /// stopped first: their counts go back, so a stop lifted later (a keyed
     /// answer from another task) asks them as if the stop never happened —
     /// as neighbours, and once more on entering.
-    private func giveBack(_ rest: ArraySlice<String>, probe: Bool) {
+    private func giveBack(_ rest: ArraySlice<String>) {
         for leaf in rest {
             sizeAttempts[leaf, default: 0] = max(0, sizeAttempts[leaf, default: 0] - 1)
         }
-        if probe { sizeProbeSent = false }
     }
 
     /// The load `generation` is still the session's current one.
