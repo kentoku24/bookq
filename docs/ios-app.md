@@ -967,11 +967,12 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。
-- `ReaderSession` が `Presentation`（work/currentIdx/pageAR/spreadOffset/
-  landscapeSpread/direction/urlFor）を `ExternalDisplayStore.shared` に公開。
+- `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/spreadOffset/
+  landscapeSpread/landscapePeek/direction/urlFor）を `ExternalDisplayStore.shared` に公開。
   リーダー本体（`ReaderSessionView`）は `ExternalDisplayStore` を observe しない。observe するのは
-  tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier`（`userEnabled` と接続の
-  可否を読む）で、modifier が公開のたびに描き直しても、渡された中身のリーダーは描き直さない。
+  tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier`（`userEnabled` を読み、
+  接続の可否は `onAvailabilityChange` でストアに報告する）で、modifier が公開のたびに描き直しても、
+  渡された中身のリーダーは描き直さない。
   paired（dual-reader）中は投影しない（solo リーダーのみ）。
 - iOS <27 では accessory API が無いため外部投影は無効（tv ボタン非表示）。
 

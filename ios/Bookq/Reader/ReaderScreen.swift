@@ -24,8 +24,8 @@ struct ReaderScreen: View {
         ReaderSessionView(session: holder.session(make: makeSession))
             // External display: the accessory declares on the reader so the
             // attached screen leaves mirroring only while a book is open.
-            // The modifier observes the store (it reads `userEnabled` and
-            // the attach state) and re-renders on every published
+            // The modifier observes the store (it reads `userEnabled`; the
+            // attach state it reports) and re-renders on every published
             // presentation; `content` — the reader — is passed in and does
             // not. `model.external`, not an environment subscription, keeps
             // ReaderScreen itself out of it.

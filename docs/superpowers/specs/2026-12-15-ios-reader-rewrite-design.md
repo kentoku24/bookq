@@ -261,8 +261,8 @@ ReaderView.swift / VerticalSlider.swift   削除
 - **章**: `currentIdx` の章が変わったら `chapterBanner` に章名を 1.5 秒出し、selection ハプティクスを鳴らす。
 - **クローム**: 開いた直後は表示する (UI テストの前提)。ページ送り (タップ・スワイプ・キー) が起きたら隠す。中央タップで切り替える。
 - **向きとモード**: `pageMode = ReaderWork.pageMode(for: viewport, landscapeSpread: prefs.landscapeSpread)`。変わったら `withMode` で spreads を作り直し、`spreadOf(currentIdx)` を保って `engine.reloadLayout`。spread を出るときに `spreadOffset = 0`、spread に入るときは `currentIdx` を偶数に丸める (従来どおり)。
-- **先読み**: 着地ごとに `PrefetchPlan.pages(around:)` の URL を `.fit(画面画素)` で `pipeline.prefetch` する。
-- **外部ディスプレイ**: めくりの開始（カウンタと同時）・着地・アスペクト比判明・再構成のたびに `ExternalDisplayStore.Presentation` を公開する (従来と同じ構造)。リーダー本体 (`ReaderSessionView`) は `ExternalDisplayStore` を observe しない。observe するのは tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier` (`userEnabled` と接続の可否を読むため) で、modifier が描き直しても中身のリーダーは描き直さない。
+- **先読み**: アニメーションするめくりの開始 (1 フレーム後) と着地で、`PrefetchPlan.pages(around:)` の URL を `.fit(画面画素)` で `pipeline.prefetch` する。
+- **外部ディスプレイ**: めくりの開始（カウンタと同時）・着地・アスペクト比判明・再構成のたびに `ExternalDisplayStore.Presentation` を公開する (従来と同じ構造)。リーダー本体 (`ReaderSessionView`) は `ExternalDisplayStore` を observe しない。observe するのは tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier` (`userEnabled` を読むため。接続の可否は `onAvailabilityChange` でストアに報告する) で、modifier が描き直しても中身のリーダーは描き直さない。
 - **画面消灯**: `prefs.keepScreenOn` のとき、表示中は `UIApplication.shared.isIdleTimerDisabled = true`。閉じたら元に戻す。
 
 ### 6.3 エンジン (UIKit)
