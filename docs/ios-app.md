@@ -513,7 +513,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   「最初から読む」。
 - 検索: サーバーのメタデータ検索（作品）に、ツリーのフォルダ名一致（NFC・大文字小文字
   無視・最大 100 件、「フォルダ名で一致」節）を加える。フォルダ名一致はオフラインでも
-  使える（ダウンロード済みの枝のみ）。作品の検索がどうなったか（`SearchModel.serverStatus`）
+  使える（ダウンロード済みの枝のみ）。作者・タグのチップはフォルダ名一致にも当てる
+  （`BrowseModel.matchesFacets`、web の `nodeMatchesFilters` と同じ規則で `subtree_facets` を
+  見る。キーの中は OR、キーの間は AND。facets の無いフォルダは、チップがあるときは外す）。
+  作品の検索がどうなったか（`SearchModel.serverStatus`）
   で結果の画面を出し分ける。失敗（エラー、索引の作成待ちで諦めた）は「作品の検索に
   失敗しました」と「再試行」、オフラインで飛ばしたときは「オフライン: ダウンロード済みの
   フォルダ名だけを検索しています」を添え、「一致する結果がありません」は検索して 0 件の

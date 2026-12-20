@@ -172,6 +172,25 @@ final class SearchModelTests: XCTestCase {
         XCTAssertTrue(model.active, "search mode stays engaged")
     }
 
+    /// The artist/tag chips narrow the folder-name matches too: a folder
+    /// whose subtree facets miss a chip is left out, one without facets
+    /// cannot be judged and is left out; with no chips all match.
+    func testChipsNarrowFolderNameMatches() async {
+        let hokusai = FolderMatch(path: "A", node: TreeNode(
+            name: "A", type: "folder", subtreeFacets: ["artists": ["Hokusai"], "tags": []]),
+                                  chain: [])
+        let plain = folder("B")
+        let local = SearchModel(apiProvider: { nil }, localMatcher: { _ in [hokusai, plain] })
+        await local.search("x")
+        XCTAssertEqual(local.localMatches.map(\.path), ["A", "B"])
+        local.artists = ["hokusai"]
+        await local.search("x")
+        XCTAssertEqual(local.localMatches.map(\.path), ["A"])
+        local.artists = ["hiroshige"]
+        await local.search("x")
+        XCTAssertTrue(local.localMatches.isEmpty)
+    }
+
     /// The results screen tells a failed or skipped works search from one
     /// that found nothing: all three left the results empty, and the
     /// screen said 「一致する結果がありません」 for each.

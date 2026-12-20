@@ -87,7 +87,11 @@ final class SearchModel: ObservableObject {
             serverStatus = .idle
             return
         }
-        localMatches = localMatcher(query)
+        // The chips narrow the folder-name matches too (web
+        // `nodeMatchesFilters`), not only the works the server returns.
+        localMatches = localMatcher(query).filter {
+            BrowseModel.matchesFacets($0.node.subtreeFacets, artists: artists, tags: tags)
+        }
         active = true
         guard isOnline(), let api = apiProvider() else {
             dropStaleResults(for: query)

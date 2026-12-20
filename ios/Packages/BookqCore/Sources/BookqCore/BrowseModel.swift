@@ -10,6 +10,23 @@ public enum BrowseModel {
     }
 
     /// `folderHasOnlyImages`: children exist and every child is type "image".
+    /// Whether a folder passes the search's artist/tag chips, judged on
+    /// its `subtree_facets` — web `nodeMatchesFilters`: within a key any
+    /// chip may match (OR), across keys all must (AND), each a case-
+    /// insensitive substring of a value. A folder with no facets passes
+    /// only while no chip is set.
+    public static func matchesFacets(_ facets: [String: [String]]?,
+                                     artists: Set<String>, tags: Set<String>) -> Bool {
+        guard !artists.isEmpty || !tags.isEmpty else { return true }
+        guard let facets else { return false }
+        func group(_ values: [String]?, _ chips: Set<String>) -> Bool {
+            guard !chips.isEmpty else { return true }
+            let values = (values ?? []).map { $0.lowercased() }
+            return chips.contains { chip in values.contains { $0.contains(chip.lowercased()) } }
+        }
+        return group(facets["artists"], artists) && group(facets["tags"], tags)
+    }
+
     public static func hasOnlyImages(_ node: TreeNode) -> Bool {
         guard let children = node.children, !children.isEmpty else { return false }
         return children.allSatisfy { $0.isImage }
