@@ -617,6 +617,58 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(s.loading)
     }
 
+    /// The menu's 再読み込み (a server rescan) during a running load waits
+    /// for it and then fetches the whole tree: before, its load returned at
+    /// once and the rescanned tree waited for the next poll.
+    func testRefreshDuringLoadWaitsThenFetchesTheWholeTree() async throws {
+        let gate = ResponseGate()
+        let first = StubURLProtocol.json(envelope(1))
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+            ["name": "作品B", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+        ]])
+        let ok = StubURLProtocol.json([:])
+        StubURLProtocol.asyncHandler = { req in
+            if req.url?.path == "/api/v1/index/refresh" { return ok }
+            guard req.url?.path == "/api/v1/tree" else {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            if await gate.claimFirst() {
+                await gate.wait()
+                return first
+            }
+            return second
+        }
+        let s = LibraryStore(api: api())
+        let poll = Task { await s.load() }
+        var waited = 0
+        while treeRequests().isEmpty, waited < 500 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+            waited += 1
+        }
+        XCTAssertTrue(s.loading, "the poll's load is in flight")
+
+        var menuDone = false
+        let menu = Task { await s.refresh(); menuDone = true }
+        waited = 0
+        while s.loadWaiterCountForTesting == 0, !menuDone, waited < 1500 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+            waited += 1
+        }
+        XCTAssertFalse(menuDone, "the rescan's load must wait, not drop its fetch")
+
+        await gate.open()
+        await poll.value
+        await menu.value
+        let trees = treeRequests()
+        XCTAssertEqual(trees.count, 2, "fetched again after the running load")
+        XCTAssertFalse(trees.last?.url?.query?.contains("since") ?? false,
+                       "the whole tree, not a delta")
+        XCTAssertEqual(s.generation, 2)
+        XCTAssertEqual(s.tree.map(\.name), ["作品A", "作品B"])
+        XCTAssertFalse(s.loading)
+    }
+
     // MARK: - Local folder-name search (spec 7.4)
 
     /// Series/vol1, Series/vol2, Other, and a name written with a

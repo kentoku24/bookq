@@ -229,11 +229,7 @@ final class LibraryStore: ObservableObject {
     /// then fetches once more — that load may have been sent before the
     /// change the user is pulling for, so it cannot stand in for this one.
     func reload() async {
-        while loading {
-            await withCheckedContinuation { loadWaiters.append($0) }
-        }
-        // No suspension between the check above and `load` setting
-        // `loading` (both on the main actor), so no poll can slip in.
+        await waitForRunningLoad()
         await load(force: true, refreshVisibility: false)
         // Same for visibility: a GET the poll sent before the pull cannot
         // answer it.
@@ -241,14 +237,30 @@ final class LibraryStore: ObservableObject {
     }
 
     /// POST /api/v1/index/refresh (server rescan) then reload unconditionally.
+    /// Like a pull, it waits for a running load first: `load` returns at
+    /// once while one runs, so the rescan's tree was dropped until the next
+    /// poll (and that load set `loadedOnce` back, making the poll a delta).
     func refresh() async {
         do { try await api.refresh() } catch {
             self.error = error.localizedDescription
             return
         }
+        await waitForRunningLoad()
         loadedOnce = false
         await load(force: true)
     }
+
+    /// Returns once no load runs. No suspension lies between the return and
+    /// the caller's `load` setting `loading` (both on the main actor), so no
+    /// poll can slip in between.
+    private func waitForRunningLoad() async {
+        while loading {
+            await withCheckedContinuation { loadWaiters.append($0) }
+        }
+    }
+
+    /// Callers parked in `waitForRunningLoad` (tests).
+    var loadWaiterCountForTesting: Int { loadWaiters.count }
 
     // MARK: - Queries
 
