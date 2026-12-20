@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import UIKit
 import XCTest
 @testable import Bookq
@@ -624,6 +625,25 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(external.presentation?.currentIdx, 3, "a burst reaches the display too")
     }
 
+    /// An animated turn the engine makes instant (Reduce Motion, a finger
+    /// dragging, no window) settles inside `scroll`: it lands once, and the
+    /// turn-start run does not repeat the landing's publish and prefetch.
+    func testATurnTheEngineMadeInstantLandsOnce() async {
+        let external = ExternalDisplayStore()
+        external.markAccessoryPresented()
+        let engine = SettlingEngine()
+        let s = await loaded("Long", external: external)
+        s.engine = engine
+        engine.session = s
+        var publishes = 0
+        let watch = external.$presentation.dropFirst().sink { _ in publishes += 1 }
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(external.presentation?.currentIdx, 1)
+        XCTAssertEqual(publishes, 1, "the landing publishes once; nothing runs after it")
+        watch.cancel()
+    }
+
     /// With no display connected a turn does not publish until it settles
     /// (no projection to keep up with; `landed()` keeps the presentation
     /// current for a display that attaches later).
@@ -717,6 +737,17 @@ final class ReaderSessionTests: XCTestCase {
 
 /// Engine double: records every command, never settles on its own.
 @MainActor
+/// An engine that turns every scroll into an instant move and settles at
+/// once, inside `scroll` — what ReaderPagerController does under Reduce
+/// Motion, a dragging finger or no window.
+private final class SettlingEngine: ReaderEngine {
+    weak var session: ReaderSession?
+    func reloadLayout(scrollTo spread: Int) {}
+    func scroll(to spread: Int, animated: Bool) { session?.engineDidSettle(on: spread) }
+    func resetZoom(animated: Bool) {}
+    func pageGeometryChanged() {}
+}
+
 private final class RecordingEngine: ReaderEngine {
     struct Scroll: Equatable {
         var spread: Int

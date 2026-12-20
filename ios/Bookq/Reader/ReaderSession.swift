@@ -732,11 +732,19 @@ final class ReaderSession {
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
         if let engine {
+            let landingsBefore = landings
             engine.scroll(to: s, animated: animated)
             // Animated moves land when the engine reports the settle; until
             // then the turn-start effects keep the display and the prefetch
-            // window with the counter. An instant move lands right here.
-            if animated { scheduleTurnStartEffects() } else { landed() }
+            // window with the counter. An instant move lands right here — and
+            // so does an animated one the engine made instant (Reduce
+            // Motion, a dragging finger, no window): it settled inside
+            // `scroll`, and the turn-start run would repeat the landing.
+            if !animated {
+                landed()
+            } else if landings == landingsBefore {
+                scheduleTurnStartEffects()
+            }
         } else {
             landed()
         }
@@ -865,6 +873,7 @@ final class ReaderSession {
     /// warm the neighbourhood, update the external display.
     private func landed() {
         guard !closed else { return }
+        landings &+= 1
         scheduleSave()
         prefetchAround()
         publishExternal()
@@ -874,6 +883,8 @@ final class ReaderSession {
 
     /// A `scheduleTurnStartEffects` hop is queued.
     @ObservationIgnored private var turnStartPending = false
+    /// Counts `landed()` (`move` tells whether `scroll` already settled).
+    @ObservationIgnored private var landings = 0
 
     private func prefetchAround() {
         guard !closed, work != nil else { return }
