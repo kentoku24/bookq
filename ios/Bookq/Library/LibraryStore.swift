@@ -610,6 +610,16 @@ final class LibraryStore: ObservableObject {
             inFlightKey: inFlightWorkKey(for:))
     }
 
+    /// The count every screen shows for the downloads — the ⋯ menu,
+    /// Settings and the Downloads tab heading: the works with saved pages,
+    /// grouped and filtered as the Downloads tab lists them, and their
+    /// bytes. They counted three ways (leaf records as 件, groups as 作品
+    /// with in-flight rows included), so one download of a 3-volume series
+    /// read 3 in one place and 1 in another.
+    func downloadSummary() -> DownloadGroup.Summary {
+        DownloadGroup.summary(downloadGroups())
+    }
+
     /// The visibility store when it filters (normal mode, a judgment that
     /// can complete) — nil under showAll and spec §9 fail-open, where the
     /// browse levels show everything too.
@@ -645,6 +655,19 @@ struct DownloadGroup: Identifiable, Equatable {
     var id: String { ServerPath.key(key) }
 
     var isComplete: Bool { pageCount > 0 && cachedCount >= pageCount }
+
+    struct Summary: Equatable {
+        var works: Int
+        var bytes: Int64
+    }
+
+    /// Works with saved pages and their bytes. A download still waiting
+    /// for its first leaf has a row but nothing saved, so it is not
+    /// counted yet.
+    static func summary(_ groups: [DownloadGroup]) -> Summary {
+        let saved = groups.filter { $0.cachedCount > 0 }
+        return Summary(works: saved.count, bytes: saved.reduce(0) { $0 + $1.bytes })
+    }
     var fraction: Double {
         pageCount > 0 ? min(1, Double(cachedCount) / Double(pageCount)) : 0
     }

@@ -180,7 +180,7 @@ struct LibraryView: View {
                 Button { Task { await model.library?.refresh() } } label: {
                     Label("再読み込み", systemImage: "arrow.clockwise")
                 }
-                OfflineStorageMenuRow()
+                OfflineStorageMenuRow(library: model.library)
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -339,12 +339,16 @@ extension BrowseRoute: Identifiable {
 /// stack it holds — does not re-render each time a download records a
 /// chapter.
 private struct OfflineStorageMenuRow: View {
-    @Environment(OfflineStore.self) private var offline
+    /// Not observed: the row reads the offline records through it
+    /// (`downloadSummary`), which Observation follows per record change.
+    let library: LibraryStore?
+    /// Observed so a hide/unhide recounts (hidden works are not counted).
+    @EnvironmentObject private var visibility: VisibilityStore
 
     var body: some View {
-        if offline.workCount > 0 {
+        if let summary = library?.downloadSummary(), summary.works > 0 {
             Divider()
-            Text("オフライン: \(offline.workCount) 件・\(ByteCountFormatter.string(fromByteCount: offline.totalBytes, countStyle: .file))")
+            Text("オフライン: \(summary.works) 作品・\(ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file))")
         }
     }
 }

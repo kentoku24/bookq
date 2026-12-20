@@ -750,6 +750,26 @@ final class LibraryStoreTests: XCTestCase {
                        "showAll lists it, so it can still be deleted")
     }
 
+    /// The ⋯ menu, Settings and the Downloads tab heading show one count:
+    /// works with saved pages (a 2-volume series is 1, not 2 leaf records),
+    /// hidden works left out like the rows, a download still waiting for
+    /// its first leaf not counted yet. They read 2 件 / 1 作品 / 1 作品.
+    func testDownloadSummaryCountsWorksLikeTheDownloadsTab() async throws {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = OfflineStore(apiProvider: { nil }, root:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("off-\(UUID().uuidString)", isDirectory: true))
+        s.offline?.testPut(leafRec("Series/vol1"))
+        s.offline?.testPut(leafRec("Series/vol2"))
+        s.offline?.testPut(leafRec("Other"))
+
+        XCTAssertEqual(s.downloadSummary(), DownloadGroup.Summary(works: 2, bytes: 3))
+        XCTAssertEqual(s.downloadSummary(), DownloadGroup.summary(s.downloadGroups()))
+        XCTAssertEqual(DownloadGroup.summary(DownloadGroup.build(
+            records: [:], inFlight: ["New/ep1"], workKey: { $0 })).works, 0,
+                       "an in-flight row with nothing saved is not counted")
+    }
+
     /// One group per work: leaves summed and naturally ordered, newest
     /// download first, in-flight downloads without a record listed first.
     func testDownloadGroupsPerWork() {

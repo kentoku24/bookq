@@ -116,14 +116,15 @@ private struct DownloadsList: View {
         return "「\(WorkTitle.of(pendingDelete.key, in: library).title)」を削除しますか？"
     }
 
+    /// Same count as the ⋯ menu and Settings (`DownloadGroup.summary`).
     private func summary(_ groups: [DownloadGroup]) -> some View {
-        let total = groups.reduce(Int64(0)) { $0 + $1.bytes }
+        let summary = DownloadGroup.summary(groups)
         return HStack {
-            Text("合計 \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+            Text("合計 \(ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file))")
                 .font(.headline)
                 .foregroundStyle(.primary)
             Spacer()
-            Text("\(groups.count) 作品")
+            Text("\(summary.works) 作品")
                 .font(.subheadline)
                 .foregroundStyle(Theme.secondaryText)
         }

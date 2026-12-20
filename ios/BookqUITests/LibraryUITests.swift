@@ -174,7 +174,7 @@ final class LibraryUITests: XCTestCase {
 
         app.buttons["layoutMenuBtn"].tap()
         let storage = app.descendants(matching: .any).matching(NSPredicate(
-            format: "label BEGINSWITH %@", "オフライン: 1 件")).firstMatch
+            format: "label BEGINSWITH %@", "オフライン: 1 作品")).firstMatch
         app.assertExists(storage, within: 10, "the library menu does not count the download")
         // A tap outside closes the menu; it does not reach what is below.
         app.navigationBars.firstMatch
