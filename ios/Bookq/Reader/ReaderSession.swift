@@ -179,9 +179,14 @@ final class ReaderSession {
         }
     }
 
+    /// Server answers handled by `noteServerAnswer` (tests wait on it: the
+    /// stub records a request before it answers).
+    @ObservationIgnored private(set) var sizeAnswersHandled = 0
+
     /// Records an answer the server sent for `leaf` — a first one or the
     /// retry — and decides `sizesUnavailable`.
     private func noteServerAnswer(_ listing: ImagesResponse, leaf: String, retry: Bool) {
+        sizeAnswersHandled += 1
         if !retry { answeredLeaves.insert(leaf) }
         if listing.sizes != nil {
             // A server that sends the key is never given up on — not even

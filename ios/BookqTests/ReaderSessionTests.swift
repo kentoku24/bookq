@@ -407,8 +407,8 @@ final class ReaderSessionTests: XCTestCase {
         let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
         await jumpThroughManyAsking(s, host: host)
         s.goTo(page: manyPage(s, "c2"), animated: false)   // the retry of c2: sized
-        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 9 }
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        // Handled, not just sent: until then c3 would not be asked.
+        await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 9 }
         s.goTo(page: manyPage(s, "c3"), animated: false)   // a new leaf is asked again
         await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c3") }
         XCTAssertFalse(s.sizesUnavailable)
@@ -433,8 +433,8 @@ final class ReaderSessionTests: XCTestCase {
             s.answeredLeaves.contains("Lib/Series/ch1") && s.answeredLeaves.contains("Lib/Series/ch2")
         }
         for _ in 0..<3 { s.turn(.next) }   // into ch2: its retry, still no key
-        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        // Handled, not just sent: before that the stop could not happen.
+        await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 3 }
         XCTAssertEqual(listingFolders(host: host).filter { $0 == "Lib/Series/ch2" }.count, 2)
         XCTAssertFalse(s.sizesUnavailable, "the server sent the key for ch1")
         s.close()
