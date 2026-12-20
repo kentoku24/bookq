@@ -55,7 +55,7 @@ final class ReaderSessionTests: XCTestCase {
     }
 
     /// Lib/Series/{ch1: 3 pages, ch2: 2 pages} concatenate as chapters
-    /// (depth ≥ 2); Other (4 pages) is a single-chapter work, Long
+    /// (depth ≥ 2), and so do Lib/Many/c1…c9 (1 page each); Other (4 pages) is a single-chapter work, Long
     /// (10 pages) one wide enough for the whole prefetch window.
     private static var tree: [TreeNode] {
         [
@@ -63,6 +63,8 @@ final class ReaderSessionTests: XCTestCase {
                 TreeNode(name: "Series", type: "folder", children: [
                     leaf("ch1", pages: 3), leaf("ch2", pages: 2),
                 ]),
+                TreeNode(name: "Many", type: "folder",
+                         children: (1...9).map { leaf("c\($0)", pages: 1) }),
             ]),
             leaf("Other", pages: 4),
             leaf("Long", pages: 10),
@@ -304,6 +306,33 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertTrue(ReaderSession.isArchiveLeaf("scan.pdf"))
         XCTAssertFalse(ReaderSession.isArchiveLeaf("Lib/Series/ch1"))
         XCTAssertFalse(ReaderSession.isArchiveLeaf("Lib/zip"))
+    }
+
+    /// Jumping to far chapters asks new leaves and never retries one, so
+    /// an old server's first answers end the asking too: after
+    /// `firstAnswersWithoutSizesLimit` (6) of them, nothing more is asked.
+    func testJumpsToFarChaptersStopAskingAnOldServer() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? noSizes : notFound
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        // Global index of a chapter's page (spacers sit between chapters).
+        func page(of chapter: String) -> Int {
+            s.work?.images.firstIndex { !$0.isSpacer && $0.folder == "Lib/Many/\(chapter)" } ?? -1
+        }
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 2 }  // c1, c2
+        s.goTo(page: page(of: "c5"), animated: false)                               // c5, c6, c4
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 5 }
+        s.goTo(page: page(of: "c8"), animated: false)                               // c8: the 6th
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        s.goTo(page: page(of: "c2"), animated: false)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(listingFolders(host: host).count, 6,
+                       "c1 c2, c5 c6 c4, c8 — then nothing: \(listingFolders(host: host))")
+        s.close()
     }
 
     /// `/api/v1/images` folders asked of `host`, in request order.
