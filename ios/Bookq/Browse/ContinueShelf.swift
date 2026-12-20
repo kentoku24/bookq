@@ -137,6 +137,7 @@ struct ContinueShelf: View {
         .buttonStyle(.plain)
         .accessibilityLabel([names.title, names.chapter].compactMap { $0 }.joined(separator: " "))
         .accessibilityValue("\(page) ページ目 / \(item.entry.total)")
+        .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
         .accessibilityIdentifier(sourceID)
     }
 

@@ -213,6 +213,7 @@ struct SelfTileCell: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("このフォルダを読む")
+            .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
             .accessibilityIdentifier("selfTile:\(path)")
             .accessibilityAddTraits(.isButton)
             .contextMenu {
