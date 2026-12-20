@@ -137,16 +137,17 @@ final class ReaderSession {
     /// plus one retry when the reader enters its chapter (a cold folder's
     /// first answer is partial while the server is still measuring).
     @ObservationIgnored private var sizeAttempts: ServerPathMap<Int> = [:]
-    /// Server answers (never the downloaded-names stand-in) for a plain,
-    /// non-empty folder that carried no `sizes` key. The server of this
-    /// tree never sends one (the field comes with #735, not merged), and
-    /// #735 leaves it out of a folder it has not measured yet — so one
-    /// answer says little, but asking an old server for every chapter and
-    /// again on entering it only costs requests. Two such answers stop the
-    /// asking for the rest of this session (`sizesUnavailable`).
-    @ObservationIgnored private var answersWithoutSizes = 0
-    private static let answersWithoutSizesLimit = 2
-    private var sizesUnavailable: Bool { answersWithoutSizes >= Self.answersWithoutSizesLimit }
+    /// The server answered a leaf's retry — the ask on entering its
+    /// chapter, after a first answer without sizes — with no `sizes` key
+    /// either, for a plain, non-empty folder (never the downloaded-names
+    /// stand-in). The server of this tree never sends the key (it comes
+    /// with #735, not merged); #735 leaves it out only of a folder it has
+    /// not measured yet, and has measured it by the retry. So the session
+    /// stops asking here: a first answer decides nothing (the first batch
+    /// — current chapter and both neighbours — would otherwise end the
+    /// asking before any retry), and an old server costs at most that
+    /// batch and one retry.
+    @ObservationIgnored private var sizesUnavailable = false
 
     /// An archive or PDF (or a folder inside one): the server never
     /// measures its pages, so its listing has no `sizes`, ever.
@@ -158,13 +159,12 @@ final class ReaderSession {
         }
     }
 
-    /// Counts a server answer for a plain, non-empty folder without a
-    /// `sizes` key (`answersWithoutSizes`). Only call it with an answer
-    /// the server sent.
-    private func noteServerAnswer(_ listing: ImagesResponse, leaf: String) {
+    /// A retry answer the server sent for a plain, non-empty folder with
+    /// no `sizes` key ends the asking (`sizesUnavailable`).
+    private func noteRetryAnswer(_ listing: ImagesResponse, leaf: String) {
         guard listing.sizes == nil, !listing.images.isEmpty,
               !Self.isArchiveLeaf(leaf) else { return }
-        answersWithoutSizes += 1
+        sizesUnavailable = true
     }
 
     /// Chapter the last size request was made from (retry trigger).
@@ -331,10 +331,11 @@ final class ReaderSession {
                 // Sizes that came with the listing shape the very first
                 // layout — no page lands at a guessed ratio.
                 adoptPageSizes(listing, leaf: leaf)
-                sizeAttempts[leaf, default: 0] += 1
+                // Only a server answer is the leaf's first ask: after the
+                // downloaded-names stand-in, the next ask is still a first
+                // one, not the retry that can end the asking.
+                if fromServer { sizeAttempts[leaf, default: 0] += 1 }
                 if listing.hasCompleteSizes { sizedLeaves.insert(leaf) }
-                // The downloaded-names stand-in says nothing of the server.
-                if fromServer { noteServerAnswer(listing, leaf: leaf) }
             }
         } catch {
             guard generation == loadGeneration, !closed else { return }
@@ -403,8 +404,6 @@ final class ReaderSession {
         return work.spreads.first?.first ?? 0
     }
 
-    /// Fresh listing, but a downloaded leaf never waits on a dead network:
-    /// the request is capped and the downloaded names stand in (no sizes).
     /// The leaf's listing, and whether the server sent it (false: the
     /// downloaded names stood in after the listing failed or timed out).
     private func listing(forLeaf leaf: String,
@@ -481,6 +480,7 @@ final class ReaderSession {
                 }
             }
         guard !leaves.isEmpty else { return }
+        let retries = ServerPathSet(leaves.filter { sizeAttempts[$0, default: 0] == 1 })
         for leaf in leaves { sizeAttempts[leaf, default: 0] += 1 }
         let generation = loadGeneration
         sizeTasks.append(Task { [weak self] in
@@ -489,8 +489,10 @@ final class ReaderSession {
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
                 guard let listing else { continue }
-                self.noteServerAnswer(listing, leaf: leaf)
-                if self.sizesUnavailable { return }
+                if retries.contains(leaf) {
+                    self.noteRetryAnswer(listing, leaf: leaf)
+                    if self.sizesUnavailable { return }
+                }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
                 guard self.adoptPageSizes(listing, leaf: leaf) else { continue }
                 self.engine?.pageGeometryChanged()

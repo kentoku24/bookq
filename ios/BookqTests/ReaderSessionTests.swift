@@ -271,11 +271,12 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
-    /// A server that sends no `sizes` key at all (this tree's server): two
-    /// such answers in a session stop the asking — no retry on entering the
-    /// next chapter, nothing for the chapters after. One answer does not
-    /// decide it (#735 leaves the key out of a folder it has not measured).
-    /// Archives and PDFs are never asked: their pages are not measured.
+    /// A server that sends no `sizes` key at all (this tree's server): the
+    /// first batch (the chapter and its neighbours) is asked, then the
+    /// retry on entering the next chapter — still no key — ends the asking
+    /// for the session. A first answer alone decides nothing: #735 leaves
+    /// the key out of a folder it has not measured yet, and the retry is
+    /// what picks its sizes up. Archives and PDFs are never asked.
     func testServerWithoutSizesStopsBeingAskedInTheSession() async {
         let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"]])
         let notFound = StubURLProtocol.json([:], status: 404)
@@ -285,10 +286,16 @@ final class ReaderSessionTests: XCTestCase {
         let host = "sizes-\(UUID().uuidString.lowercased())"
         let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
         await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 2 }
-        for _ in 0..<4 { s.turn(.next) }   // into ch2 and on
+        for _ in 0..<3 { s.turn(.next) }   // into ch2
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
+        s.turn(.next)
+        s.turn(.previous)
+        s.turn(.previous)                  // back into ch1, then ch2 again
+        s.turn(.next)
         try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(listingFolders(host: host), ["Lib/Series/ch1", "Lib/Series/ch2"],
-                       "two answers without the key, then nothing — no retry on entering ch2")
+        XCTAssertEqual(listingFolders(host: host),
+                       ["Lib/Series/ch1", "Lib/Series/ch2", "Lib/Series/ch2"],
+                       "the batch, one retry on entering ch2, then nothing")
         s.close()
 
         XCTAssertTrue(ReaderSession.isArchiveLeaf("Lib/Book.CBZ"))
