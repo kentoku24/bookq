@@ -33,15 +33,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         ReaderSession.pageGap(scale: scale)
     }
     nonisolated static let maxZoom: CGFloat = 4
-    nonisolated static let doubleTapZoomScale: CGFloat = 2.5
     /// Pinch-in that ends at or below this absolute scale (from 1×) opens
     /// the page overview.
     nonisolated static let overviewPinchScale: CGFloat = 0.6
     /// Over-pull past a zoomed page's edge that turns the page on release.
     nonisolated static let edgeTurnDistance: CGFloat = 60
-    /// A single centre tap waits this long for a possible second tap
-    /// (double-tap zoom) before toggling the chrome.
-    nonisolated static let chromeToggleDelay: Duration = .milliseconds(250)
     /// Programmatic jumps farther than this hop next to the target first
     /// instead of streaming every page in between past the reader.
     nonisolated static let maxAnimatedSpreads: CGFloat = 2
@@ -80,8 +76,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var dragStartOffset: CGPoint = .zero
     /// The current touch moved content past `tapSlop`, so it is a drag.
     private var touchPannedContent = false
-    /// The same verdict for the touch before (the first of a double tap).
-    private var previousTouchPanned = false
 
     /// A fast flick can page before its content has travelled `tapSlop`
     /// (the pan's start hysteresis eats the first points). A finger that
@@ -111,13 +105,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private var zoomed = false
     private var resolutionFactor: CGFloat = 1
-    private var pendingChromeToggle: Task<Void, Never>?
-    private var lastDoubleTapAt: CFTimeInterval = 0
     private var pinchStartZoom: CGFloat = 1
     private var overviewOpenedByPinch = false
 
     private let tapRecognizer = UITapGestureRecognizer()
-    private let doubleTapRecognizer = UITapGestureRecognizer()
     private let overviewPinchRecognizer = UIPinchGestureRecognizer()
     private let edgeFeedback = UIImpactFeedbackGenerator(style: .medium)
 
@@ -192,7 +183,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if let target = chase?.target { finishChase(at: target) }
-        cancelPendingChromeToggle()
     }
 
     override func viewDidLayoutSubviews() {
@@ -215,7 +205,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// every page load.
     func teardown() {
         stopChase()
-        cancelPendingChromeToggle()
         for view in spreadViews.values { view.prepareForReuse() }
         for view in spreadPool { view.prepareForReuse() }
     }
@@ -590,21 +579,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         spreadViews[focusSpread]?.setResolutionFactor(factor)
     }
 
-    private func zoomIn(at point: CGPoint) {
-        if let target = chase?.target { finishChase(at: target) }
-        let scale = Self.doubleTapZoomScale
-        let size = CGSize(width: zoomScrollView.bounds.width / scale,
-                          height: zoomScrollView.bounds.height / scale)
-        let rect = CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
-                          width: size.width, height: size.height)
-        let animate = !UIAccessibility.isReduceMotionEnabled
-        zoomScrollView.zoom(to: rect, animated: animate)
-        if !animate {
-            syncZoomState()
-            setResolutionFactor(DecodeMath.zoomResolutionFactor(forZoomScale: scale))
-        }
-    }
-
     // MARK: - Accessibility
 
     private func configureAccessibility() {
@@ -718,7 +692,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func keyTurn(_ intent: TapIntent) {
         guard readingKeysActive else { return }
-        cancelPendingChromeToggle()
         session.turn(intent)
     }
 
@@ -763,13 +736,6 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         tapRecognizer.delegate = self
         rootView.addGestureRecognizer(tapRecognizer)
 
-        doubleTapRecognizer.numberOfTapsRequired = 2
-        doubleTapRecognizer.addTarget(self, action: #selector(handleDoubleTap(_:)))
-        doubleTapRecognizer.cancelsTouchesInView = false
-        doubleTapRecognizer.delaysTouchesEnded = false
-        doubleTapRecognizer.delegate = self
-        rootView.addGestureRecognizer(doubleTapRecognizer)
-
         overviewPinchRecognizer.addTarget(self, action: #selector(handleOverviewPinch(_:)))
         overviewPinchRecognizer.cancelsTouchesInView = false
         overviewPinchRecognizer.delaysTouchesEnded = false
@@ -777,8 +743,9 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         rootView.addGestureRecognizer(overviewPinchRecognizer)
     }
 
-    /// Edge zones act on touch-up with no wait; the centre waits for a
-    /// possible double tap only when double-tap zoom is on.
+    /// Every zone acts on touch-up with no wait (there is no double tap to
+    /// wait for). Zoomed, the edges do nothing and the centre goes back to
+    /// 1× (`tapIntent`).
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, session.loadState == .ready else { return }
         // A short flick can stay inside the tap's movement tolerance while
@@ -789,57 +756,15 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         switch tapIntent(frac: frac, tapForwardLeft: session.prefs.tapForwardLeft,
                          zoomed: zoomed) {
         case .next:
-            cancelPendingChromeToggle()
             session.turn(.next)
         case .previous:
-            cancelPendingChromeToggle()
             session.turn(.previous)
         case .toggleChrome:
-            centerTap()
+            session.toggleChrome()
+        case .resetZoom:
+            resetZoom(animated: true)
         case .none:
             break
-        }
-    }
-
-    private func centerTap() {
-        guard session.prefs.doubleTapZoom else {
-            session.toggleChrome()
-            return
-        }
-        // Second tap of a double tap (the double-tap recognizer zooms).
-        if pendingChromeToggle != nil {
-            cancelPendingChromeToggle()
-            return
-        }
-        // The double tap was handled before this single-tap callback.
-        if CACurrentMediaTime() - lastDoubleTapAt < 0.1 { return }
-        pendingChromeToggle = Task { [weak self] in
-            try? await Task.sleep(for: Self.chromeToggleDelay)
-            guard !Task.isCancelled, let self else { return }
-            self.pendingChromeToggle = nil
-            self.session.toggleChrome()
-        }
-    }
-
-    private func cancelPendingChromeToggle() {
-        pendingChromeToggle?.cancel()
-        pendingChromeToggle = nil
-    }
-
-    /// Centre double tap: 1× → 2.5× at the tap point; zoomed → back to 1×
-    /// wherever it lands.
-    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
-        // Two quick nudges or flicks are drags, not a double tap: neither
-        // touch may have moved content (zoom would reset mid-pan, or a
-        // 2.5× zoom would land on a still-decelerating strip).
-        guard recognizer.state == .ended, !touchPannedContent,
-              !previousTouchPanned, !isFlicking else { return }
-        lastDoubleTapAt = CACurrentMediaTime()
-        cancelPendingChromeToggle()
-        if zoomed {
-            resetZoom(animated: true)
-        } else {
-            zoomIn(at: recognizer.location(in: stripContainer))
         }
     }
 
@@ -863,10 +788,8 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
-        // A new touch starts with no content movement (see handleTap); the
-        // previous touch's verdict is kept for the double tap.
+        // A new touch starts with no content movement (see handleTap).
         if gestureRecognizer === tapRecognizer {
-            previousTouchPanned = touchPannedContent
             touchPannedContent = false
         }
         // Controls (a page's 再読み込み) handle their own taps.
@@ -876,17 +799,6 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
             view = current.superview
         }
         return true
-    }
-
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer === doubleTapRecognizer else { return true }
-        guard session.prefs.doubleTapZoom, session.loadState == .ready else { return false }
-        if zoomed { return true }
-        // An edge double tap is two page turns, never a zoom.
-        let width = max(rootView.bounds.width, 1)
-        let frac = Double(gestureRecognizer.location(in: rootView).x / width)
-        return tapIntent(frac: frac, tapForwardLeft: session.prefs.tapForwardLeft,
-                         zoomed: false) == .toggleChrome
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -918,7 +830,6 @@ extension ReaderPagerController: UIScrollViewDelegate {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragStartOffset = scrollView.contentOffset
         guard scrollView === pagerScrollView else { return }
-        cancelPendingChromeToggle()
         // The finger takes over a programmatic turn mid-flight: the session
         // already points at the chase target, so measure the hand-over
         // against it and pull the session back if the strip is short of it.
@@ -1024,7 +935,6 @@ extension ReaderPagerController: UIScrollViewDelegate {
 
     func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
         guard scrollView === zoomScrollView else { return }
-        cancelPendingChromeToggle()
         // Zoom always acts on a settled spread.
         if let target = chase?.target { finishChase(at: target) }
     }

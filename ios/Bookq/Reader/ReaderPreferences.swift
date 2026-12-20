@@ -78,7 +78,6 @@ final class ReaderPreferences {
         case landscapeSpread
         case tapForwardLeft
         case pageTurnAnimation
-        case doubleTapZoom
         case keepScreenOn
         case landscapePeek
         case background
@@ -110,11 +109,6 @@ final class ReaderPreferences {
     /// false → taps and keys land instantly instead of sliding.
     var pageTurnAnimation = true {
         didSet { persist(pageTurnAnimation, .pageTurnAnimation) }
-    }
-    /// Center double-tap zooms. Costs a short delay on the center
-    /// single-tap (chrome toggle) so the two can be told apart.
-    var doubleTapZoom = true {
-        didSet { persist(doubleTapZoom, .doubleTapZoom) }
     }
     var keepScreenOn = true {
         didSet { persist(keepScreenOn, .keepScreenOn) }
@@ -152,7 +146,6 @@ final class ReaderPreferences {
         if let v = storedBool(.landscapeSpread) { landscapeSpread = v }
         if let v = storedBool(.tapForwardLeft) { tapForwardLeft = v }
         if let v = storedBool(.pageTurnAnimation) { pageTurnAnimation = v }
-        if let v = storedBool(.doubleTapZoom) { doubleTapZoom = v }
         if let v = storedBool(.keepScreenOn) { keepScreenOn = v }
         if let v = storedBool(.landscapePeek) { landscapePeek = v }
         if let v = storedBool(.haptics) { haptics = v }

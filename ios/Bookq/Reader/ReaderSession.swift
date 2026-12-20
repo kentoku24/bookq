@@ -602,7 +602,7 @@ final class ReaderSession {
         case .toggleChrome:
             toggleChrome()
             return
-        case .none:
+        case .resetZoom, .none:
             return
         }
         move(toSpread: target, animated: prefs.pageTurnAnimation, hidesChrome: true)

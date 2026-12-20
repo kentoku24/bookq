@@ -199,6 +199,8 @@ public enum PagerSpring {
     case next
     case previous
     case toggleChrome
+    /// Back to 1× (a center tap while zoomed).
+    case resetZoom
     /// Deliberately nothing (an edge tap while zoomed).
     case none
 }
@@ -208,11 +210,13 @@ public enum PagerSpring {
 /// to the web client (`zoneActionAt`); a tap exactly on 0.30 or 0.70 is
 /// center. While zoomed an edge tap does nothing: the user is inspecting
 /// a page and an accidental tap must not throw the zoom away by turning.
-/// The center still toggles chrome so the toolbar stays reachable.
+/// The center goes back to 1× — the web's zoomed center zone ("back to
+/// 1.0") and, with no double-tap zoom, the one-handed way out of a zoom;
+/// the next center tap toggles the chrome again.
 public func tapIntent(frac: Double, tapForwardLeft: Bool, zoomed: Bool) -> TapIntent {
     switch zoneAction(frac: frac, tapForwardLeft: tapForwardLeft) {
     case .toggleChrome:
-        return .toggleChrome
+        return zoomed ? .resetZoom : .toggleChrome
     case .turn(let delta):
         if zoomed { return .none }
         if delta > 0 { return .next }

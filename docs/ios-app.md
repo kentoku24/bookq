@@ -286,8 +286,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   タッチの中で `turn` を呼ぶので、`isTracking` で止めるとタップのめくりだけが
   毎回即時切り替えになり、前へ進んだのか戻ったのかが見分けられなくなる
   （UI テスト `testTapTurnSlides` で固定）。
-- タップ判定: 端は指を離した瞬間にめくる。中央は `doubleTapZoom` 有効時のみ 0.25 秒
-  待ってクローム切替（2 回目が来たらダブルタップズームに譲る）。`tapForwardLeft`
+- タップ判定: どのゾーンも指を離した瞬間に反応する（ダブルタップを待たない）。ズーム中は
+  端のタップは何もせず、中央のタップで 1 倍に戻す（`TapIntent.resetZoom`。web の zoom.js
+  と同じ）。ダブルタップでのズームは入れていない（main の製品判断。PR #173 で依頼者が
+  「ダブルタップで拡大は不要」とした。入れると中央の 1 回タップが 0.25 秒遅れる）。`tapForwardLeft`
   で左右の意味を入れ替える。指で内容を 8pt 以上動かしたタッチ、または離した瞬間の
   横速度が 200pt/s を超えるタッチはスワイプとみなし、タップとしては数えない
   （短いフリックでスワイプとタップが二重に、時に逆方向へめくれるのを防ぐ）。
@@ -312,7 +314,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 ### ズーム・一覧
 
 - spread 全体をズームする（見開きの両ページをまたいでパンできる）。最大 4 倍。
-  中央ダブルタップで 2.5 倍 / 1 倍。めくると必ず 1 倍に戻る。
+  ピンチとパンで拡大し、ズーム中の中央タップで 1 倍に戻す。めくると必ず 1 倍に戻る。
 - ズーム中に内容の端を 60pt 越えて離すとその方向へめくる。
 - 1.5 倍以上で止まると表示中のページを箱 × min(倍率, 3) で再デコードする。
   再デコードに失敗しても表示中の画像は消さない（⚠ と「再読み込み」は何も表示して
@@ -394,7 +396,6 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 | landscapeSpread | true | 横向きで見開き |
 | tapForwardLeft | true | 左タップで次へ |
 | pageTurnAnimation | true | タップ・キーのめくりをアニメーションする |
-| doubleTapZoom | true | 中央ダブルタップでズーム |
 | keepScreenOn | true | 読書中は消灯しない |
 | landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
 | background | black | black / gray / white |

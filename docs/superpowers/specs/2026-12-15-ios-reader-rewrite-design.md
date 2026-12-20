@@ -279,8 +279,8 @@ ReaderPagerController.view
 - **配置**: `PagerStrip(count: spreads.count, pitch:, direction: prefs.direction)`。spread s の frame は `x = strip.offsetX(of: s)`、幅 pitch、高さ viewport。SpreadView の中で `ReaderWork.spreadFit(ars:gap:5,in:)` の大きさに各ページを並べ、中央に置く。rtl では spread の 1 ページ目を右側に置く (ltr は左)。
 - **ページング**: `isPagingEnabled = true`、`contentInsetAdjustmentBehavior = .never`、スクロールインジケータなし、`decelerationRate = .fast`。`scrollViewDidScroll` で `strip.nearestSpread` が変わったら `session.engineDidChangeSpread(s, userInitiated: true)` を呼ぶ。ただし、プログラムによるアニメーション中は呼ばない。`DidEndDecelerating` と `DidEndScrollingAnimation` で `engineDidSettle`。
 - **横向き単ページの隣ページ表示 (#496 を引き継ぐ)**: 横向き・`.single`・`prefs.landscapePeek` のとき、pitch は「現在ページの fit 幅 + 10pt」にする。`pagerScrollView` を中央に pitch 幅で置き、`clipsToBounds = false` にする。親ビューの `hitTest` で画面全体のタッチを pagerScrollView に回す。これで前後のページが左右の余白に見え、スワイプで帯ごと 1 ページ動く。
-- **タップ**: 1 本指タップ (`UITapGestureRecognizer`、`cancelsTouchesInView = false`) を `tapIntent(frac:tapForwardLeft:zoomed:)` で判定する。端は指を離した瞬間にめくる (待たない)。中央は、`prefs.doubleTapZoom` が有効なら 0.25 秒待ってからクロームを切り替える。2 回目のタップが来たら切り替えを取り消し、ダブルタップ処理に任せる。
-- **ダブルタップ (中央のみ)**: 1 倍ならタップ位置を中心に 2.5 倍へ `zoom(to:)`。ズーム中ならどこをダブルタップしても 1 倍へ戻す。端でのダブルタップは 2 回めくりになる (連打を数える方針と一致)。
+- **タップ**: 1 本指タップ (`UITapGestureRecognizer`、`cancelsTouchesInView = false`) を `tapIntent(frac:tapForwardLeft:zoomed:)` で判定する。端は指を離した瞬間にめくる (待たない)。中央もすぐにクロームを切り替える。ズーム中は端のタップは何もせず、中央のタップで 1 倍へ戻す (web の zoom.js と同じ)。
+- **ダブルタップでズームは入れない**: main の製品判断 (PR #173 で依頼者が「ダブルタップで拡大は不要」とした。ズームはピンチとパンのみ) に合わせる。入れると、中央の 1 回タップをダブルタップと区別するために 0.25 秒待つことになる。端のダブルタップは 2 回めくりになる (連打を数える方針と一致)。
 - **ピンチ**: `zoomScrollView` で spread 全体を拡大する (見開きの両ページをまたいで拡大・パンできる)。ズーム中は `pagerScrollView.isScrollEnabled = false`、`zoomScrollView` のパンを有効にする。ピンチイン一覧: ピンチ開始時の倍率 × 指の比率 ≤ 0.6、かつ開始時の倍率 ≤ 1.01 なら Overview を開く (絶対値で判定し、ズーム解除で誤って開くバグを直す)。
 - **ズーム中の端引っ張り**: ズーム中に内容の端を 60pt 以上越えて離したら、その方向へめくる (rtl では左端を越える = 次へ)。ハプティクスを鳴らしてズームをリセットする。
 - **めくり時のズームリセット**: spread が変わったら必ず 1 倍に戻す。
@@ -307,7 +307,6 @@ ReaderPagerController.view
 | landscapeSpread | true | 横向きで見開き |
 | tapForwardLeft | true | 左タップで次へ |
 | pageTurnAnimation | true | false ならタップ・キーのめくりはアニメーションなし |
-| doubleTapZoom | true | 中央ダブルタップでズーム |
 | keepScreenOn | true | 読書中は消灯しない |
 | landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
 | background | black | black / gray / white |

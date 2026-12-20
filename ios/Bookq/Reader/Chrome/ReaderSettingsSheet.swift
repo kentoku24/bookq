@@ -94,14 +94,10 @@ struct ReaderPreferencesSections: View {
         Section {
             Toggle("ページめくりのアニメーション", isOn: binding(\.pageTurnAnimation))
                 .accessibilityIdentifier("readerPrefPageTurnAnimation")
-            Toggle("ダブルタップでズーム", isOn: binding(\.doubleTapZoom))
-                .accessibilityIdentifier("readerPrefDoubleTapZoom")
             Toggle("触覚フィードバック", isOn: binding(\.haptics))
                 .accessibilityIdentifier("readerPrefHaptics")
         } header: {
             Text("操作")
-        } footer: {
-            Text("ダブルタップでズームがオンのとき、中央のタップはダブルタップと区別するためにわずかに遅れて反応します。")
         }
 
         Section {

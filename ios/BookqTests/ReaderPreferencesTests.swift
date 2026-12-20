@@ -35,7 +35,6 @@ final class ReaderPreferencesTests: XCTestCase {
         p.landscapeSpread = false
         p.tapForwardLeft = false
         p.pageTurnAnimation = false
-        p.doubleTapZoom = false
         p.keepScreenOn = false
         p.landscapePeek = false
         p.background = .white
@@ -50,7 +49,6 @@ final class ReaderPreferencesTests: XCTestCase {
         XCTAssertTrue(p.landscapeSpread)
         XCTAssertTrue(p.tapForwardLeft)
         XCTAssertTrue(p.pageTurnAnimation)
-        XCTAssertTrue(p.doubleTapZoom)
         XCTAssertTrue(p.keepScreenOn)
         XCTAssertTrue(p.landscapePeek)
         XCTAssertEqual(p.background, .black)
@@ -74,7 +72,6 @@ final class ReaderPreferencesTests: XCTestCase {
         XCTAssertFalse(reloaded.landscapeSpread)
         XCTAssertFalse(reloaded.tapForwardLeft)
         XCTAssertFalse(reloaded.pageTurnAnimation)
-        XCTAssertFalse(reloaded.doubleTapZoom)
         XCTAssertFalse(reloaded.keepScreenOn)
         XCTAssertFalse(reloaded.landscapePeek)
         XCTAssertEqual(reloaded.background, .white)

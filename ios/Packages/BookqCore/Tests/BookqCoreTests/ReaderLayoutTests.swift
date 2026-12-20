@@ -162,18 +162,20 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertEqual(tapIntent(frac: 0.71, tapForwardLeft: false, zoomed: false), .next)
     }
 
-    func testTapIntentZoomedEdgesDoNothing() {
+    /// Zoomed: the edges do nothing, the center goes back to 1× (web
+    /// zoom.js: the center zone means "back to 1.0" while zoomed).
+    func testTapIntentZoomedEdgesDoNothingCenterResetsZoom() {
         for forwardLeft in [true, false] {
             XCTAssertEqual(tapIntent(frac: 0.29, tapForwardLeft: forwardLeft, zoomed: true),
                            TapIntent.none)
             XCTAssertEqual(tapIntent(frac: 0.71, tapForwardLeft: forwardLeft, zoomed: true),
                            TapIntent.none)
             XCTAssertEqual(tapIntent(frac: 0.30, tapForwardLeft: forwardLeft, zoomed: true),
-                           .toggleChrome)
+                           .resetZoom)
             XCTAssertEqual(tapIntent(frac: 0.50, tapForwardLeft: forwardLeft, zoomed: true),
-                           .toggleChrome)
+                           .resetZoom)
             XCTAssertEqual(tapIntent(frac: 0.70, tapForwardLeft: forwardLeft, zoomed: true),
-                           .toggleChrome)
+                           .resetZoom)
         }
     }
 
