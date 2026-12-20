@@ -339,8 +339,9 @@ final class ReaderSessionTests: XCTestCase {
 
     /// Jumping to far chapters asks new leaves and never retries one. After
     /// `firstAnswersWithoutSizesLimit` (6) first answers without the key, no
-    /// new leaf is asked: one answered leaf is asked again, and an old
-    /// server's answer to that retry — no key — ends the asking.
+    /// new leaf is asked — not even the chapter just entered: one answered
+    /// leaf is asked again, and an old server's answer to that retry — no
+    /// key — ends the asking.
     func testJumpsToFarChaptersStopAskingAnOldServer() async {
         let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
         let notFound = StubURLProtocol.json([:], status: 404)
@@ -350,13 +351,40 @@ final class ReaderSessionTests: XCTestCase {
         let host = "sizes-\(UUID().uuidString.lowercased())"
         let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
         await jumpThroughManyAsking(s, host: host)
-        s.goTo(page: manyPage(s, "c2"), animated: false)   // the retry of c2
+        s.goTo(page: manyPage(s, "c3"), animated: false)   // never asked: one answered leaf is
         await waitUntil(timeout: 3) { s.sizesUnavailable }
-        s.goTo(page: manyPage(s, "c3"), animated: false)
+        s.goTo(page: manyPage(s, "c9"), animated: false)
         try? await Task.sleep(nanoseconds: 300_000_000)
         let asked = listingFolders(host: host).map { $0.replacingOccurrences(of: "Lib/Many/", with: "") }
-        XCTAssertEqual(asked, ["c1", "c2", "c5", "c6", "c4", "c8", "c9", "c7", "c2"],
-                       "8 first answers, the retry of c2, then nothing (c3 is never asked)")
+        XCTAssertEqual(Array(asked.prefix(8)), ["c1", "c2", "c5", "c6", "c4", "c8", "c9", "c7"])
+        XCTAssertEqual(asked.count, 9, "8 first answers, one retry, then nothing: \(asked)")
+        XCTAssertTrue(Set(asked.prefix(8)).contains(asked.last ?? ""), "the retry is of an answered leaf")
+        XCTAssertFalse(asked.contains("c3"), "no new leaf past the limit")
+        s.close()
+    }
+
+    /// A re-ask at the limit that fails decides nothing: the next landing
+    /// asks another answered leaf (the failed one has had its two asks).
+    func testAFailedReAskLetsTheNextLandingAskAnother() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let failed = StubURLProtocol.json([:], status: 500)
+        let asks = LockedCounter()
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            return asks.next() == 9 ? failed : noSizes   // the first re-ask fails
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await jumpThroughManyAsking(s, host: host)
+        s.goTo(page: manyPage(s, "c3"), animated: false)
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 9 && !s.sizeProbeSent }
+        XCTAssertFalse(s.sizesUnavailable, "a failed re-ask decides nothing")
+        s.goTo(page: manyPage(s, "c9"), animated: false)
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        let asked = listingFolders(host: host)
+        XCTAssertEqual(asked.count, 10)
+        XCTAssertNotEqual(asked[8], asked[9], "another answered leaf")
         s.close()
     }
 

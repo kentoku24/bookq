@@ -154,7 +154,7 @@ final class ReaderSession {
     private static let firstAnswersWithoutSizesLimit = 6
     /// The retry asked once `firstAnswersWithoutSizesLimit` is reached is
     /// on its way (one at a time; a failed one may be asked again).
-    @ObservationIgnored private var sizeProbeSent = false
+    @ObservationIgnored private(set) var sizeProbeSent = false
     /// The session stops asking. Only for a server that never sent the key
     /// (the server of this tree: the key comes with #735, not merged), and
     /// only from server answers for plain, non-empty folders (never the
