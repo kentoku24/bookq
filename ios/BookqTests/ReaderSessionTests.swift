@@ -328,8 +328,8 @@ final class ReaderSessionTests: XCTestCase {
         let host = "sizes-\(UUID().uuidString.lowercased())"
         let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
         s.turn(.next)                      // into ch2 before its first answer
-        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
-        try? await Task.sleep(nanoseconds: 800_000_000)
+        // All three answers handled, not just sent (each ch2 one takes 0.3 s).
+        await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 3 }
         // The two tasks race, so only the set of asks is fixed.
         XCTAssertEqual(listingFolders(host: host).sorted(),
                        ["Lib/Series/ch1", "Lib/Series/ch2", "Lib/Series/ch2"])
