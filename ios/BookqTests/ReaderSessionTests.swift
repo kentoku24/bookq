@@ -441,6 +441,46 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// A task whose ask failed, and which finds the asking stopped by
+    /// another task when it moves on, gives back the leaves it never
+    /// asked — they are asked as neighbours once the stop is lifted.
+    func testATaskThatFindsTheAskingStoppedGivesBackTheRest() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
+                                          "sizes": [["w": 10, "h": 15]]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let failed = StubURLProtocol.json([:], status: 500)
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            let query = req.url?.query ?? ""
+            if query.hasSuffix("c5") {               // slow, then fails
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                return failed
+            }
+            if query.hasSuffix("c8") {               // slower, then lifts the stop
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                return sized
+            }
+            return noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c5"), animated: false)   // c5 (fails), then c6, c4
+        s.goTo(page: manyPage(s, "c8"), animated: false)   // c8 (sized), then c9, c7
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // c2's retry stops the asking
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        await waitUntil(timeout: 3) { !s.sizesUnavailable }  // c8's key, after c5 failed
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c7") }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c6"), "given back, not asked")
+        s.goTo(page: manyPage(s, "c5"), animated: false)   // c6 and c4 are its neighbours
+        await waitUntil(timeout: 3) {
+            let asked = self.listingFolders(host: host)
+            return asked.contains("Lib/Many/c6") && asked.contains("Lib/Many/c4")
+        }
+        s.close()
+    }
+
     /// Global index of a Lib/Many chapter's page (spacers sit between).
     private func manyPage(_ s: ReaderSession, _ chapter: String) -> Int {
         s.work?.images.firstIndex { !$0.isSpacer && $0.folder == "Lib/Many/\(chapter)" } ?? -1
