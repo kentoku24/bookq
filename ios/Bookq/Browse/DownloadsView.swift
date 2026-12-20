@@ -42,12 +42,37 @@ private struct DownloadsList: View {
     @EnvironmentObject private var model: AppModel
     @Environment(OfflineStore.self) private var offline
     @EnvironmentObject private var progress: ReadingProgressStore
+    /// Observed so a hide/unhide, or entering showAll, re-lists the rows
+    /// (`downloadGroups` filters hidden works with it).
+    @EnvironmentObject private var visibility: VisibilityStore
+    @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.displayScale) private var displayScale
     @State private var pendingDelete: DownloadGroup?
 
     private static let thumbHeight: CGFloat = 84
 
     var body: some View {
+        // Until the hidden roots are known nothing is visible (fail-closed
+        // `isVisible`): wait for them like a browse level does, instead of
+        // saying nothing is downloaded.
+        switch online.isOnline && !visibility.showAll ? visibility.blockedState : .none {
+        case .loading:
+            ProgressView("読込中…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .error:
+            VStack(spacing: 10) {
+                Text("取得失敗").foregroundStyle(.red).font(.callout)
+                Button("再試行") { visibility.retry() }
+                    .frame(minHeight: 44)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .none:
+            list
+        }
+    }
+
+    @ViewBuilder
+    private var list: some View {
         // Read the store once per render: records + in-flight downloads.
         let groups = library.downloadGroups()
         if groups.isEmpty {

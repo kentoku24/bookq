@@ -586,13 +586,37 @@ final class LibraryStore: ObservableObject {
     /// Offline records grouped per work (see `workKey`), plus a row for
     /// every download still in flight whose first leaf has not landed yet
     /// (records are written per finished leaf). Newest download first.
+    ///
+    /// Hidden works stay hidden here too: in normal mode a leaf (or an
+    /// in-flight path) the visibility gate rejects is left out before
+    /// grouping — the same gate as the browse levels, the shelf and the
+    /// folder-name search. The Downloads tab listed them with cover and
+    /// title, a row that then did nothing when tapped (`openWork` refuses
+    /// a hidden path). showAll lists them, and deletes them, as before.
     func downloadGroups() -> [DownloadGroup] {
         guard let offline else { return [] }
+        var records = offline.records
+        var inFlight = offline.downloading
+        if let gate = visibilityGate {
+            var visible: ServerPathMap<OfflineStore.LeafRecord> = [:]
+            for (leaf, rec) in records where gate.isVisible(leaf) { visible[leaf] = rec }
+            records = visible
+            inFlight = ServerPathSet(inFlight.filter { gate.isVisible($0) })
+        }
         return DownloadGroup.build(
-            records: offline.records,
-            inFlight: offline.downloading,
+            records: records,
+            inFlight: inFlight,
             workKey: workKey(for:),
             inFlightKey: inFlightWorkKey(for:))
+    }
+
+    /// The visibility store when it filters (normal mode, a judgment that
+    /// can complete) — nil under showAll and spec §9 fail-open, where the
+    /// browse levels show everything too.
+    private var visibilityGate: VisibilityStore? {
+        guard let vis = visibility, !vis.showAll,
+              !vis.failOpen(isOnline: !offlineMode) else { return nil }
+        return vis
     }
 
     /// The group a download started on `path` lands its records in: its

@@ -721,6 +721,35 @@ final class LibraryStoreTests: XCTestCase {
 
     // MARK: - Downloads grouping (spec 7.5)
 
+    /// A hidden work stays hidden on the Downloads tab: in normal mode its
+    /// leaves — and a download of it still in flight — are left out, by
+    /// the same gate as the browse levels. The tab listed them with cover
+    /// and title, rows `openWork` then refused. showAll lists them again.
+    func testDownloadGroupsLeaveOutHiddenWorks() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "v": 1, "owner": "o", "revision": 1, "hiddenRoots": ["Series"],
+        ]).write(to: dir.appendingPathComponent("o.json"))
+        try "o".write(to: dir.appendingPathComponent("last-owner.txt"),
+                      atomically: true, encoding: .utf8)
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = OfflineStore(apiProvider: { nil }, root:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("off-\(UUID().uuidString)", isDirectory: true))
+        s.offline?.testPut(leafRec("Series/vol1"))
+        s.offline?.testPut(leafRec("Other"))
+        let visibility = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        s.visibility = visibility
+
+        XCTAssertEqual(s.downloadGroups().map(\.key), ["Other"],
+                       "a hidden series is not listed in normal mode")
+        visibility.showAll = true
+        XCTAssertEqual(Set(s.downloadGroups().map(\.key)), ["Series", "Other"],
+                       "showAll lists it, so it can still be deleted")
+    }
+
     /// One group per work: leaves summed and naturally ordered, newest
     /// download first, in-flight downloads without a record listed first.
     func testDownloadGroupsPerWork() {
