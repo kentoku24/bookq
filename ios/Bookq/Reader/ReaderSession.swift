@@ -543,11 +543,15 @@ final class ReaderSession {
         for leaf in leaves { sizeAttempts[leaf, default: 0] += 1 }
         let generation = loadGeneration
         sizeTasks.append(Task { [weak self] in
-            for leaf in leaves {
+            for (i, leaf) in leaves.enumerated() {
+                guard self?.isLive(generation) == true else { return }
                 // Another task's answer may have stopped the asking while
                 // this one waited to start, or after its last ask failed:
                 // send nothing more then.
-                guard self?.isLive(generation) == true, self?.sizesUnavailable == false else { return }
+                if self?.sizesUnavailable == true {
+                    self?.giveBack(leaves[i...], probe: isProbe)
+                    return
+                }
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
                 guard let listing else {
@@ -557,13 +561,27 @@ final class ReaderSession {
                     continue
                 }
                 self.noteServerAnswer(listing, leaf: leaf, retry: retries.contains(leaf))
-                if self.sizesUnavailable { return }
+                if self.sizesUnavailable {
+                    self.giveBack(leaves[(i + 1)...], probe: false)
+                    return
+                }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
                 guard self.adoptPageSizes(listing, leaf: leaf) else { continue }
                 self.engine?.pageGeometryChanged()
                 self.publishExternal()
             }
         })
+    }
+
+    /// Leaves a size task counted but never asked, because the asking
+    /// stopped first: their counts go back, so a stop lifted later (a keyed
+    /// answer from another task) asks them as if the stop never happened —
+    /// as neighbours, and once more on entering.
+    private func giveBack(_ rest: ArraySlice<String>, probe: Bool) {
+        for leaf in rest {
+            sizeAttempts[leaf, default: 0] = max(0, sizeAttempts[leaf, default: 0] - 1)
+        }
+        if probe { sizeProbeSent = false }
     }
 
     /// The load `generation` is still the session's current one.

@@ -467,6 +467,36 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// A task stopped before it asked all its leaves gives their counts
+    /// back: once a keyed answer lifts the stop, a leaf it never asked is
+    /// asked again as a neighbour.
+    func testAStoppedTaskGivesBackWhatItDidNotAsk() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
+                                          "sizes": [["w": 10, "h": 15]]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            if req.url?.query?.hasSuffix("c5") == true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                return sized
+            }
+            return noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c5"), animated: false)   // c5 (slow, sized), c6, c4
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // c2's retry stops it; c3 unasked
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        await waitUntil(timeout: 3) { !s.sizesUnavailable }  // c5's key lifts the stop
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c4") }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c3"))
+        s.goTo(page: manyPage(s, "c4"), animated: false)   // c3 is c4's neighbour
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c3") }
+        s.close()
+    }
+
     /// Global index of a Lib/Many chapter's page (spacers sit between).
     private func manyPage(_ s: ReaderSession, _ chapter: String) -> Int {
         s.work?.images.firstIndex { !$0.isSpacer && $0.folder == "Lib/Many/\(chapter)" } ?? -1
