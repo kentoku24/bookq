@@ -669,8 +669,19 @@ final class OfflineStore {
     }
 
     /// `deleteWork` equivalent — every leaf record + the folder key itself.
+    ///
+    /// Refused, with a toast, while a download that writes into what it
+    /// would remove is running (`hasDownloadOverlapping`): that download
+    /// would write its record back with the pages gone. Every caller —
+    /// the Downloads tab, a tile's menu, the button's own dialog and its
+    /// double tap — goes through here, so none can skip the check.
     func delete(path: String, leaves: [String]) {
         guard !deleting.contains(path) else { return }
+        if hasDownloadOverlapping(path: path, leaves: leaves) {
+            confirming.remove(path)
+            showToast("ダウンロード中のため削除できません")
+            return
+        }
         deleting.insert(path)
         confirming.remove(path)
         let targets = Array(ServerPathSet(leaves + [path]))
@@ -687,6 +698,18 @@ final class OfflineStore {
                 try? fm.removeItem(at: dirs[i])
             }
             if lastScope == scope { persist() }
+        }
+    }
+
+    /// A running download writes into `path` or one of `leaves`: the same
+    /// path, one under it, or one above it whose download spans it.
+    func hasDownloadOverlapping(path: String, leaves: [String]) -> Bool {
+        let targets = leaves + [path]
+        return downloading.contains { running in
+            targets.contains { target in
+                ServerPath.isSameOrDescendant(running, of: target)
+                    || ServerPath.isDescendant(target, of: running)
+            }
         }
     }
 

@@ -443,6 +443,45 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(relaunched.records[leaf]?.lastReadAt, newest)
     }
 
+    // MARK: - No delete under a running download
+
+    /// Deleting a series while one of its volumes downloads is refused
+    /// with a toast, whoever asks (a tile's menu, the button's own dialog
+    /// or double tap, the Downloads tab): the running volume would write
+    /// its record back with the pages gone. Only the tile menu's path
+    /// checked, and only for the path itself.
+    func testDeleteIsRefusedWhileADownloadWritesIntoIt() async throws {
+        StubURLProtocol.handler = { req in
+            if req.url?.path == "/api/v1/images" {
+                return StubURLProtocol.json(["folder": "S/vol2", "images": ["p1.jpg", "p2.jpg"]])
+            }
+            Thread.sleep(forTimeInterval: 1.0)
+            return .init(status: 200, body: Data([1]))
+        }
+        let s = wiredStore()
+        try FileManager.default.createDirectory(at: s.dirURL(for: "S/vol1"),
+                                                withIntermediateDirectories: true)
+        try Data([1]).write(to: s.fileURL(folder: "S/vol1", name: "p.jpg"))
+        s.testPut(.init(folder: "S/vol1", pageCount: 1, cachedCount: 1, bytes: 1,
+                        thumb: "p.jpg", names: ["p.jpg"], addedAt: 1, lastReadAt: 1))
+        s.download(path: "S/vol2", leaves: ["S/vol2"])
+        XCTAssertTrue(s.hasDownloadOverlapping(path: "S", leaves: ["S/vol1", "S/vol2"]))
+        XCTAssertFalse(s.hasDownloadOverlapping(path: "T", leaves: ["T/vol1"]))
+
+        s.delete(path: "S", leaves: ["S/vol1", "S/vol2"])
+        XCTAssertEqual(s.toast, "ダウンロード中のため削除できません")
+        XCTAssertFalse(s.deleting.contains("S"))
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNotNil(s.records["S/vol1"], "nothing was deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: s.dirURL(for: "S/vol1").path))
+
+        s.stop(path: "S/vol2")
+        await waitUntil { !s.downloading.contains("S/vol2") }
+        s.delete(path: "S", leaves: ["S/vol1", "S/vol2"])
+        await waitUntil { s.records["S/vol1"] == nil && !s.deleting.contains("S") }
+        XCTAssertNil(s.records["S/vol1"], "once stopped, it deletes")
+    }
+
     // MARK: - abort semantics (test_download_button 03/04 parity)
 
     /// Single-tap stop mid-download keeps the pages already on disk as a

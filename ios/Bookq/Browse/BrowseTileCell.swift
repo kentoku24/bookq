@@ -75,7 +75,6 @@ struct BrowseTileCell: View {
             }
         }
         .offlineDeleteConfirmation($pendingDelete) { request in
-            guard library.activeDownloads(touching: request.path).isEmpty else { return }
             offline.delete(path: request.path, leaves: request.leaves)
         }
     }

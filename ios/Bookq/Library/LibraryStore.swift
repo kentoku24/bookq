@@ -648,9 +648,9 @@ final class LibraryStore: ObservableObject {
 
     /// Downloads that write into `key`'s records: the path itself, an
     /// ancestor whose download spans it, one of its leaves, or one that
-    /// lands its records under it. Deleting `key` while one runs lets it
-    /// write the records back with pages missing — every delete (the
-    /// Downloads tab, a tile's menu) checks this, not the path alone.
+    /// lands its records under it. The Downloads tab offers 停止 for them
+    /// instead of 削除; the delete itself is refused while one runs
+    /// (`OfflineStore.delete`).
     func activeDownloads(touching key: String) -> [String] {
         guard let offline else { return [] }
         return offline.downloading.filter { path in

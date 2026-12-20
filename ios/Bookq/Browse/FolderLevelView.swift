@@ -104,7 +104,6 @@ struct FolderLevelView: View {
             scrollMemoryLevel: path.isEmpty && searchExternal ? "" : nil)
             .offlinePartialDialog($partialPrompt, store: offline)
             .offlineDeleteConfirmation($deleteRequest) { request in
-                guard library.activeDownloads(touching: request.path).isEmpty else { return }
                 offline.delete(path: request.path, leaves: request.leaves)
             }
     }
