@@ -790,11 +790,10 @@ final class ReaderSessionTests: XCTestCase {
     }
 }
 
-/// Engine double: records every command, never settles on its own.
-@MainActor
 /// An engine that turns every scroll into an instant move and settles at
 /// once, inside `scroll` — what ReaderPagerController does under Reduce
 /// Motion, a dragging finger or no window.
+@MainActor
 private final class SettlingEngine: ReaderEngine {
     weak var session: ReaderSession?
     func reloadLayout(scrollTo spread: Int) {}
@@ -803,6 +802,8 @@ private final class SettlingEngine: ReaderEngine {
     func pageGeometryChanged() {}
 }
 
+/// Engine double: records every command, never settles on its own.
+@MainActor
 private final class RecordingEngine: ReaderEngine {
     struct Scroll: Equatable {
         var spread: Int
