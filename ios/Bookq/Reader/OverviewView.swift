@@ -24,9 +24,6 @@ struct OverviewView: View {
     /// place while the presenter's opacity transition fades it in. Skipped
     /// under Reduce Motion, leaving the fade alone.
     @State private var settled = false
-    /// Set once a close has started; a second cell tap during the exit
-    /// transition must not jump again.
-    @State private var closing = false
 
     private static let thumbWidth = 400
 
@@ -247,8 +244,14 @@ struct OverviewView: View {
 
     // MARK: - Actions
 
+    /// A close already started (`overviewPresented` went false): a second
+    /// cell tap during the exit transition must not jump again. Read from
+    /// the session, not kept in view state: reopening during the 0.2 s fade
+    /// can make SwiftUI reuse this view, and a `@State` flag set by the
+    /// close would then outlive it — every cell and ✕ refusing for good
+    /// (an overview seen once accepting no touch at all).
     private func jump(to page: Int) {
-        guard !closing else { return }
+        guard session.overviewPresented else { return }
         session.goTo(page: page, animated: false)
         close()
     }
@@ -257,8 +260,7 @@ struct OverviewView: View {
     /// fades the overlay out. After a jump the page underneath has already
     /// landed, so the fade reveals it in place.
     private func close() {
-        guard !closing else { return }
-        closing = true
+        guard session.overviewPresented else { return }
         withAnimation(.easeInOut(duration: 0.2)) {
             session.overviewPresented = false
         }
