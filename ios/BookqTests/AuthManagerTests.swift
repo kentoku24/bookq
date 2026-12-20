@@ -474,14 +474,6 @@ final class AuthManagerTests: XCTestCase {
     }
 }
 
-/// Thread-safe call counter for async stub handlers.
-private final class LockedCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var n = 0
-    /// Increments and returns the new count.
-    func next() -> Int { lock.lock(); defer { lock.unlock() }; n += 1; return n }
-}
-
 /// One-shot async gate for `StubURLProtocol.asyncHandler` — `wait()`
 /// suspends the stub's response until the test calls `resume()`. A
 /// `resume()` that lands before `wait()` is kept, so the order in which

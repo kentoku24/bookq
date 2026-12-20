@@ -337,9 +337,10 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
-    /// Jumping to far chapters asks new leaves and never retries one, so
-    /// an old server's first answers end the asking too: after
-    /// `firstAnswersWithoutSizesLimit` (6) of them, nothing more is asked.
+    /// Jumping to far chapters asks new leaves and never retries one. After
+    /// `firstAnswersWithoutSizesLimit` (6) first answers without the key, no
+    /// new leaf is asked: one answered leaf is asked again, and an old
+    /// server's answer to that retry — no key — ends the asking.
     func testJumpsToFarChaptersStopAskingAnOldServer() async {
         let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
         let notFound = StubURLProtocol.json([:], status: 404)
@@ -348,20 +349,58 @@ final class ReaderSessionTests: XCTestCase {
         }
         let host = "sizes-\(UUID().uuidString.lowercased())"
         let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
-        // Global index of a chapter's page (spacers sit between chapters).
-        func page(of chapter: String) -> Int {
-            s.work?.images.firstIndex { !$0.isSpacer && $0.folder == "Lib/Many/\(chapter)" } ?? -1
-        }
-        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 2 }  // c1, c2
-        s.goTo(page: page(of: "c5"), animated: false)                               // c5, c6, c4
-        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 5 }
-        s.goTo(page: page(of: "c8"), animated: false)                               // c8: the 6th
+        await jumpThroughManyAsking(s, host: host)
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // the retry of c2
         await waitUntil(timeout: 3) { s.sizesUnavailable }
-        s.goTo(page: page(of: "c2"), animated: false)
+        s.goTo(page: manyPage(s, "c3"), animated: false)
         try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(listingFolders(host: host).count, 6,
-                       "c1 c2, c5 c6 c4, c8 — then nothing: \(listingFolders(host: host))")
+        let asked = listingFolders(host: host).map { $0.replacingOccurrences(of: "Lib/Many/", with: "") }
+        XCTAssertEqual(asked, ["c1", "c2", "c5", "c6", "c4", "c8", "c9", "c7", "c2"],
+                       "8 first answers, the retry of c2, then nothing (c3 is never asked)")
         s.close()
+    }
+
+    /// A measuring server (#735) whose first answers came without the key
+    /// (folders not measured yet) answers the retry asked at the limit with
+    /// sizes: the asking goes on, new leaves included.
+    func testAMeasuringServerKeepsBeingAskedPastTheLimit() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
+                                          "sizes": [["w": 10, "h": 15]]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let c2Asks = LockedCounter()
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            // c2 is measured by the time it is asked again.
+            if req.url?.query?.hasSuffix("c2") == true, c2Asks.next() > 1 { return sized }
+            return noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await jumpThroughManyAsking(s, host: host)
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // the retry of c2: sized
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 9 }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        s.goTo(page: manyPage(s, "c3"), animated: false)   // a new leaf is asked again
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c3") }
+        XCTAssertFalse(s.sizesUnavailable)
+        s.close()
+    }
+
+    /// Global index of a Lib/Many chapter's page (spacers sit between).
+    private func manyPage(_ s: ReaderSession, _ chapter: String) -> Int {
+        s.work?.images.firstIndex { !$0.isSpacer && $0.folder == "Lib/Many/\(chapter)" } ?? -1
+    }
+
+    /// Opened at Lib/Many/c1: jumps to c5 and c8, and waits until all 8 first
+    /// answers (c1 c2, c5 c6 c4, c8 c9 c7) have been handled.
+    private func jumpThroughManyAsking(_ s: ReaderSession, host: String) async {
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c5"), animated: false)
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c4") }
+        s.goTo(page: manyPage(s, "c8"), animated: false)
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c7") }
+        XCTAssertFalse(s.sizesUnavailable, "first answers alone decide nothing")
     }
 
     /// `/api/v1/images` folders asked of `host`, in request order.

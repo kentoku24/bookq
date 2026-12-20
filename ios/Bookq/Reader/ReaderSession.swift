@@ -147,17 +147,26 @@ final class ReaderSession {
     @ObservationIgnored private var serverSendsSizes = false
     /// Plain, non-empty folders whose first server answer had no `sizes` key.
     @ObservationIgnored private var firstAnswersWithoutSizes: ServerPathSet = []
+    /// That many first answers without the key, from a server that never
+    /// sent it, and no new leaf is asked: jumps to far chapters ask new
+    /// leaves without ever retrying one. Instead one answered leaf is asked
+    /// again (`sizeProbeSent`), as a retry, and its answer decides.
     private static let firstAnswersWithoutSizesLimit = 6
+    /// The retry asked once `firstAnswersWithoutSizesLimit` is reached is
+    /// on its way (one at a time; a failed one may be asked again).
+    @ObservationIgnored private var sizeProbeSent = false
     /// The session stops asking. Only for a server that never sent the key
     /// (the server of this tree: the key comes with #735, not merged), and
     /// only from server answers for plain, non-empty folders (never the
     /// downloaded-names stand-in): when a retry — the ask on entering a
-    /// chapter, after its first answer — has no key either (#735 has
-    /// measured the folder by then), or when
-    /// `firstAnswersWithoutSizesLimit` first answers had none (jumps to far
-    /// chapters ask new leaves without ever retrying one). A first answer
-    /// alone decides nothing: the first batch — current chapter and both
-    /// neighbours — would otherwise end the asking before any retry.
+    /// chapter, or the one asked at `firstAnswersWithoutSizesLimit`, after
+    /// the leaf's first answer — has no key either. By then #735 has
+    /// usually measured the folder; when it has not (its measuring jobs
+    /// all busy, a slow disk) the session falls back to learning ratios at
+    /// decode, as with an old server, and the next session asks again. A
+    /// first answer alone decides nothing: the first batch — current
+    /// chapter and both neighbours — would otherwise end the asking before
+    /// any retry.
     @ObservationIgnored private(set) var sizesUnavailable = false
 
     /// An archive or PDF (or a folder inside one): the server never
@@ -181,9 +190,6 @@ final class ReaderSession {
             sizesUnavailable = true
         } else {
             firstAnswersWithoutSizes.insert(leaf)
-            if firstAnswersWithoutSizes.count >= Self.firstAnswersWithoutSizesLimit {
-                sizesUnavailable = true
-            }
         }
     }
 
@@ -490,18 +496,40 @@ final class ReaderSession {
         let entered = current != sizeChapter
         sizeChapter = current
         let currentLeaf = work.chapters[safe: current]?.fullPath
-        let leaves = [current, current + 1, current - 1]
-            .compactMap { work.chapters[safe: $0]?.fullPath }
-            .filter { leaf in
-                guard !sizedLeaves.contains(leaf), !Self.isArchiveLeaf(leaf) else { return false }
-                switch sizeAttempts[leaf, default: 0] {
-                case 0: return true
-                // One retry on entering the chapter: by now the server has
-                // finished measuring what its first answer left out.
-                case 1: return entered && currentLeaf.map { ServerPath.same(leaf, $0) } == true
-                default: return false
-                }
+        let retriable = { (leaf: String) in
+            self.answeredLeaves.contains(leaf) && self.sizeAttempts[leaf, default: 0] == 1
+                && !self.sizedLeaves.contains(leaf) && !Self.isArchiveLeaf(leaf)
+        }
+        let leaves: [String]
+        let isProbe: Bool
+        if !serverSendsSizes,
+           firstAnswersWithoutSizes.count >= Self.firstAnswersWithoutSizesLimit {
+            // No new leaf: one answered leaf, the current one first, is
+            // asked again, and that retry decides (`sizesUnavailable`).
+            guard !sizeProbeSent else { return }
+            guard let probe = ([currentLeaf].compactMap { $0 } + Array(answeredLeaves))
+                .first(where: retriable) else {
+                sizesUnavailable = true
+                return
             }
+            sizeProbeSent = true
+            leaves = [probe]
+            isProbe = true
+        } else {
+            leaves = [current, current + 1, current - 1]
+                .compactMap { work.chapters[safe: $0]?.fullPath }
+                .filter { leaf in
+                    guard !sizedLeaves.contains(leaf), !Self.isArchiveLeaf(leaf) else { return false }
+                    switch sizeAttempts[leaf, default: 0] {
+                    case 0: return true
+                    // One retry on entering the chapter: by now the server has
+                    // finished measuring what its first answer left out.
+                    case 1: return entered && currentLeaf.map { ServerPath.same(leaf, $0) } == true
+                    default: return false
+                    }
+                }
+            isProbe = false
+        }
         guard !leaves.isEmpty else { return }
         let retries = ServerPathSet(leaves.filter {
             sizeAttempts[$0, default: 0] == 1 && answeredLeaves.contains($0)
@@ -513,7 +541,12 @@ final class ReaderSession {
                 guard self?.isLive(generation) == true else { return }
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
-                guard let listing else { continue }
+                guard let listing else {
+                    // A failed probe decides nothing: the next landing may
+                    // ask another answered leaf.
+                    if isProbe { self.sizeProbeSent = false }
+                    continue
+                }
                 self.noteServerAnswer(listing, leaf: leaf, retry: retries.contains(leaf))
                 if self.sizesUnavailable { return }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
