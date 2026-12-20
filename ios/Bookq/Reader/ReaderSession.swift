@@ -157,9 +157,13 @@ final class ReaderSession {
     /// learning ratios at decode, as with an old server, and the next
     /// session asks again. A first answer alone decides nothing: the first
     /// batch — current chapter and both neighbours — would otherwise end
-    /// the asking before any retry. So an old server is asked each leaf
-    /// once at most until a retry happens: 2–3 asks reading on, one per
-    /// new chapter jumping around (never more than the chapters).
+    /// the asking before any retry. An old server is asked at most twice
+    /// per leaf (2N for N chapters): a one-chapter work once; reading on
+    /// from the first chapter 3 asks (ch1, ch2, then ch2's retry stops
+    /// it), from a middle one 4; jumping only to chapters never asked, one
+    /// per chapter until a landing retries. A chapter entered before its
+    /// first answer arrived, or whose first ask failed, is asked again as
+    /// a first ask, so a slow or flaky line can reach the 2N.
     @ObservationIgnored private(set) var sizesUnavailable = false
 
     /// An archive or PDF (or a folder inside one): the server never
