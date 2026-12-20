@@ -192,8 +192,9 @@ final class ReaderSession {
             serverSendsSizes = true
             sizesUnavailable = false
         }
-        guard retry, !serverSendsSizes, !listing.images.isEmpty,
-              !Self.isArchiveLeaf(leaf) else { return }
+        // Retries come only from `requestPageSizes`, which never asks an
+        // archive or a PDF.
+        guard retry, !serverSendsSizes, !listing.images.isEmpty else { return }
         sizesUnavailable = true
     }
 
