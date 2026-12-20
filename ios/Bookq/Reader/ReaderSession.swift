@@ -708,6 +708,26 @@ final class ReaderSession {
            let name = work.chapters[safe: chapter]?.name {
             announceChapter(name)
         }
+        scheduleTurnStartEffects()
+    }
+
+    /// Runs the turn-start effects that need not ride the acknowledging
+    /// frame, one run-loop hop later and once for a burst: the external
+    /// display moves with the counter (main's rule — it used to wait for
+    /// the strip to settle, ~0.4 s after each tap, and not at all through
+    /// a burst of taps), and the prefetch window moves to the new position
+    /// so a burst reads ahead of where it is going. `landed()` repeats
+    /// both at the settle (cheap; it also brings ratios learned in flight).
+    private func scheduleTurnStartEffects() {
+        guard !turnStartPending else { return }
+        turnStartPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.turnStartPending = false
+            guard !self.closed else { return }
+            self.prefetchAround()
+            self.publishExternal()
+        }
     }
 
     private func setChromeVisible(_ visible: Bool) {
@@ -787,6 +807,9 @@ final class ReaderSession {
         // Entering a chapter asks for the next one's page sizes.
         requestPageSizes()
     }
+
+    /// A `scheduleTurnStartEffects` hop is queued.
+    @ObservationIgnored private var turnStartPending = false
 
     private func prefetchAround() {
         guard !closed, work != nil else { return }

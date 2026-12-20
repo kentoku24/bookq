@@ -262,7 +262,7 @@ ReaderView.swift / VerticalSlider.swift   削除
 - **クローム**: 開いた直後は表示する (UI テストの前提)。ページ送り (タップ・スワイプ・キー) が起きたら隠す。中央タップで切り替える。
 - **向きとモード**: `pageMode = ReaderWork.pageMode(for: viewport, landscapeSpread: prefs.landscapeSpread)`。変わったら `withMode` で spreads を作り直し、`spreadOf(currentIdx)` を保って `engine.reloadLayout`。spread を出るときに `spreadOffset = 0`、spread に入るときは `currentIdx` を偶数に丸める (従来どおり)。
 - **先読み**: 着地ごとに `PrefetchPlan.pages(around:)` の URL を `.fit(画面画素)` で `pipeline.prefetch` する。
-- **外部ディスプレイ**: 着地・アスペクト比判明・再構成のたびに `ExternalDisplayStore.Presentation` を公開する (従来と同じ構造)。リーダー本体は `ExternalDisplayStore` を observe しない。tv ボタンだけが小さな子ビューで observe する。
+- **外部ディスプレイ**: めくりの開始（カウンタと同時）・着地・アスペクト比判明・再構成のたびに `ExternalDisplayStore.Presentation` を公開する (従来と同じ構造)。リーダー本体は `ExternalDisplayStore` を observe しない。tv ボタンだけが小さな子ビューで observe する。
 - **画面消灯**: `prefs.keepScreenOn` のとき、表示中は `UIApplication.shared.isIdleTimerDisabled = true`。閉じたら元に戻す。
 
 ### 6.3 エンジン (UIKit)

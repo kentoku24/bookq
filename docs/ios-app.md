@@ -329,8 +329,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ページは `ReaderSession.pageRequest(_:)` が唯一の組み立て場所。箱は
   viewport × displayScale を 128px 単位に切り上げ（回転・微小なサイズ差で別デコードを
   作らない）。
-- 先読みは着地ごとに `PrefetchPlan.pages(around:heading:)` を `ImagePipeline.prefetch`
-  へ。直前にめくった向き（`ReaderSession.prefetchHeading`）に 4 spread、逆向きに
+- 先読みはめくりを始めた時点（`applyPosition` の次のランループ。連打は 1 回にまとめる）と着地で
+  `PrefetchPlan.pages(around:heading:)` を `ImagePipeline.prefetch` へ。直前にめくった向き（`ReaderSession.prefetchHeading`）に 4 spread、逆向きに
   2 spread を、近い順・めくった向きを先に並べる（前へ読むとき s, s+1, s-1, s+2, s-2,
   s+3, s+4、戻り読みのとき s, s-1, s+1, s-2, s+2, s-3, s-4）。向きはタップ・キー・
   スワイプでめくるたびに更新し、ページ一覧・スクラバー・章移動などのジャンプでは
@@ -380,8 +380,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。スコープ以前の
   `bookq_progress_v1` は従来どおりアカウントの v1 キーへ移してから v2 にする。
   UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
-- 外部ディスプレイへは着地・アスペクト比判明・再構成のたびに
-  `ExternalDisplayStore.Presentation`（読む方向を含む）を公開する。
+- 外部ディスプレイへは、めくりを始めた時点（カウンタと同時。`applyPosition` の次のランループ
+  で、連打は 1 回にまとめる）・着地・アスペクト比判明・再構成のたびに
+  `ExternalDisplayStore.Presentation`（読む方向を含む）を公開する。着地まで待っていたときは、
+  タップのたびにモニタが約 0.4 秒遅れ、連打の間は前のページのまま止まっていた（main は
+  めくりの開始時に公開していた）。
 
 ### 読書設定（`ReaderPreferences`）
 

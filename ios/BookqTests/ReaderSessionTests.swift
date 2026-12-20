@@ -546,6 +546,26 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertNil(external.presentation)
     }
 
+    /// The external display moves with the counter — at the start of an
+    /// animated turn, not when the strip settles (~0.4 s later per tap,
+    /// and never through a burst of taps, whose spring never settles in
+    /// between). main published at turn start.
+    func testExternalDisplayFollowsTheTurnBeforeTheStripSettles() async {
+        let external = ExternalDisplayStore()
+        let engine = RecordingEngine()
+        let s = await loaded("Long", external: external, engine: engine)
+        XCTAssertEqual(external.presentation?.currentIdx, 0)
+        s.turn(.next)
+        XCTAssertEqual(engine.scrolls.last, .init(spread: 1, animated: true),
+                       "an animated turn: the engine has not settled")
+        await waitUntil(timeout: 1) { external.presentation?.currentIdx == 1 }
+        XCTAssertEqual(external.presentation?.currentIdx, 1)
+        s.turn(.next)
+        s.turn(.next)
+        await waitUntil(timeout: 1) { external.presentation?.currentIdx == 3 }
+        XCTAssertEqual(external.presentation?.currentIdx, 3, "a burst reaches the display too")
+    }
+
     // MARK: - Layout mode
 
     func testModeChangeKeepsPage() async {
