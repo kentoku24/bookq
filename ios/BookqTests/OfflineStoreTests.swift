@@ -472,6 +472,43 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(onMain.withLock { $0 }, [false], "the tree was removed off the main thread")
     }
 
+    /// A delete still removing its files when the scope switches does not
+    /// end a delete of the same path made in the new scope, nor announce it.
+    func testADeleteFinishingAfterAScopeSwitchLeavesTheNewScopeAlone() async throws {
+        var scope = "h|a@x"
+        let s = OfflineStore(apiProvider: { nil }, scopeProvider: { scope }, root: root)
+        // One gate per removal, in call order: A's is released first.
+        let gates = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        s.removeTree = { url in
+            let n = calls.withLock { n -> Int in defer { n += 1 }; return n }
+            gates[min(n, 1)].wait()
+            try? FileManager.default.removeItem(at: url)
+        }
+        func put() throws {
+            try FileManager.default.createDirectory(at: s.dirURL(for: "w"),
+                                                    withIntermediateDirectories: true)
+            try Data([1]).write(to: s.fileURL(folder: "w", name: "p1.jpg"))
+            s.testPut(.init(folder: "w", pageCount: 1, cachedCount: 1, bytes: 1,
+                            thumb: "p1.jpg", names: ["p1.jpg"], addedAt: 1, lastReadAt: 1))
+        }
+        try put()
+        s.delete(path: "w", leaves: ["w"])          // scope A, held in removeTree
+        scope = "h|b@x"
+        s.scopeChanged()
+        try put()
+        s.delete(path: "w", leaves: ["w"])          // scope B, also held
+        XCTAssertTrue(s.deleting.contains("w"))
+        await waitUntil { calls.withLock { $0 } == 2 }  // both removals started
+        gates[0].signal()                           // the first (A) finishes
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(s.deleting.contains("w"), "A's completion ended B's delete")
+        XCTAssertNil(s.toast)
+        gates[1].signal()                           // B finishes
+        await waitUntil { !s.deleting.contains("w") }
+        XCTAssertEqual(s.toast, "削除しました")
+    }
+
     // MARK: - No delete under a running download
 
     /// Deleting a series while one of its volumes downloads is refused

@@ -114,6 +114,8 @@ final class OfflineStore {
     /// of it (the account changes under a token refresh before the switch
     /// reaches `scopeChanged()`); saves in between still belong here.
     @ObservationIgnored private var lastScope: String
+    /// Bumped on every scope switch (a delete's completion checks it).
+    @ObservationIgnored private var scopeEpoch = 0
 
     /// Deleted chapter directories wait here to be removed off the main
     /// actor. A sibling of `root`, not inside it: `migrateLegacyIfNeeded`
@@ -207,6 +209,7 @@ final class OfflineStore {
         let s = scopeProvider()
         guard s != lastScope else { return }
         lastScope = s
+        scopeEpoch += 1
         migrateLegacyIfNeeded()
         records = [:]
         downloading = []
@@ -731,10 +734,15 @@ final class OfflineStore {
         persist()
         let remove = removeTree
         let aside = trashed
+        let epoch = scopeEpoch
         Task {
             await Task.detached(priority: .utility) {
                 for dir in aside { remove(dir) }
             }.value
+            // A scope switch since (`scopeChanged` emptied `deleting`, and
+            // back to this scope counts too): a delete of the same path
+            // made there is not this one.
+            guard scopeEpoch == epoch else { return }
             deleting.remove(path)
             showToast("削除しました")
         }
