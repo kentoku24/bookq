@@ -1009,7 +1009,9 @@ final class ReaderSession {
     /// must not push it back: re-arming made a burst of turns save only
     /// after its end, and a turn only after tap + settle + the delay.
     private func scheduleSave() {
-        guard saveTask == nil else { return }
+        // Closed: `close` made the last save; a turn reaching a closing
+        // reader (a key during the dismissal) must not write after it.
+        guard !closed, saveTask == nil else { return }
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: Self.saveDelay)
             guard !Task.isCancelled, let self else { return }

@@ -698,6 +698,17 @@ final class ReaderSessionTests: XCTestCase {
         await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
     }
 
+    /// A turn that reaches a closed reader (a key during the dismissal)
+    /// saves nothing after the close's final save.
+    func testATurnAfterCloseSavesNothing() async {
+        let s = await loaded("Other", engine: RecordingEngine())
+        s.close()
+        let saved = progress.entries["Other"]
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        XCTAssertEqual(progress.entries["Other"]?.page, saved?.page)
+    }
+
     /// A burst of turns saves during the burst: the save armed by its first
     /// turn is not pushed back by the next ones.
     func testABurstOfTurnsSavesWhileItGoesOn() async {
