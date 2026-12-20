@@ -106,7 +106,8 @@ final class VisibilityStoreTests: XCTestCase {
         XCTAssertTrue(p1?.dimmed == true)
         XCTAssertTrue(p1?.toggle == true)
         let p2 = store.presentation("A/B/c", editable: true)
-        XCTAssertEqual(p2?.badge, "上位フォルダが非表示")
+        XCTAssertNil(p2?.badge, "dimmed only: the folder above says 非表示")
+        XCTAssertTrue(p2?.dimmed == true)
         let p3 = store.presentation("A", editable: true)
         XCTAssertEqual(p3?.badge, "配下に非表示")
         XCTAssertFalse(p3?.toggle ?? true)    // ancestors never editable
