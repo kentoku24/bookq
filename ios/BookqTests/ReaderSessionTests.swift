@@ -872,6 +872,20 @@ final class ReaderSessionTests: XCTestCase {
 
     /// The neighbour setting reaches the external display, and changing it
     /// re-publishes — the projection kept showing neighbours with it off.
+    /// Portrait keeps the device on single pages either way, but the
+    /// external display groups by the setting: it must be re-published.
+    func testLandscapeSpreadSettingReachesTheExternalDisplayInPortrait() async {
+        let external = ExternalDisplayStore()
+        let s = await loaded("Long", external: external, engine: RecordingEngine())
+        XCTAssertEqual(s.pageMode, .single)
+        XCTAssertEqual(external.presentation?.landscapeSpread, true)
+        s.setLandscapeSpread(false)
+        XCTAssertEqual(external.presentation?.landscapeSpread, false)
+        s.setLandscapeSpread(true)
+        XCTAssertEqual(external.presentation?.landscapeSpread, true)
+        s.close()
+    }
+
     func testNeighbourSettingReachesTheExternalDisplay() async {
         let external = ExternalDisplayStore()
         let s = await loaded("Long", external: external, engine: RecordingEngine())

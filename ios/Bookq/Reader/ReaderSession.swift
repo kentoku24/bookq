@@ -667,7 +667,13 @@ final class ReaderSession {
         let unchanged = rebuilt.spreads == old.spreads && rebuilt.pageMode == old.pageMode
         work = rebuilt
         currentSpread = clampedSpread(rebuilt.spreadOf(currentIdx), in: rebuilt)
-        guard !unchanged else { return }
+        guard !unchanged else {
+            // The device's grouping did not change (portrait keeps single
+            // pages), but the external display groups by the settings with
+            // its own orientation: it still needs them.
+            publishExternal()
+            return
+        }
         engine?.reloadLayout(scrollTo: currentSpread)
         landed()
     }
