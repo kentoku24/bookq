@@ -196,4 +196,17 @@ final class ReaderUITests: XCTestCase {
         app.assertGone(overview, within: 10, "overview did not close after a jump")
         expectCounter("3 / 3")
     }
+
+    /// A hardware keyboard's G opens and closes the overview with Shift
+    /// too (capital G), as main and the web read the key — only the bare
+    /// g did.
+    func testShiftGTogglesOverview() throws {
+        openVol1Reader()
+        expectCounter("1 / 3")
+        app.typeKey("g", modifierFlags: .shift)
+        let overview = element("readerOverview")
+        app.assertExists(overview, within: 10, "Shift+G did not open the overview")
+        app.typeKey("g", modifierFlags: .shift)
+        app.assertGone(overview, within: 10, "Shift+G did not close the overview")
+    }
 }

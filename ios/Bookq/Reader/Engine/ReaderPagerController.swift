@@ -649,10 +649,14 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     override var keyCommands: [UIKeyCommand]? {
         let rtl = session.prefs.direction == .rightToLeft
         func command(_ input: String, _ modifiers: UIKeyModifierFlags = [],
-                     _ action: Selector, _ title: String) -> UIKeyCommand {
+                     _ action: Selector, _ title: String,
+                     hidden: Bool = false) -> UIKeyCommand {
             let command = UIKeyCommand(title: title, action: action, input: input,
                                        modifierFlags: modifiers)
             command.wantsPriorityOverSystemBehavior = true
+            // A second binding of a listed key stays out of the iPad
+            // shortcut list (it still fires).
+            if hidden { command.attributes = .hidden }
             return command
         }
         return [
@@ -667,6 +671,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             command(UIKeyCommand.inputHome, [], #selector(keyChapterStart), "章の先頭"),
             command(UIKeyCommand.inputEnd, [], #selector(keyChapterEnd), "章の末尾"),
             command("g", [], #selector(keyOverview), "ページ一覧"),
+            // Capital G too, as main and the web read the key ('g' or 'G').
+            command("g", .shift, #selector(keyOverview), "ページ一覧", hidden: true),
             command(UIKeyCommand.inputEscape, [], #selector(keyEscape), "閉じる"),
             command("\r", [], #selector(keyToggleChrome), "メニューの表示切替"),
         ]

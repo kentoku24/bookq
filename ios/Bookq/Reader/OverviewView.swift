@@ -102,12 +102,20 @@ struct OverviewView: View {
         .padding(.vertical, 6)
     }
 
-    /// G closes too (it is the reader's "open overview" key). A bare key
-    /// needs a control to hang the shortcut on; this one is invisible and
-    /// outside the accessibility tree — ✕ is the accessible way out.
+    /// G closes too (it is the reader's "open overview" key), with or
+    /// without Shift. A bare key needs a control to hang the shortcut on;
+    /// these are invisible and outside the accessibility tree — ✕ is the
+    /// accessible way out.
     private var keyboardShortcuts: some View {
+        ZStack {
+            closeShortcut(modifiers: [])
+            closeShortcut(modifiers: .shift)
+        }
+    }
+
+    private func closeShortcut(modifiers: EventModifiers) -> some View {
         Button("ページ一覧を閉じる", action: close)
-            .keyboardShortcut("g", modifiers: [])
+            .keyboardShortcut("g", modifiers: modifiers)
             .frame(width: 0, height: 0)
             .opacity(0)
             .allowsHitTesting(false)

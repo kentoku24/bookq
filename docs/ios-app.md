@@ -299,7 +299,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - クロームは開いた直後だけ表示し、最初のページ送りで隠す。ステータスバーと
   ホームインジケータも連動して隠す。
 - キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
-  Home/End=章頭・章末、G=一覧、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
+  Home/End=章頭・章末、G=一覧の開閉（Shift の有無を問わない）、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
 - 縦=1 ページ、横=見開き（`landscapeSpread`）。見開きずらし（表紙単独）は
   `spreadOffset`。モード切替・回転でも現在ページを保つ。回転の途中に幅か高さが 0 の
   サイズや縦横どちらでもない途中のサイズを通っても、拡大用とページング用の
