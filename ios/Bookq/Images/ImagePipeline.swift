@@ -430,7 +430,8 @@ actor ImagePipeline {
     /// Logout: like `configure` but leaves the pipeline unconfigured —
     /// `image(_:)` throws `.notConfigured` until the next `configure`.
     /// The disk cache stays (it is per scope; the same account signing in
-    /// again reuses it).
+    /// again reuses it). The page ratios do not: they are not per scope,
+    /// and name the pages the account viewed.
     nonisolated func reset() {
         sync.withLock { s in
             s.epoch &+= 1
@@ -438,6 +439,7 @@ actor ImagePipeline {
             s.undecodableFromServer = [:]
         }
         memory.removeAll()
+        aspectRatios.removeAll()
         Task { await self.abortStaleJobs() }
     }
 
@@ -583,6 +585,8 @@ actor ImagePipeline {
     /// deletion cut short is finished on the next launch
     /// (`ImageDiskCache.clear`).
     func clearDiskCache() async {
+        // The page ratios too: 「一度表示したページ」 is what the user clears.
+        aspectRatios.removeAll()
         let root = diskRoot
         let gate = diskGeneration
         writesSinceTrimCheck = 0

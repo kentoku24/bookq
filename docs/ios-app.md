@@ -559,7 +559,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   デコード前にヘッダから画素寸法を読み、`AspectRatioStore`
   （`Application Support/bookq-aspect-ratios.json`、キーは `url.path` なので
   `/view` と `/image` を同一視。メモリ上は `ServerPathKey` でバイト列として比べ、
-  ファイルの形式は変えていない）に記録する。
+  ファイルの形式は変えていない）に記録する。記録は閲覧したページのパスで、
+  アカウントごとに分けていないので、「画像キャッシュを消去」とログアウトで
+  ファイルごと消す（`AspectRatioStore.removeAll`）。
 - メモリは `ImageMemoryCache`（上限 min(物理メモリ/8, 384MB)、メモリ警告で破棄）。
   表紙（`/thumb/`・`thumb-sprite`。ページ一覧のサムネイルも含む）に 1/4、ページ
   （`/view/`・`/image/`）に残りを割り当て、別々の `NSCache` に入れるので、大きな

@@ -137,6 +137,24 @@ final class AspectRatioStore: Sendable {
         if shouldSchedule { scheduleSave() }
     }
 
+    /// Forgets every ratio and deletes the file. The entries are paths of
+    /// pages viewed, kept for no account in particular, so they go with
+    /// the image cache (「画像キャッシュを消去」) and with a logout — they
+    /// outlived both. A load still pending finds nothing to merge (the
+    /// file is gone) and a save still pending has nothing to write.
+    func removeAll() {
+        saveLock.lock()
+        defer { saveLock.unlock() }
+        state.withLock { s in
+            s.ratios = [:]
+            s.order = []
+            s.head = 0
+            s.loaded = true
+            s.dirty = false
+        }
+        if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
+    }
+
     /// Writes the current entries now (the debounced save calls this).
     func saveNow() {
         guard let fileURL else { return }

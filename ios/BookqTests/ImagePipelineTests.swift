@@ -565,6 +565,28 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(reader.ratio(for: url), 0.5)
     }
 
+    /// The page ratios (paths of pages viewed, not per account) go with a
+    /// cache clear and with a logout: they outlived both, file included.
+    func testCacheClearAndLogoutForgetPageRatios() async throws {
+        let file = root.appendingPathComponent("ratios-clear.json")
+        let url = try Self.pageURL("a/3.png")
+        let pipeline = ImagePipeline(diskRoot: diskRoot, memoryLimitBytes: 64 * 1024 * 1024,
+                                     aspectRatioFile: file)
+        pipeline.recordPixelSize(CGSize(width: 20, height: 40), for: url)
+        XCTAssertNotNil(pipeline.aspectRatio(for: url))
+        await pipeline.clearDiskCache()
+        XCTAssertNil(pipeline.aspectRatio(for: url), "a cache clear forgets the ratios")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+
+        pipeline.recordPixelSize(CGSize(width: 20, height: 40), for: url)
+        XCTAssertNotNil(pipeline.aspectRatio(for: url))
+        pipeline.reset()
+        XCTAssertNil(pipeline.aspectRatio(for: url), "a logout forgets them too")
+        try? await Task.sleep(for: AspectRatioStore.saveDelay + .milliseconds(300))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path),
+                       "a save scheduled before the logout writes nothing")
+    }
+
     /// HTTP failures map to `.unavailable(status:)` and are never cached:
     /// the next request fetches again.
     func testFailureMapsStatusAndIsNotCached() async throws {
