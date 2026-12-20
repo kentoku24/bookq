@@ -310,8 +310,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
   「現在ページの fit 幅 + 1px」にし、ページング用 scroll view を中央に置いて
   `clipsToBounds=false` にする。左右の余白に前後ページが見え、スワイプで帯ごと動く。
-  余白に見えている隣ページをタップすると、タップのゾーンより先にそのページへ 1 つめくる
-  （`PagerStrip.turn(towardContentX:from:)`。main の「見えているページをタップ」）。
+  余白に見えている隣ページをタップすると、タップのゾーンより先にそのページへ 1 つめくる。
+  判定は、タップした位置がページング用 scroll view の bounds（画面上のスロット）の左右
+  どちらの外か（`PagerStrip.turn(towardMarginOnLeft:)`。そこにページがあるときだけ）。
+  めくりの途中で bounds が動いても、続けて叩いたタップが同じ向きにめくる
+  （main の「見えているページをタップ」）。
   次のスワイプのために ±2 を作っておき、隣（±1）より外の画面は背景色の帯で覆う
   （`leftCurtain`・`rightCurtain`。幅は画面の半分 − `PagerStrip.peekWindowHalfWidth`、
   ズーム中は外す）。帯が無いと 2 つ先のページの端が画面の両端に細く出て、±1 だけを作ると
@@ -516,7 +519,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   長押しメニューは 読む / 最初から読む / ダウンロード・削除・停止 / 非表示・表示。
   削除は、ダウンロード画面と同じ確認（「題名」を削除しますか？ と消える容量。
   `offlineDeleteConfirmation`）を挟む。グリッドのセルは UIKit がホストするので、確認は
-  階層・検索の画面が出す（`OfflineDeletePromptAction`）。
+  階層・検索の画面が出す（`OfflineDeletePromptAction`）。消す作品に書き込むダウンロード
+  （同じパス・その下・範囲を含む上のパス）が走っている間は、どの経路（長押しメニュー・
+  丸ボタンの一部ダウンロードのダイアログと 2 回タップ・ダウンロード画面）の削除も
+  `OfflineStore.delete` が断り、「ダウンロード中のため削除できません」と知らせる。
   タイル/リスト/カード切替（永続化）、マルチサムネ、単一子 flatten、self-tile は従来どおり。
 - シリーズヘッダ（`seriesHeader`）: 直下に作品がある階層の先頭。「N 冊」/「全 N 話」、
   読了数、主ボタン（`seriesPrimaryBtn`）は「続きから読む (<leaf> p.N)」または
