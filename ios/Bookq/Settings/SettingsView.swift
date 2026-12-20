@@ -125,10 +125,6 @@ private struct ImageQualitySection: View {
 private struct StorageSections: View {
     @EnvironmentObject private var model: AppModel
     @Environment(OfflineStore.self) private var offline
-    /// Observed so a hide/unhide recounts (hidden works are not counted),
-    /// and so does a change of connectivity (it decides the gate).
-    @EnvironmentObject private var visibility: VisibilityStore
-    @EnvironmentObject private var online: OnlineStatusStore
     /// `ImagePipeline` byte-cache size; nil while it is being measured
     /// (a directory walk, done off-main by the pipeline).
     @State private var imageCacheBytes: Int64?
@@ -169,10 +165,8 @@ private struct StorageSections: View {
         return ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file)
     }
 
-    /// The same count as the ⋯ menu and the Downloads tab
-    /// (`LibraryStore.downloadSummary`); before a library exists, the
-    /// records themselves.
-    /// Before a library exists: the records themselves.
+    /// Before a library exists: the records themselves (with one,
+    /// `OfflineStorageTotal` counts).
     private var offlineText: String {
         let size = ByteCountFormatter.string(fromByteCount: offline.totalBytes, countStyle: .file)
         return "\(offline.workCount) 作品・\(size)"
