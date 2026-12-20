@@ -87,13 +87,13 @@ public struct PagerStrip: Equatable, Sendable {
         }
     }
 
-    /// A tap at content x-coordinate `x` of a peek strip: one turn toward
-    /// the spread it landed on when that is not `current` (however far),
-    /// else nil — the current page itself, or a margin with no page, where
-    /// the tap zones decide.
-    public func turn(towardContentX x: CGFloat, from current: Int) -> TapIntent? {
-        guard let s = spread(atContentX: x), s != current else { return nil }
-        return s > current ? .next : .previous
+    /// A tap on the page showing in the left (`onLeft`) or right margin of
+    /// a peek strip: one turn toward that side. Judged by the side of the
+    /// screen, not by comparing spreads — through a burst of taps the
+    /// strip trails the target, so the page under the finger is often the
+    /// target itself and the turn was lost to the centre zone.
+    public func turn(towardMarginOnLeft onLeft: Bool) -> TapIntent {
+        onLeft == (direction == .rightToLeft) ? .next : .previous
     }
 
     /// Spreads to keep built around continuous position `position`. A

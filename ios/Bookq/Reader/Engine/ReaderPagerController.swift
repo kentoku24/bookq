@@ -761,11 +761,17 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         // "tap the page you see"). Part of each margin lies in the centre
         // zone, and with the direction and tapForwardLeft crossed the
         // zones point the other way.
-        if peekActive, !zoomed,
-           let intent = strip.turn(towardContentX: recognizer.location(in: pagerScrollView).x,
-                                   from: session.currentSpread) {
-            session.turn(intent)
-            return
+        if peekActive, !zoomed {
+            // The pager's bounds are the slot on screen: a tap left or
+            // right of them is on a margin, and it turns toward that side
+            // when a page shows there (not past either end of the book).
+            let point = recognizer.location(in: pagerScrollView)
+            let slot = pagerScrollView.bounds
+            if point.x < slot.minX || point.x > slot.maxX,
+               strip.spread(atContentX: point.x) != nil {
+                session.turn(strip.turn(towardMarginOnLeft: point.x < slot.minX))
+                return
+            }
         }
         let width = max(rootView.bounds.width, 1)
         let frac = Double(recognizer.location(in: rootView).x / width)
