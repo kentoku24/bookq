@@ -797,7 +797,7 @@ cold のめくりを測るには先読みより速くめくる必要があり、
 
 - 作品タイル/行の右上円ボタン（`OfflineButton` = web `offlineControlsHtml` 相当）。
   状態機械: idle ↓ / listing 回転弧 / downloading 進捗リング+■ / stopping /
-  partial ↓◯(黄) / complete ✓(緑) / confirm-delete 🗑(赤) / deleting。
+  partial ↓◯(アクセント色) / complete ✓(緑) / confirm-delete 🗑(赤) / deleting。
 - タップ: idle→即DL / downloading→中断(部分保持→partial) / partial→
   「続きをDL or 削除」シート / complete→確認armed(3s)→再タップで削除。
 - 列挙: leaf フォルダをツリーから展開（親が直接画像を持つ場合は自身も leaf）。
@@ -964,7 +964,9 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   `ExternalDisplayStore.shared`（シングルトン）経由。
 - `ReaderSession` が `Presentation`（work/currentIdx/pageAR/spreadOffset/
   landscapeSpread/direction/urlFor）を `ExternalDisplayStore.shared` に公開。
-  リーダー本体は `ExternalDisplayStore` を observe しない（tv ボタンだけが observe）。
+  リーダー本体（`ReaderSessionView`）は `ExternalDisplayStore` を observe しない。observe するのは
+  tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier`（`userEnabled` と接続の
+  可否を読む）で、modifier が公開のたびに描き直しても、渡された中身のリーダーは描き直さない。
   paired（dual-reader）中は投影しない（solo リーダーのみ）。
 - iOS <27 では accessory API が無いため外部投影は無効（tv ボタン非表示）。
 
@@ -979,6 +981,11 @@ cold のめくりを測るには先読みより速くめくる必要があり、
 - ページ寸法の `sizes` は、サーバー側の変更 #735 が入ったサーバーだけが返す（このツリーの
   サーバーは返さない）。返さないサーバー、書庫・PDF、寸法が取れなかったページは、直前の
   実測値（既定 0.7）で仮配置してデコード時に直す
+- 横向き単ページの隣ページ表示では、全スロットの幅が今のページの幅なので、形の違う
+  ページ（縦長の本に混ざった見開きのスキャンなど）が隣にあると、隣ページは縮んで低く
+  見え、逆の組み合わせでは隙間が 1px より広く空く。着地すると幅を測り直して組み直す。
+  spread ごとにスロット幅を変えるとページングを自前で組むことになるので、見開きのスキャンが
+  混ざる本に限った見た目の制約として受け入れている（依頼者の判断）
 - 縦スクロール（webtoon）モード、バックグラウンドダウンロード、ペアリーダーの
   新エンジン統合は未対応
 - 1 つのフォルダの中に、正規化だけが違う 2 つのページ名（NFC と NFD）があるとき、

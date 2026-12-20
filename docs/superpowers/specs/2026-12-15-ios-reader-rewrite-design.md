@@ -262,7 +262,7 @@ ReaderView.swift / VerticalSlider.swift   削除
 - **クローム**: 開いた直後は表示する (UI テストの前提)。ページ送り (タップ・スワイプ・キー) が起きたら隠す。中央タップで切り替える。
 - **向きとモード**: `pageMode = ReaderWork.pageMode(for: viewport, landscapeSpread: prefs.landscapeSpread)`。変わったら `withMode` で spreads を作り直し、`spreadOf(currentIdx)` を保って `engine.reloadLayout`。spread を出るときに `spreadOffset = 0`、spread に入るときは `currentIdx` を偶数に丸める (従来どおり)。
 - **先読み**: 着地ごとに `PrefetchPlan.pages(around:)` の URL を `.fit(画面画素)` で `pipeline.prefetch` する。
-- **外部ディスプレイ**: めくりの開始（カウンタと同時）・着地・アスペクト比判明・再構成のたびに `ExternalDisplayStore.Presentation` を公開する (従来と同じ構造)。リーダー本体は `ExternalDisplayStore` を observe しない。tv ボタンだけが小さな子ビューで observe する。
+- **外部ディスプレイ**: めくりの開始（カウンタと同時）・着地・アスペクト比判明・再構成のたびに `ExternalDisplayStore.Presentation` を公開する (従来と同じ構造)。リーダー本体 (`ReaderSessionView`) は `ExternalDisplayStore` を observe しない。observe するのは tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier` (`userEnabled` と接続の可否を読むため) で、modifier が描き直しても中身のリーダーは描き直さない。
 - **画面消灯**: `prefs.keepScreenOn` のとき、表示中は `UIApplication.shared.isIdleTimerDisabled = true`。閉じたら元に戻す。
 
 ### 6.3 エンジン (UIKit)
@@ -379,7 +379,7 @@ ReaderPagerController.view
   - x=0.15 のタップで次、x=0.85 のタップで前。
   - `readerClose` で閉じると `tile:Series/vol1` に戻る。
   - クロームは最初のページ送りで隠れる。テストではカウンタを読む前に、カウンタが無ければ中央をタップして表示させる。
-- 進捗の保存キーと意味 (`bookq_progress_v1:<host>|<email>`、葉パス + 章ローカルページ)、ProgressSync のワイヤ。
+- 進捗の意味 (葉パス + 章ローカルページ)、ProgressSync のワイヤ。保存キーは実装で `bookq_progress_v2:<host>|<email>` に変えた (パスのバイト列をキーにする。v1 では NFC と NFD の綴りのフォルダが 1 件に潰れていた)。v2 の無いスコープは最初の読み込みで v1 を写し、v1 は書き換えない。
 - `api/vectors/*` と `ConformanceVectorsTests.swift` (ファイル名を含む)。`SpecConformanceTests` / `SpecExamples`。
 - バンドル ID、スキーム、ターゲット名、`ios-test` ジョブ。
 
