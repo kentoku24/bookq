@@ -290,7 +290,9 @@ final class ReaderSessionTests: XCTestCase {
         let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
         await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 2 }
         for _ in 0..<3 { s.turn(.next) }   // into ch2
-        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
+        // The stub records a request before answering it: wait for the
+        // retry's answer itself, or ch1 could be entered before it lands.
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
         s.turn(.next)
         s.turn(.previous)
         s.turn(.previous)                  // back into ch1, then ch2 again
