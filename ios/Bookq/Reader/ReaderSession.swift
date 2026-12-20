@@ -134,15 +134,16 @@ final class ReaderSession {
     /// plus one retry when the reader enters its chapter (a cold folder's
     /// first answer is partial while the server is still measuring).
     @ObservationIgnored private var sizeAttempts: ServerPathMap<Int> = [:]
-    /// Servers (base URL) whose listing of a plain folder came back with
-    /// no `sizes` key at all — the server of this tree: the field comes
-    /// with a server change (#735) that is not merged. Asking one again
-    /// only costs requests (one listing per chapter and neighbour, another
-    /// on entering it, nothing learned), so no reader of this process asks
-    /// it again.
-    private static var serversWithoutSizes: Set<String> = []
-    /// Attempts after which a leaf is never asked again.
-    private static let maxSizeAttempts = 2
+    /// Server answers (never the downloaded-names stand-in) for a plain,
+    /// non-empty folder that carried no `sizes` key. The server of this
+    /// tree never sends one (the field comes with #735, not merged), and
+    /// #735 leaves it out of a folder it has not measured yet — so one
+    /// answer says little, but asking an old server for every chapter and
+    /// again on entering it only costs requests. Two such answers stop the
+    /// asking for the rest of this session (`sizesUnavailable`).
+    @ObservationIgnored private var answersWithoutSizes = 0
+    private static let answersWithoutSizesLimit = 2
+    private var sizesUnavailable: Bool { answersWithoutSizes >= Self.answersWithoutSizesLimit }
 
     /// An archive or PDF (or a folder inside one): the server never
     /// measures its pages, so its listing has no `sizes`, ever.
@@ -154,16 +155,13 @@ final class ReaderSession {
         }
     }
 
-    /// Notes a listing that has no `sizes` key: that leaf is not asked
-    /// again, and a plain folder's marks its server as one that does not
-    /// send sizes. Returns whether the server was marked.
-    @discardableResult
-    private func noteMissingSizes(_ listing: ImagesResponse, leaf: String, api: BookqAPI) -> Bool {
-        guard listing.sizes == nil else { return false }
-        sizeAttempts[leaf] = Self.maxSizeAttempts
-        guard !Self.isArchiveLeaf(leaf) else { return false }
-        Self.serversWithoutSizes.insert(api.baseURL.absoluteString)
-        return true
+    /// Counts a server answer for a plain, non-empty folder without a
+    /// `sizes` key (`answersWithoutSizes`). Only call it with an answer
+    /// the server sent.
+    private func noteServerAnswer(_ listing: ImagesResponse, leaf: String) {
+        guard listing.sizes == nil, !listing.images.isEmpty,
+              !Self.isArchiveLeaf(leaf) else { return }
+        answersWithoutSizes += 1
     }
 
     /// Chapter the last size request was made from (retry trigger).
@@ -325,14 +323,15 @@ final class ReaderSession {
         do {
             for i in chapters.indices where chapters[i].images.isEmpty {
                 let leaf = chapters[i].fullPath
-                let listing = try await listing(forLeaf: leaf, api: api)
+                let (listing, fromServer) = try await listing(forLeaf: leaf, api: api)
                 chapters[i].images = listing.images.map { PageRef(name: $0, folder: leaf) }
                 // Sizes that came with the listing shape the very first
                 // layout — no page lands at a guessed ratio.
                 adoptPageSizes(listing, leaf: leaf)
                 sizeAttempts[leaf, default: 0] += 1
                 if listing.hasCompleteSizes { sizedLeaves.insert(leaf) }
-                noteMissingSizes(listing, leaf: leaf, api: api)
+                // The downloaded-names stand-in says nothing of the server.
+                if fromServer { noteServerAnswer(listing, leaf: leaf) }
             }
         } catch {
             guard generation == loadGeneration, !closed else { return }
@@ -403,7 +402,10 @@ final class ReaderSession {
 
     /// Fresh listing, but a downloaded leaf never waits on a dead network:
     /// the request is capped and the downloaded names stand in (no sizes).
-    private func listing(forLeaf leaf: String, api: BookqAPI) async throws -> ImagesResponse {
+    /// The leaf's listing, and whether the server sent it (false: the
+    /// downloaded names stood in after the listing failed or timed out).
+    private func listing(forLeaf leaf: String,
+                         api: BookqAPI) async throws -> (ImagesResponse, fromServer: Bool) {
         let downloaded = deps.offline.downloadedNames(leaf: leaf)
         // The wait is capped only when the saved pages are the whole
         // chapter, or the device is offline. A partial download opened
@@ -414,13 +416,14 @@ final class ReaderSession {
             && (deps.offline.isFullyDownloaded(leaf: leaf) || !deps.offline.onlineProvider())
         do {
             if capWait {
-                return try await Self.cappedListing(leaf, api: api, cap: Self.offlineListingCap)
+                return (try await Self.cappedListing(leaf, api: api, cap: Self.offlineListingCap),
+                        true)
             }
-            return try await api.imageListing(folder: leaf)
+            return (try await api.imageListing(folder: leaf), true)
         } catch {
             // Re-read: a download may have completed while we waited.
             if let names = deps.offline.downloadedNames(leaf: leaf) ?? downloaded {
-                return ImagesResponse(folder: leaf, images: names, sizes: nil)
+                return (ImagesResponse(folder: leaf, images: names, sizes: nil), false)
             }
             throw error
         }
@@ -454,7 +457,7 @@ final class ReaderSession {
     /// `sizes`) leave the header-learned path as it was.
     private func requestPageSizes() {
         guard !closed, loadState == .ready, let work, let api = deps.api,
-              !Self.serversWithoutSizes.contains(api.baseURL.absoluteString) else { return }
+              !sizesUnavailable else { return }
         let current = work.chapterInfo(at: currentIdx).chapterIdx
         let entered = current != sizeChapter
         sizeChapter = current
@@ -480,9 +483,8 @@ final class ReaderSession {
                 let listing = try? await api.imageListing(folder: leaf)
                 guard !Task.isCancelled, let self, self.isLive(generation) else { return }
                 guard let listing else { continue }
-                // No key at all: nothing to learn here, and from a plain
-                // folder nothing to learn from this server.
-                if self.noteMissingSizes(listing, leaf: leaf, api: api) { return }
+                self.noteServerAnswer(listing, leaf: leaf)
+                if self.sizesUnavailable { return }
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
                 guard self.adoptPageSizes(listing, leaf: leaf) else { continue }
                 self.engine?.pageGeometryChanged()
