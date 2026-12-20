@@ -931,8 +931,6 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(external.presentation?.currentIdx, 1, "the settle keeps it current")
     }
 
-    /// The neighbour setting reaches the external display, and changing it
-    /// re-publishes — the projection kept showing neighbours with it off.
     /// Portrait keeps the device on single pages either way, but the
     /// external display groups by the setting: it must be re-published.
     func testLandscapeSpreadSettingReachesTheExternalDisplayInPortrait() async {
@@ -947,6 +945,8 @@ final class ReaderSessionTests: XCTestCase {
         s.close()
     }
 
+    /// The neighbour setting reaches the external display, and changing it
+    /// re-publishes — the projection kept showing neighbours with it off.
     func testNeighbourSettingReachesTheExternalDisplay() async {
         let external = ExternalDisplayStore()
         let s = await loaded("Long", external: external, engine: RecordingEngine())

@@ -417,11 +417,6 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(pipeline.aspectRatio(for: url)), 0.5, accuracy: 0.001)
     }
 
-    /// Every kind of view caps its decode at its own box: a browse cover
-    /// stays cover-sized, a reader page slot-sized, a zoomed page at most
-    /// 3× that box (`PageImageView.zoomedRequest`), and only `.original`
-    /// decodes every source pixel. One 2400×3200 source, larger than every
-    /// box, through all four.
     /// A zoomed page decodes at most `maxDecodePixels`, and that capped
     /// bitmap still serves a smaller box of the same page (covers agrees).
     func testZoomedDecodeIsCappedAtMaxDecodePixels() async throws {
@@ -440,6 +435,11 @@ final class ImagePipelineTests: XCTestCase {
                         "the capped decode covers a box it was capped from")
     }
 
+    /// Every kind of view caps its decode at its own box: a browse cover
+    /// stays cover-sized, a reader page slot-sized, a zoomed page at most
+    /// 3× that box (`PageImageView.zoomedRequest`), and only `.original`
+    /// decodes every source pixel. One 2400×3200 source, larger than every
+    /// box, through all four.
     func testDecodeSizeIsCappedPerPurpose() async throws {
         let png = Self.makePNG(width: 2400, height: 3200)
         let pipeline = makePipeline()
