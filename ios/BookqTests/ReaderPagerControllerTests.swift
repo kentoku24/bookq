@@ -248,4 +248,22 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(controller.rightCurtain.frame.minX, Self.landscape.width - side,
                        accuracy: 1e-6)
     }
+
+    /// The background set before the view loads (the host's make calls
+    /// `apply(background:)` first) colours the bands; loading painted them
+    /// black over it.
+    func testBandsKeepTheBackgroundSetBeforeTheViewLoads() {
+        let session = ReaderSession(
+            path: "Book",
+            deps: .init(api: nil, tree: [], progress: progress, offline: offline,
+                        originalImages: false, external: nil, pipeline: pipeline),
+            prefs: prefs)
+        let controller = ReaderPagerController(session: session, onClose: {})
+        controller.apply(background: .white)
+        controller.loadViewIfNeeded()
+        XCTAssertEqual(controller.leftCurtain.backgroundColor, ReaderBackground.white.uiColor)
+        XCTAssertEqual(controller.rightCurtain.backgroundColor, ReaderBackground.white.uiColor)
+        controller.teardown()
+        session.close()
+    }
 }

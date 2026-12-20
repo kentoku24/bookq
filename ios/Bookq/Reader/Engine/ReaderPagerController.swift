@@ -115,6 +115,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// sliding in come out from under a band's edge instead of appearing.
     let leftCurtain = UIView()
     let rightCurtain = UIView()
+    /// Kept for the bands: `apply(background:)` can run before the view
+    /// loads (the host's make), and loading must not paint over it.
+    private var background: ReaderBackground = .black
     private let overviewPinchRecognizer = UIPinchGestureRecognizer()
     private let edgeFeedback = UIImpactFeedbackGenerator(style: .medium)
 
@@ -153,7 +156,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomScrollView.isAccessibilityElement = false
         rootView.addSubview(zoomScrollView)
         for curtain in [leftCurtain, rightCurtain] {
-            curtain.backgroundColor = ReaderBackground.black.uiColor
+            curtain.backgroundColor = background.uiColor
             curtain.isUserInteractionEnabled = false
             curtain.isAccessibilityElement = false
             curtain.isHidden = true
@@ -225,6 +228,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     // MARK: - Host inputs
 
     func apply(background: ReaderBackground) {
+        self.background = background
         leftCurtain.backgroundColor = background.uiColor
         rightCurtain.backgroundColor = background.uiColor
         let color = Self.frameColor(for: background.uiColor)
