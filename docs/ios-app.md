@@ -684,7 +684,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
 
 | 区間（HUD の名前） | 始まり | 終わり |
 |---|---|---|
-| めくり（`turn`）— 入力への応答 | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム。ばねの着地（約 0.25 秒。上の「めくり」の節）は含まない |
+| めくり（`turn`）— 入力への応答 | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム。着地は含まない（タップ・キー・VoiceOver ではばねの着地、約 0.25 秒。上の「めくり」の節。スワイプではページングの減速の着地） |
 | 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
 | 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
 | hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |
