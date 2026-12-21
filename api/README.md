@@ -5,7 +5,7 @@
 
 | ファイル | 内容 |
 |---|---|
-| `openapi.v1.yaml` | REST API (OpenAPI 3.1)。`/api/v1/*` 正規形 + deprecated v0 併記。各レスポンスの `examples:` が唯一の fixture 源 (#237) |
+| `openapi.v1.yaml` | REST API (OpenAPI 3.1)。`/api/v1/*` のみ（v0 は #212 で退役済み）。各レスポンスの `examples:` が唯一の fixture 源 (#237) |
 | `v1-semantics.md` | v1 REST の意味論正本 (ETag 世代・positions LWW・owner HMAC・PKCE ライフサイクル・gzip)。openapi.v1.yaml とセットで読む |
 | `asyncapi.yaml` | `/ws/reader-sync` のワイヤ形式 (AsyncAPI 3.0) |
 | `reader-sync-protocol.md` | reader-sync の振る舞い契約 (フェーズ機械・逐次化・拒否理由・MANIFEST)。asyncapi.yaml とセットで読む |
@@ -25,9 +25,8 @@ CI (`api-spec-lint.yml` の codegen-drift job) が再生成後の
 
 - **後方互換**: 公開フィールドの削除・型変更・意味変更は不可。追加は optional フィールドのみ。
   破壊的変更が必要なら新バージョン (`openapi.v2.yaml` 等) を切る。
-- **v0 → v1**: `/api/*` (v0) は deprecated。新規クライアントは `/api/v1/*` のみ使う。
-  v1 で意味が変わる箇所 (envelope 統一、Bearer 認証、per-folder reading-positions) は
-  各 operation の description を参照。
+- **v0 退役**: 旧 `/api/*` (v0) は #212 で退役済み。クライアントは `/api/v1/*` のみ使う。
+  viewer-rs は v0 経路を実装せず 501 を返す。
 - **wire-stable 文字列**: `reader-sync-protocol.md` §6 の拒否理由・enum 値は
   iOS/web が文字列一致で処理する契約面。リネーム禁止、追加のみ可。
 - **CI**: Spectral lint が PR で両 spec を検査し、Schemathesis が
@@ -63,8 +62,8 @@ CI (`api-spec-lint.yml` の codegen-drift job) が再生成後の
 
 ## 破壊的変更の例外運用
 
-原則、破壊的変更は新バージョン (`openapi.v2.yaml` 等) を切って行う
-(v0 退役の手順は #212)。やむを得ず現行 v1 を壊す場合のみ、以下の
+原則、破壊的変更は新バージョン (`openapi.v2.yaml` 等) を切って行う。
+やむを得ず現行 v1 を壊す場合のみ、以下の
 すべてを満たすこと:
 
 1. PR に `api-breaking` ラベルを付与する (CI の breaking 検査は

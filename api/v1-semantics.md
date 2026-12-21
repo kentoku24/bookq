@@ -70,8 +70,6 @@
   `metadata`/`has_metadata`/`subtree_facets` キーなし — **フルツリーではないので offline
   永続化に使わないこと**。
 - **`name`**: single-child flatten で `parent/child` を含む (そのまま path として使う)。
-- **v0 `/api/folders` との ETag 分離**: `key_ns` で v0/v1 の cache key を分離
-  (同一世代でも ETag 値は別)。
 
 ## 2. reading-positions
 
@@ -98,8 +96,7 @@
   viewer-rs (`rust/viewer-rs/src/state.rs`) が同じ DB を読み書きするため、
   再起動・コンテナ再起動でも位置は失われない。
   規則実装は `PositionBook` (純粋 LWW/検証) と store に分離され、
-  `tests/fixtures/positions_cases.json` が py/rs 共通の conformance fixture。
-  v0 `/api/reading-position` は同ストアの「ユーザー最新1件」互換ビュー。
+  `api/vectors/positions-cases.json` が conformance fixture。
 
 ## 3. folder-visibility
 
