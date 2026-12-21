@@ -76,15 +76,15 @@ RUN find rust api -type f -not -path '*/target/*' -exec touch {} + \
 # per-arch sha256 verification (#581 — pdfium-update.yml keeps it fresh).
 # Size: tarball ~3.8MB, installed libpdfium.so ~7.7MB.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS rsprep
-ARG PDFIUM_VERSION=8165
+ARG PDFIUM_VERSION=8218
 # TARGETARCH: buildx のビルドプラットフォーム（prod ホストは ARM64 — x64
 # 固定だと bind 不能で render が proxy 落ちする latent bug だった #456）。
 ARG TARGETARCH
 # #581: release asset の sha256 (GitHub `digest` フィールドと同値) を
 # arch 別に pin — tarball 取得経路に checksum が無かった。
 # 更新は .github/workflows/pdfium-update.yml が PR 化する。
-ARG PDFIUM_SHA256_AMD64=ba7865e16c0271daab75256790be06c26272190afe6e2a70eae0bb39bb99089c
-ARG PDFIUM_SHA256_ARM64=338f5dcc907a20331812ae8ab01b16ff18966f4a247d790c8ad8fb49029d768b
+ARG PDFIUM_SHA256_AMD64=56a043d7a70a28d990a6dad6a72c84f7587d41c5ed763c830da58e06e3fcbc3b
+ARG PDFIUM_SHA256_ARM64=5acb4dcb2110d5e9fbaea2c8ce2b604418e3ad3a2ca56802a880ae47856d3f4a
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
          amd64) pdfium_arch=x64; pdfium_sha="$PDFIUM_SHA256_AMD64" ;; \
