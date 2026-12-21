@@ -128,13 +128,18 @@ def frame_metrics(payload: dict[str, Any]) -> dict[str, Any]:
             last_receipt = receipt
         if frame_clock is not None:
             last_frame_clock = frame_clock
-    # The pre-registered deadline is the fixed 120Hz target, not the display's
-    # opportunistic/dynamic current mode. device.refreshHz remains informational;
-    # using it as the denominator would let a renderer look clean merely because
-    # the system dropped to 60Hz under the workload being measured.
-    hz = float((payload.get("config") or {}).get("targetFrameRate") or 0)
+    # The deadline denominator is the device's *hardware maximum* frame rate.
+    # Both clients record maximumFramesPerSecond (never the opportunistic
+    # current rate) into device.refreshHz, so it cannot drop under load and
+    # a renderer cannot look clean merely because the system throttled the
+    # display. This also makes the measurement correct on fixed-60Hz hardware
+    # (iPhone 13 mini), where a fixed-120Hz deadline would count every single
+    # physically-possible frame as missed and the metric would carry no
+    # signal. targetFrameRate remains only as a fallback for artifacts that
+    # predate the device fact.
+    hz = float((payload.get("device") or {}).get("refreshHz") or 0)
     if hz <= 0:
-        hz = float((payload.get("device") or {}).get("refreshHz") or 60)
+        hz = float((payload.get("config") or {}).get("targetFrameRate") or 60)
     out = frame_stats(dts, hz)
     out["receiptOrderViolations"] = receipt_order_violations
     out["frameClockOrderViolations"] = frame_clock_order_violations
@@ -958,6 +963,15 @@ def evaluate_gates(rows: list[dict[str, Any]]) -> dict[str, Any]:
                     if v is not None:
                         measured_any = True
                 record[metric] = cell_vals
+            intervals = []
+            for arm in ("swiftui-stock", "swiftui-optimized", "unity-parity", "unity-optimized"):
+                for row in by_cell.get((arm, scenario, cache), []):
+                    if row.get("valid") and isinstance(row.get("assumedFrameIntervalMs"), (int, float)):
+                        intervals.append(float(row["assumedFrameIntervalMs"]))
+            # All artifacts in a matrix come from the same device, so the
+            # frame interval is a cell constant; the median merely tolerates
+            # mixed-device debugging sessions without masking them.
+            record["frameIntervalMs"] = rnd(percentile(intervals, 50) if intervals else None, 4)
             record["measured"] = measured_any
             # A cell only counts as complete when every arm contributed the
             # primary frame metric — otherwise gate arithmetic compares a
@@ -988,18 +1002,24 @@ def evaluate_gates(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     # Gate 1 (performance): unity-optimized vs swiftui-stock — missed-vsync
     # rate reduced by >= 50% AND input-window p99 within 2 frame intervals
-    # (at 120Hz: <= 16.67ms) in every measured reader/browse cell.
+    # at the device's hardware maximum frame rate in every measured
+    # reader/browse cell (33.3ms on fixed-60Hz hardware, 16.7ms on ProMotion).
     g1_cells = []
     for cell in cells:
         if not cell["complete"]:
             continue
         red = improvement(cell, "inputWindowMissedVsyncRate", "unity-optimized", "swiftui-stock")
         uo_p99 = (cell.get("inputWindowP99Ms") or {}).get("unity-optimized")
+        interval = cell.get("frameIntervalMs")
         g1_cells.append({
             "scenario": cell["scenario"], "cacheState": cell["cacheState"],
             "missedVsyncReduction": rnd(red, 4) if red is not None else None,
             "unityOptimizedP99Ms": uo_p99,
-            "pass": bool(red is not None and red >= 0.5 and isinstance(uo_p99, (int, float)) and uo_p99 <= 1000.0 / 60.0),
+            "frameIntervalMs": interval,
+            "p99BoundMs": rnd(2.0 * float(interval), 3) if isinstance(interval, (int, float)) else None,
+            "pass": bool(red is not None and red >= 0.5 and isinstance(uo_p99, (int, float))
+                         and isinstance(interval, (int, float))
+                         and uo_p99 <= 2.0 * float(interval)),
         })
 
     # Gate 2 (attribution): unity-optimized vs swiftui-optimized — >= 30%
@@ -1054,7 +1074,7 @@ def evaluate_gates(rows: list[dict[str, Any]]) -> dict[str, Any]:
     g2_passes = [c["pass"] for c in g2_cells]
     return {
         "performanceGate": {"verdict": verdict(g1_passes), "cells": g1_cells,
-                            "rule": "unity-optimized vs swiftui-stock: missed-vsync reduction >= 50% AND unity-optimized input-window p99 <= 16.67ms, all measured cells"},
+                            "rule": "unity-optimized vs swiftui-stock: missed-vsync reduction >= 50% AND unity-optimized input-window p99 <= 2 frame intervals at device hardware max Hz, all measured cells"},
         "attributionGate": {"verdict": verdict(g2_passes), "cells": g2_cells,
                             "rule": "unity-optimized vs swiftui-optimized: >= 30% improvement in input-window p99 OR input-to-visible miss median (hot excluded from latency), any measured cell consistent — AND across cells"},
         "ablationSanity": {"cells": g3_cells,

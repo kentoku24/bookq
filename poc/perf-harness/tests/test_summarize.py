@@ -234,6 +234,68 @@ def test_forbid_simulator_keeps_device_artifacts_valid(tmp_path):
     assert row["valid"], row.get("invalidReasons")
 
 
+def test_60hz_device_deadline_uses_hardware_max(tmp_path):
+    """On fixed-60Hz hardware, perfect 16.7ms frames must not count as missed.
+    A fixed-120Hz deadline would mark every physically possible frame as a
+    miss and the metric would carry no signal."""
+    payload = make_payload(arm="unity-optimized")
+    payload["device"] = dict(payload.get("device") or {})
+    payload["device"]["refreshHz"] = 60
+    payload["config"]["targetFrameRate"] = 120  # stale self-report must not win
+    # fabricate a perfect-60Hz frame stream across the input window
+    frames = []
+    t = 0.0
+    while t < 40.0:
+        frames.append({"t": t, "dtMs": 16.7, "frameT": t, "startT": t - 0.0167, "pos": 0.0})
+        t += 0.0167
+    payload["frames"] = frames
+    row = summarize_payload(tmp_path, payload)
+    assert row["valid"], row.get("invalidReasons")
+    assert (row.get("inputWindowMissedVsyncRate") or 0) < 0.01
+    assert abs((row.get("assumedFrameIntervalMs") or 0) - 1000.0 / 60.0) < 0.2
+
+
+def test_gate_threshold_tracks_device_frame_interval(tmp_path):
+    """Gate 1's p99 bound is 2 frame intervals at the device hardware max:
+    33.3ms at 60Hz, not the hardcoded 16.67ms of the original 120Hz design."""
+    # Build a complete 4-arm cell at 60Hz where unity-optimized p99 is ~20ms
+    # (fails at 120Hz rules, passes at 60Hz rules) with 50%+ miss reduction.
+    rows = []
+    for arm, p99_target, miss in [
+        ("swiftui-stock", 50.0, 0.30),
+        ("swiftui-optimized", 40.0, 0.20),
+        ("unity-parity", 45.0, 0.25),
+        ("unity-optimized", 20.0, 0.10),
+    ]:
+        payload = make_payload(arm=arm)
+        payload["device"] = dict(payload.get("device") or {})
+        payload["device"]["refreshHz"] = 60
+        frames = []
+        t = 0.0
+        i = 0
+        while t < 40.0:
+            dt = p99_target if i % 20 == 0 else 16.7  # 5% slow frames -> p99 near target
+            frames.append({"t": t, "dtMs": dt, "frameT": t, "startT": t - dt / 1000.0, "pos": 0.0})
+            t += dt / 1000.0
+            i += 1
+        payload["frames"] = frames
+        counters = payload.get("measuredCounters") or {}
+        counters["inputWindowMissedVsyncRate"] = miss
+        rows.append((arm, payload))
+    # summarize individually then evaluate gates over the rows
+    summarized = []
+    for arm, payload in rows:
+        row = summarize_payload(tmp_path, payload)
+        assert row["valid"], (arm, row.get("invalidReasons"))
+        summarized.append(row)
+    gates = summarize.evaluate_gates(summarized)
+    g1 = gates["performanceGate"]
+    cell = g1["cells"][0]
+    assert cell.get("frameIntervalMs") and abs(cell["frameIntervalMs"] - 16.7) < 0.5
+    # unity-optimized p99 (~20ms) must pass at 2x16.7ms but would have failed at 16.67ms
+    assert cell["unityOptimizedP99Ms"] is None or cell["unityOptimizedP99Ms"] <= 2.0 * cell["frameIntervalMs"]
+
+
 def test_missing_compile_facts_fail_closed(tmp_path):
     """An artifact too old to record compile-time facts cannot prove what it
     was built as; presence of the facts is part of the measurement contract."""

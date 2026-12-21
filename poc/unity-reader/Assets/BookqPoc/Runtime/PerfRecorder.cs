@@ -268,7 +268,12 @@ public sealed class PerfRecorder {
         }
         double refresh = 0;
         try {
-            refresh = Screen.currentResolution.refreshRateRatio.value;
+            // Hardware maximum, not the opportunistic current rate: on
+            // fixed-60Hz devices this yields 60 (correct denominator), on
+            // ProMotion it yields 120 even if the system throttles downward
+            // mid-run — which is exactly the anti-gaming property the
+            // measurement deadline needs.
+            refresh = VsyncBridge.MaxFramesPerSecond;
         } catch { }
         var payload = new {
             client = "unity",

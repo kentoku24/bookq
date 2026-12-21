@@ -733,6 +733,29 @@ PoC だけで全面移行を決めない。次を事前に固定する。
 - [ ] transport: 可能なら fixture serverに HTTP/2 (または h2c) を入れ、transport差を
   探索的に評価する。authoritative gateは現行 transportのまま固定し、外挿不可を明記する。
 
+## Pre-measurement errata 2026-12-22: device-relative frame deadline
+
+ユーザー指示により計測デバイスを iPhone 17 (ProMotion 120Hz) から iPhone 13 mini
+(固定 60Hz) に変更した。**測定開始前の変更**であり、結果を見た後の調整ではない。
+
+従来の設計は missed-vsync deadline を固定 120Hz targetFrameRate とし、
+「system が負荷で 60Hz に落ちても renderer を免責しない」 anti-gaming の意図だった。
+しかし固定 60Hz ハードウェアでは物理的に全フレームが 16.7ms 間隔となり、
+120Hz deadline では全フレームが miss 扱いになって指標が無信号化する。
+
+修正: deadline denominator は **hardware maximum frame rate** とする。
+両 client は `device.refreshHz` に `UIScreen.main.maximumFramesPerSecond` 相当を
+記録する (SwiftUI は元々そうだった、Unity は `Screen.currentResolution` の
+opportunistic な現在値を記録していたため native bridge に `maximumFramesPerSecond`
+を追加して修正)。hardware max は負荷で絶対に下がらないため anti-gaming 性は
+保持される。ProMotion では 120 (= 従来通り)、13 mini では 60 となる。
+gate 1 の p99 threshold も hardcoded 16.67ms から **2 frame intervals at device
+hardware max** (60Hz では 33.3ms) の算出値に変更し、cell ごとに
+`frameIntervalMs` / `p99BoundMs` を出力する。pytest 42/42。
+
+なお 13 mini は 60Hz 固定のため、ProMotion 端末での 120Hz 挙動は本 matrix では
+計測されない。結果の外挿にはその限界を明記する。
+
 ## 既知のリスク
 
 - Unity license activation は完了したが、physical iPhone への install/launch/計測は

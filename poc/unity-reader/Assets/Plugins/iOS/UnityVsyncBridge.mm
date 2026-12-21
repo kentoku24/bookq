@@ -50,6 +50,13 @@ static double gLastTimestamp = 0;
 static BookqVsyncTarget *gTarget = nil;
 
 
+extern "C" int UnityMaxFramesPerSecond() {
+    // Hardware maximum frame rate (120 on ProMotion, 60 on fixed-refresh
+    // devices). Screen.currentResolution.refreshRateRatio is the *current*
+    // opportunistic rate, which cannot serve as a measurement denominator.
+    return (int)UIScreen.mainScreen.maximumFramesPerSecond;
+}
+
 extern "C" int UnitySimulatorBuilt() {
 #if TARGET_OS_SIMULATOR
     // Compile-time fact: Unity iOS simulator players are always development

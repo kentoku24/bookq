@@ -33,6 +33,21 @@ public sealed class VsyncBridge : IDisposable {
         }
     }
 
+    /// Hardware maximum frame rate (120 on ProMotion, 60 on fixed-refresh
+    /// devices). Unlike Screen.currentResolution.refreshRateRatio this never
+    /// drops opportunistically, so it is the correct missed-vsync deadline
+    /// denominator. Editor fallback keeps tests hermetic.
+    public static int MaxFramesPerSecond {
+        get {
+#if UNITY_IOS && !UNITY_EDITOR
+            int v = UnityMaxFramesPerSecond();
+            return v > 0 ? v : 60;
+#else
+            return 60;
+#endif
+        }
+    }
+
     private readonly double[] buffer = new double[512];
     private readonly double[] timestamps = new double[512];
     private readonly double[] frameTimestampsBuffer = new double[512];
