@@ -14,6 +14,7 @@ public sealed class VsyncBridge : IDisposable {
     [DllImport("__Internal")] private static extern int UnityDeviceThermalState();
     [DllImport("__Internal")] private static extern bool UnityDeviceLowPowerMode();
     [DllImport("__Internal")] private static extern int UnitySimulatorBuilt();
+    [DllImport("__Internal")] private static extern int UnityMaxFramesPerSecond();
 #endif
 
     /// Compile-time fact from the native plugin: true only when this player
