@@ -131,6 +131,10 @@ final class OfflineStore {
         try? FileManager.default.removeItem(at: url)
     }
 
+    /// The newest delete's completion (removal, then the main-actor
+    /// bookkeeping): tests await it instead of sleeping.
+    @ObservationIgnored private(set) var lastDelete: Task<Void, Never>?
+
     private var scopedRoot: URL {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-_.")
@@ -743,7 +747,7 @@ final class OfflineStore {
         let remove = removeTree
         let aside = trashed
         let epoch = scopeEpoch
-        Task {
+        lastDelete = Task {
             await Task.detached(priority: .utility) {
                 for dir in aside { remove(dir) }
             }.value

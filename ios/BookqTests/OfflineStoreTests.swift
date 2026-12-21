@@ -494,7 +494,9 @@ final class OfflineStoreTests: XCTestCase {
     func testADeleteFinishingAfterAScopeSwitchLeavesTheNewScopeAlone() async throws {
         var scope = "h|a@x"
         let s = OfflineStore(apiProvider: { nil }, scopeProvider: { scope }, root: root)
-        // One gate per removal, in call order: A's is released first.
+        // One gate per removal, in call order. The deletes' removals run in
+        // detached tasks, so B's could start first: B is made only once
+        // A's removal holds the first gate.
         let gates = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
         let calls = OSAllocatedUnfairLock(initialState: 0)
         s.removeTree = { url in
@@ -511,18 +513,22 @@ final class OfflineStoreTests: XCTestCase {
         }
         try put()
         s.delete(path: "w", leaves: ["w"])          // scope A, held in removeTree
+        let deleteA = try XCTUnwrap(s.lastDelete)
+        await waitUntil { calls.withLock { $0 } == 1 }  // A holds gates[0]
+        XCTAssertEqual(calls.withLock { $0 }, 1)
         scope = "h|b@x"
         s.scopeChanged()
         try put()
-        s.delete(path: "w", leaves: ["w"])          // scope B, also held
+        s.delete(path: "w", leaves: ["w"])          // scope B, held at gates[1]
+        let deleteB = try XCTUnwrap(s.lastDelete)
         XCTAssertTrue(s.deleting.contains("w"))
-        await waitUntil { calls.withLock { $0 } == 2 }  // both removals started
-        gates[0].signal()                           // the first (A) finishes
-        try await Task.sleep(nanoseconds: 300_000_000)
+        gates[0].signal()                           // A finishes
+        await deleteA.value                         // and its completion ran
         XCTAssertTrue(s.deleting.contains("w"), "A's completion ended B's delete")
         XCTAssertNil(s.toast)
         gates[1].signal()                           // B finishes
-        await waitUntil { !s.deleting.contains("w") }
+        await deleteB.value
+        XCTAssertFalse(s.deleting.contains("w"))
         XCTAssertEqual(s.toast, "削除しました")
     }
 
