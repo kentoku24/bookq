@@ -135,7 +135,7 @@
   // coverWidth() — the same device-dpr rule the DOM applies — so idle
   // prefetch's exact-URL caches.match lines up with the real requests.
   // Multi-thumb nodes enumerate their per-cell /thumb/?w=200 URLs, NOT the
-  // sprite-sheet URL the DOM actually requests (one /api/thumb-sprite at a
+  // sprite-sheet URL the DOM actually requests (one /api/v1/thumb-sprite at a
   // dpr-dependent w plus v=2) — enumerate-vs-DOM is not byte-identical there,
   // which is fine because prefetch eligibility is DOM-scan driven and the
   // harness hit-rate was never exact on multi tiles anyway.

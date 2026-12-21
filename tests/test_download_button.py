@@ -3,7 +3,7 @@
 Spec — tap/abort:
   ① IDLE single tap -> downloadWork starts immediately (no intermediate confirm)
   ② delayed image stub, first image recorded, single tap -> immediate abort -> final .state-partial
-  ③ listing loop (0 records, /api/images delayed), single tap -> immediate abort -> final .state-idle
+  ③ listing loop (0 records, /api/v1/images delayed), single tap -> immediate abort -> final .state-idle
      and .offline-btn.is-listing observable while the leaf list is being fetched
   ④ STOPPING transient asserted via window._stoppingSet (DOM class window can be <100ms)
   ⑤ title attribute == aria-label on every .offline-btn
@@ -1394,7 +1394,7 @@ def test_11_progress_ring_advances_in_file_phase(page, server):
     page.wait_for_selector(".tile", timeout=2300)
 
     tile_sel = '.tile[data-path="simple_manga"]'
-    # delay BOTH phases: /api/images 800ms (observable listing window),
+    # delay BOTH phases: /api/v1/images 800ms (observable listing window),
     # each image 600ms (file phase slow enough to sample twice)
     page.evaluate(
         """() => {

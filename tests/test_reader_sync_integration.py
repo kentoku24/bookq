@@ -1137,7 +1137,7 @@ def test_foreign_protocol_version_ends_with_update_notice(devs):
 
 def test_open_work_resolve_failure_shows_error_toast(devs):
     """A leader pick whose PageRef can't resolve (folder absent from the
-    tree AND /api/images 404s) used to be dropped silently — a dead tap
+    tree AND /api/v1/images 404s) used to be dropped silently — a dead tap
     with zero feedback. It must surface an error toast and send no wire op."""
     pl, pf = devs
     _open(pl, "long", "p005.png")

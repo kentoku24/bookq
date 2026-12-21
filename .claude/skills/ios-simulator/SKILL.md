@@ -43,7 +43,7 @@ Details: `references/quickstart.md`, `references/devices.md`.
    **No tailscale on host** (`tailscale status` fails, no `.env`, `dev.sh up` dies with 「tailnet ドメインを導出できません」) → use `./dev.sh up demo --local --fixture` instead. It publishes `http://127.0.0.1:8080` with no sidecar and needs no `TS_AUTHKEY`/`BASE_URL`. A second concurrent local env needs `--port N`. Details: `references/overview.md` (Local mode).
 2. **Preflight**: `./scripts/open-simulator.sh check` — see `references/troubleshooting.md` on failure.
 3. **Open**: `./scripts/open-simulator.sh $(./dev.sh url demo)` (tailnet) or `./scripts/open-simulator.sh http://127.0.0.1:8080` (local) — helper polls `bootstatus -b` max 30s, warns on multiple `Booted`. Simulator shares the host network, so loopback and tailnet both reach it directly; the helper accepts `https://…` and loopback `http://` only (a bare `http://<lan-ip>` is not a Secure Context and is rejected). See `references/overview.md`.
-   First paint may show **「0 folders」** — the first `/api/folders` scan is slow. Reload (`open_url` again) before suspecting the mount; confirm with `docker inspect <viewer> --format '{{json .Mounts}}'` only if it persists.
+   First paint may show **「0 folders」** — the first `/api/v1/tree` scan is slow. Reload (`open_url` again) before suspecting the mount; confirm with `docker inspect <viewer> --format '{{json .Mounts}}'` only if it persists.
 4. **Drive feature**: Test offline / storage bar / spread / PWA in real Safari. Do not rely on `curl`.
    タップ・ゆるドリフト・スワイプまでエージェントが叩くなら `./scripts/sim-gesture-battery.sh <url>`
    (idb 必須, 方法論と罠は `references/tap-driving.md` — 座標はポイント, `?perf=1` は `#` の前, キャッシュ退避に shutdown→boot)。
