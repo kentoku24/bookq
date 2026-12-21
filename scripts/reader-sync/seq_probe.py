@@ -14,7 +14,7 @@ Usage:
 
     <base-url>   http(s):// or ws(s)://, no path
     work-folder  optional; when omitted the probe picks the first folder
-                 with a non-empty page list from /api/images enumeration
+                 with a non-empty page list from /api/v1/images enumeration
                  (test/dev trees only).
 
 Exit 0 when every asserted behaviour holds; 1 with the failure printed.
@@ -83,14 +83,9 @@ def _pick_work(base: str):
     image children, so this works uniformly. Folder names are never printed
     (live-library leak prevention).
     """
-    try:
-        with urllib.request.urlopen(base + "/api/v1/tree",
-                                    timeout=120) as r:
-            tree = json.load(r)
-    except Exception:
-        with urllib.request.urlopen(base + "/api/folders",
-                                    timeout=120) as r:
-            tree = json.load(r)
+    with urllib.request.urlopen(base + "/api/v1/tree",
+                                timeout=120) as r:
+        tree = json.load(r)
     nodes = tree if isinstance(tree, list) else (
         tree.get("nodes") or tree.get("folders") or [])
     stack = [("", n) for n in nodes]
@@ -136,16 +131,10 @@ def main() -> int:
             work, first_page = picked
         if first_page is None:
             q = urllib.parse.quote(work)
-            try:
-                with urllib.request.urlopen(
-                        base + "/api/v1/images?folder=" + q,
-                        timeout=30) as r:
-                    data = json.load(r)
-            except Exception:
-                with urllib.request.urlopen(
-                        base + "/api/images?folder=" + q,
-                        timeout=30) as r:
-                    data = json.load(r)
+            with urllib.request.urlopen(
+                    base + "/api/v1/images?folder=" + q,
+                    timeout=30) as r:
+                data = json.load(r)
             imgs = data.get("images") if isinstance(data, dict) else data
             first_page = imgs[0]
 

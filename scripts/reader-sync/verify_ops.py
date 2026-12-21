@@ -1440,16 +1440,6 @@ def _api_json(ctx: RunCtx, path: str, timeout: float = 10.0) -> object:
         return json.loads(r.read().decode())
 
 
-def _api_json_compat(ctx: RunCtx, v1_path: str, legacy_path: str,
-                     timeout: float = 10.0) -> object:
-    """viewer-rs serves ``/api/v1/*``; pre-#503 backends used the
-    unversioned paths — try v1 first, legacy second."""
-    try:
-        return _api_json(ctx, v1_path, timeout=timeout)
-    except Exception:
-        return _api_json(ctx, legacy_path, timeout=timeout)
-
-
 def _api_post(ctx: RunCtx, path: str, timeout: float = 10.0) -> object:
     req = urllib.request.Request(
         ctx.base_url.rstrip("/") + path, method="POST", data=b"{}",
@@ -1493,8 +1483,7 @@ def _discover_work(ctx: RunCtx, min_pages: int, offset,
     folders = last_err = None
     for attempt in range(4):
         try:
-            folders = _api_json_compat(ctx, "/api/v1/tree",
-                                       "/api/folders", timeout=25)
+            folders = _api_json(ctx, "/api/v1/tree", timeout=25)
             break
         except Exception as e:
             last_err = e
@@ -1526,10 +1515,8 @@ def _discover_work(ctx: RunCtx, min_pages: int, offset,
     cands.sort()
     for folder, tile in cands:
         try:
-            imgs = _api_json_compat(
+            imgs = _api_json(
                 ctx, "/api/v1/images?folder=" +
-                urllib.parse.quote(folder, safe=""),
-                "/api/images?folder=" +
                 urllib.parse.quote(folder, safe=""))
         except Exception:
             continue
