@@ -713,6 +713,17 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(progress.entries["Other"]?.page, saved?.page)
     }
 
+    /// Nor does the scene going inactive before the closed reader leaves
+    /// the screen: its flush saves nothing after the close.
+    func testAFlushAfterCloseSavesNothing() async {
+        let s = await loaded("Other", engine: RecordingEngine())
+        s.close()
+        let saved = progress.entries["Other"]
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.entries["Other"]?.page, saved?.page)
+    }
+
     /// A burst of turns saves during the burst: the save armed by its first
     /// turn is not pushed back by the next ones.
     /// Animated turns that never land (the recording engine reports no

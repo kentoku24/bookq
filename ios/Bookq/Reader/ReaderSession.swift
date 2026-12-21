@@ -1067,10 +1067,12 @@ final class ReaderSession {
     }
 
     /// Save now and push the pending position (scene going inactive).
+    /// Closed: `close` made the last save; a scene change before the
+    /// reader leaves the screen must not save a turn that reached it after.
     func flush() {
         saveTask?.cancel()
         saveTask = nil
-        saveNow()
+        if !closed { saveNow() }
         deps.progress.sync?.flush()
     }
 
