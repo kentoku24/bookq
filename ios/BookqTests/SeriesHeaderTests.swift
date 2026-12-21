@@ -2,6 +2,7 @@ import XCTest
 @testable import Bookq
 
 /// The series header's one button, by how far the series is read.
+@MainActor
 final class SeriesHeaderTests: XCTestCase {
     private typealias Entry = ReadingProgressStore.Entry
     private let works = ["S/vol1", "S/vol2", "S/vol3"]
