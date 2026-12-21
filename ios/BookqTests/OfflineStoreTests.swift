@@ -500,8 +500,10 @@ final class OfflineStoreTests: XCTestCase {
         // A's removal holds the first gate.
         let gates = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
         let calls = OSAllocatedUnfairLock(initialState: 0)
+        let (firstStarted, firstStartedSignal) = AsyncStream<Void>.makeStream()
         s.removeTree = { url in
             let n = calls.withLock { n -> Int in defer { n += 1 }; return n }
+            if n == 0 { firstStartedSignal.yield() }
             gates[min(n, 1)].wait()
             try? FileManager.default.removeItem(at: url)
         }
@@ -515,7 +517,8 @@ final class OfflineStoreTests: XCTestCase {
         try put()
         s.delete(path: "w", leaves: ["w"])          // scope A, held in removeTree
         let deleteA = try XCTUnwrap(s.lastDelete)
-        await waitUntil { calls.withLock { $0 } == 1 }  // A holds gates[0]
+        var started = firstStarted.makeAsyncIterator()
+        _ = await started.next()                    // A holds gates[0]
         XCTAssertEqual(calls.withLock { $0 }, 1)
         scope = "h|b@x"
         s.scopeChanged()
