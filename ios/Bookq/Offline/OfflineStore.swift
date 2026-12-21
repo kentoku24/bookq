@@ -134,6 +134,9 @@ final class OfflineStore {
     /// The newest delete's completion (removal, then the main-actor
     /// bookkeeping): tests await it instead of sleeping.
     @ObservationIgnored private(set) var lastDelete: Task<Void, Never>?
+    /// The launch's removal of a previous run's trash leftovers, if any:
+    /// tests await it instead of polling against a deadline.
+    @ObservationIgnored private(set) var launchPurge: Task<Void, Never>?
 
     private var scopedRoot: URL {
         var cs = CharacterSet.alphanumerics
@@ -164,7 +167,7 @@ final class OfflineStore {
         let leftovers = (try? fm.contentsOfDirectory(at: trashRoot,
                                                      includingPropertiesForKeys: nil)) ?? []
         if !leftovers.isEmpty {
-            Task.detached(priority: .background) {
+            launchPurge = Task.detached(priority: .background) {
                 for entry in leftovers { try? FileManager.default.removeItem(at: entry) }
             }
         }

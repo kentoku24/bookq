@@ -459,8 +459,9 @@ final class OfflineStoreTests: XCTestCase {
         let leftover = trash.appendingPathComponent("old", isDirectory: true)
         try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
         try Data([1]).write(to: leftover.appendingPathComponent("p1.jpg"))
-        _ = OfflineStore(apiProvider: { nil }, root: root)
-        await waitUntil { !FileManager.default.fileExists(atPath: leftover.path) }
+        let s = OfflineStore(apiProvider: { nil }, root: root)
+        let purge = try XCTUnwrap(s.launchPurge)
+        await purge.value
         XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: trash.path))
     }
