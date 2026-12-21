@@ -524,6 +524,17 @@ class MatrixRunner:
     def run_cell(self, client: str, pipeline: str, scenario: str, run_index: int) -> None:
         app = self.apps[client]
         log(f"\n== matrix {client}-{pipeline} / {scenario} / run {run_index} / {self.cache_state}")
+        expected_prefix = f"{artifact_arm_for(app.client, pipeline)}__{scenario}__run{run_index}__"
+        existing = sorted(p for p in artifact_files(self.out_dir) if p.name.startswith(expected_prefix))
+        if existing:
+            # Deterministic resume: cell artifacts are keyed by (arm, scenario,
+            # run index) and validation is content-based, so a completed cell
+            # is safe to skip when an hours-long matrix is restarted after an
+            # abort. Operators invalidate a flaky cell by deleting its artifact
+            # and rerunning; a silently corrupted artifact never survives
+            # because summarize validation is fail-closed on content, not names.
+            log(f"== reusing existing artifact {existing[-1].name}; cell already measured")
+            return
         self.install_fresh(app)
         if self.cache_state == "warm":
             # Negative run indices are excluded from aggregation. Mirror the
