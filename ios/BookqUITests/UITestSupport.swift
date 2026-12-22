@@ -174,7 +174,9 @@ extension XCUIApplication {
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
-        return false
+        // One read can outlast the whole timeout on a loaded runner: read
+        // once more rather than fail on a read that started too early.
+        return keyboard.exists && reportsKeyboardFocus(element)
     }
 
     /// XCTest does not expose keyboard focus in XCUIElementAttributes.
@@ -211,6 +213,20 @@ extension XCUIApplication {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
         return textInputValue(of: element) == expected
+    }
+
+    /// Wait until the element `identifier` in `query` is labelled `label`.
+    /// The label is part of the element's predicate, so the wait goes
+    /// through `waitForExistence`, which reads once more at its deadline.
+    /// An `XCTNSPredicateExpectation` on the element stops at the
+    /// deadline instead: on a loaded runner one read can take 30 s, and a
+    /// read that started before the state arrived failed the wait.
+    func assertLabel(_ identifier: String, in query: XCUIElementQuery, equals label: String,
+                     within timeout: TimeInterval, _ message: @autoclosure () -> String = "",
+                     file: StaticString = #filePath, line: UInt = #line) {
+        let match = query.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", identifier, label)).firstMatch
+        assertExists(match, within: timeout, message(), file: file, line: line)
     }
 
     /// Wait for `element` to appear; on timeout attach a screenshot and

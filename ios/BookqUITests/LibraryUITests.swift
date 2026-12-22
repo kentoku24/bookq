@@ -166,11 +166,8 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(button, within: 15, "download button missing")
         XCTAssertEqual(button.label, "ダウンロード")
         button.tap()
-        let finished = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label == %@", "完了（タップで削除確認）"),
-            object: button)
-        XCTAssertEqual(XCTWaiter().wait(for: [finished], timeout: 30), .completed,
-                       "the button never showed the finished download (label: \(button.label))")
+        app.assertLabel("offlineBtn:Other", in: app.buttons, equals: "完了（タップで削除確認）",
+                        within: 30, "the button never showed the finished download (label: \(button.label))")
 
         app.buttons["layoutMenuBtn"].tap()
         let storage = app.descendants(matching: .any).matching(NSPredicate(
@@ -185,10 +182,10 @@ final class LibraryUITests: XCTestCase {
         let row = app.descendants(matching: .any).matching(NSPredicate(
             format: "identifier BEGINSWITH %@", "downloadRow:")).firstMatch
         app.assertExists(row, within: 15, "the downloads tab does not list the download")
-        let complete = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", "完了"), object: row)
-        XCTAssertEqual(XCTWaiter().wait(for: [complete], timeout: 10), .completed,
-                       "the downloads row does not show it finished (label: \(row.label))")
+        let complete = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "downloadRow:", "完了")).firstMatch
+        app.assertExists(complete, within: 10,
+                         "the downloads row does not show it finished (label: \(row.label))")
     }
 
     // MARK: - Browse grid (UICollectionView + hosted cells)
@@ -277,10 +274,8 @@ final class LibraryUITests: XCTestCase {
         let button = app.buttons["offlineBtn:Other"]
         app.assertExists(button, within: 15, "download button missing")
         button.tap()
-        let finished = NSPredicate(format: "label == %@", "完了（タップで削除確認）")
-        XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(
-            predicate: finished, object: button)], timeout: 30), .completed,
-                       "the download did not finish (label: \(button.label))")
+        app.assertLabel("offlineBtn:Other", in: app.buttons, equals: "完了（タップで削除確認）",
+                        within: 30, "the download did not finish (label: \(button.label))")
 
         let question = app.staticTexts["「Other」を削除しますか？"]
         tile("Other").press(forDuration: 1.2)
@@ -304,10 +299,8 @@ final class LibraryUITests: XCTestCase {
         menuDelete.tap()
         app.assertExists(question, within: 10, "削除 did not ask first")
         app.buttons["削除"].firstMatch.tap()
-        let removed = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label == %@", "ダウンロード"), object: button)
-        XCTAssertEqual(XCTWaiter().wait(for: [removed], timeout: 15), .completed,
-                       "confirmed 削除 did not remove the download (label: \(button.label))")
+        app.assertLabel("offlineBtn:Other", in: app.buttons, equals: "ダウンロード",
+                        within: 15, "confirmed 削除 did not remove the download (label: \(button.label))")
     }
 
     /// Pull to refresh on a level: the control runs (tree + visibility
