@@ -27,6 +27,13 @@ The DB holds the following feature families:
   may exist in a deployed DB but is ignored: the #608 seed path was removed
   (admins via the CLI, members via the CLI or the `/admin` UI).
 
+Two neighbours live in the same volume but in files of their own, so that
+nothing about them can block or roll back membership and visibility:
+`reader-state.sqlite3` (bookmarks and spread corrections,
+`reader_state.rs`) and `refresh-tokens.sqlite3` (hashes of the native
+apps' refresh tokens, `refresh_tokens.rs`). Losing the second signs the
+native apps out once; losing the first loses bookmarks.
+
 ## Authorization
 
 - `auth::resolve` / Bearer validation / the shell / the reader-sync

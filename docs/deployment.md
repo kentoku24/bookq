@@ -408,7 +408,7 @@ docker rm -f <迷子のコンテナ名>
 
 #### auth gate の cutover 注意
 
-`auth` が native 化された時点で、Python 側発行済みの **refresh token は全て 401** になる（code/refresh はプロセス内メモリ）。native クライアントは一度再ログインが必要（session cookie と access JWT は `SECRET_KEY` 共用のため影響しない）。切替は再ログイン許容タイミングで。
+`auth` が native 化された時点で、Python 側発行済みの **refresh token は全て 401** になる（当時の code/refresh はプロセス内メモリ。いまの refresh token は `refresh-tokens.sqlite3` に残り、再起動では失効しない #690）。native クライアントは一度再ログインが必要（session cookie と access JWT は `SECRET_KEY` 共用のため影響しない）。切替は再ログイン許容タイミングで。
 
 #### rollback (#503 以降)
 

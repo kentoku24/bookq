@@ -196,6 +196,128 @@
       }
     },
     "schemas": {
+      "Book": {
+        "properties": {
+          "complete": {
+            "description": "全ページの手がかりが揃ったか",
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BookKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "pages": {
+            "description": "読む順。`parts` の順に、それぞれ `pages` 枚ずつ並ぶ",
+            "items": {
+              "$ref": "#/components/schemas/BookPage"
+            },
+            "type": "array"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/BookPart"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "work": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "work",
+          "label",
+          "kind",
+          "complete",
+          "parts",
+          "pages"
+        ],
+        "type": "object"
+      },
+      "BookKind": {
+        "description": "`volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし",
+        "enum": [
+          "volume",
+          "chapter",
+          "number",
+          "extra"
+        ],
+        "type": "string"
+      },
+      "BookPage": {
+        "description": "省略された手がかりは「無い」か「まだ測っていない」",
+        "properties": {
+          "cuts": {
+            "description": "段の切れ目の高さの割合",
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "h": {
+            "type": "integer"
+          },
+          "join": {
+            "description": "次のページと左右につながっていそうな度合い",
+            "type": "number"
+          },
+          "lean": {
+            "description": "正なら右ページ、負なら左ページらしい",
+            "type": "number"
+          },
+          "n": {
+            "description": "章フォルダ内のファイル名",
+            "type": "string"
+          },
+          "trim": {
+            "description": "余白の割合 `[左, 上, 右, 下]`",
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "v": {
+            "description": "ファイルの版。画像 URL に `?v=` で付けると差し替えを見分けられる",
+            "type": "string"
+          },
+          "w": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n",
+          "v"
+        ],
+        "type": "object"
+      },
+      "BookPart": {
+        "description": "1 冊を成すフォルダ（章）。`path` は読書位置の `folder` と同じ",
+        "properties": {
+          "pages": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "title",
+          "pages"
+        ],
+        "type": "object"
+      },
       "ComicMetadata": {
         "properties": {
           "artist": {
@@ -389,6 +511,49 @@
         ],
         "type": "object"
       },
+      "ReaderState": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReaderStateItem"
+            },
+            "type": "array"
+          },
+          "rev": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rev",
+          "items"
+        ],
+        "type": "object"
+      },
+      "ReaderStateItem": {
+        "properties": {
+          "key": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "pattern": "^[^\\u0000]+$",
+            "type": "string"
+          },
+          "ts": {
+            "description": "端末で書いた時刻（ms epoch）。5 分より先の未来は 400",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "description": "任意の JSON（4096 バイトまで）。`null` は削除"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "ts"
+        ],
+        "type": "object"
+      },
       "ReadingPosition": {
         "properties": {
           "folder": {
@@ -540,6 +705,92 @@
           "kind",
           "nodes",
           "generation"
+        ],
+        "type": "object"
+      },
+      "Work": {
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "books": {
+            "items": {
+              "properties": {
+                "added": {
+                  "description": "蔵書に入った時刻（秒）",
+                  "type": "integer"
+                },
+                "cover": {
+                  "description": "`/thumb/` `/image/` に渡すパス",
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/components/schemas/BookKind"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "pages": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "parts": {
+                  "description": "巻が 1 フォルダそのものなら省略",
+                  "items": {
+                    "$ref": "#/components/schemas/BookPart"
+                  },
+                  "type": "array"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "v": {
+                  "description": "表紙ファイルの版",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "label",
+                "kind",
+                "pages",
+                "cover",
+                "v",
+                "added"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "folder": {
+            "description": "作品をまとめているフォルダ。最上位なら空",
+            "type": "string"
+          },
+          "id": {
+            "description": "不透明な識別子",
+            "type": "string"
+          },
+          "roots": {
+            "description": "隠すときに `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "author",
+          "folder",
+          "roots",
+          "books"
         ],
         "type": "object"
       }
@@ -696,6 +947,160 @@
         "summary": "認可コード / リフレッシュトークンを Bearer token に交換",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/api/v1/book": {
+      "get": {
+        "description": "ページ一覧は常に全部返る。寸法などの手がかりは初回に全ページを\n復号して測るため、測り終えるまで `complete: false` で、\n分かったページにだけ付く。`wait` で測定完了を待てる。\n結果はサーバーに残り、ファイルが変わるまで再計算しない。\n",
+        "operationId": "getBook",
+        "parameters": [
+          {
+            "description": "`/api/v1/works` の `books[].path`",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "測定完了を待つ上限（ミリ秒）。既定 0",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "maximum": 25000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "default": {
+                    "summary": "測定済み",
+                    "value": {
+                      "complete": true,
+                      "kind": "volume",
+                      "label": "第1巻",
+                      "pages": [
+                        {
+                          "h": 1600,
+                          "n": "001.jpg",
+                          "v": "1a29e3cf7e1-9a6a",
+                          "w": 1125
+                        },
+                        {
+                          "cuts": [
+                            0.33,
+                            0.66
+                          ],
+                          "h": 1600,
+                          "join": 0.8,
+                          "lean": 1.5,
+                          "n": "002.jpg",
+                          "trim": [
+                            0.05,
+                            0.04,
+                            0.0,
+                            0.04
+                          ],
+                          "v": "1a29e3cf7e2-9a6b",
+                          "w": 1125
+                        },
+                        {
+                          "h": 1600,
+                          "lean": -1.5,
+                          "n": "003.jpg",
+                          "trim": [
+                            0.0,
+                            0.04,
+                            0.05,
+                            0.04
+                          ],
+                          "v": "1a29e3cf7e3-9a6c",
+                          "w": 1125
+                        }
+                      ],
+                      "parts": [
+                        {
+                          "pages": 3,
+                          "path": "潮風の町 第1巻",
+                          "title": "第1巻"
+                        }
+                      ],
+                      "path": "潮風の町 第1巻",
+                      "work": "潮風の町"
+                    }
+                  },
+                  "measuring": {
+                    "summary": "測定中",
+                    "value": {
+                      "complete": false,
+                      "kind": "volume",
+                      "label": "第1巻",
+                      "pages": [
+                        {
+                          "n": "001.jpg",
+                          "v": "1a29e3cf7e1-9a6a"
+                        }
+                      ],
+                      "parts": [
+                        {
+                          "pages": 1,
+                          "path": "潮風の町 第1巻",
+                          "title": "第1巻"
+                        }
+                      ],
+                      "path": "潮風の町 第1巻",
+                      "work": "潮風の町"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Book"
+                }
+              }
+            },
+            "description": "1 冊のページ",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "変化なし"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "summary": "1 冊の全ページと、見開き・余白・段の手がかり",
+        "tags": [
+          "tree"
         ]
       }
     },
@@ -1920,6 +2325,166 @@
         ]
       }
     },
+    "/api/v1/reader-state": {
+      "get": {
+        "operationId": "getReaderState",
+        "parameters": [
+          {
+            "description": "前回受け取った `rev`。それより後に書かれたものだけ返す",
+            "in": "query",
+            "name": "since",
+            "schema": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "default": {
+                    "summary": "しおり 1 件と、消されたしおり 1 件",
+                    "value": {
+                      "items": [
+                        {
+                          "key": "mark/潮風の町 第1巻/012.jpg",
+                          "ts": 1716000000000,
+                          "value": {}
+                        },
+                        {
+                          "key": "mark/潮風の町 第1巻/030.jpg",
+                          "ts": 1716000100000,
+                          "value": null
+                        }
+                      ],
+                      "rev": 3
+                    }
+                  },
+                  "empty": {
+                    "summary": "新しいものなし",
+                    "value": {
+                      "items": [],
+                      "rev": 3
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ReaderState"
+                }
+              }
+            },
+            "description": "書かれた順の項目"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "summary": "しおりと見開きの手直し（ユーザーごと）",
+        "tags": [
+          "state"
+        ]
+      },
+      "put": {
+        "operationId": "putReaderState",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "examples": {
+                "default": {
+                  "summary": "しおりを 1 件つける",
+                  "value": {
+                    "items": [
+                      {
+                        "key": "mark/潮風の町 第1巻/012.jpg",
+                        "ts": 1716000000000,
+                        "value": {}
+                      }
+                    ]
+                  }
+                }
+              },
+              "schema": {
+                "properties": {
+                  "items": {
+                    "items": {
+                      "$ref": "#/components/schemas/ReaderStateItem"
+                    },
+                    "maxItems": 500,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "items"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "default": {
+                    "summary": "すべて受理",
+                    "value": {
+                      "items": [],
+                      "rev": 4
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ReaderState"
+                }
+              }
+            },
+            "description": "`items` は、より新しい値に負けた項目の現在の値"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "default": {
+                    "summary": "上限超過",
+                    "value": {
+                      "detail": "too many items"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "1 ユーザーの項目数が上限を超える"
+          }
+        },
+        "summary": "しおりと見開きの手直しを送る（項目ごとに newest ts wins）",
+        "tags": [
+          "state"
+        ]
+      }
+    },
     "/api/v1/reading-positions": {
       "delete": {
         "operationId": "deleteReadingPosition",
@@ -2655,6 +3220,132 @@
         "summary": "サーババージョン",
         "tags": [
           "meta"
+        ]
+      }
+    },
+    "/api/v1/works": {
+      "get": {
+        "description": "フォルダ名の規約を読み解いた結果を返す。1 作品の中身は話数・巻数順。\n巻は 1 冊として開ける単位で、複数フォルダ（章）に分かれていれば\n`parts` に読む順で入る。非表示の作品は既定で除く。\n",
+        "operationId": "listWorks",
+        "parameters": [
+          {
+            "description": "`only` なら非表示の作品だけを返す（戻すための画面用）",
+            "in": "query",
+            "name": "hidden",
+            "schema": {
+              "enum": [
+                "only"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "default": {
+                    "summary": "単行本と、章フォルダに分かれた 1 冊",
+                    "value": {
+                      "works": [
+                        {
+                          "author": null,
+                          "books": [
+                            {
+                              "added": 1716000000,
+                              "cover": "潮風の町 第1巻/001.jpg",
+                              "kind": "volume",
+                              "label": "第1巻",
+                              "pages": 190,
+                              "path": "潮風の町 第1巻",
+                              "v": "1a29e3cf7e1-9a6a"
+                            },
+                            {
+                              "added": 1716000100,
+                              "cover": "潮風の町 第2巻/第8話/001.jpg",
+                              "kind": "volume",
+                              "label": "第2巻",
+                              "pages": 188,
+                              "parts": [
+                                {
+                                  "pages": 94,
+                                  "path": "潮風の町 第2巻/第8話",
+                                  "title": "第8話"
+                                },
+                                {
+                                  "pages": 94,
+                                  "path": "潮風の町 第2巻/第9話",
+                                  "title": "第9話"
+                                }
+                              ],
+                              "path": "潮風の町 第2巻",
+                              "v": "1a29e3cf7e2-9a6b"
+                            }
+                          ],
+                          "folder": "",
+                          "id": "潮風の町",
+                          "roots": [
+                            "潮風の町 第1巻",
+                            "潮風の町 第2巻"
+                          ],
+                          "title": "潮風の町"
+                        }
+                      ]
+                    }
+                  },
+                  "empty": {
+                    "summary": "蔵書なし",
+                    "value": {
+                      "works": []
+                    }
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "works": {
+                      "items": {
+                        "$ref": "#/components/schemas/Work"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "works"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "作品一覧",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "変化なし"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "summary": "蔵書を作品と巻に解決した一覧（棚のデータ源）",
+        "tags": [
+          "tree"
         ]
       }
     },

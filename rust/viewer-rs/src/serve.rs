@@ -542,58 +542,66 @@ fn archive_bytes_response(
 /// `bookq_core::pdf_page_count` (#402); a missing libpdfium only affects
 /// page *rendering* (proxied), never the listing.
 pub fn api_images(library: &Path, folder: &str) -> Response {
+    match page_names(library, folder) {
+        Ok(names) => json_list(folder, names),
+        Err(refused) => refused,
+    }
+}
+
+/// The images of one folder, archive or PDF in reading order.
+pub(crate) fn page_names(library: &Path, folder: &str) -> Result<Vec<String>, Response> {
     // Dot-prefixed components are never listable — same invisibility rule
     // as the media path and the tree API (`.bookq-uploads` stays unprobed).
     if has_dot_component(folder) {
-        return detail(
+        return Err(detail(
             StatusCode::NOT_FOUND,
             &format!("Folder not found: {folder}"),
-        );
+        ));
     }
     let folder_path = library.join(folder);
     if !is_within(library, &folder_path) {
-        return detail(StatusCode::FORBIDDEN, "Forbidden");
+        return Err(detail(StatusCode::FORBIDDEN, "Forbidden"));
     }
     let resolved = match realpath(&folder_path) {
         Ok(p) => p,
-        Err(_) => return detail(StatusCode::FORBIDDEN, "Forbidden"),
+        Err(_) => return Err(detail(StatusCode::FORBIDDEN, "Forbidden")),
     };
     if is_archive_file(&resolved) {
         let names = list_archive_entries(&resolved);
-        return json_list(folder, names);
+        return Ok(names);
     }
     if is_pdf_file(&resolved) {
         let count = bookq_core::pdf_page_count(&resolved);
         let names = (0..count).map(bookq_core::pdf_page_name).collect();
-        return json_list(folder, names);
+        return Ok(names);
     }
     if let Some((archive, inner)) = resolve_archive(library, folder) {
         if !is_within(library, &archive) {
-            return detail(StatusCode::FORBIDDEN, "Forbidden");
+            return Err(detail(StatusCode::FORBIDDEN, "Forbidden"));
         }
         // PDFs have no inner prefixes: their virtual children are the flat
         // `pNNN.png` page list, so any `pdf/inner` path 404s exactly like
         // Python's empty `_list_archive_prefix`.
         let archive_resolved = match realpath(&archive) {
             Ok(p) => p,
-            Err(_) => return detail(StatusCode::FORBIDDEN, "Forbidden"),
+            Err(_) => return Err(detail(StatusCode::FORBIDDEN, "Forbidden")),
         };
         let scoped = list_archive_prefix(&archive_resolved, &inner);
         if scoped.is_empty() {
-            return detail(
+            return Err(detail(
                 StatusCode::NOT_FOUND,
                 &format!("Folder not found: {folder}"),
-            );
+            ));
         }
-        return json_list(folder, scoped);
+        return Ok(scoped);
     }
     if !resolved.is_dir() {
-        return detail(
+        return Err(detail(
             StatusCode::NOT_FOUND,
             &format!("Folder not found: {folder}"),
-        );
+        ));
     }
-    json_list(folder, dir_images_cached(&resolved))
+    Ok(dir_images_cached(&resolved))
 }
 
 /// Directory image-listing memo keyed on dir mtime — a readdir of a large
