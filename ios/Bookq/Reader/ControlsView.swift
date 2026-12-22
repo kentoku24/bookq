@@ -1,0 +1,292 @@
+import BookqCore
+import UIKit
+
+/// Everything there is to operate, at the bottom, within reach of a thumb.
+@MainActor
+final class ControlsView: UIView {
+    enum Action { case shelf, overview, mark }
+    var onAction: ((Action) -> Void)?
+    var onJump: ((Int) -> Void)?
+    var onPairing: (() -> Void)?
+
+    private let session: ReadingSession
+    private let account: Account
+    private let work = UILabel(.text(.footnote), .quiet)
+    private let volume = UILabel(.text(.headline, .semibold))
+    private let count = UILabel(.figures(.subheadline), .quiet)
+    let scrubber = Scrubber()
+    private let bubble = UIView()
+    private let bubbleImage = UIImageView()
+    private let bubbleText = UILabel(.figures(.footnote, .medium))
+    private lazy var mark = UIButton.named("しおり", "bookmark") { [weak self] in self?.onAction?(.mark) }
+    private lazy var light = UIButton.named("明るさ", "moon") { [weak self] in self?.toggle(.light) }
+    private lazy var pairs = UIButton.named("見開き", "book.pages") { [weak self] in self?.toggle(.pairs) }
+    private enum Drawer { case light, pairs }
+    private var drawer: Drawer?
+    private let drawerHost = UIStackView()
+    var isWide = false
+
+    init(session: ReadingSession) {
+        self.session = session
+        account = session.account
+        super.init(frame: .zero)
+        backgroundColor = .panel
+        accessibilityIdentifier = "controls"
+        maximumContentSizeCategory = .accessibilityMedium
+
+        volume.lineBreakMode = .byTruncatingMiddle
+        volume.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        count.setContentHuggingPriority(.required, for: .horizontal)
+        count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        count.accessibilityIdentifier = "pageCount"
+        let line = UIStackView(arrangedSubviews: [volume, count])
+        line.spacing = 12
+        line.alignment = .firstBaseline
+        let buttons = UIStackView(arrangedSubviews: [
+            .named("棚", "books.vertical") { [weak self] in self?.onAction?(.shelf) },
+            .named("ページ一覧", "square.grid.3x3") { [weak self] in self?.onAction?(.overview) },
+            mark, light, pairs,
+        ])
+        buttons.distribution = .fillEqually
+        drawerHost.axis = .vertical
+        drawerHost.isHidden = true
+        let all = UIStackView(arrangedSubviews: [work, line, scrubber, drawerHost, buttons])
+        all.axis = .vertical
+        all.spacing = 2
+        all.setCustomSpacing(4, after: line)
+        all.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(all)
+        let wide = all.widthAnchor.constraint(equalToConstant: 640)
+        wide.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            all.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            all.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -2),
+            all.centerXAnchor.constraint(equalTo: centerXAnchor),
+            all.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            wide,
+        ])
+
+        bubble.backgroundColor = .panel
+        bubble.isHidden = true
+        bubble.isUserInteractionEnabled = false
+        bubbleText.textAlignment = .center
+        bubbleImage.contentMode = .scaleAspectFit
+        bubble.addSubview(bubbleImage)
+        bubble.addSubview(bubbleText)
+        addSubview(bubble)
+        scrubber.onScrub = { [weak self] page, x in self?.preview(page, x) }
+        scrubber.onDone = { [weak self] page in
+            self?.bubble.isHidden = true
+            if let page { self?.onJump?(page) } else { self?.refresh() }
+        }
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func refresh() {
+        let b = session.current, face = session.leaf.face
+        let label = session.label(session.leaf.book)
+        work.text = session.work.title
+        work.isHidden = label.isEmpty || session.work.books.count == 1
+        let name = work.isHidden ? session.work.title : label
+        volume.text = [name, session.chapter].compactMap { $0 }.joined(separator: "  ")
+        count.text = "\(face.first + 1) / \(b.count)"
+        count.accessibilityLabel = "\(b.count)ページ中\(face.first + 1)ページ"
+        if !scrubber.isTracking {
+            scrubber.count = b.count
+            scrubber.chapters = b.book.chapters.map(\.page)
+            scrubber.marks = session.marks
+            scrubber.origin = session.way.back.flatMap { $0.book == session.leaf.book ? $0.page : nil }
+            scrubber.page = face.first
+            scrubber.accessibilityValue = "\(face.first + 1) / \(b.count)"
+        }
+        let on = session.isMarked
+        mark.rename(on ? "しおりを外す" : "しおり", on ? "bookmark.fill" : "bookmark")
+        if drawer == .pairs { fillPairs() }
+    }
+
+    private func preview(_ page: Int, _ x: CGFloat) {
+        count.text = "\(page + 1) / \(session.current.count)"
+        let b = session.current
+        let tone = Tone.now(Preferences.shared.paper, brightness: UIScreen.main.brightness)
+        let image = account.previews.image(b, page, tone: tone)
+        bubbleImage.layer.contents = image?.surface
+        bubbleImage.layer.contentsGravity = .resizeAspect
+        let title = b.book.locate(page)?.part.title
+        bubbleText.text = b.book.parts.count > 1 ? "\(title ?? "")  \(page + 1)" : "\(page + 1)"
+        let h: CGFloat = image == nil ? 0 : min(200, (superview?.bounds.height ?? 600) * 0.34)
+        let w = image == nil ? 90 : max(h * CGFloat(image!.width) / CGFloat(max(image!.height, 1)), 90)
+        let text = max(bubbleText.intrinsicContentSize.width + 20, w)
+        let size = CGSize(width: text + 12, height: h + 34)
+        let c = scrubber.convert(CGPoint(x: x, y: 0), to: self)
+        bubble.frame = CGRect(x: min(max(c.x - size.width / 2, 8), bounds.width - size.width - 8),
+                              y: -size.height - 6, width: size.width, height: size.height)
+        bubbleImage.frame = CGRect(x: 6, y: 6, width: size.width - 12, height: h)
+        bubbleText.frame = CGRect(x: 6, y: h + 6, width: size.width - 12, height: 28)
+        bubble.isHidden = false
+    }
+
+    // MARK: Drawers
+
+    func closeDrawer() {
+        drawer = nil
+        drawerHost.isHidden = true
+        light.configuration?.baseForegroundColor = .words
+        pairs.configuration?.baseForegroundColor = .words
+    }
+
+    private func toggle(_ d: Drawer) {
+        let open = drawer != d
+        closeDrawer()
+        if open {
+            drawer = d
+            d == .light ? fillLight() : fillPairs()
+            drawerHost.isHidden = false
+            (d == .light ? pairs : light).configuration?.baseForegroundColor = .quiet
+        }
+        UIView.animate(springDuration: 0.3, bounce: 0) { self.superview?.layoutIfNeeded() }
+        UIAccessibility.post(notification: .layoutChanged, argument: open ? drawerHost : nil)
+    }
+
+    private func fill(_ rows: [UIView]) {
+        for v in drawerHost.arrangedSubviews { v.removeFromSuperview() }
+        drawerHost.spacing = 14
+        drawerHost.isLayoutMarginsRelativeArrangement = true
+        drawerHost.directionalLayoutMargins = .init(top: 10, leading: 0, bottom: 10, trailing: 0)
+        for r in rows { drawerHost.addArrangedSubview(r) }
+    }
+
+    private func row(_ title: String, _ control: UIView) -> UIStackView {
+        let l = UILabel(.text(.subheadline), .quiet)
+        l.text = title
+        l.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        l.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let s = UIStackView(arrangedSubviews: [l, control])
+        s.spacing = 16
+        s.alignment = .center
+        return s
+    }
+
+    private func choices<T: CaseIterable & Equatable>(_ now: T, _ title: @escaping (T) -> String,
+                                                      _ pick: @escaping (T) -> Void) -> UISegmentedControl {
+        let all = Array(T.allCases)
+        let s = UISegmentedControl(items: all.map(title))
+        s.selectedSegmentIndex = all.firstIndex(of: now) ?? 0
+        s.selectedSegmentTintColor = UIColor(white: 1, alpha: 0.22)
+        s.setTitleTextAttributes([.foregroundColor: UIColor.words], for: .normal)
+        s.addAction(UIAction { a in pick(all[(a.sender as! UISegmentedControl).selectedSegmentIndex]) }, for: .valueChanged)
+        return s
+    }
+
+    private func fillLight() {
+        let p = Preferences.shared
+        let paper = choices(p.paper, { $0.title }) { p.paper = $0 }
+        paper.accessibilityLabel = "紙の色"
+        let shade = UISlider()
+        shade.minimumTrackTintColor = .quiet
+        shade.maximumTrackTintColor = .faint
+        shade.minimumValueImage = UIImage(systemName: "sun.min")
+        shade.maximumValueImage = UIImage(systemName: "moon.zzz")
+        shade.tintColor = .quiet
+        shade.value = Float(p.shade)
+        shade.accessibilityLabel = "さらに暗く"
+        shade.addAction(UIAction { a in p.shade = Double((a.sender as! UISlider).value) }, for: .valueChanged)
+        fill([row("紙", paper), row("暗く", shade)])
+    }
+
+    private func fillPairs() {
+        let p = Preferences.shared, wide = isWide
+        let mode = choices(p.pairing(wide: wide), { $0.title }) { [weak self] in
+            p.setPairing($0, wide: wide)
+            self?.onPairing?()
+            self?.fillPairs()
+        }
+        var rows: [UIView] = [mode]
+        if session.paired, !session.leaf.isEnd, !session.current.isGuess {
+            rows.append(PairPicker(session))
+            if session.hasCorrections {
+                var c = UIButton.Configuration.plain()
+                c.attributedTitle = AttributedString("この巻の直しをすべて取り消す", attributes: AttributeContainer([.font: UIFont.text(.footnote)]))
+                c.baseForegroundColor = .quiet
+                rows.append(UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.session.clearCorrections() }))
+            }
+        }
+        let trims = UISwitch()
+        trims.isOn = p.trims
+        trims.onTintColor = UIColor(white: 1, alpha: 0.35)
+        trims.accessibilityLabel = "余白を詰める"
+        trims.addAction(UIAction { a in p.trims = (a.sender as! UISwitch).isOn }, for: .valueChanged)
+        let r = row("余白を詰める", trims)
+        r.distribution = .equalSpacing
+        rows.append(r)
+        fill(rows)
+    }
+}
+
+/// How the pages here could belong together, as pictures. Touch the one that
+/// is right.
+@MainActor
+final class PairPicker: UIStackView {
+    init(_ session: ReadingSession) {
+        super.init(frame: .zero)
+        axis = .horizontal
+        spacing = 14
+        distribution = .fillEqually
+        let b = session.current, now = session.leaf.face
+        for face in Spreads.alternatives(for: now.first, in: b.book.pages, now: now).prefix(4) {
+            let v = Choice(session, b, face, chosen: face == now)
+            v.addAction(UIAction { _ in if face != now { session.correct(face) } }, for: .touchUpInside)
+            addArrangedSubview(v)
+        }
+        heightAnchor.constraint(equalToConstant: 104).isActive = true
+    }
+
+    required init(coder: NSCoder) { fatalError() }
+
+    private final class Choice: UIControl {
+        private var images: [UIView] = []
+        private var aspects: [CGFloat] = []
+        private let caption = UILabel(.figures(.caption2), .quiet)
+        private let line = UIView()
+
+        init(_ session: ReadingSession, _ b: LoadedBook, _ face: Face, chosen: Bool) {
+            super.init(frame: .zero)
+            for p in face.pages.reversed() {
+                let v = UIView()
+                v.isUserInteractionEnabled = false
+                v.backgroundColor = UIColor(white: 0.8, alpha: 1)
+                v.layer.contents = session.account.previews.image(b, p, tone: .cream)?.surface
+                images.append(v)
+                aspects.append(b.book.pages[p].aspect)
+                addSubview(v)
+            }
+            caption.text = face.pages.map { "\($0 + 1)" }.reversed().joined(separator: "・")
+            caption.textAlignment = .center
+            caption.textColor = chosen ? .words : .quiet
+            line.backgroundColor = chosen ? .words : .clear
+            alpha = chosen ? 1 : 0.75
+            addSubview(caption)
+            addSubview(line)
+            isAccessibilityElement = true
+            accessibilityTraits = chosen ? [.button, .selected] : .button
+            accessibilityLabel = face.count == 2 ? "\(face.first + 1)ページと\(face.last + 1)ページを組む" : "\(face.first + 1)ページだけ"
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            var h = bounds.height - 24
+            let total = aspects.reduce(0, +)
+            if total * h > bounds.width { h = bounds.width / total }
+            var x = (bounds.width - total * h) / 2
+            for (v, a) in zip(images, aspects) {
+                v.frame = CGRect(x: x, y: bounds.height - 24 - h, width: a * h - 0.5, height: h)
+                x += a * h
+            }
+            caption.frame = CGRect(x: 0, y: bounds.height - 20, width: bounds.width, height: 16)
+            line.frame = CGRect(x: bounds.midX - 14, y: bounds.height - 2, width: 28, height: 2)
+        }
+    }
+}

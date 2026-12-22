@@ -1,0 +1,427 @@
+import BookqCore
+import UIKit
+
+@MainActor
+protocol ReaderHost: AnyObject {
+    func readerWantsToClose(_ reader: ReaderController)
+    /// The reader is being pulled away, `y` points so far.
+    func readerPulled(_ y: CGFloat)
+    func readerTouched() -> Bool
+}
+
+/// A book, and nothing else until it is asked for.
+@MainActor
+final class ReaderController: UIViewController, PagerDelegate {
+    let session: ReadingSession
+    private let account: Account
+    private let pictures: Pictures
+    private lazy var pager = PagerView(session: session, pictures: pictures, previews: account.previews, tone: tone)
+    private lazy var controls = ControlsView(session: session)
+    private let notice = NoticeView()
+    private var controlsBottom: NSLayoutConstraint!
+    private var controlsShown = false
+    private var overview: OverviewController?
+    private var brightness: NSObjectProtocol?
+    weak var host: ReaderHost?
+
+    init(session: ReadingSession) {
+        self.session = session
+        account = session.account
+        pictures = Pictures(originals: session.account.originals)
+        super.init(nibName: nil, bundle: nil)
+        session.onMove = { [weak self] in self?.moved() }
+        session.onRegroup = { [weak self] in
+            self?.pager.regroup()
+            self?.fetch()
+        }
+        session.changed.listen(self) { [weak self] in self?.sessionChanged() }
+        Preferences.shared.changed.listen(self) { [weak self] in self?.pager.tone = self?.tone ?? .white }
+        brightness = NotificationCenter.default.addObserver(
+            forName: UIScreen.brightnessDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pager.tone = self?.tone ?? .white }
+            }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var tone: Tone { .now(Preferences.shared.paper, brightness: UIScreen.main.brightness) }
+
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { !controlsShown }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        PerfMonitor.shared?.opening()
+        view.backgroundColor = .ink
+        view.accessibilityIdentifier = "reader"
+        pager.delegate = self
+        pager.frame = view.bounds
+        pager.isAccessibilityElement = true
+        pager.accessibilityIdentifier = "page"
+        pager.accessibilityTraits = [.adjustable, .image]
+        view.addSubview(pager)
+        view.addSubview(notice)
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        controls.isHidden = true
+        view.addSubview(controls)
+        controlsBottom = controls.topAnchor.constraint(equalTo: view.bottomAnchor)
+        NSLayoutConstraint.activate([
+            controls.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            controls.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            controlsBottom,
+        ])
+        controls.onAction = { [weak self] a in
+            guard let self else { return }
+            switch a {
+            case .shelf: host?.readerWantsToClose(self)
+            case .overview: openOverview()
+            case .mark: session.toggleMark()
+            }
+        }
+        controls.onJump = { [weak self] page in
+            guard let self else { return }
+            session.jump(to: Spot(book: session.leaf.book, page: page))
+        }
+        controls.onPairing = { [weak self] in self?.arrange() }
+        PerfMonitor.shared?.attach(to: view)
+        ExternalScreen.shared.begin(self) { [weak self] in self?.arrange() }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard view.bounds.size != pager.bounds.size || !arranged else { placeNotice(); return }
+        arranged = true
+        arrange()
+        placeNotice()
+    }
+    private var arranged = false
+
+    /// Decide between one page and two for the shape of the screen.
+    private func arrange() {
+        let size = view.bounds.size
+        guard size.width > 0 else { return }
+        let wide = size.width > size.height * 1.1
+        controls.isWide = wide
+        let paired: Bool = switch Preferences.shared.pairing(wide: wide) {
+        // A television shows both pages; this screen turns them.
+        case .auto: wide || ExternalScreen.shared.isConnected
+        case .single: false
+        case .pair: true
+        }
+        session.setPaired(paired)
+        pager.zoom = Preferences.shared.zoom(wide: wide)
+        if pager.bounds.size == size { pager.reset() } else { pager.frame = CGRect(origin: .zero, size: size) }
+        pager.layoutIfNeeded()
+        fetch()
+        speak()
+        ExternalScreen.shared.reset()
+        if let v = pager.current { PerfMonitor.shared?.opened(v) }
+    }
+
+    private func fetch() { account.originals.want(session.wants()) }
+
+    func willClose() {
+        session.close()
+        account.originals.want([])
+        waiting?.cancel()
+        ExternalScreen.shared.end(self)
+        if let brightness { NotificationCenter.default.removeObserver(brightness) }
+    }
+
+    /// The system wants memory back: everything not on screen can be redrawn.
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        pictures.drop()
+        pager.refreshPictures(animated: false)
+    }
+
+    // MARK: Session
+
+    private func moved() {
+        pager.jump()
+        fetch()
+        speak()
+        ExternalScreen.shared.reset()
+        offer()
+    }
+
+    private func sessionChanged() {
+        if controlsShown { controls.refresh() }
+        if session.elsewhere != nil { offer() }
+        overview?.refresh()
+    }
+
+    /// What the reader may want to do next, if anything.
+    private func offer() {
+        if let spot = session.elsewhere {
+            notice.show("別の端末の続き  \(session.name(spot))へ", for: 10) { [weak self] in self?.session.followElsewhere() }
+        } else if let back = session.way.back {
+            notice.show("\(session.name(back))へ戻る", for: controlsShown ? nil : 5) { [weak self] in
+                self?.notice.hide()
+                self?.session.goBack()
+            }
+        } else {
+            notice.hide()
+        }
+        placeNotice()
+    }
+
+    private func placeNotice() {
+        let bottom = controlsShown ? controls.frame.minY : view.bounds.height - max(view.safeAreaInsets.bottom, 12)
+        notice.place(in: view.bounds, above: bottom - 10)
+    }
+
+    private var waiting: Task<Void, Never>?
+
+    /// A page that does not come needs a reason.
+    private func waitForPage() {
+        waiting?.cancel()
+        guard pager.current?.isSharp != true else { return }
+        waiting = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, let self, pager.current?.isSharp != true, !session.leaf.isEnd else { return }
+            let gone = session.current.refs[session.leaf.face.first].map(account.originals.isMissing) ?? false
+            if gone {
+                notice.show("このページは読み込めませんでした", for: 4, action: nil)
+            } else if !account.originals.isOnline {
+                notice.show("圏外です。このページはまだ端末にありません", for: 4, action: nil)
+            } else {
+                return
+            }
+            placeNotice()
+        }
+    }
+
+    // MARK: Pager
+
+    func pagerShouldIgnoreTap() -> Bool { ignoring }
+    private var ignoring = false
+
+    func pagerDidTouch() { ignoring = host?.readerTouched() ?? false }
+
+    func pagerTappedMiddle() { setControls(!controlsShown) }
+
+    func pagerTurned(to leaf: Leaf, forward: Bool) {
+        if controlsShown { setControls(false) }
+        fetch()
+        speak()
+        ExternalScreen.shared.turned(forward: forward)
+        waitForPage()
+        if leaf.isEnd { notice.hide(); return }
+        if leaf.book != shownBook {
+            notice.show(session.label(leaf.book), for: 1.6, action: nil)
+            placeNotice()
+        } else if session.way.back == nil, notice.hasAction {
+            notice.hide()
+        }
+        shownBook = leaf.book
+    }
+    private lazy var shownBook = session.leaf.book
+
+    func pagerHitEnd(forward: Bool) {
+        // Going on after the last volume means being done with the book.
+        if forward, session.leaf.isEnd { host?.readerWantsToClose(self) }
+    }
+
+    func pagerPulled(_ y: CGFloat, _ velocity: CGFloat, _ state: UIGestureRecognizer.State) {
+        switch state {
+        case .began, .changed:
+            if controlsShown, abs(y) > 12 { setControls(false) }
+            host?.readerPulled(max(0, y))
+        default:
+            if y > 90 || (y > 24 && velocity > 700) {
+                host?.readerWantsToClose(self)
+            } else {
+                host?.readerPulled(0)
+                if y < -60 || (y < -20 && velocity < -600) { openOverview() }
+            }
+        }
+    }
+
+    func pagerZoomed(_ zoom: CGFloat) {
+        let s = view.bounds.size
+        Preferences.shared.setZoom(zoom, wide: s.width > s.height * 1.1)
+    }
+
+    // MARK: Controls
+
+    private func setControls(_ on: Bool) {
+        guard on != controlsShown else { return }
+        controlsShown = on
+        if on {
+            controls.closeDrawer()
+            controls.refresh()
+            controls.isHidden = false
+            view.layoutIfNeeded()
+        }
+        controlsBottom.isActive = false
+        controlsBottom = on ? controls.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            : controls.topAnchor.constraint(equalTo: view.bottomAnchor)
+        controlsBottom.isActive = true
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        UIView.animate(springDuration: 0.28, bounce: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.view.layoutIfNeeded()
+            if self.session.way.back != nil || self.notice.hasAction { self.offer() } else { self.placeNotice() }
+        } completion: { _ in
+            if !self.controlsShown { self.controls.isHidden = true }
+        }
+        UIAccessibility.post(notification: .screenChanged, argument: on ? controls : pager)
+    }
+
+    private func openOverview() {
+        guard overview == nil else { return }
+        setControls(false)
+        notice.hide()
+        let o = OverviewController(session: session, tone: tone)
+        o.onPick = { [weak self] spot in
+            self?.closeOverview()
+            if let spot { self?.session.jump(to: spot) }
+        }
+        overview = o
+        addChild(o)
+        o.view.frame = view.bounds
+        o.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(o.view)
+        o.view.layoutIfNeeded()
+        o.view.transform = CGAffineTransform(translationX: 0, y: view.bounds.height)
+        UIView.animate(springDuration: 0.36, bounce: 0) { o.view.transform = .identity }
+        o.didMove(toParent: self)
+        pager.accessibilityElementsHidden = true
+        UIAccessibility.post(notification: .screenChanged, argument: o.view)
+    }
+
+    private func closeOverview() {
+        guard let o = overview else { return }
+        overview = nil
+        o.willMove(toParent: nil)
+        pager.accessibilityElementsHidden = false
+        UIView.animate(springDuration: 0.3, bounce: 0) {
+            o.view.transform = CGAffineTransform(translationX: 0, y: self.view.bounds.height)
+        } completion: { _ in
+            o.view.removeFromSuperview()
+            o.removeFromParent()
+        }
+        UIAccessibility.post(notification: .screenChanged, argument: pager)
+    }
+
+    // MARK: Without looking, without touching
+
+    private func speak() {
+        let leaf = session.leaf
+        if leaf.isEnd {
+            pager.accessibilityLabel = "\(session.label(leaf.book))まで読みました"
+            pager.accessibilityValue = nil
+        } else {
+            pager.accessibilityLabel = [session.work.title, session.label(leaf.book), session.chapter]
+                .compactMap { $0 }.joined(separator: " ")
+            let pages = leaf.face.pages.map { "\($0 + 1)" }.joined(separator: "、")
+            pager.accessibilityValue = "\(pages)ページ、全\(session.current.count)ページ"
+        }
+        pager.accessibilityHint = "上下にスワイプでめくる。ダブルタップで操作を表示"
+        pager.onIncrement = { [weak self] in self?.pager.advance(true) }
+        pager.onDecrement = { [weak self] in self?.pager.advance(false) }
+        pager.onActivate = { [weak self] in self?.pagerTappedMiddle() }
+    }
+
+    override func accessibilityPerformEscape() -> Bool {
+        if overview != nil { closeOverview() } else if controlsShown { setControls(false) } else { host?.readerWantsToClose(self) }
+        return true
+    }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        becomeFirstResponder()
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+        func key(_ input: String, _ action: Selector, _ title: String) -> UIKeyCommand {
+            let k = UIKeyCommand(title: title, action: action, input: input)
+            k.wantsPriorityOverSystemBehavior = true
+            return k
+        }
+        return [
+            key(UIKeyCommand.inputLeftArrow, #selector(keyForward), "次のページ"),
+            key(" ", #selector(keyForward), "次のページ"),
+            key(UIKeyCommand.inputDownArrow, #selector(keyForward), "次のページ"),
+            key(UIKeyCommand.inputRightArrow, #selector(keyBack), "前のページ"),
+            key(UIKeyCommand.inputUpArrow, #selector(keyBack), "前のページ"),
+            key("g", #selector(keyOverview), "ページ一覧"),
+            key("b", #selector(keyMark), "しおり"),
+            key(UIKeyCommand.inputEscape, #selector(keyClose), "閉じる"),
+        ]
+    }
+
+    @objc private func keyForward() { key { pager.advance(true) } }
+    @objc private func keyBack() { key { pager.advance(false) } }
+    @objc private func keyOverview() { key { overview == nil ? openOverview() : closeOverview() } }
+    @objc private func keyMark() { key { session.toggleMark() } }
+    @objc private func keyClose() { key { _ = accessibilityPerformEscape() } }
+    private func key(_ action: () -> Void) {
+        if host?.readerTouched() == true { return }
+        action()
+    }
+}
+
+/// One line at the bottom of the page that leaves by itself.
+@MainActor
+final class NoticeView: UIControl {
+    private let label = UILabel(.text(.subheadline, .medium))
+    private var action: (() -> Void)?
+    private var leaving: Task<Void, Never>?
+    private var shown = false
+    var hasAction: Bool { shown && action != nil }
+
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = UIColor.panel.withAlphaComponent(0.94)
+        layer.cornerRadius = 8
+        layer.cornerCurve = .continuous
+        alpha = 0
+        isHidden = true
+        label.textAlignment = .center
+        addSubview(label)
+        isAccessibilityElement = true
+        accessibilityIdentifier = "notice"
+        addAction(UIAction { [weak self] _ in self?.action?() }, for: .touchUpInside)
+        maximumContentSizeCategory = .accessibilityLarge
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ text: String, for seconds: Double?, action: (() -> Void)?) {
+        label.text = text
+        accessibilityLabel = text
+        accessibilityTraits = action == nil ? .staticText : .button
+        self.action = action
+        isUserInteractionEnabled = action != nil
+        shown = true
+        isHidden = false
+        leaving?.cancel()
+        UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) { self.alpha = 1 }
+        guard let seconds else { return }
+        leaving = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled { self?.hide() }
+        }
+    }
+
+    func hide() {
+        guard shown else { return }
+        shown = false
+        leaving?.cancel()
+        UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState]) { self.alpha = 0 } completion: { _ in
+            if !self.shown { self.isHidden = true }
+        }
+    }
+
+    func place(in area: CGRect, above bottom: CGFloat) {
+        let most = area.width - 40
+        var s = label.sizeThatFits(CGSize(width: most - 32, height: .greatestFiniteMagnitude))
+        s.width = min(s.width + 32, most)
+        s.height = max(s.height + 20, action == nil ? 36 : 44)
+        frame = CGRect(x: ((area.width - s.width) / 2).rounded(), y: bottom - s.height, width: s.width, height: s.height)
+        label.frame = bounds.insetBy(dx: 16, dy: 0)
+    }
+}
