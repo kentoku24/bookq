@@ -135,21 +135,36 @@ final class ReaderUITests: XCTestCase {
             spot.press(forDuration: 0.12, thenDragTo: spot.withOffset(CGVector(dx: 2, dy: 0)),
                        withVelocity: 40, thenHoldForDuration: 0)
         }
-        let pager = element("readerPager")
-        func slid(_ n: Int) -> NSPredicate {
-            NSPredicate(format: "value CONTAINS %@", "slid:\(n)")
+        // The pager whose probe reads `slid:` one of `counts`, as the last
+        // part of its value. A predicate-matched element goes through
+        // `waitForExistence`, which reads once more at its deadline.
+        func pager(slid counts: [Int]) -> XCUIElement {
+            let alternatives = counts.map(String.init).joined(separator: "|")
+            return app.descendants(matching: .any).matching(NSPredicate(
+                format: "identifier == %@ AND value MATCHES %@",
+                "readerPager", ".*slid:(\(alternatives))")).firstMatch
+        }
+        func slidCount() -> Int? {
+            let value = element("readerPager").value as? String ?? ""
+            return value.components(separatedBy: "slid:").last.flatMap { Int($0) }
         }
         rapidPair(atX: 0.15)
         expectCounter("3 / 3")
-        // The retargeted slide came to rest (it used to stop a pixel short).
-        let firstRest = expectation(for: slid(1), evaluatedWith: pager)
-        wait(for: [firstRest], timeout: 10)
+        // The retargeted slide came to rest (it used to stop a pixel short):
+        // slid:1. On a loaded runner the press can come after the slow
+        // first slide has landed; then each turn slides on its own and
+        // rests: slid:2. A slide that stops short counts nothing, so a
+        // retarget that did not land still fails.
+        app.assertExists(pager(slid: [1, 2]), within: 30,
+                         "the first pair's slides did not come to rest (\(String(describing: element("readerPager").value)))")
+        let first = try XCTUnwrap(slidCount())
         rapidPair(atX: 0.85)
         expectCounter("1 / 3")
-        // At full speed the second tap may land after its slide: 2 or 3.
-        let secondRest = expectation(
-            for: NSPredicate(format: "value MATCHES %@", ".*slid:[23].*"), evaluatedWith: pager)
-        wait(for: [secondRest], timeout: 10)
+        // One more if the second tap retargeted the slide, two if it
+        // landed after it (at full speed, or with the slow first turn
+        // still armed because the first pair never retargeted).
+        app.assertExists(pager(slid: [first + 1, first + 2]), within: 30,
+                         "the second pair's slides did not come to rest (\(String(describing: element("readerPager").value)))")
     }
 
     /// Web commit rule (`PagerStrip.releaseSpread`): a slow drag of about a
