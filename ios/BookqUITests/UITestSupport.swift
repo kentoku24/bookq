@@ -244,7 +244,8 @@ extension XCUIApplication {
                 file: file, line: line)
     }
 
-    private func attachUIState() {
+    /// A screenshot and the accessibility tree, for a wait that failed.
+    func attachUIState() {
         XCTContext.runActivity(named: "UI state at timeout") { activity in
             activity.add(XCTAttachment(screenshot: screenshot()))
             activity.add(XCTAttachment(string: debugDescription))

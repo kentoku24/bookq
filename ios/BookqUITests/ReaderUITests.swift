@@ -52,20 +52,32 @@ final class ReaderUITests: XCTestCase {
     /// ~0.25 s for a possible double tap, so taps are spaced out). The
     /// match is one predicate query, so a counter fading out mid-read can
     /// never fail the lookup itself.
+    ///
+    /// On a loaded runner one query can outlast the whole timeout (a CI
+    /// run spent 44 s on two lookups while the chrome was hidden): the
+    /// deadline then passed right after the reveal, before anything read
+    /// the counter it had shown. So the deadline only ends the polling;
+    /// the counter is shown and read once more before failing.
     private func expectCounter(_ text: String, timeout: TimeInterval = 15,
                                file: StaticString = #filePath, line: UInt = #line) {
         let match = app.staticTexts.matching(NSPredicate(
             format: "identifier == %@ AND label == %@", "readerCounter", text)).firstMatch
         let deadline = Date().addingTimeInterval(timeout)
         var lastReveal = Date.distantPast
-        while Date() < deadline {
-            if match.exists { return }
+        func revealIfHidden() {
             if !counter.exists, Date().timeIntervalSince(lastReveal) > 2 {
                 tap(atX: 0.5)
                 lastReveal = Date()
             }
+        }
+        while Date() < deadline {
+            if match.exists { return }
+            revealIfHidden()
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         }
+        revealIfHidden()
+        if match.waitForExistence(timeout: 5) { return }
+        app.attachUIState()
         let shown = counter.exists ? "'\(counter.label)'" : "hidden"
         XCTFail("counter never became '\(text)' (was \(shown))", file: file, line: line)
     }
