@@ -415,6 +415,55 @@ paths:
         "422": {$ref: "#/components/responses/ValidationError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
 
+  /api/v1/book-previews:
+    get:
+      tags: [media]
+      operationId: getBookPreviews
+      summary: 1 冊の全ページの小さな絵を 1 回で受け取る
+      description: |
+        通信が遅くてもどのページにいるか分かるように、また一覧をすぐ出せる
+        ように、幅 240px の JPEG を全ページぶんまとめて返す。形式は
+        リトルエンディアンの `u32` でページ数、続けて各ページのバイト数
+        （`u32` ×ページ数）、その後に JPEG をページ順に連結したもの。
+        読めないページの長さは 0。`book` の測定と同時に作られる。
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+          description: "`/api/v1/works` の `books[].path`"
+        - name: wait
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 25000}
+          description: できあがりを待つ上限（ミリ秒）。既定 0
+        - name: If-None-Match
+          in: header
+          schema: {type: string}
+      responses:
+        "200":
+          description: 全ページの小さな絵
+          headers:
+            ETag: {schema: {type: string}}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "202":
+          description: 作っている途中
+          headers:
+            Retry-After: {schema: {type: integer}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              examples:
+                default:
+                  summary: 作成中
+                  value: {detail: "previews are being made"}
+        "304": {description: 変化なし}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+
   /api/v1/reader-state:
     get:
       tags: [state]

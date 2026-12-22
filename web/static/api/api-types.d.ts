@@ -119,6 +119,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/book-previews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 1 冊の全ページの小さな絵を 1 回で受け取る
+         * @description 通信が遅くてもどのページにいるか分かるように、また一覧をすぐ出せる
+         *     ように、幅 240px の JPEG を全ページぶんまとめて返す。形式は
+         *     リトルエンディアンの `u32` でページ数、続けて各ページのバイト数
+         *     （`u32` ×ページ数）、その後に JPEG をページ順に連結したもの。
+         *     読めないページの長さは 0。`book` の測定と同時に作られる。
+         */
+        get: operations["getBookPreviews"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reader-state": {
         parameters: {
             query?: never;
@@ -958,6 +982,55 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Book"];
+                };
+            };
+            /** @description 変化なし */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["ValidationError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getBookPreviews: {
+        parameters: {
+            query: {
+                /** @description `/api/v1/works` の `books[].path` */
+                path: string;
+                /** @description できあがりを待つ上限（ミリ秒）。既定 0 */
+                wait?: number;
+            };
+            header?: {
+                "If-None-Match"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 全ページの小さな絵 */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description 作っている途中 */
+            202: {
+                headers: {
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             /** @description 変化なし */

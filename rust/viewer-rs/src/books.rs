@@ -26,8 +26,14 @@ use crate::thumbs::sha1hex;
 use crate::works::{self, Work};
 use crate::{caller, method_not_allowed, serve, state, thumbs, tree, AppState};
 
-/// Part of the cache stamp: bump when [`crate::pages`] measures differently.
-const MEASURE_VERSION: u32 = 1;
+/// Part of the cache stamp: bump when [`crate::pages`] measures differently
+/// or the previews change.
+const MEASURE_VERSION: u32 = 2;
+/// Width of the preview made of every page while it is decoded anyway.
+const PREVIEW_WIDTH: u32 = 240;
+const PREVIEW_QUALITY: u8 = 60;
+/// Volumes whose previews are kept (about 2 MB each).
+const PREVIEWS_KEPT: usize = 500;
 const INDEX_WAIT: Duration = Duration::from_secs(20);
 const MEASURE_WAIT_MAX_MS: u64 = 25_000;
 
@@ -40,9 +46,10 @@ struct Shelf {
     book_at: HashMap<String, (usize, usize)>,
 }
 
-/// One volume being measured. `pages` fills in as workers get to them.
+/// One volume being measured. `pages` fills in as workers get to them, each
+/// with its preview (empty when the page could not be read).
 struct Job {
-    pages: Mutex<Vec<Option<Measured>>>,
+    pages: Mutex<Vec<Option<(Measured, Vec<u8>)>>>,
     finished: AtomicBool,
     progress: Notify,
 }
@@ -191,6 +198,10 @@ fn unavailable(what: &str) -> Response {
 /// 200 with a strong tag over the body, or 304.
 fn tagged(body: String, headers: &HeaderMap) -> Response {
     let etag = format!("\"{}\"", &sha1hex(&body)[..24]);
+    tagged_as(etag, Bytes::from(body), headers)
+}
+
+fn tagged_as(etag: String, body: Bytes, headers: &HeaderMap) -> Response {
     let unchanged = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -198,7 +209,7 @@ fn tagged(body: String, headers: &HeaderMap) -> Response {
     let mut res = Response::new(if unchanged {
         Body::empty()
     } else {
-        Body::from(Bytes::from(body))
+        Body::from(body)
     });
     if unchanged {
         *res.status_mut() = StatusCode::NOT_MODIFIED;
@@ -272,35 +283,52 @@ struct PageRef {
     v: String,
 }
 
-/// `GET /api/v1/book?path=&wait=`
-pub async fn book(State(st): State<AppState>, req: Request<Body>) -> Response {
+/// The book a request names, its pages, and how long to wait for its facts.
+struct Asked {
+    shelf: Arc<Shelf>,
+    at: (usize, usize),
+    path: String,
+    refs: Arc<Vec<PageRef>>,
+    wait: Duration,
+}
+
+async fn asked(st: &AppState, req: Request<Body>) -> Result<Asked, Response> {
     if req.method() != Method::GET {
-        return method_not_allowed("GET");
+        return Err(method_not_allowed("GET"));
     }
-    if caller(&st, req.headers()).is_none() {
-        return state::detail(StatusCode::UNAUTHORIZED, "authentication required");
+    if caller(st, req.headers()).is_none() {
+        return Err(state::detail(
+            StatusCode::UNAUTHORIZED,
+            "authentication required",
+        ));
     }
     let q = query(&req);
-    let headers = req.headers().clone();
+    drop(req);
     let Some(path) = q.get("path").cloned() else {
-        return state::unprocessable("path", "missing", "Field required");
+        return Err(state::unprocessable("path", "missing", "Field required"));
     };
     let wait = match q.get("wait").map(|w| w.parse::<u64>()) {
         None => 0,
         Some(Ok(ms)) if ms <= MEASURE_WAIT_MAX_MS => ms,
-        Some(_) => return state::unprocessable("wait", "int_parsing", "expected milliseconds"),
+        Some(_) => {
+            return Err(state::unprocessable(
+                "wait",
+                "int_parsing",
+                "expected milliseconds",
+            ))
+        }
     };
-    let Some(shelf) = st.books.shelf(&st).await else {
-        return unavailable("library tree unavailable");
+    let Some(shelf) = st.books.shelf(st).await else {
+        return Err(unavailable("library tree unavailable"));
     };
-    let Some(&(wi, bi)) = shelf.book_at.get(&path) else {
-        return state::detail(StatusCode::NOT_FOUND, "no such book");
+    let Some(&at) = shelf.book_at.get(&path) else {
+        return Err(state::detail(StatusCode::NOT_FOUND, "no such book"));
     };
     let library = st.library.clone();
     let list_from = shelf.clone();
     let listed = tokio::task::spawn_blocking(move || {
         let mut refs = Vec::new();
-        for part in &list_from.works[wi].books[bi].parts {
+        for part in &list_from.works[at.0].books[at.1].parts {
             for name in serve::page_names(&library, &part.path)? {
                 refs.push(PageRef {
                     v: page_version(&library, &part.path, &name),
@@ -314,12 +342,70 @@ pub async fn book(State(st): State<AppState>, req: Request<Body>) -> Response {
     .await;
     let refs = match listed {
         Ok(Ok(refs)) if !refs.is_empty() => Arc::new(refs),
-        Ok(Err(refused)) => return refused,
-        _ => return state::detail(StatusCode::NOT_FOUND, "no such book"),
+        Ok(Err(refused)) => return Err(refused),
+        _ => return Err(state::detail(StatusCode::NOT_FOUND, "no such book")),
     };
-    let (facts, complete) = st
-        .facts(&path, refs.clone(), Duration::from_millis(wait))
-        .await;
+    Ok(Asked {
+        shelf,
+        at,
+        path,
+        refs,
+        wait: Duration::from_millis(wait),
+    })
+}
+
+/// `GET /api/v1/book-previews?path=&wait=` — a small picture of every page in
+/// one response: a reader who outruns the network still sees where they are.
+///
+/// Little-endian `u32` page count, that many `u32` byte lengths, then the
+/// JPEGs back to back in page order. A page that cannot be read has length 0.
+pub async fn previews(State(st): State<AppState>, req: Request<Body>) -> Response {
+    let headers = req.headers().clone();
+    let a = match asked(&st, req).await {
+        Ok(a) => a,
+        Err(refused) => return refused,
+    };
+    let kept = st.previews_file(&a.path);
+    let (_, complete) = st.facts(&a.path, a.refs.clone(), a.wait).await;
+    let stamp = stamp(&a.refs);
+    let body = if complete {
+        tokio::task::spawn_blocking(move || std::fs::read(kept).ok())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| b.strip_prefix(stamp.as_bytes()).map(<[u8]>::to_vec))
+    } else {
+        None
+    };
+    let Some(body) = body else {
+        let mut res = state::detail(StatusCode::ACCEPTED, "previews are being made");
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        return res;
+    };
+    let etag = format!("\"p-{}\"", &sha1hex(&stamp)[..24]);
+    let mut res = tagged_as(etag, Bytes::from(body), &headers);
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    res
+}
+
+/// `GET /api/v1/book?path=&wait=`
+pub async fn book(State(st): State<AppState>, req: Request<Body>) -> Response {
+    let headers = req.headers().clone();
+    let Asked {
+        shelf,
+        at: (wi, bi),
+        path,
+        refs,
+        wait,
+    } = match asked(&st, req).await {
+        Ok(a) => a,
+        Err(refused) => return refused,
+    };
+    let (facts, complete) = st.facts(&path, refs.clone(), wait).await;
 
     let w = &shelf.works[wi];
     let b = &w.books[bi];
@@ -379,7 +465,22 @@ fn tidy(v: f32) -> f64 {
     (v as f64 * 1000.0).round() / 1000.0
 }
 
+/// Names and versions of the pages, and how they were measured.
+fn stamp(refs: &[PageRef]) -> String {
+    let mut all = format!("m{MEASURE_VERSION}");
+    for r in refs {
+        all.push_str(&format!("\0{}/{}\0{}", r.part, r.name, r.v));
+    }
+    sha1hex(&all)
+}
+
 impl AppState {
+    fn previews_file(&self, book: &str) -> PathBuf {
+        self.thumb_cache
+            .join("previews")
+            .join(format!("{}.bin", sha1hex(book)))
+    }
+
     /// Facts for every page, as far as they are known after `wait`.
     async fn facts(
         &self,
@@ -387,11 +488,7 @@ impl AppState {
         refs: Arc<Vec<PageRef>>,
         wait: Duration,
     ) -> (Vec<Option<Facts>>, bool) {
-        let mut stamp = format!("m{MEASURE_VERSION}");
-        for r in refs.iter() {
-            stamp.push_str(&format!("\0{}/{}\0{}", r.part, r.name, r.v));
-        }
-        let stamp = sha1hex(&stamp);
+        let stamp = stamp(&refs);
         let kept = self
             .thumb_cache
             .join("books")
@@ -416,12 +513,14 @@ impl AppState {
         };
         if mine {
             let (books, job, library) = (self.books.clone(), job.clone(), self.library.clone());
+            let previews = self.previews_file(book);
             tokio::spawn(async move {
                 let _permit = MEASURING.acquire().await;
                 let run = job.clone();
                 let saved = stamp.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     measure_all(&library, &refs, &run);
+                    save_previews(&previews, &saved, &run);
                     save(&kept, &saved, &known(&run));
                 })
                 .await;
@@ -450,9 +549,9 @@ fn known(job: &Job) -> Vec<Option<Facts>> {
     let pages = job.pages.lock().unwrap();
     (0..pages.len())
         .map(|i| {
-            let this = pages[i].as_ref()?;
+            let (this, _) = pages[i].as_ref()?;
             let mut facts = this.facts.clone();
-            if let Some(Some(next)) = pages.get(i + 1) {
+            if let Some(Some((next, _))) = pages.get(i + 1) {
                 facts.join = pages::join(this, next);
             }
             Some(facts)
@@ -487,7 +586,7 @@ fn measure_all(library: &Path, refs: &[PageRef], job: &Job) {
     });
 }
 
-fn measure(library: &Path, r: &PageRef) -> Measured {
+fn measure(library: &Path, r: &PageRef) -> (Measured, Vec<u8>) {
     let path = format!("{}/{}", r.part, r.name);
     let image = thumbs::native_decodable(&r.name)
         .then(|| thumbs::load_source_bytes(library, &path).ok().flatten())
@@ -499,8 +598,41 @@ fn measure(library: &Path, r: &PageRef) -> Measured {
                 .flatten()
         });
     match image {
-        Some(im) => pages::measure(&im),
-        None => Measured::unknown(),
+        Some(im) => (pages::measure(&im), preview(&im)),
+        None => (Measured::unknown(), Vec::new()),
+    }
+}
+
+fn preview(im: &image::DynamicImage) -> Vec<u8> {
+    // Averages every source pixel, which is what line art needs at this size.
+    let small = if im.width() > PREVIEW_WIDTH {
+        &im.thumbnail(PREVIEW_WIDTH, PREVIEW_WIDTH * 4)
+    } else {
+        im
+    };
+    if small.color().has_alpha() {
+        let flat = image::DynamicImage::ImageRgb8(thumbs::flatten_on_white(small));
+        return thumbs::jpeg_encode(&flat, PREVIEW_QUALITY).unwrap_or_default();
+    }
+    thumbs::jpeg_encode(small, PREVIEW_QUALITY).unwrap_or_default()
+}
+
+fn save_previews(path: &Path, stamp: &str, job: &Job) {
+    let pages = job.pages.lock().unwrap();
+    let of = |p: &'_ Option<(Measured, Vec<u8>)>| p.as_ref().map_or(0, |(_, jpeg)| jpeg.len());
+    let mut out = Vec::with_capacity(pages.iter().map(|p| of(p) + 4).sum::<usize>() + 64);
+    out.extend_from_slice(stamp.as_bytes());
+    out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+    for p in pages.iter() {
+        out.extend_from_slice(&(of(p) as u32).to_le_bytes());
+    }
+    for (_, jpeg) in pages.iter().flatten() {
+        out.extend_from_slice(jpeg);
+    }
+    drop(pages);
+    thumbs::store_cached(path, &out);
+    if let Some(dir) = path.parent() {
+        thumbs::prune_dir_cap(dir, PREVIEWS_KEPT);
     }
 }
 
