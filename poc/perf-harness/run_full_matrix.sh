@@ -17,7 +17,7 @@
 set -uo pipefail
 
 UDID="${1:?usage: run_full_matrix.sh <udid> [out-base]}"
-OUT_BASE="${2:-/tmp/bookq-device-matrix-$(date +%Y%m%d-%H%M%S)}}"
+OUT_BASE="${2:-/tmp/bookq-device-matrix-$(date +%Y%m%d-%H%M%S)}"
 SERVER_URL="${PERF_SERVER_URL:-http://127.0.0.1:8095}"
 cd "$(dirname "$0")/../.."
 

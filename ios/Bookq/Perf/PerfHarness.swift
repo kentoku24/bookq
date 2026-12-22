@@ -209,6 +209,15 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         #else
         enabled = false
         #endif
+        if enabled {
+            // The physical matrix runs unattended for hours; an auto-lock
+            // mid-cell suspends the foreground app and silently invalidates
+            // the measurement. Harness-only — the shipping reader never
+            // touches the idle timer.
+            DispatchQueue.main.async {
+                UIApplication.shared.isIdleTimerDisabled = true
+            }
+        }
         let pipeline = Self.argValue("perfPipeline") ?? "stock"
         optimizedPipeline = enabled && pipeline.lowercased() == "optimized"
         scenario = Self.argValue("perfScenario") ?? "manual"

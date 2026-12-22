@@ -62,6 +62,9 @@ public sealed class PocAppController : MonoBehaviour {
     private async void Start() {
         config = PocConfig.FromCommandLine();
         TriggerLocalNetworkPrompt();
+        // The physical matrix runs unattended for hours; an auto-lock
+        // mid-cell suspends the app and silently invalidates measurement.
+        Screen.sleepTimeout = SleepTimeout.NeverSleep;
         Application.targetFrameRate = config.targetFrameRate;
         QualitySettings.vSyncCount = 0;
         EnsureCamera();
