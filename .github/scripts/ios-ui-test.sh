@@ -410,13 +410,21 @@ if [ "$INJECTED" != 1 ]; then
 fi
 
 # One test-without-building invocation runs BOTH bundles from the
-# xctestrun (BookqTests + BookqUITests) in a single clone session —
+# xctestrun (BookqTests + BookqUITests) in a single session —
 # halves the clone-creation surface where the "device remained in
 # Creating state" flake lives, and skips a second device setup.
-# Parallel testing stays ON (the default): the per-run device clone is
-# the test-isolation boundary — running directly on the booted device
-# lets app/UserDefaults state leak between suites (ProgressSyncTests
-# fail on leftovers from UI-test runs).
+#
+# Parallel testing is OFF: with it on, two simulator clones ran the UI
+# suite concurrently and starved each other — every test in a run was
+# inflated 4-10x from the first one (a trivial render check took
+# 16-25 s, a sheet open/close 123 s), and the tail of that starvation
+# is what pushed testmanagerd past its own launch/snapshot deadlines
+# (PR #744, 2026-12-22). One device gets the whole runner instead.
+# The cost: test classes no longer spread over two clones, so a run
+# that does not speed up per-test takes up to twice as long — and the
+# booted device replaces the per-run clone as the isolation boundary,
+# which relies on each launch's -uitestReset (ProgressSyncTests failing
+# on leftovers is the signal this tradeoff did not hold).
 #
 # Retry ONCE, and only when the failure looks infrastructural — real
 # assertion failures must never get a second chance to pass. Console
@@ -476,6 +484,7 @@ for attempt in 1 2; do
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
+      -parallel-testing-enabled NO \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
     exit 0
   fi
