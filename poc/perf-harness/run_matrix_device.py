@@ -56,6 +56,33 @@ def validate_unity_framebuffer_patch(xcode_out: Path) -> None:
             raise RuntimeError(f"Unity export write-only framebuffer patch incomplete in {path}")
 
 
+def validate_seed_artifact(path: Path) -> None:
+    """Fail closed when a warm/hot seed did not actually populate any cache.
+
+    The measured artifact cannot tell whether its seed populated anything:
+    strict validation inspects the measured artifact alone, so a seed whose
+    boot failed would silently reclassify the cell as cold-in-warm-clothing.
+    Cache-population proof is universal across scenarios: the seed opened
+    content and bound images, and its boot did not fail.
+    """
+    try:
+        payload = json.loads(path.read_text())
+    except Exception as exc:
+        raise RuntimeError(f"seed artifact unreadable: {path.name}: {exc}") from exc
+    names = [str(e.get("name", "")) for e in payload.get("events", [])]
+    if any("boot-failed" in n for n in names):
+        detail = next((n for n in names if n.startswith("boot-error:")), "no detail captured")
+        raise RuntimeError(
+            f"seed boot failed in {path.name} ({detail}); the measured cell would be "
+            "cold despite the warm/hot label — fix the cause rather than measuring through it")
+    bound = sum(1 for n in names if "image-bound" in n)
+    opened = any(n in ("reader-opened", "browse-opened") or "opened" in n for n in names)
+    if not opened or bound < 1:
+        raise RuntimeError(
+            f"seed artifact {path.name} shows no cache population "
+            f"(opened={opened}, image-bounds={bound}); warm/hot measurement would be meaningless")
+
+
 def bundle_identifier(app_path: Path) -> str | None:
     with (app_path / "Info.plist").open("rb") as fh:
         value = plistlib.load(fh).get("CFBundleIdentifier")
@@ -505,8 +532,10 @@ class MatrixRunner:
             new = artifact_files(self.out_dir) - before
             matches = [p for p in new if p.name.startswith(expected_prefix)]
             if matches:
-                log(f"== artifact received: {sorted(p.name for p in matches)[-1]}")
+                artifact_path = sorted(p.name for p in matches)[-1]
+                log(f"== artifact received: {artifact_path}")
                 if run_index < 0:
+                    validate_seed_artifact(self.out_dir / artifact_path)
                     # Seed artifacts finish after the nominal input window, but
                     # compressed-cache persistence is intentionally write-behind.
                     # Give those detached writes a short drain window before
