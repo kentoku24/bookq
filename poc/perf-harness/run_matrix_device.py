@@ -75,12 +75,14 @@ def validate_seed_artifact(path: Path) -> None:
         raise RuntimeError(
             f"seed boot failed in {path.name} ({detail}); the measured cell would be "
             "cold despite the warm/hot label — fix the cause rather than measuring through it")
+    # Cache-population proof is universal across scenarios — browse seeds bind
+    # cover images, reader seeds bind pages — whereas "opened"-style events are
+    # reader-only and would falsely reject healthy browse seeds.
     bound = sum(1 for n in names if "image-bound" in n)
-    opened = any(n in ("reader-opened", "browse-opened") or "opened" in n for n in names)
-    if not opened or bound < 1:
+    if bound < 1:
         raise RuntimeError(
             f"seed artifact {path.name} shows no cache population "
-            f"(opened={opened}, image-bounds={bound}); warm/hot measurement would be meaningless")
+            f"(image-bounds={bound}); warm/hot measurement would be meaningless")
 
 
 def bundle_identifier(app_path: Path) -> str | None:
@@ -470,8 +472,16 @@ class MatrixRunner:
         self.apps["unity"] = DeviceApp("unity", UNITY_BUNDLE, app_path)
 
     def install_fresh(self, app: DeviceApp) -> None:
+        # Install over the top WITHOUT uninstalling. Cold-equivalence moved
+        # in-app (both clients clear their image disk cache at boot unless the
+        # launch is a warm measured run) because iOS resets the one-time Local
+        # Network permission together with the container on uninstall —
+        # verified on the physical device: uninstall+reinstall re-blocked LAN
+        # traffic that an identical reinstall-free launch performed fine.
+        # Per-cell uninstall would have demanded a manual prompt tap for every
+        # matrix cell; install-over-the-top preserves granted permissions the
+        # same way ordinary app updates do.
         self.terminate(app)
-        run_cmd(["xcrun", "devicectl", "device", "uninstall", "app", "--device", self.udid, app.bundle], check=False)
         run_cmd(["xcrun", "devicectl", "device", "install", "app", "--device", self.udid, str(app.app_path)])
 
     def terminate(self, app: DeviceApp) -> None:

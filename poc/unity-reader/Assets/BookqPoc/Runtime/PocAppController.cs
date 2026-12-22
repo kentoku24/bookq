@@ -41,6 +41,24 @@ public sealed class PocAppController : MonoBehaviour {
         }
     }
 
+    /// Every launch starts cold-equivalent except warm measured runs
+    /// (positive run index), which exist precisely to inherit their seed's
+    /// disk cache. In-app clearing replaces the per-cell fresh install the
+    /// simulator matrix relied on: iOS resets the one-time Local Network
+    /// permission together with the container on uninstall, and per-cell
+    /// reinstall would demand a manual prompt tap for every matrix cell.
+    /// Must run before the pipeline counts diskEntriesAtStart so cold
+    /// artifacts cannot silently pass as pre-populated.
+    private void ClearDiskCacheUnlessWarmMeasured() {
+        if (config.cacheState == "warm" && config.run > 0) return;
+        try {
+            var root = System.IO.Path.Combine(Application.persistentDataPath, "imgcache");
+            if (System.IO.Directory.Exists(root)) System.IO.Directory.Delete(root, recursive: true);
+        } catch (Exception e) {
+            Debug.LogWarning($"imgcache clear failed: {e.Message}");
+        }
+    }
+
     private async void Start() {
         config = PocConfig.FromCommandLine();
         TriggerLocalNetworkPrompt();
@@ -62,6 +80,7 @@ public sealed class PocAppController : MonoBehaviour {
         bootMarked = true;
 
         api = new BookqApi(config.serverUrl, config.testToken);
+        ClearDiskCacheUnlessWarmMeasured();
         pipeline = new ImagePipeline(config, perf, config.testToken);
         try {
             tree = await api.GetTree();

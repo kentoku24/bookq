@@ -238,6 +238,16 @@ final class PerfHarness: NSObject, @unchecked Sendable {
         link.add(to: .main, forMode: .common)
         displayProxy = proxy
         displayLink = link
+        // Every launch starts cold-equivalent except warm measured runs
+        // (positive run index), which exist precisely to inherit their seed's
+        // disk cache. Clearing here replaces the per-cell fresh install the
+        // simulator matrix relied on; iOS resets Local Network permission on
+        // uninstall, making per-cell reinstall operationally impossible on
+        // physical devices. The count below must observe post-clear state so
+        // cold artifacts cannot silently pass as pre-populated.
+        if Self.argValue("perfCacheState") != "warm" || run <= 0 {
+            OptimizedImageStore.clearPersistedEntries()
+        }
         if optimizedPipeline {
             setCounter("diskEntriesAtStart", amount: Double(OptimizedImageStore.persistedEntryCount()))
         }

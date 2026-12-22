@@ -361,6 +361,16 @@ final class OptimizedImageStore {
         return files.filter { $0.pathExtension == "bin" }.count
     }
 
+    /// Cold-equivalence primitive replacing fresh-install cache control.
+    /// Per-cell uninstall is not viable on physical devices because iOS
+    /// resets the one-time Local Network permission along with the container,
+    /// which would demand a manual prompt tap for every matrix cell. Entries
+    /// are write-behind, so deletion is best-effort racing at worst a
+    /// trailing write — acceptable because the next boot re-clears.
+    nonisolated static func clearPersistedEntries() {
+        try? FileManager.default.removeItem(at: diskRoot)
+    }
+
     private nonisolated static var diskKey: String {
         if let existing = UserDefaults.standard.string(forKey: "PerfOptimizedDiskKey") { return existing }
         let created = UUID().uuidString
