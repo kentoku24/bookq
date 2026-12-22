@@ -1990,6 +1990,7 @@ async fn main() {
         .route("/api/v1/folder-visibility", any(folder_visibility))
         .route("/api/v1/works", any(books::works))
         .route("/api/v1/book", any(books::book))
+        .route("/api/v1/book-previews", any(books::previews))
         .route("/api/v1/reader-state", any(reader_state::handle))
         .route("/api/v1/health", any(api_health))
         .route("/api/v1/version", any(api_version))

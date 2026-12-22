@@ -1745,6 +1745,105 @@
         ]
       }
     },
+    "/api/v1/book-previews": {
+      "get": {
+        "description": "通信が遅くてもどのページにいるか分かるように、また一覧をすぐ出せる\nように、幅 240px の JPEG を全ページぶんまとめて返す。形式は\nリトルエンディアンの `u32` でページ数、続けて各ページのバイト数\n（`u32` ×ページ数）、その後に JPEG をページ順に連結したもの。\n読めないページの長さは 0。`book` の測定と同時に作られる。\n",
+        "operationId": "getBookPreviews",
+        "parameters": [
+          {
+            "description": "`/api/v1/works` の `books[].path`",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "できあがりを待つ上限（ミリ秒）。既定 0",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "maximum": 25000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "全ページの小さな絵",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "default": {
+                    "summary": "作成中",
+                    "value": {
+                      "detail": "previews are being made"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "作っている途中",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "変化なし"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "summary": "1 冊の全ページの小さな絵を 1 回で受け取る",
+        "tags": [
+          "media"
+        ]
+      }
+    },
     "/api/v1/facets": {
       "get": {
         "operationId": "getFacets",

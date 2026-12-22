@@ -388,7 +388,7 @@ pub(crate) fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
 /// NOTE: the `image` JpegEncoder emits 4:4:4 (no chroma subsampling —
 /// its Component h/v are fixed 1,1), so output runs somewhat larger than
 /// Pillow's libjpeg-turbo 4:2:0 at equal quality.
-fn jpeg_encode(im: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+pub(crate) fn jpeg_encode(im: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
     use image::{DynamicImage as D, ExtendedColorType as C};
     let mut out = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
@@ -404,7 +404,7 @@ fn jpeg_encode(im: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
 }
 
 /// Alpha composite onto white — `make_view_bytes`'s paste(rgba, mask).
-fn flatten_on_white(im: &image::DynamicImage) -> image::RgbImage {
+pub(crate) fn flatten_on_white(im: &image::DynamicImage) -> image::RgbImage {
     fn flat(rgba: &image::RgbaImage) -> image::RgbImage {
         let mut out = image::RgbImage::new(rgba.width(), rgba.height());
         for (o, p) in out.pixels_mut().zip(rgba.pixels()) {
@@ -502,7 +502,7 @@ fn prune_dir(dir: &Path) {
     prune_dir_cap(dir, THUMB_CACHE_MAX_FILES);
 }
 
-fn prune_dir_cap(dir: &Path, cap: usize) {
+pub(crate) fn prune_dir_cap(dir: &Path, cap: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
