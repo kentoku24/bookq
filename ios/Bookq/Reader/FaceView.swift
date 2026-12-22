@@ -18,6 +18,7 @@ final class FaceView: UIView, UIScrollViewDelegate {
     /// The reader let go after pinching.
     var onZoom: ((CGFloat) -> Void)?
     var onPinch: (() -> Void)?
+    var onWidth: (() -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -179,7 +180,10 @@ final class FaceView: UIView, UIScrollViewDelegate {
 
     func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) { onPinch?() }
 
-    func scrollViewDidZoom(_ scrollView: UIScrollView) { center() }
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        center()
+        onWidth?()
+    }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { stop = nil }
 

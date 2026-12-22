@@ -102,6 +102,7 @@ final class ReaderController: UIViewController, PagerDelegate {
         guard size.width > 0 else { return }
         let wide = size.width > size.height * 1.1
         controls.isWide = wide
+        controls.isLow = size.height < 500
         let paired: Bool = switch Preferences.shared.pairing(wide: wide) {
         // A television shows both pages; this screen turns them.
         case .auto: wide || ExternalScreen.shared.isConnected

@@ -20,6 +20,10 @@ final class Library {
     private var places: [LibraryPath: Int] = [:]
     private var cached: Shelf?
     private var refreshing: Task<Void, Never>?
+    private var again: Task<Void, Never>?
+    private var failures = 0
+    /// The server answers again after it did not.
+    var onReturn: (() -> Void)?
 
     init(store: Store, client: Client) {
         self.store = store
@@ -56,15 +60,30 @@ final class Library {
                         store.set("worksTag", tag)
                     }
                 }
-                if isStale { isStale = false; changed.send() }
+                failures = 0
+                if isStale { isStale = false; changed.send(); onReturn?() }
             } catch {
                 if !isStale { isStale = true; changed.send() }
+                tryAgain()
             }
         }
         refreshing = task
         await task.value
         refreshing = nil
     }
+
+    /// The network can be up while the server is out of reach (Tailscale off,
+    /// the server restarting), and nothing announces its return.
+    private func tryAgain() {
+        failures += 1
+        again?.cancel()
+        again = Task { [weak self, failures] in
+            try? await Task.sleep(for: .seconds(min(30, 1 << min(failures, 5))))
+            if !Task.isCancelled { await self?.refresh() }
+        }
+    }
+
+    func close() { again?.cancel(); refreshing?.cancel() }
 
     func work(with book: LibraryPath) -> Work? { places[book].map { works[$0] } }
 

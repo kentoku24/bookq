@@ -15,6 +15,14 @@ struct TitleIndex: Sendable {
         return (entries[title] ?? [Self.fold(title)]).contains { $0.contains(q) }
     }
 
+    /// The order of a Japanese bookshelf: by reading, not by the shape of the
+    /// characters.
+    func comes(_ a: String, before b: String) -> Bool {
+        let x = entries[a]?.last ?? a, y = entries[b]?.last ?? b
+        let o = x.compare(y, options: .numeric, locale: Locale(identifier: "ja"))
+        return o == .orderedSame ? a < b : o == .orderedAscending
+    }
+
     /// Case, width and the two kana scripts make no difference.
     static func fold(_ s: String) -> String {
         let flat = s.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: nil)

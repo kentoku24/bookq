@@ -180,7 +180,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             list = list.filter { index.matches($0.title, query) || ($0.author.map { index.matches($0, query) } ?? false) }
         }
         switch Preferences.shared.order {
-        case .title: list.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .title: list.sort { index.comes($0.title, before: $1.title) }
         case .added:
             let at = Dictionary(list.map { ($0.id, $0.books.map(\.added).max() ?? 0) }, uniquingKeysWith: max)
             list.sort { at[$0.id]! > at[$1.id]! }
@@ -225,8 +225,8 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         guard titles.hashValue != indexed else { return }
         indexed = titles.hashValue
         Task {
-            index = await Task.detached(priority: .utility) { TitleIndex(titles) }.value
-            if !query.isEmpty { reload() }
+            index = await Task.detached(priority: .userInitiated) { TitleIndex(titles) }.value
+            reload()
         }
     }
 
@@ -462,8 +462,19 @@ private final class SceneCell: UICollectionViewCell {
 
 /// A cover standing on the shelf, at its own proportions, with nothing on it.
 private final class CoverCell: UICollectionViewCell {
-    private let box = UIView()
-    private let image = UIImageView()
+    /// Lays the cover on the shelf's edge, whatever its proportions.
+    private final class Stand: UIView {
+        let image = UIImageView()
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let a = image.image.map { $0.size.width / max($0.size.height, 1) } ?? 0.704
+            let w = min(bounds.width, bounds.height * a), h = w / a
+            image.frame = CGRect(x: 0, y: bounds.height - h, width: w, height: h)
+        }
+    }
+
+    private let box = Stand()
+    private var image: UIImageView { box.image }
     private let title = UILabel(.text(.footnote, .medium), lines: 2)
     private let count = UILabel(.figures(.caption1), .quiet)
     private var loading: Task<Void, Never>?
@@ -520,7 +531,7 @@ private final class CoverCell: UICollectionViewCell {
             return
         }
         image.image = nil
-        setNeedsLayout()
+        box.setNeedsLayout()
         loading = Task { [weak self] in
             let i = await covers.image(b.cover, version: b.v)
             guard !Task.isCancelled, let self, let i else { return }
@@ -532,16 +543,7 @@ private final class CoverCell: UICollectionViewCell {
 
     private func put(_ i: UIImage) {
         image.image = i
-        setNeedsLayout()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        box.layoutIfNeeded()
-        let area = box.bounds
-        let a = image.image.map { $0.size.width / max($0.size.height, 1) } ?? 0.704
-        let w = min(area.width, area.height * a), h = w / a
-        image.frame = CGRect(x: 0, y: area.height - h, width: w, height: h)
+        box.setNeedsLayout()
     }
 
     override func prepareForReuse() {
