@@ -539,7 +539,7 @@ class MatrixRunner:
         # The in-app idle-timer protection cannot cover no-foreground gaps
         # (build phases, install steps), so this is the resilience layer of
         # last resort; the primary defense remains auto-lock=Never on-device.
-        max_locked_attempts = int(os.environ.get("LAUNCH_LOCKED_RETRY_COUNT", "10"))
+        max_locked_attempts = int(os.environ.get("LAUNCH_LOCKED_RETRY_COUNT", "20"))
         try:
             for attempt in range(max_locked_attempts + 1):
                 try:
@@ -603,7 +603,6 @@ class MatrixRunner:
             # because summarize validation is fail-closed on content, not names.
             log(f"== reusing existing artifact {existing[-1].name}; cell already measured")
             return
-        self.install_fresh(app)
         if self.cache_state == "warm":
             # Negative run indices are excluded from aggregation. Mirror the
             # measured run number so repeated warm cells leave uniquely named,
@@ -612,6 +611,14 @@ class MatrixRunner:
         self.launch_and_wait(app, pipeline, scenario, run_index)
 
     def run_matrix(self) -> None:
+        # Install each app once per matrix, not per cell. The binary never
+        # changes during a matrix and cold-equivalence is in-app now, so a
+        # per-cell install-over-the-top preserved nothing and cost ~30s of
+        # no-foreground gap per cell — the dominant auto-lock exposure and
+        # roughly half the total matrix wall-clock at 180 cells. Terminate +
+        # relaunch still resets process state for every measurement.
+        for app in self.apps.values():
+            self.install_fresh(app)
         scenarios = scenarios_for(self.cache_state)
         for run_index in range(1, self.runs + 1):
             for scenario_index, scenario in enumerate(scenarios):
