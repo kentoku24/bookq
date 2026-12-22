@@ -432,6 +432,11 @@ fi
 # xcresult as an ordinary failure message, and the INFRA pattern below
 # deliberately lists no timeout phrase: a retry could let a slow or
 # broken screen pass on its second attempt and hide the regression.
+# "Failed to get launch progress" is not that timeout: no screen exists
+# while the app is still launching, so there is no slow screen for a
+# retry to excuse — and a genuinely broken launch fails its retry too.
+# It is the same transport class as the "Failed to get background
+# assertion" entry ai/ios-reading-ux-rewrite carries.
 # (Idea from ai/ios-reading-ux-rewrite 09bade0b.) The console patterns
 # are meant for xcodebuild's runner-level messages; "timed out waiting"
 # and "encountered an error" there are broad enough that a test failure
@@ -448,6 +453,7 @@ import json, re, sys
 INFRA = re.compile(
     r"does not have a process ID|[Ff]ailed to launch|[Uu]nable to launch|"
     r"[Ff]ailed to terminate|[Ll]ost connection|[Ff]ailed to install|"
+    r"[Ff]ailed to get launch progress|"
     r"testmanagerd|process exited", re.I)
 try:
     root = json.load(sys.stdin)
