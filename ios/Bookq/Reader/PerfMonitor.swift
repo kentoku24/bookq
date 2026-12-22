@@ -66,15 +66,19 @@ final class PerfMonitor: NSObject {
             if gap > expected * 1.5 { late.append(gap * 1000) }
         }
         lastFrame = l.timestamp
-        // What was committed before this frame began is on screen by its end.
+        // What was committed before this frame began is on screen by its end —
+        // or a refresh later, when this callback itself comes late.
+        var shown = l.targetTimestamp
+        let now = CACurrentMediaTime(), every = l.targetTimestamp - l.timestamp
+        if now > shown, every > 0 { shown += ((now - shown) / every).rounded(.up) * every }
         if let face, face.isSharp {
-            if let p = pending, p < l.timestamp {
-                sharp.append((l.targetTimestamp - p) * 1000)
+            if let p = pending {
+                sharp.append((shown - p) * 1000)
                 pending = nil
                 report()
             }
             if let o = opened {
-                openTime = (l.targetTimestamp - o) * 1000
+                openTime = (shown - o) * 1000
                 opened = nil
                 report()
             }

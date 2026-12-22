@@ -25,6 +25,10 @@ final class ControlsView: UIView {
     private var drawer: Drawer?
     private let drawerHost = UIStackView()
     var isWide = false
+    /// A phone on its side: what is being changed must stay in view, so an
+    /// open drawer takes the place of the title and the line.
+    var isLow = false { didSet { if isLow != oldValue { makeRoom() } } }
+    private let line = UIStackView()
 
     init(session: ReadingSession) {
         self.session = session
@@ -39,7 +43,8 @@ final class ControlsView: UIView {
         count.setContentHuggingPriority(.required, for: .horizontal)
         count.setContentCompressionResistancePriority(.required, for: .horizontal)
         count.accessibilityIdentifier = "pageCount"
-        let line = UIStackView(arrangedSubviews: [volume, count])
+        line.addArrangedSubview(volume)
+        line.addArrangedSubview(count)
         line.spacing = 12
         line.alignment = .firstBaseline
         let buttons = UIStackView(arrangedSubviews: [
@@ -88,8 +93,10 @@ final class ControlsView: UIView {
         let b = session.current, face = session.leaf.face
         let label = session.label(session.leaf.book)
         work.text = session.work.title
-        work.isHidden = label.isEmpty || session.work.books.count == 1
-        let name = work.isHidden ? session.work.title : label
+        let alone = label.isEmpty || session.work.books.count == 1
+        workIsShown = !alone
+        makeRoom()
+        let name = alone ? session.work.title : label
         volume.text = [name, session.chapter].compactMap { $0 }.joined(separator: "  ")
         count.text = "\(face.first + 1) / \(b.count)"
         count.accessibilityLabel = "\(b.count)ページ中\(face.first + 1)ページ"
@@ -129,9 +136,19 @@ final class ControlsView: UIView {
 
     // MARK: Drawers
 
+    private var workIsShown = true
+
+    private func makeRoom() {
+        let full = isLow && drawer != nil
+        work.isHidden = !workIsShown || full || isLow
+        line.isHidden = full
+        scrubber.isHidden = full
+    }
+
     func closeDrawer() {
         drawer = nil
         drawerHost.isHidden = true
+        makeRoom()
         light.configuration?.baseForegroundColor = .words
         pairs.configuration?.baseForegroundColor = .words
     }
@@ -143,6 +160,7 @@ final class ControlsView: UIView {
             drawer = d
             d == .light ? fillLight() : fillPairs()
             drawerHost.isHidden = false
+            makeRoom()
             (d == .light ? pairs : light).configuration?.baseForegroundColor = .quiet
         }
         UIView.animate(springDuration: 0.3, bounce: 0) { self.superview?.layoutIfNeeded() }
@@ -151,9 +169,9 @@ final class ControlsView: UIView {
 
     private func fill(_ rows: [UIView]) {
         for v in drawerHost.arrangedSubviews { v.removeFromSuperview() }
-        drawerHost.spacing = 14
+        drawerHost.spacing = isLow ? 8 : 14
         drawerHost.isLayoutMarginsRelativeArrangement = true
-        drawerHost.directionalLayoutMargins = .init(top: 10, leading: 0, bottom: 10, trailing: 0)
+        drawerHost.directionalLayoutMargins = .init(top: isLow ? 0 : 10, leading: 0, bottom: isLow ? 4 : 10, trailing: 0)
         for r in rows { drawerHost.addArrangedSubview(r) }
     }
 
@@ -192,7 +210,8 @@ final class ControlsView: UIView {
         shade.value = Float(p.shade)
         shade.accessibilityLabel = "さらに暗く"
         shade.addAction(UIAction { a in p.shade = Double((a.sender as! UISlider).value) }, for: .valueChanged)
-        fill([row("紙", paper), row("暗く", shade)])
+        let rows = [row("紙", paper), row("暗く", shade)]
+        fill(isLow ? [beside(rows)] : rows)
     }
 
     private func fillPairs() {
@@ -202,9 +221,16 @@ final class ControlsView: UIView {
             self?.onPairing?()
             self?.fillPairs()
         }
-        var rows: [UIView] = [mode]
+        let trims = UISwitch()
+        trims.isOn = p.trims
+        trims.onTintColor = UIColor(white: 1, alpha: 0.35)
+        trims.accessibilityLabel = "余白を詰める"
+        trims.addAction(UIAction { a in p.trims = (a.sender as! UISwitch).isOn }, for: .valueChanged)
+        let r = row("余白を詰める", trims)
+        r.distribution = isLow ? .fill : .equalSpacing
+        var rows: [UIView] = [isLow ? beside([mode, r]) : mode]
         if session.paired, !session.leaf.isEnd, !session.current.isGuess {
-            rows.append(PairPicker(session))
+            rows.append(PairPicker(session, height: isLow ? 84 : 104))
             if session.hasCorrections {
                 var c = UIButton.Configuration.plain()
                 c.attributedTitle = AttributedString("この巻の直しをすべて取り消す", attributes: AttributeContainer([.font: UIFont.text(.footnote)]))
@@ -212,15 +238,16 @@ final class ControlsView: UIView {
                 rows.append(UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.session.clearCorrections() }))
             }
         }
-        let trims = UISwitch()
-        trims.isOn = p.trims
-        trims.onTintColor = UIColor(white: 1, alpha: 0.35)
-        trims.accessibilityLabel = "余白を詰める"
-        trims.addAction(UIAction { a in p.trims = (a.sender as! UISwitch).isOn }, for: .valueChanged)
-        let r = row("余白を詰める", trims)
-        r.distribution = .equalSpacing
-        rows.append(r)
+        if !isLow { rows.append(r) }
         fill(rows)
+    }
+
+    private func beside(_ views: [UIView]) -> UIStackView {
+        let s = UIStackView(arrangedSubviews: views)
+        s.spacing = 24
+        s.alignment = .center
+        s.distribution = .fillProportionally
+        return s
     }
 }
 
@@ -228,7 +255,7 @@ final class ControlsView: UIView {
 /// is right.
 @MainActor
 final class PairPicker: UIStackView {
-    init(_ session: ReadingSession) {
+    init(_ session: ReadingSession, height: CGFloat) {
         super.init(frame: .zero)
         axis = .horizontal
         spacing = 14
@@ -239,7 +266,7 @@ final class PairPicker: UIStackView {
             v.addAction(UIAction { _ in if face != now { session.correct(face) } }, for: .touchUpInside)
             addArrangedSubview(v)
         }
-        heightAnchor.constraint(equalToConstant: 104).isActive = true
+        heightAnchor.constraint(equalToConstant: height).isActive = true
     }
 
     required init(coder: NSCoder) { fatalError() }

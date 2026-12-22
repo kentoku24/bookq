@@ -256,6 +256,8 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
 
     private final class PageCell: UICollectionViewCell {
         private let image = UIView()
+        /// Around the page being read, clear of the paper.
+        private let frame_ = UIView()
         private let number = UILabel(.figures(.caption2), .quiet)
         private let mark = UIImageView(image: UIImage(systemName: "bookmark.fill"))
         private var aspect: CGFloat = 0.7
@@ -269,7 +271,9 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
             number.maximumContentSizeCategory = .extraExtraLarge
             mark.tintColor = .words
             mark.contentMode = .scaleAspectFit
-            for v in [image, number, mark] { contentView.addSubview(v) }
+            frame_.layer.borderWidth = 2
+            frame_.layer.borderColor = UIColor.words.cgColor
+            for v in [frame_, image, number, mark] { contentView.addSubview(v) }
             isAccessibilityElement = true
         }
 
@@ -280,8 +284,7 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
             self.aspect = aspect
             picture = nil
             image.backgroundColor = tone.paper
-            image.layer.borderWidth = here ? 3 : 0
-            image.layer.borderColor = UIColor.words.cgColor
+            frame_.isHidden = !here
             number.text = "\(page + 1)"
             number.textColor = here ? .words : .quiet
             mark.isHidden = !marked
@@ -295,7 +298,8 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
             let area = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height - 24)
             let w = min(area.width, area.height * aspect), h = w / aspect
             image.frame = CGRect(x: (area.width - w) / 2, y: area.height - h, width: w, height: h).integral
-            number.frame = CGRect(x: 0, y: area.height + 3, width: bounds.width, height: 18)
+            frame_.frame = image.frame.insetBy(dx: -4, dy: -4)
+            number.frame = CGRect(x: 0, y: area.height + 4, width: bounds.width, height: 18)
             mark.frame = CGRect(x: image.frame.minX, y: area.height + 4, width: 14, height: 15)
         }
     }

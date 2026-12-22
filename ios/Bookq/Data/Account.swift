@@ -45,6 +45,7 @@ final class Account {
             Task { @MainActor in self?.network(online, expensive, constrained) }
         }
         monitor.start(queue: .main)
+        library.onReturn = { [weak self] in self?.sync.comeForward() }
         keepOnDevice()
     }
 
@@ -84,6 +85,7 @@ final class Account {
         keeping?.cancel()
         monitor.cancel()
         sync.close()
+        library.close()
         originals.close()
         client.cancelAll()
     }

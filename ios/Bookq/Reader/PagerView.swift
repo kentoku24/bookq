@@ -14,7 +14,8 @@ protocol PagerDelegate: AnyObject {
     func pagerZoomed(_ zoom: CGFloat)
 }
 
-/// The strip of leaves, right to left.
+/// The strip of leaves, right to left, seen through a window just as wide as
+/// the leaf being read.
 ///
 /// Where the strip is going (`target`) changes the moment a finger lifts, so
 /// no tap is ever lost or waits for an animation. What is seen catches up:
@@ -22,16 +23,21 @@ protocol PagerDelegate: AnyObject {
 /// under way. Springs are linear, so their sum moves exactly like one spring
 /// chasing the target — and it runs in the render server, where a busy app
 /// cannot make it stutter.
+///
+/// The window is what lets pages lie a hairline apart and still not show
+/// beside each other at rest: around the leaf it is dark, always, and a new
+/// page comes in at the edge of the old one. It widens and narrows with the
+/// same springs.
 @MainActor
 final class PagerView: UIView, UIGestureRecognizerDelegate {
-    enum Style: String { case strip, tight, sheet }
-
     weak var delegate: PagerDelegate?
     let session: ReadingSession
     private let pictures: Pictures
     private let previews: Previews
-    private let style: Style
 
+    /// Its coordinates start in the middle, so that its width can change
+    /// without moving what is in it.
+    private let window_ = UIView()
     private let strip = UIView()
     private var slots: [Int: FaceView] = [:]
     private var leaves: [Int: Leaf] = [:]
@@ -41,6 +47,7 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     private var spare: [FaceView] = []
     private var inFlight = 0
     private var flight = 0
+    private var shownSize = CGSize.zero
 
     var tone: Tone { didSet { if tone != oldValue { refreshPictures(animated: true) } } }
     var zoom: CGFloat = 1
@@ -51,19 +58,23 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     private var pull = Pull.none
     private var grabbed: CGFloat = 0
 
-    private static let response = 0.32
-    private static let omega = 2 * Double.pi / response
+    /// Seconds one turn takes, near enough.
+    private static let omega = 28.0
+    /// Less than a pixel is left to go by then.
+    private static let flightTime = 10.5 / omega
 
     init(session: ReadingSession, pictures: Pictures, previews: Previews, tone: Tone) {
         self.session = session
         self.pictures = pictures
         self.previews = previews
         self.tone = tone
-        style = UserDefaults.standard.string(forKey: "turnStyle").flatMap(Style.init) ?? .strip
         super.init(frame: .zero)
         backgroundColor = .ink
         clipsToBounds = true
-        addSubview(strip)
+        window_.clipsToBounds = true
+        addSubview(window_)
+        strip.layer.anchorPoint = .zero
+        window_.addSubview(strip)
         taps.handler = { [weak self] p in self?.tapped(p) }
         taps.began = { [weak self] in self?.delegate?.pagerDidTouch() }
         taps.delegate = self
@@ -101,10 +112,15 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.size != strip.bounds.size, bounds.width > 0 else { return }
-        strip.bounds.size = bounds.size
-        strip.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        guard bounds.size != shownSize, bounds.width > 0 else { return }
+        shownSize = bounds.size
         reset()
+    }
+
+    /// The dark around a page belongs to it: two fingers there enlarge it.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isUserInteractionEnabled, !isHidden, bounds.contains(point) else { return nil }
+        return current?.scroll ?? self
     }
 
     // MARK: Slots
@@ -162,14 +178,11 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         if spare.count < 4 { spare.append(v) }
     }
 
+    /// From the middle of one leaf to the middle of the next: a hairline
+    /// between them.
     private func pitch(_ a: FaceView, _ b: FaceView) -> CGFloat {
-        let w = bounds.width, px = 1 / max(traitCollection.displayScale, 1)
-        switch style {
-        // As close as it gets while neither shows beside the other at rest.
-        case .strip: return ((w + max(a.shownWidth, b.shownWidth)) / 2).rounded(.up) + px
-        case .tight: return ((a.shownWidth + b.shownWidth) / 2 / px).rounded(.up) * px + px
-        case .sheet: return w
-        }
+        let px = 1 / max(traitCollection.displayScale, 1)
+        return ((a.shownWidth + b.shownWidth) / 2 / px).rounded(.up) * px + px
     }
 
     /// Have the leaves around the target ready, and put each beside the last.
@@ -177,14 +190,15 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         for n in [target, target + 1, target - 1, target + 2] where slots[n] == nil {
             guard let l = leaf(n) else { continue }
             let v = spare.popLast() ?? FaceView(frame: bounds)
-            v.frame.size = bounds.size
+            v.bounds = bounds
             v.scroll.frame = v.bounds
-            v.alpha = 1
-            v.layer.zPosition = CGFloat(n)
-            v.backgroundColor = style == .sheet ? .ink : .clear
             v.show(l, session, zoom: zoom, fromEnd: n < target)
             v.onZoom = { [weak self, weak v] z in if let v { self?.zoomed(v, z) } }
-            v.onPinch = { [weak self] in self?.delegate?.pagerDidTouch() }
+            v.onWidth = { [weak self, weak v] in if let self, v === current, !isMoving { windowWidth = v!.shownWidth } }
+            v.onPinch = { [weak self] in
+                self?.taps.forget()
+                self?.delegate?.pagerDidTouch()
+            }
             slots[n] = v
             strip.addSubview(v)
         }
@@ -199,28 +213,41 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
             guard let a = slots[n], let b = slots[n + 1], let from = x[n + 1] else { break }
             x[n] = from + pitch(a, b)
         }
-        for (n, v) in slots { v.center = CGPoint(x: bounds.midX + slotX(n), y: bounds.midY) }
+        for (n, v) in slots {
+            v.center = CGPoint(x: x[n] ?? 0, y: bounds.midY)
+            // While it grows under two fingers it covers its neighbours.
+            v.layer.zPosition = n == target ? 1 : 0
+        }
     }
 
-    private func slotX(_ n: Int, at p: Double? = nil) -> CGFloat {
-        guard style == .sheet else { return x[n] ?? 0 }
-        let d = Double(n) - (p ?? Double(target))
-        return d > 0 ? -bounds.width * min(1, d) : bounds.width * 0.22 * min(1, -d)
-    }
+    /// Where the strip rests: the target in the middle.
+    private var home: CGFloat { -(x[target] ?? 0) }
 
-    /// Model position: the target in the middle.
-    private var home: CGFloat { bounds.midX - (style == .sheet ? 0 : x[target] ?? 0) }
     private var stripX: CGFloat {
         get { strip.layer.position.x }
-        set { strip.layer.position.x = newValue }
+        set { still { strip.layer.position.x = newValue } }
+    }
+
+    private var windowWidth: CGFloat {
+        get { window_.bounds.width }
+        set {
+            still {
+                window_.center = CGPoint(x: bounds.midX, y: bounds.midY)
+                window_.bounds = CGRect(x: -newValue / 2, y: 0, width: newValue, height: bounds.height)
+            }
+        }
+    }
+
+    private func still(_ change: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        change()
+        CATransaction.commit()
     }
 
     private func place() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
         stripX = home
-        if style == .tight { for (n, v) in slots { v.alpha = n == target ? 1 : 0 } }
-        CATransaction.commit()
+        windowWidth = current?.shownWidth ?? bounds.width
     }
 
     /// Slots no longer near what is or will be on screen.
@@ -228,10 +255,11 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         for (n, v) in slots where n < target - 1 || n > target + 2 {
             recycle(v)
             slots[n] = nil
-            x[n] = nil
         }
         for n in leaves.keys where n < target - 2 || n > target + 4 { leaves[n] = nil }
-        for n in x.keys where slots[n] == nil { x[n] = nil }
+        // Keep the numbers small; the strip would otherwise walk off forever.
+        let shift = x[target] ?? 0
+        x = x.filter { slots[$0.key] != nil }.mapValues { $0 - shift }
     }
 
     // MARK: Turning
@@ -242,34 +270,15 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         turn(forward)
     }
 
-    private func turn(_ forward: Bool, from released: (x: CGFloat, velocity: CGFloat)? = nil) {
-        let step = forward ? 1 : -1
-        guard let next = leaf(target + step) else {
-            if let released { fly(from: released.x, velocity: released.velocity) } else { nudge(forward) }
+    private func turn(_ forward: Bool, velocity: CGFloat = 0) {
+        guard let next = leaf(target + (forward ? 1 : -1)) else {
+            if pull == .across { fly(velocity) } else { nudge(forward) }
             delegate?.pagerHitEnd(forward: forward)
             return
         }
         PerfMonitor.shared?.turnBegan()
-        let before = home
-        target += step
         session.turned(to: next, forward: forward)
-        fill()
-        if style == .tight { for (n, v) in slots where abs(n - target) <= 1 { v.alpha = 1 } }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        stripX = home
-        CATransaction.commit()
-        if let released {
-            fly(from: released.x, velocity: released.velocity)
-        } else if style == .sheet {
-            for (n, v) in slots {
-                let d = slotX(n, at: Double(target - step)) - slotX(n)
-                if d != 0 { spring(v.layer, from: d, velocity: 0) }
-            }
-        } else {
-            spring(strip.layer, from: before - home, velocity: 0)
-        }
-        refreshPictures(animated: false)
+        move(forward, velocity)
         delegate?.pagerTurned(to: next, forward: forward)
         if let v = current { PerfMonitor.shared?.turning(to: v) }
     }
@@ -277,56 +286,47 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     /// Show the turn that was made on the other screen.
     func follow(forward: Bool) {
         guard bounds.width > 0 else { return }
-        let before = home
+        if leaf(target + (forward ? 1 : -1)) != session.leaf { return reset() }
+        move(forward, 0)
+    }
+
+    private func move(_ forward: Bool, _ velocity: CGFloat) {
         target += forward ? 1 : -1
-        if leaves[target] != session.leaf { return reset() }
         fill()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        stripX = home
-        CATransaction.commit()
-        spring(strip.layer, from: before - home, velocity: 0)
+        fly(velocity)
         refreshPictures(animated: false)
     }
 
-    /// Add one spring that starts `from` points off and ends at rest.
-    private func spring(_ layer: CALayer, from: CGFloat, velocity: CGFloat) {
-        let a = CASpringAnimation(keyPath: "position.x")
+    /// Set out for the target from wherever the strip is.
+    private func fly(_ velocity: CGFloat) {
+        let from = stripX, width = windowWidth
+        place()
+        spring(strip.layer, "position.x", from - home, velocity)
+        let wider = width - windowWidth
+        if abs(wider) > 0.1 {
+            spring(window_.layer, "bounds.size.width", wider)
+            spring(window_.layer, "bounds.origin.x", -wider / 2)
+        }
+    }
+
+    /// Add one spring that starts `off` points away and ends at rest.
+    private func spring(_ layer: CALayer, _ key: String, _ off: CGFloat, _ velocity: CGFloat = 0) {
+        let a = CASpringAnimation(keyPath: key)
         a.isAdditive = true
         a.mass = 1
         a.stiffness = Self.omega * Self.omega
         a.damping = 2 * Self.omega
-        a.fromValue = from
+        a.fromValue = off
         a.toValue = 0
         // Core Animation counts velocity in units of the distance to go. More
         // than this would swing past the page.
-        if from != 0 { a.initialVelocity = min(max(-velocity / from, 0), Self.omega) }
-        a.duration = Self.reduceMotion ? 0.001 : 0.62
+        if off != 0 { a.initialVelocity = min(max(-Double(velocity / off), 0), Self.omega) }
+        a.duration = UIAccessibility.isReduceMotionEnabled ? 0.001 : Self.flightTime
         a.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
         inFlight += 1
         let id = flight
         a.delegate = AnimationEnd { [weak self] in self?.landed(id) }
         layer.add(a, forKey: nil)
-    }
-
-    private static var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
-
-    private func fly(from: CGFloat, velocity: CGFloat) {
-        if style == .sheet {
-            // `from` is the progress of the finger here.
-            for (n, v) in slots {
-                let d = slotX(n, at: Double(from)) - slotX(n)
-                if abs(d) > 0.1 { spring(v.layer, from: d, velocity: velocity) }
-            }
-            place()
-            fill()
-            return
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        stripX = home
-        CATransaction.commit()
-        spring(strip.layer, from: from - home, velocity: velocity)
     }
 
     /// There is nothing that way: say so with a small push.
@@ -353,11 +353,6 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
             regroup()
         }
         trim()
-        // Keep the numbers small; the strip would otherwise walk off forever.
-        let shift = x[target] ?? 0
-        if style != .sheet, abs(shift) > 20_000 {
-            for n in x.keys { x[n]! -= shift }
-        }
         // Neighbours wait at the end that is reached first.
         if zoom > 1 { for (n, v) in slots where n != target { v.setZoom(zoom, fromEnd: n < target) } }
         fill()
@@ -370,7 +365,7 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         flight += 1
         inFlight = 0
         strip.layer.removeAllAnimations()
-        for v in slots.values { v.layer.removeAllAnimations() }
+        window_.layer.removeAllAnimations()
     }
 
     // MARK: Pictures
@@ -426,10 +421,9 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         guard g === pan else { return true }
         guard current?.scroll.isZooming != true else { return false }
         let v = pan.velocity(in: self)
-        let across = abs(v.x) > abs(v.y)
         guard let c = current, c.isEnlarged else { return true }
         // Enlarged, a finger moves the page; at its edge it turns it.
-        return across && abs(v.x) > abs(v.y) * 1.4 && c.isAtEdge(movingRight: v.x > 0)
+        return abs(v.x) > abs(v.y) * 1.4 && c.isAtEdge(movingRight: v.x > 0)
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -440,8 +434,6 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         g === pan && other is UIPanGestureRecognizer && other.view is UIScrollView
     }
 
-    private var progress: CGFloat = 0
-
     @objc private func panned() {
         switch pan.state {
         case .began:
@@ -449,10 +441,8 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
             pull = abs(v.x) > abs(v.y) ? .across : .along
             if pull == .across {
                 // Take hold of the strip where it is.
-                let seen = (strip.layer.presentation() ?? strip.layer).position.x - strip.layer.position.x
-                grabbed = stripX + seen
+                grabbed = strip.layer.presentation()?.position.x ?? stripX
                 stopFlights()
-                if style == .tight { for s in slots.values { s.alpha = 1 } }
                 drag(0)
             }
             fallthrough
@@ -469,37 +459,38 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         delegate?.pagerPulled(pan.translation(in: self).y, pan.velocity(in: self).y, pan.state)
     }
 
+    /// The way to the leaf on that side; nil when there is none.
+    private func way(_ forward: Bool) -> CGFloat? {
+        let n = target + (forward ? 1 : -1)
+        guard slots[n] != nil, let a = x[target], let b = x[n] else { return nil }
+        return a - b
+    }
+
     private func drag(_ dx: CGFloat) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        if style == .sheet {
-            var p = dx / bounds.width
-            if (p > 0 && slots[target + 1] == nil) || (p < 0 && slots[target - 1] == nil) { p *= 0.25 }
-            progress = CGFloat(target) + min(max(p, -1), 1)
-            for (n, v) in slots { v.center.x = bounds.midX + slotX(n, at: Double(progress)) }
-            return
+        var off = grabbed + dx - home
+        if let way = way(off > 0) {
+            // One leaf at a time, however far the finger goes.
+            let most = max(abs(way), abs(grabbed - home))
+            off = min(max(off, -most), most)
+            let k = min(abs(off / way), 1)
+            let from = current?.shownWidth ?? 0, to = slots[target + (off > 0 ? 1 : -1)]?.shownWidth ?? from
+            windowWidth = from + (to - from) * k
+        } else {
+            // Nothing there: the strip gives a little and pulls back.
+            off *= 0.25
         }
-        var to = grabbed + dx
-        let off = to - home
-        // Nothing there: the strip gives a little and pulls back.
-        if (off > 0 && slots[target + 1] == nil) || (off < 0 && slots[target - 1] == nil) {
-            to = home + off * 0.25
-        }
-        stripX = to
+        stripX = home + off
     }
 
     private func release(_ velocity: CGFloat) {
-        let at = style == .sheet ? (progress - CGFloat(target)) * bounds.width : stripX - home
+        let off = stripX - home
         // Where the finger would have carried it.
-        let thrown = at + velocity * 0.12
-        let half = bounds.width * 0.3
-        let from = style == .sheet ? progress : stripX
-        if pan.state == .ended, abs(thrown) > half, (thrown > 0) == (at > 0) || abs(at) < 4 {
-            turn(thrown > 0, from: (from, velocity))
+        let thrown = off + velocity * 0.12
+        let far = abs(way(thrown > 0) ?? bounds.width) * 0.32
+        if pan.state == .ended, abs(thrown) > far, (thrown > 0) == (off > 0) || abs(off) < 4 {
+            turn(thrown > 0, velocity: velocity)
         } else {
-            fly(from: from, velocity: velocity)
-            if inFlight == 0 { settle() }
+            fly(velocity)
         }
     }
 }
@@ -522,10 +513,6 @@ final class TapStream: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         began?()
         for t in touches { down[t] = (t.location(in: view), t.timestamp) }
-        // Fingers that land together are a pinch about to start.
-        if down.count > 1 {
-            for (a, x) in down { for (b, y) in down where a !== b && abs(x.time - y.time) < 0.035 { down[a] = nil; down[b] = nil } }
-        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -548,6 +535,9 @@ final class TapStream: UIGestureRecognizer {
         for t in touches { down[t] = nil }
         if down.isEmpty { state = .failed }
     }
+
+    /// The fingers on the glass turned out to be doing something else.
+    func forget() { down = [:] }
 
     override func reset() { down = [:] }
 }
