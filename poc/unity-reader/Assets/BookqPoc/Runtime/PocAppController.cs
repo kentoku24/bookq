@@ -23,8 +23,27 @@ public sealed class PocAppController : MonoBehaviour {
     private bool bootMarked;
     private double engineReadyAt;
 
+    /// iOS local-network privacy blocks LAN unicast until the user grants the
+    /// one-time prompt, but direct unicast HTTP does not reliably *trigger*
+    /// that prompt — the app can end up blocked without ever asking. A throwaway
+    /// UDP broadcast datagram is a reliable trigger (system-level enforcement
+    /// treats multicast/broadcast as a local-network operation), so the user
+    /// gets the one prompt that unblocks everything. Best-effort only: every
+    /// failure mode here already surfaces through the tree fetch itself.
+    private static void TriggerLocalNetworkPrompt() {
+        try {
+            using var udp = new System.Net.Sockets.UdpClient();
+            udp.EnableBroadcast = true;
+            var bytes = System.Text.Encoding.UTF8.GetBytes("bookq-perf-lan-probe");
+            udp.Send(bytes, bytes.Length, new System.Net.IPEndPoint(System.Net.IPAddress.Parse("255.255.255.255"), 47809));
+        } catch (Exception e) {
+            Debug.LogWarning($"lan prompt trigger failed: {e.Message}");
+        }
+    }
+
     private async void Start() {
         config = PocConfig.FromCommandLine();
+        TriggerLocalNetworkPrompt();
         Application.targetFrameRate = config.targetFrameRate;
         QualitySettings.vSyncCount = 0;
         EnsureCamera();
@@ -55,6 +74,10 @@ public sealed class PocAppController : MonoBehaviour {
         } catch (Exception e) {
             Debug.LogError($"bookq poc boot failed: {e}");
             perf.Mark("boot-failed");
+            // Device-side observability: the artifact is the only reliable
+            // channel back from a physical device (no console access in the
+            // matrix), so the failure reason travels inside it.
+            perf.Mark("boot-error:" + PerfRecorder.SanitizeDiagnostic(e.GetType().Name + " " + e.Message));
         }
     }
 

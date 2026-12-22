@@ -224,6 +224,26 @@ public sealed class PerfRecorder {
         }
     }
 
+    /// Compact single-token-safe form for embedding diagnostics inside event
+    /// names: alphanumerics plus a few separators, everything else collapsed,
+    /// hard-truncated so the artifact stays schema-clean.
+    public static string SanitizeDiagnostic(string text) {
+        if (string.IsNullOrEmpty(text)) return "unknown";
+        var sb = new StringBuilder(text.Length);
+        var lastDash = false;
+        foreach (var ch in text) {
+            if (char.IsLetterOrDigit(ch) || ch == '.' || ch == '_' || ch == ':') {
+                sb.Append(ch);
+                lastDash = false;
+            } else if (!lastDash) {
+                sb.Append('-');
+                lastDash = true;
+            }
+        }
+        var outText = sb.ToString().Trim('-');
+        return outText.Length <= 96 ? outText : outText.Substring(0, 96);
+    }
+
     public async Task<string> FinishAndWriteAsync() {
         lock (gate) {
             if (finished) return null;
@@ -241,6 +261,7 @@ public sealed class PerfRecorder {
                 while (!op.isDone) await Task.Yield();
             } catch (Exception e) {
                 Debug.LogWarning($"perf upload failed: {e.Message}");
+                Mark("upload-error:" + SanitizeDiagnostic(e.GetType().Name + " " + e.Message));
             }
         }
         return path;

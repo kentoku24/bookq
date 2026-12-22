@@ -41,6 +41,16 @@ public static class PocBuild {
         PlayerSettings.productName = "Bookq Unity PoC";
         PlayerSettings.companyName = "bookq";
         PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.iOS, BundleId);
+        // The perf fixture is served over plaintext LAN http on physical
+        // devices. UnityWebRequest enforces a player-level cleartext block
+        // *before* NSURLSession/ATS is consulted, throwing
+        // "Insecure connection not allowed" at SendWebRequest time; the check
+        // is baked into the player from this setting — editing the exported
+        // plist afterwards does not lift it (verified on-device). Loopback is
+        // exempt, which is why the simulator measurement never hit it. This
+        // throwaway measurement binary never ships and carries only the
+        // fixture test token.
+        PlayerSettings.iOS.allowHTTPDownload = true;
         PlayerSettings.SetScriptingBackend(NamedBuildTarget.iOS, ScriptingImplementation.IL2CPP);
         PlayerSettings.iOS.appleDeveloperTeamID = "H3643W6HXA";
         PlayerSettings.colorSpace = ColorSpace.Linear;
@@ -126,6 +136,16 @@ public sealed class PocIosPostprocess : IPostprocessBuildWithReport {
             ? plist.root["NSAppTransportSecurity"].AsDict()
             : plist.root.CreateDict("NSAppTransportSecurity");
         ats.SetBoolean("NSAllowsLocalNetworking", true);
+        // UnityWebRequest enforces its own cleartext policy in the player
+        // *before* NSURLSession/ATS is even consulted, and that policy only
+        // exempts loopback — which is why the simulator measurement worked
+        // while the physical device failed fast with "Insecure connection not
+        // allowed" despite identical plist contents. The player-level policy
+        // is lifted only by NSAllowsArbitraryLoads. This is a throwaway
+        // measurement binary that never ships and whose only credential is
+        // the fixture test token, so the broad relaxation carries no
+        // production-security implication here.
+        ats.SetBoolean("NSAllowsArbitraryLoads", true);
         plist.root.SetString("NSLocalNetworkUsageDescription",
             "同じネットワーク上のbookqサーバーに接続するためにローカルネットワークを使用します。");
         plist.WriteToFile(plistPath);
