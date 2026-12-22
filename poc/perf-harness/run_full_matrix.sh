@@ -7,6 +7,12 @@
 # Usage:
 #   ./poc/perf-harness/run_full_matrix.sh <udid> [out-base]
 #
+# OPERATIONAL REQUIREMENT: set the device auto-lock to Never (Settings →
+# Display & Brightness → Auto-Lock) before starting. The in-app idle-timer
+# protection cannot cover no-foreground gaps (build phases, installs), and
+# while launches retry transient locks for a bounded window, every retry
+# is dead time the matrix cannot use.
+#
 # Required env:
 #   BOOKQ_DERIVED_DATA         derived-data dir for the SwiftUI perf build
 #   UNITY_XCODE_OUT            unity export destination root
