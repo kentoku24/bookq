@@ -1,0 +1,218 @@
+import BookqCore
+import Foundation
+
+/// One server, spoken to as one account.
+final class Client: Sendable {
+    enum Failure: Error {
+        /// Not signed in, or no longer.
+        case signedOut
+        case status(Int)
+        /// The server is still working on it.
+        case later(TimeInterval)
+        case garbled
+    }
+
+    let server: URL
+    private let bearer: Bearer
+    private let renew: @Sendable () async -> String?
+    private let session: URLSession
+    /// Page originals: many, large, and none of them kept in memory.
+    let files: URLSession
+
+    init(server: URL, bearer: Bearer, renew: @escaping @Sendable () async -> String?) {
+        self.server = server
+        self.bearer = bearer
+        self.renew = renew
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieStorage = nil
+        c.urlCache = nil
+        c.timeoutIntervalForRequest = 40
+        session = URLSession(configuration: c)
+        c.httpMaximumConnectionsPerHost = 6
+        c.timeoutIntervalForRequest = 60
+        files = URLSession(configuration: c)
+    }
+
+    func cancelAll() {
+        session.invalidateAndCancel()
+        files.invalidateAndCancel()
+    }
+
+    // MARK: Requests
+
+    /// `path` is already percent-encoded. Values keep only unreserved
+    /// characters: `URLQueryItem` leaves "+", which servers read as a space.
+    func request(_ path: String, _ query: [(String, String)] = [], method: String = "GET",
+                 body: Data? = nil, headers: [String: String] = [:]) -> URLRequest {
+        var c = URLComponents(url: server, resolvingAgainstBaseURL: false)!
+        let base = c.percentEncodedPath.hasSuffix("/") ? String(c.percentEncodedPath.dropLast()) : c.percentEncodedPath
+        c.percentEncodedPath = base + path
+        if !query.isEmpty {
+            let free = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+            c.percentEncodedQuery = query
+                .map { "\($0)=\($1.addingPercentEncoding(withAllowedCharacters: free) ?? "")" }
+                .joined(separator: "&")
+        }
+        var r = URLRequest(url: c.url!)
+        r.httpMethod = method
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        if let body {
+            r.httpBody = body
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
+        return r
+    }
+
+    private func signed(_ r: URLRequest, _ token: String?) -> URLRequest {
+        var r = r
+        if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        return r
+    }
+
+    /// Run `once` with the current token, and once more with a new one if the
+    /// server says that it has expired.
+    private func authorized<T>(_ r: URLRequest,
+                               _ once: (URLRequest) async throws -> (T, URLResponse)) async throws
+        -> (T, HTTPURLResponse) {
+        var (body, resp) = try await once(signed(r, bearer.token))
+        if (resp as? HTTPURLResponse)?.statusCode == 401 {
+            guard let fresh = await renew() else { throw Failure.signedOut }
+            (body, resp) = try await once(signed(r, fresh))
+        }
+        guard let http = resp as? HTTPURLResponse else { throw Failure.garbled }
+        Clock.observe(http)
+        switch http.statusCode {
+        case 200..<202, 203..<300, 304: return (body, http)
+        case 202: throw Failure.later(Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 2)
+        case 401: throw Failure.signedOut
+        default: throw Failure.status(http.statusCode)
+        }
+    }
+
+    func data(_ r: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await authorized(r) { try await session.data(for: $0) }
+    }
+
+    /// Download to a temporary file, reporting the task so that its priority
+    /// can be changed while it runs.
+    func download(_ r: URLRequest, started: @escaping @Sendable (URLSessionTask) -> Void) async throws -> URL {
+        let hook = TaskHook(started)
+        return try await authorized(r) { try await files.download(for: $0, delegate: hook) }.0
+    }
+
+    private func decoded<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
+        do { return try JSONDecoder().decode(type, from: data) } catch { throw Failure.garbled }
+    }
+
+    // MARK: Library
+
+    enum Answer<T> {
+        case same
+        case new(T, etag: String?)
+    }
+
+    private func tagged<T: Decodable>(_ type: T.Type, _ r: URLRequest) async throws -> Answer<T> {
+        let (d, h) = try await data(r)
+        if h.statusCode == 304 { return .same }
+        return .new(try decoded(type, d), etag: h.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private struct Works: Decodable { var works: [Work] }
+
+    func works(etag: String?) async throws -> Answer<[Work]> {
+        let r = request("/api/v1/works", headers: etag.map { ["If-None-Match": $0] } ?? [:])
+        switch try await tagged(Works.self, r) {
+        case .same: return .same
+        case .new(let w, let e): return .new(w.works, etag: e)
+        }
+    }
+
+    func hiddenWorks() async throws -> [Work] {
+        try decoded(Works.self, try await data(request("/api/v1/works", [("hidden", "only")])).0).works
+    }
+
+    func book(_ path: LibraryPath, etag: String?, wait: Int) async throws -> Answer<Book> {
+        try await tagged(Book.self, request("/api/v1/book", [("path", path.raw), ("wait", "\(wait)")],
+                                            headers: etag.map { ["If-None-Match": $0] } ?? [:]))
+    }
+
+    func previews(_ path: LibraryPath) async throws -> Data {
+        try await data(request("/api/v1/book-previews", [("path", path.raw), ("wait", "25000")])).0
+    }
+
+    func original(_ file: LibraryPath, version: String) -> URLRequest {
+        request("/image/\(file.urlPath)", version.isEmpty ? [] : [("v", version)])
+    }
+
+    func thumb(_ file: LibraryPath, width: Int, version: String) async throws -> Data {
+        try await data(request("/thumb/\(file.urlPath)", [("w", "\(width)"), ("v", version)])).0
+    }
+
+    // MARK: Reading
+
+    private struct Position: Codable {
+        var folder: String?
+        var page: Int
+        var total: Int
+        var ts: Int
+    }
+
+    func readings() async throws -> [Reading] {
+        struct All: Decodable { var positions: [Position] }
+        let (d, _) = try await data(request("/api/v1/reading-positions"))
+        return try decoded(All.self, d).positions.compactMap { p in
+            p.folder.map { Reading(part: LibraryPath($0), page: p.page, total: p.total, ts: p.ts) }
+        }
+    }
+
+    func put(_ r: Reading) async throws {
+        let body = try JSONEncoder().encode(Position(folder: nil, page: r.page, total: max(r.total, 1), ts: r.ts))
+        _ = try await data(request("/api/v1/reading-positions", [("folder", r.part.raw)], method: "PUT", body: body))
+    }
+
+    func notes(since rev: Int) async throws -> (rev: Int, notes: [Store.Note]) {
+        try Self.notes(try await data(request("/api/v1/reader-state", [("since", "\(rev)")])).0)
+    }
+
+    /// Returns what the server had newer.
+    func put(_ notes: [Store.Note]) async throws -> [Store.Note] {
+        let items: [[String: Any]] = notes.map { n in
+            let value = n.value.flatMap {
+                try? JSONSerialization.jsonObject(with: Data($0.utf8), options: .fragmentsAllowed)
+            }
+            return ["key": n.key, "value": value ?? NSNull(), "ts": n.ts]
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["items": items])
+        return try Self.notes(try await data(request("/api/v1/reader-state", method: "PUT", body: body)).0).notes
+    }
+
+    private static func notes(_ data: Data) throws -> (rev: Int, notes: [Store.Note]) {
+        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rev = o["rev"] as? Int, let items = o["items"] as? [[String: Any]] else { throw Failure.garbled }
+        return (rev, items.compactMap { i in
+            guard let key = i["key"] as? String, let ts = i["ts"] as? Int else { return nil }
+            let v = i["value"].flatMap { v in
+                v is NSNull ? nil : try? JSONSerialization.data(withJSONObject: v, options: .fragmentsAllowed)
+            }
+            return Store.Note(key: key, value: v.map { String(decoding: $0, as: UTF8.self) }, ts: ts)
+        })
+    }
+
+    func setHidden(_ roots: [LibraryPath], _ hidden: Bool) async throws {
+        struct Snapshot: Decodable { var owner: String }
+        struct Change: Encodable { var root: String; var hidden: Bool }
+        let owner = try decoded(Snapshot.self, try await data(request("/api/v1/folder-visibility")).0).owner
+        for root in roots {
+            let body = try JSONEncoder().encode(Change(root: root.raw, hidden: hidden))
+            _ = try await data(request("/api/v1/folder-visibility", method: "PUT", body: body,
+                                       headers: ["x-bookq-visibility-owner": owner]))
+        }
+    }
+}
+
+private final class TaskHook: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let started: @Sendable (URLSessionTask) -> Void
+    init(_ started: @escaping @Sendable (URLSessionTask) -> Void) { self.started = started }
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) { started(task) }
+}

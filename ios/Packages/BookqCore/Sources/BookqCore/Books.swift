@@ -1,0 +1,225 @@
+import Foundation
+
+// The library as the server resolves it: works, their volumes, and the pages
+// of one volume (`/api/v1/works`, `/api/v1/book`).
+
+/// One folder of a volume, usually a chapter. Reading positions are kept per
+/// part, so web and Android continue at the same page.
+public struct Part: Hashable, Sendable, Codable {
+    public var path: LibraryPath
+    public var title: String
+    public var pages: Int
+
+    public init(path: LibraryPath, title: String, pages: Int) {
+        self.path = path
+        self.title = title
+        self.pages = pages
+    }
+}
+
+/// A volume as the shelf knows it.
+public struct BookSummary: Hashable, Sendable, Codable {
+    public var path: LibraryPath
+    public var label: String
+    public var kind: String
+    public var pages: Int
+    public var cover: LibraryPath
+    public var v: String
+    /// When it arrived in the library, in seconds.
+    public var added: Int
+    private var partList: [Part]?
+
+    enum CodingKeys: String, CodingKey {
+        case path, label, kind, pages, cover, v, added
+        case partList = "parts"
+    }
+
+    public init(path: LibraryPath, label: String, kind: String = "volume", pages: Int,
+                cover: LibraryPath, v: String = "", added: Int = 0, parts: [Part]? = nil) {
+        self.path = path
+        self.label = label
+        self.kind = kind
+        self.pages = pages
+        self.cover = cover
+        self.v = v
+        self.added = added
+        partList = parts
+    }
+
+    public var parts: [Part] { partList ?? [Part(path: path, title: label, pages: pages)] }
+
+    /// The page of the volume that `index` of `part` is.
+    public func page(of part: LibraryPath, _ index: Int) -> Int? {
+        var start = 0
+        for p in parts {
+            if p.path == part { return start + min(max(index, 0), max(p.pages - 1, 0)) }
+            start += p.pages
+        }
+        return nil
+    }
+}
+
+public struct Work: Hashable, Sendable, Codable, Identifiable {
+    public var id: String
+    public var title: String
+    public var author: String?
+    /// Top-level folders to hide when the reader hides the work.
+    public var roots: [LibraryPath]
+    public var books: [BookSummary]
+
+    public init(id: String, title: String, author: String? = nil,
+                roots: [LibraryPath] = [], books: [BookSummary]) {
+        self.id = id
+        self.title = title
+        self.author = author
+        self.roots = roots
+        self.books = books
+    }
+
+    public func index(of book: LibraryPath) -> Int? {
+        books.firstIndex { $0.path == book }
+    }
+
+    public func book(after path: LibraryPath) -> BookSummary? {
+        index(of: path).flatMap { $0 + 1 < books.count ? books[$0 + 1] : nil }
+    }
+
+    public func book(before path: LibraryPath) -> BookSummary? {
+        index(of: path).flatMap { $0 > 0 ? books[$0 - 1] : nil }
+    }
+}
+
+/// One page and what it tells about itself. Sizes are 0 until the server has
+/// looked at the page.
+public struct Page: Hashable, Sendable, Codable {
+    public var name: String
+    public var version: String
+    public var width: Int
+    public var height: Int
+    /// Blank margin as a fraction of the page.
+    public var trim: Margins
+    /// Positive: looks like a right-hand page. Negative: a left-hand one.
+    public var lean: Double
+    /// How well the drawing runs on into the next page.
+    public var join: Double
+    /// Heights (fractions) of the gutters between tiers of panels.
+    public var cuts: [Double]
+
+    enum CodingKeys: String, CodingKey { case n, v, w, h, trim, lean, join, cuts }
+
+    public init(name: String, version: String = "", width: Int = 0, height: Int = 0,
+                trim: Margins = .none, lean: Double = 0, join: Double = 0, cuts: [Double] = []) {
+        self.name = name
+        self.version = version
+        self.width = width
+        self.height = height
+        self.trim = trim
+        self.lean = lean
+        self.join = join
+        self.cuts = cuts
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .n)
+        version = try c.decode(String.self, forKey: .v)
+        width = try c.decodeIfPresent(Int.self, forKey: .w) ?? 0
+        height = try c.decodeIfPresent(Int.self, forKey: .h) ?? 0
+        let t = try c.decodeIfPresent([Double].self, forKey: .trim) ?? []
+        trim = t.count == 4 ? Margins(left: t[0], top: t[1], right: t[2], bottom: t[3]) : .none
+        lean = try c.decodeIfPresent(Double.self, forKey: .lean) ?? 0
+        join = try c.decodeIfPresent(Double.self, forKey: .join) ?? 0
+        cuts = try c.decodeIfPresent([Double].self, forKey: .cuts) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .n)
+        try c.encode(version, forKey: .v)
+        try c.encode(width, forKey: .w)
+        try c.encode(height, forKey: .h)
+        try c.encode([trim.left, trim.top, trim.right, trim.bottom], forKey: .trim)
+        try c.encode(lean, forKey: .lean)
+        try c.encode(join, forKey: .join)
+        try c.encode(cuts, forKey: .cuts)
+    }
+
+    /// A scan of a whole double page.
+    public var isWide: Bool { Double(width) > Double(height) * 1.05 }
+
+    /// Width over height; the common tankōbon scan until the size is known.
+    public var aspect: Double {
+        width > 0 && height > 0 ? Double(width) / Double(height) : 0.703
+    }
+}
+
+public struct Margins: Hashable, Sendable {
+    public var left, top, right, bottom: Double
+
+    public init(left: Double, top: Double, right: Double, bottom: Double) {
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+    }
+
+    public static let none = Margins(left: 0, top: 0, right: 0, bottom: 0)
+}
+
+/// A volume with its pages.
+public struct Book: Hashable, Sendable, Codable {
+    public var path: LibraryPath
+    public var work: String
+    public var label: String
+    /// Every page has been looked at.
+    public var complete: Bool
+    public var parts: [Part]
+    public var pages: [Page]
+
+    public init(path: LibraryPath, work: String, label: String, complete: Bool = true,
+                parts: [Part], pages: [Page]) {
+        self.path = path
+        self.work = work
+        self.label = label
+        self.complete = complete
+        self.parts = parts
+        self.pages = pages
+    }
+
+    /// The part `page` lies in and its index there.
+    public func locate(_ page: Int) -> (part: Part, index: Int)? {
+        guard page >= 0 else { return nil }
+        var start = 0
+        for p in parts {
+            if page < start + p.pages { return (p, page - start) }
+            start += p.pages
+        }
+        return nil
+    }
+
+    public func page(of part: LibraryPath, _ index: Int) -> Int? {
+        var start = 0
+        for p in parts {
+            if p.path == part {
+                return p.pages == 0 ? nil : start + min(max(index, 0), p.pages - 1)
+            }
+            start += p.pages
+        }
+        return nil
+    }
+
+    /// Where `page` lives on the server.
+    public func file(_ page: Int) -> LibraryPath? {
+        guard pages.indices.contains(page), let at = locate(page) else { return nil }
+        return at.part.path.child(pages[page].name)
+    }
+
+    /// First page of each part, with its title.
+    public var chapters: [(page: Int, title: String)] {
+        var start = 0
+        return parts.map { p in
+            defer { start += p.pages }
+            return (start, p.title)
+        }
+    }
+}

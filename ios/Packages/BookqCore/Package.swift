@@ -1,12 +1,12 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
 import PackageDescription
 
-// Pure domain rules shared with the web client and the server (#282):
-// browse lookup, reader chapters/spreads, pair wire model, canonical
-// JSON, path encoding. No UI, no simulator — `swift test` runs on
-// macOS and Linux.
+// What the reader app decides, free of UI and I/O: how a volume is laid out
+// into faces, what a zoomed reader sees next, where the reader is, and what
+// belongs on the shelf. `swift test` runs it on the Mac without a simulator.
 let package = Package(
     name: "BookqCore",
+    platforms: [.iOS(.v18), .macOS(.v14)],
     products: [
         .library(name: "BookqCore", targets: ["BookqCore"]),
     ],
@@ -20,6 +20,10 @@ let package = Package(
                 .unsafeFlags(["-Xfrontend", "-enable-library-evolution"]),
             ]
         ),
-        .testTarget(name: "BookqCoreTests", dependencies: ["BookqCore"]),
+        .testTarget(
+            name: "BookqCoreTests",
+            dependencies: ["BookqCore"],
+            resources: [.copy("Fixtures")]
+        ),
     ]
 )

@@ -1,0 +1,314 @@
+import BookqCore
+import UIKit
+
+/// Every page of a volume, small, right to left. For finding a scene again.
+@MainActor
+final class OverviewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    /// nil: changed their mind.
+    var onPick: ((Spot?) -> Void)?
+
+    private let session: ReadingSession
+    private let account: Account
+    private let tone: Tone
+    private var volume: LibraryPath
+    private var onlyMarks = false
+    private var sections: [(title: String?, pages: [Int])] = []
+    private lazy var grid = UICollectionView(frame: .zero, collectionViewLayout: RightToLeftLayout())
+    private lazy var marksButton = UIButton.named("しおりだけ", "bookmark") { [weak self] in self?.toggleMarks() }
+    private let volumes = UIButton(configuration: .plain())
+    private let empty = UILabel(.text(.subheadline), .quiet, lines: 0)
+    private let small = NSCache<NSNumber, Picture>()
+    private var book: LoadedBook { session[volume] ?? session.current }
+    private var marks: Set<Int> = []
+
+    init(session: ReadingSession, tone: Tone) {
+        self.session = session
+        self.tone = tone
+        account = session.account
+        volume = session.leaf.book
+        super.init(nibName: nil, bundle: nil)
+        account.previews.changed.listen(self) { [weak self] in self?.grid.reloadData() }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .ink
+        view.accessibilityIdentifier = "overview"
+        view.accessibilityViewIsModal = true
+        grid.backgroundColor = .clear
+        grid.semanticContentAttribute = .forceRightToLeft
+        grid.dataSource = self
+        grid.delegate = self
+        grid.register(PageCell.self, forCellWithReuseIdentifier: "page")
+        grid.register(HeaderCell.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
+                      withReuseIdentifier: "head")
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(grid)
+
+        let bar = UIView()
+        bar.backgroundColor = .panel
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bar)
+        volumes.showsMenuAsPrimaryAction = true
+        let row = UIStackView(arrangedSubviews: [
+            .named("戻る", "chevron.down") { [weak self] in self?.onPick?(nil) }, volumes, marksButton,
+        ])
+        row.distribution = .fillEqually
+        row.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(row)
+        empty.textAlignment = .center
+        empty.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(empty)
+        let wide = row.widthAnchor.constraint(equalToConstant: 520)
+        wide.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: view.topAnchor),
+            grid.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            grid.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            grid.bottomAnchor.constraint(equalTo: bar.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            row.topAnchor.constraint(equalTo: bar.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            row.centerXAnchor.constraint(equalTo: bar.centerXAnchor),
+            row.leadingAnchor.constraint(greaterThanOrEqualTo: bar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            wide,
+            empty.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            empty.centerYAnchor.constraint(equalTo: grid.centerYAnchor),
+            empty.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -64),
+        ])
+        let pull = UIPanGestureRecognizer(target: self, action: #selector(pulled))
+        pull.delegate = self
+        view.addGestureRecognizer(pull)
+        reload()
+    }
+
+    private var placed = false
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard !placed, grid.bounds.width > 0 else { return }
+        placed = true
+        scrollToHere()
+    }
+
+    func refresh() {
+        if session[volume] != nil { reload() }
+    }
+
+    private func reload() {
+        let b = book
+        marks = b.isGuess ? [] : account.library.marks(in: b.book)
+        small.removeAllObjects()
+        account.previews.load(b)
+        let chapters = b.book.chapters
+        sections = []
+        for (i, c) in chapters.enumerated() {
+            let end = i + 1 < chapters.count ? chapters[i + 1].page : b.count
+            let pages = (c.page..<max(c.page, end)).filter { !onlyMarks || marks.contains($0) }
+            if !pages.isEmpty { sections.append((chapters.count > 1 ? c.title : nil, pages)) }
+        }
+        empty.text = sections.isEmpty ? "この巻にはまだしおりがありません" : nil
+        let name = session.label(volume)
+        var c = UIButton.Configuration.plain()
+        c.attributedTitle = AttributedString(name.isEmpty ? session.work.title : name,
+                                             attributes: AttributeContainer([.font: UIFont.text(.subheadline, .semibold)]))
+        c.baseForegroundColor = .words
+        c.titleLineBreakMode = .byTruncatingMiddle
+        if session.work.books.count > 1 {
+            c.image = UIImage(systemName: "chevron.up.chevron.down")
+            c.preferredSymbolConfigurationForImage = .init(textStyle: .caption2)
+            c.imagePlacement = .trailing
+            c.imagePadding = 6
+        }
+        volumes.configuration = c
+        volumes.isEnabled = session.work.books.count > 1
+        volumes.maximumContentSizeCategory = .extraExtraLarge
+        volumes.accessibilityIdentifier = "overviewVolume"
+        volumes.menu = UIMenu(children: session.work.books.map { b in
+            UIAction(title: b.label, state: b.path == volume ? .on : .off) { [weak self] _ in self?.open(b.path) }
+        })
+        marksButton.rename(onlyMarks ? "すべて" : "しおりだけ", onlyMarks ? "bookmark.fill" : "bookmark")
+        grid.reloadData()
+    }
+
+    private func open(_ path: LibraryPath) {
+        volume = path
+        session.prepare(path)
+        reload()
+        grid.layoutIfNeeded()
+        scrollToHere()
+    }
+
+    private func toggleMarks() {
+        onlyMarks.toggle()
+        reload()
+        grid.layoutIfNeeded()
+        if !onlyMarks { scrollToHere() } else { grid.contentOffset.y = -grid.adjustedContentInset.top }
+    }
+
+    private func scrollToHere() {
+        grid.layoutIfNeeded()
+        guard volume == session.leaf.book else {
+            grid.contentOffset.y = -grid.adjustedContentInset.top
+            return
+        }
+        let here = session.leaf.face.first
+        for (s, section) in sections.enumerated() {
+            if let i = section.pages.firstIndex(of: here) {
+                grid.scrollToItem(at: IndexPath(item: i, section: s), at: .centeredVertically, animated: false)
+            }
+        }
+    }
+
+    // MARK: Pull down to go back
+
+    @objc private func pulled(_ g: UIPanGestureRecognizer) {
+        let y = max(0, g.translation(in: view).y)
+        switch g.state {
+        case .changed: view.transform = CGAffineTransform(translationX: 0, y: y)
+        case .ended where y > 110 || (y > 20 && g.velocity(in: view).y > 700): onPick?(nil)
+        case .ended, .cancelled, .failed:
+            UIView.animate(springDuration: 0.25, bounce: 0) { self.view.transform = .identity }
+        default: break
+        }
+    }
+
+    // MARK: Grid
+
+    private var columns: CGFloat {
+        let w = grid.bounds.width - grid.safeAreaInsets.left - grid.safeAreaInsets.right
+        return max(3, (w / 132).rounded(.down))
+    }
+
+    private var cellSize: CGSize {
+        let w = grid.bounds.width - grid.safeAreaInsets.left - grid.safeAreaInsets.right - 32
+        let c = ((w - (columns - 1) * 8) / columns).rounded(.down)
+        let widest = book.book.pages.lazy.filter { !$0.isWide }.map(\.aspect).first ?? 0.703
+        return CGSize(width: c, height: (c / max(widest, 0.5)).rounded() + 24)
+    }
+
+    func numberOfSections(in collectionView: UICollectionView) -> Int { sections.count }
+    func collectionView(_ c: UICollectionView, numberOfItemsInSection s: Int) -> Int { sections[s].pages.count }
+
+    func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, sizeForItemAt i: IndexPath) -> CGSize { cellSize }
+    func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, minimumInteritemSpacingForSectionAt s: Int) -> CGFloat { 8 }
+    func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, minimumLineSpacingForSectionAt s: Int) -> CGFloat { 10 }
+    func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, insetForSectionAt s: Int) -> UIEdgeInsets {
+        UIEdgeInsets(top: 8, left: 16, bottom: 20, right: 16)
+    }
+    func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, referenceSizeForHeaderInSection s: Int) -> CGSize {
+        sections[s].title == nil ? .zero : CGSize(width: c.bounds.width, height: 40)
+    }
+
+    func collectionView(_ c: UICollectionView, viewForSupplementaryElementOfKind kind: String, at i: IndexPath) -> UICollectionReusableView {
+        let v = c.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: "head", for: i) as! HeaderCell
+        v.label.text = sections[i.section].title
+        return v
+    }
+
+    func collectionView(_ c: UICollectionView, cellForItemAt i: IndexPath) -> UICollectionViewCell {
+        let cell = c.dequeueReusableCell(withReuseIdentifier: "page", for: i) as! PageCell
+        let b = book, p = sections[i.section].pages[i.item]
+        cell.show(page: p, aspect: b.book.pages[p].aspect, here: volume == session.leaf.book && session.leaf.face.pages.contains(p),
+                  marked: marks.contains(p), tone: tone)
+        if let s = small.object(forKey: p as NSNumber) {
+            cell.picture = s
+        } else if let jpeg = account.previews.jpeg(b, p) {
+            let tone = tone, volume = volume
+            Task {
+                let s = await Task.detached(priority: .userInitiated) { Renderer.small(jpeg, tone: tone) }.value
+                guard let s, volume == self.volume else { return }
+                small.setObject(s, forKey: p as NSNumber)
+                if cell.page == p { cell.picture = s }
+            }
+        }
+        return cell
+    }
+
+    func collectionView(_ c: UICollectionView, didSelectItemAt i: IndexPath) {
+        onPick?(Spot(book: volume, page: sections[i.section].pages[i.item]))
+    }
+
+    private final class RightToLeftLayout: UICollectionViewFlowLayout {
+        override var flipsHorizontallyInOppositeLayoutDirection: Bool { true }
+        override var developmentLayoutDirection: UIUserInterfaceLayoutDirection { .leftToRight }
+    }
+
+    private final class HeaderCell: UICollectionReusableView {
+        let label = UILabel(.text(.subheadline, .semibold), .quiet)
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            label.textAlignment = .right
+            label.lineBreakMode = .byTruncatingMiddle
+            label.accessibilityTraits = .header
+            addSubview(label)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            label.frame = bounds.inset(by: UIEdgeInsets(top: 12, left: 16 + safeAreaInsets.left, bottom: 0, right: 16 + safeAreaInsets.right))
+        }
+    }
+
+    private final class PageCell: UICollectionViewCell {
+        private let image = UIView()
+        private let number = UILabel(.figures(.caption2), .quiet)
+        private let mark = UIImageView(image: UIImage(systemName: "bookmark.fill"))
+        private var aspect: CGFloat = 0.7
+        private(set) var page = 0
+        var picture: Picture? { didSet { image.layer.contents = picture?.surface } }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            image.layer.contentsGravity = .resize
+            number.textAlignment = .center
+            number.maximumContentSizeCategory = .extraExtraLarge
+            mark.tintColor = .words
+            mark.contentMode = .scaleAspectFit
+            for v in [image, number, mark] { contentView.addSubview(v) }
+            isAccessibilityElement = true
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func show(page: Int, aspect: CGFloat, here: Bool, marked: Bool, tone: Tone) {
+            self.page = page
+            self.aspect = aspect
+            picture = nil
+            image.backgroundColor = tone.paper
+            image.layer.borderWidth = here ? 3 : 0
+            image.layer.borderColor = UIColor.words.cgColor
+            number.text = "\(page + 1)"
+            number.textColor = here ? .words : .quiet
+            mark.isHidden = !marked
+            accessibilityLabel = "\(page + 1)ページ" + (here ? "、いま読んでいるページ" : "") + (marked ? "、しおり" : "")
+            accessibilityTraits = here ? [.button, .selected] : .button
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let area = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height - 24)
+            let w = min(area.width, area.height * aspect), h = w / aspect
+            image.frame = CGRect(x: (area.width - w) / 2, y: area.height - h, width: w, height: h).integral
+            number.frame = CGRect(x: 0, y: area.height + 3, width: bounds.width, height: 18)
+            mark.frame = CGRect(x: image.frame.minX, y: area.height + 4, width: 14, height: 15)
+        }
+    }
+}
+
+extension OverviewController: UIGestureRecognizerDelegate {
+    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard let g = g as? UIPanGestureRecognizer else { return true }
+        let v = g.velocity(in: view)
+        return v.y > abs(v.x) && grid.contentOffset.y <= -grid.adjustedContentInset.top + 1
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        other === grid.panGestureRecognizer
+    }
+}
