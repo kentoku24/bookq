@@ -664,6 +664,14 @@ PoC だけで全面移行を決めない。次を事前に固定する。
    画像 load ではなく入力処理の起動量子化（Unity Update境界 / SwiftUI Task優先度）を
    測るため、renderer performance gateの証拠として使えない。hit latency は report されるが
    gate には入らない。）
+(**pre-measurement errata 2026-12-22**: browse grid geometry の cross-arm 検証は
+   完全一致ではなく relative tolerance (1%) で行う。実機 rehearsal で両 renderer の
+   logical grid が構造的に同一 (3列・同 viewport) にもかかわらず cell width が
+   0.024pt (0.02%, sub-pixel の float rounding 差) 異なるだけで全 browse cell が
+   invalid になる偽陽性を確認した。rendition quantization step を遥かに下回る差であり
+   測定への影響はない。structural divergence (orientation/safe-area drift は 30%+ の差)
+   の検出能力は tolerance でも保持される。実装の正本は summarize.py
+   `validate_cross_artifact_consistency`。)
 3. **ablation sanity**: `unity-optimized` が `unity-parity` より改善しなければ、
    Unity 内で pipeline policy は効いていない。それでも `unity-optimized` が control を
    上回るなら、その差は pipeline policy ではなく renderer/runtime に起因すると解釈する。

@@ -869,15 +869,39 @@ def validate_cross_artifact_consistency(rows: list[dict[str, Any]]) -> None:
             row.setdefault("invalidReasons", []).append("viewport-geometry-mismatch-across-arms")
 
     browse = [r for r in measured if r.get("scenario") == "browse-scroll"]
-    browse_geometry = set()
+    # Columns are a structural integer property and must match exactly. Cell
+    # width/pitch are float layout outputs: the two renderers round sub-pixel
+    # insets differently (observed 0.024pt on-device — 0.02%, far below one
+    # physical pixel and far below the rendition-size quantization step), so
+    # exact equality false-rejects identical logical grids. The confound this
+    # check exists for is structural — orientation/safe-area drift diverges
+    # geometry by tens of percent — so a 1% relative tolerance preserves the
+    # guard while ignoring layout-engine float noise. Pre-measurement harness
+    # correction; no authoritative data existed when this was written.
+    browse_geometry_rows: list[tuple[dict[str, Any], float, float, float]] = []
     for row in browse:
         counters = row.get("counters") if isinstance(row.get("counters"), dict) else {}
         width = counters.get("browseCellWidthPoints")
         pitch = counters.get("browseRowPitchPoints")
         columns = counters.get("browseColumns")
         if all(isinstance(v, (int, float)) for v in (width, pitch, columns)):
-            browse_geometry.add((round(float(columns), 3), round(float(width), 2), round(float(pitch), 2)))
-    if len(browse_geometry) > 1:
+            browse_geometry_rows.append((row, float(columns), float(width), float(pitch)))
+
+    def browse_mismatch() -> bool:
+        if len(browse_geometry_rows) < 2:
+            return False
+        cols = {round(c, 3) for _, c, _, _ in browse_geometry_rows}
+        if len(cols) > 1:
+            return True
+        widths = [w for _, _, w, _ in browse_geometry_rows]
+        pitches =[p for _, _, _, p in browse_geometry_rows]
+        for vals in (widths, pitches):
+            base = min(vals)
+            if base > 0 and (max(vals) - base) / base > 0.01:
+                return True
+        return False
+
+    if browse_mismatch():
         for row in browse:
             row["valid"] = False
             row.setdefault("invalidReasons", []).append("browse-grid-geometry-mismatch-across-arms")

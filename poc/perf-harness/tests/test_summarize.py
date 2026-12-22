@@ -433,3 +433,48 @@ def test_attribution_gate_excludes_hot_latency(tmp_path):
     hot_cells = [c for c in gates["attributionGate"]["cells"] if c["cacheState"] == "hot"]
     assert hot_cells
     assert all(c["latencyMissImprovement"] is None for c in hot_cells)
+
+
+def _browse_row(arm: str, width: float, pitch: float, columns: float = 3.0) -> dict:
+    return {
+        "arm": arm,
+        "scenario": "browse-scroll",
+        "seed": False,
+        "valid": True,
+        "counters": {
+            "browseCellWidthPoints": width,
+            "browseRowPitchPoints": pitch,
+            "browseColumns": columns,
+        },
+    }
+
+
+def test_browse_geometry_float_noise_is_not_mismatch():
+    """Sub-pixel layout-engine rounding (observed 0.024pt on-device) must not
+    invalidate identical logical grids — that false-reject blocked every
+    browse cell in the first physical rehearsal."""
+    rows = [
+        _browse_row("swiftui-stock", 114.33333333333333, 179.5),
+        _browse_row("unity-parity", 114.309814453125, 179.4647216796875),
+    ]
+    summarize.validate_cross_artifact_consistency(rows)
+    assert all(r["valid"] for r in rows)
+
+
+def test_browse_geometry_structural_mismatch_still_invalid():
+    rows = [
+        _browse_row("swiftui-stock", 114.33, 179.5),
+        _browse_row("unity-parity", 160.0, 250.0),  # landscape-class divergence
+    ]
+    summarize.validate_cross_artifact_consistency(rows)
+    assert all(not r["valid"] for r in rows)
+    assert all("browse-grid-geometry-mismatch-across-arms" in r["invalidReasons"] for r in rows)
+
+
+def test_browse_geometry_column_count_mismatch_invalid():
+    rows = [
+        _browse_row("swiftui-stock", 114.33, 179.5, columns=3.0),
+        _browse_row("unity-parity", 114.33, 179.5, columns=4.0),
+    ]
+    summarize.validate_cross_artifact_consistency(rows)
+    assert all(not r["valid"] for r in rows)
