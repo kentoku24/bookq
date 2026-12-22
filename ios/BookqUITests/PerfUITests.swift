@@ -68,10 +68,24 @@ final class PerfUITests: XCTestCase {
             pager.swipeRight()
             pause(interval)
         }
-        // The HUD refreshes twice a second; let the last spans close.
-        pause(1.5)
-
-        let summary = (hud.value as? String) ?? ""
+        // Every input is either a sample or a counted drop; the 3-page
+        // fixture's end may swallow a forward input, so ask for one less.
+        let expected = turns + turns / 2 + swipes
+        func counted(_ summary: String) -> Int {
+            let groups = Self.parse(summary)
+            return (Int(groups["turn"]?["n"] ?? "") ?? 0) + (Int(groups["turn"]?["drop"] ?? "") ?? 0)
+        }
+        // The HUD refreshes twice a second and the last spans close on the
+        // app's main thread, which a loaded runner can hold up for many
+        // seconds: read until the summary has the open and every input (or
+        // 20 s pass). The read that ends the wait is the one asserted on.
+        var summary = ""
+        let deadline = Date().addingTimeInterval(20)
+        repeat {
+            pause(0.5)
+            summary = (hud.value as? String) ?? ""
+        } while (Self.parse(summary)["open"]?["n"] != "1" || counted(summary) < max(expected - 1, 1))
+            && Date() < deadline
         print("PERF_SUMMARY \(summary)")
         // Where the inputs left the reader (the centre tap shows the
         // chrome; it is not a turn).
@@ -87,11 +101,7 @@ final class PerfUITests: XCTestCase {
         let groups = Self.parse(summary)
         XCTAssertEqual(groups["open"]?["n"], "1", "the open was not measured: \(summary)")
         let measured = Int(groups["turn"]?["n"] ?? "") ?? 0
-        let dropped = Int(groups["turn"]?["drop"] ?? "") ?? 0
-        // Every input is either a sample or a counted drop; the 3-page
-        // fixture's end may swallow a forward input, so ask for one less.
-        let expected = turns + turns / 2 + swipes
-        XCTAssertGreaterThanOrEqual(measured + dropped, max(expected - 1, 1),
+        XCTAssertGreaterThanOrEqual(counted(summary), max(expected - 1, 1),
                                     "turns not measured: \(summary)")
         XCTAssertGreaterThan(measured, 0, "no turn completed: \(summary)")
     }
