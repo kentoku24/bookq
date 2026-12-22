@@ -189,7 +189,17 @@ def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None,
         result = subprocess.run(cmd, cwd=ROOT, env=env)
     if check and result.returncode != 0:
         detail = f" (see {log_file})" if log_file else ""
-        raise RuntimeError(f"command failed with exit {result.returncode}: {shlex.join(display_cmd)}{detail}")
+        # Failure classification must not require parsing a log file: the
+        # locked-device retry keying off this exception only works when the
+        # output tail travels inside it. Output here is already redacted in
+        # the secrets path; commands without redactions do not capture output
+        # at all, so nothing sensitive can leak through this tail.
+        output_tail = ""
+        if redactions and result.stdout:
+            tail = result.stdout.strip().replace("\n", " ")[-400:]
+            if tail:
+                output_tail = f" — output tail: {tail}"
+        raise RuntimeError(f"command failed with exit {result.returncode}: {shlex.join(display_cmd)}{detail}{output_tail}")
     return result
 
 
