@@ -764,6 +764,33 @@ hardware max** (60Hz では 33.3ms) の算出値に変更し、cell ごとに
 なお 13 mini は 60Hz 固定のため、ProMotion 端末での 120Hz 挙動は本 matrix では
 計測されない。結果の外挿にはその限界を明記する。
 
+## Pre-measurement errata 2026-12-22: in-app cache clearing / install-once
+
+設計の contingency (§セキュリティ: 「再installで permissionが消える端末挙動が
+確認された場合は cache-reset方式に修正する」) が実機で現実化した。uninstall は
+iOS Local Network 権限を container と共にリセットし (実機検証済み)、one-time
+prompt は matrix の数秒間の launch 内に人間が応答できないため、per-cell fresh
+install は無人運転不可能だった。以下の通り修正し、全て測定開始前の変更である:
+
+1. **cold-equivalence は in-app clearing に移行**: 両 client は warm measured run
+   (正の run index) 以外の起動時に自らの image disk cache を削除する。cold
+   measured / warm seed / hot は全て empty-cache start となり、設計の
+   `diskEntriesAtStart == 0` 不変条件はそのまま保持される。HTTP 層の混入は両
+   client が cache 非依存 (urlCache=nil、fixture は cache header なし) のため
+   存在しない。
+2. **install は over-the-top で matrix 開始時に1回だけ**: install-over-the-top は
+   権限を保持することを無操作で2回検証した。binary は matrix 中に不変であり、
+   per-cell install は container を何もリセットしない純粋な overhead (~30s/cell、
+   180 cell で matrix wall-clock の約半分) であり、さらに no-foreground gap と
+   して auto-lock 露出の主因だったため撤廃した。process state は terminate +
+   relaunch が cell ごとにリセットする。
+3. **auto-lock 対策の二重化**: 両 app は perf harness 動作中に idle timer を
+   無効化するが、no-foreground gap (install、cell 間) では効かない。launch は
+   devicectl の Locked rejection を検出すると bounded window で retry し、
+   運用前提として自動ロック「なし」を要求する。devicectl の biometric
+   simulate はこの端末では非対応であり、programmatic な unlock は不可能 —
+   初回の解除のみ人間の操作が必要である。
+
 ## 既知のリスク
 
 - Unity license activation は完了したが、physical iPhone への install/launch/計測は
