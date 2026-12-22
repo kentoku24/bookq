@@ -212,6 +212,44 @@ def socket_in_use(port: int) -> bool:
         probe.close()
 
 
+def kill_stale_harness_endpoints(port: int) -> int:
+    """Kill orphaned perf-harness collector/forwarder processes bound to port.
+
+    Matching is by exact harness script path in the command line, so an
+    unrelated process occupying the port is never touched. Returns the number
+    of processes killed. Needed because an aborted matrix leaves its endpoint
+    children orphaned (ppid 1) and bound to the LAN interface — which the
+    loopback-only socket_in_use probe cannot even see.
+    """
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"], text=True,
+            stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        return 0
+    killed = 0
+    for line in out.splitlines():
+        if not line.startswith("p"):
+            continue
+        try:
+            pid = int(line[1:])
+        except ValueError:
+            continue
+        try:
+            cmdline = subprocess.check_output(
+                ["ps", "-p", str(pid), "-o", "command="], text=True, stderr=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            continue
+        if "perf-harness/collector_server.py" in cmdline or "perf-harness/tcp_forward.py" in cmdline:
+            try:
+                os.kill(pid, 15)
+                killed += 1
+                log(f"== reaped stale harness endpoint pid {pid} on port {port}")
+            except ProcessLookupError:
+                pass
+    return killed
+
+
 def lan_ip() -> str:
     override = os.environ.get("PERF_LAN_IP")
     if override:
@@ -382,6 +420,14 @@ class MatrixRunner:
             raise RuntimeError("server-url must be plain http; the raw forwarder does not terminate TLS")
         run_cmd(["python3", "poc/perf-harness/prepare_perf_server.py", self.server_url])
         for port in (self.collector_port, self.proxy_port):
+            # An aborted matrix leaves its collector/forwarder orphaned
+            # (ppid 1) and still bound to the LAN interface; the
+            # finally-cleanup never runs on SIGKILL/pkill and the
+            # loopback-only probe below cannot even see LAN-bound sockets.
+            # Reaping is safe because the match is the exact harness script
+            # path — never an unrelated process sharing the port.
+            if kill_stale_harness_endpoints(port):
+                time.sleep(0.5)
             if socket_in_use(port):
                 raise RuntimeError(f"port {port} is already in use; kill the stale perf collector/forwarder first")
         collector_log = (self.out_dir / "collector.log").open("ab")
