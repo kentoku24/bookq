@@ -34,12 +34,13 @@ for state in cold warm hot; do
   echo "=== cache state: $state (started $(date)) ==="
   if [ "$first" = "1" ]; then
     python3 poc/perf-harness/run_matrix_device.py "$SERVER_URL" "$UDID" "$OUT_BASE" 5 "$state"
+    rc=$?
     first=0
   else
     SKIP_DEPLOY=1 SKIP_UNITY_REGENERATE=1 SKIP_XCODE_BUILD=1 \
       python3 poc/perf-harness/run_matrix_device.py "$SERVER_URL" "$UDID" "$OUT_BASE" 5 "$state"
+    rc=$?
   fi
-  rc=$?
   if [ "$rc" != "0" ]; then
     echo "MATRIX ABORTED in state=$state rc=$rc at $(date)" | tee -a "$OUT_BASE/matrix-aborted.txt"
     exit "$rc"

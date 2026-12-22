@@ -522,8 +522,27 @@ class MatrixRunner:
             "-testToken", TEST_TOKEN,
             "-serverURL", self.device_server_url,
         ]
+        # A locked device rejects launches outright ("RequestDenied ... Locked").
+        # Failing the whole multi-hour matrix on a transient lock is far worse
+        # than pausing: the lock is operator-recoverable without losing anything,
+        # so retry with loud logging for a bounded window before giving up.
+        # The in-app idle-timer protection cannot cover no-foreground gaps
+        # (build phases, install steps), so this is the resilience layer of
+        # last resort; the primary defense remains auto-lock=Never on-device.
+        max_locked_attempts = int(os.environ.get("LAUNCH_LOCKED_RETRY_COUNT", "10"))
         try:
-            run_cmd(cmd, redactions=[self.upload_token])
+            for attempt in range(max_locked_attempts + 1):
+                try:
+                    run_cmd(cmd, redactions=[self.upload_token])
+                    break
+                except RuntimeError as exc:
+                    locked = "Locked" in str(exc) or "could not be, unlocked" in str(exc)
+                    if not locked or attempt >= max_locked_attempts:
+                        raise
+                    wait = float(os.environ.get("LAUNCH_LOCKED_RETRY_SEC", "30"))
+                    log(f"!! launch rejected: device is LOCKED — unlock it; retrying in {wait:.0f}s "
+                        f"(attempt {attempt + 1}/{max_locked_attempts})")
+                    time.sleep(wait)
         finally:
             if launch_json.is_file():
                 launch_json.write_text(launch_json.read_text().replace(self.upload_token, "<run-token>"))
