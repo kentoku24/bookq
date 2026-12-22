@@ -21,12 +21,9 @@
 //!   same browser binding, same tamper evidence, and it survives
 //!   restarts exactly like the session cookie. A bare server-side state
 //!   map would drop the browser binding (login CSRF).
-//! * Code/refresh stores are in-process `Mutex<HashMap>`s — verbatim
-//!   port of `app.state.auth_codes`/`refresh_tokens` (single worker,
-//!   restart invalidates everything). Cutover consequence: enabling
-//!   the `auth` gate invalidates every Python-issued refresh token —
-//!   native clients must log in once more (session cookies and access
-//!   JWTs survive via the shared `SECRET_KEY`).
+//! * One-time codes live in process memory (they last two minutes);
+//!   refresh tokens are kept in [`RefreshTokens`] so a restart does not
+//!   sign the native apps out (#690).
 //! * The tx cookie is deliberately tighter than authlib's: one
 //!   `bookq_oauth` slot per browser (a second login supersedes the
 //!   first) and a 600 s TTL (authlib's `_state_*` rides the 7-day
@@ -71,6 +68,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{self, SessionKey, SessionLookup};
+use crate::refresh_tokens::RefreshTokens;
 use crate::state;
 use crate::users::{UserDirectory, UserStore};
 
@@ -100,11 +98,6 @@ struct Principal {
 struct CodeEntry {
     principal: Principal,
     challenge: String,
-    exp: f64,
-}
-
-struct RefreshEntry {
-    principal: Principal,
     exp: f64,
 }
 
@@ -240,11 +233,6 @@ impl HasExp for CodeEntry {
         self.exp
     }
 }
-impl HasExp for RefreshEntry {
-    fn exp(&self) -> f64 {
-        self.exp
-    }
-}
 
 /// `_evict_expired`: drop `exp <= now` first, then bound the store by
 /// evicting the earliest-expiry entry.
@@ -297,9 +285,8 @@ pub struct AuthFlow {
     directory: Arc<UserDirectory>,
     /// `app.state.auth_codes` — one-time PKCE codes (`token_urlsafe(32)`).
     codes: Mutex<HashMap<String, CodeEntry>>,
-    /// `app.state.refresh_tokens` — rotating refresh tokens
-    /// (`token_urlsafe(48)`).
-    refresh: Mutex<HashMap<String, RefreshEntry>>,
+    /// Rotating refresh tokens (`token_urlsafe(48)`).
+    refresh: RefreshTokens,
     /// #559: per-IP auth throttling (token failures + login hits).
     rate: AuthRateLimit,
 }
@@ -328,7 +315,11 @@ fn native_redirect_uri(base_url: &str) -> String {
 }
 
 impl AuthFlow {
-    pub fn from_env(users: Arc<UserStore>, directory: Arc<UserDirectory>) -> Configured {
+    pub fn from_env(
+        users: Arc<UserStore>,
+        directory: Arc<UserDirectory>,
+        state_dir: &std::path::Path,
+    ) -> Configured {
         let mut missing = Vec::new();
         let mut get = |name: &'static str| match std::env::var(name) {
             Ok(v) if !v.is_empty() => Some(v),
@@ -366,7 +357,7 @@ impl AuthFlow {
             users,
             directory,
             codes: Mutex::new(HashMap::new()),
-            refresh: Mutex::new(HashMap::new()),
+            refresh: RefreshTokens::new(state_dir),
             rate: AuthRateLimit::new(),
         })
     }
@@ -390,27 +381,17 @@ impl AuthFlow {
 
     /// `_issue_pair` — refresh token + HS256 access JWT, py's literal
     /// response dict order.
-    fn issue_pair(&self, principal: Principal) -> Value {
-        let mut tokens = self.refresh.lock().unwrap();
-        evict_expired(&mut tokens);
+    fn issue_pair(&self, principal: Principal) -> rusqlite::Result<Value> {
         let refresh = token_urlsafe(48);
-        tokens.insert(
-            refresh.clone(),
-            RefreshEntry {
-                principal: Principal {
-                    email: principal.email.clone(),
-                    name: principal.name.clone(),
-                    picture: principal.picture.clone(),
-                },
-                exp: now_secs_f64() + REFRESH_TTL_S,
-            },
-        );
-        json!({
+        let who = json!([principal.email, principal.name, principal.picture]).to_string();
+        let now = now_secs_f64();
+        self.refresh.put(&refresh, &who, now + REFRESH_TTL_S, now)?;
+        Ok(json!({
             "access_token": mint_access(&self.secret_key, &principal),
             "token_type": "Bearer",
             "expires_in": ACCESS_TTL_S,
             "refresh_token": refresh,
-        })
+        }))
     }
 
     /// `exchange_token` — verbatim port: consume code (PKCE-verified) or
@@ -465,14 +446,21 @@ impl AuthFlow {
                 }
                 // Rotation: the presented token is consumed whether or
                 // not it was still valid — a replayed old token dies.
-                let entry = self.refresh.lock().unwrap().remove(token);
-                let Some(entry) = entry.filter(|e| e.exp > now_secs_f64()) else {
+                let Ok(who) = self.refresh.take(token, now_secs_f64()) else {
+                    return store_unavailable();
+                };
+                let who = who.and_then(|w| serde_json::from_str::<[Value; 3]>(&w).ok());
+                let Some([Value::String(email), name, picture]) = who else {
                     return (
                         StatusCode::UNAUTHORIZED,
                         json!({"detail": "invalid or expired refresh_token"}),
                     );
                 };
-                entry.principal
+                Principal {
+                    email,
+                    name,
+                    picture,
+                }
             }
             _ => {
                 return (
@@ -481,8 +469,19 @@ impl AuthFlow {
                 )
             }
         };
-        (StatusCode::OK, self.issue_pair(principal))
+        match self.issue_pair(principal) {
+            Ok(pair) => (StatusCode::OK, pair),
+            Err(_) => store_unavailable(),
+        }
     }
+}
+
+/// Not a 401: the app must try again rather than sign the reader out.
+fn store_unavailable() -> (StatusCode, Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": "token store unavailable"}),
+    )
 }
 
 fn now_secs_f64() -> f64 {
@@ -1204,7 +1203,7 @@ mod tests {
             users,
             directory,
             codes: Mutex::new(HashMap::new()),
-            refresh: Mutex::new(HashMap::new()),
+            refresh: RefreshTokens::new(&dir),
             rate: AuthRateLimit::new(),
         }
     }

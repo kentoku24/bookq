@@ -68,7 +68,7 @@ fn detail(status: StatusCode, msg: &str) -> Response {
     res
 }
 
-fn sha1hex(s: &str) -> String {
+pub(crate) fn sha1hex(s: &str) -> String {
     format!("{:x}", Sha1::digest(s.as_bytes()))
 }
 
@@ -190,7 +190,7 @@ fn stat_source(library: &Path, path: &str) -> Result<(f64, f64, String), Respons
 /// Single-volume RAR/CBR members read natively via `archive_read_entry`;
 /// PDF pages render natively via `pdfium-render` (same PDFium engine as
 /// pypdfium2) when the library is present.
-fn load_source_bytes(
+pub(crate) fn load_source_bytes(
     library: &Path,
     path: &str,
 ) -> Result<Option<(Vec<u8>, f64, f64, String)>, Response> {
@@ -340,7 +340,7 @@ const DECODE_PYTHON_ONLY: &[&str] = &[".tif", ".tiff"];
 #[cfg(test)]
 const DECODE_UNSUPPORTED_EXAMPLES: &[&str] = &[".heic", ".heif", ".jxl"];
 
-fn native_decodable(path: &str) -> bool {
+pub(crate) fn native_decodable(path: &str) -> bool {
     NATIVE_DECODE.contains(&suffix_lower(Path::new(path)).as_str())
 }
 
@@ -359,7 +359,7 @@ static GEN_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::Laz
 /// `Image.open` + `ImageOps.exif_transpose`: format-sniffed decode with
 /// the EXIF orientation applied. Animated formats decode to their first
 /// frame, like Pillow's thumbnail path.
-fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
+pub(crate) fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
     let mut rd = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -465,7 +465,7 @@ fn make_view(data: &[u8], max_width: u32) -> Option<Vec<u8>> {
 /// `_store_thumb`: uniquely-named tmp sibling + atomic rename, then the
 /// bounded namespace prune. Fail-open — a store error just means the next
 /// request regenerates.
-fn store_cached(dest: &Path, bytes: &[u8]) {
+pub(crate) fn store_cached(dest: &Path, bytes: &[u8]) {
     let Some(dir) = dest.parent() else { return };
     if std::fs::create_dir_all(dir).is_err() {
         return;

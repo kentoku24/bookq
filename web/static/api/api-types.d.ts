@@ -74,6 +74,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/works": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 蔵書を作品と巻に解決した一覧（棚のデータ源）
+         * @description フォルダ名の規約を読み解いた結果を返す。1 作品の中身は話数・巻数順。
+         *     巻は 1 冊として開ける単位で、複数フォルダ（章）に分かれていれば
+         *     `parts` に読む順で入る。非表示の作品は既定で除く。
+         */
+        get: operations["listWorks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/book": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 1 冊の全ページと、見開き・余白・段の手がかり
+         * @description ページ一覧は常に全部返る。寸法などの手がかりは初回に全ページを
+         *     復号して測るため、測り終えるまで `complete: false` で、
+         *     分かったページにだけ付く。`wait` で測定完了を待てる。
+         *     結果はサーバーに残り、ファイルが変わるまで再計算しない。
+         */
+        get: operations["getBook"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reader-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** しおりと見開きの手直し（ユーザーごと） */
+        get: operations["getReaderState"];
+        /** しおりと見開きの手直しを送る（項目ごとに newest ts wins） */
+        put: operations["putReaderState"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/images": {
         parameters: {
             query?: never;
@@ -666,6 +729,80 @@ export interface components {
             /** @description 機械可読コード（新規 endpoint で任意付与。v0 互換では省略可） */
             code?: string;
         };
+        /** @description 1 冊を成すフォルダ（章）。`path` は読書位置の `folder` と同じ */
+        BookPart: {
+            path: string;
+            title: string;
+            pages: number;
+        };
+        /**
+         * @description `volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし
+         * @enum {string}
+         */
+        BookKind: "volume" | "chapter" | "number" | "extra";
+        Work: {
+            /** @description 不透明な識別子 */
+            id: string;
+            title: string;
+            author: string | null;
+            /** @description 作品をまとめているフォルダ。最上位なら空 */
+            folder: string;
+            /** @description 隠すときに `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ */
+            roots: string[];
+            books: {
+                path: string;
+                label: string;
+                kind: components["schemas"]["BookKind"];
+                pages: number;
+                /** @description `/thumb/` `/image/` に渡すパス */
+                cover: string;
+                /** @description 表紙ファイルの版 */
+                v: string;
+                /** @description 蔵書に入った時刻（秒） */
+                added: number;
+                /** @description 巻が 1 フォルダそのものなら省略 */
+                parts?: components["schemas"]["BookPart"][];
+            }[];
+        };
+        Book: {
+            path: string;
+            work: string;
+            label: string;
+            kind: components["schemas"]["BookKind"];
+            /** @description 全ページの手がかりが揃ったか */
+            complete: boolean;
+            parts: components["schemas"]["BookPart"][];
+            /** @description 読む順。`parts` の順に、それぞれ `pages` 枚ずつ並ぶ */
+            pages: components["schemas"]["BookPage"][];
+        };
+        /** @description 省略された手がかりは「無い」か「まだ測っていない」 */
+        BookPage: {
+            /** @description 章フォルダ内のファイル名 */
+            n: string;
+            /** @description ファイルの版。画像 URL に `?v=` で付けると差し替えを見分けられる */
+            v: string;
+            w?: number;
+            h?: number;
+            /** @description 余白の割合 `[左, 上, 右, 下]` */
+            trim?: number[];
+            /** @description 正なら右ページ、負なら左ページらしい */
+            lean?: number;
+            /** @description 次のページと左右につながっていそうな度合い */
+            join?: number;
+            /** @description 段の切れ目の高さの割合 */
+            cuts?: number[];
+        };
+        ReaderStateItem: {
+            key: string;
+            /** @description 任意の JSON（4096 バイトまで）。`null` は削除 */
+            value: unknown;
+            /** @description 端末で書いた時刻（ms epoch）。5 分より先の未来は 400 */
+            ts: number;
+        };
+        ReaderState: {
+            rev: number;
+            items: components["schemas"]["ReaderStateItem"][];
+        };
         /**
          * @description `name` は flatten 規約により `/` を含み得る（"parent/child"）。
          *     `thumb`/`thumbs` はフォルダ相対名で `/image/<fullPath>/<name>`
@@ -983,6 +1120,146 @@ export interface operations {
             404: components["responses"]["NotFound"];
             422: components["responses"]["ValidationError"];
             503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listWorks: {
+        parameters: {
+            query?: {
+                /** @description `only` なら非表示の作品だけを返す（戻すための画面用） */
+                hidden?: "only";
+            };
+            header?: {
+                "If-None-Match"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 作品一覧 */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        works: components["schemas"]["Work"][];
+                    };
+                };
+            };
+            /** @description 変化なし */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            422: components["responses"]["ValidationError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getBook: {
+        parameters: {
+            query: {
+                /** @description `/api/v1/works` の `books[].path` */
+                path: string;
+                /** @description 測定完了を待つ上限（ミリ秒）。既定 0 */
+                wait?: number;
+            };
+            header?: {
+                "If-None-Match"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 1 冊のページ */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Book"];
+                };
+            };
+            /** @description 変化なし */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["ValidationError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getReaderState: {
+        parameters: {
+            query?: {
+                /** @description 前回受け取った `rev`。それより後に書かれたものだけ返す */
+                since?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 書かれた順の項目 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReaderState"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    putReaderState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    items: components["schemas"]["ReaderStateItem"][];
+                };
+            };
+        };
+        responses: {
+            /** @description `items` は、より新しい値に負けた項目の現在の値 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReaderState"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["ServiceUnavailable"];
+            /** @description 1 ユーザーの項目数が上限を超える */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     listImages: {

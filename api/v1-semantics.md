@@ -16,6 +16,8 @@
 7. [media decode — thumb/view/sprite の対応形式契約](#7-media-decode)
 8. [media ETag / Range — 条件付き取得の書式](#8-media-etag--range)
 9. [library edit — アップロード (単発/分割) と削除](#9-library-edit)
+10. [works / book — 作品・巻・ページの手がかり](#10-works--book)
+11. [reader-state — しおりと見開きの手直し](#11-reader-state)
 
 ## 1. tree
 
@@ -89,7 +91,7 @@
     `{status:"stale"}` (書き込みは行わない)。
   - **delete-all tombstone との競合**: `ts <= tombstone_ts` → `{status:"stale"}`。
   - 正常 → `{status:"ok"}`。2xx 系は受理扱いでよい (`ok`/`stale` は best-effort)。
-  - **上限**: user 100 (`POSITION_MAX_USERS`, LRU 追い出し)、folder 512。
+  - **上限**: user 100 (`POSITION_MAX_USERS`, LRU 追い出し)、folder 8192。
 - **DELETE**: `?folder=` → その folder に tombstone を記録 (in-flight な古い PUT が
   復活させない)。`?folder` なし → delete-all tombstone_ts を記録。
 - **永続化** (#375): **user-state SQLite に永続** — `BOOKQ_STATE_DIR/
@@ -162,6 +164,9 @@ spec の `security` は cookie OR Bearer のどちらか。
   - `grant_type=refresh_token` + `refresh_token` → **新 pair**
     - rotation: 提示 refresh は **成否に関わらず consume** (並行リクエストでの
       2 重使用防止のため single-flight 前提)
+    - refresh token は `BOOKQ_STATE_DIR/refresh-tokens.sqlite3` にハッシュで
+      残るので、サーバーの再起動でログアウトしない (#690)。このファイルが
+      読み書きできない間は **503** — 401 ではないので再ログインは不要
   - **レート制限 (#559 AUTH-01)**: 失敗交換 (401) はクライアント IP 毎に
     60 秒窓 20 件まで。超過で **429 + `Retry-After`**。成功交換は
     カウントしないため通常のリトライで誤発動しない。`GET /auth/login`
@@ -334,3 +339,40 @@ mtime/size は `fmt_mtime` (`{:.0}`) で整数表記される
   reading positions・visibility・クライアント側オフライン cache は
   削除しない (orphan 化するが無害; 同名再アップロードで positions は
   自然に復活する)。
+
+## 10. works / book
+
+`/api/v1/tree` はファイルの並びを返す。`works` と `book` は、それを読む人の
+単位（作品 → 巻 → ページ）に解決して返す（`works.rs` / `books.rs` / `pages.rs`）。
+見開きの組み方は決めない。組むための手がかりだけを返し、決めるのは読む側。
+
+- **読書位置との対応**: `parts[].path` は `reading-positions` の `folder` と同じ
+  文字列。位置は部分（章フォルダ）ごと、`page` はその部分の中の番号なので、
+  web・Android と同じ記録を共有する。
+- **測定**: 手がかりは最初の `book` 要求で全ページを復号して測る。応答は待たず
+  `complete: false` で返り、`wait` ミリ秒まで完了を待てる。結果は
+  `BOOKQ_THUMB_CACHE_DIR/books/` に残り、ページの名前か版が一つでも変われば
+  測り直す。消えても作り直せる。
+- **`trim`** は `[左, 上, 右, 下]` の余白の割合。**`lean`** は正なら右ページ、
+  負なら左ページらしい（片側だけ裁ち切り・ノド側の余白などから）。
+  **`join`** はそのページの左端と次のページの右端の絵がつながっていそうな度合いで、
+  負なら別の絵。**`cuts`** はコマの段の切れ目の高さ。
+- **ETag** は本文のハッシュ。`complete` が変われば変わる。
+- **非表示**: `works` は `folder-visibility` で隠れた作品を除く。設定が読めない
+  ときは **503**（隠してあるものを見せない）。`book` は `images` と同じく
+  パスを知っていれば開ける。
+
+## 11. reader-state
+
+`/api/v1/reader-state` — しおりと見開きの手直しを端末間で共有する
+（`reader_state.rs`、`BOOKQ_STATE_DIR/reader-state.sqlite3`）。サーバーは中身の
+意味を知らない。鍵・値・時刻だけを持つ。
+
+- **項目ごとに newest `ts` wins**。`value: null` は削除で、削除も時刻つきで残る。
+  負けた項目は PUT の応答 `items` に現在の値が入る。
+- **`rev`** はユーザーごとの書き込み番号。`GET ?since=<rev>` はそれより後の分だけ。
+  同じ項目を送り直しても `rev` は進まない。
+- 未来 `ts` ガードは reading-positions と同じ 5 分。
+- **iOS が使う鍵**: `mark/<parts[].path>/<ファイル名>`（しおり）、
+  `pin/<parts[].path>/<ファイル名>`（見開きの手直し）。
+- ゲストは読み書きとも **403**。
