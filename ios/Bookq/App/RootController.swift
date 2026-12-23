@@ -249,14 +249,13 @@ final class RootController: UIViewController, ReaderHost {
     func comeForward() {
         guard let account else { return }
         if let left, left.timeIntervalSinceNow < -120 { reader?.session.rest() }
-        account.sync.comeForward()
-        Task { await account.library.refresh() }
+        account.comeForward()
         if reader != nil { vigil.reading(true) }
     }
 
     func leave() {
         left = .now
-        account?.sync.leave()
+        account?.leave()
     }
     private var left: Date?
 }

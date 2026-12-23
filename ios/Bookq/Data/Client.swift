@@ -70,6 +70,9 @@ final class Client: Sendable {
         return r
     }
 
+    /// For someone else to send, while the current token is good.
+    func signed(_ r: URLRequest) -> URLRequest { signed(r, bearer.token) }
+
     /// Run `once` with the current token, and once more with a new one if the
     /// server says that it has expired.
     private func authorized<T>(_ r: URLRequest,

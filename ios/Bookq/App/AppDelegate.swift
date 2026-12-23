@@ -9,6 +9,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         c.delegateClass = SceneDelegate.self
         return c
     }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        nonisolated(unsafe) let done = completionHandler
+        Courier.shared.woken { done() }
+    }
 }
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
