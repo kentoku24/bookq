@@ -102,6 +102,10 @@ final class ReadingUITests: XCTestCase {
         expect(11)
         app.terminate()
         UITestSupport.launch(app, reset: false)
+        XCTAssertTrue(app.page.waitForExistence(timeout: 20))
+        // The way back leaves the page by itself after a few seconds, which a
+        // slow machine can miss. It stays as long as the controls are out.
+        app.tap(at: 0.5)
         let back = app.descendants(matching: .any)["notice"].firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 10))
         back.tap()
