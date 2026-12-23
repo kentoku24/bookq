@@ -9,6 +9,8 @@ protocol PagerDelegate: AnyObject {
     func pagerHitEnd(forward: Bool)
     func pagerPulled(_ y: CGFloat, _ velocity: CGFloat, _ state: UIGestureRecognizer.State)
     func pagerZoomed(_ zoom: CGFloat)
+    /// So far down a strip. `byHand`: the reader went there.
+    func pagerLooked(_ depth: Double, byHand: Bool)
 }
 
 /// The strip of leaves, right to left, seen through a window just as wide as
@@ -48,6 +50,8 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
 
     var tone: Tone { didSet { if tone != oldValue { refreshPictures(animated: true) } } }
     var zoom: CGFloat = 1
+    /// The size of the other screen, if there is one.
+    var other: CGSize?
 
     private let taps = TapStream()
     private let pan = PagePan()
@@ -75,6 +79,7 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         strip.layer.anchorPoint = .zero
         window_.addSubview(strip)
         taps.handler = { [weak self] p in self?.tapped(p) }
+        taps.isMuted = { [weak self] in self?.current?.isGliding == true }
         taps.slack = { [weak self] in self?.current?.isEnlarged == true ? 12 : TapStream.slip }
         pan.holdsBack = { [weak self] in self?.current?.isEnlarged != true }
         taps.delegate = self
@@ -165,7 +170,7 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         // A page someone is looking at does not move for a finer margin, but
         // one that is out of shape has to be put right.
         if let now, let leaf = now.leaf, asked || !now.isSharp || now.isMisshapen(session) {
-            now.show(leaf, session, zoom: zoom)
+            now.show(leaf, session, zoom: zoom, depth: now.depth ?? session.depth(of: leaf))
         }
         fill()
         place()
@@ -206,7 +211,9 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
             let v = spare.popLast() ?? FaceView(frame: bounds)
             v.bounds = bounds
             v.scroll.frame = v.bounds
-            v.show(l, session, zoom: zoom, fromEnd: n < target)
+            v.other = other
+            v.show(l, session, zoom: zoom, fromEnd: n < target, depth: n == target ? session.depth(of: l) : nil)
+            v.onLook = { [weak self, weak v] byHand in if let self, let v, v === current { looked(v, byHand) } }
             v.onZoom = { [weak self, weak v] z in if let v { self?.zoomed(v, z) } }
             v.onWidth = { [weak self, weak v] in if let self, v === current, !isMoving { windowWidth = v!.shownWidth } }
             v.onPinch = { [weak self] in
@@ -282,16 +289,27 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
 
     /// Hold no more than what is on screen and beside it.
     func slim() {
+        guard !isClosed else { return }
         spare = []
         if !isMoving, let v = slots.removeValue(forKey: target + 2) { v.removeFromSuperview() }
+        Renderer.forgetStrips()
         pictures.want([target, target + 1, target - 1].flatMap { slots[$0]?.keys(tone: tone, sharpness: sharpness($0)) ?? [] })
     }
+
+    /// The book is closed; what is on screen is only leaving it.
+    func close() {
+        isClosed = true
+        pictures.want([])
+        Renderer.forgetStrips()
+    }
+    private var isClosed = false
 
     // MARK: Turning
 
     /// Turn one leaf, or go on within an enlarged one.
     func advance(_ forward: Bool) {
-        if current?.step(forward ? 1 : -1) == true { return }
+        // Told at once: a voice may be about to read out where this led.
+        if let v = current, v.step(forward ? 1 : -1) { return tell(v, true) }
         turn(forward)
     }
 
@@ -390,7 +408,20 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         fill()
         place()
         refreshPictures(animated: true)
+        if delegate != nil, let v = current, let depth = v.depth, let l = v.leaf { session.sank(to: depth, in: l) }
         PerfMonitor.shared?.settled()
+    }
+
+    private func looked(_ v: FaceView, _ byHand: Bool) {
+        refreshPictures(animated: true)
+        tell(v, byHand)
+    }
+
+    private func tell(_ v: FaceView, _ byHand: Bool) {
+        // The other screen only follows.
+        guard let delegate, let depth = v.depth, let l = v.leaf else { return }
+        session.sank(to: depth, in: l)
+        delegate.pagerLooked(depth, byHand: byHand)
     }
 
     private func stopFlights() {
@@ -407,12 +438,14 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     private func sharpness(_ n: Int) -> CGFloat { abs(n - target) <= 1 ? zoom : 1 }
 
     func refreshPictures(animated: Bool) {
+        guard !isClosed else { return }
         var keys: [Pictures.Key] = []
         for n in [target, target + 1, target - 1, target + 2] {
             guard let v = slots[n] else { continue }
             keys += v.keys(tone: tone, sharpness: sharpness(n))
         }
         pictures.want(keys)
+        if !slots.values.contains(where: \.isStrip) { Renderer.forgetStrips() }
         previews.prepare(session.nearby(), tone: tone)
         for (n, v) in slots {
             v.update(pictures, previews, tone: tone, sharpness: sharpness(n), animated: animated && n == target)
@@ -573,6 +606,8 @@ final class TapStream: UIGestureRecognizer {
     static let slip: CGFloat = 20
     var handler: ((CGPoint) -> Void)?
     var slack: () -> CGFloat = { TapStream.slip }
+    /// A finger landing now means something else.
+    var isMuted: () -> Bool = { false }
     /// `glass`: where on the screen; the page may move under the finger.
     private var down: [UITouch: (at: CGPoint, glass: CGPoint, time: TimeInterval)] = [:]
 
@@ -583,6 +618,7 @@ final class TapStream: UIGestureRecognizer {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard !isMuted() else { return }
         for t in touches { down[t] = (t.location(in: view), t.location(in: nil), t.timestamp) }
     }
 

@@ -30,6 +30,9 @@ final class Pictures {
 
     subscript(key: Key) -> Picture? { held[key] }
 
+    /// There is no picture in this page, and there will be none.
+    func isLost(_ ref: PageRef) -> Bool { originals.isUnreadable(ref) }
+
     func want(_ keys: [Key]) {
         wants = keys
         let keep = Set(keys)
@@ -40,11 +43,11 @@ final class Pictures {
     private func pump() {
         for k in wants {
             guard running.count < atOnce else { return }
-            guard held[k] == nil, !running.contains(k), originals.has(k.ref) else { continue }
+            guard held[k] == nil, !running.contains(k), originals.has(k.ref), !isLost(k.ref) else { continue }
             running.insert(k)
             let file = originals.url(k.ref)
             queue.async { [weak self] in
-                let image = Renderer.page(file, crop: k.crop, width: k.width, height: k.height, tone: k.tone)
+                let image = Renderer.page(file, crop: k.crop, width: k.width, height: k.height, tone: k.tone, more: true)
                 Task { @MainActor in self?.finished(k, image) }
             }
         }
@@ -57,8 +60,8 @@ final class Pictures {
                 held[k] = image
                 onReady?(k)
             }
-        } else {
-            originals.isBroken(k.ref)
+        } else if originals.isBroken(k.ref) {
+            onReady?(k)
         }
         pump()
     }

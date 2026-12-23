@@ -105,6 +105,43 @@ import Testing
         #expect(s.start(w) == Spot(book: LibraryPath("w/1"), page: 0))
     }
 
+    @Test func aDamagedVolumeIsPassedOver() {
+        let w = Work(id: "w", title: "w", books: [book("w/1", pages: 0), book("w/2"), book("w/3", pages: 0), book("w/4"), book("w/5", pages: 0)])
+        #expect(shelf([w], []).start(w)?.book == LibraryPath("w/2"))
+        #expect(shelf([w], [read("w/2", 9, 100)]).reading.first?.spot == Spot(book: LibraryPath("w/4"), page: 0))
+        #expect(shelf([w], [read("w/2", 9, 100)]).reading.first?.book.path == LibraryPath("w/4"))
+        #expect(shelf([w], [read("w/4", 9, 100)]).reading.isEmpty)
+        #expect(w.book(before: LibraryPath("w/4"))?.path == LibraryPath("w/2"))
+        #expect(w.book(before: LibraryPath("w/2")) == nil)
+        #expect(w.damaged(between: LibraryPath("w/2"), and: LibraryPath("w/4")).map(\.label) == ["w/3"])
+        #expect(w.damaged(between: LibraryPath("w/4"), and: LibraryPath("w/2")).map(\.label) == ["w/3"])
+        #expect(w.damaged(between: LibraryPath("w/4"), and: nil).map(\.label) == ["w/5"])
+        let all = Work(id: "x", title: "x", books: [book("x/1", pages: 0)])
+        #expect(shelf([all], []).start(all) == nil && all.lastBook == nil)
+    }
+
+    @Test func readingOnNeverLeadsToACopy() {
+        func copy(_ p: String, of: String?) -> BookSummary {
+            BookSummary(path: LibraryPath(p), label: p, kind: "alternate", of: of.map { LibraryPath($0) }, pages: 10, cover: LibraryPath(p + "/1.jpg"))
+        }
+        let w = Work(id: "w", title: "w", books: [book("w/1"), book("w/2"), book("w/3"), copy("w/2 fix", of: "w/2"), copy("w/x", of: nil)])
+        #expect(w.volumes.count == 3 && w.lastBook?.path == LibraryPath("w/3"))
+        #expect(shelf([w], [read("w/3", 9, 100)]).reading.isEmpty)
+        // One that is being read goes on where it was left ...
+        #expect(shelf([w], [read("w/2 fix", 4, 100)]).reading.first?.spot == Spot(book: LibraryPath("w/2 fix"), page: 4))
+        // ... and then with what follows the volume it stands for.
+        let s = shelf([w], [read("w/2 fix", 9, 100)])
+        #expect(s.reading.first?.spot == Spot(book: LibraryPath("w/3"), page: 0))
+        #expect(s.isDone(w.books[1]) && !s.isDone(w.books[0]))
+        #expect(w.book(after: LibraryPath("w/x")) == nil && w.book(before: LibraryPath("w/2 fix")) == nil)
+        // One that stands for no volume leads back to what was read before it.
+        let t = shelf([w], [read("w/2", 5, 100), read("w/x", 9, 200)])
+        #expect(t.reading.first?.spot == Spot(book: LibraryPath("w/2"), page: 5) && t.reading.first?.at == 200)
+        #expect(shelf([w], [read("w/1", 9, 100), read("w/x", 9, 200)]).reading.first?.spot == Spot(book: LibraryPath("w/2"), page: 0))
+        #expect(shelf([w], [read("w/3", 9, 100), read("w/x", 9, 200)]).reading.isEmpty)
+        #expect(shelf([w], [read("w/x", 9, 200)]).reading.isEmpty)
+    }
+
     @Test func chaptersCountAsPagesOfTheVolume() {
         let parts = [Part(path: LibraryPath("w/1/a"), title: "a", pages: 6),
                      Part(path: LibraryPath("w/1/b"), title: "b", pages: 4)]

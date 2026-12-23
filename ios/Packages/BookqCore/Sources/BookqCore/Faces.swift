@@ -25,7 +25,8 @@ public struct Face: Hashable, Sendable {
 
 /// How the pages of a volume pair up.
 ///
-/// The cover stands alone and a double-page scan fills a face by itself, but
+/// The cover stands alone and a double-page scan or a long strip fills a face
+/// by itself, but
 /// nothing marks inserted title pages, missing blanks or drawings split over
 /// two files; counting pages alone gets those wrong for the rest of the
 /// volume. So every way of pairing the whole volume is scored by how well the
@@ -45,7 +46,7 @@ public enum Spreads {
     public static func faces(_ pages: [Page], measured: Bool, pins: [Int: Pin] = [:]) -> [Face] {
         let n = pages.count
         guard n > 0 else { return [] }
-        let lean = pages.map { measured && !$0.isWide ? $0.lean : 0 }
+        let lean = pages.map { measured && !$0.isLone ? $0.lean : 0 }
         var best = [Double](repeating: -.infinity, count: n + 1)
         var width = [Int](repeating: 0, count: n + 1)
         best[0] = 0
@@ -58,7 +59,7 @@ public enum Spreads {
         }
         for i in 0..<n {
             let here = best[i]
-            if pages[i].isWide {
+            if pages[i].isLone {
                 reach(i + 1, here, 1)
                 continue
             }
@@ -72,7 +73,7 @@ public enum Spreads {
                 reach(i + 1, here - lean[i] - cost, 1)
                 reach(i + 1, here + lean[i] - cost - 0.3, 1)
             }
-            if i + 1 < n, !pages[i + 1].isWide {
+            if i + 1 < n, !pages[i + 1].isLone {
                 var score = lean[i] - lean[i + 1] + (measured ? pages[i].join : 0)
                 switch pins[i] {
                 case .together: score += pinWeight
@@ -91,10 +92,10 @@ public enum Spreads {
         return faces.reversed()
     }
 
-    /// Whether `face` can be shown at all: a double-page scan takes no partner.
+    /// Whether `face` can be shown at all.
     public static func allows(_ face: Face, in pages: [Page]) -> Bool {
         face.first >= 0 && face.last < pages.count
-            && (face.count == 1 || !face.pages.contains { pages[$0].isWide })
+            && (face.count == 1 || !face.pages.contains { pages[$0].isLone })
     }
 
     /// The pins that make `face` stand, and the ones that would contradict it.

@@ -22,6 +22,9 @@ public struct BookSummary: Hashable, Sendable, Codable {
     public var path: LibraryPath
     public var label: String
     public var kind: String
+    /// For another file of a volume: the one that is read in its place.
+    public var of: LibraryPath?
+    /// 0 when the file is damaged and cannot be opened.
     public var pages: Int
     public var cover: LibraryPath
     public var v: String
@@ -30,21 +33,27 @@ public struct BookSummary: Hashable, Sendable, Codable {
     private var partList: [Part]?
 
     enum CodingKeys: String, CodingKey {
-        case path, label, kind, pages, cover, v, added
+        case path, label, kind, of, pages, cover, v, added
         case partList = "parts"
     }
 
-    public init(path: LibraryPath, label: String, kind: String = "volume", pages: Int,
+    public init(path: LibraryPath, label: String, kind: String = "volume", of: LibraryPath? = nil, pages: Int,
                 cover: LibraryPath, v: String = "", added: Int = 0, parts: [Part]? = nil) {
         self.path = path
         self.label = label
         self.kind = kind
+        self.of = of
         self.pages = pages
         self.cover = cover
         self.v = v
         self.added = added
         partList = parts
     }
+
+    /// Another file of a volume that is there already. It can be opened, but
+    /// reading on never leads to it.
+    public var isCopy: Bool { kind == "alternate" }
+    public var isDamaged: Bool { pages == 0 }
 
     public var parts: [Part] { partList ?? [Part(path: path, title: label, pages: pages)] }
 
@@ -65,6 +74,7 @@ public struct Work: Hashable, Sendable, Codable, Identifiable {
     public var author: String?
     /// Top-level folders to hide when the reader hides the work.
     public var roots: [LibraryPath]
+    /// In the order they are read, then other files of the same volumes.
     public var books: [BookSummary]
 
     public init(id: String, title: String, author: String? = nil,
@@ -80,12 +90,40 @@ public struct Work: Hashable, Sendable, Codable, Identifiable {
         books.firstIndex { $0.path == book }
     }
 
+    /// The volumes that are read one after the other.
+    public var volumes: [BookSummary] { books.filter { !$0.isCopy } }
+
+    private static func isRead(_ b: BookSummary) -> Bool { !b.isCopy && !b.isDamaged }
+
+    /// Where reading begins.
+    public var firstBook: BookSummary? { books.first(where: Self.isRead) }
+    public var lastBook: BookSummary? { books.last(where: Self.isRead) }
+
+    /// What is read next. After a copy, what follows the volume it stands for.
     public func book(after path: LibraryPath) -> BookSummary? {
-        index(of: path).flatMap { $0 + 1 < books.count ? books[$0 + 1] : nil }
+        place(of: path).flatMap { books[($0 + 1)...].first(where: Self.isRead) }
     }
 
     public func book(before path: LibraryPath) -> BookSummary? {
-        index(of: path).flatMap { $0 > 0 ? books[$0 - 1] : nil }
+        guard let i = index(of: path), !books[i].isCopy else { return nil }
+        return books[..<i].last(where: Self.isRead)
+    }
+
+    private func place(of path: LibraryPath) -> Int? {
+        guard let i = index(of: path) else { return nil }
+        return books[i].isCopy ? books[i].of.flatMap(index(of:)) : i
+    }
+
+    /// It is one of the volumes, or stands for one.
+    public func isPlaced(_ path: LibraryPath) -> Bool { place(of: path) != nil }
+
+    /// Volumes that are passed over between these two, because they cannot be
+    /// opened. Without `b`: up to the end.
+    public func damaged(between a: LibraryPath, and b: LibraryPath?) -> [BookSummary] {
+        guard let i = place(of: a) else { return [] }
+        guard let b else { return books[(i + 1)...].filter { $0.isDamaged && !$0.isCopy } }
+        guard let j = place(of: b), abs(i - j) > 1 else { return [] }
+        return books[(min(i, j) + 1)..<max(i, j)].filter { $0.isDamaged && !$0.isCopy }
     }
 }
 
@@ -146,6 +184,13 @@ public struct Page: Hashable, Sendable, Codable {
 
     /// A scan of a whole double page.
     public var isWide: Bool { Double(width) > Double(height) * 1.05 }
+
+    /// Drawn to be scrolled: a screen shows only a piece of it at a size that
+    /// can be read. (`is_strip` on the server.)
+    public var isStrip: Bool { width > 0 && Double(width) <= Double(height) * 0.4 }
+
+    /// Takes no partner.
+    public var isLone: Bool { isWide || isStrip }
 
     /// Width over height; the common tankōbon scan until the size is known.
     public var aspect: Double {

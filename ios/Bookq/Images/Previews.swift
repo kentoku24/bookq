@@ -1,6 +1,7 @@
 import BookqCore
 import Foundation
 import ImageIO
+import UIKit
 
 /// A small picture of every page of a volume, fetched in one go when the
 /// volume is opened. A reader who turns pages faster than they arrive sees
@@ -57,6 +58,15 @@ final class Previews {
         self.originals = originals
         self.covers = covers
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.forget() }
+        }
+    }
+
+    private func forget() {
+        making?.cancel()
+        made = [:]
+        order = []
     }
 
     private func name(_ book: LoadedBook) -> String { book.stamp }
@@ -134,7 +144,11 @@ final class Previews {
 
     private func keep(_ p: Picture, _ k: Small) {
         if made.updateValue(p, forKey: k) == nil { order.append(k) }
-        if order.count > 48 { made[order.removeFirst()] = nil }
+        // Those of long strips are several times larger than others.
+        var pixels = made.values.reduce(0) { $0 + $1.width * $1.height }
+        while order.count > 48 || (order.count > 1 && pixels > 16_000_000) {
+            if let old = made.removeValue(forKey: order.removeFirst()) { pixels -= old.width * old.height }
+        }
     }
 
     func image(_ book: LoadedBook, _ page: Int, tone: Tone) -> Picture? {
@@ -145,8 +159,8 @@ final class Previews {
             keep(p, k)
             return p
         }
-        // The cover was on the shelf a moment ago.
-        guard page == 0, let ref = book.refs.first ?? nil,
+        // The cover was on the shelf a moment ago; of a long strip, only its top.
+        guard page == 0, !book.book.pages[0].isStrip, let ref = book.refs.first ?? nil,
               let i = covers.ready(ref.file, version: ref.version)?.cgImage else { return nil }
         return Renderer.draw(i, crop: CGRect(x: 0, y: 0, width: 1, height: 1), width: i.width, height: i.height, tone: tone)
     }

@@ -69,6 +69,16 @@ public struct FaceLayout: Hashable, Sendable {
             let a = page.aspect
             var x0 = m.left * a, x1 = (1 - m.right) * a
             var y0 = m.top, y1 = 1 - m.bottom
+            if page.isStrip {
+                // As wide as the screen, but on one that lies on its side no
+                // wider than leaves a whole panel in view.
+                let width = min(screen.width, max(screen.height * 0.9, 480))
+                let scale = width / (x1 - x0)
+                size = CGSize(width: width, height: (y1 - y0) * scale)
+                pages = [PageFrame(page: face.first, frame: CGRect(origin: .zero, size: size),
+                                   crop: CGRect(x: x0 / a, y: y0, width: (x1 - x0) / a, height: y1 - y0))]
+                return
+            }
             var scale = min(screen.width / (x1 - x0), screen.height / (y1 - y0))
             if amongPairs, !page.isWide {
                 let paired = screen.width / 2 / (a * (1 - min(m.left, m.right)))
@@ -140,6 +150,28 @@ public struct FaceLayout: Hashable, Sendable {
             }
         }
         return out
+    }
+
+    /// `f` in pieces about as high as `window`, for a page too long to be drawn
+    /// in one. They meet between panels where they can, and always on a line
+    /// of the original, so that no seam shows.
+    public static func pieces(of f: PageFrame, page: Page, window: CGFloat) -> [PageFrame] {
+        guard page.isStrip, window > 0, f.frame.height > window * 1.5 else { return [f] }
+        let lines = Double(page.height)
+        func line(_ y: Double) -> Double { (y * lines).rounded() / lines }
+        let step = window / f.frame.height * f.crop.height
+        var edges = [f.crop.minY]
+        while f.crop.maxY - edges.last! > step * 1.5 {
+            let from = edges.last!
+            let cut = page.cuts.last { $0 <= from + step * 1.3 && $0 >= from + step * 0.7 }
+            edges.append(line(cut ?? from + step))
+        }
+        edges.append(f.crop.maxY)
+        return zip(edges, edges.dropFirst()).map { a, b in
+            func y(_ v: Double) -> Double { f.frame.minY + (v - f.crop.minY) / f.crop.height * f.frame.height }
+            return PageFrame(page: f.page, frame: CGRect(x: f.frame.minX, y: y(a), width: f.frame.width, height: y(b) - y(a)),
+                             crop: CGRect(x: f.crop.minX, y: a, width: f.crop.width, height: b - a))
+        }
     }
 
     private static func rows(height: Double, window: Double, cuts: [Double]) -> [ClosedRange<Double>] {

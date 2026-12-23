@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import IOSurface
+import os
 
 /// Draws a page once, at exactly the pixels it is shown at.
 ///
@@ -22,19 +23,60 @@ enum Renderer {
         return turned ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
     }
 
-    /// `crop` in fractions of the page, `width`×`height` in pixels.
-    static func page(_ file: URL, crop: CGRect, width: Int, height: Int, tone: Tone) -> Picture? {
+    /// Long strips as they were unpacked last. Every screenful is drawn from
+    /// the whole, which takes far longer to unpack than to draw.
+    private final class Strips: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: [(name: String, image: CGImage)] = []
+        /// Counts the times that everything was to be forgotten.
+        private let times = OSAllocatedUnfairLock(initialState: 0)
+
+        /// One at a time, and room is made for it first: a single one may
+        /// take 150 MB.
+        func image(_ name: String, pixels: Int, _ make: () -> CGImage?) -> CGImage? {
+            let asked = times.withLock { $0 }
+            return lock.withLock {
+                if let i = held.first(where: { $0.name == name }) { return i.image }
+                while !held.isEmpty, held.reduce(pixels, { $0 + $1.image.width * $1.image.height }) > Renderer.mostPixels { held.removeFirst() }
+                guard let new = make() else { return nil }
+                if times.withLock({ $0 }) == asked { held.append((name, new)) }
+                return new
+            }
+        }
+
+        /// Without waiting for one that is being unpacked: it is not kept.
+        func clear() {
+            times.withLock { $0 += 1 }
+            guard lock.try() else { return }
+            held = []
+            lock.unlock()
+        }
+    }
+    private static let strips = Strips()
+    private static let mostPixels = 50_000_000
+
+    static func forgetStrips() { strips.clear() }
+
+    /// `crop` in fractions of the page, `width`×`height` in pixels. `more`:
+    /// other parts of the same page will follow.
+    static func page(_ file: URL, crop: CGRect, width: Int, height: Int, tone: Tone, more: Bool = false) -> Picture? {
         guard width > 0, height > 0,
               let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let pw = p[kCGImagePropertyPixelWidth] as? Int, pw > 0 else { return nil }
         let turned = (p[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
         let ph = p[kCGImagePropertyPixelHeight] as? Int ?? pw
-        let shown = Double(turned ? ph : pw) * crop.width
+        // Until its size is known, a strip is asked for in the shape of a page.
+        let factor = max(Double(turned ? ph : pw) * crop.width / Double(width), Double(turned ? pw : ph) * crop.height / Double(height))
         var options: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
         // A scan several times larger than the screen need not be decoded whole.
-        let factor = shown / Double(width)
-        if factor >= 3 { options[kCGImageSourceSubsampleFactor] = factor >= 6 ? 4 : 2 }
+        var skip = factor >= 12 ? 8 : factor >= 6 ? 4 : factor >= 3 ? 2 : 1
+        while skip < 8, pw * ph / (skip * skip) > mostPixels { skip *= 2 }
+        if skip > 1 { options[kCGImageSourceSubsampleFactor] = skip }
+        if more, !turned, Double(pw) <= Double(ph) * 0.4 {
+            return strips.image("\(file.lastPathComponent) \(skip)", pixels: pw * ph / (skip * skip)) { CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) }
+                .flatMap { draw($0, crop: crop, width: width, height: height, tone: tone) }
+        }
         guard var image = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else { return nil }
         if let o = p[kCGImagePropertyOrientation] as? Int, o > 1 {
             let most = max(image.width, image.height)

@@ -30,6 +30,7 @@ final class Covers {
     /// The cover of a volume; out of reach of the server, made from its first
     /// page if that is on the device.
     func image(of b: BookSummary, width: Int = 400) async -> UIImage? {
+        guard !b.cover.raw.isEmpty else { return nil }
         let ref = PageRef(book: b.path, file: b.cover, version: b.v)
         return await image(b.cover, version: b.v, width: width, original: originals.has(ref) ? originals.url(ref) : nil)
     }
@@ -41,7 +42,7 @@ final class Covers {
         if let t = loading[name] { return await t.value }
         let disk = directory.appending(path: name), client = client, originals = originals
         let task = Task.detached(priority: .userInitiated) { () -> UIImage? in
-            func decode(_ d: Data) -> UIImage? { UIImage(data: d)?.preparingForDisplay() }
+            func decode(_ d: Data) -> UIImage? { UIImage(data: d).map(Self.top)?.preparingForDisplay() }
             if let d = try? Data(contentsOf: disk), let i = decode(d) { return i }
             if let original, let i = Self.shrink(original, to: width) { return i }
             for wait in [0.0, 1, 4] {
@@ -64,7 +65,14 @@ final class Covers {
         return image
     }
 
+    /// Of a long strip, as much as a cover shows.
+    private nonisolated static func top(_ i: UIImage) -> UIImage {
+        guard let c = i.cgImage, Double(c.width) <= Double(c.height) * 0.4 else { return i }
+        return c.cropping(to: CGRect(x: 0, y: 0, width: c.width, height: Int(Double(c.width) * 1.42))).map { UIImage(cgImage: $0) } ?? i
+    }
+
     private nonisolated static func shrink(_ url: URL, to width: Int) -> UIImage? {
+        if let s = Renderer.size(of: url), s.width <= s.height * 0.4 { return nil }
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                        kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: width * 3 / 2] as CFDictionary
         return CGImageSourceCreateWithURL(url as CFURL, nil)
