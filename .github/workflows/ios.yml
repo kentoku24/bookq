@@ -44,6 +44,9 @@ jobs:
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
               - ".github/scripts/ios-ui-library.py"
+              - "tests/fixtures/messy_library.py"
+              - "tests/fixtures/rar5.py"
+              - "rust/bookq-core/**"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
@@ -161,21 +164,31 @@ jobs:
       - name: Build synthetic library tree
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          mkdir -p /tmp/bookq-state
           uv run --with pillow python .github/scripts/ios-ui-library.py /tmp/dl
+          uv run --with pillow python -m tests.fixtures.messy_library /tmp/messy
 
+      # :8080 has the books the UI tests turn, :8081 a library as untidy as
+      # real ones are, which BookqTests/LibraryTests reads from end to end.
       - name: Start bookq (test mode)
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          BOOKQ_TEST_MODE=true BOOKQ_STATE_DIR=/tmp/bookq-state LIBRARY_DIR=/tmp/dl \
-            BOOKQ_WEB_DIR="$GITHUB_WORKSPACE/web" BOOKQ_BIND=127.0.0.1:8080 \
-            ./rust/target/debug/viewer-rs > /tmp/bookq-ios-ci-server.log 2>&1 &
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:8080/api/v1/health && exit 0 || sleep 1
+          start() { # <port> <library> <name>
+            BOOKQ_TEST_MODE=true BOOKQ_STATE_DIR="/tmp/bookq-state-$3" LIBRARY_DIR="$2" \
+              BOOKQ_THUMB_CACHE_DIR="/tmp/bookq-thumbs-$3" \
+              BOOKQ_WEB_DIR="$GITHUB_WORKSPACE/web" BOOKQ_BIND="127.0.0.1:$1" \
+              ./rust/target/debug/viewer-rs > "/tmp/bookq-ios-ci-$3.log" 2>&1 &
+          }
+          mkdir -p /tmp/bookq-state-ui /tmp/bookq-state-messy
+          start 8080 /tmp/dl ui
+          start 8081 /tmp/messy messy
+          for port in 8080 8081; do
+            for i in $(seq 1 60); do
+              curl -sf "http://127.0.0.1:$port/api/v1/health" && continue 2 || sleep 1
+            done
+            echo "the server on $port did not become healthy"
+            cat /tmp/bookq-ios-ci-*.log
+            exit 1
           done
-          echo "server did not become healthy"
-          cat /tmp/bookq-ios-ci-server.log
-          exit 1
 
       # Pairing, margins and the rules of the place to continue: pure Swift,
       # seconds on the host.
@@ -200,7 +213,7 @@ jobs:
         run: |
           START=$(date +%s)
           set +e
-          bash .github/scripts/ios-ui-test.sh http://127.0.0.1:8080
+          bash .github/scripts/ios-ui-test.sh http://127.0.0.1:8080 http://127.0.0.1:8081
           RC=$?
           set -e
           ELAPSED=$(( $(date +%s) - START ))
@@ -216,7 +229,7 @@ jobs:
         if: always()
         run: |
           mkdir -p ios/build/ios-test-results
-          cp /tmp/bookq-ios-ci-server.log ios/build/ios-test-results/server.log 2>/dev/null || true
+          cp /tmp/bookq-ios-ci-*.log ios/build/ios-test-results/ 2>/dev/null || true
 
       - name: Upload test results
         uses: actions/upload-artifact@v7

@@ -14,7 +14,9 @@
 # by the test bundle with -serverURL/-testToken arguments; nothing in
 # this script touches app credentials.
 #
-# Usage: ios-ui-test.sh [server_url]
+# Usage: ios-ui-test.sh [server_url [messy_server_url]]
+#        The second server has the library of tests/fixtures/messy_library.py;
+#        without it, BookqTests/LibraryTests is skipped.
 # Env:   DERIVED_DATA_PATH (default ~/Library/.../Bookq-ci-<worktree>),
 #        IOS_TEST_RESULTS (default ios/build/ios-test-results),
 #        IOS_DEVICE_NAME (dedicated simulator name, default "bookq-ci-tests"),
@@ -24,6 +26,7 @@ set -o pipefail
 cd "$(dirname "$0")/../.."
 
 SERVER_URL="${1:-http://127.0.0.1:8080}"
+MESSY_SERVER_URL="${2:-}"
 PROJECT="ios/Bookq.xcodeproj"
 SCHEME="Bookq"
 # Worktree ごとに DD を分ける (並列セッションの build.db 競合と単一 DD の肥大化を防ぐ)。
@@ -64,17 +67,19 @@ xcodebuild -list -project "$PROJECT" >/dev/null 2>&1 &
 # 127.0.0.1 (not localhost) forces IPv4 — on hosts where another service
 # listens on [::1]:8080 (e.g. AirPlay Receiver), localhost may resolve to ::1
 # and the health gate would hit the wrong service.
-echo "== server gate: $SERVER_URL/api/v1/health"
-for i in $(seq 1 60); do
-  if curl -sf "$SERVER_URL/api/v1/health" >/dev/null; then
-    echo "server healthy after ${i}s"
-    break
-  fi
-  if [ "$i" -eq 60 ]; then
-    echo "ERROR: server did not become healthy"
-    exit 1
-  fi
-  sleep 1
+for url in "$SERVER_URL" $MESSY_SERVER_URL; do
+  echo "== server gate: $url/api/v1/health"
+  for i in $(seq 1 60); do
+    if curl -sf "$url/api/v1/health" >/dev/null; then
+      echo "server healthy after ${i}s"
+      break
+    fi
+    if [ "$i" -eq 60 ]; then
+      echo "ERROR: server did not become healthy"
+      exit 1
+    fi
+    sleep 1
+  done
 done
 
 # --- dedicated test device ---------------------------------------------
@@ -377,30 +382,41 @@ echo "xctestrun: $XCTESTRUN"
 # health-gated so the gate and the UI tests always agree. xctestrun
 # files carry per-target EnvironmentVariables; patch BookqUITests'.
 PB=/usr/libexec/PlistBuddy
-INJECTED=0
-for cfg in 0 1 2 3; do
-  $PB -c "Print :TestConfigurations:$cfg" "$XCTESTRUN" >/dev/null 2>&1 || break
-  for t in 0 1 2 3 4; do
-    bn=$($PB -c "Print :TestConfigurations:$cfg:TestTargets:$t:BlueprintName" "$XCTESTRUN" 2>/dev/null) || break
-    [ "$bn" = "BookqUITests" ] || continue
-    envp=":TestConfigurations:$cfg:TestTargets:$t:EnvironmentVariables"
-    # The dict itself is absent when the scheme defines no env vars —
-    # create it first (the Add errors harmlessly when it exists).
-    $PB -c "Add $envp dict" "$XCTESTRUN" 2>/dev/null || true
-    if $PB -c "Add $envp:BOOKQ_UI_TEST_SERVER_URL string $SERVER_URL" "$XCTESTRUN" 2>/dev/null \
-       || $PB -c "Set $envp:BOOKQ_UI_TEST_SERVER_URL $SERVER_URL" "$XCTESTRUN" 2>/dev/null; then
-      INJECTED=1
-      echo "injected BOOKQ_UI_TEST_SERVER_URL=$SERVER_URL -> $bn"
-    fi
+# inject <test target> <variable> <value>
+inject() {
+  local cfg t bn envp done=1
+  for cfg in 0 1 2 3; do
+    $PB -c "Print :TestConfigurations:$cfg" "$XCTESTRUN" >/dev/null 2>&1 || break
+    for t in 0 1 2 3 4; do
+      bn=$($PB -c "Print :TestConfigurations:$cfg:TestTargets:$t:BlueprintName" "$XCTESTRUN" 2>/dev/null) || break
+      [ "$bn" = "$1" ] || continue
+      envp=":TestConfigurations:$cfg:TestTargets:$t:EnvironmentVariables"
+      # The dict itself is absent when the scheme defines no env vars —
+      # create it first (the Add errors harmlessly when it exists).
+      $PB -c "Add $envp dict" "$XCTESTRUN" 2>/dev/null || true
+      if $PB -c "Add $envp:$2 string $3" "$XCTESTRUN" 2>/dev/null \
+         || $PB -c "Set $envp:$2 $3" "$XCTESTRUN" 2>/dev/null; then
+        done=0
+        echo "injected $2=$3 -> $bn"
+      fi
+    done
   done
-done
-if [ "$INJECTED" != 1 ]; then
+  return "$done"
+}
+if ! inject BookqUITests BOOKQ_UI_TEST_SERVER_URL "$SERVER_URL"; then
   if [ "$SERVER_URL" != "http://127.0.0.1:8080" ]; then
     echo "ERROR: BOOKQ_UI_TEST_SERVER_URL injection failed — UI tests"
     echo "  would hit the default, not $SERVER_URL"
     exit 1
   fi
   echo "WARN: env injection failed; UI tests use default $SERVER_URL"
+fi
+# Without its address LibraryTests is skipped, which would look like a pass.
+if [ -n "$MESSY_SERVER_URL" ]; then
+  for target in BookqTests BookqUITests; do
+    inject "$target" BOOKQ_MESSY_SERVER_URL "$MESSY_SERVER_URL" \
+      || { echo "ERROR: BOOKQ_MESSY_SERVER_URL injection failed ($target)"; exit 1; }
+  done
 fi
 
 # One test-without-building invocation runs BOTH bundles from the

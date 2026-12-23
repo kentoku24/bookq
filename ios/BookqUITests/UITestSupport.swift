@@ -57,8 +57,10 @@ extension XCUIApplication {
 
 /// The test-mode server, seen from another device.
 enum Server {
-    private static func ask(_ method: String, _ path: String, _ query: [URLQueryItem], _ body: [String: Int]? = nil) async throws -> Data {
-        var c = URLComponents(string: await UITestSupport.serverURL)!
+    private static func ask(_ method: String, _ path: String, _ query: [URLQueryItem], _ body: [String: Int]? = nil,
+                            at server: String? = nil) async throws -> Data {
+        let usual = await UITestSupport.serverURL
+        var c = URLComponents(string: server ?? usual)!
         // Nothing here may ever write to a real library.
         precondition(c.host == "127.0.0.1" || c.host == "localhost")
         c.path = path
@@ -73,8 +75,8 @@ enum Server {
     }
 
     /// As if nobody had read anything yet.
-    static func forget() async throws {
-        _ = try await ask("DELETE", "/api/v1/test-positions-reset", [])
+    static func forget(at server: String? = nil) async throws {
+        _ = try await ask("DELETE", "/api/v1/test-positions-reset", [], at: server)
     }
 
     static func put(_ part: String, page: Int, of total: Int) async throws {
