@@ -26,6 +26,28 @@ uv run --with pytest --with playwright --with-requirements requirements-dev.txt 
 
 タッチスワイプ（指追従ドラッグ・モメンタム）は合成タッチイベントでの速度計算が不安定なため対象外にしている（`test_ios_swipe_synthetic` は削除済み）。実機の慣性スクロールは Simulator 手動QA（Tier2）のみ。
 
+## 乱れた蔵書
+
+蔵書のファイル名や中身は、開発者が思うほど揃っていない。`tests/fixtures/messy_library.py` は実際に見かける乱れ方を棚ごとに集めた作り物の蔵書で、棚に出るはずの作品と巻の順も一緒に書いてある。
+
+| 場所 | 確かめること |
+|---|---|
+| `tests/test_messy_library.py` | サーバーを通して、全部の作品・巻・ページが正しい順で読める。開けないものは開けないと分かる |
+| `rust/viewer-rs/src/works.rs` の `whatever_stands_beside_it_…` と `a_second_copy_…` | 乱数で組み立てた蔵書（書き方・並び・別版を混ぜる）でも作品が割れず、混ざらず、何も消えない。`SEEDS=8000` で数を増やせる |
+| `ios/BookqTests/LibraryTests.swift` | iOS アプリの読み込み処理が、全作品を最初から最後までめくり、全ページを描ける。位置としおりが別の端末に戻る |
+
+実際の蔵書で崩れが見つかったら、まず同じ形を作り名で `SHELVES` に足し、テストが落ちるのを見てから直す。
+
+### 実際の蔵書を検査する
+
+```bash
+python3 scripts/check_library.py http://127.0.0.1:8080 --books all
+```
+
+どの蔵書でも成り立つはずのこと（本がどれも棚にある、同じ題名が分かれていない、題名に巻数が残っていない、番号順に並んでいる、無傷の絵が開ける）を調べる。サーバーからは読むだけで、読書位置などは書き換えない。初めて開く本はサーバーが全ページを解析するので、`--books` を付けなければ 50 冊だけ開く。サインインが要るサーバーには `BOOKQ_TOKEN` でトークンを渡す。
+
+作品名は表示せず、`漢あ（1） - 漢.epub` のような形だけを出す。`problems` は bookq 側の不具合の疑い、`damage` はファイル側の傷みで、`problems` があると終了コードが 1 になる。
+
 ## 実行例
 
 ```bash
