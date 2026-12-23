@@ -18,6 +18,12 @@ extension UIFont {
     }
 
     /// Page numbers do not jitter while they count.
+    /// For words that share a line with something else and must not push it off.
+    @MainActor static func text(_ style: TextStyle, upTo limit: UIContentSizeCategory) -> UIFont {
+        let now = UIApplication.shared.preferredContentSizeCategory
+        return .preferredFont(forTextStyle: style, compatibleWith: UITraitCollection(preferredContentSizeCategory: min(now, limit)))
+    }
+
     static func figures(_ style: TextStyle, _ weight: Weight = .regular) -> UIFont {
         let size = UIFontDescriptor.preferredFontDescriptor(
             withTextStyle: style, compatibleWith: UITraitCollection(preferredContentSizeCategory: .large)).pointSize

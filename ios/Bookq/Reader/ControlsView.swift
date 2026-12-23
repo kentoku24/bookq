@@ -192,7 +192,7 @@ final class ControlsView: UIView {
         let s = UISegmentedControl(items: all.map(title))
         s.selectedSegmentIndex = all.firstIndex(of: now) ?? 0
         s.selectedSegmentTintColor = UIColor(white: 1, alpha: 0.22)
-        s.setTitleTextAttributes([.foregroundColor: UIColor.words], for: .normal)
+        s.setTitleTextAttributes([.foregroundColor: UIColor.words, .font: UIFont.text(.footnote, upTo: .accessibilityMedium)], for: .normal)
         s.addAction(UIAction { a in pick(all[(a.sender as! UISegmentedControl).selectedSegmentIndex]) }, for: .valueChanged)
         return s
     }

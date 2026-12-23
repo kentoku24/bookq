@@ -51,7 +51,7 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         bar.backgroundColor = .panel
         bar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bar)
-        volumes.showsMenuAsPrimaryAction = true
+        volumes.addAction(UIAction { [weak self] _ in self?.chooseVolume() }, for: .primaryActionTriggered)
         let row = UIStackView(arrangedSubviews: [
             .named("戻る", "chevron.down") { [weak self] in self?.onPick?(nil) }, volumes, marksButton,
         ])
@@ -136,11 +136,18 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         volumes.isEnabled = session.work.books.count > 1
         volumes.maximumContentSizeCategory = .extraExtraLarge
         volumes.accessibilityIdentifier = "overviewVolume"
-        volumes.menu = UIMenu(children: session.work.books.map { b in
-            UIAction(title: b.label, state: b.path == volume ? .on : .off) { [weak self] _ in self?.open(b.path) }
-        })
         marksButton.rename(onlyMarks ? "すべて" : "しおりだけ", onlyMarks ? "bookmark.fill" : "bookmark")
         grid.reloadData()
+    }
+
+    private func chooseVolume() {
+        let v = VolumesController(work: session.work, account: account, showing: volume)
+        v.onOpen = { [weak self] spot in
+            self?.dismiss(animated: true)
+            self?.open(spot.book)
+        }
+        v.asSheet()
+        present(v, animated: true)
     }
 
     private func open(_ path: LibraryPath) {
@@ -189,7 +196,7 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
 
     private var columns: CGFloat {
         let w = grid.bounds.width - grid.safeAreaInsets.left - grid.safeAreaInsets.right
-        return max(3, (w / 132).rounded(.down))
+        return max(3, (w / (w > 700 ? 168 : 132)).rounded(.down))
     }
 
     private var cellSize: CGSize {
