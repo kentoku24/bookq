@@ -2,6 +2,7 @@ import BookqCore
 import CryptoKit
 import Foundation
 import Network
+import UIKit
 
 /// Everything that belongs to one person on one server. Switching replaces it
 /// whole, so nothing begun for the old one can write into the new one.
@@ -97,7 +98,32 @@ final class Account {
         }
     }
 
+    /// The app leaves the screen.
+    func leave() {
+        sync.leave()
+        let app = UIApplication.shared
+        var stay = UIBackgroundTaskIdentifier.invalid
+        func go() {
+            app.endBackgroundTask(stay)
+            stay = .invalid
+        }
+        stay = app.beginBackgroundTask { go() }
+        Task {
+            await credentials.prolong()
+            // Back already?
+            if app.applicationState == .background { await originals.handOver() }
+            go()
+        }
+    }
+
+    func comeForward() {
+        sync.comeForward()
+        Task { await originals.takeBack() }
+        Task { await library.refresh() }
+    }
+
     func close() {
+        Task { await Courier.shared.recall() }
         keeping?.cancel()
         monitor.cancel()
         sync.close()

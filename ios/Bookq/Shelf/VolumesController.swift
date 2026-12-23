@@ -12,6 +12,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     private var usage: [LibraryPath: (files: Int, bytes: Int)] = [:]
     private var kept: Set<LibraryPath> = []
     private var shelf: Shelf
+    private let more = UIButton()
 
     init(work: Work, account: Account) {
         self.work = work
@@ -39,10 +40,9 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         var c = UIButton.Configuration.plain()
         c.image = UIImage(systemName: "ellipsis")
         c.baseForegroundColor = .words
-        let more = UIButton(configuration: c)
+        more.configuration = c
         more.accessibilityLabel = "この作品の操作"
         more.showsMenuAsPrimaryAction = true
-        more.menu = menu()
         more.setContentHuggingPriority(.required, for: .horizontal)
         more.setContentCompressionResistancePriority(.required, for: .horizontal)
         let head = UIStackView(arrangedSubviews: [words, more])
@@ -85,6 +85,20 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
 
     private func menu() -> UIMenu {
         var actions: [UIAction] = []
+        let from = shelf.start(work).flatMap { work.index(of: $0.book) } ?? 0
+        let ahead = work.books[from...].filter { !kept.contains($0.path) }.map(\.path)
+        if work.books.count > 1, !ahead.isEmpty {
+            let title = from == 0 ? "すべて端末に置く" : "\(work.books[from].label) から先を端末に置く"
+            actions.append(UIAction(title: title, image: UIImage(systemName: "arrow.down.to.line")) { [weak self] _ in
+                self?.keep(ahead, true)
+            })
+        }
+        let mine = work.books.map(\.path).filter(kept.contains)
+        if mine.count > 1 {
+            actions.append(UIAction(title: "すべて端末から外す", image: UIImage(systemName: "xmark")) { [weak self] _ in
+                self?.keep(mine, false)
+            })
+        }
         if shelf.reading.contains(where: { $0.work.id == work.id }) {
             actions.append(UIAction(title: "読みかけから外す", image: UIImage(systemName: "tray")) { [weak self] _ in
                 guard let self else { return }
@@ -124,6 +138,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
             usage = u
             kept = Set(k)
             table.reloadData()
+            more.menu = menu()
         }
     }
 
@@ -136,11 +151,13 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         let waiting = !o.isOnline ? "つながると端末に入ります" : o.isWaitingForWiFi ? "Wi-Fi につながると端末に入ります"
             : o.isCramped ? "空き容量が足りません" : "端末に入れています"
         let files = min(usage[b.path]?.files ?? 0, b.pages), whole = files >= b.pages
-        let state = shelf.isDone(b) ? "読了" : shelf.page(in: b).map { "\($0 + 1) / \(b.pages)" } ?? "\(b.pages)ページ"
-        let device = whole ? "端末にあります" : kept.contains(b.path) ? "\(waiting) \(files) / \(b.pages)" : nil
+        let read = shelf.isDone(b) ? "読了" : shelf.page(in: b).map { "\($0 + 1) / \(b.pages)" }
+        let state = whole ? "\(read ?? "\(b.pages)ページ")   端末にあります"
+            : kept.contains(b.path) ? [read, "\(waiting) \(files) / \(b.pages)"].compactMap { $0 }.joined(separator: "\n")
+            : read ?? "\(b.pages)ページ"
         let current = shelf.start(work)?.book == b.path && shelf.lastRead(work) != nil
-        cell.show(b, state: state, device: device, isKept: kept.contains(b.path), current: current, account.covers)
-        cell.onKeep = { [weak self] in self?.toggle(b) }
+        cell.show(b, state: state, isKept: kept.contains(b.path), current: current, account.covers)
+        cell.onKeep = { [weak self] in self.map { $0.keep([b.path], !$0.kept.contains(b.path)) } }
         cell.accessibilityIdentifier = "volume:\(b.label)"
         return cell
     }
@@ -152,18 +169,13 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         onOpen?(Spot(book: b.path, page: page))
     }
 
-    private func toggle(_ b: BookSummary) {
-        let on = !kept.contains(b.path)
-        account.store.setKept(b.path, on)
-        if on {
+    private func keep(_ books: [LibraryPath], _ on: Bool) {
+        let store = account.store, automatic = Set(account.automatic)
+        Task {
+            await Task.detached { for b in books { store.setKept(b, on) } }.value
+            if !on { for b in books where !automatic.contains(b) { await account.originals.remove(b) } }
             account.keepOnDevice()
             count()
-        } else {
-            Task {
-                if !account.automatic.contains(b.path) { await account.originals.remove(b.path) }
-                account.keepOnDevice()
-                count()
-            }
         }
     }
 }
@@ -207,10 +219,10 @@ private final class VolumeCell: UITableViewCell {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ b: BookSummary, state text: String, device: String?, isKept: Bool, current: Bool, _ covers: Covers) {
+    func show(_ b: BookSummary, state text: String, isKept: Bool, current: Bool, _ covers: Covers) {
         title.text = b.label
         title.font = .text(.body, current ? .bold : .medium)
-        state.text = [text, device].compactMap { $0 }.joined(separator: "   ")
+        state.text = text
         var c = UIButton.Configuration.plain()
         c.attributedTitle = AttributedString(isKept ? "端末から外す" : "端末に置く", attributes: AttributeContainer([.font: UIFont.text(.footnote)]))
         c.baseForegroundColor = isKept ? .quiet : .words

@@ -62,7 +62,14 @@ final class Credentials {
     var isSignedIn: Bool { bearer.token != nil }
 
     /// Who is signed in, as far as the token says.
-    var email: String? { bearer.token.flatMap(Self.email(in:)) }
+    var email: String? { bearer.token.flatMap(Self.claims(in:))?.sub?.lowercased() }
+
+    /// Have a token that lasts for a while without this app, if possible.
+    func prolong() async {
+        guard !refresh.isEmpty, let end = bearer.token.flatMap(Self.claims(in:))?.exp,
+              end - Date().timeIntervalSince1970 < 2400 else { return }
+        _ = await renew()
+    }
 
     func signIn() async throws {
         let verifier = Self.random(), state = Self.random()
@@ -180,14 +187,17 @@ final class Credentials {
         base64url(Data(SHA256.hash(data: Data(verifier.utf8))))
     }
 
-    private static func email(in token: String) -> String? {
+    private struct Claims: Decodable {
+        var sub: String?
+        var exp: Double?
+    }
+
+    private static func claims(in token: String) -> Claims? {
         let parts = token.split(separator: ".")
         guard parts.count >= 2 else { return nil }
         var b = parts[1].replacing("-", with: "+").replacing("_", with: "/")
         while b.count % 4 != 0 { b += "=" }
-        struct Claims: Decodable { var sub: String? }
-        return Data(base64Encoded: String(b))
-            .flatMap { try? JSONDecoder().decode(Claims.self, from: $0) }?.sub?.lowercased()
+        return Data(base64Encoded: String(b)).flatMap { try? JSONDecoder().decode(Claims.self, from: $0) }
     }
 }
 

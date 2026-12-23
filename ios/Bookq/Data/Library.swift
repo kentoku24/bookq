@@ -81,7 +81,7 @@ final class Library {
         failures += 1
         again?.cancel()
         again = Task { [weak self, failures] in
-            try? await Task.sleep(for: .seconds(min(30, 1 << min(failures, 5))))
+            try? await Task.sleep(for: .seconds(1 << min(failures, 3)))
             if !Task.isCancelled { await self?.refresh() }
         }
     }

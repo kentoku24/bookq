@@ -265,7 +265,7 @@ final class Store: @unchecked Sendable {
     }
 
     func keptBooks() -> [LibraryPath] {
-        run("SELECT path FROM books WHERE kept=1 ORDER BY used") { $0.text(0).map(LibraryPath.init) }
+        run("SELECT path FROM books WHERE kept=1 ORDER BY used, rowid") { $0.text(0).map(LibraryPath.init) }
     }
 
     // MARK: Originals on disk

@@ -359,6 +359,38 @@ final class Originals {
         }
     }
 
+    // MARK: Away from the screen
+
+    /// The app is about to be suspended: let the system fetch what is missing.
+    func handOver() async {
+        guard !closed else { return }
+        var seen = Set(running.keys)
+        var parcels: [Courier.Parcel] = []
+        for w in reading + keeping where parcels.count < 3000 && allows(w.urgency) && !has(w.ref) {
+            guard trouble[w.ref.name] == nil, seen.insert(w.ref.name).inserted else { continue }
+            var r = client.signed(client.original(w.ref.file, version: w.ref.version))
+            r.allowsConstrainedNetworkAccess = false
+            r.allowsExpensiveNetworkAccess = w.urgency < .next
+            parcels.append(.init(request: r, name: w.ref.name, book: w.ref.book))
+        }
+        guard !parcels.isEmpty else { return }
+        let home = directory.deletingLastPathComponent()
+        await Task.detached { [parcels] in Courier.shared.send(parcels, home: home) }.value
+    }
+
+    /// The app is back. What arrived in the meantime is here now.
+    func takeBack() async {
+        await Courier.shared.recall()
+        let store = store
+        let names = await Task.detached { Set(store.fileNames()) }.value
+        guard !closed, !names.isSubset(of: onDisk) else { return }
+        onDisk.formUnion(names)
+        for w in reading where names.contains(w.ref.name) { arrived.send(w.ref) }
+        recount()
+        progress.send()
+        pump()
+    }
+
     // MARK: Room
 
     private var evicting = false
