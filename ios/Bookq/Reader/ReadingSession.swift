@@ -435,6 +435,23 @@ final class ReadingSession {
 
     // MARK: What to fetch
 
+    /// Pages a fast hand may reach in the next second, nearest first.
+    func nearby() -> [(book: LoadedBook, page: Int)] {
+        var out: [(book: LoadedBook, page: Int)] = []
+        func add(_ l: Leaf?) {
+            guard let l, !l.isEnd, let b = books[l.book] else { return }
+            out += l.face.pages.map { (b, $0) }
+        }
+        var ahead: Leaf? = leaf, behind = leaf(before: leaf)
+        for i in 0..<9 {
+            add(ahead)
+            if i < 5 { add(behind) }
+            ahead = ahead.flatMap { leaf(after: $0) }
+            behind = behind.flatMap { leaf(before: $0) }
+        }
+        return out
+    }
+
     /// Pages in the order the reader will need them.
     func wants() -> [Originals.Want] {
         var out: [Originals.Want] = []
