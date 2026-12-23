@@ -414,11 +414,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             self?.dismiss(animated: true)
             self?.open(w, spot)
         }
-        v.overrideUserInterfaceStyle = .dark
-        if let s = v.sheetPresentationController {
-            s.detents = w.books.count > 5 ? [.medium(), .large()] : [.medium()]
-            s.prefersGrabberVisible = true
-        }
+        v.asSheet()
         present(v, animated: true)
     }
 }

@@ -14,8 +14,12 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     private var shelf: Shelf
     private let more = UIButton()
 
-    init(work: Work, account: Account) {
+    /// Only looking for a page: the volume in view now.
+    private let showing: LibraryPath?
+
+    init(work: Work, account: Account, showing: LibraryPath? = nil) {
         self.work = work
+        self.showing = showing
         self.account = account
         shelf = account.library.shelf
         super.init(nibName: nil, bundle: nil)
@@ -23,6 +27,16 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func asSheet() {
+        overrideUserInterfaceStyle = .dark
+        guard let s = sheetPresentationController else { return }
+        s.detents = work.books.count > 5 ? [.medium(), .large()] : [.medium()]
+        s.prefersGrabberVisible = true
+    }
+
+    /// The volume to point out.
+    private var current: LibraryPath? { showing ?? (shelf.lastRead(work) == nil ? nil : shelf.start(work)?.book) }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -77,7 +91,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         super.viewDidLayoutSubviews()
         guard !scrolled, table.bounds.height > 0 else { return }
         scrolled = true
-        if let s = shelf.start(work), let i = work.index(of: s.book), i > 2 {
+        if let i = current.flatMap(work.index(of:)), i > 2 {
             table.layoutIfNeeded()
             table.scrollToRow(at: IndexPath(row: i, section: 0), at: .middle, animated: false)
         }
@@ -99,6 +113,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
                 self?.keep(mine, false)
             })
         }
+        if showing != nil { return UIMenu(children: actions) }
         if shelf.reading.contains(where: { $0.work.id == work.id }) {
             actions.append(UIAction(title: "読みかけから外す", image: UIImage(systemName: "tray")) { [weak self] _ in
                 guard let self else { return }
@@ -138,7 +153,9 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
             usage = u
             kept = Set(k)
             table.reloadData()
-            more.menu = menu()
+            let menu = menu()
+            more.menu = menu
+            more.isHidden = menu.children.isEmpty
         }
     }
 
@@ -155,8 +172,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         let state = whole ? "\(read ?? "\(b.pages)ページ")   端末にあります"
             : kept.contains(b.path) ? [read, "\(waiting) \(files) / \(b.pages)"].compactMap { $0 }.joined(separator: "\n")
             : read ?? "\(b.pages)ページ"
-        let current = shelf.start(work)?.book == b.path && shelf.lastRead(work) != nil
-        cell.show(b, state: state, isKept: kept.contains(b.path), current: current, account.covers)
+        cell.show(b, state: state, isKept: kept.contains(b.path), current: current == b.path, account.covers)
         cell.onKeep = { [weak self] in self.map { $0.keep([b.path], !$0.kept.contains(b.path)) } }
         cell.accessibilityIdentifier = "volume:\(b.label)"
         return cell
@@ -201,7 +217,6 @@ private final class VolumeCell: UITableViewCell {
         keep.addAction(UIAction { [weak self] _ in self?.onKeep?() }, for: .touchUpInside)
         keep.setContentHuggingPriority(.required, for: .horizontal)
         keep.setContentCompressionResistancePriority(.required, for: .horizontal)
-        keep.maximumContentSizeCategory = .extraExtraLarge
         let row = UIStackView(arrangedSubviews: [cover, words, keep])
         row.spacing = 14
         row.alignment = .center
@@ -224,7 +239,7 @@ private final class VolumeCell: UITableViewCell {
         title.font = .text(.body, current ? .bold : .medium)
         state.text = text
         var c = UIButton.Configuration.plain()
-        c.attributedTitle = AttributedString(isKept ? "端末から外す" : "端末に置く", attributes: AttributeContainer([.font: UIFont.text(.footnote)]))
+        c.attributedTitle = AttributedString(isKept ? "端末から外す" : "端末に置く", attributes: AttributeContainer([.font: UIFont.text(.footnote, upTo: .accessibilityMedium)]))
         c.baseForegroundColor = isKept ? .quiet : .words
         keep.configuration = c
         loading?.cancel()

@@ -27,7 +27,7 @@ final class Preferences {
         var title: String {
             switch self {
             case .auto: "自動"
-            case .single: "1ページずつ"
+            case .single: "1ページ"
             case .pair: "見開き"
             }
         }
