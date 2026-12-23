@@ -23,7 +23,15 @@ final class Courier: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         var book: LibraryPath
     }
 
+    /// A page has come, for whoever has this account open.
+    @MainActor static let landed = Event<(home: String, name: String)>()
+    /// Everything that was asked for has come or failed; the app may run for
+    /// a moment.
+    @MainActor var whenDone: (() async -> Void)?
+
     private let lock = NSLock()
+    /// Changes with every recall.
+    private var turn = 0
     private var stores: [String: Store] = [:]
     private var done: (@Sendable () -> Void)?
     private var session: URLSession!
@@ -41,20 +49,33 @@ final class Courier: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
     }
 
-    /// `home`: the account's folder.
-    func send(_ parcels: [Parcel], home: URL) {
+    var now: Int { lock.withLock { turn } }
+
+    /// `home`: the account's folder. Stops when the app has taken over again
+    /// since `turn`.
+    func send(_ parcels: [Parcel], home: URL, turn mine: Int) {
         for p in parcels {
             let slip = Slip(home: home.lastPathComponent, name: p.name, book: p.book)
             guard let data = try? JSONEncoder().encode(slip) else { continue }
-            let t = session.downloadTask(with: p.request)
-            t.taskDescription = String(decoding: data, as: UTF8.self)
-            t.resume()
+            let sent = lock.withLock { () -> Bool in
+                guard turn == mine else { return false }
+                let t = session.downloadTask(with: p.request)
+                t.taskDescription = String(decoding: data, as: UTF8.self)
+                t.resume()
+                return true
+            }
+            if !sent { return }
         }
     }
 
     /// The app takes over again.
-    func recall() async {
-        for t in await session.allTasks { t.cancel() }
+    @MainActor func recall() async {
+        let mine = lock.withLock { () -> Int in
+            turn += 1
+            return turn
+        }
+        let all = await session.allTasks
+        if now == mine { for t in all { t.cancel() } }
     }
 
     /// The app was woken because everything has arrived.
@@ -81,6 +102,7 @@ final class Courier: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         try? files.removeItem(at: target)
         guard (try? files.moveItem(at: temp, to: target)) != nil else { return }
         store(slip.home).addFile(slip.name, book: slip.book, bytes: size)
+        Task { @MainActor in Self.landed.send((slip.home, slip.name)) }
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -88,6 +110,10 @@ final class Courier: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
             defer { self.done = nil }
             return self.done
         }
-        if let done { DispatchQueue.main.async(execute: done) }
+        guard let done else { return }
+        Task { @MainActor in
+            await whenDone?()
+            done()
+        }
     }
 }

@@ -21,7 +21,9 @@ public struct Cropping: Hashable, Sendable {
         func usual(_ side: (Margins) -> Double) -> Double {
             let given = pages.map { side($0.trim) }.filter { $0 > 0.01 }.sorted()
             guard given.count * 4 >= pages.count, !given.isEmpty else { return 0 }
-            return min(given[given.count / 2] + 0.005, Self.most)
+            // What nearly all pages have, not the middle one: then they are all
+            // cut alike, and the art does not grow and shrink from turn to turn.
+            return min(given[given.count / 5] + 0.005, Self.most)
         }
         limit = Margins(left: usual(\.left), top: usual(\.top),
                         right: usual(\.right), bottom: usual(\.bottom))
@@ -75,12 +77,14 @@ public struct FaceLayout: Hashable, Sendable {
                                crop: CGRect(x: x0 / a, y: y0, width: (x1 - x0) / a, height: y1 - y0))]
             return
         }
-        // Two pages at the same height; only the outer margins may go, and
+        // Two pages at the same height; only the outer margins may go, both
+        // alike so that the gutter stays in the middle of the screen, and
         // top and bottom together so that the lines of panels stay level.
         let right = all[face.first], left = all[face.last]
         let mr = cropping.margins(of: right), ml = cropping.margins(of: left)
         let ar = right.aspect, al = left.aspect
-        var x0 = ml.left * al, x1 = al + (1 - mr.right) * ar
+        let outer = min(ml.left, mr.right)
+        var x0 = outer * al, x1 = al + (1 - outer) * ar
         var y0 = min(mr.top, ml.top), y1 = 1 - min(mr.bottom, ml.bottom)
         let gap = right.join > 1 ? 0 : hairline
         let scale = min((screen.width - gap) / (x1 - x0), screen.height / (y1 - y0))

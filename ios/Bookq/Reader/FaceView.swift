@@ -348,12 +348,11 @@ final class EndView: UIView {
         let p = NSMutableParagraphStyle()
         p.alignment = .center
         p.lineSpacing = 8
-        let text = NSMutableAttributedString(string: "\(last.isEmpty ? work : last)まで読みました\n", attributes: [
-            .font: UIFont.preferredFont(forTextStyle: .title3), .foregroundColor: UIColor(white: 0.78, alpha: 1),
-            .paragraphStyle: p,
+        let text = NSMutableAttributedString(string: "\(last.isEmpty ? "\(work)を読み終えました" : "\(last)まで読みました")\n", attributes: [
+            .font: UIFont.text(.title3, .semibold), .foregroundColor: UIColor.words, .paragraphStyle: p,
         ])
-        text.append(NSAttributedString(string: "続きが届いたら、棚のいちばん上に出ます", attributes: [
-            .font: UIFont.preferredFont(forTextStyle: .footnote), .foregroundColor: UIColor(white: 0.5, alpha: 1),
+        text.append(NSAttributedString(string: "\(last.isEmpty ? "" : "続きが届いたら、棚のいちばん上に出ます\n")もう一度めくると棚に戻ります", attributes: [
+            .font: UIFont.preferredFont(forTextStyle: .subheadline), .foregroundColor: UIColor.quiet,
             .paragraphStyle: p,
         ]))
         label.attributedText = text

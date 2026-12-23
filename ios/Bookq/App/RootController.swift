@@ -73,6 +73,7 @@ final class RootController: UIViewController, ReaderHost {
         // the network.
         if let o = a.open, o.reading, let work = a.openWork, work.index(of: o.spot.book) != nil {
             show(ReadingSession(account: a, work: work, spot: o.spot, back: o.back, stamp: o.stamp), animated: false)
+            reader?.reminds = Clock.stamp() - o.stamp > Self.while_ * 1000
         }
         Task {
             await a.sync.pull()
@@ -250,8 +251,12 @@ final class RootController: UIViewController, ReaderHost {
         guard let account else { return }
         if let left, left.timeIntervalSinceNow < -120 { reader?.session.rest() }
         account.comeForward()
+        if let left, left.timeIntervalSinceNow < -Double(Self.while_) { reader?.remind() }
         if reader != nil { vigil.reading(true) }
     }
+
+    /// Seconds after which a reader may have forgotten which book is open.
+    private static let while_ = 3 * 3600
 
     func leave() {
         left = .now

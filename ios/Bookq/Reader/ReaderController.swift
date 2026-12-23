@@ -94,7 +94,7 @@ final class ReaderController: UIViewController, PagerDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        guard view.bounds.size != pager.bounds.size || !arranged else { placeNotice(); return }
+        guard view.bounds.size != pager.bounds.size || !arranged else { makeWay(); placeNotice(); return }
         let first = !arranged
         arranged = true
         arrange()
@@ -102,10 +102,32 @@ final class ReaderController: UIViewController, PagerDelegate {
         if first, session.way.back != nil || session.elsewhere != nil {
             offered = session.elsewhere
             offer()
+        } else if first, reminds {
+            remind()
         }
+        makeWay()
         placeNotice()
     }
     private var arranged = false
+
+    /// It has been a while: which book is this?
+    var reminds = false
+    func remind() {
+        guard !notice.hasAction, !session.leaf.isEnd else { return }
+        let label = session.label(session.leaf.book)
+        notice.show(label.isEmpty ? session.work.title : "\(session.work.title)  \(label)", for: 2.5, action: nil)
+        placeNotice()
+    }
+
+    /// The page moves up from behind the controls as far as there is room.
+    private func makeWay() {
+        var up: CGFloat = 0
+        if controlsShown, let v = pager.current, !v.isEnlarged, let h = v.layout?.size.height {
+            let room = (view.bounds.height - h) / 2
+            up = max(0, min(controls.bounds.height - room, room - view.safeAreaInsets.top))
+        }
+        pager.transform = up > 0 ? CGAffineTransform(translationX: 0, y: -up.rounded()) : .identity
+    }
 
     /// Decide between one page and two for the shape of the screen.
     private func arrange() {
@@ -122,6 +144,7 @@ final class ReaderController: UIViewController, PagerDelegate {
         }
         session.setPaired(paired)
         pager.zoom = Preferences.shared.zoom(wide: wide)
+        pager.transform = .identity
         if pager.bounds.size == size { pager.reset() } else { pager.frame = CGRect(origin: .zero, size: size) }
         pager.layoutIfNeeded()
         fetch()
@@ -314,6 +337,7 @@ final class ReaderController: UIViewController, PagerDelegate {
         setNeedsUpdateOfHomeIndicatorAutoHidden()
         UIView.animate(springDuration: 0.28, bounce: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
             self.view.layoutIfNeeded()
+            self.makeWay()
             if self.session.way.back != nil || self.notice.hasAction { self.offer() } else { self.placeNotice() }
         } completion: { _ in
             if !self.controlsShown { self.controls.isHidden = true }
@@ -362,11 +386,12 @@ final class ReaderController: UIViewController, PagerDelegate {
     private func speak() {
         let leaf = session.leaf
         if leaf.isEnd {
-            pager.accessibilityLabel = "\(session.label(leaf.book))まで読みました"
+            let last = session.label(leaf.book)
+            pager.accessibilityLabel = "\(last.isEmpty ? "\(session.work.title)を読み終えました" : "\(last)まで読みました")。もう一度めくると棚に戻ります"
             pager.accessibilityValue = nil
         } else {
             pager.accessibilityLabel = [session.work.title, session.label(leaf.book), session.chapter]
-                .compactMap { $0 }.joined(separator: " ")
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
             let pages = leaf.face.pages.map { "\($0 + 1)" }.joined(separator: "、")
             pager.accessibilityValue = "\(pages)ページ、全\(session.current.count)ページ"
         }
@@ -420,7 +445,7 @@ final class ReaderController: UIViewController, PagerDelegate {
 /// One line at the bottom of the page that leaves by itself.
 @MainActor
 final class NoticeView: UIControl {
-    private let label = UILabel(.text(.subheadline, .medium), lines: 0)
+    private let label = UILabel(.text(.callout, .semibold), lines: 0)
     private var action: (() -> Void)?
     private var leaving: Task<Void, Never>?
     private var shown = false

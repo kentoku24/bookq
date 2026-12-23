@@ -1,4 +1,5 @@
 import BookqCore
+import ImageIO
 import UIKit
 
 /// Covers for the shelf: small, cached on disk, fetched as they scroll by.
@@ -26,8 +27,15 @@ final class Covers {
         memory.object(forKey: name(file, version, width) as NSString)
     }
 
+    /// The cover of a volume; out of reach of the server, made from its first
+    /// page if that is on the device.
+    func image(of b: BookSummary, width: Int = 400) async -> UIImage? {
+        let ref = PageRef(book: b.path, file: b.cover, version: b.v)
+        return await image(b.cover, version: b.v, width: width, original: originals.has(ref) ? originals.url(ref) : nil)
+    }
+
     /// `width` is one of the server's: 200, 400 or 800.
-    func image(_ file: LibraryPath, version: String, width: Int = 400) async -> UIImage? {
+    func image(_ file: LibraryPath, version: String, width: Int = 400, original: URL? = nil) async -> UIImage? {
         let name = name(file, version, width)
         if let i = memory.object(forKey: name as NSString) { return i }
         if let t = loading[name] { return await t.value }
@@ -35,6 +43,7 @@ final class Covers {
         let task = Task.detached(priority: .userInitiated) { () -> UIImage? in
             func decode(_ d: Data) -> UIImage? { UIImage(data: d)?.preparingForDisplay() }
             if let d = try? Data(contentsOf: disk), let i = decode(d) { return i }
+            if let original, let i = Self.shrink(original, to: width) { return i }
             for wait in [0.0, 1, 4] {
                 if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
                 await originals.quiet(.rest)
@@ -53,5 +62,12 @@ final class Covers {
                              cost: Int(image.size.width * image.size.height * image.scale * image.scale) * 4)
         }
         return image
+    }
+
+    private nonisolated static func shrink(_ url: URL, to width: Int) -> UIImage? {
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                       kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: width * 3 / 2] as CFDictionary
+        return CGImageSourceCreateWithURL(url as CFURL, nil)
+            .flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, options) }.map { UIImage(cgImage: $0) }
     }
 }

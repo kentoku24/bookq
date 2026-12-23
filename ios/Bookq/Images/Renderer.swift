@@ -120,6 +120,23 @@ final class Picture: @unchecked Sendable {
         self.height = height
     }
 
+    /// How much changes from one point to the next, row by row.
+    func liveliness() -> [Double] {
+        surface.lock(options: .readOnly, seed: nil)
+        defer { surface.unlock(options: .readOnly, seed: nil) }
+        let row = surface.bytesPerRow, p = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+        return (0..<height).map { y in
+            guard y > 0, width > 1 else { return 0 }
+            var sum = 0
+            for x in 1..<width {
+                // Green stands for all of it.
+                let v = Int(p[y * row + x * 4 + 1])
+                sum += abs(v - Int(p[y * row + x * 4 - 3])) + abs(v - Int(p[(y - 1) * row + x * 4 + 1]))
+            }
+            return Double(sum) / Double(width)
+        }
+    }
+
     fileprivate func write(_ body: (inout vImage_Buffer) -> Bool) -> Bool {
         surface.lock(options: [], seed: nil)
         defer { surface.unlock(options: [], seed: nil) }

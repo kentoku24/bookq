@@ -65,10 +65,14 @@ final class Credentials {
     var email: String? { bearer.token.flatMap(Self.claims(in:))?.sub?.lowercased() }
 
     /// Have a token that lasts for a while without this app, if possible.
-    func prolong() async {
-        guard !refresh.isEmpty, let end = bearer.token.flatMap(Self.claims(in:))?.exp,
-              end - Date().timeIntervalSince1970 < 2400 else { return }
-        _ = await renew()
+    /// False when there is none that the server would accept.
+    func prolong() async -> Bool {
+        func left() -> Double {
+            guard let token = bearer.token, let end = Self.claims(in: token)?.exp else { return .infinity }
+            return end - Date().timeIntervalSince1970
+        }
+        if left() < 2400, !refresh.isEmpty { _ = await renew() }
+        return left() > 60
     }
 
     func signIn() async throws {
