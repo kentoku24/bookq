@@ -107,7 +107,7 @@ final class Credentials {
     func renew() async -> String? {
         if let renewal { return await renewal.value }
         guard !refresh.isEmpty else {
-            if bearer.token != nil { onExpired?() }
+            onExpired?()
             return nil
         }
         let started = epoch, token = refresh
@@ -119,7 +119,11 @@ final class Credentials {
                 return r.access_token
             } catch Failure.refused(let status) where status == 400 || status == 401 {
                 guard started == epoch else { return nil }
-                signOut()
+                // Whose books these are is still known: the old access token
+                // says so, and that is all it is good for now.
+                epoch += 1
+                refresh = ""
+                save()
                 onExpired?()
                 return nil
             } catch {
@@ -140,7 +144,12 @@ final class Credentials {
         epoch += 1
         bearer.token = r.access_token
         refresh = r.refresh_token ?? ""
-        let pair = TokenPair(server: server.absoluteString, access: r.access_token, refresh: refresh)
+        save()
+    }
+
+    private func save() {
+        guard let access = bearer.token else { return }
+        let pair = TokenPair(server: server.absoluteString, access: access, refresh: refresh)
         if let data = try? JSONEncoder().encode(pair) {
             try? KeychainStore.save(token: String(decoding: data, as: UTF8.self), account: keychainAccount)
         }

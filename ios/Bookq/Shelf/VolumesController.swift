@@ -132,9 +132,12 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     func tableView(_ t: UITableView, cellForRowAt i: IndexPath) -> UITableViewCell {
         let cell = t.dequeueReusableCell(withIdentifier: "volume", for: i) as! VolumeCell
         let b = work.books[i.row]
+        let o = account.originals
+        let waiting = !o.isOnline ? "つながると端末に入ります" : o.isWaitingForWiFi ? "Wi-Fi につながると端末に入ります"
+            : o.isCramped ? "空き容量が足りません" : "端末に入れています"
         let files = min(usage[b.path]?.files ?? 0, b.pages), whole = files >= b.pages
         let state = shelf.isDone(b) ? "読了" : shelf.page(in: b).map { "\($0 + 1) / \(b.pages)" } ?? "\(b.pages)ページ"
-        let device = whole ? "端末にあります" : kept.contains(b.path) ? "端末に入れています \(files) / \(b.pages)" : nil
+        let device = whole ? "端末にあります" : kept.contains(b.path) ? "\(waiting) \(files) / \(b.pages)" : nil
         let current = shelf.start(work)?.book == b.path && shelf.lastRead(work) != nil
         cell.show(b, state: state, device: device, isKept: kept.contains(b.path), current: current, account.covers)
         cell.onKeep = { [weak self] in self?.toggle(b) }

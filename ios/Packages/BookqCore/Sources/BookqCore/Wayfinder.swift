@@ -43,7 +43,9 @@ public struct Wayfinder: Hashable, Sendable {
         return true
     }
 
-    public mutating func jump(to spot: Spot) {
+    /// `sure`: they mean to read on there, and only want a way back in case
+    /// it was a mistake. The first turn settles it.
+    public mutating func jump(to spot: Spot, sure: Bool = false) {
         guard spot != here else { return }
         if spot == back {
             back = nil
@@ -51,8 +53,11 @@ public struct Wayfinder: Hashable, Sendable {
             back = here
         }
         here = spot
-        steady = 0
+        steady = sure ? Self.settling - 1 : 0
     }
+
+    /// The device was laid aside for a while; picking it up is a new start.
+    public mutating func rest() { moved = false }
 
     public mutating func goBack() {
         guard let b = back else { return }
@@ -61,8 +66,7 @@ public struct Wayfinder: Hashable, Sendable {
         steady = 0
     }
 
-    /// Another device is further along and the reader has not touched this
-    /// one yet: continue there.
+    /// This is the place now, and there is no way back from it.
     public mutating func follow(_ spot: Spot) {
         here = spot
         back = nil

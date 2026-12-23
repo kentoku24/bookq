@@ -6,6 +6,7 @@ import UIKit
 final class ShelfController: UIViewController, UICollectionViewDelegate, UISearchTextFieldDelegate {
     var onOpen: ((Work, Spot) -> Void)?
     var onSettings: (() -> Void)?
+    var onSignIn: (() -> Void)?
     var needsSignIn = false { didSet { if isViewLoaded { showNews() } } }
 
     private enum Section: Hashable { case reading, more, works }
@@ -29,6 +30,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     private let bar = UIView()
     private let field = UISearchTextField()
     private let news = UILabel(.text(.footnote), .quiet, lines: 0)
+    private lazy var signIn = UIButton(configuration: .plain(), primaryAction: UIAction { [weak self] _ in self?.onSignIn?() })
     private let empty = UILabel(.text(.body), .quiet, lines: 0)
     private lazy var sort = UIButton.named("並べ替え", "arrow.up.arrow.down") {}
 
@@ -65,7 +67,21 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             l.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(l)
         }
+        var c = UIButton.Configuration.filled()
+        c.attributedTitle = AttributedString("サインインし直す", attributes: AttributeContainer([.font: UIFont.text(.subheadline, .semibold)]))
+        c.baseBackgroundColor = .words
+        c.baseForegroundColor = .ink
+        signIn.configuration = c
+        signIn.translatesAutoresizingMaskIntoConstraints = false
+        signIn.isHidden = true
+        view.addSubview(signIn)
+        let above = news.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10)
+        above.priority = .defaultHigh
+        newsAboveButton = news.bottomAnchor.constraint(equalTo: signIn.topAnchor, constant: -8)
         NSLayoutConstraint.activate([
+            signIn.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            signIn.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -12),
+            above,
             grid.topAnchor.constraint(equalTo: view.topAnchor),
             grid.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -74,7 +90,6 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             empty.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -40),
             empty.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -56),
             news.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            news.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
             news.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -56),
         ])
         makeSource()
@@ -205,6 +220,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     }
 
     private var cannot: Task<Void, Never>?
+    private var newsAboveButton: NSLayoutConstraint?
 
     private var isCutOff: Bool { !account.originals.isOnline || account.library.isStale }
 
@@ -234,8 +250,10 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
 
     private func showNews() {
         let library = account.library
+        signIn.isHidden = !needsSignIn
+        newsAboveButton?.isActive = needsSignIn
         guard cannot == nil else { return }
-        news.text = needsSignIn ? "サインインの期限が切れました。設定から入り直してください"
+        news.text = needsSignIn ? "サインインの期限が切れました。端末にある本は読めます"
             : isCutOff && library.isLoaded ? "サーバーにつながりません。端末にある本は読めます" : nil
         empty.text = !library.isLoaded ? (library.isStale ? "サーバーにつながりません" : nil)
             : library.works.isEmpty ? "まだ本がありません"

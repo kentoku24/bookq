@@ -38,6 +38,15 @@ import Testing
         #expect(w.kept == at(8) && w.back == nil)
     }
 
+    @Test func goingOnWhereAnotherDeviceStoppedSettlesWithTheFirstTurn() {
+        var w = Wayfinder(at: at(3))
+        w.jump(to: at(40), sure: true)
+        #expect(w.back == at(3))
+        let t = w.turn(to: at(41), forward: true)
+        #expect(t)
+        #expect(w.kept == at(41) && w.back == nil)
+    }
+
     @Test func turningBackToTheOldPlaceEndsTheVisit() {
         var w = Wayfinder(at: at(48))
         w.jump(to: at(47))

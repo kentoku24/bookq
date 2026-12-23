@@ -4,8 +4,11 @@ import UIKit
 @MainActor
 protocol ReaderHost: AnyObject {
     func readerWantsToClose(_ reader: ReaderController)
+    /// Go on in another book.
+    func readerWantsToOpen(_ work: Work, _ spot: Spot)
     /// The reader is being pulled away, `y` points so far.
     func readerPulled(_ y: CGFloat)
+    /// True when the screen was dark and this only woke it.
     func readerTouched() -> Bool
 }
 
@@ -28,10 +31,12 @@ final class ReaderController: UIViewController, PagerDelegate {
         self.session = session
         account = session.account
         pictures = Pictures(originals: session.account.originals)
+        shownBook = session.leaf.book
         super.init(nibName: nil, bundle: nil)
         session.onMove = { [weak self] in self?.moved() }
-        session.onRegroup = { [weak self] in
-            self?.pager.regroup()
+        session.onRegroup = { [weak self] asked in
+            self?.pager.regroup(now: asked)
+            ExternalScreen.shared.regroup()
             self?.fetch()
         }
         session.changed.listen(self) { [weak self] in self?.sessionChanged() }
@@ -90,8 +95,14 @@ final class ReaderController: UIViewController, PagerDelegate {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard view.bounds.size != pager.bounds.size || !arranged else { placeNotice(); return }
+        let first = !arranged
         arranged = true
         arrange()
+        // Opened again at launch, perhaps where another device went on.
+        if first, session.way.back != nil || session.elsewhere != nil {
+            offered = session.elsewhere
+            offer()
+        }
         placeNotice()
     }
     private var arranged = false
@@ -116,12 +127,19 @@ final class ReaderController: UIViewController, PagerDelegate {
         fetch()
         speak()
         ExternalScreen.shared.reset()
+        waitForPage()
         if let v = pager.current { PerfMonitor.shared?.opened(v) }
     }
 
     private func fetch() { account.originals.want(session.wants()) }
 
+    private var closed = false
+
+    /// Before it leaves the screen: the next book may be opened while this
+    /// one is still sliding away.
     func willClose() {
+        guard !closed else { return }
+        closed = true
         session.close()
         account.originals.want([])
         waiting?.cancel()
@@ -132,8 +150,7 @@ final class ReaderController: UIViewController, PagerDelegate {
     /// The system wants memory back: everything not on screen can be redrawn.
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        pictures.drop()
-        pager.refreshPictures(animated: false)
+        pager.slim()
     }
 
     // MARK: Session
@@ -143,19 +160,29 @@ final class ReaderController: UIViewController, PagerDelegate {
         fetch()
         speak()
         ExternalScreen.shared.reset()
+        shownBook = session.leaf.book
         offer()
+        waitForPage()
     }
 
     private func sessionChanged() {
         if controlsShown { controls.refresh() }
-        if session.elsewhere != nil { offer() }
+        if session.elsewhere != offered {
+            offered = session.elsewhere
+            offer()
+        }
         overview?.refresh()
     }
+    private var offered: ReadingSession.Elsewhere?
 
     /// What the reader may want to do next, if anything.
     private func offer() {
-        if let spot = session.elsewhere {
-            notice.show("別の端末の続き  \(session.name(spot))へ", for: 10) { [weak self] in self?.session.followElsewhere() }
+        if let e = session.elsewhere {
+            notice.show("別の端末の続き  \(session.name(e))へ", for: 10) { [weak self] in
+                guard let self else { return }
+                notice.hide()
+                e.work.id == session.work.id ? session.followElsewhere() : host?.readerWantsToOpen(e.work, e.spot)
+            }
         } else if let back = session.way.back {
             notice.show("\(session.name(back))へ戻る", for: controlsShown ? nil : 5) { [weak self] in
                 self?.notice.hide()
@@ -173,43 +200,60 @@ final class ReaderController: UIViewController, PagerDelegate {
     }
 
     private var waiting: Task<Void, Never>?
+    /// What the notice says about the page that does not come.
+    private var excuse: String?
 
     /// A page that does not come needs a reason.
     private func waitForPage() {
         waiting?.cancel()
-        guard pager.current?.isSharp != true else { return }
+        if excuse != nil { notice.hide() }
+        excuse = nil
+        guard pager.current?.isSharp != true, !session.leaf.isEnd else { return }
         waiting = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled, let self, pager.current?.isSharp != true, !session.leaf.isEnd else { return }
-            let gone = session.current.refs[session.leaf.face.first].map(account.originals.isMissing) ?? false
-            if gone {
-                notice.show("このページは読み込めませんでした", for: 4, action: nil)
-            } else if !account.originals.isOnline {
-                notice.show("圏外です。このページはまだ端末にありません", for: 4, action: nil)
-            } else {
-                return
+            for beat in 1... {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self else { return }
+                if pager.current?.isSharp == true {
+                    if excuse != nil { notice.hide() }
+                    excuse = nil
+                    return
+                }
+                guard beat >= 5, let e = reason(late: beat >= 14), e != excuse, !notice.hasAction else { continue }
+                excuse = e
+                notice.show(e, for: nil, action: nil)
+                placeNotice()
             }
-            placeNotice()
         }
+    }
+
+    private func reason(late: Bool) -> String? {
+        let o = account.originals
+        let ref = session.current.refs[session.leaf.face.first]
+        if let ref, o.isMissing(ref) { return "このページは読み込めませんでした" }
+        if !o.isOnline { return "圏外です。このページはまだ端末にありません" }
+        if account.library.isStale || ref.map(o.isStuck) == true { return "サーバーにつながりません。このページはまだ端末にありません" }
+        return late ? "ページが届くのを待っています" : nil
     }
 
     // MARK: Pager
 
-    func pagerShouldIgnoreTap() -> Bool { ignoring }
-    private var ignoring = false
-
-    func pagerDidTouch() { ignoring = host?.readerTouched() ?? false }
-
     func pagerTappedMiddle() { setControls(!controlsShown) }
 
     func pagerTurned(to leaf: Leaf, forward: Bool) {
+        _ = host?.readerTouched()
         if controlsShown { setControls(false) }
         fetch()
         speak()
         ExternalScreen.shared.turned(forward: forward)
         waitForPage()
-        if leaf.isEnd { notice.hide(); return }
-        if leaf.book != shownBook {
+        if leaf.isEnd {
+            endSince = CACurrentMediaTime()
+            notice.hide()
+            return
+        }
+        if session.elsewhere != nil {
+            // Stays until it is answered or leaves by itself.
+        } else if leaf.book != shownBook {
             notice.show(session.label(leaf.book), for: 1.6, action: nil)
             placeNotice()
         } else if session.way.back == nil, notice.hasAction {
@@ -217,11 +261,17 @@ final class ReaderController: UIViewController, PagerDelegate {
         }
         shownBook = leaf.book
     }
-    private lazy var shownBook = session.leaf.book
+    private var shownBook: LibraryPath
+    private var endSince = 0.0
 
     func pagerHitEnd(forward: Bool) {
-        // Going on after the last volume means being done with the book.
-        if forward, session.leaf.isEnd { host?.readerWantsToClose(self) }
+        // Going on after the last volume means being done with the book. Not
+        // for someone who is still tapping through its last pages: they have
+        // to stop for a moment first.
+        guard forward, session.leaf.isEnd else { return }
+        let now = CACurrentMediaTime(), paused = now - endSince > 0.5
+        endSince = now
+        if paused { host?.readerWantsToClose(self) }
     }
 
     func pagerPulled(_ y: CGFloat, _ velocity: CGFloat, _ state: UIGestureRecognizer.State) {
@@ -230,6 +280,8 @@ final class ReaderController: UIViewController, PagerDelegate {
             if controlsShown, abs(y) > 12 { setControls(false) }
             host?.readerPulled(max(0, y))
         default:
+            // Taken away by the system: nobody let go.
+            guard state == .ended else { host?.readerPulled(0); return }
             if y > 90 || (y > 24 && velocity > 700) {
                 host?.readerWantsToClose(self)
             } else {
@@ -354,8 +406,8 @@ final class ReaderController: UIViewController, PagerDelegate {
         ]
     }
 
-    @objc private func keyForward() { key { pager.advance(true) } }
-    @objc private func keyBack() { key { pager.advance(false) } }
+    @objc private func keyForward() { key { overview?.scroll(true) ?? pager.advance(true) } }
+    @objc private func keyBack() { key { overview?.scroll(false) ?? pager.advance(false) } }
     @objc private func keyOverview() { key { overview == nil ? openOverview() : closeOverview() } }
     @objc private func keyMark() { key { session.toggleMark() } }
     @objc private func keyClose() { key { _ = accessibilityPerformEscape() } }
@@ -368,7 +420,7 @@ final class ReaderController: UIViewController, PagerDelegate {
 /// One line at the bottom of the page that leaves by itself.
 @MainActor
 final class NoticeView: UIControl {
-    private let label = UILabel(.text(.subheadline, .medium))
+    private let label = UILabel(.text(.subheadline, .medium), lines: 0)
     private var action: (() -> Void)?
     private var leaving: Task<Void, Never>?
     private var shown = false

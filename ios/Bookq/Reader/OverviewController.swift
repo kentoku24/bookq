@@ -99,6 +99,14 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         if session[volume] != nil { reload() }
     }
 
+    /// By the keyboard: about a screenful.
+    func scroll(_ forward: Bool) {
+        let i = grid.adjustedContentInset, h = grid.bounds.height - i.top - i.bottom
+        let most = max(-i.top, grid.contentSize.height - grid.bounds.height + i.bottom)
+        let y = min(max(grid.contentOffset.y + h * (forward ? 0.8 : -0.8), -i.top), most)
+        grid.setContentOffset(CGPoint(x: 0, y: y), animated: true)
+    }
+
     private func reload() {
         let b = book
         marks = b.isGuess ? [] : account.library.marks(in: b.book)

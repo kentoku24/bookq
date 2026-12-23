@@ -45,7 +45,10 @@ final class Account {
             Task { @MainActor in self?.network(online, expensive, constrained) }
         }
         monitor.start(queue: .main)
-        library.onReturn = { [weak self] in self?.sync.comeForward() }
+        library.onReturn = { [weak self] in
+            self?.sync.comeForward()
+            self?.originals.tryAgain()
+        }
         library.changed.listen(self) { [weak self] in self?.keepOnDevice(after: 3) }
         keepOnDevice()
     }
@@ -75,21 +78,22 @@ final class Account {
             if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
             var wants: [Originals.Want] = []
             var seen: Set<LibraryPath> = []
-            @MainActor func add(_ path: LibraryPath, _ urgency: Originals.Urgency) async {
-                guard !Task.isCancelled, seen.insert(path).inserted else { return }
-                var book = store.book(path)?.book
+            let store = store, named = await Task.detached { store.keptBooks() }.value
+            for (path, urgency) in automatic.map({ ($0, Originals.Urgency.next) }) + named.map({ ($0, .kept) }) {
+                guard !Task.isCancelled else { return }
+                guard seen.insert(path).inserted else { continue }
+                var book = await Task.detached { store.book(path).map { LoadedBook($0.book, trims: false) } }.value
                 if book == nil, case .new(let b, let tag) = try? await client.book(path, etag: nil, wait: 0) {
-                    store.keep(b, etag: b.complete ? tag : nil)
-                    book = b
+                    book = await Task.detached {
+                        store.keep(b, etag: b.complete ? tag : nil)
+                        return LoadedBook(b, trims: false)
+                    }.value
                 }
-                guard let book, !Task.isCancelled else { return }
-                let loaded = LoadedBook(book, trims: false)
-                previews.fetch(loaded)
-                wants += loaded.refs.compactMap { $0 }.map { Originals.Want(ref: $0, urgency: urgency) }
+                guard let book else { continue }
+                previews.fetch(book)
+                wants += book.refs.compactMap { $0 }.map { Originals.Want(ref: $0, urgency: urgency) }
             }
-            for path in automatic { await add(path, .next) }
-            for path in store.keptBooks() { await add(path, .kept) }
-            if !Task.isCancelled { originals.keep(wants) }
+            if !Task.isCancelled { originals.keep(wants, named: Set(named)) }
         }
     }
 
@@ -109,6 +113,9 @@ final class Account {
         var back: Spot?
         /// The reader was open, rather than the shelf.
         var reading: Bool
+        /// The newest record of this work that the reader had seen the
+        /// effect of.
+        var stamp = 0
     }
 
     var open: Open? {

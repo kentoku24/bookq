@@ -12,8 +12,17 @@ final class FaceView: UIView, UIScrollViewDelegate {
     private(set) var leaf: Leaf?
     private(set) var layout: FaceLayout?
     private(set) var stops: [CGPoint] = [.zero]
+    /// The stop reached so far, in reading order; nil before the first look.
     private var stop: Int?
     private var book: LoadedBook?
+    /// The proportions this was laid out with.
+    private var aspects: [Double] = []
+
+    /// Better known by now than when this was laid out.
+    func isMisshapen(_ session: ReadingSession) -> Bool {
+        guard let leaf, !leaf.isEnd, let all = session[leaf.book]?.book.pages, all.indices.contains(leaf.face.last) else { return false }
+        return zip(leaf.face.pages.map { all[$0].aspect }, aspects).contains { abs($0 / $1 - 1) > 0.01 }
+    }
 
     /// The reader let go after pinching.
     var onZoom: ((CGFloat) -> Void)?
@@ -74,6 +83,7 @@ final class FaceView: UIView, UIScrollViewDelegate {
         let l = FaceLayout(face: leaf.face, pages: b.book.pages, cropping: b.cropping,
                            in: bounds.size, hairline: 1 / scale)
         layout = l
+        aspects = leaf.face.pages.map { b.book.pages[$0].aspect }
         scroll.pinchGestureRecognizer?.isEnabled = true
         scroll.setZoomScale(1, animated: false)
         canvas.transform = .identity
@@ -128,7 +138,7 @@ final class FaceView: UIView, UIScrollViewDelegate {
     /// Go on to the next part of the face. False when there is none.
     func step(_ by: Int) -> Bool {
         guard stops.count > 1, !scroll.isZooming else { return false }
-        let from = stop ?? nearestStop()
+        let from = stop ?? 0
         let to = from + by
         guard stops.indices.contains(to) else { return false }
         stop = to
@@ -136,6 +146,23 @@ final class FaceView: UIView, UIScrollViewDelegate {
             self.scroll.contentOffset = self.offset(self.stops[to])
         }
         return true
+    }
+
+    /// Follow a reader who moves the page by hand: on to the next stop when it
+    /// comes near, so that a tap goes on from what has been read. Two halves
+    /// of a spread can share a place on screen; the order tells them apart.
+    private func followFinger() {
+        guard stops.count > 1 else { return }
+        func far(_ i: Int) -> CGFloat {
+            let o = scroll.contentOffset, s = offset(stops[i])
+            return max(abs(s.x - o.x) / bounds.width, abs(s.y - o.y) / bounds.height)
+        }
+        let now = min(stop ?? 0, stops.count - 1)
+        if now + 1 < stops.count, far(now + 1) < 0.12 {
+            stop = now + 1
+        } else if far(now) > 0.5, let near = stops.indices.min(by: { far($0) < far($1) }), far(near) < 0.12 {
+            stop = near
+        }
     }
 
     private func nearestStop() -> Int {
@@ -178,14 +205,18 @@ final class FaceView: UIView, UIScrollViewDelegate {
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { end == nil ? canvas : nil }
 
-    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) { onPinch?() }
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        if let s = scroll.pinchGestureRecognizer?.state, s == .began || s == .changed { onPinch?() }
+    }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         center()
         onWidth?()
     }
 
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { stop = nil }
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if scroll.isDragging || scroll.isDecelerating, !scroll.isZooming { followFinger() }
+    }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         guard let layout, let book else { return }
@@ -195,7 +226,7 @@ final class FaceView: UIView, UIScrollViewDelegate {
         if z < 1.06 { z = 1 } else if fill > 1.06, abs(z - fill) < fill * 0.06 { z = fill }
         if z != scale { scroll.setZoomScale(z, animated: true) }
         stops = layout.stops(zoom: z, in: bounds.size, pages: book.book.pages)
-        stop = nil
+        stop = nearestStop()
         settleScrolling()
         onZoom?(z)
     }
