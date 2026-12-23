@@ -71,13 +71,14 @@ xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080
 | 場所 | 守るもの |
 |---|---|
 | `swift test --package-path ios/Packages/BookqCore` | 見開きの組み、余白、拡大中の読む順、現在地と帰り先、パス、サーバーの例の復号 |
-| `BookqTests` | 読んだ場所・しおりの保存と勝ち負け、縦に長い絵の読み進み、読んでいる巻のページ数が変わったとき |
-| `BookqUITests` | めくりの数、巻の境目、見開き、縦に長い絵、開けない巻と別版、終了後の再開、別の端末の続き、圏外、棚から隠す |
+| `BookqTests` | 読んだ場所・しおりの保存と勝ち負け、縦に長い絵の読み進み、読んでいる巻のページ数が変わったとき。`LibraryTests` は[乱れた蔵書](../tests/README.md#乱れた蔵書)の全作品を読み通す |
+| `BookqUITests` | めくりの数、巻の境目、見開き、縦に長い絵、開けない巻と別版、終了後の再開、扱いにくい名前の本、別の端末の続き、圏外、棚から隠す |
 
 ```bash
 uv run --with pillow python .github/scripts/ios-ui-library.py /tmp/dl   # テスト用の本を描く
-# /tmp/dl を LIBRARY_DIR にして BOOKQ_TEST_MODE=true の viewer-rs を起動してから
-bash .github/scripts/ios-ui-test.sh http://127.0.0.1:8080
+uv run --with pillow python -m tests.fixtures.messy_library /tmp/messy  # 乱れた蔵書
+# それぞれを LIBRARY_DIR にした BOOKQ_TEST_MODE=true の viewer-rs を 2 つ起動してから
+bash .github/scripts/ios-ui-test.sh http://127.0.0.1:8080 http://127.0.0.1:8081
 ```
 
 `Fingers` は XCUITest が待たずに指を動かすための小さな道具で、連打と 2 本指に使う。`Line` は途中で切れる回線の役をする。

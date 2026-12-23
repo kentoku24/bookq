@@ -159,6 +159,31 @@ final class ReadingUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["volume:第3巻 別版"].firstMatch.exists)
     }
 
+    /// `BookqTests/LibraryTests` reads all of the untidy library; here a hand
+    /// does it, with the names that are hardest to carry about.
+    func testBooksWithAwkwardNamesAreFoundAndContinued() async throws {
+        guard let server = UITestSupport.setting("BOOKQ_MESSY_SERVER_URL") else { throw XCTSkip("no server with the untidy library") }
+        // Signs that mean something in an address; and in two spellings, of
+        // which only one is on the disk.
+        for (words, title, pages) in [("100%", "100% の空 & #海?", 2), ("ピアノ", "ピアノの部屋", 3)] {
+            try await Server.forget(at: server)
+            UITestSupport.launch(app, server: server)
+            let field = app.textFields["search"].firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 20))
+            field.tap()
+            field.typeText(words + "\n")
+            open(title)
+            expect(1)
+            for _ in 1..<pages { app.tap(at: 0.15) }
+            expect(pages)
+            XCTAssertTrue((app.page.value as? String)?.hasSuffix("全\(pages)ページ") == true, "\(app.page.value ?? "-")")
+            app.terminate()
+            UITestSupport.launch(app, reset: false, server: server)
+            expect(pages, timeout: 10)
+            XCTAssertTrue(app.page.label.contains(title), app.page.label)
+        }
+    }
+
     // MARK: The place to continue
 
     func testOpensWhereReadingStoppedEvenWhenKilledAtOnce() throws {
