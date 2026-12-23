@@ -133,6 +133,31 @@ fn tidy(s: &str) -> String {
     s.trim_matches(is_glue).to_string()
 }
 
+/// `潮風 (第1巻)` and `【第1巻】坂` split inside the brackets: take both off.
+fn unwrapped(prefix: String, label: String) -> (String, String) {
+    let close = match prefix.chars().last() {
+        Some('(') => ')',
+        Some('（') => '）',
+        Some('[') => ']',
+        Some('［') => '］',
+        Some('【') => '】',
+        Some('「') => '」',
+        Some('『') => '』',
+        Some('〈') => '〉',
+        Some('《') => '》',
+        _ => return (prefix, label),
+    };
+    let Some((count, rest)) = label.split_once(close) else {
+        return (prefix, label);
+    };
+    let label = match rest.trim_start() {
+        "" => count.to_string(),
+        rest => format!("{count} {rest}"),
+    };
+    let end = prefix.char_indices().last().map_or(0, |(i, _)| i);
+    (tidy(&prefix[..end]), label)
+}
+
 /// Closing-bracket notes at the end of a file name (`(DL版)`, `[雑誌]`) say
 /// nothing about the count.
 fn without_trailing_notes(chars: &[char]) -> usize {
@@ -169,10 +194,11 @@ pub fn counter(name: &str) -> Option<Counter> {
     let n = chars.len();
     let make = |kind: Kind, start: usize| {
         let text = |r: std::ops::Range<usize>| original[r].iter().collect::<String>();
+        let (prefix, label) = unwrapped(tidy(&text(0..start)), text(start..n));
         Counter {
             kind,
-            prefix: tidy(&text(0..start)),
-            label: tidy(&text(start..n)),
+            prefix,
+            label: tidy(&label),
         }
     };
     let number_end = |mut i: usize| {
@@ -713,6 +739,28 @@ mod tests {
         assert_eq!(c("地下"), None, "下 at the end of a word is not a volume");
         assert_eq!(c("千夜一夜物語"), None);
         assert_eq!(c("Vivid"), None);
+    }
+
+    #[test]
+    fn brackets_around_the_number_belong_to_neither_side() {
+        assert_eq!(c("【第一部】"), some(Kind::Volume, "", "第一部"));
+        assert_eq!(c("潮風 (第1巻)"), some(Kind::Volume, "潮風", "第1巻"));
+        assert_eq!(
+            c("潮風［第１巻］.zip"),
+            some(Kind::Volume, "潮風", "第１巻")
+        );
+        assert_eq!(
+            c("【第2話】灯りの坂 (前)"),
+            some(Kind::Chapter, "", "第2話 灯りの坂 (前)")
+        );
+        assert_eq!(c("潮風 [v03] 坂"), some(Kind::Volume, "潮風", "v03 坂"));
+        assert_eq!(
+            shape(dir(vec![(
+                "三部作",
+                dir(vec![("【第一部】", leaf(3)), ("【第二部】", leaf(3))])
+            )])),
+            [work("三部作", &["第一部", "第二部"])]
+        );
     }
 
     fn leaf(n: usize) -> FsDir {
