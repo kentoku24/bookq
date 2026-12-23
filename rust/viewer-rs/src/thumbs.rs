@@ -356,6 +356,9 @@ static GEN_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::Laz
     )
 });
 
+/// 1 GiB of raw pixels.
+const MAX_RAW_BYTES: u64 = 1 << 30;
+
 /// `Image.open` + `ImageOps.exif_transpose`: format-sniffed decode with
 /// the EXIF orientation applied. Animated formats decode to their first
 /// frame, like Pillow's thumbnail path.
@@ -368,11 +371,18 @@ pub(crate) fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
     // would allocate before decode failed. Manga pages sit far below
     // these bounds; violations surface as decode errors → 501, not OOM.
     let mut limits = image::Limits::no_limits();
-    limits.max_image_width = Some(32_768);
-    limits.max_image_height = Some(32_768);
-    limits.max_alloc = Some(1 << 30); // 1 GiB raw-pixel ceiling
+    // Strips made for scrolling are tens of thousands of pixels high; 65,535
+    // is as far as a JPEG goes.
+    limits.max_image_width = Some(65_535);
+    limits.max_image_height = Some(65_535);
+    limits.max_alloc = Some(MAX_RAW_BYTES);
     rd.limits(limits);
     let mut dec = rd.into_decoder().ok()?;
+    // The limit above covers what the decoder takes for itself, not the
+    // picture it hands over.
+    if dec.total_bytes() > MAX_RAW_BYTES {
+        return None;
+    }
     let orientation = dec
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -435,13 +445,23 @@ fn thumbnail_box(im: image::DynamicImage, bw: u32, bh: u32) -> image::DynamicIma
     }
 }
 
+/// Inside (w, w*4). Of a strip longer than that the top is shown at full
+/// width: shrunk whole it would be a hairline that tells nothing.
+fn thumb_of(im: image::DynamicImage, w: u32) -> image::DynamicImage {
+    let most = im.width().saturating_mul(4);
+    let im = if im.height() > most {
+        im.crop_imm(0, 0, im.width(), most)
+    } else {
+        im
+    };
+    thumbnail_box(im, w, w.saturating_mul(4))
+}
+
 /// `make_thumbnail`: shrink inside (w, w*4) keeping aspect, never upscale,
 /// JPEG q70.
 fn make_thumb(data: &[u8], width: i64) -> Option<Vec<u8>> {
     let w = (width as u32).max(1);
-    let im = load_oriented(data)?;
-    let im = thumbnail_box(im, w, w.saturating_mul(4));
-    jpeg_encode(&im, JPEG_QUALITY)
+    jpeg_encode(&thumb_of(load_oriented(data)?, w), JPEG_QUALITY)
 }
 
 /// `make_view_bytes`: ≤`max_width`-wide JPEG q85; alpha flatten onto
@@ -893,8 +913,7 @@ const SPRITE_GRAY: [u8; 3] = [128, 128, 128];
 /// `make_thumbnail` without the JPEG round-trip: shrink inside (w, w*4).
 fn thumb_resized(data: &[u8], width: i64) -> Option<image::DynamicImage> {
     let w = (width as u32).max(1);
-    let im = load_oriented(data)?;
-    Some(thumbnail_box(im, w, w.saturating_mul(4)))
+    Some(thumb_of(load_oriented(data)?, w))
 }
 
 /// `compose_sprite` — horizontal 9-cell strip (`sprites/<cell>/`).
@@ -1315,6 +1334,35 @@ mod tests {
         let jpg = make_thumb(&src, 200).unwrap();
         assert_eq!(&jpg[..2], b"\xff\xd8");
         assert_eq!(jpeg_dims(&jpg), (200, 150));
+    }
+
+    /// A page made for scrolling, longer than 32,768 pixels.
+    #[test]
+    fn a_long_strip_can_be_shown() {
+        let mut im = image::GrayImage::new(418, 45_144);
+        im.put_pixel(0, 45_143, image::Luma([255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(im)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        assert_eq!(load_oriented(&png).unwrap().height(), 45_144);
+        assert_eq!(jpeg_dims(&make_thumb(&png, 200).unwrap()), (200, 800));
+        // All of it, for whoever reads it in one piece.
+        let (w, h) = jpeg_dims(&make_view(&png, VIEW_MAX_WIDTH).unwrap());
+        assert!(h == 10_240 && w == 95, "{w}x{h}");
+    }
+
+    /// A small file that claims a gigantic picture is refused before any of
+    /// it is allocated.
+    #[test]
+    fn a_decode_bomb_is_refused() {
+        let mut png = png_rgb(1, 1, [0; 3]);
+        png[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&60_000u32.to_be_bytes());
+        let crc = crc32fast::hash(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(load_oriented(&png).is_none());
     }
 
     /// Small sources never upscale (Pillow `thumbnail` semantics).

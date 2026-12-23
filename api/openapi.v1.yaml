@@ -2065,8 +2065,10 @@ components:
 
     BookKind:
       type: string
-      enum: [volume, chapter, number, extra]
-      description: "`volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし"
+      enum: [volume, chapter, number, extra, alternate]
+      description: |
+        `volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし、
+        `alternate`=同じ巻の別のファイル（読む順には入らず、一覧の末尾に並ぶ）
 
     Work:
       type: object
@@ -2089,8 +2091,9 @@ components:
               path: {type: string}
               label: {type: string}
               kind: {$ref: "#/components/schemas/BookKind"}
-              pages: {type: integer, minimum: 0}
-              cover: {type: string, description: "`/thumb/` `/image/` に渡すパス"}
+              of: {type: string, description: "`alternate` のとき、代わりに読む本の `path`。分からなければ省略"}
+              pages: {type: integer, minimum: 0, description: 0 は壊れていて開けない本}
+              cover: {type: string, description: "`/thumb/` `/image/` に渡すパス。開けない本では空"}
               v: {type: string, description: 表紙ファイルの版}
               added: {type: integer, description: 蔵書に入った時刻（秒）}
               parts:

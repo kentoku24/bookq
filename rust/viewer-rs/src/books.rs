@@ -28,7 +28,7 @@ use crate::{caller, method_not_allowed, serve, state, thumbs, tree, AppState};
 
 /// Part of the cache stamp: bump when [`crate::pages`] measures differently
 /// or the previews change.
-const MEASURE_VERSION: u32 = 3;
+const MEASURE_VERSION: u32 = 4;
 /// Width of the preview made of every page while it is decoded anyway.
 const PREVIEW_WIDTH: u32 = 240;
 const PREVIEW_QUALITY: u8 = 60;
@@ -87,7 +87,9 @@ fn page_version(library: &Path, part: &str, name: &str) -> String {
 
 impl Shelf {
     fn build(library: &Path, data: &CacheData) -> Self {
-        let works = works::resolve(&data.fs, &data.tree);
+        let works = works::resolve(&data.fs, &data.tree, |path| {
+            std::fs::metadata(library.join(path)).is_ok_and(|m| m.is_file() && m.len() == 0)
+        });
         // Hiding works on whole top-level entries of the tree; a node's name
         // may span several folders.
         let roots: HashSet<&str> = data
@@ -134,6 +136,9 @@ impl Shelf {
                     "v": page_version(library, part, name),
                     "added": works::arrived(library, b),
                 });
+                if let Some(of) = &b.of {
+                    body["of"] = json!(of);
+                }
                 // A volume that is one folder needs no list of its parts.
                 if b.parts.len() != 1 || b.parts[0].path != b.path {
                     body["parts"] = parts_json(b);
@@ -455,7 +460,7 @@ fn page_json(r: &PageRef, facts: Option<&Facts>) -> Value {
         v["join"] = json!(tidy(f.join));
     }
     if !f.cuts.is_empty() {
-        v["cuts"] = f.cuts.iter().map(|&c| tidy(c)).collect();
+        v["cuts"] = f.cuts.iter().map(|&c| tidy_cut(c, f)).collect();
     }
     v
 }
@@ -463,6 +468,16 @@ fn page_json(r: &PageRef, facts: Option<&Facts>) -> Value {
 /// Three decimals, without the tail an `f32` grows when widened.
 fn tidy(v: f32) -> f64 {
     (v as f64 * 1000.0).round() / 1000.0
+}
+
+/// A thousandth of a long strip is a finger's width on screen.
+fn tidy_cut(v: f32, f: &Facts) -> f64 {
+    let n = if pages::is_strip(f.w, f.h) {
+        100_000.0
+    } else {
+        1000.0
+    };
+    (v as f64 * n).round() / n
 }
 
 /// Names and versions of the pages, and how they were measured.
@@ -597,18 +612,34 @@ fn measure(library: &Path, r: &PageRef) -> (Measured, Vec<u8>) {
                 .ok()
                 .flatten()
         });
-    match image {
-        Some(im) => (pages::measure(&im), preview(&im)),
-        None => (Measured::unknown(), Vec::new()),
-    }
+    let Some(im) = image else {
+        return (Measured::unknown(), Vec::new());
+    };
+    std::panic::catch_unwind(|| (pages::measure(&im), preview(&im))).unwrap_or_else(|_| {
+        let mut m = Measured::unknown();
+        (m.facts.w, m.facts.h) = (im.width(), im.height());
+        (m, Vec::new())
+    })
 }
 
 fn preview(im: &image::DynamicImage) -> Vec<u8> {
     // Averages every source pixel, which is what line art needs at this size.
     // A double page is shown as wide as two.
     let width = PREVIEW_WIDTH * if im.width() > im.height() { 2 } else { 1 };
+    let (width, height) = if pages::is_strip(im.width(), im.height()) {
+        // Read at full width, so that is what counts; at most a megapixel, and
+        // no higher than a phone can draw in one piece.
+        let aspect = im.width() as f32 / im.height() as f32;
+        let width = (1e6 * aspect)
+            .sqrt()
+            .min(16_000.0 * aspect)
+            .min(width as f32);
+        (width.max(1.0) as u32, u32::MAX)
+    } else {
+        (width, PREVIEW_WIDTH * 4)
+    };
     let small = if im.width() > width {
-        &im.thumbnail(width, PREVIEW_WIDTH * 4)
+        &im.thumbnail(width, height)
     } else {
         im
     };
@@ -665,6 +696,21 @@ fn save(path: &Path, stamp: &str, facts: &[Option<Facts>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_strip_keeps_a_readable_width() {
+        let small = |w, h| {
+            let jpeg = preview(&image::DynamicImage::new_luma8(w, h));
+            let im = image::load_from_memory(&jpeg).unwrap();
+            (im.width(), im.height())
+        };
+        assert_eq!(small(1000, 1422), (240, 341));
+        assert_eq!(small(2000, 1422), (480, 341));
+        assert_eq!(small(836, 5680), (240, 1631));
+        let (w, h) = small(836, 45_144);
+        assert!(w > 130 && w * h <= 1_010_000, "{w}x{h}");
+        assert!(small(100, 60_000).1 <= 16_384);
+    }
 
     #[test]
     fn a_page_says_only_what_it_knows() {

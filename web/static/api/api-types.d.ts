@@ -760,10 +760,11 @@ export interface components {
             pages: number;
         };
         /**
-         * @description `volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし
+         * @description `volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし、
+         *     `alternate`=同じ巻の別のファイル（読む順には入らず、一覧の末尾に並ぶ）
          * @enum {string}
          */
-        BookKind: "volume" | "chapter" | "number" | "extra";
+        BookKind: "volume" | "chapter" | "number" | "extra" | "alternate";
         Work: {
             /** @description 不透明な識別子 */
             id: string;
@@ -777,8 +778,11 @@ export interface components {
                 path: string;
                 label: string;
                 kind: components["schemas"]["BookKind"];
+                /** @description `alternate` のとき、代わりに読む本の `path`。分からなければ省略 */
+                of?: string;
+                /** @description 0 は壊れていて開けない本 */
                 pages: number;
-                /** @description `/thumb/` `/image/` に渡すパス */
+                /** @description `/thumb/` `/image/` に渡すパス。開けない本では空 */
                 cover: string;
                 /** @description 表紙ファイルの版 */
                 v: string;

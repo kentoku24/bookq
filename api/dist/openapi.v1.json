@@ -240,12 +240,13 @@
         "type": "object"
       },
       "BookKind": {
-        "description": "`volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし",
+        "description": "`volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし、\n`alternate`=同じ巻の別のファイル（読む順には入らず、一覧の末尾に並ぶ）\n",
         "enum": [
           "volume",
           "chapter",
           "number",
-          "extra"
+          "extra",
+          "alternate"
         ],
         "type": "string"
       },
@@ -724,7 +725,7 @@
                   "type": "integer"
                 },
                 "cover": {
-                  "description": "`/thumb/` `/image/` に渡すパス",
+                  "description": "`/thumb/` `/image/` に渡すパス。開けない本では空",
                   "type": "string"
                 },
                 "kind": {
@@ -733,7 +734,12 @@
                 "label": {
                   "type": "string"
                 },
+                "of": {
+                  "description": "`alternate` のとき、代わりに読む本の `path`。分からなければ省略",
+                  "type": "string"
+                },
                 "pages": {
+                  "description": "0 は壊れていて開けない本",
                   "minimum": 0,
                   "type": "integer"
                 },
