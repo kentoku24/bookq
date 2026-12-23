@@ -25,8 +25,8 @@ enum UITestSupport {
         return part(#"{"alg":"none"}"#) + "." + part(#"{"sub":"ui-test@bookq.local","exp":4102444800}"#) + ".x"
     }()
 
-    static func launch(_ app: XCUIApplication, reset: Bool = true, _ more: [String] = []) {
-        app.launchArguments = ["-serverURL", serverURL, "-testToken", token] + (reset ? ["-uitestReset"] : []) + more
+    static func launch(_ app: XCUIApplication, reset: Bool = true, server: String = serverURL, _ more: [String] = []) {
+        app.launchArguments = ["-serverURL", server, "-testToken", token] + (reset ? ["-uitestReset"] : []) + more
         app.launch()
     }
 }
@@ -52,5 +52,48 @@ extension XCUIApplication {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
         return true
+    }
+}
+
+/// The test-mode server, seen from another device.
+enum Server {
+    private static func ask(_ method: String, _ path: String, _ query: [URLQueryItem], _ body: [String: Int]? = nil) async throws -> Data {
+        var c = URLComponents(string: await UITestSupport.serverURL)!
+        // Nothing here may ever write to a real library.
+        precondition(c.host == "127.0.0.1" || c.host == "localhost")
+        c.path = path
+        c.queryItems = query.isEmpty ? nil : query
+        var r = URLRequest(url: c.url!)
+        r.httpMethod = method
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try body.map { try JSONEncoder().encode($0) }
+        let (d, answer) = try await URLSession.shared.data(for: r)
+        guard (answer as? HTTPURLResponse)?.statusCode ?? 0 < 300 else { throw URLError(.badServerResponse) }
+        return d
+    }
+
+    /// As if nobody had read anything yet.
+    static func forget() async throws {
+        _ = try await ask("DELETE", "/api/v1/test-positions-reset", [])
+    }
+
+    static func put(_ part: String, page: Int, of total: Int) async throws {
+        _ = try await ask("PUT", "/api/v1/reading-positions", [URLQueryItem(name: "folder", value: part)],
+                          ["page": page, "total": total, "ts": Int(Date().timeIntervalSince1970 * 1000)])
+    }
+
+    /// True once the server has this page (counted from 0).
+    static func waits(_ part: String, for page: Int, seconds: Double = 40) async throws -> Bool {
+        struct All: Decodable {
+            struct One: Decodable { var folder: String?; var page: Int }
+            var positions: [One]
+        }
+        let until = Date().addingTimeInterval(seconds)
+        while Date() < until {
+            let all = try JSONDecoder().decode(All.self, from: await ask("GET", "/api/v1/reading-positions", []))
+            if all.positions.contains(where: { $0.folder == part && $0.page == page }) { return true }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        return false
     }
 }

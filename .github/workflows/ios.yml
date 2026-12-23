@@ -1,6 +1,6 @@
-# iOS native client — unit tests (incl. SpecConformanceTests contract
-# suite) + XCUITest UX suite on an iOS simulator, against the same
-# TEST_MODE synthetic tree android.yml uses. macOS runner minutes cost
+# iOS native client — BookqCore package tests, unit tests and the XCUITest
+# reading suite on an iOS simulator, against a TEST_MODE server with the
+# books ios-ui-library.py draws. macOS runner minutes cost
 # ~10x ubuntu, so path gating keeps this off unrelated PRs and the
 # script pays the Xcode build cost once for both test bundles.
 name: ios
@@ -43,6 +43,7 @@ jobs:
               - "api/**"
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
+              - ".github/scripts/ios-ui-library.py"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
@@ -157,20 +158,11 @@ jobs:
         if: steps.sdk.outputs.ok == 'true'
         run: cargo build --manifest-path rust/Cargo.toml -p viewer-rs
 
-      # Same synthetic tree as android.yml, plus Series/vol2 so the iOS
-      # drill-down test sees two volumes under Series/.
       - name: Build synthetic library tree
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other /tmp/bookq-state
-          uv run --with pillow python - <<'PYEOF'
-          from PIL import Image
-          for i in range(3):
-              Image.new("RGB", (80, 120), (i * 60, 0, 0)).save(f"/tmp/dl/Series/vol1/p{i:02d}.jpg")
-          for i in range(2):
-              Image.new("RGB", (80, 120), (0, i * 60, 0)).save(f"/tmp/dl/Series/vol2/p{i:02d}.jpg")
-          Image.new("RGB", (80, 120), (0, 0, 120)).save("/tmp/dl/Other/p00.jpg")
-          PYEOF
+          mkdir -p /tmp/bookq-state
+          uv run --with pillow python .github/scripts/ios-ui-library.py /tmp/dl
 
       - name: Start bookq (test mode)
         if: steps.sdk.outputs.ok == 'true'
@@ -184,6 +176,12 @@ jobs:
           echo "server did not become healthy"
           cat /tmp/bookq-ios-ci-server.log
           exit 1
+
+      # Pairing, margins and the rules of the place to continue: pure Swift,
+      # seconds on the host.
+      - name: Test BookqCore
+        if: steps.sdk.outputs.ok == 'true'
+        run: swift test --package-path ios/Packages/BookqCore
 
       # DerivedData holds the whole build graph; keyed on Xcode version +
       # ios/** contents so app-only or server-only PRs still hit warm.
