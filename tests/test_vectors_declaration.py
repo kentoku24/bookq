@@ -12,20 +12,21 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 VECTORS_DIR = REPO_ROOT / "api" / "vectors"
 
 # Vector file -> languages that must read it (issue #280's first set +
-# kotlin via #460).
+# kotlin via #460). iOS shares only the path encoding: it asks the server for
+# works and volumes, and pairs pages by what is drawn on them.
 EXPECTED = {
-    "work-chapters.json": ["js", "swift", "rust", "kotlin"],
-    "path-lookup.json": ["js", "swift", "rust", "kotlin"],
+    "work-chapters.json": ["js", "rust", "kotlin"],
+    "path-lookup.json": ["js", "rust", "kotlin"],
     "encode-path.json": ["js", "swift", "rust", "kotlin"],
-    "solo-spreads.json": ["js", "swift", "kotlin", "rust"],
-    "chapter-padding.json": ["js", "swift", "kotlin", "rust"],
+    "solo-spreads.json": ["js", "kotlin", "rust"],
+    "chapter-padding.json": ["js", "kotlin", "rust"],
     "positions-cases.json": ["rust"],
 }
 
 # Language -> test file that consumes the vectors for that language.
 READERS = {
     "js": "tests/test_conformance_vectors_js.py",
-    "swift": "ios/Packages/BookqCore/Tests/BookqCoreTests/ConformanceVectorsTests.swift",
+    "swift": "ios/Packages/BookqCore/Tests/BookqCoreTests/PlaceTests.swift",
     "kotlin": "android/core/src/test/kotlin/dev/bookq/core/ConformanceVectorsTest.kt",
     "rust": "rust/viewer-rs/src/conformance_vectors.rs",
 }

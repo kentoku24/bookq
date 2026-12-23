@@ -3,7 +3,7 @@
 
 The bundle is the single fixture source for client tests (#237):
   - PWA:  tests/spec_examples.py loads it and serves it via page.route
-  - iOS:  ios/BookqTests/SpecExamples.swift loads it for StubURLProtocol
+  - iOS:  BookqCoreTests/SpecTests.swift decodes the library from it
 
 Usage:
     python3 scripts/api/extract-examples.py [--spec api/openapi.v1.yaml]

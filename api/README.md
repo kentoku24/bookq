@@ -10,9 +10,8 @@
 | `asyncapi.yaml` | `/ws/reader-sync` のワイヤ形式 (AsyncAPI 3.0) |
 | `reader-sync-protocol.md` | reader-sync の振る舞い契約 (フェーズ機械・逐次化・拒否理由・MANIFEST)。asyncapi.yaml とセットで読む |
 | `dist/` | 生成物 (codegen のみが書く。手編集禁止): `openapi.v1.json` / `asyncapi.json` / `examples.json` + Web 型 `web/static/api/api-types.d.ts` |
-| `dist/examples.json` | spec `examples:` の抽出バンドル (生成物・commit する)。PWA `tests/spec_examples.py` / iOS `SpecExamples.swift` / `scripts/api/mock_server.py` が読む |
-| `vectors/` | 言語共通 conformance vectors (#280) — JS/iOS/Android/Rust が同じ入力から同じ出力を出すことを pin する (encode-path / path-lookup / positions-cases / solo-spreads / work-chapters / chapter-padding) |
-| (`tests/fixtures/reader_sync_cases.json`) | reader-sync ワイヤの共通ケース (digest golden / reject reasons) — api/ 外だが同じく契約の一部として各言語テストが参照 |
+| `dist/examples.json` | spec `examples:` の抽出バンドル (生成物・commit する)。PWA `tests/spec_examples.py` / iOS `BookqCoreTests/SpecTests.swift` / `scripts/api/mock_server.py` が読む |
+| `vectors/` | 言語共通 conformance vectors (#280) — JS/Android/Rust が同じ入力から同じ出力を出すことを pin する。iOS が読むのは encode-path だけ — 作品と巻はサーバの `/api/v1/works`・`/api/v1/book` から受け取り、見開きは絵から決める (encode-path / path-lookup / positions-cases / solo-spreads / work-chapters / chapter-padding) |
 
 ## 生成物の再生成
 
