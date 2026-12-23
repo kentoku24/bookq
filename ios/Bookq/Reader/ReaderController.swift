@@ -38,6 +38,7 @@ final class ReaderController: UIViewController, PagerDelegate {
             self?.pager.regroup(now: asked)
             self?.makeWay()
             ExternalScreen.shared.regroup()
+            self?.speak()
             self?.fetch()
         }
         session.changed.listen(self) { [weak self] in self?.sessionChanged() }

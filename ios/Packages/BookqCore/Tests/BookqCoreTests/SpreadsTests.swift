@@ -55,6 +55,19 @@ private struct Drawn: Decodable {
         #expect(f.map { Array($0.pages) } == [[0], [1, 2], [3], [4, 5]])
     }
 
+    /// Sizes may come after the reader has turned to a pair guessed without them.
+    @Test func aPairWithADoublePageScanCannotStay() {
+        let before = plain(8), after = plain(8, wide: [3])
+        let guessed = Spreads.faces(before, measured: false)[2]
+        #expect(guessed == Face(first: 3, count: 2))
+        #expect(Spreads.allows(guessed, in: before))
+        #expect(!Spreads.allows(guessed, in: after))
+        #expect(!Spreads.allows(Face(first: 2, count: 2), in: after))
+        #expect(Spreads.allows(Face(first: 3, count: 1), in: after))
+        #expect(Spreads.allows(Face(first: 4, count: 2), in: after))
+        #expect(!Spreads.allows(Face(first: 7, count: 2), in: after))
+    }
+
     @Test func theReadersWordWinsAndTheRestFollows() {
         let pages = plain(9)
         let wanted = Face(first: 2, count: 2)

@@ -91,6 +91,12 @@ public enum Spreads {
         return faces.reversed()
     }
 
+    /// Whether `face` can be shown at all: a double-page scan takes no partner.
+    public static func allows(_ face: Face, in pages: [Page]) -> Bool {
+        face.first >= 0 && face.last < pages.count
+            && (face.count == 1 || !face.pages.contains { pages[$0].isWide })
+    }
+
     /// The pins that make `face` stand, and the ones that would contradict it.
     public static func correction(_ face: Face, pageCount: Int) -> (set: [Int: Pin], clear: [Int]) {
         if face.count == 2 {
@@ -106,9 +112,7 @@ public enum Spreads {
     public static func alternatives(for page: Int, in pages: [Page], now: Face) -> [Face] {
         var out = [now]
         func offer(_ f: Face) {
-            guard f.first >= 0, f.last < pages.count, !out.contains(f),
-                  f.count == 1 || !f.pages.contains(where: { pages[$0].isWide }) else { return }
-            out.append(f)
+            if allows(f, in: pages), !out.contains(f) { out.append(f) }
         }
         for p in now.pages { offer(Face(first: p, count: 2)) }
         offer(Face(first: now.first - 1, count: 2))

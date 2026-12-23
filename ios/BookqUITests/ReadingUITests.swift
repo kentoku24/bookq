@@ -71,8 +71,10 @@ final class ReadingUITests: XCTestCase {
         expect(1)
         XCUIDevice.shared.orientation = .landscapeLeft
         for faces in ["1ページ", "2、3ページ", "4ページ", "5、6ページ", "7、8ページ"] {
-            let there = NSPredicate(format: "value BEGINSWITH %@", faces)
-            wait(for: [expectation(for: there, evaluatedWith: app.page)], timeout: 5)
+            // Nobody has opened this book before: the pairs are guessed until
+            // the server has looked at the pages, and then put right.
+            let there = expectation(for: NSPredicate(format: "value BEGINSWITH %@", faces), evaluatedWith: app.page)
+            XCTAssertEqual(XCTWaiter.wait(for: [there], timeout: 20), .completed, "on \(app.page.value ?? "-") instead of \(faces)")
             app.tap(at: 0.15)
         }
     }
