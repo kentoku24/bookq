@@ -78,6 +78,28 @@ pub fn classified_suffix(e: &fs::DirEntry, name: &str) -> Option<String> {
     }
 }
 
+/// Kept beside the books by a NAS, a recycle bin or an unpacked Mac archive.
+const LITTER: [&str; 6] = [
+    "@eaDir",
+    "@Recycle",
+    "#recycle",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "__MACOSX",
+];
+
+/// Names that are never listed.
+pub fn is_unlisted(name: &std::ffi::OsStr) -> bool {
+    name.as_bytes().first() == Some(&b'.') || LITTER.iter().any(|l| name == *l)
+}
+
+/// A folder that must not be read, or is gone by now, is a gap in the library.
+/// Any other failure may pass, and is no reason to forget what was there.
+fn is_closed(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    fs::read_dir(path).is_err_and(|e| matches!(e.kind(), PermissionDenied | NotFound))
+}
+
 fn utf8_name(e: &fs::DirEntry) -> Option<String> {
     std::str::from_utf8(e.file_name().as_bytes())
         .ok()
@@ -194,11 +216,13 @@ fn scan_dir_level(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDi
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for entry in fs::read_dir(base).ok()? {
         let entry = entry.ok()?; // iterdir OSError → Python raises → fallback
-        let name_bytes = entry.file_name();
-        if name_bytes.as_bytes().first() == Some(&b'.') {
+        if is_unlisted(&entry.file_name()) {
             continue;
         }
-        let name = utf8_name(&entry)?; // non-UTF-8 → whole-scan fallback
+        // No client could ask for a name that is not UTF-8.
+        let Some(name) = utf8_name(&entry) else {
+            continue;
+        };
         if is_dir_e(&entry) {
             let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
             let st = match fs::metadata(entry.path()) {
@@ -253,7 +277,13 @@ fn scan_dir_report(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<(Fs
     let mut has_symlinked_dirs = !level.symlinked_dirs.is_empty();
     let mut subdirs = Vec::with_capacity(level.dirs.len());
     for d in &level.dirs {
-        let (child, child_has_symlink) = scan_dir_report(&base.join(d), visited)?;
+        let path = base.join(d);
+        let Some((child, child_has_symlink)) = scan_dir_report(&path, visited) else {
+            if is_closed(&path) {
+                continue;
+            }
+            return None;
+        };
         has_symlinked_dirs |= child_has_symlink;
         subdirs.push((d.clone(), child));
     }
@@ -330,7 +360,9 @@ pub fn list_images(path: &Path) -> Option<Vec<String>> {
         if entry.file_name().as_bytes().first() == Some(&b'.') {
             continue;
         }
-        let name = utf8_name(&entry)?;
+        let Some(name) = utf8_name(&entry) else {
+            continue;
+        };
         if classified_suffix(&entry, &name)
             .map(|s| IMAGE_EXT.contains(&s.as_str()))
             .unwrap_or(false)
@@ -362,7 +394,7 @@ fn scan_dir_local(path: &Path, dir_st: &Metadata) -> Option<Local> {
     let mut ents = Vec::new();
     for entry in fs::read_dir(path).ok()? {
         let entry = entry.ok()?; // iteration OSError → whole-walk None
-        if entry.file_name().as_bytes().first() == Some(&b'.') {
+        if is_unlisted(&entry.file_name()) {
             continue;
         }
         ents.push(entry);
@@ -375,7 +407,9 @@ fn scan_dir_local(path: &Path, dir_st: &Metadata) -> Option<Local> {
         let nb = raw.as_bytes();
         local.extend_from_slice(b"\x00n");
         local.extend_from_slice(nb);
-        let name = std::str::from_utf8(nb).ok()?; // non-UTF-8 → fallback
+        let Ok(name) = std::str::from_utf8(nb) else {
+            continue; // not listed either
+        };
         let ft = match entry.file_type() {
             Ok(t) => t,
             Err(_) => continue, // d_type probe failed — name only
@@ -472,7 +506,11 @@ pub fn tree_signature(root: &Path) -> Option<String> {
         let results = sig_level(&level);
         let mut next_level: Vec<(PathBuf, Metadata)> = Vec::new();
         for ((path, st), res) in level.iter().zip(results.into_iter()) {
-            let (local_terms, children) = res?;
+            let (local_terms, children) = match res {
+                Some(read) => read,
+                None if is_closed(path) => Default::default(),
+                None => return None,
+            };
             let ident = (st.dev(), st.ino());
             locals.insert(ident, local_terms);
             let mut ordered: Vec<(String, (u64, u64))> = Vec::new();
@@ -596,6 +634,63 @@ mod tests {
         assert!(tree.files.iter().any(|n| n == "pic.png"));
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// One entry nobody can read is a gap in the library, not the end of it.
+    #[test]
+    #[cfg(unix)]
+    fn one_unreadable_entry_does_not_empty_the_library() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("bookq-scans-closed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("open")).unwrap();
+        fs::write(d.join("open/1.jpg"), b"x").unwrap();
+        fs::create_dir_all(d.join("work/closed")).unwrap();
+        fs::write(d.join("work/1.jpg"), b"x").unwrap();
+        // Copied from a machine that wrote Shift JIS; macOS refuses the name.
+        let _ = fs::write(
+            d.join(std::ffi::OsStr::from_bytes(b"work/\x8a\x43.jpg")),
+            b"x",
+        );
+        let closed = d.join("work/closed");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads everything.
+        let is_closed = fs::read_dir(&closed).is_err();
+
+        let tree = scan_fs(&d);
+        let signature = tree_signature(&d);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&d);
+
+        let tree = tree.expect("the rest can be read");
+        let names: Vec<&str> = tree.subdirs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["open", "work"]);
+        assert_eq!(tree.subdirs[1].1.files, ["1.jpg"]);
+        assert_eq!(tree.subdirs[1].1.subdirs.is_empty(), is_closed);
+        assert!(signature.is_some(), "or no change is ever noticed");
+    }
+
+    /// What a NAS or a desktop keeps beside the books are not books.
+    #[test]
+    fn what_other_programs_leave_behind_is_not_listed() {
+        let d = std::env::temp_dir().join(format!("bookq-scans-litter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for name in [
+            "@eaDir",
+            "#recycle",
+            "@Recycle",
+            "$RECYCLE.BIN",
+            "__MACOSX",
+            "recycle",
+        ] {
+            fs::create_dir_all(d.join(name)).unwrap();
+            fs::write(d.join(name).join("1.jpg"), b"x").unwrap();
+        }
+        let tree = scan_fs(&d).unwrap();
+        let _ = fs::remove_dir_all(&d);
+        let names: Vec<&str> = tree.subdirs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["recycle"]);
     }
 
     #[test]

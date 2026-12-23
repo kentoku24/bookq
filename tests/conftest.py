@@ -287,12 +287,9 @@ def library_tree(tmp_path_factory) -> Path:
         d.mkdir(parents=True)
         _make_png(d / "p1.png")
 
-    # group/fullwidth_episodes — cross-implementation regression fixture: the
-    # server's natural_key() and the client's JS _naturalSortKey() both treat
-    # full-width digits as opaque text (ASCII-only regex), so "第２話" ties
-    # after "第10話" on raw text. Same case as test_natural_key_fullwidth_
-    # digits_no_crash (server-side); exercised client-side via cross-chapter
-    # concat in test_cross_chapter_concat_fullwidth_digit_order.
+    # group/fullwidth_episodes — full-width digits count like ASCII ones, so
+    # "第２話" comes before "第10話" although it sorts after it as text. Read
+    # across the seam in test_cross_chapter_concat_fullwidth_digit_order.
     for ch in ["第10話", "第２話"]:
         d = root / "group" / "fullwidth_episodes" / ch
         d.mkdir(parents=True)

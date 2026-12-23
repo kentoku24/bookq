@@ -42,6 +42,25 @@ fn decode_cp437(b: &[u8]) -> String {
         .collect()
 }
 
+/// Names that a ZIP does not mark as UTF-8. The format says they are IBM437,
+/// but Windows in Japan wrote Shift JIS, and macOS writes UTF-8 without saying
+/// so. One name may be good in all three; all names of an archive rarely are.
+fn decode_unmarked(names: &[&[u8]]) -> Vec<String> {
+    let utf8 = |b: &[u8]| std::str::from_utf8(b).ok().map(str::to_string);
+    let shift_jis = |b: &[u8]| {
+        encoding_rs::SHIFT_JIS
+            .decode_without_bom_handling_and_without_replacement(b)
+            .filter(|s| !s.chars().any(char::is_control))
+            .map(|s| s.into_owned())
+    };
+    names
+        .iter()
+        .map(|b| utf8(b))
+        .collect::<Option<_>>()
+        .or_else(|| names.iter().map(|b| shift_jis(b)).collect())
+        .unwrap_or_else(|| names.iter().map(|b| decode_cp437(b)).collect())
+}
+
 /// windows-1252 with Python "replace" semantics: bytes 0x81,0x8D,0x8F,0x90,0x9D
 /// are undefined in the codec and decode to U+FFFD each.
 fn decode_cp1252_replace(b: &[u8]) -> String {
@@ -443,6 +462,7 @@ fn read_cd(f: &mut File) -> Result<Option<Vec<ZipEntry>>, ()> {
         return Err(());
     }
     let mut entries: Vec<ZipEntry> = Vec::new();
+    let mut unmarked: Vec<(usize, &[u8])> = Vec::new();
     let mut total: u64 = 0;
     let mut pos: usize = 0;
     while total < endrec.size_cd {
@@ -470,13 +490,14 @@ fn read_cd(f: &mut File) -> Result<Option<Vec<ZipEntry>>, ()> {
         }
         let raw_name = &data[pos..pos + fnlen];
         let filename_crc = crc32fast::hash(raw_name);
-        let mut filename = if flag_bits & MASK_UTF_FILENAME != 0 {
+        let is_marked = flag_bits & MASK_UTF_FILENAME != 0;
+        let mut filename = if is_marked {
             match std::str::from_utf8(raw_name) {
                 Ok(s) => s.to_string(),
                 Err(_) => return Err(()),
             }
         } else {
-            decode_cp437(raw_name)
+            String::new()
         };
         pos += fnlen;
         if extract_version > MAX_EXTRACT_VERSION {
@@ -501,6 +522,10 @@ fn read_cd(f: &mut File) -> Result<Option<Vec<ZipEntry>>, ()> {
         if entries.len() >= MAX_CD_ENTRIES {
             return Err(());
         }
+        // An extra field may have told the name after all.
+        if !is_marked && filename.is_empty() {
+            unmarked.push((entries.len(), raw_name));
+        }
         entries.push(ZipEntry {
             filename,
             flag_bits,
@@ -512,6 +537,10 @@ fn read_cd(f: &mut File) -> Result<Option<Vec<ZipEntry>>, ()> {
             end_offset: 0,
         });
         total = total + SIZE_CD_ENTRY as u64 + fnlen as u64 + extralen as u64 + commentlen as u64;
+    }
+    let (places, raw): (Vec<usize>, Vec<&[u8]>) = unmarked.into_iter().unzip();
+    for (i, name) in places.into_iter().zip(decode_unmarked(&raw)) {
+        entries[i].filename = sanitize_filename(&name);
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].header_offset);
@@ -4161,6 +4190,19 @@ mod memo_tests {
     }
 
     // ── truncation / malformed fixtures: never panic, fail closed ───────
+
+    #[test]
+    fn unmarked_names_are_read_as_whoever_wrote_them_meant() {
+        let of = decode_unmarked;
+        assert_eq!(of(&["第１巻/01.jpg".as_bytes()]), ["第１巻/01.jpg"]);
+        // Every second byte of these is a backslash.
+        assert_eq!(
+            of(&[b"\x83\x5c\x95\x5c\x8f\x5c/01.jpg", b"cover.jpg"]),
+            ["ソ表十/01.jpg", "cover.jpg"]
+        );
+        // `\x82` alone is no Shift JIS, so nothing in this archive is.
+        assert_eq!(of(&[b"caf\x82", b"\x83\x5c.jpg"]), ["café", "â\\.jpg"]);
+    }
 
     #[test]
     fn zip_names_on_truncated_file_never_panics() {
