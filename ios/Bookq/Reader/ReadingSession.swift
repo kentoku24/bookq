@@ -193,7 +193,7 @@ final class ReadingSession {
     private func regroup(around page: Int) {
         guard !leaf.isEnd else { onRegroup?(false); return }
         let b = current
-        let stays = way.moved && leaf.face.last < b.count && leaf.face.pages.contains(page)
+        let stays = way.moved && Spreads.allows(leaf.face, in: b.book.pages) && leaf.face.pages.contains(page)
             && (leaf.face.count == 1 || paired)
         if !stays { leaf = Leaf(book: leaf.book, face: b.face(with: page)) }
         way.regroup(to: leaf.face.pages.contains(page) ? page : leaf.face.first)
