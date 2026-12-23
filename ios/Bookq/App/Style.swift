@@ -38,7 +38,7 @@ extension UILabel {
 extension UIButton {
     /// A symbol with its name under it. The name is never left out: a symbol
     /// alone has to be learned.
-    static func named(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> UIButton {
+    static func named(_ title: String, _ symbol: String, spoken: String? = nil, _ action: @escaping () -> Void) -> UIButton {
         var c = UIButton.Configuration.plain()
         c.image = UIImage(systemName: symbol)
         c.preferredSymbolConfigurationForImage = .init(pointSize: 19, weight: .regular)
@@ -49,7 +49,7 @@ extension UIButton {
         c.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.text(.caption2)]))
         c.titleLineBreakMode = .byTruncatingTail
         let b = UIButton(configuration: c, primaryAction: UIAction { _ in action() })
-        b.accessibilityLabel = title
+        b.accessibilityLabel = spoken ?? title
         b.showsLargeContentViewer = true
         b.largeContentTitle = title
         b.largeContentImage = UIImage(systemName: symbol)

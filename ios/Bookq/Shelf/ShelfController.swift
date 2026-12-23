@@ -204,6 +204,8 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         source.apply(s, animatingDifferences: false)
     }
 
+    private var cannot: Task<Void, Never>?
+
     private var isCutOff: Bool { !account.originals.isOnline || account.library.isStale }
 
     /// Out of reach of the server, only what is on the device can be opened.
@@ -232,6 +234,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
 
     private func showNews() {
         let library = account.library
+        guard cannot == nil else { return }
         news.text = needsSignIn ? "サインインの期限が切れました。設定から入り直してください"
             : isCutOff && library.isLoaded ? "サーバーにつながりません。端末にある本は読めます" : nil
         empty.text = !library.isLoaded ? (library.isStale ? "サーバーにつながりません" : nil)
@@ -344,13 +347,31 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     func collectionView(_ c: UICollectionView, didSelectItemAt i: IndexPath) {
         field.resignFirstResponder()
         switch source.itemIdentifier(for: i) {
-        case .reading(let id): if let p = reading[id] { onOpen?(p.work, p.spot) }
-        case .work(let id): if let w = works[id], let s = account.library.shelf.start(w) { onOpen?(w, s) }
+        case .reading(let id): if let p = reading[id] { open(p.work, p.spot) }
+        case .work(let id): if let w = works[id], let s = account.library.shelf.start(w) { open(w, s) }
         case .more:
             showsAll.toggle()
             reload()
             grid.collectionViewLayout.invalidateLayout()
         case nil: break
+        }
+    }
+
+    /// A book that is neither here nor within reach stays closed, and the
+    /// shelf says why.
+    private func open(_ w: Work, _ spot: Spot) {
+        guard isCutOff, !onDevice.contains(spot.book) else { onOpen?(w, spot); return }
+        Task {
+            await account.library.refresh()
+            if !isCutOff { onOpen?(w, spot); return }
+            cannot?.cancel()
+            let words = "「\(w.title)」はまだ端末にありません。サーバーにつながると読めます"
+            news.text = words
+            UIAccessibility.post(notification: .announcement, argument: words)
+            cannot = Task {
+                try? await Task.sleep(for: .seconds(4))
+                if !Task.isCancelled { cannot = nil; showNews() }
+            }
         }
     }
 
@@ -368,7 +389,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         let v = VolumesController(work: w, account: account)
         v.onOpen = { [weak self] spot in
             self?.dismiss(animated: true)
-            self?.onOpen?(w, spot)
+            self?.open(w, spot)
         }
         v.overrideUserInterfaceStyle = .dark
         if let s = v.sheetPresentationController {

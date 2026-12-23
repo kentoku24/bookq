@@ -49,7 +49,7 @@ final class ControlsView: UIView {
         line.alignment = .firstBaseline
         let buttons = UIStackView(arrangedSubviews: [
             .named("棚", "books.vertical") { [weak self] in self?.onAction?(.shelf) },
-            .named("ページ一覧", "square.grid.3x3") { [weak self] in self?.onAction?(.overview) },
+            .named("一覧", "square.grid.3x3", spoken: "ページ一覧") { [weak self] in self?.onAction?(.overview) },
             mark, light, pairs,
         ])
         buttons.distribution = .fillEqually

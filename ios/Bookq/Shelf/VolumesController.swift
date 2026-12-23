@@ -157,7 +157,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
             count()
         } else {
             Task {
-                await account.originals.remove(b.path)
+                if !account.automatic.contains(b.path) { await account.originals.remove(b.path) }
                 account.keepOnDevice()
                 count()
             }

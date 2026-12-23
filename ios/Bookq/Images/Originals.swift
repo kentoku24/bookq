@@ -63,13 +63,16 @@ final class Originals {
     private(set) var isOnline = true
     private var isExpensive = false
     private var isConstrained = false
+    /// Bytes a second the line has carried lately; 0 before it is known.
+    private var pace = 0.0
+    private var lap: (since: Date, bytes: Int)?
+    private var waiters: [(before: Urgency, go: CheckedContinuation<Void, Never>)] = []
 
     @MainActor private final class Running {
         let ref: PageRef
         var urgency: Urgency
         var task: Task<Void, Never>?
         var transfer: URLSessionTask?
-        var paused = false
         init(_ ref: PageRef, _ urgency: Urgency) { self.ref = ref; self.urgency = urgency }
     }
 
@@ -87,6 +90,8 @@ final class Originals {
         wake?.cancel()
         for r in running.values { r.task?.cancel() }
         running = [:]
+        for w in waiters { w.go.resume() }
+        waiters = []
     }
 
     // MARK: Files
@@ -129,6 +134,19 @@ final class Originals {
         pump()
     }
 
+    /// Returns once nothing that comes before `u` is on its way, so that
+    /// smaller things do not take the line from the page on screen.
+    func quiet(_ u: Urgency) async {
+        guard !closed, let front, front < u else { return }
+        await withCheckedContinuation { waiters.append((u, $0)) }
+    }
+
+    /// The most urgent thing still to come, leaving out what keeps failing.
+    private var front: Urgency? {
+        reading.lazy.filter { !self.has($0.ref) && !self.isMissing($0.ref) && self.retry[$0.ref.name] == nil }
+            .map(\.urgency).min()
+    }
+
     private func allows(_ u: Urgency) -> Bool {
         switch u {
         case .now, .soon: true
@@ -162,20 +180,21 @@ final class Originals {
         }
         // What is on screen gets the whole line.
         let urgent = wanted.values.contains(.now)
-        for r in running.values {
-            let pause = urgent && r.urgency > .soon
-            if pause != r.paused, let t = r.transfer {
-                pause ? t.suspend() : t.resume()
-                r.paused = pause
-            }
-            r.transfer?.priority = Self.priority(r.urgency)
-        }
-        var active = running.values.filter { !$0.paused }.count
+        yields = urgent && pace < 6_000_000
+        for r in running.values { settle(r) }
+        var active = running.count
         for w in queue {
-            guard active < (w.urgency <= .soon ? 6 : 4), !(urgent && w.urgency > .soon) else { break }
+            if yields, w.urgency > .now { break }
+            guard active < lanes(w.urgency) else { break }
             start(w)
             active += 1
         }
+        if lap == nil, active > 0 { lap = (now, 0) }
+        if active == 0 { lap = nil }
+        let front = front
+        let go = waiters.filter { w in front.map { $0 >= w.before } ?? true }
+        waiters.removeAll { w in front.map { $0 >= w.before } ?? true }
+        for w in go { w.go.resume() }
         wake?.cancel()
         if let nextTry {
             wake = Task {
@@ -183,6 +202,40 @@ final class Originals {
                 if !Task.isCancelled { pump() }
             }
         }
+    }
+
+    /// The page on screen has the line to itself.
+    private var yields = false
+
+    private func settle(_ r: Running) {
+        guard let t = r.transfer else { return }
+        t.priority = Self.priority(r.urgency)
+        // Suspending a transfer does not stop what the server is sending. One
+        // that is not nearly through starts over later.
+        guard yields, r.urgency > .now,
+              Double(t.countOfBytesReceived) < 0.6 * Double(t.countOfBytesExpectedToReceive)
+                || t.countOfBytesExpectedToReceive <= 0 else { return }
+        r.task?.cancel()
+        running[r.ref.name] = nil
+    }
+
+    /// On a slow line pages come one after the other, the next one first. Six
+    /// at once would all arrive late together.
+    private func lanes(_ u: Urgency) -> Int {
+        if u == .now { return 8 }
+        let n = pace < 1_500_000 ? 2 : pace < 5_000_000 ? 4 : 6
+        return u == .soon ? n : min(n, 4)
+    }
+
+    private func measure(_ size: Int) {
+        guard var l = lap else { return }
+        l.bytes += size
+        lap = l
+        let seconds = -l.since.timeIntervalSinceNow
+        guard seconds > 0.15 || l.bytes > 3_000_000 else { return }
+        let sample = Double(l.bytes) / max(seconds, 0.001)
+        pace = pace == 0 ? sample : pace * 0.6 + sample * 0.4
+        lap = (Date(), 0)
     }
 
     private static func priority(_ u: Urgency) -> Float {
@@ -204,8 +257,8 @@ final class Originals {
             do {
                 landed = try await Self.fetch(ref, client, store, target) { t in
                     Task { @MainActor in
-                        t.priority = Self.priority(r.urgency)
                         r.transfer = t
+                        self.settle(r)
                     }
                 }
             } catch Client.Failure.status(let s) where s == 404 || s == 403 || s == 415 || s == 501 {
@@ -231,6 +284,7 @@ final class Originals {
         if let size {
             onDisk.insert(name)
             bytes += size
+            measure(size)
             if retry[name]?.count != 1 { retry[name] = nil }
         }
         guard running[name] === r else { return }
