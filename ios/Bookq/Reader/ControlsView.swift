@@ -24,14 +24,16 @@ final class ControlsView: UIView {
     private enum Drawer { case light, pairs }
     private var drawer: Drawer?
     private let drawerHost = UIStackView()
-    var isWide = false
+    var isWide = false { didSet { if isWide != oldValue { redraw() } } }
     /// A phone on its side: the page must stay in view, so everything takes
     /// two rows, and an open drawer takes the place of the upper one.
-    var isLow = false { didSet { if isLow != oldValue { flatten(); refresh() } } }
+    var isLow = false { didSet { if isLow != oldValue { UIView.performWithoutAnimation(reshape) } } }
     private let line = UIStackView()
     private let all = UIStackView()
     private let buttons = UIStackView()
     private var width: NSLayoutConstraint!
+    private var above: NSLayoutConstraint!
+    private var below: NSLayoutConstraint!
 
     init(session: ReadingSession) {
         self.session = session
@@ -66,9 +68,10 @@ final class ControlsView: UIView {
         addSubview(all)
         width = all.widthAnchor.constraint(equalToConstant: 640)
         width.priority = .init(990)
+        above = all.topAnchor.constraint(equalTo: topAnchor, constant: 14)
+        below = all.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -2)
         NSLayoutConstraint.activate([
-            all.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            all.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -2),
+            above, below,
             all.centerXAnchor.constraint(equalTo: centerXAnchor),
             all.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 20),
             width,
@@ -116,6 +119,22 @@ final class ControlsView: UIView {
         if drawer == .pairs { fillPairs() }
     }
 
+    private func reshape() {
+        // A row that is hidden while it hands the line over stays flat.
+        let open = drawer
+        closeDrawer()
+        all.layoutIfNeeded()
+        flatten()
+        refresh()
+        if let open { show(open) }
+    }
+
+    /// The screen has another shape; an open drawer is for the one before.
+    private func redraw() {
+        refresh()
+        if drawer == .light { fillLight() }
+    }
+
     private func preview(_ page: Int, _ x: CGFloat) {
         count.text = "\(page + 1) / \(session.current.count)"
         let b = session.current
@@ -143,12 +162,16 @@ final class ControlsView: UIView {
 
     /// Title, line and count in one row; the names beside their symbols.
     private func flatten() {
+        scrubber.removeFromSuperview()
         if isLow { line.insertArrangedSubview(scrubber, at: 1) } else { all.insertArrangedSubview(scrubber, at: 2) }
         line.alignment = isLow ? .center : .firstBaseline
         line.spacing = isLow ? 18 : 12
         volume.setContentHuggingPriority(isLow ? .required : .defaultLow, for: .horizontal)
         least.isActive = isLow
         width.constant = isLow ? 760 : 640
+        // Every point counts there; the names end above the home indicator.
+        above.constant = isLow ? 2 : 14
+        below.constant = isLow ? 9 : -2
         for case let b as UIButton in buttons.arrangedSubviews {
             b.configuration?.imagePlacement = isLow ? .leading : .top
             b.configuration?.contentInsets = .init(top: isLow ? 4 : 8, leading: 2, bottom: isLow ? 4 : 8, trailing: 2)
@@ -158,13 +181,16 @@ final class ControlsView: UIView {
 
     private func makeRoom() {
         let full = isLow && drawer != nil
-        work.isHidden = !workIsShown || full || isLow
-        line.isHidden = full
+        // Only what changes: inside an animation a stack view counts how
+        // often it is told, and then loses track.
+        func hide(_ v: UIView, _ on: Bool) { if v.isHidden != on { v.isHidden = on } }
+        hide(work, !workIsShown || full || isLow)
+        hide(line, full)
+        hide(drawerHost, drawer == nil)
     }
 
     func closeDrawer() {
         drawer = nil
-        drawerHost.isHidden = true
         makeRoom()
         light.configuration?.baseForegroundColor = .words
         pairs.configuration?.baseForegroundColor = .words
@@ -173,15 +199,16 @@ final class ControlsView: UIView {
     private func toggle(_ d: Drawer) {
         let open = drawer != d
         closeDrawer()
-        if open {
-            drawer = d
-            d == .light ? fillLight() : fillPairs()
-            drawerHost.isHidden = false
-            makeRoom()
-            (d == .light ? pairs : light).configuration?.baseForegroundColor = .quiet
-        }
+        if open { show(d) }
         UIView.animate(springDuration: 0.3, bounce: 0) { self.superview?.layoutIfNeeded() }
         UIAccessibility.post(notification: .layoutChanged, argument: open ? drawerHost : nil)
+    }
+
+    private func show(_ d: Drawer) {
+        drawer = d
+        d == .light ? fillLight() : fillPairs()
+        makeRoom()
+        (d == .light ? pairs : light).configuration?.baseForegroundColor = .quiet
     }
 
     private func fill(_ rows: [UIView]) {

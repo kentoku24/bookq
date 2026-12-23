@@ -66,7 +66,7 @@ final class Account {
     }
 
     private var keeping: Task<Void, Never>?
-    /// The list of what should be on the device is being put together.
+    /// What should be on the device is still being looked up at the server.
     private var isListing = false
 
     /// Volumes that are on the device without being asked for.
@@ -77,6 +77,7 @@ final class Account {
 
     /// The reader wants these volumes on the device, or no longer.
     func keep(_ books: [LibraryPath], _ on: Bool) async {
+        keeping?.cancel()
         let store = store, stay = Set(automatic)
         await Task.detached { for b in books { store.setKept(b, on) } }.value
         if !on { for b in books where !stay.contains(b) { await originals.drop(b) } }
@@ -93,9 +94,10 @@ final class Account {
             guard !Task.isCancelled else { return }
             let failed = await list()
             guard !Task.isCancelled else { return }
-            isListing = false
             await measure()
-            if failed, !Task.isCancelled { keepOnDevice(after: 60) }
+            guard !Task.isCancelled else { return }
+            isListing = false
+            if failed || !unmeasured.isEmpty { keepOnDevice(after: 60) }
         }
     }
 
@@ -151,12 +153,18 @@ final class Account {
     /// Sizes and hints of all pages have to be here before the volume is
     /// opened out of reach of the server.
     private func measure() async {
-        let store = store
+        let store = store, app = UIApplication.shared
         for path in unmeasured {
-            for _ in 0..<10 where !Task.isCancelled {
-                guard case .new(let b, let tag) = try? await client.book(path, etag: nil, wait: 25000) else { break }
-                await Task.detached { store.keep(b, etag: b.complete ? tag : nil) }.value
-                if b.complete { break }
+            for _ in 0..<(isAway ? 3 : 10) where !Task.isCancelled && app.backgroundTimeRemaining > 12 {
+                guard case .new(let b, let tag) = try? await client.book(path, etag: nil, wait: isAway ? 5000 : 25000) else { break }
+                let fresh = await Task.detached {
+                    store.keep(b, etag: b.complete ? tag : nil)
+                    return LoadedBook(b, trims: false)
+                }.value
+                guard b.complete else { continue }
+                unmeasured.removeAll { $0 == path }
+                previews.fetch(fresh)
+                break
             }
         }
     }
@@ -201,7 +209,9 @@ final class Account {
         rounds += 1
         let mine = trip
         await originals.look()
-        if await credentials.prolong(), trip == mine { await originals.handOver() }
+        guard await credentials.prolong(), trip == mine else { return }
+        await originals.handOver()
+        if trip == mine { await measure() }
     }
 
     func comeForward() {
@@ -210,6 +220,8 @@ final class Account {
         sync.comeForward()
         Task { await originals.takeBack() }
         Task { await library.refresh() }
+        // Whatever was cut short while away.
+        keepOnDevice(after: 2)
     }
 
     func close() {

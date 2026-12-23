@@ -36,7 +36,13 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     func asSheet() {
         overrideUserInterfaceStyle = .dark
         guard let s = sheetPresentationController else { return }
-        s.detents = work.books.count > 5 ? [.medium(), .large()] : [.medium()]
+        // As tall as it needs to be: no volume hides below the edge while
+        // there is room.
+        let fit = UISheetPresentationController.Detent.custom(identifier: .init("fit")) { [weak self] c in
+            guard let self, isViewLoaded, table.bounds.width > 0 else { return c.maximumDetentValue * 0.55 }
+            return min(table.frame.minY + table.contentSize.height + 8, c.maximumDetentValue * (work.books.count > 5 ? 0.6 : 1))
+        }
+        s.detents = work.books.count > 5 ? [fit, .large()] : [fit]
         s.prefersGrabberVisible = true
     }
 
@@ -113,9 +119,14 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     }
 
     private var scrolled = false
+    private var shownHeight: CGFloat = 0
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if table.contentSize.height != shownHeight {
+            shownHeight = table.contentSize.height
+            sheetPresentationController?.invalidateDetents()
+        }
         guard !scrolled, table.bounds.height > 0 else { return }
         scrolled = true
         if let i = current.flatMap(work.index(of:)), i > 2 {
@@ -179,6 +190,9 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
             let (u, k) = await Task.detached { (store.usage(), store.keptBooks()) }.value
             usage = u
             kept = Set(k)
+            // Read on elsewhere in the meantime?
+            shelf = account.library.shelf
+            nameRead()
             table.reloadData()
             let menu = menu()
             more.menu = menu
@@ -265,7 +279,7 @@ private final class VolumeCell: UITableViewCell {
         state.text = text
         var c = UIButton.Configuration.plain()
         c.attributedTitle = AttributedString(action, attributes: AttributeContainer([.font: UIFont.text(.subheadline, upTo: .accessibilityMedium)]))
-        c.baseForegroundColor = action == "ダウンロード" ? .words : .quiet
+        c.baseForegroundColor = .quiet
         keep.configuration = c
         keep.accessibilityLabel = "\(b.label)を\(action)"
         loading?.cancel()

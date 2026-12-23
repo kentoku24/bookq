@@ -36,6 +36,7 @@ final class ReaderController: UIViewController, PagerDelegate {
         session.onMove = { [weak self] in self?.moved() }
         session.onRegroup = { [weak self] asked in
             self?.pager.regroup(now: asked)
+            self?.makeWay()
             ExternalScreen.shared.regroup()
             self?.fetch()
         }
@@ -113,18 +114,21 @@ final class ReaderController: UIViewController, PagerDelegate {
     /// It has been a while: which book is this?
     var reminds = false
     func remind() {
-        guard !notice.hasAction, !session.leaf.isEnd else { return }
+        guard !notice.hasAction, excuse == nil, !session.leaf.isEnd else { return }
         let label = session.label(session.leaf.book)
         notice.show(label.isEmpty ? session.work.title : "\(session.work.title)  \(label)", for: 2.5, action: nil)
         placeNotice()
     }
 
-    /// The page moves up from behind the controls as far as there is room.
+    /// The page moves up from behind the controls, if that uncovers most of
+    /// what they hide. For less it stays where it is.
     private func makeWay() {
         var up: CGFloat = 0
         if controlsShown, let v = pager.current, !v.isEnlarged, let h = v.layout?.size.height {
             let room = (view.bounds.height - h) / 2
-            up = max(0, min(controls.bounds.height - room, room - view.safeAreaInsets.top))
+            let hidden = controls.bounds.height - room
+            up = max(0, min(hidden, room - view.safeAreaInsets.top))
+            if up < hidden * 0.6 { up = 0 }
         }
         pager.transform = up > 0 ? CGAffineTransform(translationX: 0, y: -up.rounded()) : .identity
     }
@@ -134,8 +138,6 @@ final class ReaderController: UIViewController, PagerDelegate {
         let size = view.bounds.size
         guard size.width > 0 else { return }
         let wide = size.width > size.height * 1.1
-        controls.isWide = wide
-        controls.isLow = size.height < 500
         let paired: Bool = switch Preferences.shared.pairing(wide: wide) {
         // A television shows both pages; this screen turns them.
         case .auto: wide || ExternalScreen.shared.isConnected
@@ -143,10 +145,13 @@ final class ReaderController: UIViewController, PagerDelegate {
         case .pair: true
         }
         session.setPaired(paired)
+        controls.isWide = wide
+        controls.isLow = size.height < 500
         pager.zoom = Preferences.shared.zoom(wide: wide)
         pager.transform = .identity
         if pager.bounds.size == size { pager.reset() } else { pager.frame = CGRect(origin: .zero, size: size) }
         pager.layoutIfNeeded()
+        makeWay()
         fetch()
         speak()
         ExternalScreen.shared.reset()
@@ -180,6 +185,7 @@ final class ReaderController: UIViewController, PagerDelegate {
 
     private func moved() {
         pager.jump()
+        makeWay()
         fetch()
         speak()
         ExternalScreen.shared.reset()
@@ -317,6 +323,7 @@ final class ReaderController: UIViewController, PagerDelegate {
     func pagerZoomed(_ zoom: CGFloat) {
         let s = view.bounds.size
         Preferences.shared.setZoom(zoom, wide: s.width > s.height * 1.1)
+        UIView.animate(withDuration: 0.2) { self.makeWay() }
     }
 
     // MARK: Controls
@@ -453,7 +460,7 @@ final class NoticeView: UIControl {
 
     init() {
         super.init(frame: .zero)
-        backgroundColor = UIColor.panel.withAlphaComponent(0.94)
+        backgroundColor = .panel
         layer.cornerRadius = 8
         layer.cornerCurve = .continuous
         alpha = 0

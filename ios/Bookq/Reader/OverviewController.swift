@@ -15,6 +15,8 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
     /// nil keeps a place free, so that two pages that belong together are
     /// never on different lines.
     private var sections: [(title: String?, pages: [Int?])] = []
+    /// Pages with another half beside them, and on which side: -1 is left.
+    private var leans: [Int: CGFloat] = [:]
     private var pairs: Bool { session.paired && !onlyMarks && !book.isGuess }
     private lazy var grid = UICollectionView(frame: .zero, collectionViewLayout: RightToLeftLayout())
     private lazy var marksButton = UIButton.named("しおりだけ", "bookmark") { [weak self] in self?.toggleMarks() }
@@ -90,12 +92,24 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private var placed = false
+    private var shownPairs = false
+    private var shownSize = CGSize.zero
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        guard !placed, grid.bounds.width > 0 else { return }
+        guard grid.bounds.width > 0 else { return }
+        // Turning the device may change which pages belong together.
+        if placed, pairs != shownPairs { reload() } else if placed, cellSize == shownSize { return }
         placed = true
+        shownSize = cellSize
+        // Only a new one asks for the sizes again.
+        grid.setCollectionViewLayout(RightToLeftLayout(), animated: false)
         scrollToHere()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        view.setNeedsLayout()
     }
 
     func refresh() {
@@ -116,13 +130,16 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         small.removeAllObjects()
         account.previews.load(b)
         let chapters = b.book.chapters
+        shownPairs = pairs
         sections = []
+        leans = [:]
         for (i, c) in chapters.enumerated() {
             let end = i + 1 < chapters.count ? chapters[i + 1].page : b.count
             let range = c.page..<max(c.page, end)
             let pages: [Int?] = pairs
                 ? b.faces.flatMap { face -> [Int?] in
                     let here = face.pages.filter(range.contains)
+                    if here.count == 2 { (leans[here[0]], leans[here[1]]) = (-1, 1) }
                     return here.count == 1 && !b.book.pages[here[0]].isWide ? [here[0], nil] : here
                 }
                 : range.filter { !onlyMarks || marks.contains($0) }
@@ -205,7 +222,8 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
 
     private var columns: CGFloat {
         let w = grid.bounds.width - grid.safeAreaInsets.left - grid.safeAreaInsets.right
-        let n = max(3, (w / (w > 700 ? 168 : 132)).rounded(.down))
+        // On its side a phone shows two rows rather than one large one.
+        let n = max(3, (w / (grid.bounds.height < 420 ? 118 : w > 700 ? 168 : 132)).rounded(.down))
         return pairs ? (n / 2).rounded(.up) * 2 : n
     }
 
@@ -234,7 +252,8 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
     func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, minimumInteritemSpacingForSectionAt s: Int) -> CGFloat { 8 }
     func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, minimumLineSpacingForSectionAt s: Int) -> CGFloat { 10 }
     func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, insetForSectionAt s: Int) -> UIEdgeInsets {
-        UIEdgeInsets(top: 8, left: 16 + spare / 2, bottom: 20, right: 16 + spare / 2)
+        let safe = grid.safeAreaInsets
+        return UIEdgeInsets(top: 8, left: safe.left + 16 + spare / 2, bottom: 20, right: safe.right + 16 + spare / 2)
     }
     func collectionView(_ c: UICollectionView, layout: UICollectionViewLayout, referenceSizeForHeaderInSection s: Int) -> CGSize {
         sections[s].title == nil ? .zero : CGSize(width: c.bounds.width, height: 40)
@@ -252,7 +271,7 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         cell.isHidden = sections[i.section].pages[i.item] == nil
         guard let p = sections[i.section].pages[i.item] else { return cell }
         cell.show(page: p, aspect: b.book.pages[p].aspect, here: volume == session.leaf.book && session.leaf.face.pages.contains(p),
-                  marked: marks.contains(p), tone: tone)
+                  marked: marks.contains(p), lean: leans[p] ?? 0, tone: tone)
         if let s = small.object(forKey: p as NSNumber) {
             cell.picture = s
         } else if let jpeg = account.previews.jpeg(b, p) {
@@ -294,8 +313,10 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
 
     private final class PageCell: UICollectionViewCell {
         private let image = UIView()
-        /// Around the page being read, clear of the paper.
-        private let frame_ = UIView()
+        /// Around the pages being read, clear of the paper.
+        private let ring = CAShapeLayer()
+        /// Which way its other half is.
+        private var lean: CGFloat = 0
         private let number = UILabel(.figures(.footnote), .quiet)
         private let mark = UIImageView(image: UIImage(systemName: "bookmark.fill"))
         private var aspect: CGFloat = 0.7
@@ -311,20 +332,26 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
             mark.contentMode = .scaleAspectFit
             number.layer.cornerRadius = 4
             number.clipsToBounds = true
-            frame_.layer.borderWidth = 3
-            frame_.layer.borderColor = UIColor.words.cgColor
-            for v in [frame_, image, number, mark] { contentView.addSubview(v) }
+            ring.lineWidth = 3
+            ring.strokeColor = UIColor.words.cgColor
+            ring.fillColor = nil
+            contentView.layer.addSublayer(ring)
+            for v in [image, number, mark] { contentView.addSubview(v) }
             isAccessibilityElement = true
         }
 
         required init?(coder: NSCoder) { fatalError() }
 
-        func show(page: Int, aspect: CGFloat, here: Bool, marked: Bool, tone: Tone) {
+        func show(page: Int, aspect: CGFloat, here: Bool, marked: Bool, lean: CGFloat, tone: Tone) {
             self.page = page
             self.aspect = aspect
             picture = nil
             image.backgroundColor = tone.paper
-            frame_.isHidden = !here
+            self.lean = lean
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ring.isHidden = !here
+            CATransaction.commit()
             number.text = "\(page + 1)"
             number.textColor = here ? .ink : .quiet
             number.backgroundColor = here ? .words : .clear
@@ -338,8 +365,24 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
             super.layoutSubviews()
             let area = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height - 24)
             let w = min(area.width, area.height * aspect), h = w / aspect
-            image.frame = CGRect(x: (area.width - w) / 2, y: area.height - h, width: w, height: h).integral
-            frame_.frame = image.frame.insetBy(dx: -5, dy: -5)
+            // The two halves nearly touch; other pages keep their distance.
+            let x = lean == 0 ? (area.width - w) / 2 : lean < 0 ? -3 : area.width - w + 3
+            image.frame = CGRect(x: x, y: area.height - h, width: w, height: h).integral
+            let r = image.frame.insetBy(dx: -4, dy: -4), path = UIBezierPath()
+            if lean == 0 {
+                path.append(UIBezierPath(rect: r))
+            } else {
+                // Open towards the other half.
+                let inner = lean < 0 ? image.frame.minX - 1 : image.frame.maxX + 1, outer = lean < 0 ? r.maxX : r.minX
+                path.move(to: CGPoint(x: inner, y: r.minY))
+                path.addLine(to: CGPoint(x: outer, y: r.minY))
+                path.addLine(to: CGPoint(x: outer, y: r.maxY))
+                path.addLine(to: CGPoint(x: inner, y: r.maxY))
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ring.path = path.cgPath
+            CATransaction.commit()
             let n = number.intrinsicContentSize.width + 12
             number.frame = CGRect(x: ((bounds.width - n) / 2).rounded(), y: area.height + 6, width: n, height: 18)
             mark.frame = CGRect(x: image.frame.minX, y: area.height + 4, width: 14, height: 15)

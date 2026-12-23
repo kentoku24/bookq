@@ -30,7 +30,7 @@
 | B1 | **ソート順の byte 同一性崩壊** | H | 中 | 漢数字正規化・`_sort_key`・natural_key がツリー/アーカイブ/metadata の全表示順を支配。1件でも順が変われば UI 差分 | W1 の合格線を「golden corpus 全件一致 + live 回帰で表示順同一」に固定 |
 | B2 | **ETag/304/Range の微細差** | H | 低 | loose/archive/PDF で ETag 生成式・304・206 が個別に実装済み。配信層を移植するとキャッシュ・Range 意味論が壊れやすい | W6 まで配信層に触れない。触れる場合は契約テストで全パターン網羅 |
 | B3 | **Service Worker / 静的資産契約** | H | 低 | SHELL_ASSETS のロード順・`no-cache`・`Service-Worker-Allowed`・gzip 範囲が SW オフラインの前提 | static/template 周辺は移植対象外に維持。触れる場合は test_sw_offline_contract 系を先に緑にする |
-| B4 | **WS プロトコル語彙・状態機械** | H | 中 | protocol v1・6桁コード・epoch・dedup・manifest digest が多層で実装済み | W7 を最終盤に据え、`reader_sync_cases.json` を言語非依存の差分事例集として先に整備 |
+| B4 | **WS プロトコル語彙・状態機械** | H | 中 | protocol v1・6桁コード・epoch・dedup・manifest digest が多層で実装済み | W7 を最終盤に据え、`api/reader-sync-cases.json` を言語非依存の差分事例集として先に整備 |
 | B5 | **202/インデックス構築の意味論** | M | 低 | 202 + Retry-After・stale-serve・generation ゲートは UI が直接依存。Rust 側キャッシュに移すとタイミング差が出る | index/tree キャッシュ機構は Python 側に留める設計（Rust はデータ生成のみ）で回避 |
 | B6 | **folder_visibility SQLite 契約** | M | 低 | WAL・revision・HMAC owner・スキーマが確立済み | SQLite 層は移植対象外に維持。読み出しは SQL 契約のまま |
 

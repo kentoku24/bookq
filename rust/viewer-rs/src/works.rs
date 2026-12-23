@@ -658,43 +658,6 @@ pub fn resolve(fs: &FsDir, tree: &[Node]) -> Vec<Work> {
     works
 }
 
-/// The book a stored position belongs to. Positions are keyed by the folder a
-/// client had open; the web flattens a work with one volume into one folder
-/// (`作品` for `作品/第1巻`), so a key that is no book any more finds the one
-/// under it with as many pages.
-pub fn book_for_position<'a>(
-    by_part: &HashMap<&'a str, (&'a Work, &'a Book, usize)>,
-    works: &'a [Work],
-    folder: &str,
-    total: usize,
-) -> Option<(&'a Work, &'a Book, usize)> {
-    if let Some(hit) = by_part.get(folder) {
-        return Some(*hit);
-    }
-    let under = format!("{folder}/");
-    works.iter().find_map(|w| {
-        w.books.iter().find_map(|b| {
-            b.parts
-                .iter()
-                .position(|p| p.path.starts_with(&under) && p.pages == total)
-                .map(|i| (w, b, i))
-        })
-    })
-}
-
-/// Lookup used by [`book_for_position`]: part path → (work, book, part index).
-pub fn parts_index(works: &[Work]) -> HashMap<&str, (&Work, &Book, usize)> {
-    let mut map = HashMap::new();
-    for w in works {
-        for b in &w.books {
-            for (i, p) in b.parts.iter().enumerate() {
-                map.insert(p.path.as_str(), (w, b, i));
-            }
-        }
-    }
-    map
-}
-
 /// When a book arrived: the newer of its folder/archive mtimes, epoch seconds.
 pub fn arrived(library: &Path, book: &Book) -> i64 {
     book.parts
@@ -891,20 +854,5 @@ mod tests {
         assert_eq!(works[0].books.len(), 2);
         assert_eq!(works[0].books[0].path, "潮風");
         assert_eq!(works[0].books[1].path, "潮風/第1話");
-    }
-
-    #[test]
-    fn a_position_saved_under_the_flattened_folder_finds_its_volume() {
-        let root = dir(vec![(
-            "潮風",
-            dir(vec![("第1巻", leaf(3)), ("第2巻", leaf(5))]),
-        )]);
-        let works = resolve(&root, &[]);
-        let index = parts_index(&works);
-        let find =
-            |f: &str, n| book_for_position(&index, &works, f, n).map(|(_, b, _)| b.path.clone());
-        assert_eq!(find("潮風/第2巻", 5).as_deref(), Some("潮風/第2巻"));
-        assert_eq!(find("潮風", 3).as_deref(), Some("潮風/第1巻"));
-        assert_eq!(find("潮風", 4), None);
     }
 }

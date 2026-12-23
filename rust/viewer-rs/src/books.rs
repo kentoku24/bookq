@@ -28,7 +28,7 @@ use crate::{caller, method_not_allowed, serve, state, thumbs, tree, AppState};
 
 /// Part of the cache stamp: bump when [`crate::pages`] measures differently
 /// or the previews change.
-const MEASURE_VERSION: u32 = 2;
+const MEASURE_VERSION: u32 = 3;
 /// Width of the preview made of every page while it is decoded anyway.
 const PREVIEW_WIDTH: u32 = 240;
 const PREVIEW_QUALITY: u8 = 60;
@@ -605,8 +605,10 @@ fn measure(library: &Path, r: &PageRef) -> (Measured, Vec<u8>) {
 
 fn preview(im: &image::DynamicImage) -> Vec<u8> {
     // Averages every source pixel, which is what line art needs at this size.
-    let small = if im.width() > PREVIEW_WIDTH {
-        &im.thumbnail(PREVIEW_WIDTH, PREVIEW_WIDTH * 4)
+    // A double page is shown as wide as two.
+    let width = PREVIEW_WIDTH * if im.width() > im.height() { 2 } else { 1 };
+    let small = if im.width() > width {
+        &im.thumbnail(width, PREVIEW_WIDTH * 4)
     } else {
         im
     };

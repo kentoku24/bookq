@@ -52,9 +52,10 @@ public struct FaceLayout: Hashable, Sendable {
     public let size: CGSize
 
     /// `hairline` goes between two pages that only happen to face each other;
-    /// the halves of one drawing touch.
+    /// the halves of one drawing touch. `amongPairs`: a page that stands alone
+    /// between pairs is shown at their size, unless that wastes the screen.
     public init(face: Face, pages all: [Page], cropping: Cropping, in screen: CGSize,
-                hairline: CGFloat) {
+                hairline: CGFloat, amongPairs: Bool = false) {
         guard screen.width > 0, screen.height > 0, all.indices.contains(face.first),
               all.indices.contains(face.last) else {
             pages = []
@@ -68,7 +69,11 @@ public struct FaceLayout: Hashable, Sendable {
             let a = page.aspect
             var x0 = m.left * a, x1 = (1 - m.right) * a
             var y0 = m.top, y1 = 1 - m.bottom
-            let scale = min(screen.width / (x1 - x0), screen.height / (y1 - y0))
+            var scale = min(screen.width / (x1 - x0), screen.height / (y1 - y0))
+            if amongPairs, !page.isWide {
+                let paired = screen.width / 2 / (a * (1 - min(m.left, m.right)))
+                if paired < scale, paired > scale * 0.8 { scale = paired }
+            }
             // Paper is better than a black bar where there is room for it.
             Self.grow(&x0, &x1, to: screen.width / scale, limit: a)
             Self.grow(&y0, &y1, to: screen.height / scale, limit: 1)

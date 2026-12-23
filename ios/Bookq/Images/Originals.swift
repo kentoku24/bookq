@@ -382,7 +382,9 @@ final class Originals {
         let most = free > 0 ? min(3000, max(0, (free - 1_000_000_000) / 400_000)) : 3000
         var seen: Set<String> = []
         var parcels: [Courier.Parcel] = []
-        for w in reading + keeping where parcels.count < most && allows(w.urgency) && !has(w.ref) {
+        for w in reading + keeping where parcels.count < most && !isCramped && !has(w.ref) {
+            // What has to wait for Wi-Fi waits there; the system knows how.
+            if w.urgency == .next, isFull { continue }
             let t = trouble[w.ref.name]
             guard t?.isGone != true, t?.isBroken != true, seen.insert(w.ref.name).inserted else { continue }
             var r = client.signed(client.original(w.ref.file, version: w.ref.version))

@@ -111,6 +111,18 @@ private struct Drawn: Decodable {
         #expect(l.size.width <= tabletWide.width + 0.01 && l.size.height <= tabletWide.height + 0.01)
     }
 
+    @Test func aPageAloneBetweenPairsKeepsTheirSize() {
+        let m = Margins(left: 0.08, top: 0, right: 0.08, bottom: 0)
+        let pages = Array(repeating: page(1000, 1422, m), count: 4), crop = Cropping(pages: pages)
+        func height(_ face: Face, _ screen: CGSize) -> CGFloat {
+            FaceLayout(face: face, pages: pages, cropping: crop, in: screen, hairline: 0, amongPairs: true).size.height
+        }
+        #expect(abs(height(Face(first: 0, count: 1), tabletWide) - height(Face(first: 1, count: 2), tabletWide)) < 1)
+        // Held upright, half the width would leave most of the screen empty.
+        let upright = CGSize(width: tabletWide.height, height: tabletWide.width)
+        #expect(height(Face(first: 0, count: 1), upright) > height(Face(first: 1, count: 2), upright) * 1.5)
+    }
+
     @Test func halvesOfOneDrawingTouch() {
         let pages = [page(1000, 1422, join: 4), page(1000, 1422)]
         let l = FaceLayout(face: Face(first: 0, count: 2), pages: pages, cropping: .off,
