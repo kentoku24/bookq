@@ -26,7 +26,7 @@
 //! disk.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use bookq_core::FsDir;
@@ -74,6 +74,8 @@ pub struct Counter {
     /// Only a dash says so: `vol.1-2` may as well be the second part of the
     /// first.
     loose: bool,
+    /// Written as nobody ends a title: `（3）`, `03`.
+    tagged: bool,
 }
 
 /// A run of numbers after the first one.
@@ -122,6 +124,7 @@ struct Place {
     to: f64,
     pack: bool,
     loose: bool,
+    tagged: bool,
     /// The folder it lies in is called what the work is.
     titled: bool,
     /// Which copy it is, where a folder or title above it says so.
@@ -178,6 +181,8 @@ fn fold(c: char) -> char {
         '）' => ')',
         '［' => '[',
         '］' => ']',
+        '＜' => '<',
+        '＞' => '>',
         '－' => '-',
         '＿' => '_',
         _ => c.to_ascii_lowercase(),
@@ -278,6 +283,7 @@ fn without_trailing_notes(chars: &[char], years: bool) -> usize {
             Some(')') => '(',
             Some(']') => '[',
             Some('】') => '【',
+            Some('>') => '<',
             _ => return end,
         };
         let Some(at) = chars[..end - 1].iter().rposition(|&c| c == open) else {
@@ -307,6 +313,12 @@ struct Scan {
 }
 
 impl Scan {
+    fn of(name: &str) -> Self {
+        let original: Vec<char> = name.chars().collect();
+        let chars = original.iter().map(|&c| fold(c)).collect();
+        Scan { original, chars }
+    }
+
     fn blanks(&self, i: usize) -> usize {
         let rest = self.chars[i.min(self.chars.len())..].iter();
         i + rest.take_while(|c| c.is_whitespace()).count()
@@ -412,6 +424,7 @@ impl Scan {
             to,
             pack: to > from,
             loose: false,
+            tagged: false,
         }
     }
 
@@ -576,7 +589,6 @@ impl Scan {
     /// their beginning.
     fn at_end(&self, end: usize) -> Option<Counter> {
         let chars = &self.chars;
-        let n = chars.len();
         let body = &chars[..end];
         // 上・中・下 / 前編・後編, standing on their own at the end.
         for (tail, nth) in [
@@ -662,12 +674,19 @@ impl Scan {
         }
         // 03 灯りの坂
         let lead = body.iter().take_while(|c| c.is_ascii_digit()).count();
-        if lead > 0 && body.get(lead).is_some_and(|&c| is_glue(c)) {
+        let ends = |c: &char| is_glue(*c) || "([【<".contains(*c);
+        if lead > 0 && body.get(lead).is_some_and(ends) {
             let nth = value(&chars[..lead]);
             return Some(self.found(Kind::Bare, 0..lead, nth, nth));
         }
-        // 作品 (3) - 作者, 作品 3 - 灯りの坂
-        for i in 1..n {
+        self.amid(false)
+    }
+
+    /// 作品 (3) - 作者, 作品 3 - 灯りの坂, 作品 03 灯りの坂. With `any`, 作品 3 灯りの坂
+    /// too, which may as well be a title.
+    fn amid(&self, any: bool) -> Option<Counter> {
+        let chars = &self.chars;
+        for i in 1..chars.len() {
             let bracketed = chars[i - 1] == '(';
             let apart = chars[i - 1].is_whitespace() || chars[i - 1] == '_';
             if !chars[i].is_ascii_digit() || !(bracketed || apart) {
@@ -678,6 +697,9 @@ impl Scan {
             };
             let closes = if bracketed {
                 chars.get(e) == Some(&')')
+            } else if any || (chars[i] == '0' && e > i + 1) {
+                let ends = |c: &char| c.is_whitespace() || "_([【<".contains(*c);
+                chars.get(e).is_some_and(ends)
             } else {
                 matches!(chars.get(e..e + 3), Some([a, dash, b])
                     if a.is_whitespace() && DASHES.contains(*dash) && b.is_whitespace())
@@ -692,9 +714,22 @@ impl Scan {
 
 /// Find what `name` counts, if anything.
 pub fn counter(name: &str) -> Option<Counter> {
-    let original: Vec<char> = strip_archive_suffix(&composed(name)).chars().collect();
-    let chars = original.iter().map(|&c| fold(c)).collect();
-    let mut scan = Scan { original, chars };
+    let name = composed(name);
+    let mut c = counted_in(strip_archive_suffix(&name))?;
+    let in_brackets =
+        |(i, _): (usize, &str)| name[..i].trim_end().ends_with(['(', '（', '[', '［', '【']);
+    c.tagged = name.match_indices(&c.count).any(in_brackets)
+        || c.count.chars().count() > 1 && c.count.starts_with(['0', '０']);
+    Some(c)
+}
+
+/// The number in `潮風 10 雨宿り`, if it is one.
+fn perhaps_counter(name: &str) -> Option<Counter> {
+    Scan::of(strip_archive_suffix(&composed(name))).amid(true)
+}
+
+fn counted_in(name: &str) -> Option<Counter> {
+    let mut scan = Scan::of(name);
     let Some(total) = scan.total() else {
         return scan.count();
     };
@@ -728,9 +763,19 @@ fn key(s: &str) -> String {
     s.nfkc().map(fold).filter(|c| !is_glue(*c)).collect()
 }
 
-/// `[作者] 作品` → (作品, 作者).
+/// `[作者] 作品`, `(一般コミック) [作者] 作品` → (作品, 作者).
 fn split_author(name: &str) -> (String, Option<String>) {
-    let s = strip_archive_suffix(name).trim();
+    let whole = strip_archive_suffix(name).trim();
+    let mut s = whole;
+    while let Some((_, rest)) = s
+        .strip_prefix(['(', '（'])
+        .and_then(|s| s.split_once([')', '）']))
+    {
+        s = rest.trim_start();
+    }
+    if !s.starts_with(['[', '［', '【']) {
+        s = whole;
+    }
     for (open, close) in [('[', ']'), ('［', '］'), ('【', '】')] {
         if let Some(rest) = s.strip_prefix(open) {
             if let Some((author, title)) = rest.split_once(close) {
@@ -940,6 +985,7 @@ impl Unit {
         b.place.count = c.count;
         (b.place.from, b.place.to) = (c.from, c.to);
         (b.place.pack, b.place.loose) = (c.pack, c.loose);
+        b.place.tagged = c.tagged;
         b
     }
 }
@@ -1245,7 +1291,9 @@ impl Walk<'_> {
             own,
             is_shelf,
         } = found;
-        let counted: Vec<Option<Counter>> = units.iter().map(|u| counter(base(&u.name))).collect();
+        let mut counted: Vec<Option<Counter>> =
+            units.iter().map(|u| counter(base(&u.name))).collect();
+        in_a_row(&units, &mut counted);
         // What the count is of; empty for this folder's own work.
         let group_key = |c: &Counter| {
             let k = key(&split_author(&c.prefix).0);
@@ -1297,9 +1345,7 @@ impl Walk<'_> {
         let all_bare = numbers == mains.len();
         let half = mains.len() * 2 >= units.len();
         // `03 灯りの坂`: nobody writes a title like that.
-        let padded = mains
-            .iter()
-            .any(|c| c.count.len() > 1 && c.count.starts_with('0'));
+        let tagged = mains.iter().any(|c| c.tagged);
         let (low, high) = mains
             .iter()
             .fold((f64::MAX, 0f64), |(l, h), c| (l.min(c.from), h.max(c.to)));
@@ -1307,7 +1353,7 @@ impl Walk<'_> {
         let is_work = !mains.is_empty()
             && (certain
                 || numbers > 1 && close
-                || half && (padded || all_bare)
+                || half && (tagged || all_bare)
                 || most && (!are_books || close));
 
         if titled_chapters || is_work {
@@ -1445,6 +1491,35 @@ impl Walk<'_> {
     }
 }
 
+/// `潮風 10 雨宿り` may be called that. Next to a ninth or an eleventh `潮風` it
+/// is the tenth.
+fn in_a_row(units: &[Unit], counted: &mut [Option<Counter>]) {
+    let of = |c: &Counter| key(&split_author(&c.prefix).0);
+    let mut perhaps: HashMap<String, Vec<(usize, Counter)>> = HashMap::new();
+    for (i, u) in units
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| counted[*i].is_none())
+    {
+        if let Some(c) = perhaps_counter(base(&u.name)) {
+            perhaps.entry(of(&c)).or_default().push((i, c));
+        }
+    }
+    let mut taken: HashMap<String, HashSet<i64>> = HashMap::new();
+    let sure = counted.iter().flatten();
+    for c in sure.chain(perhaps.values().flatten().map(|(_, c)| c)) {
+        taken.entry(of(c)).or_default().insert(c.from as i64);
+    }
+    for (title, some) in perhaps {
+        for (i, c) in some {
+            let n = c.from as i64;
+            if [n - 1, n + 1].iter().any(|n| taken[&title].contains(n)) {
+                counted[i] = Some(c);
+            }
+        }
+    }
+}
+
 impl From<Vec<Unit>> for Found {
     fn from(units: Vec<Unit>) -> Self {
         Found {
@@ -1556,7 +1631,7 @@ const EXTRAS: &[&str] = &[
 fn settle(w: &mut Work) {
     // One book that ends in a number is called that: `区画13`.
     if let [b] = &mut w.books[..] {
-        if b.kind == Kind::Bare && !b.place.titled && b.place.name != b.label {
+        if b.kind == Kind::Bare && !b.place.titled && !b.place.tagged && b.place.name != b.label {
             w.title = split_author(&b.place.name).0;
             b.label = w.title.clone();
         }
@@ -2858,6 +2933,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_last_volume_may_say_so_right_after_its_number() {
+        for over in ["<完>", "＜完＞", "(完)", "（完）", "【完】", "[完]"] {
+            let last = format!("潮風/02{over}");
+            assert_eq!(
+                order(&[("潮風/01", 180), (&last, 180), ("潮風/おまけ", 180)]),
+                [work("潮風", &["01", &last["潮風/".len()..], "おまけ"])],
+                "{over}"
+            );
+        }
+        assert_eq!(counter("潮風<新装版>"), None);
+    }
+
     /// Every title, with every way to number volumes and every note after it:
     /// all are there, in one work, one after the other.
     #[test]
@@ -2932,5 +3020,313 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ── libraries put together at random ─────────────────────────────────────
+
+    /// Always the same numbers for the same seed (xorshift).
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % sides as u64) as usize
+        }
+        fn once_in(&mut self, n: usize) -> bool {
+            self.roll(n) == 0
+        }
+        fn of<'a>(&mut self, all: &[&'a str]) -> &'a str {
+            all[self.roll(all.len())]
+        }
+    }
+
+    /// A shelf as people fill it over the years, and what a reader should find:
+    /// each title with its volumes one after the other.
+    fn untidy(seed: u64) -> (Vec<(String, usize)>, Vec<(String, Vec<String>)>) {
+        use unicode_normalization::UnicodeNormalization;
+        let mut d = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..8 {
+            d.roll(2);
+        }
+        let mut stems = vec![
+            "潮風",
+            "ガラスの灯台",
+            "パズルの庭",
+            "月とデパート",
+            "灯りの坂",
+            "夜更かしクラブ",
+            "Blue Harbor",
+            "ピアノの部屋",
+            "鳥の手紙",
+            "十二国の旅人",
+            "君と7つの約束",
+            "コピーキャット",
+        ];
+        let mut files = Vec::new();
+        let mut want = Vec::new();
+        for _ in 0..2 + d.roll(4) {
+            let mut title = stems.remove(d.roll(stems.len())).to_string();
+            let mut names = vec![title.clone()];
+            // Another work whose title begins the same way.
+            if d.once_in(4) {
+                title.push_str(d.of(&["の町", "外伝", " THE LAST", "日和"]));
+                names.push(title);
+            }
+            for title in names {
+                let category = d.of(&["", "少年/", "comics/完結/"]);
+                let author = d.of(&[
+                    "",
+                    "",
+                    "",
+                    "[春野] ",
+                    "[冬木×秋山] ",
+                    "[春野 (冬木)] ",
+                    "(一般コミック) [春野] ",
+                    "【春野】",
+                ]);
+                let note = d.of(&[
+                    "",
+                    "",
+                    "",
+                    " - 春野",
+                    " [DL版]",
+                    " (高画質)",
+                    " [1200px]",
+                    "【電子限定特典付き】",
+                    " s",
+                ]);
+                let gap = d.of(&[" ", " ", "　", "_", " - "]);
+                let count = if d.once_in(4) { 1 } else { 2 + d.roll(11) };
+                let place = d.roll(6);
+                let main = d.roll(8);
+                let careless = d.once_in(3);
+                let named = d.once_in(5);
+                // Told in chapters, and there are many.
+                let serial = d.once_in(6);
+                let count = if serial { count * 12 } else { count };
+                let over = d.of(&["", "", " (完)", "（完）", " 完", " [完]", "<完>"]);
+                let ends = [".zip", ".cbz", ".epub", ".rar", ".ZIP", ""];
+                let end = d.of(&ends);
+                let mut volumes = Vec::new();
+                for n in 1..=count {
+                    let form = if careless { d.roll(8) } else { main };
+                    let end = if careless && d.once_in(3) {
+                        d.of(&ends)
+                    } else {
+                        end
+                    };
+                    let wide: String = n
+                        .to_string()
+                        .chars()
+                        .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())
+                        .collect();
+                    let number = match form {
+                        _ if serial => format!("第{n}話"),
+                        0 => format!("第{n}巻"),
+                        1 => format!("第{n:02}巻"),
+                        2 => format!("第{wide}巻"),
+                        3 => format!("{n}巻"),
+                        4 => format!("v{n:02}"),
+                        5 => format!("({n})"),
+                        6 => format!("（{wide}）"),
+                        _ => format!("{n:02}"),
+                    };
+                    // Every volume has a title of its own, and one is the last.
+                    let mut note = note.to_string();
+                    if named {
+                        let words = ["雨宿り", "3人の約束", "始まりの朝", "2度目の夏"];
+                        note = format!(" {}{note}", d.of(&words));
+                    }
+                    if n == count && count > 1 {
+                        note.insert_str(0, over);
+                    }
+                    let mut name = match place {
+                        0 => format!("{title}/{number}{note}{end}"),
+                        1 => format!("{title}/{title}{gap}{number}{note}{end}"),
+                        2 => format!("{title}/epub/{title}{gap}{number}{note}{end}"),
+                        3 => format!("{title}/zip/{number}{end}"),
+                        _ => format!("{author}{title}{gap}{number}{note}{end}"),
+                    };
+                    // One copied over from a Mac. A folder has one spelling.
+                    if place > 3 && d.once_in(3) {
+                        name = name.nfd().collect();
+                    }
+                    volumes.push(format!("{category}{name}"));
+                }
+                if place < 4 && count > 1 && d.once_in(3) {
+                    let folder = volumes[0].rsplit_once('/').unwrap().0.to_string();
+                    let extra = d.of(&["番外編", "おまけ", "設定資料集", "特別編 夏祭り"]);
+                    volumes.push(format!("{folder}/{extra}{end}"));
+                }
+                let pages = if serial { 20 } else { 180 };
+                files.extend(volumes.iter().map(|v| (v.clone(), pages)));
+                want.push((title, volumes));
+            }
+        }
+        // Books that have nothing to do with any of these, or each other.
+        let singles = [
+            "7つの坂",
+            "100回目の告白",
+            "区画13",
+            "1984年の夏",
+            "Vivid",
+            "千夜一夜物語",
+            "地下室の上",
+            "第三の男",
+            "3月の坂道",
+            "THE 99",
+            "二人の約束",
+            "空の下で",
+        ];
+        for single in singles {
+            if d.once_in(4) {
+                let path = format!(
+                    "{}{single}{}",
+                    d.of(&["", "少年/"]),
+                    d.of(&[".zip", ".epub", ""])
+                );
+                files.push((path.clone(), 180));
+                want.push((single.to_string(), vec![path]));
+            }
+        }
+        // The disk has them in no order.
+        for i in (1..files.len()).rev() {
+            files.swap(i, d.roll(i + 1));
+        }
+        want.sort();
+        (files, want)
+    }
+
+    fn library(paths: &[(String, usize)]) -> (FsDir, Vec<Node>) {
+        let (packed, loose): (Vec<_>, Vec<_>) = paths
+            .iter()
+            .partition(|(p, _)| strip_archive_suffix(p).len() < p.len());
+        let loose: Vec<_> = loose.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+        let mut root = files(&loose);
+        for (path, _) in &packed {
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let mut at = &mut root;
+            for step in folder.split('/').filter(|s| !s.is_empty()) {
+                let i = at.subdirs.iter().position(|(n, _)| n == step);
+                let i = i.unwrap_or_else(|| {
+                    at.subdirs.push((step.to_string(), dir(vec![])));
+                    at.subdirs.len() - 1
+                });
+                at = &mut at.subdirs[i].1;
+            }
+            at.archives.push(name.to_string());
+        }
+        (root, packed.iter().map(|(p, n)| archive(p, *n)).collect())
+    }
+
+    fn read_in(paths: &[(String, usize)]) -> Vec<(String, Vec<String>)> {
+        let (fs, tree) = library(paths);
+        let works = resolve(&fs, &tree, |_| false);
+        let read = |w: Work| {
+            let books = w.books.into_iter();
+            books
+                .filter(|b| b.kind != Kind::Alternate)
+                .map(|b| b.path)
+                .collect()
+        };
+        let mut found: Vec<_> = works
+            .into_iter()
+            .map(|w| (w.title.clone(), read(w)))
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn whatever_stands_beside_it_a_work_is_found_whole() {
+        let seeds = std::env::var("SEEDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1_500);
+        let mut wrong = 0;
+        for seed in 1..=seeds {
+            let (files, want) = untidy(seed);
+            let found = read_in(&files);
+            if found == want {
+                continue;
+            }
+            wrong += 1;
+            for (title, books) in want.iter().filter(|w| wrong <= 10 && !found.contains(w)) {
+                let got = found
+                    .iter()
+                    .find(|(t, _)| t == title)
+                    .map_or(&[][..], |(_, b)| b);
+                let lost: Vec<_> = books.iter().filter(|b| !got.contains(b)).collect();
+                let more: Vec<_> = got.iter().filter(|b| !books.contains(b)).collect();
+                eprintln!("seed {seed}: {title} has {} of {}", got.len(), books.len());
+                eprintln!("  want also {lost:?}\n  found too {more:?}");
+            }
+        }
+        assert_eq!(wrong, 0, "of {seeds}");
+    }
+
+    #[test]
+    fn a_second_copy_takes_nothing_away() {
+        let seeds = std::env::var("SEEDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1_000);
+        let mut wrong = 0;
+        for seed in 1..=seeds {
+            let (mut files, want) = untidy(seed);
+            let mut d = Dice(seed ^ 0x5DEE_CE66);
+            d.roll(2);
+            for (_, books) in want.iter().filter(|(_, b)| b.len() > 2) {
+                let book = &books[d.roll(books.len() - 1)];
+                let stem = strip_archive_suffix(book);
+                let word = d.of(&[
+                    " (高画質版)",
+                    " 修正版",
+                    " のコピー",
+                    " dup",
+                    "_old",
+                    " [別版]",
+                ]);
+                files.push((format!("{stem}{word}{}", &book[stem.len()..]), 180));
+            }
+            let (fs, tree) = library(&files);
+            let works = resolve(&fs, &tree, |_| false);
+            let mut all: Vec<_> = works
+                .iter()
+                .flat_map(|w| &w.books)
+                .map(|b| &b.path)
+                .collect();
+            all.sort();
+            let mut there: Vec<_> = files.iter().map(|(p, _)| p).collect();
+            there.sort();
+            let mut read: Vec<_> = works
+                .iter()
+                .map(|w| {
+                    (
+                        &w.title,
+                        w.books.iter().filter(|b| b.kind != Kind::Alternate).count(),
+                    )
+                })
+                .collect();
+            read.sort();
+            let once: Vec<_> = want.iter().map(|(t, b)| (t, b.len())).collect();
+            if all == there && read == once {
+                continue;
+            }
+            wrong += 1;
+            if wrong <= 10 {
+                let lost: Vec<_> = there.iter().filter(|p| !all.contains(p)).collect();
+                let more: Vec<_> = read.iter().filter(|r| !once.contains(r)).collect();
+                let less: Vec<_> = once.iter().filter(|r| !read.contains(r)).collect();
+                let copies: Vec<_> = files[files.len() - 6.min(files.len())..]
+                    .iter()
+                    .map(|f| &f.0)
+                    .collect();
+                eprintln!("seed {seed}: lost {lost:?}\n  want {less:?}\n  found {more:?}\n  want last {copies:?}");
+            }
+        }
+        assert_eq!(wrong, 0, "of {seeds}");
     }
 }

@@ -1220,7 +1220,7 @@ pub fn shallow_live(target: &Path) -> Option<Vec<Value>> {
             Some(s) => s.to_string(),
             None => continue, // non-UTF-8: Python includes it; keep skip → proxy risk noted
         };
-        if name.starts_with('.') {
+        if bookq_core::is_unlisted(name.as_ref()) {
             continue;
         }
         // fs::metadata follows symlinks — matches Path.is_dir()/is_file()
