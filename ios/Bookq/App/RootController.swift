@@ -58,6 +58,7 @@ final class RootController: UIViewController, ReaderHost {
         let s = ShelfController(account: a)
         s.onOpen = { [weak self] work, spot in self?.open(work, spot) }
         s.onSettings = { [weak self] in self?.showSettings() }
+        s.onSignIn = { [weak self] in self?.signInAgain() }
         shelf = s
         addChild(s)
         s.view.frame = view.bounds
@@ -71,7 +72,7 @@ final class RootController: UIViewController, ReaderHost {
         // The book that was open is open again, before anything is asked of
         // the network.
         if let o = a.open, o.reading, let work = a.openWork, work.index(of: o.spot.book) != nil {
-            show(ReadingSession(account: a, work: work, spot: o.spot, back: o.back), animated: false)
+            show(ReadingSession(account: a, work: work, spot: o.spot, back: o.back, stamp: o.stamp), animated: false)
         }
         Task {
             await a.sync.pull()
@@ -116,28 +117,27 @@ final class RootController: UIViewController, ReaderHost {
 
     /// The server wants a new sign-in. What is on the device can still be
     /// read, so this waits until the reader looks up from the book.
-    private var needsSignIn = false
-
-    private func askToSignIn() {
-        needsSignIn = true
-        shelf?.needsSignIn = true
-    }
+    private func askToSignIn() { shelf?.needsSignIn = true }
 
     private func signInAgain() {
         guard let account else { return }
         Task {
             do {
                 try await account.credentials.signIn()
-                needsSignIn = false
-                shelf?.needsSignIn = false
                 // It may be someone else now.
                 enter(account.credentials)
-            } catch {}
+            } catch Credentials.Failure.cancelled {
+            } catch {
+                let words = (error as? Credentials.Failure)?.errorDescription
+                    ?? "つながりませんでした。Tailscale がオンになっているかを確かめてください。"
+                let a = UIAlertController(title: "サインインできませんでした", message: words, preferredStyle: .alert)
+                a.addAction(UIAlertAction(title: "OK", style: .default))
+                present(a, animated: true)
+            }
         }
     }
 
     private func showSettings() {
-        if needsSignIn { return signInAgain() }
         guard let account else { return }
         let v = SettingsView(account: account) { [weak self] in
             self?.dismiss(animated: true)
@@ -192,6 +192,18 @@ final class RootController: UIViewController, ReaderHost {
         r.removeFromParent()
     }
 
+    func readerWantsToOpen(_ work: Work, _ spot: Spot) {
+        guard let old = reader else { return }
+        old.willClose()
+        reader = nil
+        open(work, spot)
+        // Under the new one until that has come up.
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            remove(old)
+        }
+    }
+
     func readerTouched() -> Bool { vigil.touched() }
 
     func readerPulled(_ y: CGFloat) {
@@ -211,8 +223,11 @@ final class RootController: UIViewController, ReaderHost {
 
     func readerWantsToClose(_ r: ReaderController) {
         guard r === reader else { return }
+        r.willClose()
         reader = nil
         vigil.reading(false)
+        // A finger that is still tapping must not open whatever lies below.
+        shelf?.view.isUserInteractionEnabled = false
         if var o = account?.open { o.reading = false; account?.open = o }
         shelf?.reload()
         shelf?.view.accessibilityElementsHidden = false
@@ -223,6 +238,7 @@ final class RootController: UIViewController, ReaderHost {
             self.veil.alpha = 0
         } completion: { _ in
             self.remove(r)
+            self.shelf?.view.isUserInteractionEnabled = true
         }
         UIAccessibility.post(notification: .screenChanged, argument: shelf?.view)
         Task { await account?.sync.flush() }
@@ -232,10 +248,15 @@ final class RootController: UIViewController, ReaderHost {
 
     func comeForward() {
         guard let account else { return }
+        if let left, left.timeIntervalSinceNow < -120 { reader?.session.rest() }
         account.sync.comeForward()
         Task { await account.library.refresh() }
         if reader != nil { vigil.reading(true) }
     }
 
-    func leave() { account?.sync.leave() }
+    func leave() {
+        left = .now
+        account?.sync.leave()
+    }
+    private var left: Date?
 }

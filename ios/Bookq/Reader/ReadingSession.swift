@@ -22,14 +22,19 @@ final class ReadingSession {
     private(set) var leaf: Leaf
     private(set) var way: Wayfinder
     private(set) var marks: Set<Int> = []
-    /// Further along on another device, while this one is in use.
-    private(set) var elsewhere: Spot?
+    /// Where another device went on, while this one is in use.
+    struct Elsewhere: Equatable {
+        var work: Work
+        var spot: Spot
+    }
+    private(set) var elsewhere: Elsewhere?
     private(set) var paired = false
 
     /// The place, the marks or the offers changed.
     let changed = Signal()
-    /// The leaves around the current one are different now.
-    var onRegroup: (() -> Void)?
+    /// The leaves around the current one are different now. True when the
+    /// reader asked for it and wants to see it on this page, too.
+    var onRegroup: ((Bool) -> Void)?
     /// The session moved by itself; show `leaf`.
     var onMove: (() -> Void)?
 
@@ -39,7 +44,8 @@ final class ReadingSession {
     private var lastStamp = 0
     private var closed = false
 
-    init(account: Account, work: Work, spot: Spot, back: Spot? = nil) {
+    /// `stamp`: for a book opened again at launch, what was known then.
+    init(account: Account, work: Work, spot: Spot, back: Spot? = nil, stamp: Int? = nil) {
         self.account = account
         self.work = work
         way = Wayfinder(at: back ?? spot)
@@ -51,14 +57,22 @@ final class ReadingSession {
         refreshMarks()
         account.openWork = work
         account.store.touch(spot.book)
+        account.originals.tryAgain()
+        lastStamp = stamp ?? newestReading()?.ts ?? 0
         remember()
-        lastStamp = newestReading()?.ts ?? 0
 
-        account.library.moved.listen(self) { [weak self] in self?.lookElsewhere() }
+        account.library.moved.listen(self) { [weak self] in self?.lookElsewhere($0) }
         account.library.changed.listen(self) { [weak self] in self?.refreshWork() }
         account.library.notesChanged.listen(self) { [weak self] in self?.notesChanged() }
         Preferences.shared.changed.listen(self) { [weak self] in self?.preferencesChanged() }
+
+        // Another device went on, and that had not been answered yet.
+        if stamp != nil, let r = newestReading(), r.ts > lastStamp { lookElsewhere([r]) }
     }
+
+    /// The reader comes back after a while: what was read elsewhere in the
+    /// meantime goes before what is still on this screen.
+    func rest() { way.rest() }
 
     func close() {
         closed = true
@@ -104,17 +118,21 @@ final class ReadingSession {
         guard loading[path] == nil else { return }
         loading[path] = Task {
             defer { loading[path] = nil }
-            var tag = etag, wait = 0, pause = 1.0
+            var tag = etag, isWhole = etag != nil, wait = 0, pause = 1.0
             while !Task.isCancelled, !closed {
                 do {
                     switch try await account.client.book(path, etag: tag, wait: wait) {
-                    case .same: return
+                    case .same:
+                        if isWhole { return }
+                        // The server has not got to it yet.
+                        try? await Task.sleep(for: .seconds(1))
                     case .new(let book, let fresh):
                         guard !book.pages.isEmpty else { return }
                         account.store.keep(book, etag: fresh)
                         arrived(book)
                         if book.complete { return }
                         tag = fresh
+                        isWhole = false
                         wait = 25000
                     }
                 } catch Client.Failure.status(404) {
@@ -133,7 +151,11 @@ final class ReadingSession {
         let fresh = LoadedBook(book, trims: Preferences.shared.trims)
         install(fresh, at: book.path)
         account.previews.load(books[book.path]!, soon: book.path == leaf.book)
-        guard book.path == leaf.book else { onRegroup?(); return }
+        guard book.path == leaf.book else {
+            onRegroup?(false)
+            changed.send()
+            return
+        }
         // Pages may have been added in front of this one.
         var page = way.here.page
         if let old, !old.isGuess, old.book.pages.indices.contains(page) {
@@ -149,13 +171,13 @@ final class ReadingSession {
     /// The pages pair differently now. What is on screen stays as it is if
     /// it still makes sense; the next turn goes by the new pairs.
     private func regroup(around page: Int) {
-        guard !leaf.isEnd else { onRegroup?(); return }
+        guard !leaf.isEnd else { onRegroup?(false); return }
         let b = current
         let stays = way.moved && leaf.face.last < b.count && leaf.face.pages.contains(page)
             && (leaf.face.count == 1 || paired)
         if !stays { leaf = Leaf(book: leaf.book, face: b.face(with: page)) }
         way.regroup(to: leaf.face.pages.contains(page) ? page : leaf.face.first)
-        onRegroup?()
+        onRegroup?(false)
         changed.send()
     }
 
@@ -163,7 +185,7 @@ final class ReadingSession {
         guard let w = account.library.work(with: leaf.book), w != work else { return }
         work = w
         account.openWork = w
-        onRegroup?()
+        onRegroup?(false)
         changed.send()
     }
 
@@ -182,7 +204,7 @@ final class ReadingSession {
             again = again || new.cropping != b.cropping
             install(new, at: path)
         }
-        if again { onRegroup?() }
+        if again { onRegroup?(true) }
     }
 
     func setPaired(_ on: Bool) {
@@ -221,7 +243,11 @@ final class ReadingSession {
     func turned(to new: Leaf, forward: Bool) {
         let old = leaf
         leaf = new
-        elsewhere = nil
+        if elsewhere != nil {
+            // Reading on here for a while is an answer, too.
+            unanswered += 1
+            if unanswered > 8 { elsewhere = nil }
+        }
         if new.isEnd {
             changed.send()
             return
@@ -256,11 +282,11 @@ final class ReadingSession {
     }
 
     func followElsewhere() {
-        guard let spot = elsewhere else { return }
-        way.follow(spot)
+        guard let e = elsewhere, e.work.id == work.id else { return }
         elsewhere = nil
-        show(leaf(at: spot))
-        save()
+        way.follow(way.kept)
+        way.jump(to: e.spot, sure: true)
+        show(leaf(at: e.spot))
     }
 
     /// Continue here, not at the place the reader came from.
@@ -292,7 +318,7 @@ final class ReadingSession {
     }
 
     private func remember() {
-        account.open = Account.Open(spot: way.here, back: way.back, reading: true)
+        account.open = Account.Open(spot: way.here, back: way.back, reading: true, stamp: lastStamp)
     }
 
     // MARK: Other devices
@@ -301,18 +327,51 @@ final class ReadingSession {
         work.books.flatMap(\.parts).compactMap { account.library.readings[$0.path] }.max { $0.ts < $1.ts }
     }
 
-    private func lookElsewhere() {
-        guard let r = newestReading(), r.ts > lastStamp else { return }
-        lastStamp = r.ts
-        guard let p = account.library.shelf.progress(in: work, orLast: true),
-              p != way.kept, !leaf.face.pages.contains(p.page) || p.book != leaf.book else { return }
-        if way.moved || way.back != nil {
-            elsewhere = p
-            changed.send()
-        } else {
-            way.follow(p)
-            show(leaf(at: p))
+    private var unanswered = 0
+
+    private func lookElsewhere(_ news: [Reading]) {
+        let found = news.compactMap { r -> (index: Int, spot: Spot, ts: Int)? in
+            for (i, b) in work.books.enumerated() {
+                if let p = b.page(of: r.part, r.page) { return (i, Spot(book: b.path, page: p), r.ts) }
+            }
+            return nil
         }
+        guard let r = found.max(by: { $0.ts < $1.ts }) else { return lookFurther(news) }
+        let isNewer = r.ts > lastStamp
+        let place: Spot?
+        if isNewer {
+            lastStamp = r.ts
+            place = Shelf(works: [work], readings: account.library.readings).progress(in: work, orLast: true)
+        } else {
+            // Written before the last turn here, but only known now. Worth a
+            // word if it is further on.
+            let here = (work.index(of: way.kept.book) ?? 0, way.kept.page)
+            place = (r.index, r.spot.page) > here ? r.spot : nil
+        }
+        guard let place, place != way.kept, !leaf.face.pages.contains(place.page) || place.book != leaf.book else { return }
+        if isNewer, !way.moved, way.back == nil {
+            way.jump(to: place, sure: true)
+            show(leaf(at: place))
+        } else {
+            offer(Elsewhere(work: work, spot: place))
+        }
+    }
+
+    /// Someone who has just picked this device up may want to go on with the
+    /// other book they had in hand last.
+    private func lookFurther(_ news: [Reading]) {
+        let library = account.library
+        guard !way.moved, way.back == nil, let r = news.max(by: { $0.ts < $1.ts }),
+              !library.readings.values.contains(where: { $0.ts > r.ts }),
+              let other = library.works.first(where: { $0.books.contains { b in b.parts.contains { $0.path == r.part } } }),
+              let spot = library.shelf.progress(in: other, orLast: false) else { return }
+        offer(Elsewhere(work: other, spot: spot))
+    }
+
+    private func offer(_ e: Elsewhere) {
+        elsewhere = e
+        unanswered = 0
+        changed.send()
     }
 
     // MARK: Marks and pairs
@@ -391,6 +450,12 @@ final class ReadingSession {
     }
 
     /// "48ページ", with the volume when it is not the one on screen.
+    func name(_ e: Elsewhere) -> String {
+        guard e.work.id != work.id else { return name(e.spot) }
+        let book = e.work.books.count > 1 ? e.work.books.first { $0.path == e.spot.book }?.label ?? "" : ""
+        return "「\(e.work.title)」\(book) \(e.spot.page + 1)ページ"
+    }
+
     func name(_ spot: Spot) -> String {
         let volume = spot.book == leaf.book || work.books.count < 2 ? "" : label(spot.book) + " "
         return "\(volume)\(spot.page + 1)ページ"

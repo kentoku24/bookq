@@ -87,7 +87,16 @@ final class Preferences {
         guard let u = URL(string: t.contains("://") ? t : "https://\(t)"),
               let host = u.host(percentEncoded: false)?.lowercased() else { return nil }
         let here = host == "localhost" || host.hasPrefix("127.") || host == "::1"
-        guard u.scheme == "https" || (u.scheme == "http" && here) else { return nil }
-        return u
+        let scheme = u.scheme?.lowercased()
+        guard scheme == "https" || (scheme == "http" && here) else { return nil }
+        // However it was typed, it is the same server.
+        guard var c = URLComponents(url: u, resolvingAgainstBaseURL: false) else { return nil }
+        let name = c.encodedHost?.lowercased()
+        c.scheme = scheme
+        c.encodedHost = name
+        c.query = nil
+        c.fragment = nil
+        while c.path.hasSuffix("/") { c.path.removeLast() }
+        return c.url
     }
 }

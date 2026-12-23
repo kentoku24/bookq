@@ -64,10 +64,15 @@ final class Previews {
         Task {
             var data = await Task.detached { try? Data(contentsOf: file, options: .alwaysMapped) }.value
             if data == nil { await originals.quiet(soon ? .soon : .rest) }
-            for wait in [0.0, 1, 3, 8] where data == nil {
-                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            var wait = 1.0
+            while data == nil, recent.contains(name) {
                 data = try? await client.previews(path)
-                if let data { await Task.detached { try? data.write(to: file, options: .atomic) }.value }
+                if let data {
+                    await Task.detached { try? data.write(to: file, options: .atomic) }.value
+                } else {
+                    try? await Task.sleep(for: .seconds(wait))
+                    wait = min(30, wait * 2)
+                }
             }
             loading.remove(name)
             guard let data, let pack = Pack(data) else { return }

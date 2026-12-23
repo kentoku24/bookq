@@ -2,7 +2,7 @@ import BookqCore
 import Foundation
 
 /// A volume with everything the reader works out about it once.
-struct LoadedBook {
+struct LoadedBook: Sendable {
     let book: Book
     /// Known only from the shelf: page count and cover, no names or sizes.
     let isGuess: Bool

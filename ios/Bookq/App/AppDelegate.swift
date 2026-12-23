@@ -18,7 +18,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
-        let w = UIWindow(windowScene: scene)
+        let w = MainWindow(windowScene: scene)
         w.overrideUserInterfaceStyle = .dark
         w.tintColor = .words
         w.backgroundColor = .ink
@@ -30,10 +30,29 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let s = ShadeWindow(windowScene: scene, over: r)
         shade = s
         r.vigil.shade = s
+        w.vigil = r.vigil
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) { root?.comeForward() }
     func sceneDidEnterBackground(_ scene: UIScene) { root?.leave() }
+}
+
+/// Sees every touch first, wherever it lands. When the screen had gone dark
+/// for want of any, the touch that wakes it does nothing else.
+final class MainWindow: UIWindow {
+    weak var vigil: Vigil?
+    private var onlyWaking = false
+
+    override func sendEvent(_ event: UIEvent) {
+        if event.type == .touches, let touches = event.allTouches {
+            if touches.contains(where: { $0.phase == .began }), vigil?.touched() == true { onlyWaking = true }
+            if onlyWaking {
+                if touches.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) { onlyWaking = false }
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
 }
 
 /// Darkness laid over everything, for screens that do not go dark enough.

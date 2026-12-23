@@ -29,6 +29,8 @@ final class Store: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS readings(part TEXT PRIMARY KEY, page INTEGER, total INTEGER,
               ts INTEGER, sent INTEGER) WITHOUT ROWID
             """,
+            // The newest record of each part known to be on the server.
+            "CREATE TABLE IF NOT EXISTS seen(part TEXT PRIMARY KEY, ts INTEGER) WITHOUT ROWID",
             """
             CREATE TABLE IF NOT EXISTS notes(key TEXT PRIMARY KEY, value TEXT, ts INTEGER,
               sent INTEGER) WITHOUT ROWID
@@ -141,16 +143,41 @@ final class Store: @unchecked Sendable {
         r.text(0).map { Reading(part: LibraryPath($0), page: r.int(1), total: r.int(2), ts: r.int(3)) }
     }
 
-    /// Keep `r` unless a newer record is already here. `sent`: it came from,
-    /// or is already on, the server.
-    @discardableResult
-    func keep(_ r: Reading, sent: Bool) -> Bool {
-        run("""
-            INSERT INTO readings VALUES(?1,?2,?3,?4,?5) ON CONFLICT(part) DO UPDATE
-              SET page=?2,total=?3,ts=?4,sent=?5 WHERE excluded.ts > ts RETURNING 1
-            """,
-            [.text(r.part.raw), .int(r.page), .int(r.total), .int(r.ts), .int(sent ? 1 : 0)]) { _ in true }
-            .first ?? false
+    /// The reader is here now, whatever was known before.
+    func write(_ r: Reading) {
+        run("INSERT OR REPLACE INTO readings VALUES(?,?,?,?,0)",
+            [.text(r.part.raw), .int(r.page), .int(r.total), .int(r.ts)])
+    }
+
+    /// Records from the server. They replace older ones.
+    func adopt(_ all: [Reading]) {
+        transaction {
+            for r in all {
+                _ = step("""
+                    INSERT INTO readings VALUES(?1,?2,?3,?4,1) ON CONFLICT(part) DO UPDATE
+                      SET page=?2,total=?3,ts=?4,sent=1 WHERE excluded.ts > ts
+                    """,
+                    [.text(r.part.raw), .int(r.page), .int(r.total), .int(r.ts)]) { _ in Never?.none }
+                see(r)
+            }
+        }
+    }
+
+    private func see(_ r: Reading) {
+        _ = step("INSERT INTO seen VALUES(?1,?2) ON CONFLICT(part) DO UPDATE SET ts=MAX(ts,?2)",
+                 [.text(r.part.raw), .int(r.ts)]) { _ in Never?.none }
+    }
+
+    func markSeen(_ r: Reading) { lock.withLock { see(r) } }
+
+    func seen() -> [LibraryPath: Int] {
+        var out: [LibraryPath: Int] = [:]
+        for (p, t) in run("SELECT part,ts FROM seen", [], { r in r.text(0).map { (LibraryPath($0), r.int(1)) } }) { out[p] = t }
+        return out
+    }
+
+    var hasUnsent: Bool {
+        run("SELECT 1 FROM readings WHERE sent=0 UNION ALL SELECT 1 FROM notes WHERE sent=0 LIMIT 1") { _ in true }.first ?? false
     }
 
     func unsentReadings() -> [Reading] {
@@ -187,6 +214,15 @@ final class Store: @unchecked Sendable {
             """,
             [.text(n.key), n.value.map(Value.text) ?? .null, .int(n.ts), .int(sent ? 1 : 0)]) { _ in true }
             .first ?? false
+    }
+
+    /// The reader changed this here and now.
+    func write(_ key: String, _ value: String?) {
+        run("""
+            INSERT INTO notes VALUES(?1,?2,?3,0) ON CONFLICT(key) DO UPDATE SET value=?2,sent=0,
+              ts=CASE WHEN ts>=?3 AND ts-?3<?4 THEN ts+1 ELSE ?3 END
+            """,
+            [.text(key), value.map(Value.text) ?? .null, .int(Clock.stamp()), .int(Clock.future)])
     }
 
     func unsentNotes(limit: Int) -> [Note] {
@@ -270,6 +306,6 @@ final class Store: @unchecked Sendable {
 
     /// Forget everything this account read or marked on this device.
     func wipe() {
-        for t in ["kv", "readings", "notes", "books", "files"] { run("DELETE FROM \(t)") }
+        for t in ["kv", "readings", "seen", "notes", "books", "files"] { run("DELETE FROM \(t)") }
     }
 }

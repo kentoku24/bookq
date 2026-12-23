@@ -42,6 +42,7 @@ final class ExternalScreen {
 
     func turned(forward: Bool) { screen?.pager?.follow(forward: forward) }
     func reset() { screen?.pager?.reset() }
+    func regroup() { screen?.pager?.regroup(now: true) }
 
     fileprivate func connected(_ c: ExternalController) {
         screen = c

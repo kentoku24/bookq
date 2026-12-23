@@ -51,14 +51,32 @@ final class Originals {
     private let store: Store
     private let client: Client
     private var onDisk: Set<String>
-    private var missing: Set<String> = []
+    /// What went wrong with a page, and when it may be asked for again.
+    private struct Trouble {
+        var count = 0
+        var at = Date.distantPast
+        /// The server says that there is no such page. It may still be wrong:
+        /// a drive that is not mounted looks the same.
+        var isGone = false
+        /// It came, but could not be read as a picture.
+        var isBroken = false
+    }
+    private var trouble: [String: Trouble] = [:]
     private var reading: [Want] = []
     private var keeping: [Want] = []
     private var running: [String: Running] = [:]
-    private var retry: [String: (count: Int, at: Date)] = [:]
     private var wake: Task<Void, Never>?
     private var announce: Task<Void, Never>?
-    private var bytes = 0
+    /// Volumes the reader asked for by name; they do not count toward the
+    /// room for the others and are never removed to make some.
+    private var named: Set<LibraryPath>
+    /// Bytes of all other volumes.
+    private var loose = 0
+    /// The room is taken by volumes that should stay.
+    private var isFull = false
+    /// The device itself has hardly any space left.
+    private(set) var isCramped = false
+    private var measured = Date.distantPast
     private var closed = false
     private(set) var isOnline = true
     private var isExpensive = false
@@ -82,7 +100,13 @@ final class Originals {
         self.client = client
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         onDisk = Set(store.fileNames())
-        bytes = store.usage().values.reduce(0) { $0 + $1.bytes }
+        named = Set(store.keptBooks())
+        loose = Self.loose(store, named)
+        Preferences.shared.changed.listen(self) { [weak self] in self?.makeRoom() }
+    }
+
+    private nonisolated static func loose(_ store: Store, _ named: Set<LibraryPath>) -> Int {
+        store.usage().reduce(0) { $0 + (named.contains($1.key) ? 0 : $1.value.bytes) }
     }
 
     func close() {
@@ -97,21 +121,37 @@ final class Originals {
     // MARK: Files
 
     func has(_ ref: PageRef) -> Bool { onDisk.contains(ref.name) }
-    func isMissing(_ ref: PageRef) -> Bool { missing.contains(ref.name) }
+    func isMissing(_ ref: PageRef) -> Bool { trouble[ref.name]?.isGone == true }
+    /// It was asked for in vain at least once.
+    func isStuck(_ ref: PageRef) -> Bool { (trouble[ref.name]?.count ?? 0) > 0 }
     func url(_ ref: PageRef) -> URL { directory.appending(path: ref.name) }
 
-    /// The file could not be read as a picture. Fetch it again, once.
+    /// The file could not be read as a picture. Fetch it again: at once, then
+    /// now and then.
     func isBroken(_ ref: PageRef) {
         guard onDisk.remove(ref.name) != nil else { return }
         store.dropFile(ref.name)
         try? FileManager.default.removeItem(at: url(ref))
-        if retry[ref.name] != nil {
-            missing.insert(ref.name)
-            arrived.send(ref)
-        } else {
-            retry[ref.name] = (1, .now)
-            pump()
+        var t = trouble[ref.name] ?? Trouble()
+        if t.isBroken { t.isGone = true; Self.wait(&t) }
+        t.isBroken = true
+        trouble[ref.name] = t
+        pump()
+    }
+
+    private static func wait(_ t: inout Trouble) {
+        t.count += 1
+        let n = Double(min(t.count, 8))
+        t.at = Date(timeIntervalSinceNow: t.isGone ? min(900, 30 * pow(2, n)) : min(30, 0.5 * pow(2, n)))
+    }
+
+    /// Something changed for the better: ask again for whatever did not come.
+    func tryAgain() {
+        for name in trouble.keys {
+            trouble[name]!.at = .distantPast
+            trouble[name]!.isGone = false
         }
+        pump()
     }
 
     // MARK: Wants
@@ -121,17 +161,24 @@ final class Originals {
         pump()
     }
 
-    func keep(_ wants: [Want]) {
+    /// `named`: the volumes that were asked for by name.
+    func keep(_ wants: [Want], named: Set<LibraryPath>) {
         keeping = wants
+        self.named = named
+        recount()
         pump()
     }
 
+    /// Volumes the reader asked for wait for a line that costs nothing.
+    var isWaitingForWiFi: Bool { isOnline && (isExpensive || isConstrained) }
+
     func network(online: Bool, expensive: Bool, constrained: Bool) {
-        if online, !isOnline { retry = [:] }
+        let back = online && !isOnline
         isOnline = online
         isExpensive = expensive
         isConstrained = constrained
-        pump()
+        back ? tryAgain() : pump()
+        progress.send()
     }
 
     /// Returns once nothing that comes before `u` is on its way, so that
@@ -143,15 +190,15 @@ final class Originals {
 
     /// The most urgent thing still to come, leaving out what keeps failing.
     private var front: Urgency? {
-        reading.lazy.filter { !self.has($0.ref) && !self.isMissing($0.ref) && self.retry[$0.ref.name] == nil }
-            .map(\.urgency).min()
+        reading.lazy.filter { !self.has($0.ref) && self.trouble[$0.ref.name] == nil }.map(\.urgency).min()
     }
 
     private func allows(_ u: Urgency) -> Bool {
         switch u {
         case .now, .soon: true
-        case .rest: !isConstrained
-        case .next, .kept: !isConstrained && !isExpensive
+        case .rest: !isConstrained && !isCramped
+        case .next: !isConstrained && !isExpensive && !isCramped && !isFull
+        case .kept: !isConstrained && !isExpensive && !isCramped
         }
     }
 
@@ -161,13 +208,15 @@ final class Originals {
         var wanted: [String: Urgency] = [:]
         var queue: [Want] = []
         var nextTry: Date?
-        for w in reading + keeping where allows(w.urgency) && !has(w.ref) && !isMissing(w.ref) {
+        var urgent = false
+        for w in reading + keeping where allows(w.urgency) && !has(w.ref) {
             guard wanted[w.ref.name] == nil else { continue }
             wanted[w.ref.name] = w.urgency
-            if let r = retry[w.ref.name], r.at > now {
-                nextTry = min(nextTry ?? r.at, r.at)
+            if let t = trouble[w.ref.name], t.at > now {
+                nextTry = min(nextTry ?? t.at, t.at)
                 continue
             }
+            if w.urgency == .now { urgent = true }
             if running[w.ref.name] == nil { queue.append(w) }
         }
         for (name, r) in running {
@@ -179,7 +228,6 @@ final class Originals {
             }
         }
         // What is on screen gets the whole line.
-        let urgent = wanted.values.contains(.now)
         yields = urgent && pace < 6_000_000
         for r in running.values { settle(r) }
         var active = running.count
@@ -283,21 +331,22 @@ final class Originals {
         // Landed is landed, even if nobody waits for it any more.
         if let size {
             onDisk.insert(name)
-            bytes += size
+            if !named.contains(r.ref.book) { loose += size }
             measure(size)
-            if retry[name]?.count != 1 { retry[name] = nil }
+            // Whether it can be read remains to be seen.
+            if trouble[name]?.isBroken != true { trouble[name] = nil }
         }
         guard running[name] === r else { return }
         running[name] = nil
-        if gone {
-            missing.insert(name)
-        } else if size == nil {
-            let n = (retry[name]?.count ?? 0) + 1
-            retry[name] = (n, Date(timeIntervalSinceNow: min(30, 0.5 * pow(2, Double(n)))))
+        if size == nil {
+            var t = trouble[name] ?? Trouble()
+            t.isGone = gone
+            Self.wait(&t)
+            trouble[name] = t
         }
         if size != nil || gone { arrived.send(r.ref) }
         if r.urgency == .kept || !keeping.isEmpty { announceSoon() }
-        evictIfNeeded()
+        makeRoom()
         pump()
     }
 
@@ -314,21 +363,72 @@ final class Originals {
 
     private var evicting = false
 
-    private func evictIfNeeded() {
+    /// Keep volumes that nobody asked for within the room given to them, the
+    /// ones read longest ago leaving first. Those being read, and the ones
+    /// after them, stay; when they alone take all the room, no more is
+    /// fetched in advance.
+    private func makeRoom() {
+        look()
         let limit = Preferences.shared.roomGB * 1_000_000_000
-        guard bytes > limit, !evicting else { return }
+        let was = isFull
+        isFull = loose >= limit
+        if was, !isFull { pump() }
+        guard loose >= limit || isCramped, !evicting else { return }
+        // Once is enough when there was nothing to remove.
+        guard loose != settled else { return }
         evicting = true
-        let spare = Set(reading.map(\.ref.book)), store = store
+        let open = Set(reading.map(\.ref.book)), store = store
+        var ahead: [LibraryPath] = []
+        for w in keeping where w.urgency == .next && ahead.last != w.ref.book { ahead.append(w.ref.book) }
         Task {
             let candidates = await Task.detached { store.evictable() }.value
-            var over = bytes - limit
             // Leave some air, so that this does not run on every page.
-            if over > 0 { over += limit / 20 }
-            for c in candidates where over > 0 && !spare.contains(c.book) {
+            var over = max(loose - limit + limit / 20, isCramped ? 1_000_000_000 : 0)
+            for c in candidates where over > 0 && !open.contains(c.book) && !ahead.contains(c.book) {
                 await remove(c.book)
                 over -= c.bytes
             }
+            // The reader has chosen less room than that: the last thing put
+            // here in advance is the first to go.
+            if loose > limit + limit / 10 || isCramped {
+                let size = Dictionary(candidates.map { ($0.book, $0.bytes) }, uniquingKeysWith: +)
+                for b in ahead.reversed() where over > 0 && !open.contains(b) && size[b] != nil {
+                    await remove(b)
+                    over -= size[b]!
+                }
+            }
             evicting = false
+            settled = loose
+            isFull = loose >= limit
+        }
+    }
+    private var settled = -1
+
+    /// How much space the device has, every now and then.
+    private func look() {
+        guard measured.timeIntervalSinceNow < -10 else { return }
+        measured = .now
+        let directory = directory
+        Task {
+            let free = await Task.detached {
+                (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                    .volumeAvailableCapacityForImportantUsage ?? 0
+            }.value
+            // Positions and bookmarks need a little, always.
+            let short = free < (isCramped ? 1_500_000_000 : 500_000_000)
+            guard free > 0, short != isCramped else { return }
+            isCramped.toggle()
+            settled = -1
+            isCramped ? makeRoom() : pump()
+            progress.send()
+        }
+    }
+
+    private func recount() {
+        let store = store, named = named
+        Task {
+            loose = await Task.detached { Self.loose(store, named) }.value
+            makeRoom()
         }
     }
 
@@ -341,7 +441,8 @@ final class Originals {
             return names
         }.value
         onDisk.subtract(names)
-        bytes = await Task.detached { store.usage().values.reduce(0) { $0 + $1.bytes } }.value
+        let named = named
+        loose = await Task.detached { Self.loose(store, named) }.value
         progress.send()
     }
 }

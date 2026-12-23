@@ -37,8 +37,6 @@ final class Pictures {
         pump()
     }
 
-    func drop() { held = [:] }
-
     private func pump() {
         for k in wants {
             guard running.count < atOnce else { return }

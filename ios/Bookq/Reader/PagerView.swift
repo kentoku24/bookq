@@ -3,9 +3,6 @@ import UIKit
 
 @MainActor
 protocol PagerDelegate: AnyObject {
-    /// The screen was dark: the touch only woke it.
-    func pagerShouldIgnoreTap() -> Bool
-    func pagerDidTouch()
     func pagerTappedMiddle()
     func pagerTurned(to leaf: Leaf, forward: Bool)
     /// Nothing lies further that way.
@@ -53,10 +50,12 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     var zoom: CGFloat = 1
 
     private let taps = TapStream()
-    private let pan = UIPanGestureRecognizer()
+    private let pan = PagePan()
     private enum Pull { case none, across, along }
     private var pull = Pull.none
     private var grabbed: CGFloat = 0
+    /// Taps by another finger while one was slipping.
+    private var late: [CGPoint] = []
 
     /// Seconds one turn takes, near enough.
     private static let omega = 28.0
@@ -76,7 +75,8 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         strip.layer.anchorPoint = .zero
         window_.addSubview(strip)
         taps.handler = { [weak self] p in self?.tapped(p) }
-        taps.began = { [weak self] in self?.delegate?.pagerDidTouch() }
+        taps.slack = { [weak self] in self?.current?.isEnlarged == true ? 12 : TapStream.slip }
+        pan.holdsBack = { [weak self] in self?.current?.isEnlarged != true }
         taps.delegate = self
         addGestureRecognizer(taps)
         pan.addTarget(self, action: #selector(panned))
@@ -149,21 +149,30 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
             completion: { _ in picture.removeFromSuperview() }
     }
 
-    /// The leaves around the current one may have changed.
-    func regroup() {
+    /// The leaves around the current one may have changed. `now`: show it on
+    /// this one as well.
+    func regroup(now asked: Bool) {
         guard bounds.width > 0 else { return }
         if leaves[target] != session.leaf { return reset() }
         for n in leaves.keys where n != target { leaves[n] = nil }
-        if isMoving { regroupLater = true; return }
+        if isMoving {
+            regroupLater = true
+            askedLater = askedLater || asked
+            return
+        }
         let now = slots[target]
         for (n, v) in slots where n != target { recycle(v); slots[n] = nil }
-        // On screen: only a change that shows is worth a redraw.
-        if let now, let leaf = now.leaf, !now.isSharp { now.show(leaf, session, zoom: zoom) }
+        // A page someone is looking at does not move for a finer margin, but
+        // one that is out of shape has to be put right.
+        if let now, let leaf = now.leaf, asked || !now.isSharp || now.isMisshapen(session) {
+            now.show(leaf, session, zoom: zoom)
+        }
         fill()
         place()
         refreshPictures(animated: false)
     }
     private var regroupLater = false
+    private var askedLater = false
 
     private func leaf(_ n: Int) -> Leaf? {
         if let l = leaves[n] { return l }
@@ -187,8 +196,13 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
 
     /// Have the leaves around the target ready, and put each beside the last.
     private func fill() {
-        for n in [target, target + 1, target - 1, target + 2] where slots[n] == nil {
+        for n in [target, target + 1, target - 1, target + 2] {
             guard let l = leaf(n) else { continue }
+            if let v = slots[n] {
+                // The pages were paired anew since this was put here.
+                guard v.leaf != l, n == target || !isMoving else { continue }
+                recycle(v)
+            }
             let v = spare.popLast() ?? FaceView(frame: bounds)
             v.bounds = bounds
             v.scroll.frame = v.bounds
@@ -196,8 +210,12 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
             v.onZoom = { [weak self, weak v] z in if let v { self?.zoomed(v, z) } }
             v.onWidth = { [weak self, weak v] in if let self, v === current, !isMoving { windowWidth = v!.shownWidth } }
             v.onPinch = { [weak self] in
-                self?.taps.forget()
-                self?.delegate?.pagerDidTouch()
+                guard let self else { return }
+                // Two fingers are at work. What one of them did so far, or
+                // does after the other has left, turns nothing.
+                taps.forget()
+                pan.isEnabled = false
+                pan.isEnabled = true
             }
             slots[n] = v
             strip.addSubview(v)
@@ -262,6 +280,13 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         x = x.filter { slots[$0.key] != nil }.mapValues { $0 - shift }
     }
 
+    /// Hold no more than what is on screen and beside it.
+    func slim() {
+        spare = []
+        if !isMoving, let v = slots.removeValue(forKey: target + 2) { v.removeFromSuperview() }
+        pictures.want([target, target + 1, target - 1].flatMap { slots[$0]?.keys(tone: tone, sharpness: sharpness($0)) ?? [] })
+    }
+
     // MARK: Turning
 
     /// Turn one leaf, or go on within an enlarged one.
@@ -292,6 +317,12 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
 
     private func move(_ forward: Bool, _ velocity: CGFloat) {
         target += forward ? 1 : -1
+        // Someone who drums never lets the strip come to rest. What is seen
+        // is two or three leaves behind at most.
+        for (n, v) in slots where abs(n - target) > 5 {
+            recycle(v)
+            slots[n] = nil
+        }
         fill()
         fly(velocity)
         refreshPictures(animated: false)
@@ -350,7 +381,8 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     private func settle() {
         if regroupLater {
             regroupLater = false
-            regroup()
+            regroup(now: askedLater)
+            askedLater = false
         }
         trim()
         // Neighbours wait at the end that is reached first.
@@ -406,7 +438,11 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     // MARK: Fingers
 
     private func tapped(_ p: CGPoint) {
-        guard delegate?.pagerShouldIgnoreTap() != true, pull == .none, current?.scroll.isZooming != true else { return }
+        if pull != .none {
+            if isSlip { late.append(p) }
+            return
+        }
+        guard current?.scroll.isZooming != true else { return }
         let at = p.x / max(bounds.width, 1)
         if at < 0.44 {
             advance(true)
@@ -427,18 +463,29 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        g === taps || other === taps
+        if g === taps || other === taps { return true }
+        // A second finger that lands a moment later still means a pinch.
+        return g === pan && other is UIPinchGestureRecognizer && (pull == .none || isSlip)
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
         g === pan && other is UIPanGestureRecognizer && other.view is UIScrollView
     }
 
+    /// So far the finger has hardly moved.
+    private var isSlip: Bool {
+        let t = pan.travel
+        return hypot(t.x, t.y) < TapStream.slip + 4
+    }
+
     @objc private func panned() {
         switch pan.state {
         case .began:
-            let v = pan.velocity(in: self)
-            pull = abs(v.x) > abs(v.y) ? .across : .along
+            let t = pan.travel, v = pan.velocity(in: self)
+            taps.forget(near: pan.location(in: self))
+            late = []
+            // The speed is not known yet when the first moves were held back.
+            pull = abs(t.x) + abs(v.x) * 0.02 > abs(t.y) + abs(v.y) * 0.02 ? .across : .along
             if pull == .across {
                 // Take hold of the strip where it is.
                 grabbed = strip.layer.presentation()?.position.x ?? stripX
@@ -449,8 +496,23 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
         case .changed:
             if pull == .across { drag(pan.translation(in: self).x) } else { along() }
         case .ended, .cancelled, .failed:
-            if pull == .across { release(pan.velocity(in: self).x) } else { along() }
+            guard pull != .none else { return }
+            let was = pull, v = pan.velocity(in: self), t = pan.travel
+            // A thumb that slid a little while tapping.
+            let tap = pan.state == .ended && isSlip && pan.age.map { $0 < 0.45 } == true && hypot(v.x, v.y) < 400
+            if was == .across {
+                tap ? fly(0) : release(v.x)
+            } else {
+                delegate?.pagerPulled(tap ? 0 : t.y, tap ? 0 : v.y, tap ? .cancelled : pan.state)
+            }
             pull = .none
+            if tap {
+                let p = pan.location(in: self)
+                tapped(CGPoint(x: p.x - t.x, y: p.y - t.y))
+            }
+            let more = late
+            late = []
+            for p in more { tapped(p) }
         default: break
         }
     }
@@ -483,11 +545,17 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func release(_ velocity: CGFloat) {
-        let off = stripX - home
-        // Where the finger would have carried it.
-        let thrown = off + velocity * 0.12
+        // Where the finger would have carried it. The strip may still have
+        // been on its way when it was taken hold of; that says nothing about
+        // where this finger wants to go.
+        let moved = pan.travel.x
+        let thrown = moved + velocity * 0.12
         let far = abs(way(thrown > 0) ?? bounds.width) * 0.32
-        if pan.state == .ended, abs(thrown) > far, (thrown > 0) == (off > 0) || abs(off) < 4 {
+        // A flick counts however short it is. Too short to tell its speed
+        // well, it is one by being over so soon.
+        let quick = pan.age.map { $0 < 0.35 } == true
+        let flicked = abs(velocity) > 300 || quick, back = velocity * moved < 0 && abs(velocity) > 150
+        if pan.state == .ended, abs(thrown) > far || flicked, !back, (thrown > 0) == (moved > 0) {
             turn(thrown > 0, velocity: velocity)
         } else {
             fly(velocity)
@@ -500,8 +568,10 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
 /// Two thumbs drumming overlap: the second is down before the first is up. A
 /// tap recognizer takes that for a two-finger touch and drops both.
 final class TapStream: UIGestureRecognizer {
+    /// How far a thumb may slide while it taps.
+    static let slip: CGFloat = 20
     var handler: ((CGPoint) -> Void)?
-    var began: (() -> Void)?
+    var slack: () -> CGFloat = { TapStream.slip }
     private var down: [UITouch: (at: CGPoint, time: TimeInterval)] = [:]
 
     init() {
@@ -511,7 +581,6 @@ final class TapStream: UIGestureRecognizer {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        began?()
         for t in touches { down[t] = (t.location(in: view), t.timestamp) }
     }
 
@@ -519,7 +588,7 @@ final class TapStream: UIGestureRecognizer {
         for t in touches {
             guard let d = down[t] else { continue }
             let p = t.location(in: view)
-            if hypot(p.x - d.at.x, p.y - d.at.y) > 12 { down[t] = nil }
+            if hypot(p.x - d.at.x, p.y - d.at.y) > slack() { down[t] = nil }
         }
     }
 
@@ -539,7 +608,49 @@ final class TapStream: UIGestureRecognizer {
     /// The fingers on the glass turned out to be doing something else.
     func forget() { down = [:] }
 
+    /// The finger here did.
+    func forget(near p: CGPoint) {
+        for t in down.keys {
+            let q = t.location(in: view)
+            if hypot(p.x - q.x, p.y - q.y) < 4 { down[t] = nil }
+        }
+    }
+
     override func reset() { down = [:] }
+}
+
+/// A drag that waits a moment before it takes a quick, short slide for one.
+final class PagePan: UIPanGestureRecognizer {
+    var holdsBack: () -> Bool = { true }
+    private var down: (touch: UITouch, at: CGPoint, time: TimeInterval)?
+
+    /// How far the finger is from where it landed.
+    var travel: CGPoint {
+        guard let d = down else { return translation(in: view) }
+        let p = d.touch.location(in: view)
+        return CGPoint(x: p.x - d.at.x, y: p.y - d.at.y)
+    }
+
+    /// Seconds since the finger landed; nil when there is none (a trackpad).
+    var age: TimeInterval? { down.map { ProcessInfo.processInfo.systemUptime - $0.time } }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if down == nil, let t = touches.first { down = (t, t.location(in: view), t.timestamp) }
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .possible, holdsBack(), let d = down, touches.contains(d.touch), d.touch.timestamp - d.time < 0.15 {
+            let p = d.touch.location(in: view)
+            if hypot(p.x - d.at.x, p.y - d.at.y) < TapStream.slip { return }
+        }
+        super.touchesMoved(touches, with: event)
+    }
+
+    override func reset() {
+        super.reset()
+        down = nil
+    }
 }
 
 private final class AnimationEnd: NSObject, CAAnimationDelegate {

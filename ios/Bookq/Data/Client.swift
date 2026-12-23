@@ -75,13 +75,16 @@ final class Client: Sendable {
     private func authorized<T>(_ r: URLRequest,
                                _ once: (URLRequest) async throws -> (T, URLResponse)) async throws
         -> (T, HTTPURLResponse) {
+        var asked = Date()
         var (body, resp) = try await once(signed(r, bearer.token))
         if (resp as? HTTPURLResponse)?.statusCode == 401 {
             guard let fresh = await renew() else { throw Failure.signedOut }
+            asked = Date()
             (body, resp) = try await once(signed(r, fresh))
         }
         guard let http = resp as? HTTPURLResponse else { throw Failure.garbled }
-        Clock.observe(http)
+        // The time in the header is that of the first byte, not of the last.
+        if -asked.timeIntervalSinceNow < 10 { Clock.observe(http) }
         switch http.statusCode {
         case 200..<202, 203..<300, 304: return (body, http)
         case 202: throw Failure.later(Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 2)

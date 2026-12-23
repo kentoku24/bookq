@@ -12,10 +12,16 @@ enum Clock {
 
     static var seconds: Int { Int(Date().timeIntervalSince1970) }
 
+    /// How far ahead the server lets a record be, in milliseconds. One from
+    /// further ahead was written by this device while its clock was wrong.
+    static let future = 300_000
+
     /// Milliseconds, never the same twice.
     static func stamp() -> Int {
         lock.withLock {
-            last = max(last + 1, Int((Date().timeIntervalSince1970 + offset) * 1000))
+            let now = Int((Date().timeIntervalSince1970 + offset) * 1000)
+            // Someone set the clock back: do not hold on to the future.
+            last = last - now > future ? now : max(last + 1, now)
             return last
         }
     }

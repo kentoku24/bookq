@@ -11,12 +11,14 @@ final class Library {
     private(set) var isStale = false
     private(set) var readings: [LibraryPath: Reading]
     let changed = Signal()
-    /// A position arrived from another device.
-    let moved = Signal()
+    /// Positions arrived that another device wrote, newer than those here or
+    /// not.
+    let moved = Event<[Reading]>()
     let notesChanged = Signal()
 
     private let store: Store
     private let client: Client
+    private var seen: [LibraryPath: Int]
     private var places: [LibraryPath: Int] = [:]
     private var cached: Shelf?
     private var refreshing: Task<Void, Never>?
@@ -29,6 +31,7 @@ final class Library {
         self.store = store
         self.client = client
         readings = store.readings()
+        seen = store.seen()
         Task {
             let saved = await Task.detached { store.value("works", as: [Work].self) }.value
             if !isLoaded, let saved { adopt(saved) }
@@ -107,21 +110,31 @@ final class Library {
 
     /// On disk when this returns.
     func record(_ part: Part, page: Int) {
-        let r = Reading(part: part.path, page: page, total: part.pages, ts: Clock.stamp())
-        store.keep(r, sent: false)
+        let now = Clock.stamp(), before = readings[part.path]?.ts ?? 0
+        let ts = before >= now && before - now < Clock.future ? before + 1 : now
+        let r = Reading(part: part.path, page: page, total: part.pages, ts: ts)
+        store.write(r)
         readings[r.part] = r
         cached = nil
     }
 
+    /// `r` is about to go to the server; it is not news when it comes back.
+    func sending(_ r: Reading) {
+        seen[r.part] = max(seen[r.part] ?? 0, r.ts)
+        store.markSeen(r)
+    }
+
     func adopt(_ incoming: [Reading]) {
-        var news = false
-        for r in incoming where store.keep(r, sent: true) {
-            readings[r.part] = r
-            news = true
+        let news = incoming.filter { $0.ts > seen[$0.part] ?? 0 && $0 != readings[$0.part] }
+        guard !news.isEmpty else { return }
+        for r in news {
+            seen[r.part] = r.ts
+            if r.ts > readings[r.part]?.ts ?? 0 { readings[r.part] = r }
         }
-        guard news else { return }
+        let store = store
+        Task.detached { store.adopt(news) }
         cached = nil
-        moved.send()
+        moved.send(news)
         changed.send()
     }
 
@@ -154,7 +167,7 @@ final class Library {
 
     func setMark(_ on: Bool, _ page: Int, in book: Book) {
         guard let file = book.file(page) else { return }
-        store.keep(Store.Note(key: key("mark", file), value: on ? "{}" : nil, ts: Clock.stamp()), sent: false)
+        store.write(key("mark", file), on ? "{}" : nil)
         notesChanged.send()
     }
 
@@ -165,12 +178,11 @@ final class Library {
     func setPins(_ set: [Int: Pin], clear: [Int], in book: Book) {
         for (i, p) in set {
             guard let file = book.file(i) else { continue }
-            store.keep(Store.Note(key: key("pin", file), value: p == .together ? "\"together\"" : "\"apart\"",
-                                  ts: Clock.stamp()), sent: false)
+            store.write(key("pin", file), p == .together ? "\"together\"" : "\"apart\"")
         }
         for i in clear {
             guard let file = book.file(i) else { continue }
-            store.keep(Store.Note(key: key("pin", file), value: nil, ts: Clock.stamp()), sent: false)
+            store.write(key("pin", file), nil)
         }
         notesChanged.send()
     }
