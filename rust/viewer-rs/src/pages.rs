@@ -14,6 +14,8 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 
 const WIDTH: usize = 400;
+/// Of the copy: enough for a strip of 75 screens.
+const HEIGHT: usize = 40_000;
 const EDGE: usize = 240;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,14 +73,15 @@ impl Grey {
     }
 }
 
-/// Area-average down to `w` columns, keeping the aspect ratio.
+/// Area-average down to `w` columns, keeping the aspect ratio unless that
+/// takes more than [`HEIGHT`] rows: a hair-thin picture may be 65,535 high.
 fn shrink(im: &DynamicImage, w: usize) -> Grey {
     let luma = match im {
         DynamicImage::ImageLuma8(b) => std::borrow::Cow::Borrowed(b),
         _ => std::borrow::Cow::Owned(im.to_luma8()),
     };
     let (sw, sh) = (luma.width() as usize, luma.height() as usize);
-    let h = (sh * w / sw).max(1);
+    let h = (sh * w / sw).clamp(1, HEIGHT);
     let raw = luma.as_raw();
     let span = |i: usize, n: usize, s: usize| {
         let a = i * s / n;
@@ -168,7 +171,8 @@ pub fn measure(im: &DynamicImage) -> Measured {
     let r = (0..w).rev().take_while(|&x| plain(&mut g.col(x))).count();
     let t = (0..h).take_while(|&y| plain(&mut g.row(y))).count();
     let b = (0..h).rev().take_while(|&y| plain(&mut g.row(y))).count();
-    if l + r >= w {
+    // Blank from edge to edge, or but for a thread the rows make nothing of.
+    if l + r >= w || t + b >= h {
         return Measured {
             facts: Facts {
                 w: iw,
@@ -319,10 +323,31 @@ fn blank_sides(g: &Grey, tone: f32, paper: f32) -> [f32; 4] {
     ]
 }
 
+/// Made to be scrolled, not turned: a screen shows only a piece of it at a
+/// readable size. (`Page.isStrip` in the app.)
+pub fn is_strip(w: u32, h: u32) -> bool {
+    w as f32 <= h as f32 * 0.4
+}
+
 /// Rows of bare paper crossing the whole page between tiers of panels.
 fn cuts(g: &Grey, paper: f32, x0: usize, x1: usize, y0: usize, y1: usize) -> Vec<f32> {
-    let bare = |y: usize| mean((x0..x1).map(|x| f32::from(g.at(x, y) < paper - 0.12))) < 0.012;
-    let least = (g.h as f32 * 0.004).round().max(2.0) as usize;
+    // A long strip has no page to speak of: the bare rows between its panels
+    // are of any tone, and what counts as a gap goes by the width.
+    let strip = is_strip(g.w as u32, g.h as u32);
+    let bare = |y: usize| {
+        let row = (x0..x1).map(|x| g.at(x, y));
+        if strip {
+            let tone = mean(row.clone());
+            mean(row.map(|v| f32::from((v - tone).abs() > 0.06))) < 0.012
+        } else {
+            mean(row.map(|v| f32::from(v < paper - 0.12))) < 0.012
+        }
+    };
+    let least = if strip {
+        (g.w as f32 * 0.02).round().max(2.0) as usize
+    } else {
+        (g.h as f32 * 0.004).round().max(2.0) as usize
+    };
     let mut out = Vec::new();
     let mut seen_ink = false;
     let mut y = y0;
@@ -338,7 +363,8 @@ fn cuts(g: &Grey, paper: f32, x0: usize, x1: usize, y0: usize, y1: usize) -> Vec
         }
         // Not the margins above the first and below the last panel.
         if seen_ink && y < y1 && y - from >= least {
-            out.push(round((from + y) as f32 / 2.0 / g.h as f32));
+            let at = (from + y) as f32 / 2.0 / g.h as f32;
+            out.push(if strip { at } else { round(at) });
         }
     }
     out
@@ -415,6 +441,31 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_down_an_empty_page_is_nothing_to_measure() {
+        // Dust on the scanner: each row is as good as blank, no column is.
+        for width in [3, 6] {
+            let im = GrayImage::from_fn(800, 1200, |x, _| {
+                Luma([if (400..400 + width).contains(&x) {
+                    20
+                } else {
+                    250
+                }])
+            });
+            let m = measure(&DynamicImage::ImageLuma8(im));
+            assert_eq!((m.facts.w, m.facts.h), (800, 1200));
+            assert_eq!(m.facts.lean, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_hair_thin_picture_does_not_fill_the_memory() {
+        let im = DynamicImage::ImageLuma8(GrayImage::new(1, 65_535));
+        assert_eq!(shrink(&im, WIDTH).px.len(), WIDTH * HEIGHT);
+        let f = measure(&im).facts;
+        assert_eq!((f.w, f.h), (1, 65_535));
+    }
+
+    #[test]
     fn margins_and_tiers_are_found() {
         let f = measure(&page(panels(60, 540))).facts;
         assert_eq!((f.w, f.h), (600, 900));
@@ -426,6 +477,32 @@ mod tests {
         // Drawn to the edge: nothing to cut.
         let bleed = measure(&page(|x, y| (x / 11 + y / 13) % 2 == 0)).facts;
         assert_eq!(bleed.trim, [0.0; 4]);
+    }
+
+    #[test]
+    fn a_long_strip_is_cut_between_its_panels() {
+        // Forty panels, a narrow gap after each, white and black in turn.
+        let strip = DynamicImage::ImageLuma8(GrayImage::from_fn(400, 24_000, |x, y| {
+            let gap = y % 600 >= 570;
+            let ink = (x / 7 + y / 9) % 2 == 0;
+            Luma([if gap {
+                if y / 600 % 2 == 0 {
+                    250
+                } else {
+                    5
+                }
+            } else if ink {
+                20
+            } else {
+                235
+            }])
+        }));
+        let f = measure(&strip).facts;
+        assert_eq!(f.cuts.len(), 39, "{:?}", f.cuts);
+        for (i, c) in f.cuts.iter().enumerate() {
+            let want = (i as f32 * 600.0 + 585.0) / 24_000.0;
+            assert!((c - want).abs() * 24_000.0 < 2.0, "{c} {want}");
+        }
     }
 
     #[test]
