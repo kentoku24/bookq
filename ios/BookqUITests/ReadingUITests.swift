@@ -1,0 +1,179 @@
+import XCTest
+
+/// What would spoil an evening if it broke: the page count, the seam between
+/// volumes, the place to continue, the pairing, and reading without a network.
+///
+/// The books are drawn by `.github/scripts/ios-ui-library.py`.
+@MainActor
+final class ReadingUITests: XCTestCase {
+    private let app = XCUIApplication()
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        try await Server.forget()
+    }
+
+    private func open(_ title: String) {
+        let work = app.descendants(matching: .any)["work:\(title)"].firstMatch
+        XCTAssertTrue(work.waitForExistence(timeout: 20), "\(title) is not on the shelf")
+        work.tap()
+        XCTAssertTrue(app.page.waitForExistence(timeout: 5))
+    }
+
+    private func expect(_ page: Int, in volume: String? = nil, timeout: TimeInterval = 5, line: UInt = #line) {
+        XCTAssertTrue(app.waitForPage(page, timeout: timeout), "on \(app.page.value ?? "-") instead of page \(page)", line: line)
+        if let volume { XCTAssertTrue(app.page.label.contains(volume), app.page.label, line: line) }
+    }
+
+    private func press(_ button: String, line: UInt = #line) {
+        let b = app.buttons[button].firstMatch
+        XCTAssertTrue(b.waitForExistence(timeout: 5), "there is no button \(button)", line: line)
+        b.tap()
+    }
+
+    private func controls(_ button: String, line: UInt = #line) {
+        app.tap(at: 0.5)
+        press(button, line: line)
+    }
+
+    // MARK: Turning
+
+    func testEveryTapOfADrumRollCounts() throws {
+        UITestSupport.launch(app)
+        open("Series")
+        expect(1)
+        let left = CGPoint(x: app.frame.width * 0.15, y: app.frame.midY)
+        let right = CGPoint(x: app.frame.width * 0.85, y: app.frame.midY)
+        try Fingers.drum([left], count: 9, every: 0.12).perform()
+        expect(10)
+        try Fingers.drum([right], count: 6, every: 0.12).perform()
+        expect(4)
+    }
+
+    func testReadsOnIntoTheNextVolumeAndBack() throws {
+        UITestSupport.launch(app)
+        open("Series")
+        for _ in 0..<11 { app.tap(at: 0.15) }
+        expect(12, in: "vol1")
+        app.tap(at: 0.15)
+        expect(1, in: "vol2")
+        app.tap(at: 0.15)
+        expect(2, in: "vol2")
+        app.tap(at: 0.85)
+        app.tap(at: 0.85)
+        expect(12, in: "vol1")
+    }
+
+    func testPagesPairAroundTheCoverAndADoublePageScan() throws {
+        UITestSupport.launch(app)
+        open("Scans")
+        expect(1)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        for faces in ["1ページ", "2、3ページ", "4ページ", "5、6ページ", "7、8ページ"] {
+            let there = NSPredicate(format: "value BEGINSWITH %@", faces)
+            wait(for: [expectation(for: there, evaluatedWith: app.page)], timeout: 5)
+            app.tap(at: 0.15)
+        }
+    }
+
+    // MARK: The place to continue
+
+    func testOpensWhereReadingStoppedEvenWhenKilledAtOnce() throws {
+        UITestSupport.launch(app)
+        open("Series")
+        for _ in 0..<5 { app.tap(at: 0.15) }
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        expect(6, in: "vol1", timeout: 10)
+    }
+
+    func testLookingSomethingUpDoesNotLoseThePlace() throws {
+        UITestSupport.launch(app)
+        open("Series")
+        for _ in 0..<4 { app.tap(at: 0.15) }
+        expect(5)
+        controls("ページ一覧")
+        let other = app.cells["11ページ"].firstMatch
+        XCTAssertTrue(other.waitForExistence(timeout: 5))
+        other.tap()
+        expect(11)
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        let back = app.descendants(matching: .any)["notice"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.tap()
+        expect(5)
+    }
+
+    func testContinuesWhatAnotherDeviceRead() async throws {
+        try await Server.put("Series/vol2", page: 6, of: 10)
+        UITestSupport.launch(app)
+        let reading = app.descendants(matching: .any)["reading:Series"].firstMatch
+        XCTAssertTrue(reading.waitForExistence(timeout: 20))
+        reading.tap()
+        expect(7, in: "vol2")
+        app.tap(at: 0.15)
+        expect(8)
+        let sent = try await Server.waits("Series/vol2", for: 7)
+        XCTAssertTrue(sent, "the server still has the old page")
+    }
+
+    // MARK: Without a network
+
+    func testReadsOnWithoutANetworkAndTellsTheServerLater() async throws {
+        let line = try Line(to: UITestSupport.serverURL)
+        UITestSupport.launch(app, server: line.url)
+        open("Series")
+        app.tap(at: 0.15)
+        expect(2)
+        controls("棚")
+        let work = app.descendants(matching: .any)["work:Series"].firstMatch
+        XCTAssertTrue(work.waitForExistence(timeout: 5))
+        work.press(forDuration: 0.8)
+        for volume in ["vol1", "vol2"] {
+            let row = app.descendants(matching: .any)["volume:\(volume)"].firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            let whole = row.staticTexts.containing(NSPredicate(format: "label CONTAINS '端末にあります'")).firstMatch
+            XCTAssertTrue(whole.waitForExistence(timeout: 40), "\(volume) did not come to the device")
+        }
+
+        app.terminate()
+        line.cut()
+        UITestSupport.launch(app, reset: false, server: line.url)
+        let reading = app.descendants(matching: .any)["reading:Series"].firstMatch
+        XCTAssertTrue(reading.waitForExistence(timeout: 10))
+        reading.tap()
+        expect(2, in: "vol1")
+        for _ in 0..<12 { app.tap(at: 0.15) }
+        expect(2, in: "vol2")
+        // Once the name of the new volume has gone, nothing is said: no page
+        // is being waited for.
+        try await Task.sleep(for: .seconds(6))
+        XCTAssertFalse(app.descendants(matching: .any)["notice"].firstMatch.exists)
+
+        line.mend()
+        let sent = try await Server.waits("Series/vol2", for: 1)
+        XCTAssertTrue(sent, "what was read without a network never reached the server")
+    }
+
+    // MARK: The shelf
+
+    func testAWorkCanBeHiddenAndBroughtBack() throws {
+        UITestSupport.launch(app)
+        let work = app.descendants(matching: .any)["work:Other"].firstMatch
+        XCTAssertTrue(work.waitForExistence(timeout: 20))
+        work.press(forDuration: 0.8)
+        press("この作品の操作")
+        press("棚から隠す")
+        press("隠す")
+        XCTAssertTrue(work.waitForNonExistence(timeout: 10))
+        press("設定")
+        let back = app.buttons["棚に戻す"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.tap()
+        XCTAssertTrue(back.waitForNonExistence(timeout: 10))
+        press("完了")
+        XCTAssertTrue(work.waitForExistence(timeout: 10))
+    }
+}
