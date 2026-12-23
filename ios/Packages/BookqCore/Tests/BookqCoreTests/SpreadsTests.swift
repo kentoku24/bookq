@@ -68,6 +68,15 @@ private struct Drawn: Decodable {
         #expect(!Spreads.allows(Face(first: 7, count: 2), in: after))
     }
 
+    @Test func aLongStripStandsAlone() {
+        var pages = plain(5)
+        pages[2].width = 836
+        pages[2].height = 45_144
+        #expect(pages[2].isStrip && !pages[1].isStrip)
+        #expect(Spreads.faces(pages, measured: true).map { Array($0.pages) } == [[0], [1], [2], [3, 4]])
+        #expect(!Spreads.allows(Face(first: 1, count: 2), in: pages))
+    }
+
     @Test func theReadersWordWinsAndTheRestFollows() {
         let pages = plain(9)
         let wanted = Face(first: 2, count: 2)
@@ -174,5 +183,41 @@ private struct Drawn: Decodable {
             #expect(ys.first == 0 || l.size.height * zoom <= phone.height)
             for (a, b) in zip(ys, ys.dropFirst()) { #expect(b - a <= phone.height + 1) }
         }
+    }
+
+    @Test func aLongStripIsReadAtFullWidthFromTopToBottom() {
+        // A gutter every 1,200 lines or so, none in the lower half.
+        let cuts = stride(from: 1150.0, to: 22_000, by: 1200).map { $0 / 45_144 }
+        let pages = [page(836, 45_144, cuts: cuts)]
+        let l = FaceLayout(face: Face(first: 0, count: 1), pages: pages, cropping: .off, in: phone, hairline: 1, amongPairs: true)
+        #expect(l.size.width == phone.width)
+        #expect(abs(l.size.height - phone.width * 45_144 / 836) < 0.01)
+        let ys = l.stops(zoom: 1, in: phone, pages: pages).map(\.y)
+        #expect(ys.first == 0 && abs(ys.last! - (l.size.height - phone.height)) <= 1)
+        for (a, b) in zip(ys, ys.dropFirst()) { #expect(b > a && b - a <= phone.height) }
+        #expect(ys.count < 45)
+
+        // On its side a tablet shows a whole panel, not a band of one.
+        let wide = FaceLayout(face: Face(first: 0, count: 1), pages: pages, cropping: .off, in: tabletWide, hairline: 1)
+        #expect(wide.size.width < tabletWide.height)
+    }
+
+    @Test func thePiecesOfAStripMeet() {
+        let cuts = stride(from: 1150.0, to: 22_000, by: 1200).map { $0 / 45_144 }
+        let strip = page(836, 45_144, Margins(left: 0.05, top: 0.01, right: 0.05, bottom: 0.01), cuts: cuts)
+        let l = FaceLayout(face: Face(first: 0, count: 1), pages: [strip], cropping: Cropping(pages: [strip]), in: phone, hairline: 1)
+        let all = FaceLayout.pieces(of: l.pages[0], page: strip, window: phone.height)
+        #expect(all.count > 15)
+        #expect(all.first!.crop.minY == l.pages[0].crop.minY && abs(all.last!.crop.maxY - l.pages[0].crop.maxY) < 1e-9)
+        for (a, b) in zip(all, all.dropFirst()) {
+            #expect(abs(a.crop.maxY - b.crop.minY) < 1e-12 && abs(a.frame.maxY - b.frame.minY) < 1e-6)
+            let line = b.crop.minY * 45_144
+            #expect(abs(line - line.rounded()) < 1e-6)
+        }
+        #expect(all.allSatisfy { $0.frame.height <= phone.height * 1.51 && $0.frame.width == phone.width })
+        // Any other page is one piece.
+        let plain = page(1000, 1422)
+        let one = FaceLayout(face: Face(first: 0, count: 1), pages: [plain], cropping: .off, in: phone, hairline: 1)
+        #expect(FaceLayout.pieces(of: one.pages[0], page: plain, window: phone.height) == one.pages)
     }
 }

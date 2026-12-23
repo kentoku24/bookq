@@ -121,7 +121,10 @@ public struct Shelf: Sendable {
         var last: [String: Int] = [:]
         var done: Set<LibraryPath> = []
         for work in works {
-            for b in work.books where Self.isDone(b, readings) { done.insert(b.path) }
+            for b in work.books where Self.isDone(b, readings) {
+                done.insert(b.path)
+                if let of = b.of { done.insert(of) }
+            }
             guard let p = Self.resume(work, readings) else { continue }
             last[work.id] = p.read
             guard let next = p.next, (resting[work.id] ?? 0) < next.at else { continue }
@@ -141,7 +144,7 @@ public struct Shelf: Sendable {
     /// Where opening the work leads: on from the last page read, or its start.
     public func start(_ work: Work) -> Spot? {
         if let next = Self.resume(work, records)?.next { return next.spot }
-        return work.books.first.map { Spot(book: $0.path, page: 0) }
+        return work.firstBook.map { Spot(book: $0.path, page: 0) }
     }
 
     /// Where reading stands: on from the last page read. When nothing is left
@@ -171,20 +174,24 @@ public struct Shelf: Sendable {
 
     private static func resume(_ work: Work, _ readings: [LibraryPath: Reading])
         -> (read: Int, next: Ongoing?)? {
-        var found: (index: Int, page: Int, ts: Int)?
-        for (i, b) in work.books.enumerated() {
-            if let n = newest(b, readings), n.ts > found?.ts ?? .min { found = (i, n.page, n.ts) }
+        let found = work.books.enumerated().compactMap { i, b in
+            newest(b, readings).map { (index: i, page: $0.page, ts: $0.ts) }
+        }.sorted { $0.ts > $1.ts }
+        guard let read = found.first?.ts else { return nil }
+        for f in found {
+            let book = work.books[f.index]
+            guard f.page >= book.pages - 1 else {
+                return (read, Ongoing(work: work, spot: Spot(book: book.path, page: f.page),
+                                      bookIndex: f.index, at: read, isFresh: false))
+            }
+            // A file with a place of its own nowhere, read to its end, does not
+            // say what comes next. What was read before it does.
+            if !work.isPlaced(book.path) { continue }
+            guard let next = work.book(after: book.path), let index = work.index(of: next.path) else { break }
+            return (read, Ongoing(work: work, spot: Spot(book: next.path, page: 0),
+                                  bookIndex: index, at: max(read, next.added * 1000),
+                                  isFresh: true))
         }
-        guard let f = found else { return nil }
-        let book = work.books[f.index]
-        guard f.page >= book.pages - 1 else {
-            return (f.ts, Ongoing(work: work, spot: Spot(book: book.path, page: f.page),
-                                   bookIndex: f.index, at: f.ts, isFresh: false))
-        }
-        guard f.index + 1 < work.books.count else { return (f.ts, nil) }
-        let next = work.books[f.index + 1]
-        return (f.ts, Ongoing(work: work, spot: Spot(book: next.path, page: 0),
-                               bookIndex: f.index + 1, at: max(f.ts, next.added * 1000),
-                               isFresh: true))
+        return (read, nil)
     }
 }

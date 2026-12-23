@@ -79,6 +79,86 @@ final class ReadingUITests: XCTestCase {
         }
     }
 
+    // MARK: Long pages and damaged ones
+
+    /// How far down the page the screen is, in percent.
+    private var depth: Int? {
+        (app.page.value as? String)?.firstMatch(of: /(\d+)パーセント/).flatMap { Int($0.1) }
+    }
+
+    private func waitForDepth(line: UInt = #line, _ isRight: (Int) -> Bool) -> Int {
+        let until = Date().addingTimeInterval(20)
+        while Date() < until {
+            if let d = depth, isRight(d) { return d }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTFail("the page is at \(app.page.value ?? "-")", line: line)
+        return 0
+    }
+
+    func testALongPageIsReadDownwardsAndRememberedHalfway() throws {
+        UITestSupport.launch(app)
+        open("Strips")
+        expect(1)
+        app.tap(at: 0.15)
+        expect(2)
+        // At first nobody knows how long the page is.
+        XCTAssertEqual(waitForDepth { $0 == 0 }, 0)
+        app.tap(at: 0.15)
+        let one = waitForDepth { $0 > 0 }
+        app.tap(at: 0.15)
+        let two = waitForDepth { $0 > one }
+        app.tap(at: 0.85)
+        XCTAssertEqual(waitForDepth { $0 < two }, one)
+        expect(2)
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        expect(2, timeout: 10)
+        XCTAssertEqual(waitForDepth { $0 > 0 }, one)
+        for _ in 0..<12 where app.pageNumber == 2 { app.tap(at: 0.15) }
+        expect(3)
+        XCTAssertEqual(waitForDepth { $0 == 0 }, 0)
+        // Back to where the page before ends.
+        app.tap(at: 0.85)
+        expect(2)
+        XCTAssertGreaterThan(waitForDepth { $0 > two }, 60)
+        // A finger moves it, too, and turns it sideways.
+        app.swipeDown()
+        XCTAssertLessThan(waitForDepth { $0 < 80 }, 80)
+        app.swipeRight()
+        expect(3)
+    }
+
+    func testADamagedVolumeIsPassedOverAndSaidSo() throws {
+        UITestSupport.launch(app)
+        open("Damaged")
+        expect(1, in: "第1巻")
+        for _ in 0..<3 { app.tap(at: 0.15) }
+        expect(4, in: "第1巻")
+        app.tap(at: 0.15)
+        expect(1, in: "第3巻")
+        let notice = app.descendants(matching: .any)["notice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 3))
+        XCTAssertTrue(notice.label.contains("第2巻は開けません"), notice.label)
+        // The other copy of the last volume does not come after it.
+        for _ in 0..<4 { app.tap(at: 0.15) }
+        let end = expectation(for: NSPredicate(format: "label BEGINSWITH '第3巻まで読みました'"), evaluatedWith: app.page)
+        wait(for: [end], timeout: 5)
+
+        controls("棚")
+        let work = app.descendants(matching: .any)["work:Damaged"].firstMatch
+        XCTAssertTrue(work.waitForExistence(timeout: 5))
+        XCTAssertTrue(work.label.contains("3冊") && work.label.contains("読了"), work.label)
+        work.press(forDuration: 0.8)
+        let row = app.descendants(matching: .any)["volume:第2巻"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(row.staticTexts["ファイルが壊れていて開けません"].exists)
+        XCTAssertFalse(row.buttons.firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["同じ巻の別のファイル"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["volume:第3巻 別版"].firstMatch.exists)
+    }
+
     // MARK: The place to continue
 
     func testOpensWhereReadingStoppedEvenWhenKilledAtOnce() throws {

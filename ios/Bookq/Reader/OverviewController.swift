@@ -236,7 +236,7 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
     private var cellSize: CGSize {
         let w = grid.bounds.width - grid.safeAreaInsets.left - grid.safeAreaInsets.right - 32
         let c = ((w - (columns - 1) * 8) / columns).rounded(.down)
-        let widest = book.book.pages.lazy.filter { !$0.isWide }.map(\.aspect).first ?? 0.703
+        let widest = book.book.pages.lazy.filter { !$0.isLone }.map(\.aspect).first ?? 0.703
         return CGSize(width: c, height: (c / max(widest, 0.5)).rounded() + 24)
     }
 
@@ -270,7 +270,9 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         let b = book
         cell.isHidden = sections[i.section].pages[i.item] == nil
         guard let p = sections[i.section].pages[i.item] else { return cell }
-        cell.show(page: p, aspect: b.book.pages[p].aspect, here: volume == session.leaf.book && session.leaf.face.pages.contains(p),
+        let one = b.book.pages[p]
+        cell.show(page: p, aspect: one.isStrip ? 0.703 : one.aspect, isLost: b.book.complete && one.width == 0,
+                  here: volume == session.leaf.book && session.leaf.face.pages.contains(p),
                   marked: marks.contains(p), lean: leans[p] ?? 0, tone: tone)
         if let s = small.object(forKey: p as NSNumber) {
             cell.picture = s
@@ -321,7 +323,14 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         private let mark = UIImageView(image: UIImage(systemName: "bookmark.fill"))
         private var aspect: CGFloat = 0.7
         private(set) var page = 0
-        var picture: Picture? { didSet { image.layer.contents = picture?.surface } }
+        var picture: Picture? {
+            didSet {
+                image.layer.contents = picture?.surface
+                // Of a long strip, the top.
+                let a = picture.map { CGFloat($0.width) / CGFloat($0.height) } ?? 1
+                image.layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: a <= 0.4 ? min(1, a / aspect) : 1)
+            }
+        }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -342,11 +351,13 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
 
         required init?(coder: NSCoder) { fatalError() }
 
-        func show(page: Int, aspect: CGFloat, here: Bool, marked: Bool, lean: CGFloat, tone: Tone) {
+        /// `isLost`: its file cannot be opened. White paper would look like an
+        /// empty page of the book.
+        func show(page: Int, aspect: CGFloat, isLost: Bool, here: Bool, marked: Bool, lean: CGFloat, tone: Tone) {
             self.page = page
             self.aspect = aspect
             picture = nil
-            image.backgroundColor = tone.paper
+            image.backgroundColor = isLost ? .faint : tone.paper
             self.lean = lean
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -356,7 +367,7 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
             number.textColor = here ? .ink : .quiet
             number.backgroundColor = here ? .words : .clear
             mark.isHidden = !marked
-            accessibilityLabel = "\(page + 1)ページ" + (here ? "、いま読んでいるページ" : "") + (marked ? "、しおり" : "")
+            accessibilityLabel = "\(page + 1)ページ" + (isLost ? "、開けません" : "") + (here ? "、いま読んでいるページ" : "") + (marked ? "、しおり" : "")
             accessibilityTraits = here ? [.button, .selected] : .button
             setNeedsLayout()
         }

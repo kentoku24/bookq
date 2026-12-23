@@ -13,6 +13,7 @@ final class ExternalScreen {
     private var registration: AnyObject?
 
     var isConnected: Bool { screen != nil }
+    var size: CGSize? { screen?.pager?.bounds.size }
 
     static func configuration() -> UISceneConfiguration {
         let c = UISceneConfiguration(name: nil, sessionRole: .windowExternalDisplayNonInteractive)
@@ -42,12 +43,17 @@ final class ExternalScreen {
 
     func turned(forward: Bool) { screen?.pager?.follow(forward: forward) }
     func reset() { screen?.pager?.reset() }
+    func follow(_ depth: Double) { screen?.pager?.current?.follow(depth) }
     func regroup() { screen?.pager?.regroup(now: true) }
 
     fileprivate func connected(_ c: ExternalController) {
         screen = c
         c.show(reader?.session)
         onChange?()
+    }
+
+    fileprivate func resized(_ c: ExternalController) {
+        if screen === c { onChange?() }
     }
 
     fileprivate func disconnected(_ c: ExternalController?) {
@@ -89,6 +95,14 @@ final class ExternalController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
     }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard view.bounds.size != size else { return }
+        size = view.bounds.size
+        if pager != nil { ExternalScreen.shared.resized(self) }
+    }
+    private var size = CGSize.zero
 
     func show(_ session: ReadingSession?) {
         pager?.removeFromSuperview()

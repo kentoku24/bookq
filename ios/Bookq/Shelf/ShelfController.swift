@@ -388,7 +388,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             let start = account.library.shelf.start(w)
             let shown = w.books.first { $0.path == start?.book } ?? w.books[0]
             let shelf = account.library.shelf
-            cell.show(w, cover: shown, account.covers, isRead: w.books.last.map(shelf.isDone) == true,
+            cell.show(w, cover: shown, account.covers, isRead: w.lastBook.map(shelf.isDone) == true,
                       dim: isCutOff && !w.books.contains { self.onDevice[$0.path] != nil })
             cell.onMore = { [weak self] in self?.showVolumes(w) }
             cell.accessibilityIdentifier = "work:\(w.title)"
@@ -415,7 +415,10 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         field.resignFirstResponder()
         switch source.itemIdentifier(for: i) {
         case .reading(let id): if let p = reading[id] { open(p.work, p.spot) }
-        case .work(let id): if let w = works[id], let s = account.library.shelf.start(w) { open(w, s) }
+        case .work(let id):
+            guard let w = works[id] else { break }
+            // Without a single volume that can be opened, the list says why.
+            if let s = account.library.shelf.start(w) { open(w, s) } else { showVolumes(w) }
         case .more:
             showsAll.toggle()
             reload()
@@ -607,10 +610,11 @@ private final class CoverCell: UICollectionViewCell {
 
     func show(_ w: Work, cover b: BookSummary, _ covers: Covers, isRead: Bool, dim: Bool) {
         title.text = w.title
-        count.text = [w.books.count > 1 ? "\(w.books.count)冊" : nil, isRead ? "読了" : nil].compactMap { $0 }.joined(separator: "  ")
+        let n = w.volumes.count, isLost = w.firstBook == nil
+        count.text = [n > 1 ? "\(n)冊" : nil, isLost ? "開けません" : isRead ? "読了" : nil].compactMap { $0 }.joined(separator: "  ")
         count.isHidden = count.text!.isEmpty
         contentView.alpha = dim ? 0.35 : 1
-        accessibilityLabel = "\(w.title)、\(w.books.count)冊" + (isRead ? "、読了" : "") + (dim ? "、いまは読めません" : "")
+        accessibilityLabel = "\(w.title)、\(n)冊" + (isLost ? "、開けません" : isRead ? "、読了" : "") + (dim ? "、いまは読めません" : "")
         let key = b.cover.raw + b.v
         guard key != shown else { return }
         shown = key

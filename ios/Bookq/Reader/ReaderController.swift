@@ -149,6 +149,7 @@ final class ReaderController: UIViewController, PagerDelegate {
         controls.isWide = wide
         controls.isLow = size.height < 500
         pager.zoom = Preferences.shared.zoom(wide: wide)
+        pager.other = ExternalScreen.shared.size
         pager.transform = .identity
         if pager.bounds.size == size { pager.reset() } else { pager.frame = CGRect(origin: .zero, size: size) }
         pager.layoutIfNeeded()
@@ -172,6 +173,7 @@ final class ReaderController: UIViewController, PagerDelegate {
         session.close()
         account.originals.want([])
         waiting?.cancel()
+        pager.close()
         ExternalScreen.shared.end(self)
         if let brightness { NotificationCenter.default.removeObserver(brightness) }
     }
@@ -284,7 +286,8 @@ final class ReaderController: UIViewController, PagerDelegate {
         if session.elsewhere != nil {
             // Stays until it is answered or leaves by itself.
         } else if leaf.book != shownBook {
-            notice.show(session.label(leaf.book), for: 1.6, action: nil)
+            let word = session.arrival(from: shownBook)
+            notice.show(word.text, for: word.isPlain ? 1.6 : 4, action: nil)
             placeNotice()
         } else if session.way.back == nil, notice.hasAction {
             notice.hide()
@@ -325,6 +328,12 @@ final class ReaderController: UIViewController, PagerDelegate {
         let s = view.bounds.size
         Preferences.shared.setZoom(zoom, wide: s.width > s.height * 1.1)
         UIView.animate(withDuration: 0.2) { self.makeWay() }
+    }
+
+    func pagerLooked(_ depth: Double, byHand: Bool) {
+        if controlsShown, byHand { setControls(false) }
+        ExternalScreen.shared.follow(depth)
+        speak()
     }
 
     // MARK: Controls
@@ -394,14 +403,15 @@ final class ReaderController: UIViewController, PagerDelegate {
     private func speak() {
         let leaf = session.leaf
         if leaf.isEnd {
-            let last = session.label(leaf.book)
-            pager.accessibilityLabel = "\(last.isEmpty ? "\(session.work.title)を読み終えました" : "\(last)まで読みました")。もう一度めくると棚に戻ります"
+            let words = session.ending
+            pager.accessibilityLabel = "\(words.title)。" + words.note.replacingOccurrences(of: "\n", with: "。")
             pager.accessibilityValue = nil
         } else {
             pager.accessibilityLabel = [session.work.title, session.label(leaf.book), session.chapter]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
             let pages = leaf.face.pages.map { "\($0 + 1)" }.joined(separator: "、")
-            pager.accessibilityValue = "\(pages)ページ、全\(session.current.count)ページ"
+            let depth = pager.current?.depth.map { "、\(Int(($0 * 100).rounded()))パーセント" } ?? ""
+            pager.accessibilityValue = "\(pages)ページ\(depth)、全\(session.current.count)ページ"
         }
         pager.accessibilityHint = "上下にスワイプでめくる。ダブルタップで操作を表示"
         pager.onIncrement = { [weak self] in self?.pager.advance(true) }

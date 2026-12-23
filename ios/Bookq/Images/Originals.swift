@@ -58,10 +58,14 @@ final class Originals {
         /// The server says that there is no such page. It may still be wrong:
         /// a drive that is not mounted looks the same.
         var isGone = false
-        /// It came, but could not be read as a picture.
+        /// It came, but could not be read as a picture. When it comes the same
+        /// way again, that is how it is in the library.
         var isBroken = false
     }
     private var trouble: [String: Trouble] = [:]
+    /// Pages that are damaged in the library. Their files stay, so that they
+    /// are not fetched over and over; a mended page has another name.
+    private var unreadable: [String: PageRef] = [:]
     private var reading: [Want] = []
     private var keeping: [Want] = []
     private var running: [String: Running] = [:]
@@ -128,17 +132,22 @@ final class Originals {
     func isStuck(_ ref: PageRef) -> Bool { (trouble[ref.name]?.count ?? 0) > 0 }
     func url(_ ref: PageRef) -> URL { directory.appending(path: ref.name) }
 
-    /// The file could not be read as a picture. Fetch it again: at once, then
-    /// now and then.
-    func isBroken(_ ref: PageRef) {
-        guard onDisk.remove(ref.name) != nil else { return }
+    func isUnreadable(_ ref: PageRef) -> Bool { unreadable[ref.name] != nil }
+
+    /// The file could not be read as a picture. It is fetched once more; true
+    /// when that has been done already, or cannot be done now.
+    func isBroken(_ ref: PageRef) -> Bool {
+        guard onDisk.contains(ref.name) else { return isUnreadable(ref) }
+        if !isOnline || trouble[ref.name]?.isBroken == true {
+            unreadable[ref.name] = ref
+            return true
+        }
+        onDisk.remove(ref.name)
         store.dropFile(ref.name)
         try? FileManager.default.removeItem(at: url(ref))
-        var t = trouble[ref.name] ?? Trouble()
-        if t.isBroken { t.isGone = true; Self.wait(&t) }
-        t.isBroken = true
-        trouble[ref.name] = t
+        trouble[ref.name] = Trouble(isBroken: true)
         pump()
+        return false
     }
 
     private static func wait(_ t: inout Trouble) {
@@ -149,11 +158,15 @@ final class Originals {
 
     /// Something changed for the better: ask again for whatever did not come.
     func tryAgain() {
+        let lost = unreadable.values
+        unreadable = [:]
         for name in trouble.keys {
             trouble[name]!.at = .distantPast
             trouble[name]!.isGone = false
         }
         pump()
+        // Their files are here; whoever shows them has to look again.
+        for ref in lost where has(ref) { arrived.send(ref) }
     }
 
     // MARK: Wants

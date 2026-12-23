@@ -141,17 +141,20 @@ final class ControlsView: UIView {
         let tone = Tone.now(Preferences.shared.paper, brightness: UIScreen.main.brightness)
         let image = account.previews.image(b, page, tone: tone)
         bubbleImage.layer.contents = image?.surface
-        bubbleImage.layer.contentsGravity = .resizeAspect
         let title = b.book.locate(page)?.part.title
         bubbleText.text = b.book.parts.count > 1 ? "\(title ?? "")  \(page + 1)" : "\(page + 1)"
         let h: CGFloat = image == nil ? 0 : min(200, (superview?.bounds.height ?? 600) * 0.34)
-        let w = image == nil ? 90 : max(h * CGFloat(image!.width) / CGFloat(max(image!.height, 1)), 90)
+        let aspect = image.map { CGFloat($0.width) / CGFloat(max($0.height, 1)) } ?? 1, isStrip = aspect <= 0.4
+        let w = image == nil ? 90 : max(h * (isStrip ? 0.703 : aspect), 90)
         let text = max(bubbleText.intrinsicContentSize.width + 20, w)
         let size = CGSize(width: text + 12, height: h + 34)
         let c = scrubber.convert(CGPoint(x: x, y: 0), to: self)
         bubble.frame = CGRect(x: min(max(c.x - size.width / 2, 8), bounds.width - size.width - 8),
                               y: -size.height - 6, width: size.width, height: size.height)
         bubbleImage.frame = CGRect(x: 6, y: 6, width: size.width - 12, height: h)
+        // Of a long strip, the top.
+        bubbleImage.layer.contentsGravity = isStrip ? .resize : .resizeAspect
+        bubbleImage.layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: isStrip ? min(1, aspect * h / (size.width - 12)) : 1)
         bubbleText.frame = CGRect(x: 6, y: h + 6, width: size.width - 12, height: 28)
         bubble.isHidden = false
     }

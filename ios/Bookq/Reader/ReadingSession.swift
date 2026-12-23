@@ -40,6 +40,9 @@ final class ReadingSession {
 
     private var books: [LibraryPath: LoadedBook] = [:]
     private var loading: [LibraryPath: Task<Void, Never>] = [:]
+    /// Read from the files here, for pages the server has not looked at yet.
+    private var sizes: [String: CGSize] = [:]
+    private var resizing: Task<Void, Never>?
     private var pins: [LibraryPath: [Int: Pin]] = [:]
     private var lastStamp = 0
     private var closed = false
@@ -48,6 +51,7 @@ final class ReadingSession {
     init(account: Account, work: Work, spot: Spot, back: Spot? = nil, stamp: Int? = nil) {
         self.account = account
         self.work = work
+        depths = account.store.value("depths") ?? []
         way = Wayfinder(at: back ?? spot)
         leaf = Leaf(book: spot.book, face: Face(first: spot.page, count: 1))
         if back != nil { way.jump(to: spot) }
@@ -61,6 +65,7 @@ final class ReadingSession {
         lastStamp = stamp ?? newestReading()?.ts ?? 0
         remember()
 
+        account.originals.arrived.listen(self) { [weak self] in self?.landed($0) }
         account.library.moved.listen(self) { [weak self] in self?.lookElsewhere($0) }
         account.library.changed.listen(self) { [weak self] in self?.refreshWork() }
         account.library.notesChanged.listen(self) { [weak self] in self?.notesChanged() }
@@ -77,6 +82,7 @@ final class ReadingSession {
     func close() {
         closed = true
         for t in loading.values { t.cancel() }
+        resizing?.cancel()
     }
 
     // MARK: Books
@@ -85,7 +91,7 @@ final class ReadingSession {
     var current: LoadedBook { books[leaf.book]! }
 
     private func install(_ b: LoadedBook, at path: LibraryPath) {
-        var b = b
+        var b = sized(b)
         let known = b.isGuess ? [:] : pins[path] ?? account.library.pins(in: b.book)
         pins[path] = b.isGuess ? nil : known
         b.group(paired: paired, pins: known)
@@ -112,22 +118,73 @@ final class ReadingSession {
         load(path, etag: tag)
     }
 
-    /// The volume was put on the device before the server had looked at all of
-    /// its pages. The files here say how large they are.
-    private func measure(_ path: LibraryPath) {
-        let b = books[path]!, o = account.originals
-        let files = b.refs.enumerated().compactMap { i, r in
-            r.flatMap { b.book.pages[i].width == 0 && o.has($0) ? (i, o.url($0)) : nil }
+    // The server looks at a volume when it is opened for the first time, and
+    // pages come faster than it says how large they are. A page drawn in the
+    // wrong shape is seen at once; the files say it, too.
+
+    private func sized(_ b: LoadedBook) -> LoadedBook {
+        guard !b.isGuess, !b.book.complete, !sizes.isEmpty else { return b }
+        var book = b.book
+        for (i, r) in b.refs.enumerated() where book.pages[i].width == 0 {
+            guard let r, let s = sizes[r.name] else { continue }
+            book.pages[i].width = Int(s.width)
+            book.pages[i].height = Int(s.height)
         }
+        return book == b.book ? b : LoadedBook(book, trims: Preferences.shared.trims)
+    }
+
+    /// Pages of `b` that are here without anyone knowing their size.
+    private func unsized(_ b: LoadedBook, _ pages: Range<Int>) -> [(name: String, url: URL)] {
+        guard !b.isGuess, !b.book.complete else { return [] }
+        return pages.clamped(to: 0..<b.count).compactMap { i in
+            guard b.book.pages[i].width == 0, let r = b.refs[i], sizes[r.name] == nil, account.originals.has(r) else { return nil }
+            return (r.name, account.originals.url(r))
+        }
+    }
+
+    /// At once for what is on screen.
+    private func peek(_ b: LoadedBook) {
+        guard b.book.path == leaf.book else { return }
+        for f in unsized(b, leaf.face.pages) { sizes[f.name] = Renderer.size(of: f.url) }
+    }
+
+    private func measure(_ path: LibraryPath, _ pages: Range<Int> = 0..<Int.max) {
+        guard let b = books[path] else { return }
+        let files = unsized(b, pages)
         guard !files.isEmpty else { return }
         Task {
-            let sizes = await Task.detached { files.compactMap { i, u in Renderer.size(of: u).map { (i, $0) } } }.value
-            guard !closed, var book = books[path]?.book, !book.complete, books[path]!.stamp == b.stamp else { return }
-            for (i, s) in sizes where book.pages[i].width == 0 {
-                book.pages[i].width = Int(s.width)
-                book.pages[i].height = Int(s.height)
-            }
-            arrived(book)
+            let found = await Task.detached { files.compactMap { f in Renderer.size(of: f.url).map { (f.name, $0) } } }.value
+            guard !closed, !found.isEmpty else { return }
+            sizes.merge(found) { $1 }
+            reshape(path)
+        }
+    }
+
+    private func reshape(_ path: LibraryPath) {
+        guard let b = books[path], !b.book.complete else { return }
+        install(b, at: path)
+        path == leaf.book ? regroup(around: way.here.page) : onRegroup?(false)
+    }
+
+    private func landed(_ ref: PageRef) {
+        guard !closed, let b = books[ref.book], !b.isGuess, !b.book.complete else { return }
+        if ref.book == leaf.book, leaf.face.pages.contains(where: { b.refs.indices.contains($0) && b.refs[$0] == ref }) {
+            let known = sizes.count
+            peek(b)
+            if sizes.count != known { reshape(ref.book) }
+            return
+        }
+        if ref.book == leaf.book { measureNearby() }
+    }
+
+    /// The pages that come next, a few at a time. The server knows the rest
+    /// before anyone gets there.
+    private func measureNearby() {
+        guard resizing == nil, !current.isGuess, !current.book.complete else { return }
+        resizing = Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            resizing = nil
+            if !Task.isCancelled { measure(leaf.book, max(0, leaf.face.first - 3)..<(leaf.face.last + 12)) }
         }
     }
 
@@ -166,10 +223,13 @@ final class ReadingSession {
         }
     }
 
-    private func arrived(_ book: Book) {
+    /// The server told more about a volume.
+    func arrived(_ book: Book) {
         let old = books[book.path]
         let fresh = LoadedBook(book, trims: Preferences.shared.trims)
+        peek(fresh)
         install(fresh, at: book.path)
+        measure(book.path)
         account.previews.load(books[book.path]!, soon: book.path == leaf.book)
         guard book.path == leaf.book else {
             onRegroup?(false)
@@ -191,8 +251,15 @@ final class ReadingSession {
     /// The pages pair differently now. What is on screen stays as it is if
     /// it still makes sense; the next turn goes by the new pairs.
     private func regroup(around page: Int) {
-        guard !leaf.isEnd else { onRegroup?(false); return }
         let b = current
+        guard !leaf.isEnd else {
+            // Past the last page, whichever that is now.
+            leaf = Leaf(book: leaf.book, face: b.face(with: b.count - 1), isEnd: true)
+            if way.here.book == leaf.book, way.here.page >= b.count { way.regroup(to: b.count - 1) }
+            onRegroup?(false)
+            changed.send()
+            return
+        }
         let stays = way.moved && Spreads.allows(leaf.face, in: b.book.pages) && leaf.face.pages.contains(page)
             && (leaf.face.count == 1 || paired)
         if !stays { leaf = Leaf(book: leaf.book, face: b.face(with: page)) }
@@ -272,11 +339,13 @@ final class ReadingSession {
             changed.send()
             return
         }
+        depths.removeAll { $0.book == new.book && $0.page != new.face.first && !isAwaited($0) }
         if new.book != old.book {
             refreshMarks()
             account.store.touch(new.book)
         }
         if way.turn(to: spot(of: new), forward: forward) { save() }
+        measureNearby()
         remember()
         changed.send()
     }
@@ -337,6 +406,29 @@ final class ReadingSession {
         account.sync.push()
     }
 
+    /// How far down the strip read last in a volume the reader was. One may
+    /// fill thirty screens, and other devices only know the page.
+    private struct Depth: Codable {
+        var book: LibraryPath
+        var page: Int
+        var at: Double
+    }
+    private var depths: [Depth]
+
+    func depth(of l: Leaf) -> Double? {
+        depths.first { $0.book == l.book && $0.page == l.face.first }?.at
+    }
+
+    func sank(to depth: Double, in l: Leaf) {
+        guard !closed, abs((self.depth(of: l) ?? 0) - depth) > 1e-6 else { return }
+        depths.removeAll { $0.book == l.book && ($0.page == l.face.first || !isAwaited($0)) }
+        depths.insert(Depth(book: l.book, page: l.face.first, at: depth), at: 0)
+        account.store.set("depths", Array(depths.prefix(30)))
+    }
+
+    /// The reader is elsewhere for a moment and may come back to this.
+    private func isAwaited(_ d: Depth) -> Bool { way.back.map { $0.book == d.book && $0.page == d.page } ?? false }
+
     private func remember() {
         account.open = Account.Open(spot: way.here, back: way.back, reading: true, stamp: lastStamp)
     }
@@ -364,7 +456,9 @@ final class ReadingSession {
             place = Shelf(works: [work], readings: account.library.readings).progress(in: work, orLast: true)
         } else {
             // Written before the last turn here, but only known now. Worth a
-            // word if it is further on.
+            // word if it is further on. The pages of a copy say nothing about
+            // that.
+            guard !work.books[r.index].isCopy else { return }
             let here = (work.index(of: way.kept.book) ?? 0, way.kept.page)
             place = (r.index, r.spot.page) > here ? r.spot : nil
         }
@@ -446,6 +540,8 @@ final class ReadingSession {
         for i in 0..<9 {
             add(ahead)
             if i < 5 { add(behind) }
+            // One of these lasts for a while, and is as large as six others.
+            if out.count(where: { $0.book.book.pages[$0.page].isStrip }) > 5 { break }
             ahead = ahead.flatMap { leaf(after: $0) }
             behind = behind.flatMap { leaf(before: $0) }
         }
@@ -485,6 +581,24 @@ final class ReadingSession {
     /// Which volume that is; empty when the work is a single one.
     func label(_ book: LibraryPath) -> String {
         work.books.count < 2 ? "" : work.books.first { $0.path == book }?.label ?? books[book]?.book.label ?? ""
+    }
+
+    /// What is said after the last volume.
+    var ending: (title: String, note: String) {
+        let last = label(leaf.book), lost = work.damaged(between: leaf.book, and: nil)
+        let more = !lost.isEmpty ? "\(Self.names(lost))はファイルが壊れていて開けません\n"
+            : last.isEmpty || work.lastBook?.path != leaf.book ? "" : "続きが届いたら、棚のいちばん上に出ます\n"
+        return (last.isEmpty ? "\(work.title)を読み終えました" : "\(last)まで読みました", more + "もう一度めくると棚に戻ります")
+    }
+
+    /// Said when another volume begins, with what had to be passed over.
+    func arrival(from old: LibraryPath) -> (text: String, isPlain: Bool) {
+        let lost = work.damaged(between: old, and: leaf.book)
+        return lost.isEmpty ? (label(leaf.book), true) : ("\(label(leaf.book))  （\(Self.names(lost))は開けません）", false)
+    }
+
+    private static func names(_ books: [BookSummary]) -> String {
+        books.count > 2 ? "\(books[0].label)ほか\(books.count - 1)冊" : books.map(\.label).joined(separator: "と")
     }
 
     /// "48ページ", with the volume when it is not the one on screen.

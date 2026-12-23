@@ -7,6 +7,8 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     var onOpen: ((Spot) -> Void)?
 
     private let work: Work
+    /// The volumes as they are read, then other files of the same ones.
+    private let rows: [[BookSummary]]
     private let account: Account
     private let table = UITableView(frame: .zero, style: .plain)
     private var usage: [LibraryPath: (files: Int, bytes: Int)] = [:]
@@ -23,6 +25,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
 
     init(work: Work, account: Account, showing: LibraryPath? = nil) {
         self.work = work
+        rows = [work.volumes, work.books.filter(\.isCopy)].filter { !$0.isEmpty }
         self.showing = showing
         self.account = account
         shelf = account.library.shelf
@@ -103,7 +106,10 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     /// The one thing most people come here for, and where it leads.
     private func nameRead() {
         read.isHidden = showing != nil
-        guard let s = shelf.start(work), let b = work.books.first(where: { $0.path == s.book }) else { return }
+        guard let s = shelf.start(work), let b = work.books.first(where: { $0.path == s.book }) else {
+            read.isHidden = true
+            return
+        }
         let begun = shelf.page(in: b) != nil && !shelf.isDone(b)
         let words = begun ? "続きを読む" : shelf.isDone(b) ? "もう一度読む" : "読みはじめる"
         let place = [work.books.count > 1 ? b.label : nil, begun ? "\(s.page + 1)ページ" : nil].compactMap { $0 }.joined(separator: " ")
@@ -129,18 +135,25 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         }
         guard !scrolled, table.bounds.height > 0 else { return }
         scrolled = true
-        if let i = current.flatMap(work.index(of:)), i > 2 {
+        for (s, r) in rows.enumerated() {
+            guard let i = r.firstIndex(where: { $0.path == current }), i > 2 || s > 0 else { continue }
             table.layoutIfNeeded()
-            table.scrollToRow(at: IndexPath(row: i, section: 0), at: .middle, animated: false)
+            table.scrollToRow(at: IndexPath(row: i, section: s), at: .middle, animated: false)
         }
     }
 
     private func menu() -> UIMenu {
         var actions: [UIAction] = []
-        let from = shelf.start(work).flatMap { work.index(of: $0.book) } ?? 0
-        let ahead = work.books[from...].filter { !kept.contains($0.path) }.map(\.path)
-        if work.books.count > 1, !ahead.isEmpty {
-            let title = from == 0 ? "すべてダウンロード" : "\(work.books[from].label)から先をダウンロード"
+        // What will be read from here on, one after the other.
+        let first = shelf.start(work).flatMap { s in work.books.first { $0.path == s.book } }
+        var all: [BookSummary] = [], at = first
+        while let b = at {
+            all.append(b)
+            at = work.book(after: b.path)
+        }
+        let ahead = all.map(\.path).filter { !kept.contains($0) }
+        if all.count > 1, let first, !ahead.isEmpty {
+            let title = first == work.firstBook ? "すべてダウンロード" : "\(first.label)から先をダウンロード"
             actions.append(UIAction(title: title, image: UIImage(systemName: "arrow.down.to.line")) { [weak self] _ in
                 self?.keep(ahead, true)
             })
@@ -200,11 +213,36 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         }
     }
 
-    func tableView(_ t: UITableView, numberOfRowsInSection s: Int) -> Int { work.books.count }
+    func numberOfSections(in t: UITableView) -> Int { rows.count }
+    func tableView(_ t: UITableView, numberOfRowsInSection s: Int) -> Int { rows[s].count }
+
+    func tableView(_ t: UITableView, heightForHeaderInSection s: Int) -> CGFloat { s == 0 ? 0 : UITableView.automaticDimension }
+
+    func tableView(_ t: UITableView, viewForHeaderInSection s: Int) -> UIView? {
+        guard s > 0 else { return nil }
+        let v = UIView(), label = UILabel(.text(.subheadline, .semibold), .quiet)
+        v.backgroundColor = .panel
+        label.text = "同じ巻の別のファイル"
+        label.accessibilityTraits = .header
+        label.translatesAutoresizingMaskIntoConstraints = false
+        v.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: v.topAnchor, constant: 18),
+            label.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -6),
+            label.leadingAnchor.constraint(equalTo: v.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: v.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+        ])
+        return v
+    }
 
     func tableView(_ t: UITableView, cellForRowAt i: IndexPath) -> UITableViewCell {
         let cell = t.dequeueReusableCell(withIdentifier: "volume", for: i) as! VolumeCell
-        let b = work.books[i.row]
+        let b = rows[i.section][i.row]
+        cell.accessibilityIdentifier = "volume:\(b.label)"
+        guard !b.isDamaged else {
+            cell.show(b, state: "ファイルが壊れていて開けません", action: nil, current: false, account.covers)
+            return cell
+        }
         let o = account.originals
         let waiting = !o.isOnline || account.library.isStale ? "つながるとダウンロードします" : o.isWaitingForWiFi ? "Wi-Fi につながるとダウンロードします"
             : o.isCramped ? "空き容量が足りません" : "ダウンロード中"
@@ -216,12 +254,15 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         cell.show(b, state: state, action: !kept.contains(b.path) ? "ダウンロード" : whole ? "削除" : "やめる",
                   current: current == b.path, account.covers)
         cell.onKeep = { [weak self] in self.map { $0.keep([b.path], !$0.kept.contains(b.path)) } }
-        cell.accessibilityIdentifier = "volume:\(b.label)"
         return cell
     }
 
+    func tableView(_ t: UITableView, willSelectRowAt i: IndexPath) -> IndexPath? {
+        rows[i.section][i.row].isDamaged ? nil : i
+    }
+
     func tableView(_ t: UITableView, didSelectRowAt i: IndexPath) {
-        let b = work.books[i.row]
+        let b = rows[i.section][i.row]
         // A finished volume is opened to be read again.
         let page = shelf.isDone(b) ? 0 : shelf.page(in: b) ?? 0
         onOpen?(Spot(book: b.path, page: page))
@@ -273,15 +314,19 @@ private final class VolumeCell: UITableViewCell {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ b: BookSummary, state text: String, action: String, current: Bool, _ covers: Covers) {
+    /// Without an `action` it cannot be opened.
+    func show(_ b: BookSummary, state text: String, action: String?, current: Bool, _ covers: Covers) {
         title.text = b.label
         title.font = .text(.body, current ? .bold : .medium)
         state.text = text
+        title.textColor = action == nil ? .quiet : .words
+        selectionStyle = action == nil ? .none : .default
+        keep.isHidden = action == nil
         var c = UIButton.Configuration.plain()
-        c.attributedTitle = AttributedString(action, attributes: AttributeContainer([.font: UIFont.text(.subheadline, upTo: .accessibilityMedium)]))
+        c.attributedTitle = AttributedString(action ?? "", attributes: AttributeContainer([.font: UIFont.text(.subheadline, upTo: .accessibilityMedium)]))
         c.baseForegroundColor = .quiet
         keep.configuration = c
-        keep.accessibilityLabel = "\(b.label)を\(action)"
+        keep.accessibilityLabel = "\(b.label)を\(action ?? "")"
         loading?.cancel()
         cover.image = covers.ready(b.cover, version: b.v, width: 200)
         if cover.image == nil {
