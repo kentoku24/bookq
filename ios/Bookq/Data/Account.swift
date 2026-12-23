@@ -36,8 +36,8 @@ final class Account {
         library = Library(store: store, client: client)
         sync = Sync(store: store, client: client, library: library)
         originals = Originals(directory: home.appending(path: "pages"), store: store, client: client)
-        previews = Previews(directory: home.appending(path: "previews"), client: client)
-        covers = Covers(directory: home.appending(path: "covers"), client: client)
+        covers = Covers(directory: home.appending(path: "covers"), client: client, originals: originals)
+        previews = Previews(directory: home.appending(path: "previews"), client: client, originals: originals, covers: covers)
 
         monitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
@@ -46,6 +46,7 @@ final class Account {
         }
         monitor.start(queue: .main)
         library.onReturn = { [weak self] in self?.sync.comeForward() }
+        library.changed.listen(self) { [weak self] in self?.keepOnDevice(after: 3) }
         keepOnDevice()
     }
 
@@ -60,24 +61,35 @@ final class Account {
 
     private var keeping: Task<Void, Never>?
 
-    /// Fetch what is missing of the volumes the reader wants on the device.
-    func keepOnDevice() {
+    /// Volumes that are on the device without being asked for.
+    var automatic: [LibraryPath] {
+        let reading = library.shelf.reading.prefix(3)
+        return reading.map(\.spot.book) + reading.compactMap { $0.work.book(after: $0.spot.book)?.path }
+    }
+
+    /// Fetch what is missing on the device: of the volumes being read, here or
+    /// elsewhere, with the ones after them, and of those the reader asked for.
+    func keepOnDevice(after seconds: Double = 0) {
         keeping?.cancel()
         keeping = Task {
+            if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
             var wants: [Originals.Want] = []
-            for path in store.keptBooks() {
+            var seen: Set<LibraryPath> = []
+            @MainActor func add(_ path: LibraryPath, _ urgency: Originals.Urgency) async {
+                guard !Task.isCancelled, seen.insert(path).inserted else { return }
                 var book = store.book(path)?.book
                 if book == nil, case .new(let b, let tag) = try? await client.book(path, etag: nil, wait: 0) {
                     store.keep(b, etag: b.complete ? tag : nil)
                     book = b
                 }
-                if Task.isCancelled { return }
-                guard let book else { continue }
+                guard let book, !Task.isCancelled else { return }
                 let loaded = LoadedBook(book, trims: false)
                 previews.fetch(loaded)
-                wants += loaded.refs.compactMap { $0 }.map { Originals.Want(ref: $0, urgency: .kept) }
+                wants += loaded.refs.compactMap { $0 }.map { Originals.Want(ref: $0, urgency: urgency) }
             }
-            originals.keep(wants)
+            for path in automatic { await add(path, .next) }
+            for path in store.keptBooks() { await add(path, .kept) }
+            if !Task.isCancelled { originals.keep(wants) }
         }
     }
 

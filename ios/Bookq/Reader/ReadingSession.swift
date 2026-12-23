@@ -93,7 +93,7 @@ final class ReadingSession {
             let s = BookSummary(path: path, label: "", pages: 1, cover: path.child(""))
             install(LoadedBook(guessing: s, work: work.title), at: path)
         }
-        account.previews.load(books[path]!)
+        account.previews.load(books[path]!, soon: now)
         load(path, etag: tag)
     }
 
@@ -132,7 +132,7 @@ final class ReadingSession {
         let old = books[book.path]
         let fresh = LoadedBook(book, trims: Preferences.shared.trims)
         install(fresh, at: book.path)
-        account.previews.load(books[book.path]!)
+        account.previews.load(books[book.path]!, soon: book.path == leaf.book)
         guard book.path == leaf.book else { onRegroup?(); return }
         // Pages may have been added in front of this one.
         var page = way.here.page
@@ -380,6 +380,7 @@ final class ReadingSession {
             ensure(next.path)
             all(next.path, from: 0, .next)
         }
+        all(leaf.book, from: 0, .next)
         return out
     }
 

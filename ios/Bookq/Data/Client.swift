@@ -28,7 +28,7 @@ final class Client: Sendable {
         c.urlCache = nil
         c.timeoutIntervalForRequest = 40
         session = URLSession(configuration: c)
-        c.httpMaximumConnectionsPerHost = 6
+        c.httpMaximumConnectionsPerHost = 10
         c.timeoutIntervalForRequest = 60
         files = URLSession(configuration: c)
     }

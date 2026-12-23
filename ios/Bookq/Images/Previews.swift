@@ -36,19 +36,24 @@ final class Previews {
     let changed = Signal()
     private let directory: URL
     private let client: Client
+    private let originals: Originals
+    private let covers: Covers
     private var packs: [String: Pack] = [:]
     private var recent: [String] = []
     private var loading: Set<String> = []
 
-    init(directory: URL, client: Client) {
+    init(directory: URL, client: Client, originals: Originals, covers: Covers) {
         self.directory = directory
         self.client = client
+        self.originals = originals
+        self.covers = covers
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     private func name(_ book: LoadedBook) -> String { book.stamp }
 
-    func load(_ book: LoadedBook) {
+    /// `soon`: the reader is in this volume, not merely near it.
+    func load(_ book: LoadedBook, soon: Bool = true) {
         let name = name(book)
         recent.removeAll { $0 == name }
         recent.append(name)
@@ -58,6 +63,7 @@ final class Previews {
         let file = directory.appending(path: name), client = client, path = book.book.path
         Task {
             var data = await Task.detached { try? Data(contentsOf: file, options: .alwaysMapped) }.value
+            if data == nil { await originals.quiet(soon ? .soon : .rest) }
             for wait in [0.0, 1, 3, 8] where data == nil {
                 if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
                 data = try? await client.previews(path)
@@ -74,7 +80,11 @@ final class Previews {
     func fetch(_ book: LoadedBook) {
         let file = directory.appending(path: name(book)), client = client, path = book.book.path
         guard !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) else { return }
-        Task.detached(priority: .utility) { try? await client.previews(path).write(to: file, options: .atomic) }
+        Task(priority: .utility) {
+            await originals.quiet(.kept)
+            guard let data = try? await client.previews(path) else { return }
+            await Task.detached { try? data.write(to: file, options: .atomic) }.value
+        }
     }
 
     func jpeg(_ book: LoadedBook, _ page: Int) -> Data? {
@@ -84,6 +94,10 @@ final class Previews {
     }
 
     func image(_ book: LoadedBook, _ page: Int, tone: Tone) -> Picture? {
-        jpeg(book, page).flatMap { Renderer.small($0, tone: tone) }
+        if let j = jpeg(book, page) { return Renderer.small(j, tone: tone) }
+        // The cover was on the shelf a moment ago.
+        guard page == 0, let ref = book.refs.first ?? nil,
+              let i = covers.ready(ref.file, version: ref.version)?.cgImage else { return nil }
+        return Renderer.draw(i, crop: CGRect(x: 0, y: 0, width: 1, height: 1), width: i.width, height: i.height, tone: tone)
     }
 }
