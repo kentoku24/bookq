@@ -40,6 +40,14 @@ final class Previews {
     private let covers: Covers
     private var packs: [String: Pack] = [:]
     private var recent: [String] = []
+    private struct Small: Hashable {
+        let book: String
+        let page: Int
+        let tone: Tone
+    }
+    private var made: [Small: Picture] = [:]
+    private var order: [Small] = []
+    private var making: Task<Void, Never>?
     private var loading: Set<String> = []
     private var fetching: Set<LibraryPath> = []
 
@@ -107,8 +115,36 @@ final class Previews {
         return p.data.subdata(in: (p.data.startIndex + r.lowerBound)..<(p.data.startIndex + r.upperBound))
     }
 
+    /// Unpack these before they are asked for, away from the reader's finger.
+    func prepare(_ pages: [(book: LoadedBook, page: Int)], tone: Tone) {
+        let missing = pages.compactMap { b, p -> (Small, Data)? in
+            let k = Small(book: name(b), page: p, tone: tone)
+            return made[k] == nil ? jpeg(b, p).map { (k, $0) } : nil
+        }
+        making?.cancel()
+        guard !missing.isEmpty else { return }
+        making = Task {
+            for (k, j) in missing {
+                let p = await Task.detached(priority: .userInitiated) { Renderer.small(j, tone: tone) }.value
+                if let p { keep(p, k) }
+                if Task.isCancelled { return }
+            }
+        }
+    }
+
+    private func keep(_ p: Picture, _ k: Small) {
+        if made.updateValue(p, forKey: k) == nil { order.append(k) }
+        if order.count > 48 { made[order.removeFirst()] = nil }
+    }
+
     func image(_ book: LoadedBook, _ page: Int, tone: Tone) -> Picture? {
-        if let j = jpeg(book, page) { return Renderer.small(j, tone: tone) }
+        let k = Small(book: name(book), page: page, tone: tone)
+        if let p = made[k] { return p }
+        if let j = jpeg(book, page) {
+            guard let p = Renderer.small(j, tone: tone) else { return nil }
+            keep(p, k)
+            return p
+        }
         // The cover was on the shelf a moment ago.
         guard page == 0, let ref = book.refs.first ?? nil,
               let i = covers.ready(ref.file, version: ref.version)?.cgImage else { return nil }

@@ -413,6 +413,7 @@ final class PagerView: UIView, UIGestureRecognizerDelegate {
             keys += v.keys(tone: tone, sharpness: sharpness(n))
         }
         pictures.want(keys)
+        previews.prepare(session.nearby(), tone: tone)
         for (n, v) in slots {
             v.update(pictures, previews, tone: tone, sharpness: sharpness(n), animated: animated && n == target)
         }
