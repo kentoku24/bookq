@@ -6,7 +6,7 @@ extension UIColor {
     // the dark should not look cut out.
     static let panel = UIColor(red: 0.086, green: 0.08, blue: 0.073, alpha: 1)
     static let words = UIColor(red: 0.90, green: 0.87, blue: 0.82, alpha: 1)
-    static let quiet = UIColor(red: 0.90, green: 0.87, blue: 0.82, alpha: 0.58)
+    static let quiet = UIColor(red: 0.90, green: 0.87, blue: 0.82, alpha: 0.74)
     static let faint = UIColor(red: 0.90, green: 0.87, blue: 0.82, alpha: 0.16)
 }
 
@@ -52,7 +52,7 @@ extension UIButton {
         c.imagePadding = 6
         c.contentInsets = .init(top: 8, leading: 2, bottom: 8, trailing: 2)
         c.baseForegroundColor = .words
-        c.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.text(.caption2)]))
+        c.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.text(.caption1)]))
         c.titleLineBreakMode = .byTruncatingTail
         let b = UIButton(configuration: c, primaryAction: UIAction { _ in action() })
         b.accessibilityLabel = spoken ?? title
@@ -66,7 +66,7 @@ extension UIButton {
 
     func rename(_ title: String, _ symbol: String) {
         configuration?.image = UIImage(systemName: symbol)
-        configuration?.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.text(.caption2)]))
+        configuration?.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.text(.caption1)]))
         accessibilityLabel = title
         largeContentTitle = title
     }

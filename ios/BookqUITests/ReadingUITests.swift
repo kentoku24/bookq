@@ -134,7 +134,7 @@ final class ReadingUITests: XCTestCase {
         for volume in ["vol1", "vol2"] {
             let row = app.descendants(matching: .any)["volume:\(volume)"].firstMatch
             XCTAssertTrue(row.waitForExistence(timeout: 5))
-            let whole = row.staticTexts.containing(NSPredicate(format: "label CONTAINS '端末にあります'")).firstMatch
+            let whole = row.staticTexts.containing(NSPredicate(format: "label CONTAINS '圏外でも読めます'")).firstMatch
             XCTAssertTrue(whole.waitForExistence(timeout: 40), "\(volume) did not come to the device")
         }
 

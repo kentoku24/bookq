@@ -21,17 +21,16 @@ struct SettingsView: View {
                     }
                     LabeledContent("いま使っている量", value: Int64(used).formatted(.byteCount(style: .file)))
                     ForEach(kept, id: \.path) { k in
-                        Text(k.title).swipeActions {
-                            Button("外す") {
-                                account.store.setKept(k.path, false)
-                                Task { await account.originals.remove(k.path); await load() }
-                            }
+                        HStack {
+                            Text(k.title)
+                            Spacer()
+                            Button("削除") { Task { await account.keep([k.path], false); await load() } }.buttonStyle(.borderless)
                         }
                     }
                 } header: {
                     Text("端末にある本")
                 } footer: {
-                    Text("読みかけの巻と次の巻は、Wi-Fi につながっているあいだに自動で端末に入ります。古いものから消えます。")
+                    Text("読みかけの巻と次の巻は、Wi-Fi につながっているあいだに自動で端末に入り、古いものから消えます。ダウンロードした巻は消えません。")
                 }
                 Section("隠している作品") {
                     if let hidden {

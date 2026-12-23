@@ -26,7 +26,8 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     private var indexed = 0
     private var query = ""
     private var showsAll = false
-    private var onDevice: Set<LibraryPath> = []
+    /// Volumes here, and how many of their pages.
+    private var onDevice: [LibraryPath: Int] = [:]
     private let bar = UIView()
     private let field = UISearchTextField()
     private let told = UIStackView()
@@ -85,6 +86,17 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         if grid.contentInset.bottom != inset {
             grid.contentInset.bottom = inset
             grid.verticalScrollIndicatorInsets.bottom = inset
+        }
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        let wasAtTop = isAtTop
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self else { return }
+            // The first of them is large on a narrow screen only.
+            reconfigureReading()
+            if wasAtTop { goToTop() }
         }
     }
 
@@ -206,10 +218,20 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         s.appendItems(list.filter { seen.insert($0.id).inserted }.map { .work($0.id) })
         let had = Set(source.snapshot().itemIdentifiers)
         s.reconfigureItems(s.itemIdentifiers.filter(had.contains))
+        // Whoever has not scrolled sees what has come in above.
+        let wasAtTop = isAtTop
         source.apply(s, animatingDifferences: false)
+        if wasAtTop, !had.isEmpty { goToTop() }
         showNews()
 
-        if !account.originals.isOnline || library.isStale { findLocal() } else { onDevice = [] }
+        if !account.originals.isOnline || library.isStale { findLocal() } else { onDevice = [:] }
+    }
+
+    private var isAtTop: Bool { grid.contentOffset.y <= -grid.adjustedContentInset.top + 1 }
+
+    private func goToTop() {
+        grid.layoutIfNeeded()
+        grid.contentOffset.y = -grid.adjustedContentInset.top
     }
 
     private func reconfigureReading() {
@@ -228,7 +250,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         let store = account.store
         Task {
             let usage = await Task.detached { store.usage() }.value
-            let have = Set(usage.keys)
+            let have = usage.mapValues(\.files)
             guard have != onDevice, isCutOff else { return }
             onDevice = have
             var s = source.snapshot()
@@ -292,7 +314,8 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
                 group.interItemSpacing = .fixed(gap)
                 let sec = NSCollectionLayoutSection(group: group)
                 sec.interGroupSpacing = 22
-                sec.contentInsets = .init(top: reading.isEmpty ? 16 : 28, leading: side, bottom: 24, trailing: side)
+                sec.contentInsets = .init(top: 16, leading: side, bottom: 24, trailing: side)
+                if source.snapshot().sectionIdentifiers.contains(.reading) { sec.boundarySupplementaryItems = [head()] }
                 return sec
             }
         }, configuration: c)
@@ -322,14 +345,21 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
                               subitems: rows)
             group.interItemSpacing = .fixed(18)
         } else {
-            let columns = width > 1000 ? 3 : 2
+            // Low and wide, a phone on its side: covers stay in view below.
+            let columns = width > 1000 || view.bounds.height < 500 ? 3 : 2
             let w = (width - gap * CGFloat(columns - 1)) / CGFloat(columns)
             group = row(Array(repeating: cell(w), count: columns), w)
         }
         let s = NSCollectionLayoutSection(group: group)
         s.interGroupSpacing = 18
-        s.contentInsets = .init(top: 12, leading: side, bottom: 4, trailing: side)
+        s.contentInsets = .init(top: 10, leading: side, bottom: 12, trailing: side)
+        s.boundarySupplementaryItems = [head()]
         return s
+    }
+
+    private func head() -> NSCollectionLayoutBoundarySupplementaryItem {
+        .init(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(30)),
+              elementKind: UICollectionView.elementKindSectionHeader, alignment: .top)
     }
 
     // MARK: Cells
@@ -338,7 +368,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         let scene = UICollectionView.CellRegistration<SceneCell, String> { [weak self] cell, i, id in
             guard let self, let p = reading[id] else { return }
             let large = i.item == 0 && grid.bounds.width < 652
-            cell.show(p, large: large, dim: isCutOff && !onDevice.contains(p.spot.book))
+            cell.show(p, large: large, here: isCutOff ? onDevice[p.spot.book] ?? 0 : nil)
             let width = Int((large ? grid.bounds.width - 32 : 420) * max(traitCollection.displayScale, 1))
             let tone = tone
             cell.load { [scenes] in await scenes.image(p, width: width, aspect: 16 / 9, tone: tone) }
@@ -349,8 +379,9 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             guard let self, let w = works[id] else { return }
             let start = account.library.shelf.start(w)
             let shown = w.books.first { $0.path == start?.book } ?? w.books[0]
-            cell.show(w, cover: shown, account.covers,
-                      dim: isCutOff && !w.books.contains { self.onDevice.contains($0.path) })
+            let shelf = account.library.shelf
+            cell.show(w, cover: shown, account.covers, isRead: w.books.allSatisfy(shelf.isDone),
+                      dim: isCutOff && !w.books.contains { self.onDevice[$0.path] != nil })
             cell.onMore = { [weak self] in self?.showVolumes(w) }
             cell.accessibilityIdentifier = "work:\(w.title)"
         }
@@ -362,6 +393,11 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             case .more: c.dequeueConfiguredReusableCell(using: more, for: i, item: self?.reading.count ?? 0)
             }
         }
+        let head = UICollectionView.SupplementaryRegistration<HeadView>(elementKind: UICollectionView.elementKindSectionHeader) {
+            [weak self] v, _, i in
+            v.label.text = self?.source.sectionIdentifier(for: i.section) == .reading ? "続きを読む" : "すべての作品"
+        }
+        source.supplementaryViewProvider = { c, _, i in c.dequeueConfiguredReusableSupplementary(using: head, for: i) }
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held))
         hold.minimumPressDuration = 0.35
         grid.addGestureRecognizer(hold)
@@ -383,7 +419,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     /// A book that is neither here nor within reach stays closed, and the
     /// shelf says why.
     private func open(_ w: Work, _ spot: Spot) {
-        guard isCutOff, !onDevice.contains(spot.book) else { onOpen?(w, spot); return }
+        guard isCutOff, onDevice[spot.book] == nil else { onOpen?(w, spot); return }
         Task {
             await account.library.refresh()
             if !isCutOff { onOpen?(w, spot); return }
@@ -465,7 +501,8 @@ private final class SceneCell: UICollectionViewCell {
 
     @objc private func more() { onMore?() }
 
-    func show(_ p: Ongoing, large: Bool, dim: Bool) {
+    /// `here`: the pages on the device, when only those can be read.
+    func show(_ p: Ongoing, large: Bool, here: Int?) {
         let now = "\(p.work.id)\0\(p.spot.book.raw)\0\(p.spot.page)"
         if now != shown { image.layer.contents = nil }
         shown = now
@@ -474,7 +511,8 @@ private final class SceneCell: UICollectionViewCell {
         place.font = large ? .figures(.subheadline) : .figures(.footnote)
         let volume = p.work.books.count > 1 ? p.book.label + "  " : ""
         place.text = p.isFresh ? "\(volume)はじめから" : "\(volume)\(p.spot.page + 1) / \(p.book.pages)"
-        contentView.alpha = dim ? 0.4 : 1
+        if let here, here > 0, here < p.book.pages { place.text! += "  端末に\(here)ページ" }
+        contentView.alpha = here == 0 ? 0.4 : 1
         accessibilityLabel = "続きを読む、\(p.work.title)、\(volume)\(p.isFresh ? "はじめから" : "\(p.spot.page + 1)ページ")"
     }
 
@@ -516,7 +554,7 @@ private final class CoverCell: UICollectionViewCell {
     private let box = Stand()
     private var image: UIImageView { box.image }
     private let title = UILabel(.text(.footnote, .medium), lines: 2)
-    private let count = UILabel(.figures(.caption1), .quiet)
+    private let count = UILabel(.figures(.footnote), .quiet)
     private var loading: Task<Void, Never>?
     private var shown: String?
     private var shape: NSLayoutConstraint?
@@ -556,12 +594,12 @@ private final class CoverCell: UICollectionViewCell {
 
     @objc private func more() { onMore?() }
 
-    func show(_ w: Work, cover b: BookSummary, _ covers: Covers, dim: Bool) {
+    func show(_ w: Work, cover b: BookSummary, _ covers: Covers, isRead: Bool, dim: Bool) {
         title.text = w.title
-        count.text = w.books.count > 1 ? "\(w.books.count)冊" : nil
-        count.isHidden = w.books.count < 2
+        count.text = [w.books.count > 1 ? "\(w.books.count)冊" : nil, isRead ? "読了" : nil].compactMap { $0 }.joined(separator: "  ")
+        count.isHidden = count.text!.isEmpty
         contentView.alpha = dim ? 0.35 : 1
-        accessibilityLabel = "\(w.title)、\(w.books.count)冊"
+        accessibilityLabel = "\(w.title)、\(w.books.count)冊" + (isRead ? "、読了" : "")
         let key = b.cover.raw + b.v
         guard key != shown else { return }
         shown = key
@@ -573,7 +611,7 @@ private final class CoverCell: UICollectionViewCell {
         image.image = nil
         box.setNeedsLayout()
         loading = Task { [weak self] in
-            let i = await covers.image(b.cover, version: b.v)
+            let i = await covers.image(of: b)
             guard !Task.isCancelled, let self, let i else { return }
             put(i)
             image.alpha = 0
@@ -594,6 +632,25 @@ private final class CoverCell: UICollectionViewCell {
     }
 
     override var isHighlighted: Bool { didSet { alpha = isHighlighted ? 0.7 : 1 } }
+}
+
+private final class HeadView: UICollectionReusableView {
+    let label = UILabel(.text(.subheadline, .semibold), .quiet)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        label.accessibilityTraits = .header
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }
 
 private final class MoreCell: UICollectionViewCell {

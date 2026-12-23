@@ -11,7 +11,7 @@ final class ControlsView: UIView {
 
     private let session: ReadingSession
     private let account: Account
-    private let work = UILabel(.text(.footnote), .quiet)
+    private let work = UILabel(.text(.subheadline), .quiet)
     private let volume = UILabel(.text(.headline, .semibold))
     private let count = UILabel(.figures(.subheadline), .quiet)
     let scrubber = Scrubber()
@@ -20,15 +20,18 @@ final class ControlsView: UIView {
     private let bubbleText = UILabel(.figures(.footnote, .medium))
     private lazy var mark = UIButton.named("しおり", "bookmark") { [weak self] in self?.onAction?(.mark) }
     private lazy var light = UIButton.named("明るさ", "moon") { [weak self] in self?.toggle(.light) }
-    private lazy var pairs = UIButton.named("見開き", "book.pages") { [weak self] in self?.toggle(.pairs) }
+    private lazy var pairs = UIButton.named("表示", "book.pages", spoken: "見開きと余白") { [weak self] in self?.toggle(.pairs) }
     private enum Drawer { case light, pairs }
     private var drawer: Drawer?
     private let drawerHost = UIStackView()
     var isWide = false
-    /// A phone on its side: what is being changed must stay in view, so an
-    /// open drawer takes the place of the title and the line.
-    var isLow = false { didSet { if isLow != oldValue { makeRoom() } } }
+    /// A phone on its side: the page must stay in view, so everything takes
+    /// two rows, and an open drawer takes the place of the upper one.
+    var isLow = false { didSet { if isLow != oldValue { flatten(); refresh() } } }
     private let line = UIStackView()
+    private let all = UIStackView()
+    private let buttons = UIStackView()
+    private var width: NSLayoutConstraint!
 
     init(session: ReadingSession) {
         self.session = session
@@ -47,28 +50,28 @@ final class ControlsView: UIView {
         line.addArrangedSubview(count)
         line.spacing = 12
         line.alignment = .firstBaseline
-        let buttons = UIStackView(arrangedSubviews: [
+        for b in [
             .named("棚", "books.vertical") { [weak self] in self?.onAction?(.shelf) },
             .named("一覧", "square.grid.3x3", spoken: "ページ一覧") { [weak self] in self?.onAction?(.overview) },
             mark, light, pairs,
-        ])
+        ] as [UIButton] { buttons.addArrangedSubview(b) }
         buttons.distribution = .fillEqually
         drawerHost.axis = .vertical
         drawerHost.isHidden = true
-        let all = UIStackView(arrangedSubviews: [work, line, scrubber, drawerHost, buttons])
+        for v in [work, line, scrubber, drawerHost, buttons] { all.addArrangedSubview(v) }
         all.axis = .vertical
         all.spacing = 2
         all.setCustomSpacing(4, after: line)
         all.translatesAutoresizingMaskIntoConstraints = false
         addSubview(all)
-        let wide = all.widthAnchor.constraint(equalToConstant: 640)
-        wide.priority = .defaultHigh
+        width = all.widthAnchor.constraint(equalToConstant: 640)
+        width.priority = .init(990)
         NSLayoutConstraint.activate([
             all.topAnchor.constraint(equalTo: topAnchor, constant: 14),
             all.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -2),
             all.centerXAnchor.constraint(equalTo: centerXAnchor),
             all.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 20),
-            wide,
+            width,
         ])
 
         bubble.backgroundColor = .panel
@@ -96,10 +99,10 @@ final class ControlsView: UIView {
         let alone = label.isEmpty || session.work.books.count == 1
         workIsShown = !alone
         makeRoom()
-        let name = alone ? session.work.title : label
+        let name = alone ? session.work.title : isLow ? "\(session.work.title)  \(label)" : label
         volume.text = [name, session.chapter].compactMap { $0 }.joined(separator: "  ")
-        count.text = "\(face.first + 1) / \(b.count)"
-        count.accessibilityLabel = "\(b.count)ページ中\(face.first + 1)ページ"
+        count.text = face.pages.map { "\($0 + 1)" }.joined(separator: "–") + " / \(b.count)"
+        count.accessibilityLabel = "\(b.count)ページ中" + face.pages.map { "\($0 + 1)" }.joined(separator: "、") + "ページ"
         if !scrubber.isTracking {
             scrubber.count = b.count
             scrubber.chapters = b.book.chapters.map(\.page)
@@ -138,11 +141,25 @@ final class ControlsView: UIView {
 
     private var workIsShown = true
 
+    /// Title, line and count in one row; the names beside their symbols.
+    private func flatten() {
+        if isLow { line.insertArrangedSubview(scrubber, at: 1) } else { all.insertArrangedSubview(scrubber, at: 2) }
+        line.alignment = isLow ? .center : .firstBaseline
+        line.spacing = isLow ? 18 : 12
+        volume.setContentHuggingPriority(isLow ? .required : .defaultLow, for: .horizontal)
+        least.isActive = isLow
+        width.constant = isLow ? 760 : 640
+        for case let b as UIButton in buttons.arrangedSubviews {
+            b.configuration?.imagePlacement = isLow ? .leading : .top
+            b.configuration?.contentInsets = .init(top: isLow ? 4 : 8, leading: 2, bottom: isLow ? 4 : 8, trailing: 2)
+        }
+    }
+    private lazy var least = scrubber.widthAnchor.constraint(greaterThanOrEqualToConstant: 320)
+
     private func makeRoom() {
         let full = isLow && drawer != nil
         work.isHidden = !workIsShown || full || isLow
         line.isHidden = full
-        scrubber.isHidden = full
     }
 
     func closeDrawer() {
@@ -211,7 +228,7 @@ final class ControlsView: UIView {
         shade.accessibilityLabel = "さらに暗く"
         shade.addAction(UIAction { a in p.shade = Double((a.sender as! UISlider).value) }, for: .valueChanged)
         let rows = [row("紙", paper), row("暗く", shade)]
-        fill(isLow ? [beside(rows)] : rows)
+        fill(isLow ? [beside(rows, .fillEqually)] : rows)
     }
 
     private func fillPairs() {
@@ -228,7 +245,8 @@ final class ControlsView: UIView {
         trims.addAction(UIAction { a in p.trims = (a.sender as! UISwitch).isOn }, for: .valueChanged)
         let r = row("余白を詰める", trims)
         r.distribution = isLow ? .fill : .equalSpacing
-        var rows: [UIView] = [isLow ? beside([mode, r]) : mode]
+        if isLow { trims.setContentHuggingPriority(.required, for: .horizontal) }
+        var rows: [UIView] = [isLow ? beside([mode, r], .fill) : mode]
         if session.paired, !session.leaf.isEnd, !session.current.isGuess {
             rows.append(PairPicker(session, height: isLow ? 84 : 104))
             if session.hasCorrections {
@@ -242,11 +260,11 @@ final class ControlsView: UIView {
         fill(rows)
     }
 
-    private func beside(_ views: [UIView]) -> UIStackView {
+    private func beside(_ views: [UIView], _ how: UIStackView.Distribution) -> UIStackView {
         let s = UIStackView(arrangedSubviews: views)
         s.spacing = 24
         s.alignment = .center
-        s.distribution = .fillProportionally
+        s.distribution = how
         return s
     }
 }

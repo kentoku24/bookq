@@ -101,6 +101,7 @@ final class ReadingSession {
         if let kept = account.store.book(path) {
             install(LoadedBook(kept.book, trims: trims), at: path)
             tag = kept.book.complete ? kept.etag : nil
+            if !kept.book.complete { measure(path) }
         } else if let s = work.books.first(where: { $0.path == path }) {
             install(LoadedBook(guessing: s, work: work.title), at: path)
         } else {
@@ -109,6 +110,25 @@ final class ReadingSession {
         }
         account.previews.load(books[path]!, soon: now)
         load(path, etag: tag)
+    }
+
+    /// The volume was put on the device before the server had looked at all of
+    /// its pages. The files here say how large they are.
+    private func measure(_ path: LibraryPath) {
+        let b = books[path]!, o = account.originals
+        let files = b.refs.enumerated().compactMap { i, r in
+            r.flatMap { b.book.pages[i].width == 0 && o.has($0) ? (i, o.url($0)) : nil }
+        }
+        guard !files.isEmpty else { return }
+        Task {
+            let sizes = await Task.detached { files.compactMap { i, u in Renderer.size(of: u).map { (i, $0) } } }.value
+            guard !closed, var book = books[path]?.book, !book.complete, books[path]!.stamp == b.stamp else { return }
+            for (i, s) in sizes where book.pages[i].width == 0 {
+                book.pages[i].width = Int(s.width)
+                book.pages[i].height = Int(s.height)
+            }
+            arrived(book)
+        }
     }
 
     /// Another volume is about to be looked at.
@@ -445,8 +465,9 @@ final class ReadingSession {
 
     // MARK: Words
 
+    /// Which volume that is; empty when the work is a single one.
     func label(_ book: LibraryPath) -> String {
-        work.books.first { $0.path == book }?.label ?? books[book]?.book.label ?? ""
+        work.books.count < 2 ? "" : work.books.first { $0.path == book }?.label ?? books[book]?.book.label ?? ""
     }
 
     /// "48ページ", with the volume when it is not the one on screen.

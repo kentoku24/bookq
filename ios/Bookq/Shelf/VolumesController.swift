@@ -13,6 +13,10 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     private var kept: Set<LibraryPath> = []
     private var shelf: Shelf
     private let more = UIButton()
+    private lazy var read = UIButton(primaryAction: UIAction { [weak self] _ in
+        guard let self, let s = shelf.start(work) else { return }
+        onOpen?(s)
+    })
 
     /// Only looking for a page: the volume in view now.
     private let showing: LibraryPath?
@@ -24,6 +28,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         shelf = account.library.shelf
         super.init(nibName: nil, bundle: nil)
         account.originals.progress.listen(self) { [weak self] in self?.count() }
+        account.library.changed.listen(self) { [weak self] in self?.count() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -69,20 +74,42 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         table.rowHeight = UITableView.automaticDimension
         table.estimatedRowHeight = 72
         table.register(VolumeCell.self, forCellReuseIdentifier: "volume")
-        for v in [head, table] {
+        nameRead()
+        let top = UIStackView(arrangedSubviews: [head, read])
+        top.axis = .vertical
+        top.spacing = 14
+        for v in [top, table] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
         NSLayoutConstraint.activate([
-            head.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 26),
-            head.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
-            head.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
-            table.topAnchor.constraint(equalTo: head.bottomAnchor, constant: 12),
+            top.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 26),
+            top.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            top.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            table.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 12),
             table.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             table.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             table.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         count()
+    }
+
+    /// The one thing most people come here for, and where it leads.
+    private func nameRead() {
+        read.isHidden = showing != nil
+        guard let s = shelf.start(work), let b = work.books.first(where: { $0.path == s.book }) else { return }
+        let begun = shelf.page(in: b) != nil && !shelf.isDone(b)
+        let words = begun ? "続きを読む" : shelf.isDone(b) ? "もう一度読む" : "読みはじめる"
+        let place = [work.books.count > 1 ? b.label : nil, begun ? "\(s.page + 1)ページ" : nil].compactMap { $0 }.joined(separator: " ")
+        var c = UIButton.Configuration.filled()
+        c.attributedTitle = AttributedString([words, place].filter { !$0.isEmpty }.joined(separator: "  "),
+                                             attributes: AttributeContainer([.font: UIFont.text(.body, .semibold)]))
+        c.titleLineBreakMode = .byTruncatingMiddle
+        c.baseBackgroundColor = .words
+        c.baseForegroundColor = .ink
+        c.contentInsets = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
+        read.configuration = c
+        read.accessibilityIdentifier = "readOn"
     }
 
     private var scrolled = false
@@ -102,14 +129,14 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         let from = shelf.start(work).flatMap { work.index(of: $0.book) } ?? 0
         let ahead = work.books[from...].filter { !kept.contains($0.path) }.map(\.path)
         if work.books.count > 1, !ahead.isEmpty {
-            let title = from == 0 ? "すべて端末に置く" : "\(work.books[from].label) から先を端末に置く"
+            let title = from == 0 ? "すべてダウンロード" : "\(work.books[from].label)から先をダウンロード"
             actions.append(UIAction(title: title, image: UIImage(systemName: "arrow.down.to.line")) { [weak self] _ in
                 self?.keep(ahead, true)
             })
         }
         let mine = work.books.map(\.path).filter(kept.contains)
         if mine.count > 1 {
-            actions.append(UIAction(title: "すべて端末から外す", image: UIImage(systemName: "xmark")) { [weak self] _ in
+            actions.append(UIAction(title: "ダウンロードをすべて削除", image: UIImage(systemName: "trash")) { [weak self] _ in
                 self?.keep(mine, false)
             })
         }
@@ -165,14 +192,15 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         let cell = t.dequeueReusableCell(withIdentifier: "volume", for: i) as! VolumeCell
         let b = work.books[i.row]
         let o = account.originals
-        let waiting = !o.isOnline ? "つながると端末に入ります" : o.isWaitingForWiFi ? "Wi-Fi につながると端末に入ります"
-            : o.isCramped ? "空き容量が足りません" : "端末に入れています"
+        let waiting = !o.isOnline || account.library.isStale ? "つながるとダウンロードします" : o.isWaitingForWiFi ? "Wi-Fi につながるとダウンロードします"
+            : o.isCramped ? "空き容量が足りません" : "ダウンロード中"
         let files = min(usage[b.path]?.files ?? 0, b.pages), whole = files >= b.pages
         let read = shelf.isDone(b) ? "読了" : shelf.page(in: b).map { "\($0 + 1) / \(b.pages)" }
-        let state = whole ? "\(read ?? "\(b.pages)ページ")   端末にあります"
+        let state = whole ? "\(read ?? "\(b.pages)ページ")   \(kept.contains(b.path) ? "ダウンロード済み" : "圏外でも読めます")"
             : kept.contains(b.path) ? [read, "\(waiting) \(files) / \(b.pages)"].compactMap { $0 }.joined(separator: "\n")
             : read ?? "\(b.pages)ページ"
-        cell.show(b, state: state, isKept: kept.contains(b.path), current: current == b.path, account.covers)
+        cell.show(b, state: state, action: !kept.contains(b.path) ? "ダウンロード" : whole ? "削除" : "やめる",
+                  current: current == b.path, account.covers)
         cell.onKeep = { [weak self] in self.map { $0.keep([b.path], !$0.kept.contains(b.path)) } }
         cell.accessibilityIdentifier = "volume:\(b.label)"
         return cell
@@ -186,11 +214,8 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     }
 
     private func keep(_ books: [LibraryPath], _ on: Bool) {
-        let store = account.store, automatic = Set(account.automatic)
         Task {
-            await Task.detached { for b in books { store.setKept(b, on) } }.value
-            if !on { for b in books where !automatic.contains(b) { await account.originals.remove(b) } }
-            account.keepOnDevice()
+            await account.keep(books, on)
             count()
         }
     }
@@ -199,7 +224,7 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
 private final class VolumeCell: UITableViewCell {
     private let cover = UIImageView()
     private let title = UILabel(.text(.body, .medium), lines: 0)
-    private let state = UILabel(.figures(.footnote), .quiet, lines: 0)
+    private let state = UILabel(.figures(.subheadline), .quiet, lines: 0)
     private let keep = UIButton(configuration: .plain())
     private var loading: Task<Void, Never>?
     var onKeep: (() -> Void)?
@@ -234,19 +259,20 @@ private final class VolumeCell: UITableViewCell {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ b: BookSummary, state text: String, isKept: Bool, current: Bool, _ covers: Covers) {
+    func show(_ b: BookSummary, state text: String, action: String, current: Bool, _ covers: Covers) {
         title.text = b.label
         title.font = .text(.body, current ? .bold : .medium)
         state.text = text
         var c = UIButton.Configuration.plain()
-        c.attributedTitle = AttributedString(isKept ? "端末から外す" : "端末に置く", attributes: AttributeContainer([.font: UIFont.text(.footnote, upTo: .accessibilityMedium)]))
-        c.baseForegroundColor = isKept ? .quiet : .words
+        c.attributedTitle = AttributedString(action, attributes: AttributeContainer([.font: UIFont.text(.subheadline, upTo: .accessibilityMedium)]))
+        c.baseForegroundColor = action == "ダウンロード" ? .words : .quiet
         keep.configuration = c
+        keep.accessibilityLabel = "\(b.label)を\(action)"
         loading?.cancel()
         cover.image = covers.ready(b.cover, version: b.v, width: 200)
         if cover.image == nil {
             loading = Task { [weak self] in
-                let i = await covers.image(b.cover, version: b.v, width: 200)
+                let i = await covers.image(of: b, width: 200)
                 if !Task.isCancelled { self?.cover.image = i }
             }
         }

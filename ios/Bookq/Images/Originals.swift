@@ -103,6 +103,8 @@ final class Originals {
         named = Set(store.keptBooks())
         loose = Self.loose(store, named)
         Preferences.shared.changed.listen(self) { [weak self] in self?.makeRoom() }
+        let home = directory.deletingLastPathComponent().lastPathComponent
+        Courier.landed.listen(self) { [weak self] in if $0.home == home { self?.landed($0.name) } }
     }
 
     private nonisolated static func loose(_ store: Store, _ named: Set<LibraryPath>) -> Int {
@@ -203,7 +205,7 @@ final class Originals {
     }
 
     private func pump() {
-        guard !closed else { return }
+        guard !closed, !away else { return }
         let now = Date()
         var wanted: [String: Urgency] = [:]
         var queue: [Want] = []
@@ -355,19 +357,34 @@ final class Originals {
         announce = Task {
             try? await Task.sleep(for: .milliseconds(300))
             announce = nil
+            if isMiscounted { isMiscounted = false; recount() }
             progress.send()
         }
     }
 
     // MARK: Away from the screen
 
+    /// The system fetches in place of the app.
+    private var away = false
+
+    /// Something is on its way.
+    var isFetching: Bool { !running.isEmpty }
+
     /// The app is about to be suspended: let the system fetch what is missing.
     func handOver() async {
         guard !closed else { return }
-        var seen = Set(running.keys)
+        away = true
+        for r in running.values { r.task?.cancel() }
+        running = [:]
+        let turn = Courier.shared.now, free = await Self.free(directory)
+        guard away, !closed else { return }
+        // Some 300 kB each; leave a gigabyte alone.
+        let most = free > 0 ? min(3000, max(0, (free - 1_000_000_000) / 400_000)) : 3000
+        var seen: Set<String> = []
         var parcels: [Courier.Parcel] = []
-        for w in reading + keeping where parcels.count < 3000 && allows(w.urgency) && !has(w.ref) {
-            guard trouble[w.ref.name] == nil, seen.insert(w.ref.name).inserted else { continue }
+        for w in reading + keeping where parcels.count < most && allows(w.urgency) && !has(w.ref) {
+            let t = trouble[w.ref.name]
+            guard t?.isGone != true, t?.isBroken != true, seen.insert(w.ref.name).inserted else { continue }
             var r = client.signed(client.original(w.ref.file, version: w.ref.version))
             r.allowsConstrainedNetworkAccess = false
             r.allowsExpensiveNetworkAccess = w.urgency < .next
@@ -375,21 +392,38 @@ final class Originals {
         }
         guard !parcels.isEmpty else { return }
         let home = directory.deletingLastPathComponent()
-        await Task.detached { [parcels] in Courier.shared.send(parcels, home: home) }.value
+        await Task.detached { [parcels] in Courier.shared.send(parcels, home: home, turn: turn) }.value
     }
 
-    /// The app is back. What arrived in the meantime is here now.
-    func takeBack() async {
-        await Courier.shared.recall()
+    /// See what the system has brought.
+    func look() async {
         let store = store
         let names = await Task.detached { Set(store.fileNames()) }.value
         guard !closed, !names.isSubset(of: onDisk) else { return }
+        let new = names.subtracting(onDisk)
         onDisk.formUnion(names)
-        for w in reading where names.contains(w.ref.name) { arrived.send(w.ref) }
+        for w in reading where new.contains(w.ref.name) { arrived.send(w.ref) }
         recount()
         progress.send()
+    }
+
+    /// The app is back.
+    func takeBack() async {
+        away = false
+        pump()
+        await Courier.shared.recall()
+        await look()
         pump()
     }
+
+    /// One more from the system, perhaps after the app has come back.
+    private func landed(_ name: String) {
+        guard !closed, onDisk.insert(name).inserted else { return }
+        if let w = reading.first(where: { $0.ref.name == name }) { arrived.send(w.ref) }
+        isMiscounted = true
+        announceSoon()
+    }
+    private var isMiscounted = false
 
     // MARK: Room
 
@@ -400,7 +434,7 @@ final class Originals {
     /// after them, stay; when they alone take all the room, no more is
     /// fetched in advance.
     private func makeRoom() {
-        look()
+        checkSpace()
         let limit = Preferences.shared.roomGB * 1_000_000_000
         let was = isFull
         isFull = loose >= limit
@@ -437,15 +471,12 @@ final class Originals {
     private var settled = -1
 
     /// How much space the device has, every now and then.
-    private func look() {
+    private func checkSpace() {
         guard measured.timeIntervalSinceNow < -10 else { return }
         measured = .now
         let directory = directory
         Task {
-            let free = await Task.detached {
-                (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                    .volumeAvailableCapacityForImportantUsage ?? 0
-            }.value
+            let free = await Self.free(directory)
             // Positions and bookmarks need a little, always.
             let short = free < (isCramped ? 1_500_000_000 : 500_000_000)
             guard free > 0, short != isCramped else { return }
@@ -456,6 +487,13 @@ final class Originals {
         }
     }
 
+    private nonisolated static func free(_ directory: URL) async -> Int {
+        await Task.detached {
+            (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage.map(Int.init) ?? 0
+        }.value
+    }
+
     private func recount() {
         let store = store, named = named
         Task {
@@ -464,7 +502,20 @@ final class Originals {
         }
     }
 
-    func remove(_ book: LibraryPath) async {
+    /// The reader does not want this volume here any longer.
+    func drop(_ book: LibraryPath) async {
+        keeping.removeAll { $0.ref.book == book }
+        named.remove(book)
+        for (name, r) in running where r.ref.book == book {
+            r.task?.cancel()
+            running[name] = nil
+            await r.task?.value
+        }
+        await remove(book)
+        pump()
+    }
+
+    private func remove(_ book: LibraryPath) async {
         let store = store, directory = directory
         let names = await Task.detached { () -> [String] in
             let names = store.fileNames(of: book)

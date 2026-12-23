@@ -49,6 +49,7 @@ final class Account {
         library.onReturn = { [weak self] in
             self?.sync.comeForward()
             self?.originals.tryAgain()
+            self?.keepOnDevice(after: 1)
         }
         library.changed.listen(self) { [weak self] in self?.keepOnDevice(after: 3) }
         keepOnDevice()
@@ -59,11 +60,14 @@ final class Account {
         if online, !wasOnline {
             sync.comeForward()
             Task { await library.refresh() }
+            keepOnDevice(after: 1)
         }
         wasOnline = online
     }
 
     private var keeping: Task<Void, Never>?
+    /// The list of what should be on the device is being put together.
+    private var isListing = false
 
     /// Volumes that are on the device without being asked for.
     var automatic: [LibraryPath] {
@@ -71,58 +75,145 @@ final class Account {
         return reading.map(\.spot.book) + reading.compactMap { $0.work.book(after: $0.spot.book)?.path }
     }
 
+    /// The reader wants these volumes on the device, or no longer.
+    func keep(_ books: [LibraryPath], _ on: Bool) async {
+        let store = store, stay = Set(automatic)
+        await Task.detached { for b in books { store.setKept(b, on) } }.value
+        if !on { for b in books where !stay.contains(b) { await originals.drop(b) } }
+        keepOnDevice()
+    }
+
     /// Fetch what is missing on the device: of the volumes being read, here or
     /// elsewhere, with the ones after them, and of those the reader asked for.
     func keepOnDevice(after seconds: Double = 0) {
         keeping?.cancel()
+        isListing = true
         keeping = Task {
             if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
-            var wants: [Originals.Want] = []
-            var seen: Set<LibraryPath> = []
-            let store = store, named = await Task.detached { store.keptBooks() }.value
-            for (path, urgency) in automatic.map({ ($0, Originals.Urgency.next) }) + named.map({ ($0, .kept) }) {
-                guard !Task.isCancelled else { return }
-                guard seen.insert(path).inserted else { continue }
-                var book = await Task.detached { store.book(path).map { LoadedBook($0.book, trims: false) } }.value
-                if book == nil, case .new(let b, let tag) = try? await client.book(path, etag: nil, wait: 0) {
-                    book = await Task.detached {
-                        store.keep(b, etag: b.complete ? tag : nil)
-                        return LoadedBook(b, trims: false)
-                    }.value
-                }
-                guard let book else { continue }
-                previews.fetch(book)
-                wants += book.refs.compactMap { $0 }.map { Originals.Want(ref: $0, urgency: urgency) }
-            }
-            if !Task.isCancelled { originals.keep(wants, named: Set(named)) }
+            guard !Task.isCancelled else { return }
+            let failed = await list()
+            guard !Task.isCancelled else { return }
+            isListing = false
+            await measure()
+            if failed, !Task.isCancelled { keepOnDevice(after: 60) }
         }
     }
 
-    /// The app leaves the screen.
+    /// Volumes on the device that the server had not looked at in full.
+    private var unmeasured: [LibraryPath] = []
+
+    /// True when something could not be found out and is worth another try.
+    private func list() async -> Bool {
+        let store = store, named = await Task.detached { store.keptBooks() }.value
+        var seen: Set<LibraryPath> = []
+        let all = (automatic.map { ($0, Originals.Urgency.next) } + named.map { ($0, .kept) })
+            .filter { seen.insert($0.0).inserted }
+        var books: [LibraryPath: LoadedBook] = [:]
+        func tell() {
+            guard !Task.isCancelled else { return }
+            originals.keep(all.flatMap { path, urgency in
+                (books[path]?.refs ?? []).compactMap { $0 }.map { Originals.Want(ref: $0, urgency: urgency) }
+            }, named: Set(named))
+        }
+        for (path, _) in all {
+            books[path] = await Task.detached { store.book(path).map { LoadedBook($0.book, trims: false) } }.value
+        }
+        tell()
+        var failed = false
+        unmeasured = []
+        for (path, _) in all {
+            guard !Task.isCancelled else { return true }
+            let pages = library.work(with: path)?.books.first { $0.path == path }?.pages
+            if let b = books[path], b.book.complete, pages == nil || pages == b.count {
+                previews.fetch(b)
+                continue
+            }
+            do {
+                if case .new(let b, let tag) = try await client.book(path, etag: nil, wait: 0) {
+                    let fresh = await Task.detached {
+                        store.keep(b, etag: b.complete ? tag : nil)
+                        return LoadedBook(b, trims: false)
+                    }.value
+                    let had = books.updateValue(fresh, forKey: path)
+                    if had?.stamp != fresh.stamp { tell() }
+                    if !b.complete { unmeasured.append(path) }
+                }
+            } catch Client.Failure.status(404) {
+                // It is not in the library any more; what is here stays.
+            } catch {
+                failed = true
+            }
+            if let b = books[path] { previews.fetch(b) }
+        }
+        return failed
+    }
+
+    /// Sizes and hints of all pages have to be here before the volume is
+    /// opened out of reach of the server.
+    private func measure() async {
+        let store = store
+        for path in unmeasured {
+            for _ in 0..<10 where !Task.isCancelled {
+                guard case .new(let b, let tag) = try? await client.book(path, etag: nil, wait: 25000) else { break }
+                await Task.detached { store.keep(b, etag: b.complete ? tag : nil) }.value
+                if b.complete { break }
+            }
+        }
+    }
+
+    // MARK: Away from the screen
+
+    private var isAway = false
+    /// Counts comings and goings.
+    private var trip = 0
+    private var rounds = 0
+
+    /// The app leaves the screen. It may go on for about half a minute, and
+    /// what it fetches in that time comes sooner than what the system fetches
+    /// for it. The system gets the rest.
     func leave() {
         sync.leave()
-        let app = UIApplication.shared
+        isAway = true
+        trip += 1
+        rounds = 0
+        let app = UIApplication.shared, mine = trip
         var stay = UIBackgroundTaskIdentifier.invalid
         func go() {
             app.endBackgroundTask(stay)
             stay = .invalid
         }
         stay = app.beginBackgroundTask { go() }
+        Courier.shared.whenDone = { [weak self] in await self?.goOn() }
         Task {
-            await credentials.prolong()
-            // Back already?
-            if app.applicationState == .background { await originals.handOver() }
+            let isWelcome = await credentials.prolong()
+            while trip == mine, isListing || originals.isFetching, app.backgroundTimeRemaining > 10 {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            if trip == mine, isWelcome { await originals.handOver() }
             go()
         }
     }
 
+    /// Everything that was handed over has come, or was refused because the
+    /// sign-in ran out on the way.
+    private func goOn() async {
+        guard isAway, rounds < 6 else { return }
+        rounds += 1
+        let mine = trip
+        await originals.look()
+        if await credentials.prolong(), trip == mine { await originals.handOver() }
+    }
+
     func comeForward() {
+        isAway = false
+        trip += 1
         sync.comeForward()
         Task { await originals.takeBack() }
         Task { await library.refresh() }
     }
 
     func close() {
+        trip += 1
         Task { await Courier.shared.recall() }
         keeping?.cancel()
         monitor.cancel()

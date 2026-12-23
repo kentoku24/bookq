@@ -41,6 +41,7 @@ final class Previews {
     private var packs: [String: Pack] = [:]
     private var recent: [String] = []
     private var loading: Set<String> = []
+    private var fetching: Set<LibraryPath> = []
 
     init(directory: URL, client: Client, originals: Originals, covers: Covers) {
         self.directory = directory
@@ -84,8 +85,10 @@ final class Previews {
     /// Only have them on disk, for a volume that is kept for later.
     func fetch(_ book: LoadedBook) {
         let file = directory.appending(path: name(book)), client = client, path = book.book.path
-        guard !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) else { return }
+        guard !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)),
+              fetching.insert(path).inserted else { return }
         Task(priority: .utility) {
+            defer { fetching.remove(path) }
             await originals.quiet(.kept)
             guard let data = try? await client.previews(path) else { return }
             await Task.detached { try? data.write(to: file, options: .atomic) }.value
