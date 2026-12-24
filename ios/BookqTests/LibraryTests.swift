@@ -5,8 +5,8 @@ import Testing
 
 private let messy = ProcessInfo.processInfo.environment["BOOKQ_MESSY_SERVER_URL"].flatMap(URL.init(string:))
 
-/// Long enough for a busy machine: the server alone may take 25 seconds to
-/// answer, and the one the tests talk to is not built for speed.
+/// Gives up only on what will never happen: the server alone may take 25
+/// seconds to answer, and the machine may be busy.
 @MainActor
 func until(within seconds: Double = 90, _ isSo: () -> Bool) async -> Bool {
     let end = Date(timeIntervalSinceNow: seconds)
