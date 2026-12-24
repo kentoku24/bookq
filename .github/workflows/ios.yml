@@ -66,6 +66,12 @@ jobs:
       # Workspace-local DerivedData so actions/cache can persist it —
       # the default ~/Library path is outside the checkout.
       DERIVED_DATA_PATH: ${{ github.workspace }}/.dd/ios
+      # The server measures every page of a book when it is first opened.
+      # Unoptimised that is 19 times the work (18 s of CPU for the strips of
+      # tests/fixtures/messy_library.py), and with the simulator on the same
+      # three cores it took minutes. For the whole job, so that rust-cache
+      # keeps these builds apart from others.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v7
         with:
