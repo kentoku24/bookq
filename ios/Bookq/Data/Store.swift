@@ -3,7 +3,7 @@ import Foundation
 import SQLite3
 
 /// What one account keeps on this device: positions, bookmarks, the library
-/// as last seen, and which originals are on disk.
+/// as last seen, and which pictures are on disk.
 ///
 /// One lock, one connection. Every write is on disk (or in the kernel's
 /// hands) when the call returns, so the app can be killed right after.
@@ -11,11 +11,15 @@ final class Store: @unchecked Sendable {
     private let lock = NSLock()
     private var db: OpaquePointer?
     private var prepared: [String: OpaquePointer] = [:]
+    /// False when the file could not be opened: what is written is then gone
+    /// with the app.
+    let isOnDisk: Bool
 
     init(directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let path = directory.appending(path: "reader.sqlite3").path(percentEncoded: false)
-        if sqlite3_open(path, &db) != SQLITE_OK {
+        isOnDisk = sqlite3_open(path, &db) == SQLITE_OK
+        if !isOnDisk {
             // Nothing here is worth refusing to open a book for.
             sqlite3_close(db)
             db = nil
@@ -44,6 +48,7 @@ final class Store: @unchecked Sendable {
               WITHOUT ROWID
             """,
             "CREATE INDEX IF NOT EXISTS files_book ON files(book)",
+            "CREATE TABLE IF NOT EXISTS previews(book TEXT PRIMARY KEY, name TEXT, bytes INTEGER) WITHOUT ROWID",
         ] { sqlite3_exec(db, sql, nil, nil, nil) }
     }
 
@@ -79,20 +84,30 @@ final class Store: @unchecked Sendable {
         lock.withLock { step(sql, args, row) }
     }
 
-    private func run(_ sql: String, _ args: [Value] = []) {
-        _ = lock.withLock { step(sql, args) { _ in Never?.none } }
+    /// False when it was not written: the disk may be full.
+    @discardableResult
+    private func run(_ sql: String, _ args: [Value] = []) -> Bool {
+        lock.withLock { execute(sql, args) }
+    }
+
+    private func execute(_ sql: String, _ args: [Value]) -> Bool {
+        attempt(sql, args) { _ in Never?.none }.done
     }
 
     private func step<T>(_ sql: String, _ args: [Value], _ row: (Row) -> T?) -> [T] {
+        attempt(sql, args, row).rows
+    }
+
+    private func attempt<T>(_ sql: String, _ args: [Value], _ row: (Row) -> T?) -> (rows: [T], done: Bool) {
         var s = prepared[sql]
         if s == nil {
             guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK else {
                 assertionFailure(String(cString: sqlite3_errmsg(db)))
-                return []
+                return ([], false)
             }
             prepared[sql] = s
         }
-        guard let s else { return [] }
+        guard let s else { return ([], false) }
         defer { sqlite3_reset(s); sqlite3_clear_bindings(s) }
         for (i, a) in args.enumerated() {
             let n = Int32(i + 1)
@@ -103,16 +118,22 @@ final class Store: @unchecked Sendable {
             case .null: sqlite3_bind_null(s, n)
             }
         }
-        var out: [T] = []
-        while sqlite3_step(s) == SQLITE_ROW { if let v = row(Row(s: s)) { out.append(v) } }
-        return out
+        var out: [T] = [], result = sqlite3_step(s)
+        while result == SQLITE_ROW {
+            if let v = row(Row(s: s)) { out.append(v) }
+            result = sqlite3_step(s)
+        }
+        return (out, result == SQLITE_DONE)
     }
 
-    private func transaction(_ body: () -> Void) {
+    /// Writes all of it, or nothing and returns false.
+    @discardableResult
+    private func transaction(_ body: () -> Bool) -> Bool {
         lock.withLock {
-            sqlite3_exec(db, "BEGIN", nil, nil, nil)
-            body()
-            sqlite3_exec(db, "COMMIT", nil, nil, nil)
+            guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { return false }
+            if body(), sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK { return true }
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            return false
         }
     }
 
@@ -129,6 +150,17 @@ final class Store: @unchecked Sendable {
             return
         }
         run("INSERT OR REPLACE INTO kv VALUES(?,?)", [.text(key), .blob(data)])
+    }
+
+    /// The works and the tag the server gave them. With the tag of another
+    /// list, the server would say for ever that nothing has changed.
+    func keepWorks(_ works: [Work], tag: String?) {
+        guard let list = try? JSONEncoder().encode(works) else { return }
+        let tag = tag.flatMap { try? JSONEncoder().encode($0) }
+        transaction {
+            execute("INSERT OR REPLACE INTO kv VALUES('works',?)", [.blob(list)])
+                && execute("INSERT OR REPLACE INTO kv VALUES('worksTag',?)", [tag.map(Value.blob) ?? .null])
+        }
     }
 
     // MARK: Where the reader is
@@ -149,26 +181,33 @@ final class Store: @unchecked Sendable {
             [.text(r.part.raw), .int(r.page), .int(r.total), .int(r.ts)])
     }
 
-    /// Records from the server. They replace older ones.
-    func adopt(_ all: [Reading]) {
+    /// Records written elsewhere, by default at the server. They replace older
+    /// ones.
+    @discardableResult
+    func adopt(_ all: [Reading], sent: Bool = true) -> Bool {
         transaction {
-            for r in all {
-                _ = step("""
-                    INSERT INTO readings VALUES(?1,?2,?3,?4,1) ON CONFLICT(part) DO UPDATE
-                      SET page=?2,total=?3,ts=?4,sent=1 WHERE excluded.ts > ts
+            all.allSatisfy { r in
+                execute("""
+                    INSERT INTO readings VALUES(?1,?2,?3,?4,?5) ON CONFLICT(part) DO UPDATE
+                      SET page=?2,total=?3,ts=?4,sent=?5 WHERE excluded.ts > ts
                     """,
-                    [.text(r.part.raw), .int(r.page), .int(r.total), .int(r.ts)]) { _ in Never?.none }
-                see(r)
+                    [.text(r.part.raw), .int(r.page), .int(r.total), .int(r.ts), .int(sent ? 1 : 0)])
+                    && (!sent || see(r))
             }
         }
     }
 
-    private func see(_ r: Reading) {
-        _ = step("INSERT INTO seen VALUES(?1,?2) ON CONFLICT(part) DO UPDATE SET ts=MAX(ts,?2)",
-                 [.text(r.part.raw), .int(r.ts)]) { _ in Never?.none }
+    private func see(_ r: Reading) -> Bool {
+        execute("INSERT INTO seen VALUES(?1,?2) ON CONFLICT(part) DO UPDATE SET ts=MAX(ts,?2)",
+                [.text(r.part.raw), .int(r.ts)])
     }
 
-    func markSeen(_ r: Reading) { lock.withLock { see(r) } }
+    func markSeen(_ r: Reading) { _ = lock.withLock { see(r) } }
+
+    /// Take back what `markSeen` said.
+    func setSeen(_ part: LibraryPath, _ ts: Int) {
+        run("UPDATE seen SET ts=? WHERE part=?", [.int(ts), .text(part.raw)])
+    }
 
     func seen() -> [LibraryPath: Int] {
         var out: [LibraryPath: Int] = [:]
@@ -184,7 +223,9 @@ final class Store: @unchecked Sendable {
         run("SELECT part,page,total,ts FROM readings WHERE sent=0 ORDER BY ts", [], Self.reading)
     }
 
-    func markSent(_ r: Reading) {
+    /// False when that could not be written, and `r` still waits.
+    @discardableResult
+    func markSent(_ r: Reading) -> Bool {
         run("UPDATE readings SET sent=1 WHERE part=? AND ts=?", [.text(r.part.raw), .int(r.ts)])
     }
 
@@ -225,15 +266,15 @@ final class Store: @unchecked Sendable {
             [.text(key), value.map(Value.text) ?? .null, .int(Clock.stamp()), .int(Clock.future)])
     }
 
-    func unsentNotes(limit: Int) -> [Note] {
-        run("SELECT key,value,ts FROM notes WHERE sent=0 ORDER BY ts LIMIT ?", [.int(limit)], Self.note)
+    func unsentNotes() -> [Note] {
+        run("SELECT key,value,ts FROM notes WHERE sent=0 ORDER BY ts", [], Self.note)
     }
 
-    func markSent(_ notes: [Note]) {
+    /// False when that could not be written, and all of them still wait.
+    @discardableResult
+    func markSent(_ notes: [Note]) -> Bool {
         transaction {
-            for n in notes {
-                _ = step("UPDATE notes SET sent=1 WHERE key=? AND ts=?", [.text(n.key), .int(n.ts)]) { _ in Never?.none }
-            }
+            notes.allSatisfy { execute("UPDATE notes SET sent=1 WHERE key=? AND ts=?", [.text($0.key), .int($0.ts)]) }
         }
     }
 
@@ -259,6 +300,11 @@ final class Store: @unchecked Sendable {
             [.text(book.raw), .int(Clock.seconds)])
     }
 
+    /// Every volume whose pages are known.
+    func knownBooks() -> [LibraryPath] {
+        run("SELECT path FROM books WHERE json IS NOT NULL") { $0.text(0).map(LibraryPath.init) }
+    }
+
     func setKept(_ book: LibraryPath, _ on: Bool) {
         run("INSERT INTO books(path,used,kept) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET kept=?3",
             [.text(book.raw), .int(Clock.seconds), .int(on ? 1 : 0)])
@@ -268,7 +314,7 @@ final class Store: @unchecked Sendable {
         run("SELECT path FROM books WHERE kept=1 ORDER BY used, rowid") { $0.text(0).map(LibraryPath.init) }
     }
 
-    // MARK: Originals on disk
+    // MARK: Pictures on disk
 
     func addFile(_ name: String, book: LibraryPath, bytes: Int) {
         run("INSERT OR REPLACE INTO files VALUES(?,?,?)", [.text(name), .text(book.raw), .int(bytes)])
@@ -283,7 +329,8 @@ final class Store: @unchecked Sendable {
         return run("SELECT name FROM files") { $0.text(0) }
     }
 
-    /// Bytes and files per volume.
+    /// Files and bytes per volume, without its small pictures: every file is
+    /// a page that is here.
     func usage() -> [LibraryPath: (files: Int, bytes: Int)] {
         var out: [LibraryPath: (Int, Int)] = [:]
         for (b, n, z) in run("SELECT book,COUNT(*),SUM(bytes) FROM files GROUP BY book", [], { r in
@@ -292,10 +339,21 @@ final class Store: @unchecked Sendable {
         return out
     }
 
+    private static let all = "(SELECT book,bytes FROM files UNION ALL SELECT book,bytes FROM previews)"
+
+    /// Bytes per volume, with its small pictures.
+    func sizes() -> [LibraryPath: Int] {
+        var out: [LibraryPath: Int] = [:]
+        for (b, z) in run("SELECT book,SUM(bytes) FROM \(Self.all) GROUP BY book", [], { r in
+            r.text(0).map { (LibraryPath($0), r.int(1)) }
+        }) { out[b] = z }
+        return out
+    }
+
     /// Volumes that may be evicted, the longest unread first.
     func evictable() -> [(book: LibraryPath, bytes: Int)] {
         run("""
-            SELECT f.book, SUM(f.bytes) FROM files f LEFT JOIN books b ON b.path=f.book
+            SELECT f.book, SUM(f.bytes) FROM \(Self.all) f LEFT JOIN books b ON b.path=f.book
               WHERE COALESCE(b.kept,0)=0 GROUP BY f.book ORDER BY COALESCE(b.used,0)
             """) { r in r.text(0).map { (LibraryPath($0), r.int(1)) } }
     }
@@ -304,8 +362,34 @@ final class Store: @unchecked Sendable {
         run("DELETE FROM files WHERE book=?", [.text(book.raw)])
     }
 
+    /// The small pictures of a volume lie in one file, named after the state
+    /// the volume was in. Returns the file that this one replaces.
+    func addPreview(_ name: String, book: LibraryPath, bytes: Int) -> String? {
+        lock.withLock {
+            let old = step("SELECT name FROM previews WHERE book=?", [.text(book.raw)]) { $0.text(0) }.first
+            _ = step("INSERT OR REPLACE INTO previews VALUES(?,?,?)",
+                     [.text(book.raw), .text(name), .int(bytes)]) { _ in Never?.none }
+            return old == name ? nil : old
+        }
+    }
+
+    func previewNames() -> [String] { run("SELECT name FROM previews") { $0.text(0) } }
+
+    /// Volumes nobody asked for of which only the small pictures are here.
+    func previewsAlone() -> [LibraryPath] {
+        run("""
+            SELECT book FROM previews p WHERE NOT EXISTS(SELECT 1 FROM files WHERE book=p.book)
+              AND NOT EXISTS(SELECT 1 FROM books WHERE path=p.book AND kept=1)
+            """) { $0.text(0).map(LibraryPath.init) }
+    }
+
+    /// Returns the file to remove.
+    func dropPreview(of book: LibraryPath) -> String? {
+        run("DELETE FROM previews WHERE book=? RETURNING name", [.text(book.raw)]) { $0.text(0) }.first
+    }
+
     /// Forget everything this account read or marked on this device.
     func wipe() {
-        for t in ["kv", "readings", "seen", "notes", "books", "files"] { run("DELETE FROM \(t)") }
+        for t in ["kv", "readings", "seen", "notes", "books", "files", "previews"] { run("DELETE FROM \(t)") }
     }
 }

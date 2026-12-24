@@ -10,6 +10,7 @@ final class Covers {
     private let originals: Originals
     private let memory = NSCache<NSString, UIImage>()
     private var loading: [String: Task<UIImage?, Never>] = [:]
+    private var closed = false
 
     init(directory: URL, client: Client, originals: Originals) {
         self.directory = directory
@@ -17,7 +18,47 @@ final class Covers {
         self.originals = originals
         memory.totalCostLimit = 96 * 1024 * 1024
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        Task.detached(priority: .utility) { Self.sweep(directory) }
     }
+
+    func close() {
+        closed = true
+        for t in loading.values { t.cancel() }
+        loading = [:]
+    }
+
+    // MARK: Files
+
+    // They stay when a volume leaves the device: the shelf shows them out of
+    // reach of the server, too. So they have a small room of their own.
+
+    private nonisolated static func files(_ directory: URL) -> [(url: URL, bytes: Int, used: Date)] {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        let all = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))) ?? []
+        return all.compactMap { f in
+            (try? f.resourceValues(forKeys: keys)).map { (f, $0.fileSize ?? 0, $0.contentModificationDate ?? .distantPast) }
+        }
+    }
+
+    /// Bytes on disk.
+    func size() async -> Int {
+        let directory = directory
+        return await Task.detached { Self.files(directory).reduce(0) { $0 + $1.bytes } }.value
+    }
+
+    /// Once per start: those not looked at for the longest time make room.
+    /// The default is enough for several thousand of them.
+    nonisolated static func sweep(_ directory: URL, most: Int = 200_000_000) {
+        let all = files(directory)
+        var over = all.reduce(0) { $0 + $1.bytes } - most
+        for f in all.sorted(by: { $0.used < $1.used }) {
+            guard over > 0 else { return }
+            try? FileManager.default.removeItem(at: f.url)
+            over -= f.bytes
+        }
+    }
+
+    // MARK: Pictures
 
     private func name(_ file: LibraryPath, _ v: String, _ width: Int) -> String {
         Digest.of("\(file.raw)\0\(v)\0\(width)")
@@ -40,14 +81,20 @@ final class Covers {
         let name = name(file, version, width)
         if let i = memory.object(forKey: name as NSString) { return i }
         if let t = loading[name] { return await t.value }
+        guard !closed else { return nil }
         let disk = directory.appending(path: name), client = client, originals = originals
         let task = Task.detached(priority: .userInitiated) { () -> UIImage? in
             func decode(_ d: Data) -> UIImage? { UIImage(data: d).map(Self.top)?.preparingForDisplay() }
-            if let d = try? Data(contentsOf: disk), let i = decode(d) { return i }
+            if let d = try? Data(contentsOf: disk), let i = decode(d) {
+                // The date of the file is when it was last looked at.
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: disk.path(percentEncoded: false))
+                return i
+            }
             if let original, let i = Self.shrink(original, to: width) { return i }
             for wait in [0.0, 1, 4] {
                 if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
                 await originals.quiet(.rest)
+                if Task.isCancelled { return nil }
                 guard let d = try? await client.thumb(file, width: width, version: version) else { continue }
                 guard let i = decode(d) else { return nil }
                 try? d.write(to: disk, options: .atomic)

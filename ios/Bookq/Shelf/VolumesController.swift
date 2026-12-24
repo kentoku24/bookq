@@ -177,14 +177,18 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     }
 
     private func askToHide() {
-        let a = UIAlertController(title: "「\(work.title)」を棚から隠しますか？", message: "設定からいつでも戻せます。", preferredStyle: .alert)
+        let works = account.library.works, others = work.leaving(with: works), parts = work.thinning(with: works)
+        let along = (others.isEmpty ? "" : "同じフォルダにある\(others.names)も一緒に隠れます。")
+            + (parts.isEmpty ? "" : "\(parts.names)は一部の巻が隠れます。")
+        let a = UIAlertController(title: "「\(work.title)」を棚から隠しますか？",
+                                  message: "\(along)このサーバーを使う全員の棚から消えます。設定からいつでも戻せます。", preferredStyle: .alert)
         a.addAction(UIAlertAction(title: "やめる", style: .cancel))
         a.addAction(UIAlertAction(title: "隠す", style: .default) { [weak self] _ in
             guard let self else { return }
             Task {
                 do {
                     try await self.account.client.setHidden(self.work.roots, true)
-                    await self.account.library.refresh()
+                    await self.account.library.refreshAfterChange()
                     self.dismiss(animated: true)
                 } catch {
                     let f = UIAlertController(title: "隠せませんでした", message: "サーバーにつながっているときに、もう一度お試しください。",
@@ -273,6 +277,13 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
             await account.keep(books, on)
             count()
         }
+    }
+}
+
+extension [Work] {
+    /// 「潮風」「夜汽車」「灯台」ほか 2 作品
+    var names: String {
+        prefix(3).map { "「\($0.title)」" }.joined() + (count > 3 ? "ほか \(count - 3) 作品" : "")
     }
 }
 

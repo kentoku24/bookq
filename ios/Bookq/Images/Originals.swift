@@ -48,6 +48,8 @@ final class Originals {
     let progress = Signal()
 
     private let directory: URL
+    /// Where the small pictures of volumes lie. They leave with the pages.
+    private let previews: URL
     private let store: Store
     private let client: Client
     private var onDisk: Set<String>
@@ -98,8 +100,9 @@ final class Originals {
         init(_ ref: PageRef, _ urgency: Urgency) { self.ref = ref; self.urgency = urgency }
     }
 
-    init(directory: URL, store: Store, client: Client) {
+    init(directory: URL, previews: URL, store: Store, client: Client) {
         self.directory = directory
+        self.previews = previews
         self.store = store
         self.client = client
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -112,7 +115,7 @@ final class Originals {
     }
 
     private nonisolated static func loose(_ store: Store, _ named: Set<LibraryPath>) -> Int {
-        store.usage().reduce(0) { $0 + (named.contains($1.key) ? 0 : $1.value.bytes) }
+        store.sizes().reduce(0) { $0 + (named.contains($1.key) ? 0 : $1.value) }
     }
 
     func close() {
@@ -180,6 +183,7 @@ final class Originals {
     func keep(_ wants: [Want], named: Set<LibraryPath>) {
         keeping = wants
         self.named = named
+        isTold = true
         recount()
         pump()
     }
@@ -443,6 +447,13 @@ final class Originals {
     // MARK: Room
 
     private var evicting = false
+    /// Which volumes should stay is known only a while after the start.
+    private var isTold = false
+    private var limit: Int { Preferences.shared.roomGB * 1_000_000_000 }
+
+    /// Something of this volume may be fetched in advance. Otherwise it would
+    /// be removed again to make room, over and over.
+    func hasRoom(for book: LibraryPath) -> Bool { named.contains(book) || (loose < limit && !isCramped) }
 
     /// Keep volumes that nobody asked for within the room given to them, the
     /// ones read longest ago leaving first. Those being read, and the ones
@@ -450,11 +461,11 @@ final class Originals {
     /// fetched in advance.
     private func makeRoom() {
         checkSpace()
-        let limit = Preferences.shared.roomGB * 1_000_000_000
+        let limit = limit
         let was = isFull
         isFull = loose >= limit
         if was, !isFull { pump() }
-        guard loose >= limit || isCramped, !evicting else { return }
+        guard isTold, loose >= limit || isCramped, !evicting else { return }
         // Once is enough when there was nothing to remove.
         guard loose != settled else { return }
         evicting = true
@@ -509,7 +520,9 @@ final class Originals {
         }.value
     }
 
-    private func recount() {
+    /// Small pictures came or went, or it is another set of volumes that
+    /// counts toward the room.
+    func recount() {
         let store = store, named = named
         Task {
             loose = await Task.detached { Self.loose(store, named) }.value
@@ -531,11 +544,12 @@ final class Originals {
     }
 
     private func remove(_ book: LibraryPath) async {
-        let store = store, directory = directory
+        let store = store, directory = directory, previews = previews
         let names = await Task.detached { () -> [String] in
             let names = store.fileNames(of: book)
             store.dropFiles(of: book)
             for n in names { try? FileManager.default.removeItem(at: directory.appending(path: n)) }
+            if let n = store.dropPreview(of: book) { try? FileManager.default.removeItem(at: previews.appending(path: n)) }
             return names
         }.value
         onDisk.subtract(names)

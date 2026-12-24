@@ -36,6 +36,7 @@ final class Previews {
     /// The pictures of a volume arrived.
     let changed = Signal()
     private let directory: URL
+    private let store: Store
     private let client: Client
     private let originals: Originals
     private let covers: Covers
@@ -54,15 +55,23 @@ final class Previews {
     private var made: [Small: Picture] = [:]
     private var order: [Small] = []
     private var making: Task<Void, Never>?
-    private var loading: Set<String> = []
-    private var fetching: Set<LibraryPath> = []
+    private var loading: [String: Task<Void, Never>] = [:]
+    private var fetching: [LibraryPath: Task<Void, Never>] = [:]
+    private let tidying: Task<Void, Never>
+    private var closed = false
 
-    init(directory: URL, client: Client, originals: Originals, covers: Covers) {
+    init(directory: URL, store: Store, client: Client, originals: Originals, covers: Covers) {
         self.directory = directory
+        self.store = store
         self.client = client
         self.originals = originals
         self.covers = covers
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        tidying = Task.detached(priority: .utility) { Self.tidy(directory, store) }
+        Task {
+            await tidying.value
+            originals.recount()
+        }
         NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.forget() }
         }
@@ -74,35 +83,44 @@ final class Previews {
         order = []
     }
 
+    func close() {
+        closed = true
+        for t in loading.values { t.cancel() }
+        for t in fetching.values { t.cancel() }
+        loading = [:]
+        fetching = [:]
+        // Nobody asks for anything any more.
+        recent = []
+        packs = [:]
+        forget()
+    }
+
     private func name(_ book: LoadedBook) -> String { book.stamp }
 
     /// Asked for again and again while the reader is near: whatever nobody asks
     /// for any more is what goes. `soon`: the reader is in this volume.
     func load(_ book: LoadedBook, soon: Bool = true) {
-        guard !book.isGuess else { return }
+        guard !closed, !book.isGuess else { return }
         let name = name(book)
         recent.removeAll { $0 == name }
         recent.append(name)
         if recent.count > Self.most { packs[recent.removeFirst()] = nil }
-        guard packs[name] == nil, loading.insert(name).inserted else { return }
+        guard packs[name] == nil, loading[name] == nil else { return }
         let file = directory.appending(path: name), client = client, path = book.book.path
-        Task {
+        loading[name] = Task {
             var data = await Task.detached { try? Data(contentsOf: file, options: .alwaysMapped) }.value
             if data == nil { await originals.quiet(soon ? .soon : .rest) }
             var wait = 1.0
             while data == nil, recent.contains(name) {
                 data = try? await client.previews(path)
                 if let fresh = data {
-                    data = await Task.detached {
-                        try? fresh.write(to: file, options: .atomic)
-                        return (try? Data(contentsOf: file, options: .alwaysMapped)) ?? fresh
-                    }.value
+                    data = await save(fresh, name, path) ?? fresh
                 } else {
                     try? await Task.sleep(for: .seconds(wait))
                     wait = min(30, wait * 2)
                 }
             }
-            loading.remove(name)
+            loading[name] = nil
             guard recent.contains(name), let data, let pack = Pack(data) else { return }
             packs[name] = pack
             changed.send()
@@ -111,21 +129,75 @@ final class Previews {
 
     /// Only have them on disk, for a volume that is kept for later.
     func fetch(_ book: LoadedBook) {
-        let file = directory.appending(path: name(book)), client = client, path = book.book.path
-        guard !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)),
-              fetching.insert(path).inserted else { return }
-        Task(priority: .utility) {
-            defer { fetching.remove(path) }
+        let name = name(book), client = client, path = book.book.path
+        guard !closed, !FileManager.default.fileExists(atPath: directory.appending(path: name).path(percentEncoded: false)),
+              fetching[path] == nil, originals.hasRoom(for: path) else { return }
+        fetching[path] = Task(priority: .utility) {
+            // Whoever cancels it has forgotten it already.
+            defer { if !Task.isCancelled { fetching[path] = nil } }
             await originals.quiet(.kept)
             // The server may still be making them.
-            for wait in [2.0, 5, 15, 45, 0] {
+            for wait in [2.0, 5, 15, 45, 0] where !Task.isCancelled {
                 if let data = try? await client.previews(path) {
-                    await Task.detached { try? data.write(to: file, options: .atomic) }.value
+                    if !Task.isCancelled { _ = await save(data, name, path) }
                     return
                 }
                 try? await Task.sleep(for: .seconds(wait))
             }
         }
+    }
+
+    /// The reader does not want this volume here any longer.
+    func drop(_ book: LibraryPath) { fetching.removeValue(forKey: book)?.cancel() }
+
+    // MARK: Files
+
+    /// From here on they count as part of the volume and leave with it. Those
+    /// of an earlier state of the volume go at once; whoever still shows them
+    /// has them mapped.
+    private func save(_ data: Data, _ name: String, _ book: LibraryPath) async -> Data? {
+        await tidying.value
+        let directory = directory, store = store
+        let kept = await Task.detached { () -> Data? in
+            // Asked for before the volume changed, and slower than the new ones.
+            if let now = Self.name(of: book, in: store), now != name { return nil }
+            let file = directory.appending(path: name)
+            guard (try? data.write(to: file, options: .atomic)) != nil else { return nil }
+            if let old = store.addPreview(name, book: book, bytes: data.count) {
+                try? FileManager.default.removeItem(at: directory.appending(path: old))
+            }
+            return try? Data(contentsOf: file, options: .alwaysMapped)
+        }.value
+        originals.recount()
+        return kept
+    }
+
+    /// What the file of a volume is called, in the state it is known in now.
+    private nonisolated static func name(of book: LibraryPath, in store: Store) -> String? {
+        (store.book(book)?.book).map { LoadedBook($0, trims: false).stamp }
+    }
+
+    /// Once per start: every file here belongs to a volume of the library.
+    nonisolated static func tidy(_ directory: URL, _ store: Store) {
+        func remove(_ name: String) { try? FileManager.default.removeItem(at: directory.appending(path: name)) }
+        // Files that came before anybody kept count, or right before the app
+        // was stopped. Their names say what they show.
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        var strange = Dictionary(files.map { ($0.lastPathComponent, $0) }, uniquingKeysWith: { a, _ in a })
+        for n in store.previewNames() { strange[n] = nil }
+        if !strange.isEmpty {
+            for path in store.knownBooks() where !strange.isEmpty {
+                guard let name = name(of: path, in: store), let file = strange.removeValue(forKey: name) else { continue }
+                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                store.addPreview(name, book: path, bytes: size).map(remove)
+            }
+            strange.keys.forEach(remove)
+        }
+        // A volume that has left the library keeps what goes with its pages.
+        let alone = store.previewsAlone()
+        guard !alone.isEmpty, let works = store.value("works", as: [Work].self), !works.isEmpty else { return }
+        let there = Set(works.flatMap { $0.books.map(\.path) })
+        for path in alone where !there.contains(path) { store.dropPreview(of: path).map(remove) }
     }
 
     func jpeg(_ book: LoadedBook, _ page: Int) -> Data? {

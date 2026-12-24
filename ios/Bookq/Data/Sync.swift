@@ -20,6 +20,14 @@ final class Sync {
     /// the front. Nothing is sent before that: it would overwrite a place
     /// further on that nobody here has heard of.
     private var isBehind = true
+    /// What the server refused, with the time it bears. A record from the
+    /// future is accepted once that has come, so nothing here counts as sent.
+    /// It is tried again when the app starts or comes to the front.
+    private var refusedReadings: [LibraryPath: Int] = [:]
+    private var refusedNotes: [LibraryPath: Int] = [:]
+    /// Up to when a part was known before the record that is on its way, for
+    /// as long as nobody knows what became of that.
+    private var seenBefore: [LibraryPath: Int] = [:]
 
     init(store: Store, client: Client, library: Library) {
         self.store = store
@@ -36,7 +44,9 @@ final class Sync {
 
     /// Send soon; quick page turns become one request.
     func push() {
-        guard failures == 0 else { return }
+        // After a failure the next try is set already, and takes this along
+        // unless it is under way.
+        guard failures == 0 || pushing != nil else { return }
         schedule(after: 2)
     }
 
@@ -61,24 +71,12 @@ final class Sync {
         let task = Task {
             do {
                 if isBehind, !(await look()) { throw Client.Failure.garbled }
-                for r in store.unsentReadings() {
-                    do {
-                        library.sending(r)
-                        try await client.put(r)
-                    } catch Client.Failure.status(let s) where (400..<500).contains(s) && s != 408 && s != 429 {
-                        // Refused for good; sending it again changes nothing.
-                    }
-                    store.markSent(r)
-                }
-                while true {
-                    let some = store.unsentNotes(limit: 200)
-                    if some.isEmpty { break }
-                    var newer: [Store.Note] = []
-                    do {
-                        newer = try await client.put(some)
-                    } catch Client.Failure.status(let s) where (400..<500).contains(s) && s != 408 && s != 429 {}
-                    store.markSent(some)
-                    adopt(newer)
+                for r in store.unsentReadings() where refusedReadings[r.part] != r.ts { try await send(r) }
+                // Each of them once, whatever becomes of it. What is written
+                // from now on brings its own push.
+                let notes = store.unsentNotes().filter { refusedNotes[LibraryPath($0.key)] != $0.ts }
+                for i in stride(from: 0, to: notes.count, by: 200) {
+                    try await send(notes[i..<min(i + 200, notes.count)])
                 }
                 failures = 0
             } catch {
@@ -91,6 +89,49 @@ final class Sync {
         }
         pushing = task
         await task.value
+    }
+
+    /// The server has it, but that could not be written down here.
+    private struct NotWritten: Error {}
+
+    /// The server looked at what was sent and will not have it. 401 and 403
+    /// are about who sends, 408 and 429 about when.
+    private static func isRefusal(_ status: Int) -> Bool {
+        (400..<500).contains(status) && ![401, 403, 408, 429].contains(status)
+    }
+
+    private func send(_ r: Reading) async throws {
+        let known = library.sending(r), before = seenBefore[r.part] ?? known
+        seenBefore[r.part] = before
+        do {
+            try await client.put(r)
+        } catch Client.Failure.status(let s) where Self.isRefusal(s) {
+            refusedReadings[r.part] = r.ts
+            library.refused(r, seenBefore: before)
+            seenBefore[r.part] = nil
+            return
+        }
+        seenBefore[r.part] = nil
+        guard store.markSent(r) else { throw NotWritten() }
+    }
+
+    /// The server takes all of a request or none of it. So that one bad note
+    /// does not keep the others from it, look for it by halves.
+    private func send(_ notes: ArraySlice<Store.Note>) async throws {
+        var newer: [Store.Note] = []
+        do {
+            newer = try await client.put(Array(notes))
+        } catch Client.Failure.status(let s) where Self.isRefusal(s) {
+            guard notes.count > 1 else {
+                for n in notes { refusedNotes[LibraryPath(n.key)] = n.ts }
+                return
+            }
+            let half = notes.startIndex + notes.count / 2
+            try await send(notes[..<half])
+            return try await send(notes[half...])
+        }
+        guard store.markSent(Array(notes)) else { throw NotWritten() }
+        adopt(newer)
     }
 
     /// Fetch what other devices wrote.
@@ -122,6 +163,8 @@ final class Sync {
     func comeForward() {
         failures = 0
         isBehind = true
+        refusedReadings = [:]
+        refusedNotes = [:]
         Task {
             await pull()
             await flush()

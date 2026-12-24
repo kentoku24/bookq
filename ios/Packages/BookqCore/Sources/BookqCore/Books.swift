@@ -72,7 +72,8 @@ public struct Work: Hashable, Sendable, Codable, Identifiable {
     public var id: String
     public var title: String
     public var author: String?
-    /// Top-level folders to hide when the reader hides the work.
+    /// Top-level folders to hide when the reader hides the work. Others may
+    /// lie in them too.
     public var roots: [LibraryPath]
     /// In the order they are read, then other files of the same volumes.
     public var books: [BookSummary]
@@ -116,6 +117,32 @@ public struct Work: Hashable, Sendable, Codable, Identifiable {
 
     /// It is one of the volumes, or stands for one.
     public func isPlaced(_ path: LibraryPath) -> Bool { place(of: path) != nil }
+
+    /// Works that leave the shelf when this one is hidden. Hiding works on
+    /// whole folders, and a work is gone once all of its folders are.
+    public func leaving(with all: [Work]) -> [Work] {
+        let folders = Set(roots)
+        return others(in: all).filter { !$0.roots.isEmpty && folders.isSuperset(of: $0.roots) }
+    }
+
+    /// Works that stay on the shelf then, without some of their volumes.
+    public func thinning(with all: [Work]) -> [Work] {
+        let folders = Set(roots)
+        return others(in: all).filter { !folders.isDisjoint(with: $0.roots) && !folders.isSuperset(of: $0.roots) }
+    }
+
+    /// Hidden works that return when this one does: a single folder of theirs
+    /// is enough.
+    public func returning(with hidden: [Work]) -> [Work] {
+        let folders = Set(roots)
+        return others(in: hidden).filter { !folders.isDisjoint(with: $0.roots) }
+    }
+
+    /// `all` without this work, which may have changed since.
+    private func others(in all: [Work]) -> [Work] {
+        let own = Set(books.map(\.path))
+        return all.filter { w in !w.books.contains { own.contains($0.path) } }
+    }
 
     /// Volumes that are passed over between these two, because they cannot be
     /// opened. Without `b`: up to the end.

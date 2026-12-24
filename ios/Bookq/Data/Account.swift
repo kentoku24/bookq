@@ -19,6 +19,7 @@ final class Account {
     let covers: Covers
     private let monitor = NWPathMonitor()
     private var wasOnline = true
+    private var closed = false
 
     init(credentials: Credentials) {
         self.credentials = credentials
@@ -34,11 +35,13 @@ final class Account {
         try? home.setResourceValues(values)
 
         store = Store(directory: home)
+        Leftovers.takePositions(from: .standard, server: server, email: credentials.email, into: store)
         library = Library(store: store, client: client)
         sync = Sync(store: store, client: client, library: library)
-        originals = Originals(directory: home.appending(path: "pages"), store: store, client: client)
+        let small = home.appending(path: "previews")
+        originals = Originals(directory: home.appending(path: "pages"), previews: small, store: store, client: client)
         covers = Covers(directory: home.appending(path: "covers"), client: client, originals: originals)
-        previews = Previews(directory: home.appending(path: "previews"), client: client, originals: originals, covers: covers)
+        previews = Previews(directory: small, store: store, client: client, originals: originals, covers: covers)
 
         monitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
@@ -80,13 +83,25 @@ final class Account {
         keeping?.cancel()
         let store = store, stay = Set(automatic)
         await Task.detached { for b in books { store.setKept(b, on) } }.value
-        if !on { for b in books where !stay.contains(b) { await originals.drop(b) } }
+        if !on {
+            for b in books where !stay.contains(b) {
+                previews.drop(b)
+                await originals.drop(b)
+            }
+        }
         keepOnDevice()
+    }
+
+    /// Bytes of every picture on the device, however small.
+    func used() async -> Int {
+        let store = store
+        return await Task.detached { store.sizes().values.reduce(0, +) }.value + covers.size()
     }
 
     /// Fetch what is missing on the device: of the volumes being read, here or
     /// elsewhere, with the ones after them, and of those the reader asked for.
     func keepOnDevice(after seconds: Double = 0) {
+        guard !closed else { return }
         keeping?.cancel()
         isListing = true
         keeping = Task {
@@ -106,6 +121,8 @@ final class Account {
 
     /// True when something could not be found out and is worth another try.
     private func list() async -> Bool {
+        // Before that nobody seems to be reading anything.
+        await library.restored()
         let store = store, named = await Task.detached { store.keptBooks() }.value
         var seen: Set<LibraryPath> = []
         let all = (automatic.map { ($0, Originals.Urgency.next) } + named.map { ($0, .kept) })
@@ -225,12 +242,15 @@ final class Account {
     }
 
     func close() {
+        closed = true
         trip += 1
         Task { await Courier.shared.recall() }
         keeping?.cancel()
         monitor.cancel()
         sync.close()
         library.close()
+        previews.close()
+        covers.close()
         originals.close()
         client.cancelAll()
     }

@@ -114,6 +114,34 @@ import UIKit
         #expect(s.leaf.book == books[0].path)
     }
 
+    /// The server looks first at what is waited for.
+    @Test func onlyTheVolumeOnScreenIsWaitedFor() async throws {
+        let paths = (1...3).map { LibraryPath("潮風/第\($0)巻") }
+        @Sendable func asked(_ line: String) -> (path: String, wait: String)? {
+            guard line.contains("/api/v1/book?"), let q = URLComponents(string: String(line.split(separator: " ")[1]))?.queryItems,
+                  let path = q.first(where: { $0.name == "path" })?.value, let wait = q.first(where: { $0.name == "wait" })?.value else { return nil }
+            return (path, wait)
+        }
+        let server = try Parrot { q in
+            guard let (path, wait) = asked(q.line) else { return Parrot.http(500) }
+            if wait != "0" { try? await Task.sleep(for: .milliseconds(500)) }
+            return Parrot.http(200, Data("""
+                {"path":"\(path)","work":"潮風","label":"","kind":"volume","complete":false,
+                 "parts":[{"path":"\(path)","title":"","pages":1}],"pages":[{"n":"1.jpg","v":"v"}]}
+                """.utf8), ["ETag": "\"1\""])
+        }
+        func waits(_ i: Int) -> [String] { server.heard.compactMap(asked).filter { $0.path == paths[i].raw }.map(\.wait) }
+        let account = Account(credentials: Credentials(server: server.url))
+        let books = paths.map { BookSummary(path: $0, label: "", pages: 1, cover: $0.child("1.jpg")) }
+        let s = ReadingSession(account: account, work: Work(id: "潮風", title: "潮風", books: books), spot: Spot(book: paths[1], page: 0))
+        defer { s.close(); account.close() }
+        _ = s.wants()
+        try #require(await until(within: 20) { waits(2).count >= 3 && waits(1).contains("25000") })
+        #expect(Set(waits(0) + waits(2)) == ["0"])
+        s.turned(to: try #require(s.leaf(after: s.leaf)), forward: true)
+        #expect(await until(within: 10) { waits(2).contains("25000") })
+    }
+
     private final class Listener: PagerDelegate {
         var looks: [(depth: Double, byHand: Bool)] = []
         func pagerTappedMiddle() {}

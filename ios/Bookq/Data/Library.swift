@@ -22,8 +22,13 @@ final class Library {
     private var places: [LibraryPath: Int] = [:]
     private var cached: Shelf?
     private var refreshing: Task<Void, Never>?
+    /// What the server called the list in `works`. The one on disk may lag
+    /// behind, and must not speak for it.
+    private var tag: String?
     private var again: Task<Void, Never>?
     private var failures = 0
+    private var closed = false
+    private var restoring: Task<Void, Never>?
     /// The server answers again after it did not.
     var onReturn: (() -> Void)?
 
@@ -32,14 +37,17 @@ final class Library {
         self.client = client
         readings = store.readings()
         seen = store.seen()
-        Task {
-            let saved = await Task.detached { store.value("works", as: [Work].self) }.value
-            if !isLoaded, let saved { adopt(saved) }
+        restoring = Task {
+            let (saved, tag) = await Task.detached {
+                (store.value("works", as: [Work].self), store.value("worksTag", as: String.self))
+            }.value
+            if !isLoaded, let saved { adopt(saved, tag) }
         }
     }
 
-    private func adopt(_ new: [Work]) {
+    private func adopt(_ new: [Work], _ tag: String?) {
         works = new
+        self.tag = tag
         places = [:]
         for (i, w) in new.enumerated() { for b in w.books { places[b.path] = i } }
         cached = nil
@@ -47,32 +55,40 @@ final class Library {
         changed.send()
     }
 
+    /// Returns once the list on disk has been read.
+    func restored() async { await restoring?.value }
+
     func refresh() async {
+        guard !closed else { return }
         if let refreshing { return await refreshing.value }
         let task = Task {
+            defer { refreshing = nil }
             do {
-                let etag: String? = isLoaded ? store.value("worksTag") : nil
-                switch try await client.works(etag: etag) {
+                switch try await client.works(etag: tag) {
                 case .same: break
                 case .new(let fresh, let tag):
-                    adopt(fresh)
+                    adopt(fresh, tag)
                     let store = store
-                    Task.detached {
-                        store.set("worksTag", String?.none)
-                        store.set("works", fresh)
-                        store.set("worksTag", tag)
-                    }
+                    Task.detached { store.keepWorks(fresh, tag: tag) }
                 }
                 failures = 0
                 if isStale { isStale = false; changed.send(); onReturn?() }
             } catch {
+                guard !closed else { return }
                 if !isStale { isStale = true; changed.send() }
                 tryAgain()
             }
         }
         refreshing = task
         await task.value
-        refreshing = nil
+    }
+
+    /// For whoever has just changed what the list shows. The fetch under way
+    /// may have begun before that; the next one has not, and serves all who
+    /// waited for it.
+    func refreshAfterChange() async {
+        await refreshing?.value
+        await refresh()
     }
 
     /// The network can be up while the server is out of reach (Tailscale off,
@@ -86,7 +102,11 @@ final class Library {
         }
     }
 
-    func close() { again?.cancel(); refreshing?.cancel() }
+    func close() {
+        closed = true
+        again?.cancel()
+        refreshing?.cancel()
+    }
 
     func work(with book: LibraryPath) -> Work? { places[book].map { works[$0] } }
 
@@ -119,9 +139,20 @@ final class Library {
     }
 
     /// `r` is about to go to the server; it is not news when it comes back.
-    func sending(_ r: Reading) {
-        seen[r.part] = max(seen[r.part] ?? 0, r.ts)
+    /// Returns the time up to which this part was known before.
+    func sending(_ r: Reading) -> Int {
+        let before = seen[r.part] ?? 0
+        seen[r.part] = max(before, r.ts)
         store.markSeen(r)
+        return before
+    }
+
+    /// The server would not have `r`. What others write before the time it
+    /// bears is still news.
+    func refused(_ r: Reading, seenBefore before: Int) {
+        guard seen[r.part] == r.ts else { return }
+        seen[r.part] = before
+        store.setSeen(r.part, before)
     }
 
     func adopt(_ incoming: [Reading]) {

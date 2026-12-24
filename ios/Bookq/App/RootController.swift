@@ -27,8 +27,10 @@ final class RootController: UIViewController, ReaderHost {
 
     private func start() {
         let arguments = UserDefaults.standard
+        // Not what an earlier version may have stored under the same name.
+        let given = arguments.volatileDomain(forName: UserDefaults.argumentDomain)["serverURL"] as? String
         #if DEBUG
-        if let s = arguments.string(forKey: "serverURL").flatMap(Preferences.serverURL) { Preferences.shared.server = s }
+        if let s = given.flatMap(Preferences.serverURL) { Preferences.shared.server = s }
         if ProcessInfo.processInfo.arguments.contains("-uitestReset") {
             try? FileManager.default.removeItem(at: .applicationSupportDirectory.appending(path: "accounts"))
             let keep = Preferences.shared.server
@@ -37,8 +39,12 @@ final class RootController: UIViewController, ReaderHost {
         }
         #else
         if ProcessInfo.processInfo.arguments.contains("-perfMonitor"),
-           let s = arguments.string(forKey: "serverURL").flatMap(Preferences.serverURL) { Preferences.shared.server = s }
+           let s = given.flatMap(Preferences.serverURL) { Preferences.shared.server = s }
         #endif
+        if Preferences.shared.server == nil { Preferences.shared.server = Leftovers.address(in: arguments) }
+        Task.detached(priority: .utility) {
+            Leftovers.clear(.standard, documents: .documentsDirectory, support: .applicationSupportDirectory)
+        }
         guard let server = Preferences.shared.server else { return showConnect() }
         let c = Credentials(server: server)
         #if DEBUG

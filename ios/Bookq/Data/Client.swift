@@ -1,5 +1,6 @@
 import BookqCore
 import Foundation
+import os
 
 /// One server, spoken to as one account.
 final class Client: Sendable {
@@ -17,7 +18,7 @@ final class Client: Sendable {
     private let renew: @Sendable () async -> String?
     private let session: URLSession
     /// Page originals: many, large, and none of them kept in memory.
-    let files: URLSession
+    private let files: URLSession
 
     init(server: URL, bearer: Bearer, renew: @escaping @Sendable () async -> String?) {
         self.server = server
@@ -33,9 +34,54 @@ final class Client: Sendable {
         files = URLSession(configuration: c)
     }
 
+    // An invalidated session answers the next request with an exception that
+    // Swift cannot catch, and its async methods make their task where no lock
+    // of ours reaches. So the sessions are only invalidated while no request
+    // is inside one, if need be by the last one to leave.
+    private struct Door {
+        var isShut = false
+        var inside = 0
+        var tasks: [UUID: URLSessionTask] = [:]
+    }
+    private let door = OSAllocatedUnfairLock(initialState: Door())
+
+    /// Ends every request; those made from now on fail at once.
     func cancelAll() {
+        door.withLock {
+            $0.isShut = true
+            if $0.inside == 0 { return invalidate() }
+            for t in $0.tasks.values { t.cancel() }
+        }
+    }
+
+    private func invalidate() {
         session.invalidateAndCancel()
         files.invalidateAndCancel()
+    }
+
+    /// The only way to either session.
+    private func enter<T>(_ started: (@Sendable (URLSessionTask) -> Void)? = nil,
+                          _ work: (TaskHook) async throws -> T) async throws -> T {
+        let id = UUID()
+        try door.withLock {
+            if $0.isShut { throw URLError(.cancelled) }
+            $0.inside += 1
+        }
+        defer {
+            door.withLock {
+                $0.inside -= 1
+                $0.tasks[id] = nil
+                if $0.isShut, $0.inside == 0 { invalidate() }
+            }
+        }
+        return try await work(TaskHook { [door] t in
+            started?(t)
+            door.withLock {
+                $0.tasks[id] = t
+                // Shut since this request came in.
+                if $0.isShut { t.cancel() }
+            }
+        })
     }
 
     // MARK: Requests
@@ -97,14 +143,13 @@ final class Client: Sendable {
     }
 
     func data(_ r: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await authorized(r) { try await session.data(for: $0) }
+        try await authorized(r) { r in try await enter { try await session.data(for: r, delegate: $0) } }
     }
 
     /// Download to a temporary file, reporting the task so that its priority
     /// can be changed while it runs.
     func download(_ r: URLRequest, started: @escaping @Sendable (URLSessionTask) -> Void) async throws -> URL {
-        let hook = TaskHook(started)
-        return try await authorized(r) { try await files.download(for: $0, delegate: hook) }.0
+        try await authorized(r) { r in try await enter(started) { try await files.download(for: r, delegate: $0) } }.0
     }
 
     private func decoded<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {

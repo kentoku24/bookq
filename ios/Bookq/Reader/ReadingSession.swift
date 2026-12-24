@@ -195,8 +195,11 @@ final class ReadingSession {
         guard loading[path] == nil else { return }
         loading[path] = Task {
             defer { loading[path] = nil }
-            var tag = etag, isWhole = etag != nil, wait = 0, pause = 1.0
+            var tag = etag, isWhole = etag != nil, isListed = false, pause = 1.0
             while !Task.isCancelled, !closed {
+                // The server looks first at what was waited for last. That is
+                // the volume on screen, not the ones around it.
+                let wait = isListed && path == leaf.book ? 25000 : 0
                 do {
                     switch try await account.client.book(path, etag: tag, wait: wait) {
                     case .same:
@@ -210,8 +213,9 @@ final class ReadingSession {
                         if book.complete { return }
                         tag = fresh
                         isWhole = false
-                        wait = 25000
+                        isListed = true
                     }
+                    if path != leaf.book { try? await Task.sleep(for: .seconds(2)) }
                 } catch Client.Failure.status(404) {
                     return
                 } catch {

@@ -153,6 +153,47 @@ import Testing
     }
 }
 
+/// Works are hidden by the folder, and a folder may hold several.
+@Suite struct HidingTests {
+    private func work(_ title: String, _ roots: [String]) -> Work {
+        Work(id: title, title: title, roots: roots.map { LibraryPath($0) },
+             books: [BookSummary(path: LibraryPath("\(roots.first ?? "")/\(title)"), label: title, pages: 1, cover: LibraryPath("c"))])
+    }
+
+    @Test func aWorkLeavesWhenAllItsFoldersDo() {
+        let w = work("w", ["a", "b"])
+        let all = [w, work("in a", ["a"]), work("in both", ["b", "a"]), work("also in c", ["a", "c"]), work("in c", ["c"]), work("nowhere", [])]
+        #expect(w.leaving(with: all).map(\.title) == ["in a", "in both"])
+        #expect(all[4].leaving(with: all).isEmpty)
+    }
+
+    @Test func aWorkThatLosesOnlySomeFoldersStays() {
+        let w = work("w", ["a", "b"])
+        let all = [w, work("in a", ["a"]), work("also in c", ["a", "c"]), work("in c", ["c"]), work("nowhere", [])]
+        #expect(w.thinning(with: all).map(\.title) == ["also in c"])
+        #expect(all[1].thinning(with: all).map(\.title) == ["w", "also in c"])
+    }
+
+    @Test func aWorkReturnsWithAnyOfItsFolders() {
+        let w = work("w", ["a", "b"])
+        let all = [work("in a", ["a"]), w, work("also in c", ["c", "b"]), work("in c", ["c"])]
+        #expect(w.returning(with: all).map(\.title) == ["in a", "also in c"])
+        #expect(all[3].returning(with: all).map(\.title) == ["also in c"])
+    }
+
+    @Test func foldersThatLookAlikeAreDifferent() {
+        let w = work("w", ["\u{30AC}"]), twin = work("x", ["\u{30AB}\u{3099}"])
+        #expect(w.leaving(with: [w, twin]).isEmpty && w.returning(with: [w, twin]).isEmpty)
+    }
+
+    @Test func aWorkIsItselfWithAnotherVolumeToo() {
+        let w = work("w", ["a"])
+        var now = w
+        now.books.append(BookSummary(path: LibraryPath("a/2"), label: "2", pages: 1, cover: LibraryPath("c")))
+        #expect(w.leaving(with: [now]).isEmpty && w.returning(with: [now]).isEmpty)
+    }
+}
+
 @Suite struct LibraryPathTests {
     @Test func spellingsThatLookAlikeAreDifferentBooks() {
         let one = LibraryPath("\u{304C}"), two = LibraryPath("\u{304B}\u{3099}")
