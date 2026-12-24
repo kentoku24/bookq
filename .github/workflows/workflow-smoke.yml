@@ -200,12 +200,12 @@ jobs:
       - name: Install Playwright browsers (chromium)
         run: uv run --with playwright playwright install --with-deps chromium
 
-      # --reruns 2: concentrating browser tests on one lane keeps all
-      # -n auto workers on browsers at once — higher contention, so
-      # timing-sensitive tests flake more. Extra rerun absorbs that without
-      # touching what is asserted.
+      # -n 2 for now, not auto (4 here): every worker of this lane drives a
+      # browser, and on a busy machine four of them made timing-sensitive
+      # tests flake. --reruns 2 absorbs what flakes even so, without touching
+      # what is asserted.
       - name: Run browser test suite against viewer-rs
-        run: BROWSER=chromium BOOKQ_TEST_MODE=true uv run --with pytest --with playwright --with-requirements requirements-dev.txt pytest tests/ -q -n auto -m browser --reruns 2 --reruns-delay 2
+        run: BROWSER=chromium BOOKQ_TEST_MODE=true uv run --with pytest --with playwright --with-requirements requirements-dev.txt pytest tests/ -q -n 2 -m browser --reruns 2 --reruns-delay 2
 
   # Keeps the `pytest-rs` check name stable for PRs — not a required
   # check, but the aggregate preserves the single pass/fail signal.
