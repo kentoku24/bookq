@@ -92,6 +92,10 @@ impl Store {
     pub fn since(&self, user: &str, since: i64) -> rusqlite::Result<(i64, Vec<Item>)> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
+        let rev = Self::rev(&tx, user)?;
+        // Counted in a database that has been lost since, or set back to a
+        // backup: what this device knows of the present one is nothing.
+        let since = if since > rev { 0 } else { since };
         let items = {
             let mut stmt = tx.prepare(
                 "SELECT key, value, ts FROM items WHERE user_key = ?1 AND rev > ?2 ORDER BY rev",
@@ -105,7 +109,6 @@ impl Store {
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let rev = Self::rev(&tx, user)?;
         tx.commit()?;
         Ok((rev, items))
     }
@@ -316,6 +319,16 @@ mod tests {
         assert_eq!(again, rev, "a repeated write is not news");
         s.put("a", &[item("x", Some("2"), 2)]).unwrap();
         assert_eq!(s.since("a", rev).unwrap().1, vec![item("x", Some("2"), 2)]);
+    }
+
+    #[test]
+    fn a_device_that_is_ahead_of_the_database_gets_everything() {
+        let s = store("set-back");
+        assert_eq!(s.since("a", 7).unwrap(), (0, vec![]));
+        let all = [item("x", Some("1"), 1), item("y", None, 1)];
+        let (rev, _) = s.put("a", &all).unwrap().unwrap();
+        assert_eq!(s.since("a", rev + 1).unwrap(), (rev, all.to_vec()));
+        assert_eq!(s.since("a", rev).unwrap(), (rev, vec![]));
     }
 
     #[test]
