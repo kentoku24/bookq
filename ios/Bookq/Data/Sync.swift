@@ -131,17 +131,17 @@ final class Sync {
     /// The app is leaving the screen; use the time the system still gives.
     func leave() {
         let app = UIApplication.shared
-        staying = app.beginBackgroundTask { [weak self] in self?.goAway() }
+        // One for every time: they may overlap, and one that is never ended
+        // costs the app its life.
+        var stay = UIBackgroundTaskIdentifier.invalid
+        func go() {
+            app.endBackgroundTask(stay)
+            stay = .invalid
+        }
+        stay = app.beginBackgroundTask { go() }
         Task {
             await flush()
-            goAway()
+            go()
         }
-    }
-
-    private var staying = UIBackgroundTaskIdentifier.invalid
-
-    private func goAway() {
-        UIApplication.shared.endBackgroundTask(staying)
-        staying = .invalid
     }
 }

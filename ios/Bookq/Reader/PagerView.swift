@@ -572,7 +572,8 @@ final class TapStream: UIGestureRecognizer {
     static let slip: CGFloat = 20
     var handler: ((CGPoint) -> Void)?
     var slack: () -> CGFloat = { TapStream.slip }
-    private var down: [UITouch: (at: CGPoint, time: TimeInterval)] = [:]
+    /// `glass`: where on the screen; the page may move under the finger.
+    private var down: [UITouch: (at: CGPoint, glass: CGPoint, time: TimeInterval)] = [:]
 
     init() {
         super.init(target: nil, action: nil)
@@ -581,14 +582,14 @@ final class TapStream: UIGestureRecognizer {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        for t in touches { down[t] = (t.location(in: view), t.timestamp) }
+        for t in touches { down[t] = (t.location(in: view), t.location(in: nil), t.timestamp) }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         for t in touches {
             guard let d = down[t] else { continue }
-            let p = t.location(in: view)
-            if hypot(p.x - d.at.x, p.y - d.at.y) > slack() { down[t] = nil }
+            let p = t.location(in: nil)
+            if hypot(p.x - d.glass.x, p.y - d.glass.y) > slack() { down[t] = nil }
         }
     }
 
@@ -624,10 +625,11 @@ final class PagePan: UIPanGestureRecognizer {
     var holdsBack: () -> Bool = { true }
     private var down: (touch: UITouch, at: CGPoint, time: TimeInterval)?
 
-    /// How far the finger is from where it landed.
+    /// How far the finger is from where it landed on the glass, wherever the
+    /// page has gone in the meantime.
     var travel: CGPoint {
         guard let d = down else { return translation(in: view) }
-        let p = d.touch.location(in: view)
+        let p = d.touch.location(in: nil)
         return CGPoint(x: p.x - d.at.x, y: p.y - d.at.y)
     }
 
@@ -635,13 +637,13 @@ final class PagePan: UIPanGestureRecognizer {
     var age: TimeInterval? { down.map { ProcessInfo.processInfo.systemUptime - $0.time } }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        if down == nil, let t = touches.first { down = (t, t.location(in: view), t.timestamp) }
+        if down == nil, let t = touches.first { down = (t, t.location(in: nil), t.timestamp) }
         super.touchesBegan(touches, with: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         if state == .possible, holdsBack(), let d = down, touches.contains(d.touch), d.touch.timestamp - d.time < 0.15 {
-            let p = d.touch.location(in: view)
+            let p = d.touch.location(in: nil)
             if hypot(p.x - d.at.x, p.y - d.at.y) < TapStream.slip { return }
         }
         super.touchesMoved(touches, with: event)

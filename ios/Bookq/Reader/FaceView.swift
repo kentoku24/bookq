@@ -81,7 +81,7 @@ final class FaceView: UIView, UIScrollViewDelegate {
         guard let b else { return }
         let scale = max(traitCollection.displayScale, 1)
         let l = FaceLayout(face: leaf.face, pages: b.book.pages, cropping: b.cropping,
-                           in: bounds.size, hairline: 1 / scale)
+                           in: bounds.size, hairline: 1 / scale, amongPairs: session.paired)
         layout = l
         aspects = leaf.face.pages.map { b.book.pages[$0].aspect }
         scroll.pinchGestureRecognizer?.isEnabled = true

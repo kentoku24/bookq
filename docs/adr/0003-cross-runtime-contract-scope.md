@@ -4,6 +4,8 @@
 - **Date:** 2026-11-16
 - **Deciders:** bookq maintainer
 - **Baseline:** `3ff4a07`（origin/main, 2026-11-16）
+- **追記 (2026-12-23):** iOS の作り直しでペア読書を外したため、iOS は protocol 規則の実装を持たない。
+  `tests/fixtures/reader_sync_cases.json` は読む側がなくなったので消した。以下の iOS に関する記述は当時のもの。
 - **関連:**
   - ADR 0002: サーバ解決型ドメインモデル（`docs/adr/0002-server-resolved-work-model.md` / PR #508 / issue #507、実装 issue #518–#529）
   - 台帳: `docs/architecture/semantics-inventory.md`

@@ -40,6 +40,10 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         self.account = account
         super.init(nibName: nil, bundle: nil)
         account.library.changed.listen(self) { [weak self] in self?.reload() }
+        // Comes often while something is fetched; only the line matters here.
+        account.originals.progress.listen(self) { [weak self] in
+            if let self, isCutOff != wasCutOff { reload() }
+        }
         Preferences.shared.changed.listen(self) { [weak self] in self?.toneChanged() }
     }
 
@@ -224,7 +228,8 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         if wasAtTop, !had.isEmpty { goToTop() }
         showNews()
 
-        if !account.originals.isOnline || library.isStale { findLocal() } else { onDevice = [:] }
+        wasCutOff = isCutOff
+        if isCutOff { findLocal() } else { onDevice = [:] }
     }
 
     private var isAtTop: Bool { grid.contentOffset.y <= -grid.adjustedContentInset.top + 1 }
@@ -243,6 +248,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
 
     private var cannot: Task<Void, Never>?
 
+    private var wasCutOff = false
     private var isCutOff: Bool { !account.originals.isOnline || account.library.isStale }
 
     /// Out of reach of the server, only what is on the device can be opened.
@@ -256,6 +262,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             var s = source.snapshot()
             s.reconfigureItems(s.itemIdentifiers)
             await source.apply(s, animatingDifferences: false)
+            showNews()
         }
     }
 
@@ -279,8 +286,9 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         let library = account.library
         signIn.isHidden = !needsSignIn
         guard cannot == nil else { return }
-        let words = needsSignIn ? "サインインの期限が切れました。端末にある本は読めます"
-            : isCutOff && library.isLoaded ? "サーバーにつながりません。端末にある本は読めます" : nil
+        let rest = onDevice.isEmpty ? "" : "。明るい表紙の本は、このまま読めます"
+        let words = needsSignIn ? "サインインの期限が切れました\(rest)"
+            : isCutOff && library.isLoaded ? "\(account.originals.isOnline ? "サーバーにつながりません" : "圏外です")\(rest)" : nil
         tell(words)
         empty.text = !library.isLoaded ? (library.isStale && !needsSignIn ? "サーバーにつながりません" : nil)
             : library.works.isEmpty ? "まだ本がありません"
@@ -380,7 +388,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             let start = account.library.shelf.start(w)
             let shown = w.books.first { $0.path == start?.book } ?? w.books[0]
             let shelf = account.library.shelf
-            cell.show(w, cover: shown, account.covers, isRead: w.books.allSatisfy(shelf.isDone),
+            cell.show(w, cover: shown, account.covers, isRead: w.books.last.map(shelf.isDone) == true,
                       dim: isCutOff && !w.books.contains { self.onDevice[$0.path] != nil })
             cell.onMore = { [weak self] in self?.showVolumes(w) }
             cell.accessibilityIdentifier = "work:\(w.title)"
@@ -420,7 +428,10 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     /// shelf says why.
     private func open(_ w: Work, _ spot: Spot) {
         guard isCutOff, onDevice[spot.book] == nil else { onOpen?(w, spot); return }
+        let store = account.store
         Task {
+            // The line may have gone only just now.
+            if await Task.detached(operation: { store.usage()[spot.book] != nil }).value { onOpen?(w, spot); return }
             await account.library.refresh()
             if !isCutOff { onOpen?(w, spot); return }
             cannot?.cancel()
@@ -599,7 +610,7 @@ private final class CoverCell: UICollectionViewCell {
         count.text = [w.books.count > 1 ? "\(w.books.count)冊" : nil, isRead ? "読了" : nil].compactMap { $0 }.joined(separator: "  ")
         count.isHidden = count.text!.isEmpty
         contentView.alpha = dim ? 0.35 : 1
-        accessibilityLabel = "\(w.title)、\(w.books.count)冊" + (isRead ? "、読了" : "")
+        accessibilityLabel = "\(w.title)、\(w.books.count)冊" + (isRead ? "、読了" : "") + (dim ? "、いまは読めません" : "")
         let key = b.cover.raw + b.v
         guard key != shown else { return }
         shown = key

@@ -90,8 +90,14 @@ final class Previews {
         Task(priority: .utility) {
             defer { fetching.remove(path) }
             await originals.quiet(.kept)
-            guard let data = try? await client.previews(path) else { return }
-            await Task.detached { try? data.write(to: file, options: .atomic) }.value
+            // The server may still be making them.
+            for wait in [2.0, 5, 15, 45, 0] {
+                if let data = try? await client.previews(path) {
+                    await Task.detached { try? data.write(to: file, options: .atomic) }.value
+                    return
+                }
+                try? await Task.sleep(for: .seconds(wait))
+            }
         }
     }
 
