@@ -131,6 +131,8 @@ struct Place {
     edition: String,
     /// Pages lying in the work's own folder.
     own: bool,
+    /// Label and kind before the book was settled among others.
+    found: Option<(String, Kind)>,
 }
 
 impl Book {
@@ -222,6 +224,8 @@ fn value(number: &[char]) -> f64 {
 
 const VOLUME_UNITS: &str = "巻集冊部";
 const CHAPTER_UNITS: &str = "話章回夜幕節";
+/// Units that are words as well: `100回目の告白`, `第七夜`.
+const WORD_UNITS: &str = "回夜幕節";
 const DASHES: &str = "-~〜～–—‐";
 const BRACKETS: &str = "()[]（）［］【】「」『』〈〉《》";
 
@@ -322,6 +326,24 @@ impl Scan {
     fn blanks(&self, i: usize) -> usize {
         let rest = self.chars[i.min(self.chars.len())..].iter();
         i + rest.take_while(|c| c.is_whitespace()).count()
+    }
+
+    /// Where the name begins after `(一般コミック) [作者] `.
+    fn past_brackets(&self) -> usize {
+        let mut i = self.blanks(0);
+        while let Some(open) = self.chars.get(i) {
+            let close = match open {
+                '(' => ')',
+                '[' => ']',
+                '【' => '】',
+                _ => break,
+            };
+            let Some(n) = self.chars[i..].iter().position(|&c| c == close) else {
+                break;
+            };
+            i = self.blanks(i + n + 1);
+        }
+        i
     }
 
     /// The number at `i` and where it ends, `1.5` included.
@@ -503,12 +525,6 @@ impl Scan {
                     continue;
                 }
                 if let Some(kind) = unit(chars.get(u)) {
-                    // So is the first half of `第七夜 第3巻`.
-                    if i == 0 && chars[u] == '夜' {
-                        if let Some(c) = self.within(u + 1) {
-                            return Some(c);
-                        }
-                    }
                     let run = self.run(u + 1, from, Some(kind), true);
                     return Some(self.found_run(kind, i..u + 1, from, run));
                 }
@@ -560,28 +576,6 @@ impl Scan {
         self.at_end(end).or_else(|| {
             let with_year = without_trailing_notes(chars, false);
             (with_year > end).then(|| self.at_end(with_year)).flatten()
-        })
-    }
-
-    /// The count in what follows `from`, everything before being the title.
-    fn within(&self, from: usize) -> Option<Counter> {
-        let gap = |c: &&char| c.is_whitespace() || **c == '_';
-        let start = from + self.chars[from..].iter().take_while(gap).count();
-        let rest = Scan {
-            original: self.original[start..].to_vec(),
-            chars: self.chars[start..].to_vec(),
-        };
-        let c = rest.count()?;
-        // `第1夜-2` is a part of that night, and so is `第1夜 前編`.
-        let apart = start > from || rest.chars[0] == '(';
-        let sure = c.kind != Kind::Bare || (apart && c.prefix.is_empty());
-        if !sure || c.count.starts_with(['上', '中', '下', '前', '後']) {
-            return None;
-        }
-        let title: String = self.original[..from].iter().collect();
-        Some(Counter {
-            prefix: tidy(&format!("{title} {}", c.prefix)),
-            ..c
         })
     }
 
@@ -712,6 +706,98 @@ impl Scan {
     }
 }
 
+/// A name that begins with a count. Most are chapters (`第3話 灯りの坂`), but there
+/// are titles like that: `48幕の秘密 2巻`, `第七夜 第3巻`.
+struct Opening {
+    unit: char,
+    nth: f64,
+    /// Only `[作者]` stands before it.
+    is_signed: bool,
+    /// `第三章の女`: the sentence goes on, as it does in few names of chapters.
+    is_title: bool,
+    /// `2001夜物語`: so does the word.
+    is_word: bool,
+    /// What the name counts if it begins with a title.
+    after: Option<Counter>,
+    /// It does, whatever stands next to it.
+    certain: bool,
+}
+
+impl Opening {
+    fn of(name: &str) -> Option<Self> {
+        let scan = Scan::of(name);
+        let chars = &scan.chars;
+        let i = scan.past_brackets();
+        let marked = *chars.get(i)? == '第';
+        if !marked && !chars[i].is_ascii_digit() {
+            return None;
+        }
+        let (e, nth) = scan.number(if marked { scan.blanks(i + 1) } else { i })?;
+        let u = if marked { scan.blanks(e) } else { e };
+        let unit = *chars.get(u).filter(|c| CHAPTER_UNITS.contains(**c))?;
+        let from = u + 1;
+        let gap = |c: &&char| c.is_whitespace() || **c == '_';
+        let start = from + chars[from..].iter().take_while(gap).count();
+        let words = &chars[start..];
+        let glued = start == from && words.first().is_some_and(|c| c.is_alphanumeric());
+        let goes_on = glued.then(|| words.strip_prefix(&['目']).unwrap_or(words));
+        // `第1話のぞみ` is what that chapter is called.
+        let is_title = goes_on.is_some_and(|w| {
+            let is_hiragana = |c: &char| ('\u{3041}'..='\u{309f}').contains(c);
+            matches!(w, ['の' | 'で', c, ..] if c.is_alphabetic() && !is_hiragana(c))
+        });
+
+        let opening = Opening {
+            unit,
+            nth,
+            is_signed: i > 0,
+            is_title,
+            is_word: glued && !marked && WORD_UNITS.contains(unit),
+            after: None,
+            certain: false,
+        };
+        let rest: String = scan.original[start..].iter().collect();
+        let Some(c) = counter(&rest) else {
+            return Some(opening);
+        };
+        let bracketed = words.starts_with(&['(']);
+        let is_volume = c.kind == Kind::Volume;
+        let is_word = WORD_UNITS.contains(unit);
+        // `第1夜-2` is a part of that night, and so is `第1夜 前編`. But no chapter
+        // has an `上巻`.
+        let is_half =
+            c.count.starts_with(['上', '中', '下', '前', '後']) && !c.count.ends_with('巻');
+        let is_note = c.count.starts_with('全') && (!is_volume || bracketed);
+        let certain = !is_half
+            && !is_note
+            && match unit {
+                '夜' if c.kind != Kind::Bare => true,
+                '夜' if c.prefix.is_empty() => start > from || bracketed,
+                _ if c.prefix.is_empty() || !glued => false,
+                // `2001夜物語 03`
+                _ if is_word && !marked => is_volume || c.tagged,
+                _ => is_volume && is_title,
+            };
+        let perhaps = glued
+            && !c.prefix.is_empty()
+            && if marked {
+                !is_half && (is_word || is_volume && words[0] == 'の')
+            } else {
+                is_word || !is_half && c.kind != Kind::Chapter
+            };
+        let title = rest.find(&c.prefix).map_or(0, |at| at + c.prefix.len());
+        let count: String = scan.original[..start].iter().collect();
+        Some(Opening {
+            after: (certain || perhaps || is_title).then(|| Counter {
+                prefix: tidy(&format!("{count}{}", &rest[..title])),
+                ..c
+            }),
+            certain,
+            ..opening
+        })
+    }
+}
+
 /// Find what `name` counts, if anything.
 pub fn counter(name: &str) -> Option<Counter> {
     let name = composed(name);
@@ -729,6 +815,9 @@ fn perhaps_counter(name: &str) -> Option<Counter> {
 }
 
 fn counted_in(name: &str) -> Option<Counter> {
+    if let Some(title) = Opening::of(name).filter(|o| o.certain) {
+        return title.after;
+    }
     let mut scan = Scan::of(name);
     let Some(total) = scan.total() else {
         return scan.count();
@@ -903,27 +992,101 @@ fn plain_where(s: &str, counts: impl Fn(&[char], std::ops::Range<usize>) -> bool
     }
 }
 
+const FORMATS: &[&str] = &[
+    "epub",
+    "pdf",
+    "zip",
+    "cbz",
+    "rar",
+    "cbr",
+    "jpg",
+    "jpeg",
+    "png",
+    "webp",
+    "avif",
+    "image",
+    "images",
+    "画像",
+    "単行本",
+    "本編",
+];
+
+/// What else people call a folder for the pages or the volumes of the one it
+/// lies in.
+const WRAPPERS: &[&str] = &[
+    "本",
+    "本体",
+    "本文",
+    "中身",
+    "漫画",
+    "マンガ",
+    "まんが",
+    "コミック",
+    "コミックス",
+    "書籍",
+    "電子書籍",
+    "自炊",
+    "スキャン",
+    "データ",
+    "元データ",
+    "ファイル",
+    "ページ",
+    "原稿",
+    "新しいフォルダ",
+    "新しいフォルダー",
+    "名称未設定フォルダ",
+    "book",
+    "books",
+    "comic",
+    "comics",
+    "manga",
+    "scan",
+    "scans",
+    "raw",
+    "raws",
+    "data",
+    "file",
+    "files",
+    "page",
+    "pages",
+    "img",
+    "imgs",
+    "pic",
+    "pics",
+    "picture",
+    "pictures",
+    "content",
+    "contents",
+    "original",
+    "originals",
+    "download",
+    "downloads",
+    "folder",
+    "newfolder",
+    "untitledfolder",
+    "tmp",
+    "temp",
+    "px",
+    "dpi",
+];
+
+/// `短編A/scan`, `潮風/data/第1巻`: a folder that says nothing about what is in it.
+/// Only its name tells, since `作者/作品` looks just the same: a word that is not
+/// known here is taken for a title.
+fn only_wraps(name: &str) -> bool {
+    fn known(words: &str) -> bool {
+        let known_after = |w: &&str| words.strip_prefix(w).is_some_and(known);
+        words.is_empty() || FORMATS.iter().chain(WRAPPERS).any(|w| known_after(w))
+    }
+    // `スキャン画像 (2)`, `jpg_1200px`
+    let mut words = plain(name).key;
+    words.retain(|c| !c.is_ascii_digit());
+    !words.is_empty() && known(&words)
+}
+
 /// `作品/epub/…`, `作品/高画質版/…`: a folder that says how its files were
 /// made and nothing about what they are. Returns which copy that makes them.
 fn only_files(name: &str) -> Option<String> {
-    const FORMATS: &[&str] = &[
-        "epub",
-        "pdf",
-        "zip",
-        "cbz",
-        "rar",
-        "cbr",
-        "jpg",
-        "jpeg",
-        "png",
-        "webp",
-        "avif",
-        "image",
-        "images",
-        "画像",
-        "単行本",
-        "本編",
-    ];
     if FORMATS.contains(&key(name).as_str()) {
         return Some(String::new());
     }
@@ -987,6 +1150,90 @@ impl Unit {
         (b.place.pack, b.place.loose) = (c.pack, c.loose);
         b.place.tagged = c.tagged;
         b
+    }
+}
+
+/// A folder as the walk sees it: without the folders below that have nothing to
+/// read in them, and past those that only wrap another.
+struct Dir<'a> {
+    path: String,
+    /// Where all this lies; deeper than `path` when there is nothing there but a
+    /// folder that wraps it.
+    at: String,
+    files: &'a [String],
+    archives: &'a [String],
+    pdfs: &'a [String],
+    subdirs: Vec<(&'a String, Dir<'a>)>,
+}
+
+impl<'a> Dir<'a> {
+    /// The folder called `name` at `path`, unless it is empty.
+    fn of(name: &str, path: &str, fs: &'a FsDir) -> Option<Self> {
+        let subdirs = fs.subdirs.iter();
+        let subdirs = subdirs.filter_map(|(n, d)| Some((n, Dir::of(n, &join(path, n), d)?)));
+        let mut dir = Dir {
+            path: path.to_string(),
+            at: path.to_string(),
+            files: &fs.files,
+            archives: &fs.archives,
+            pdfs: &fs.pdfs,
+            subdirs: subdirs.collect(),
+        };
+        if dir.subdirs.is_empty() && !dir.has_files() {
+            return None;
+        }
+        let is_wrapper = |(inner, d): &(&String, Dir)| !path.is_empty() && wraps(name, inner, d);
+        while dir.lone().is_some_and(is_wrapper) {
+            dir = Dir {
+                path: dir.path,
+                ..dir.subdirs.remove(0).1
+            };
+        }
+        Some(dir)
+    }
+
+    fn has_files(&self) -> bool {
+        !(self.files.is_empty() && self.archives.is_empty() && self.pdfs.is_empty())
+    }
+
+    /// The one folder in it, if there is nothing else.
+    fn lone(&self) -> Option<&(&'a String, Dir<'a>)> {
+        match &self.subdirs[..] {
+            [only] if !self.has_files() => Some(only),
+            _ => None,
+        }
+    }
+}
+
+/// Is all that is in the folder `outer`, the folder `inner`, only there to hold
+/// what `outer` names? A name that says something else is that of a work, and
+/// `outer` its author.
+fn wraps(outer: &str, inner: &str, dir: &Dir) -> bool {
+    if only_wraps(inner) || key(inner) == key(outer) {
+        return true;
+    }
+    match (counter(outer), counter(inner)) {
+        // `潮風 第1話/第1話`
+        (Some(a), Some(b)) => {
+            let of = |c: &Counter| key(&split_author(&c.prefix).0);
+            // `第1巻/潮風 第1巻` has its title inside only.
+            let is_same = b.prefix.is_empty() || of(&a) == of(&b);
+            // Nor is `第三章の女/第三章の女 第1話` the third chapter.
+            let is_title = a.label != a.count && key(inner).starts_with(&key(outer));
+            is_same
+                && !is_title
+                && a.kind != Kind::Bare
+                && a.kind == b.kind
+                && key(&a.count) == key(&b.count)
+        }
+        // `第1話/灯りの坂`: no author is called that, so the pages in there are the
+        // chapter. `10巻以上/潮風` is a shelf.
+        (Some(c), None) => {
+            let is_one = c.kind != Kind::Bare && !c.pack && !c.count.ends_with('部');
+            let is_word = c.count.ends_with(|u| WORD_UNITS.contains(u));
+            is_one && !is_word && c.label == c.count && Walk::is_leaf(dir)
+        }
+        _ => false,
     }
 }
 
@@ -1089,14 +1336,14 @@ impl Walk<'_> {
         }]
     }
 
-    fn images_unit(name: &str, path: &str, dir: &FsDir) -> Option<Unit> {
+    fn images_unit(name: &str, dir: &Dir) -> Option<Unit> {
         let first = dir.files.first()?;
         Some(Unit {
             name: name.to_string(),
-            path: path.to_string(),
-            cover: join(path, first),
+            path: dir.at.clone(),
+            cover: join(&dir.at, first),
             parts: vec![Part {
-                path: path.to_string(),
+                path: dir.at.clone(),
                 title: name.to_string(),
                 pages: dir.files.len(),
             }],
@@ -1104,16 +1351,16 @@ impl Walk<'_> {
         })
     }
 
-    fn is_leaf(dir: &FsDir) -> bool {
+    fn is_leaf(dir: &Dir) -> bool {
         !dir.files.is_empty()
             && dir.subdirs.is_empty()
             && dir.archives.is_empty()
             && dir.pdfs.is_empty()
     }
 
-    fn holds_volumes(dir: &FsDir) -> bool {
-        let dirs = dir.subdirs.iter().map(|(name, _)| name);
-        let mut names = dirs.chain(&dir.archives).chain(&dir.pdfs);
+    fn holds_volumes(dir: &Dir) -> bool {
+        let dirs = dir.subdirs.iter().map(|(name, _)| *name);
+        let mut names = dirs.chain(dir.archives).chain(dir.pdfs);
         // `上巻` and `後編` are parts of the volume they lie in.
         names.any(|n| {
             counter(n).is_some_and(|c| {
@@ -1123,16 +1370,18 @@ impl Walk<'_> {
     }
 
     /// One file or folder of pages after the other, no more folders below.
-    fn is_flat(dir: &FsDir) -> bool {
+    fn is_flat(dir: &Dir) -> bool {
         dir.subdirs.iter().all(|(_, d)| Self::is_leaf(d))
             && dir.subdirs.len() + dir.archives.len() + dir.pdfs.len() > 0
     }
 
     /// A counted folder whose children are all plain chapter folders reads as
     /// one volume with chapters inside.
-    fn volume_of_chapters(name: &str, path: &str, dir: &FsDir) -> Option<Unit> {
+    fn volume_of_chapters(name: &str, dir: &Dir) -> Option<Unit> {
         counter(name).filter(|c| c.kind == Kind::Volume && !c.pack)?;
-        if dir.subdirs.is_empty()
+        // `第1巻/scan` has one part.
+        let is_wrapped = Self::is_leaf(dir) && dir.at != dir.path;
+        if (dir.subdirs.is_empty() && !is_wrapped)
             || !dir.archives.is_empty()
             || !dir.pdfs.is_empty()
             || !dir.subdirs.iter().all(|(_, d)| Self::is_leaf(d))
@@ -1142,19 +1391,18 @@ impl Walk<'_> {
         }
         let mut parts = Vec::new();
         let mut cover = None;
-        if let Some(own) = Self::images_unit(name, path, dir) {
+        if let Some(own) = Self::images_unit(name, dir) {
             cover = Some(own.cover);
             parts.extend(own.parts);
         }
         for (child, d) in &dir.subdirs {
-            let p = join(path, child);
-            let unit = Self::images_unit(&composed(child), &p, d)?;
+            let unit = Self::images_unit(&composed(child), d)?;
             cover.get_or_insert(unit.cover);
             parts.extend(unit.parts);
         }
         Some(Unit {
             name: name.to_string(),
-            path: path.to_string(),
+            path: dir.path.clone(),
             parts,
             cover: cover?,
             edition: String::new(),
@@ -1162,7 +1410,7 @@ impl Walk<'_> {
     }
 
     /// Everything in `dir` that may be a volume of the folder called `name`.
-    fn gather(&mut self, name: &str, path: &str, dir: &FsDir, edition: &str, found: &mut Found) {
+    fn gather(&mut self, name: &str, dir: &Dir, edition: &str, found: &mut Found) {
         let title = key(&split_title(name).0);
         // `潮風/全12巻`, `潮風/潮風 第1-3巻`: a box around some of the volumes.
         let is_box = |other: &str| {
@@ -1172,17 +1420,17 @@ impl Walk<'_> {
             })
         };
         let from = found.units.len();
-        for file in dir.archives.iter().chain(&dir.pdfs) {
-            let p = join(path, file);
+        for file in dir.archives.iter().chain(dir.pdfs) {
+            let p = join(&dir.at, file);
             let units = self.archive_units(file, &p);
             if units.len() > 1 && !is_box(file) {
-                self.form(&composed(strip_archive_suffix(file)), &p, units.into(), 1);
+                let name = composed(strip_archive_suffix(file));
+                self.form(&name, &dir.path, &p, units.into(), 1);
             } else {
                 found.units.extend(units);
             }
         }
         for (child, d) in &dir.subdirs {
-            let p = join(path, child);
             let child = composed(child);
             let is_edition = |words: &String| {
                 let sibling = |n: &String| {
@@ -1192,9 +1440,9 @@ impl Walk<'_> {
                 let dirs = dir
                     .subdirs
                     .iter()
-                    .map(|(n, _)| n)
+                    .map(|(n, _)| *n)
                     .filter(|n| composed(n) != child);
-                let mut others = dirs.chain(&dir.archives).chain(&dir.pdfs).peekable();
+                let mut others = dirs.chain(dir.archives).chain(dir.pdfs).peekable();
                 words.is_empty() || others.peek().is_none() || others.any(sibling)
             };
             if let Some(words) = only_files(&child)
@@ -1203,7 +1451,7 @@ impl Walk<'_> {
                 .filter(is_edition)
             {
                 let words = tidy(&format!("{edition} {words}"));
-                if let Some(mut own) = Self::images_unit(name, &p, d) {
+                if let Some(mut own) = Self::images_unit(name, d) {
                     own.edition = words.clone();
                     if found.own.is_none() && !name.is_empty() {
                         found.own = Some(own);
@@ -1211,14 +1459,26 @@ impl Walk<'_> {
                         found.units.push(own);
                     }
                 }
-                self.gather(name, &p, d, &words, found);
-            } else if Self::is_leaf(d) {
-                found.units.extend(Self::images_unit(&child, &p, d));
-            } else if let Some(volume) = Self::volume_of_chapters(&child, &p, d) {
+                self.gather(name, d, &words, found);
+                continue;
+            }
+            if let Some(volume) = Self::volume_of_chapters(&child, d) {
                 found.units.push(volume);
+                continue;
+            }
+            // `潮風/完全版` is not called `完全版`.
+            let is_version =
+                !name.is_empty() && child.ends_with('版') && child.chars().count() <= 5;
+            let in_full = || format!("{} {child}", split_title(name).0);
+            if Self::is_leaf(d) {
+                // Nobody makes a folder like that for a chapter without a number.
+                found.is_shelf |= d.at != d.path;
+                let is_all = is_version && dir.lone().is_some();
+                let name = if is_all { in_full() } else { child.clone() };
+                found.units.extend(Self::images_unit(&name, d));
             } else if is_box(&child) {
-                found.units.extend(Self::images_unit(&child, &p, d));
-                self.gather(name, &p, d, edition, found);
+                found.units.extend(Self::images_unit(&child, d));
+                self.gather(name, d, edition, found);
             } else {
                 let holds_volumes = Self::holds_volumes(d);
                 let volume = counter(&child).filter(|c| c.kind == Kind::Volume);
@@ -1227,8 +1487,8 @@ impl Walk<'_> {
                     // `第1巻/上巻.zip` is a piece of the first volume.
                     Some(c) if !holds_volumes || c.count.ends_with('部') => {
                         let mut part = Found::default();
-                        found.units.extend(Self::images_unit(&child, &p, d));
-                        self.gather(&child, &p, d, edition, &mut part);
+                        found.units.extend(Self::images_unit(&child, d));
+                        self.gather(&child, d, edition, &mut part);
                         found.units.extend(part.own);
                         for mut u in part.units {
                             u.name = format!("{child} {}", base(&u.name));
@@ -1238,16 +1498,10 @@ impl Walk<'_> {
                     }
                     // `潮風 12巻/第1巻`: that is how many there are.
                     Some(c) if !c.pack && !c.prefix.is_empty() => {
-                        self.visit(&c.prefix, &p, d);
+                        self.visit(&c.prefix, &dir.path, d);
                     }
-                    // `潮風/完全版` is not called `完全版`.
-                    _ if child.ends_with('版')
-                        && child.chars().count() <= 5
-                        && !name.is_empty() =>
-                    {
-                        self.visit(&format!("{} {child}", split_title(name).0), &p, d);
-                    }
-                    _ => self.visit(&child, &p, d),
+                    _ if is_version => self.visit(&in_full(), &dir.path, d),
+                    _ => self.visit(&child, &dir.path, d),
                 }
                 found.is_shelf = true;
             }
@@ -1261,14 +1515,15 @@ impl Walk<'_> {
         }
     }
 
-    fn visit(&mut self, name: &str, path: &str, dir: &FsDir) {
+    fn visit(&mut self, name: &str, folder: &str, dir: &Dir) {
+        let path = &dir.path;
         let mut found = Found {
             own: (!path.is_empty())
-                .then(|| Self::images_unit(name, path, dir))
+                .then(|| Self::images_unit(name, dir))
                 .flatten(),
             ..Found::default()
         };
-        self.gather(name, path, dir, "", &mut found);
+        self.gather(name, dir, "", &mut found);
         found
             .units
             .sort_by(|a, b| bookq_core::natural_cmp(&a.name, &b.name));
@@ -1277,12 +1532,11 @@ impl Walk<'_> {
         } else {
             path.matches('/').count() + 1
         };
-        self.form(name, path, found, depth);
+        self.form(name, folder, path, found, depth);
     }
 
-    /// Turn what was found in one folder into works.
-    fn form(&mut self, name: &str, path: &str, found: Found, depth: usize) {
-        let folder = path.rsplit_once('/').map_or("", |(p, _)| p);
+    /// Turn what was found at `path`, in `folder`, into works.
+    fn form(&mut self, name: &str, folder: &str, path: &str, found: Found, depth: usize) {
         let (title, author) = split_title(name);
         let title_key = key(&title);
         let plain_key = plain_title(&title).key;
@@ -1293,6 +1547,7 @@ impl Walk<'_> {
         } = found;
         let mut counted: Vec<Option<Counter>> =
             units.iter().map(|u| counter(base(&u.name))).collect();
+        titles_that_count(&units, &mut counted, depth > 0);
         in_a_row(&units, &mut counted);
         // What the count is of; empty for this folder's own work.
         let group_key = |c: &Counter| {
@@ -1334,7 +1589,7 @@ impl Walk<'_> {
         // company to tell that they count.
         let most = mains.len() * 2 > units.len();
         let says_so = |c: &&Counter| {
-            let is_word = c.count.ends_with(['回', '夜', '幕', '節'])
+            let is_word = c.count.ends_with(|u| WORD_UNITS.contains(u))
                 || !c.count.starts_with('第')
                     && c.label[c.count.len()..].starts_with(char::is_alphanumeric);
             !c.prefix.is_empty() || (c.kind != Kind::Bare && (!is_word || mains.len() > 1 || most))
@@ -1520,6 +1775,59 @@ fn in_a_row(units: &[Unit], counted: &mut [Option<Counter>]) {
     }
 }
 
+/// `48幕の秘密 2` may be the second of `48幕の秘密` or a part of the 48th act. It is
+/// the second where there is a third, unless there is a 47th or 49th act too.
+/// `is_work`: the folder they lie in has a name of its own.
+fn titles_that_count(units: &[Unit], counted: &mut [Option<Counter>], is_work: bool) {
+    let openings: Vec<Option<Opening>> = units
+        .iter()
+        .map(|u| Opening::of(strip_archive_suffix(base(&u.name))))
+        .collect();
+    let mut taken: HashSet<(char, i64)> = HashSet::new();
+    let mut alike: HashMap<String, HashSet<&str>> = HashMap::new();
+    for o in openings.iter().flatten() {
+        taken.insert((o.unit, o.nth as i64));
+        if let Some(c) = &o.after {
+            alike.entry(key(&c.prefix)).or_default().insert(&c.count);
+        }
+    }
+    // `第1-2話` begins with no single one.
+    for c in counted.iter().flatten().filter(|c| c.pack) {
+        if let Some(unit) = c.count.chars().last() {
+            taken.extend([(unit, c.from as i64), (unit, c.to as i64)]);
+        }
+    }
+    // The first volume often has no number.
+    for u in units {
+        if let Some(counts) = alike.get_mut(&key(&u.title())) {
+            counts.insert("");
+        }
+    }
+    for (o, counted) in openings.iter().zip(counted) {
+        let Some(o) = o else {
+            continue;
+        };
+        let n = o.nth as i64;
+        let in_a_row = [n - 1, n + 1].iter().any(|&n| taken.contains(&(o.unit, n)));
+        let has_company = |c: &Counter| alike[&key(&c.prefix)].len() > 1;
+        if in_a_row {
+            continue;
+        }
+        // `第3話の風` is the third next to a first or a fifth, and `潮風/第1話の坂`
+        // may be all there is so far.
+        let others = || taken.iter().any(|&(unit, m)| unit == o.unit && m != n);
+        let is_chapter = || others() || is_work && units.len() == 1 && o.after.is_none();
+        if o.is_title && !is_chapter() || n > 1 && o.after.as_ref().is_some_and(has_company) {
+            counted.clone_from(&o.after);
+        } else if o.after.is_none()
+            && (o.is_signed && WORD_UNITS.contains(o.unit) || o.is_word && n > 1 && !others())
+        {
+            // `[作者] 2001夜物語` is a title: there is no other to count for.
+            *counted = None;
+        }
+    }
+}
+
 impl From<Vec<Unit>> for Found {
     fn from(units: Vec<Unit>) -> Self {
         Found {
@@ -1627,11 +1935,20 @@ const EXTRAS: &[&str] = &[
     "special",
 ];
 
-/// Put the books of a work in reading order, each volume once.
-fn settle(w: &mut Work) {
+/// Put the books of a work in reading order, each volume once. Whoever leaves
+/// some of them out has the rest settled again: a copy may have to be read now.
+pub fn settle(w: &mut Work) {
+    let mut had_others = false;
+    for b in &mut w.books {
+        if let Some((label, kind)) = b.place.found.take() {
+            (b.label, b.kind, b.of) = (label, kind, None);
+            had_others = true;
+        }
+    }
     // One book that ends in a number is called that: `区画13`.
     if let [b] = &mut w.books[..] {
-        if b.kind == Kind::Bare && !b.place.titled && !b.place.tagged && b.place.name != b.label {
+        let is_name = b.place.name != b.label && !had_others;
+        if b.kind == Kind::Bare && !b.place.titled && !b.place.tagged && is_name {
             w.title = split_author(&b.place.name).0;
             b.label = w.title.clone();
         }
@@ -1890,7 +2207,8 @@ fn settle(w: &mut Work) {
     let mut books = Vec::with_capacity(n);
     let mut copies = Vec::new();
     for (i, mut b) in std::mem::take(&mut w.books).into_iter().enumerate() {
-        b.label.clone_from(&labels[i]);
+        let label = std::mem::replace(&mut b.label, labels[i].clone());
+        b.place.found = Some((label, b.kind));
         if !copy[i] {
             books.push(b);
             continue;
@@ -1919,7 +2237,9 @@ pub fn resolve(fs: &FsDir, tree: &[Node], is_empty: impl Fn(&str) -> bool) -> Ve
         archives,
         out: Vec::new(),
     };
-    walk.visit("", "", fs);
+    if let Some(root) = Dir::of("", "", fs) {
+        walk.visit("", "", &root);
+    }
     // Something unreadable is worth a word when it is certainly damaged, or
     // when a volume is missing where it lies.
     for w in &mut walk.out {
@@ -2618,6 +2938,48 @@ mod tests {
         assert_eq!(of("第3巻"), None);
     }
 
+    #[test]
+    fn a_copy_is_read_once_the_others_are_left_out() {
+        let mut works = resolve(
+            &files(&[
+                ("潮風/第1巻", 180),
+                ("潮風/第2巻", 180),
+                ("潮風/第2巻 別版", 180),
+                ("潮風/第1-2巻", 360),
+                ("潮風/第3巻", 180),
+            ]),
+            &[],
+            |_| false,
+        );
+        let w = &mut works[0];
+        let told = |w: &Work| -> Vec<(String, Kind, Option<String>)> {
+            let books = w.books.iter();
+            books
+                .map(|b| (b.label.clone(), b.kind, b.of.clone()))
+                .collect()
+        };
+        let all = told(w);
+        settle(w);
+        assert_eq!(told(w), all, "nothing was left out");
+
+        w.books.retain(|b| b.path != "潮風/第2巻");
+        settle(w);
+        let row = |label: &str, kind, of: Option<&str>| (label.into(), kind, of.map(Into::into));
+        assert_eq!(
+            told(w),
+            [
+                row("第1巻", Kind::Volume, None),
+                row("第2巻 別版", Kind::Volume, None),
+                row("第3巻", Kind::Volume, None),
+                row("第1-2巻", Kind::Alternate, Some("潮風/第2巻 別版")),
+            ]
+        );
+        w.books.retain(|b| b.path.ends_with("-2巻"));
+        settle(w);
+        assert_eq!(told(w), [row("第1-2巻", Kind::Volume, None)]);
+        assert_eq!(w.title, "潮風");
+    }
+
     // ── nothing leaves the reading order without good reason ─────────────────
 
     /// The works, each with what is read one after the other.
@@ -2946,6 +3308,338 @@ mod tests {
         assert_eq!(counter("潮風<新装版>"), None);
     }
 
+    // ── folders that say nothing, titles that seem to count ──────────────────
+
+    /// The works as `[author] title: book, book`. A path that ends with a slash
+    /// is an empty folder.
+    fn told(paths: &[&str]) -> Vec<String> {
+        let book = |p: &&str| match p.strip_suffix('/') {
+            Some(empty) => (empty.to_string(), 0),
+            None => (p.to_string(), 180),
+        };
+        let (fs, tree) = library(&paths.iter().map(book).collect::<Vec<_>>());
+        let mut all: Vec<_> = resolve(&fs, &tree, |_| false)
+            .into_iter()
+            .map(|w| {
+                let by = w.author.map_or(String::new(), |a| format!("[{a}] "));
+                let books: Vec<_> = w.books.into_iter().map(|b| b.label).collect();
+                format!("{by}{}: {}", w.title, books.join(", "))
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_folder_with_nothing_to_read_in_it_changes_nothing() {
+        let volumes = ["潮風/第1巻/第1話", "潮風/第2巻/第1話"];
+        for empty in [
+            "潮風/第1巻/空/",
+            "潮風/第1巻/空/中/奥/",
+            "潮風/第2巻/第2話/",
+            "潮風/第3巻/",
+            "潮風/第1巻/第1話/空/",
+            "潮風/空/",
+            "空/中/",
+        ] {
+            let paths = [volumes[0], volumes[1], empty];
+            assert_eq!(told(&paths), ["潮風: 第1巻, 第2巻"], "{empty}");
+        }
+        assert_eq!(told(&["短編A/scan", "短編A/空/"]), ["短編A: 短編A"]);
+        assert_eq!(
+            told(&["潮風/第1巻/第1話.zip", "潮風/第2巻", "潮風/第1巻/空/"]),
+            told(&["潮風/第1巻/第1話.zip", "潮風/第2巻"])
+        );
+        assert_eq!(told(&["空/中/", "何もない/"]), [""; 0]);
+    }
+
+    #[test]
+    fn a_folder_that_only_wraps_another_is_no_title() {
+        for (paths, want) in [
+            (&["短編A/本"][..], "短編A: 短編A"),
+            (&["短編A/scan"], "短編A: 短編A"),
+            (&["短編A/Scans (2)"], "短編A: 短編A"),
+            (&["短編A/スキャン画像"], "短編A: 短編A"),
+            (&["短編A/新しいフォルダー/jpg_1200px"], "短編A: 短編A"),
+            (&["短編A/短編A"], "短編A: 短編A"),
+            (&["作者/短編A/scan"], "短編A: 短編A"),
+            (&["[春野] 短編A/data"], "[春野] 短編A: 短編A"),
+            (&["潮風/data/第1巻"], "潮風: 第1巻"),
+            (&["潮風/data/第1巻.zip"], "潮風: 第1巻"),
+            (
+                &["潮風/data/第1巻", "潮風/data/第2巻"],
+                "潮風: 第1巻, 第2巻",
+            ),
+            (
+                &["潮風/scan/本/第1巻/jpg", "潮風/scan/本/第2巻/jpg"],
+                "潮風: 第1巻, 第2巻",
+            ),
+            (
+                &["潮風/第1巻/第1巻", "潮風/第2巻/第2巻"],
+                "潮風: 第1巻, 第2巻",
+            ),
+            (
+                &["潮風/第1話/scan", "潮風/第2話/scan"],
+                "潮風: 第1話, 第2話",
+            ),
+            (
+                &["潮風/第1話/雨宿り", "潮風/第2話/始まりの朝"],
+                "潮風: 第1話, 第2話",
+            ),
+            (
+                &["潮風 第1巻/scan", "潮風 第2巻/scan"],
+                "潮風: 第1巻, 第2巻",
+            ),
+        ] {
+            assert_eq!(told(paths), [want], "{paths:?}");
+        }
+    }
+
+    /// `作者/作品` looks just like `作品/本`: only the names tell them apart.
+    #[test]
+    fn the_inner_folder_is_the_title_where_it_says_more() {
+        for (paths, want) in [
+            (&["冬木/潮風"][..], &["潮風: 潮風"][..]),
+            (&["冬木/潮風/第1巻"], &["潮風: 第1巻"]),
+            (&["冬木/orange"], &["orange: orange"]),
+            (&["冬木/ソラニン/第1巻"], &["ソラニン: 第1巻"]),
+            (&["冬木/本の虫"], &["本の虫: 本の虫"]),
+            (&["冬木/Scandal"], &["Scandal: Scandal"]),
+            // Neither a year nor the number of an event is called what lies in it.
+            (&["2024/潮風"], &["潮風: 潮風"]),
+            (&["第101回/潮風"], &["潮風: 潮風"]),
+            // A number is a volume.
+            (&["潮風/第1巻"], &["潮風: 第1巻"]),
+            (&["潮風/01"], &["潮風: 01"]),
+            // Only the inner one has the title.
+            (&["2024/01/潮風 01"], &["潮風: 01"]),
+            (&["第1巻/潮風 第1巻"], &["潮風: 第1巻"]),
+            (
+                &["冬木/第三章の女/第三章の女 第1話"],
+                &["第三章の女: 第1話"],
+            ),
+            (
+                &["2024/年鑑 2024/第1巻", "2024/年鑑 2024/第2巻"],
+                &["年鑑 2024: 第1巻, 第2巻"],
+            ),
+            // A shelf may be called by a number of volumes.
+            (
+                &["10巻以上/潮風/潮風 01.zip", "10巻以上/潮風/潮風 02.zip"],
+                &["潮風: 01, 02"],
+            ),
+            (&["10巻以上/潮風/01", "10巻以上/潮風/02"], &["潮風: 01, 02"]),
+            (
+                &["vol1/冬木/潮風/第1話", "vol1/冬木/潮風/第2話"],
+                &["潮風: 第1話, 第2話"],
+            ),
+            // There is more than what the folder wraps.
+            (&["冬木/本", "冬木/潮風"], &["本: 本", "潮風: 潮風"]),
+        ] {
+            assert_eq!(told(paths), want, "{paths:?}");
+        }
+    }
+
+    #[test]
+    fn past_a_wrapper_paths_are_those_on_disk() {
+        let read = |paths: &[(&str, usize)]| {
+            let w = resolve(&files(paths), &[], |_| false).remove(0);
+            let b = &w.books[0];
+            let parts: Vec<_> = b.parts.iter().map(|p| p.path.clone()).collect();
+            (w.title, w.folder, b.path.clone(), b.cover.clone(), parts)
+        };
+        let of = |title: &str, folder: &str, path: &str, part: &str| {
+            let cover = format!("{part}/001.jpg");
+            let [title, folder, path] = [title, folder, path].map(str::to_string);
+            (title, folder, path, cover, vec![part.to_string()])
+        };
+        assert_eq!(
+            read(&[("作者/短編A/scan", 3)]),
+            of("短編A", "作者", "作者/短編A/scan", "作者/短編A/scan")
+        );
+        assert_eq!(
+            read(&[("潮風/data/第1巻", 3)]),
+            of("潮風", "", "潮風/data/第1巻", "潮風/data/第1巻")
+        );
+        // A volume keeps the path that reading positions know it by.
+        assert_eq!(
+            read(&[("潮風/第1巻/scan", 3)]),
+            of("潮風", "", "潮風/第1巻", "潮風/第1巻/scan")
+        );
+        // Works lie side by side in the folder that has a name, so that they
+        // are one where they are the same.
+        assert_eq!(
+            told(&["冬木/漫画/潮風 第1巻", "冬木/漫画/[冬木] 潮風/第2巻"]),
+            ["[冬木] 潮風: 第1巻, 第2巻"]
+        );
+        let paths = [("冬木/漫画/潮風/第1巻", 3), ("冬木/漫画/短編A", 3)];
+        let works = resolve(&files(&paths), &[], |_| false);
+        assert_eq!(works.len(), 2);
+        assert!(works.iter().all(|w| w.folder == "冬木"));
+    }
+
+    #[test]
+    fn a_title_may_begin_with_a_count() {
+        for title in [
+            "2001夜物語",
+            "千一夜物語",
+            "第七夜",
+            "48幕の秘密",
+            "第三章の女",
+            "7話で終わる恋",
+            "一話完結",
+            "8回目のプロポーズ",
+            "第8回目のプロポーズ",
+        ] {
+            let pair = |a: &str, b: &str| {
+                let paths = [a, b].map(|n| format!("{title}{n}"));
+                told(&paths.each_ref().map(String::as_str))
+            };
+            for (a, b) in [
+                (" 1巻", " 2巻"),
+                (" 第1巻", " 第2巻"),
+                ("_第01巻.zip", "_第02巻.zip"),
+                (" 01.zip", " 02.zip"),
+                (" 上巻", " 下巻"),
+                ("/第1巻", "/第2巻"),
+            ] {
+                let label = |s: &str| strip_archive_suffix(s)[1..].to_string();
+                let want = format!("{title}: {}, {}", label(a), label(b));
+                assert_eq!(pair(a, b), [want], "{title}{a}");
+            }
+            // Alone, by its author, and among other books.
+            assert_eq!(told(&[&format!("{title} 1巻")]), [format!("{title}: 1巻")]);
+            assert_eq!(
+                told(&[&format!("[春野] {title} 1巻.zip")]),
+                [format!("[春野] {title}: 1巻")]
+            );
+            assert_eq!(
+                told(&[&format!("[春野] {title}.zip"), "潮風.zip"]),
+                [format!("[春野] {title}: {title}"), "潮風: 潮風".to_string()]
+            );
+            let beside = told(&[&format!("春野/{title} 1巻"), "春野/潮風", "春野/短編A"]);
+            assert!(beside.contains(&format!("{title}: 1巻")), "{beside:?}");
+            assert_eq!(beside.len(), 3, "{beside:?}");
+        }
+        // A bare number counts once there is another, as in every other title.
+        for title in ["潮風", "千一夜物語", "2001夜物語"] {
+            let names = [1, 2].map(|n| format!("{title} {n}"));
+            assert_eq!(told(&[&names[0]]), [format!("{title} 1: {title} 1")]);
+            assert_eq!(told(&[&names[0], &names[1]]), [format!("{title}: 1, 2")]);
+        }
+        for (paths, want) in [
+            (
+                &["100話物語 1巻", "100話物語 2巻"][..],
+                "100話物語: 1巻, 2巻",
+            ),
+            (
+                &["100話物語 01.zip", "100話物語 02.zip"],
+                "100話物語: 01, 02",
+            ),
+            // Below the name of the author.
+            (&["春野/2001夜物語.zip"], "2001夜物語: 2001夜物語"),
+            (
+                &["春野/2001夜物語.zip", "春野/2001夜物語 2.zip"],
+                "2001夜物語: 2001夜物語, 2",
+            ),
+            (
+                &["春野/2001夜物語 1巻.zip", "春野/2001夜物語 2巻.zip"],
+                "2001夜物語: 1巻, 2巻",
+            ),
+        ] {
+            assert_eq!(told(paths), [want]);
+        }
+    }
+
+    #[test]
+    fn a_chapter_that_goes_on_after_its_count_is_still_a_chapter() {
+        for name in [
+            "第1話 はじまり",
+            "第1話はじまり",
+            "第1話のぞみ",
+            "1話",
+            "12話「題」",
+            "第三幕",
+            "第三幕 夜の部",
+            "第1章 第1話",
+            "第1夜-1",
+            "第1夜 前編",
+            "第3話 2人の約束",
+            "第1話 v2",
+        ] {
+            let (kind, prefix, label) = c(name).unwrap();
+            assert_eq!((kind, prefix.as_str()), (Kind::Chapter, ""), "{name}");
+            assert_eq!(label, name);
+        }
+        // One after the other, they count whatever they are called.
+        for names in [
+            ["第1章の女", "第2章の男", "第3章の家"],
+            [
+                "第1章旅立ち編 第1巻",
+                "第2章帰郷編 第1巻",
+                "第3章再会編 第1巻",
+            ],
+            ["第1話はじまり 前編", "第1話はじまり 後編", "第2話"],
+            // Some are missing, some come in a pack.
+            ["第1話", "第3話の風", "第5話"],
+            ["第1話の坂", "第3話の風", "第5話の海"],
+            ["第1-2話", "第3話の風", "第4-5話"],
+        ] {
+            let paths = names.map(|n| format!("潮風/{n}"));
+            assert_eq!(
+                told(&paths.each_ref().map(String::as_str)),
+                [format!("潮風: {}", names.join(", "))]
+            );
+        }
+        // The first is there before the second.
+        assert_eq!(told(&["潮風/第1話の坂.zip"]), ["潮風: 第1話の坂"]);
+        assert_eq!(
+            told(&["潮風/1回戦.zip", "潮風/2回戦.zip", "潮風/4回戦.zip"]),
+            ["潮風: 1回, 2回, 4回"]
+        );
+    }
+
+    #[test]
+    fn chapters_packed_one_by_one_stay_in_their_volume() {
+        for empty in ["潮風/第1巻/空/", "潮風/第3巻/"] {
+            let paths = [
+                "潮風/第1巻/第1話.zip",
+                "潮風/第1巻/第2話.zip",
+                "潮風/第2巻/第3話.zip",
+                "潮風/第3巻.zip",
+                empty,
+            ];
+            let want = "潮風: 第1巻 第1話, 第1巻 第2話, 第2巻 第3話, 第3巻";
+            assert_eq!(told(&paths), [want]);
+        }
+    }
+
+    #[test]
+    fn a_number_at_the_end_may_belong_to_the_title() {
+        for name in ["モブサイコ100", "ゴルゴ13"] {
+            for path in [name.to_string(), format!("{name}.zip")] {
+                assert_eq!(told(&[&path]), [format!("{name}: {name}")]);
+                let paths = [&path, "潮風 1巻.zip", "潮風 2巻.zip"];
+                assert!(told(&paths).contains(&format!("{name}: {name}")), "{path}");
+            }
+            let volumes = [1, 2].map(|n| format!("{name} {n}巻.zip"));
+            assert_eq!(
+                told(&volumes.each_ref().map(String::as_str)),
+                [format!("{name}: 1巻, 2巻")]
+            );
+        }
+    }
+
+    #[test]
+    fn two_authors_may_have_chosen_the_same_title() {
+        for end in ["", ".zip", " 第1巻.zip"] {
+            let paths = ["作者A", "作者B"].map(|a| format!("[{a}] 花{end}"));
+            let works = told(&paths.each_ref().map(String::as_str));
+            assert_eq!(works.len(), 2, "{end}");
+            assert!(works[0].starts_with("[作者A] 花: "), "{works:?}");
+            assert!(works[1].starts_with("[作者B] 花: "), "{works:?}");
+        }
+    }
+
     /// Every title, with every way to number volumes and every note after it:
     /// all are there, in one work, one after the other.
     #[test]
@@ -2959,6 +3653,10 @@ mod tests {
             "3月の坂",
             "コピーキャット",
             "灯りの坂 ~雨宿り編",
+            "2001夜物語",
+            "48幕の秘密",
+            "第三章の女",
+            "8回目のプロポーズ",
         ];
         let kanji = [
             "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一",

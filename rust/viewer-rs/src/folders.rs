@@ -244,6 +244,10 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
 /// reorganised archives while we were down) → full rebuild + prev+1 swap.
 /// Self-healing with a brief stale window — semantically a TTL expiry.
 fn snapshot_path() -> PathBuf {
+    if cfg!(test) {
+        // They run side by side, each with a library of its own.
+        return PathBuf::from("/nonexistent/index-snapshot.json");
+    }
     PathBuf::from(std::env::var("BOOKQ_STATE_DIR").unwrap_or_else(|_| "/var/lib/bookq".into()))
         .join("index-snapshot.json")
 }

@@ -85,7 +85,7 @@ export interface paths {
          * 蔵書を作品と巻に解決した一覧（棚のデータ源）
          * @description フォルダ名の規約を読み解いた結果を返す。1 作品の中身は話数・巻数順。
          *     巻は 1 冊として開ける単位で、複数フォルダ（章）に分かれていれば
-         *     `parts` に読む順で入る。非表示の作品は既定で除く。
+         *     `parts` に読む順で入る。非表示の巻は既定で除く。
          */
         get: operations["listWorks"];
         put?: never;
@@ -132,7 +132,8 @@ export interface paths {
          *     ように、幅 240px の JPEG を全ページぶんまとめて返す。形式は
          *     リトルエンディアンの `u32` でページ数、続けて各ページのバイト数
          *     （`u32` ×ページ数）、その後に JPEG をページ順に連結したもの。
-         *     読めないページの長さは 0。`book` の測定と同時に作られる。
+         *     読めないページの長さは 0。`book` の測定と同時に作られ、サーバーから
+         *     消えていれば要求されたときに作り直す。
          */
         get: operations["getBookPreviews"];
         put?: never;
@@ -547,7 +548,7 @@ export interface components {
             author: string | null;
             /** @description 作品をまとめているフォルダ。最上位なら空 */
             folder: string;
-            /** @description 隠すときに `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ */
+            /** @description 隠すとき（`hidden=only` では戻すとき）に `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ */
             roots: string[];
             books: {
                 path: string;
@@ -928,7 +929,7 @@ export interface operations {
     listWorks: {
         parameters: {
             query?: {
-                /** @description `only` なら非表示の作品だけを返す（戻すための画面用） */
+                /** @description `only` なら非表示の巻だけを、作品ごとに返す（戻すための画面用） */
                 hidden?: "only";
             };
             header?: {
@@ -967,7 +968,7 @@ export interface operations {
             query: {
                 /** @description `/api/v1/works` の `books[].path` */
                 path: string;
-                /** @description 測定完了を待つ上限（ミリ秒）。既定 0 */
+                /** @description 測定完了を待つ上限（ミリ秒）。既定 0。0 より大きければ先に測る */
                 wait?: number;
             };
             header?: {
@@ -1053,7 +1054,7 @@ export interface operations {
     getReaderState: {
         parameters: {
             query?: {
-                /** @description 前回受け取った `rev`。それより後に書かれたものだけ返す */
+                /** @description 前回受け取った `rev`。それより後に書かれたものだけ返す。いまの `rev` より大きければ全部返す */
                 since?: number;
             };
             header?: never;

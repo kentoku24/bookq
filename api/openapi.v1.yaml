@@ -293,12 +293,12 @@ paths:
       description: |
         フォルダ名の規約を読み解いた結果を返す。1 作品の中身は話数・巻数順。
         巻は 1 冊として開ける単位で、複数フォルダ（章）に分かれていれば
-        `parts` に読む順で入る。非表示の作品は既定で除く。
+        `parts` に読む順で入る。非表示の巻は既定で除く。
       parameters:
         - name: hidden
           in: query
           schema: {type: string, enum: [only]}
-          description: "`only` なら非表示の作品だけを返す（戻すための画面用）"
+          description: "`only` なら非表示の巻だけを、作品ごとに返す（戻すための画面用）"
         - name: If-None-Match
           in: header
           schema: {type: string}
@@ -370,7 +370,7 @@ paths:
         - name: wait
           in: query
           schema: {type: integer, minimum: 0, maximum: 25000}
-          description: 測定完了を待つ上限（ミリ秒）。既定 0
+          description: 測定完了を待つ上限（ミリ秒）。既定 0。0 より大きければ先に測る
         - name: If-None-Match
           in: header
           schema: {type: string}
@@ -425,7 +425,8 @@ paths:
         ように、幅 240px の JPEG を全ページぶんまとめて返す。形式は
         リトルエンディアンの `u32` でページ数、続けて各ページのバイト数
         （`u32` ×ページ数）、その後に JPEG をページ順に連結したもの。
-        読めないページの長さは 0。`book` の測定と同時に作られる。
+        読めないページの長さは 0。`book` の測定と同時に作られ、サーバーから
+        消えていれば要求されたときに作り直す。
       parameters:
         - name: path
           in: query
@@ -473,7 +474,7 @@ paths:
         - name: since
           in: query
           schema: {type: integer, minimum: 0, maximum: 9007199254740991}
-          description: 前回受け取った `rev`。それより後に書かれたものだけ返す
+          description: 前回受け取った `rev`。それより後に書かれたものだけ返す。いまの `rev` より大きければ全部返す
       responses:
         "200":
           description: 書かれた順の項目
@@ -1730,7 +1731,7 @@ components:
         roots:
           type: array
           items: {type: string}
-          description: 隠すときに `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ
+          description: 隠すとき（`hidden=only` では戻すとき）に `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ
         books:
           type: array
           items:
