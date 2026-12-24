@@ -17,7 +17,7 @@
 
 ## 2 層のデグレ検知
 
-1. **CI（決定的指標）** `tests/test_perf_budget.py` — `/api/folders` ボディ転送 2 回（shallow `?depth=1` 先行 + full 追従）・gzip 比、
+1. **CI（決定的指標）** `tests/test_perf_budget.py` — `/api/v1/tree` ボディ転送 2 回（shallow `?depth=1` 先行 + full 追従）・gzip 比、
    本を開いた直後の `/image/` リクエスト数 = `PREFETCH_AHEAD + 1`、ページ送り 10 回で long task 0。
    `tests/test_frontend_perf_lifecycle.py` — 起動リクエスト回数・warm 304 再検証の結合・
    生成ガード・worker/idle 永続化・viewport prefetch 選択の決定的カバレッジ。
@@ -66,7 +66,7 @@ iOS Simulator の Safari（WebKit）でも同じ `app/perf/thumbnail-probe.js` �
 `/image` `/thumb` は gzip 対象外・リサイズ無し。`/api` `/static` `/sw.js` は gzip（`app/compression.py`）。
 静的アセットは `Cache-Control: no-cache` + ETag（`app/static_files.py`）。
 
-`/api/folders` の ETag はペイロードのダイジェストのみ（index キャッシュの timestamp を含まない）ため
+`/api/v1/tree` の ETag はペイロードのダイジェストのみ（index キャッシュの timestamp を含まない）ため
 5 分の index キャッシュ TTL をまたいでも回転しない。直列化済みボディも index キャッシュの世代ごとに
 1 回だけ作り（`request.app.state.folders_body_cache`）、200/304 とも再シリアライズしない（#196）。
 
@@ -80,7 +80,7 @@ iOS Simulator の Safari（WebKit）でも同じ `app/perf/thumbnail-probe.js` �
 |---|---|---|---|---|
 | 軽量 display-complete（合否点、単一カバー `?w=200` 全件 `img.complete`） | 1075.9ms | 359.4ms | 128.0ms | 224.4ms |
 | first-tile | 56.3ms | 149.3ms | 43.4ms | 60.8ms |
-| `/api/folders` TTFB（shallow `?depth=1` 先行 + full 追従） | 8.0ms | 1.4ms | 1.8ms | 2.5ms |
+| `/api/v1/tree` TTFB（shallow `?depth=1` 先行 + full 追従） | 8.0ms | 1.4ms | 1.8ms | 2.5ms |
 | `/thumb` 数 / 転送量 | 168 / 108470B | 176 / 117558B | 167 / 108470B | 176 / 117558B |
 
 - 中央値が上がるのは極小合成ツリーのノイズ床（2段階fetchの往復が勝つのは実データcold）。
@@ -94,7 +94,7 @@ iOS Simulator の Safari（WebKit）でも同じ `app/perf/thumbnail-probe.js` �
 
 - [ ] 軽量 display-complete 中央値 ___ ms（<5000ms で合否、D3記録付き）
 - [ ] first-tile 中央値 ___ ms（副目標 ≤1000ms）
-- [ ] `/api/folders` TTFB + bytes 中央値 ___ ms / ___ B
+- [ ] `/api/v1/tree` TTFB + bytes 中央値 ___ ms / ___ B
 - [ ] `/thumb` 数 + bytes（軽量 / 追従分離）中央値 ___ / ___ B
 - [ ] `screenshot.png` を `.omo/evidence/root-perf-final/` に保存
 - 手順は `.omo/evidence/root-perf-final/baseline.md` の Real-device runbook に固定。

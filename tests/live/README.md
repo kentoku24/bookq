@@ -1,7 +1,7 @@
 # Live-library regression (PR-review time, #31)
 
 Runs the app against a REAL library without recording anything about it:
-folders are discovered at runtime via `/api/folders` and addressed only by
+folders are discovered at runtime via `/api/v1/tree` and addressed only by
 sha1 hash ID, so no real title/folder name can leak into code, logs, or
 reports. Collected only when `BOOKQ_LIVE_ROOT` is set; plain `pytest tests/`
 is unaffected.

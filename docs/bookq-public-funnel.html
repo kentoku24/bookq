@@ -5665,7 +5665,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         </div>
         <ul>
           <li>有効化: nodeAttrs `funnel` 承認 → .env に TS_FUNNEL=1 → ./prd.sh up</li>
-          <li>prd.sh は viewer healthcheck → 公開 URL /api/health まで自動 verify</li>
+          <li>prd.sh は viewer healthcheck → 公開 URL /api/v1/health まで自動 verify</li>
           <li>閉塞: TS_FUNNEL を外して prd.sh up → entrypoint が funnel off を明示 (entrypoint.sh:94-96)</li>
         </ul>
       </div>

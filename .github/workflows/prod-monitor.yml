@@ -100,8 +100,8 @@ jobs:
              using the bundle plus repo docs (docs/deployment.md describes the
              architecture and past incidents such as the 502 network issue).
           3. You may re-probe the public endpoints yourself (unauthenticated
-             checks only: /api/health, /api/v1/health, /api/version, /,
-             /auth/login, /api/folders expecting 401, /static/sw.js,
+             checks only: /api/v1/health, /api/v1/version, /,
+             /auth/login, /api/v1/tree expecting 401, /static/sw.js,
              /static/app.js).
           4. Post your findings as ONE comment on that issue via
              `gh issue comment <that number>` covering: verdict, most likely

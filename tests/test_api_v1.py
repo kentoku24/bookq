@@ -2,8 +2,8 @@
 
 Covers the normalized envelopes ({kind, nodes, generation} for tree,
 {folder, images} for images), per-folder reading-position LWW semantics,
-and v0↔v1 store interplay (v0 sees the global newest; its single-slot
-stale/tombstone contract is preserved).
+The v0 routes are retired (#212); remaining v0 semantics live only in
+`PositionBook` conformance vectors (`api/vectors/positions-cases.json`).
 """
 
 import json

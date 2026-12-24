@@ -7,7 +7,7 @@ which covers both `load` and `error`), then prints numeric logs for
 
 - display-complete ms (from `window.__cc_markTopStart`)
 - tile image count
-- `/api/folders` duration ms
+- `/api/v1/tree` duration ms
 - `/image/*` request count + transfer bytes
 
 Visibility checks use `getBoundingClientRect` (no `IntersectionObserver`).
@@ -143,7 +143,7 @@ def _non_lazy_tile_img_count(page) -> int:
 
 
 # First paint must fetch shallow folders
-# (`/api/folders?...depth=1`) BEFORE the first `/thumb` request, so visible
+# (`/api/v1/tree?...depth=1`) BEFORE the first `/thumb` request, so visible
 # covers start from the cheap shallow snapshot. Order comes from
 # `performance.getEntriesByType("resource")` start times.
 def _resource_start_times(page) -> list:
@@ -166,7 +166,7 @@ def test_top_covers_use_thumbnails(server, browser):
         srcs = _tile_img_srcs(page)
         print(f"[top-display-perf] thumb_src_sample={srcs[:3]}")
         assert len(srcs) > 0
-        # /api/thumb-sprite is the composed variant of the same thumbnail
+        # /api/v1/thumb-sprite is the composed variant of the same thumbnail
         # pipeline (multi-thumb tiles render one sheet img, not 9 /thumb/ imgs).
         non_thumb = [
             s

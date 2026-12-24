@@ -10,7 +10,7 @@ Covers:
  ③ download → offline → viewer shows all pages (including __spacer__ chapter)
  ④ delete → offline shows not cached
  ⑤ storage bar updates
- ⑥ api fallback (/api/folders cached)
+ ⑥ api fallback (/api/v1/tree cached)
 """
 
 import os
@@ -360,7 +360,7 @@ def test_api_fallback(page, server):
                 wait_for_sw(page)
                 continue
             raise
-    assert online_tree is not None and online_tree > 0, f"online /api/folders returned empty: {online_tree}"
+    assert online_tree is not None and online_tree > 0, f"online /api/v1/tree returned empty: {online_tree}"
 
     # go offline
     page.context.set_offline(True)
@@ -408,7 +408,7 @@ def test_api_fallback(page, server):
                     break
                 page.wait_for_timeout(400)
         # lenient: offline fetch should return same length or at least >0
-        assert offline_len is not None and offline_len > 0, f"offline /api/folders fallback failed: {offline_len}"
+        assert offline_len is not None and offline_len > 0, f"offline /api/v1/tree fallback failed: {offline_len}"
         assert offline_len == online_tree, f"offline len {offline_len} != online {online_tree}"
         try:
             page.screenshot(path=str(EVIDENCE_DIR / "task-9-offline-cache-download-api.png"))

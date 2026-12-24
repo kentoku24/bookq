@@ -18,12 +18,6 @@ checks.positive_data_acceptance.expected-statuses = [
 # cannot express, so the rejection is allowed per-operation here instead.
 
 [[operations]]
-include-name = "PUT /api/reading-position"
-checks.positive_data_acceptance.expected-statuses = [
-  "2xx", "3xx", "400", "401", "403", "404", "409", "429", "5xx",
-]
-
-[[operations]]
 include-name = "PUT /api/v1/reading-positions"
 checks.positive_data_acceptance.expected-statuses = [
   "2xx", "3xx", "400", "401", "403", "404", "409", "429", "5xx",
@@ -91,12 +85,6 @@ checks.negative_data_rejection.expected-statuses = [
 # thumb-sprite's `folder`/`names` carry semantic constraints the schema can't
 # express (folder must exist as dir or archive; names must yield ≥1 non-empty
 # entry), so schema-valid-but-unusable input legitimately 400s.
-
-[[operations]]
-include-name = "GET /api/thumb-sprite"
-checks.positive_data_acceptance.expected-statuses = [
-  "2xx", "3xx", "400", "401", "403", "404", "409", "429", "5xx",
-]
 
 [[operations]]
 include-name = "GET /api/v1/thumb-sprite"

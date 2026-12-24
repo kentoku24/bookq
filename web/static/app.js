@@ -314,7 +314,7 @@
     const res = await _d.fetch(url, init);
     return readFoldersResponse(res, depth, opts && opts.isCurrent);
   }
-  // tree carries _fullPath from setFullPaths; /api/folders does not — strip it for deep-equal.
+  // tree carries _fullPath from setFullPaths; /api/v1/tree does not — strip it for deep-equal.
   function isSameTree(a, b){
     const stripFullPath = (v) => JSON.stringify(v, (k,val)=> k==='_fullPath' ? undefined : val);
     try{ return stripFullPath(a)===stripFullPath(b); }catch(e) { console.warn(e); return false; }
@@ -1433,7 +1433,7 @@
     }
     return true;
   }
-  // spec §8: /api/images が使えないオフライン時、DL 済みリーフのページ名を
+  // spec §8: /api/v1/images が使えないオフライン時、DL 済みリーフのページ名を
   // work キャッシュのキーから復元する。キーは OfflineCore.imageUrl が作る
   // /image/<encodePath(folder)>/<encodeURIComponent(name)> で、caches.match
   // が exact-URL なので同一エンコードで逆引きできる。
@@ -2516,7 +2516,7 @@
           images = node.children.map(c => ({name: c.name, folder: fullPath}));
         } else if (isSelfMixed) {
           // Mixed direct-only: the folder's own loose images are exactly its
-          // direct image children — no /api/images fetch, no recursive walk,
+          // direct image children — no /api/v1/images fetch, no recursive walk,
           // no dedupe (tree shape is backend-uniform, and
           // /image/<folder>/<basename> serves each entry).
           images = selfNode.children
@@ -2540,7 +2540,7 @@
           } catch(e) {
             // spec §6/§8: オフライン + DL レコードあり → work キャッシュの
             // キー (= /image/<enc-folder>/<enc-name>) からページ名を復元する。
-            // /api/images が SW api-cache に無くても DL 済みなら読める。
+            // /api/v1/images が SW api-cache に無くても DL 済みなら読める。
             if (_connOffline()){
               filenames = await _offlineImagesForLeaf(fullPath);
             }

@@ -228,26 +228,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return self.wfile.write(data[:1])
             return self._bytes(200, _JPEG_1PX, "image/jpeg")
-        # v0 aliases
-        if path == "/api/health":
-            v, _ = pick(st, "getHealth", "200", name)
-            return self._send_json(200, v)
-        if path == "/api/folders":
-            v, _ = pick(st, "getTree", "200", name if name in ("default", "children") else None)
-            return self._send_json(200, v)
-        if path == "/api/images":
-            v, _ = pick(st, "listImages", "200", None)
-            imgs = v.get("images", []) if isinstance(v, dict) else []
-            return self._send_json(200, imgs)
-        if path == "/api/search":
-            v, _ = pick(st, "search", "200", name)
-            return self._send_json(200, v)
-        if path == "/api/metadata/facets":
-            v, _ = pick(st, "getFacets", "200", name)
-            return self._send_json(200, v)
-        if path == "/api/folder-visibility":
-            return self._send_json(200, {"owner": st.vis_owner, "revision": st.vis_revision,
-                                         "hiddenRoots": st.vis_hidden})
         return self._send_json(404, {"detail": f"mock: no route GET {path}"})
 
     def do_POST(self):
@@ -261,9 +241,6 @@ class Handler(BaseHTTPRequestHandler):
             if not body.get("grant_type"):
                 return self._send_json(400, error_example(st, "exchangeToken", "400"))
             v, _ = pick(st, "exchangeToken", "200", name)
-            return self._send_json(200, v)
-        if path == "/api/refresh":
-            v, _ = pick(st, "refreshIndex", "200", name)
             return self._send_json(200, v)
         return self._send_json(404, {"detail": f"mock: no route POST {path}"})
 
@@ -293,8 +270,6 @@ class Handler(BaseHTTPRequestHandler):
             st.vis_owner = f"owner-mock{st.vis_revision}"
             return self._send_json(200, {"owner": st.vis_owner, "revision": st.vis_revision,
                                          "hiddenRoots": st.vis_hidden})
-        if path == "/api/folder-visibility":
-            return self.do_PUT.__wrapped__(self) if hasattr(self.do_PUT, "__wrapped__") else self._send_json(404, {"detail": "mock: use v1"})
         return self._send_json(404, {"detail": f"mock: no route PUT {path}"})
 
     def do_DELETE(self):

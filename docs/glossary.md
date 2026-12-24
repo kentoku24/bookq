@@ -235,7 +235,7 @@ bookq の画面・UI要素・機能・API・状態に正式な和名と英名を
 - **説明**: 検索ボックスの入力を300msデバウンスして、現在フォルダ直下の子要素をクライアント側で一致度順に並べ替える。全要素を残し（フィルタしない）、フォルダ名とメタデータ（title/artist/tags）を対象とする。フォルダ移動でクエリはクリアされる。
 
 ### ファセット絞り込み (Facet Filtering)
-- **根拠**: `loadFacets()` / `nodeMatchesFilters()` / `GET /api/metadata/facets?path=`
+- **根拠**: `loadFacets()` / `nodeMatchesFilters()` / `GET /api/v1/facets?path=`
 - **説明**: アーティスト・タグで、ブラウズ中のサブツリーに限定して絞り込む。
 
 ### 関連度スコアリング (Relevance Scoring)
@@ -297,11 +297,11 @@ bookq の画面・UI要素・機能・API・状態に正式な和名と英名を
 - **説明**: 認証状態に応じてログイン画面かビューア画面を返すアプリの入口エンドポイント。
 
 ### ヘルスチェック (Health Check)
-- **根拠**: `GET /api/health` / `health()` （認証不要。`?online_check=1` プローブ変種は SW をバイパスする専用経路）
+- **根拠**: `GET /api/v1/health` / `health()` （認証不要。`?online_check=1` プローブ変種は SW をバイパスする専用経路）
 - **説明**: サーバーの生存確認に使う認証不要エンドポイント。
 
 ### フォルダツリーAPI (Folder Tree API)
-- **根拠**: `GET /api/folders` / `api_folders()` / `_ensure_index()` / `INDEX_CACHE_TTL = 300`
+- **根拠**: `GET /api/v1/tree` / `api_folders()` / `_ensure_index()` / `INDEX_CACHE_TTL = 300`
 - **説明**: フォルダツリーにメタデータと subtree_facets を添付して返す（索引は300秒キャッシュ）。
 
 ### 検索API (Search API)
@@ -309,11 +309,11 @@ bookq の画面・UI要素・機能・API・状態に正式な和名と英名を
 - **説明**: 自由語とファセット条件でライブラリ全体を検索し、関連度順に並び替える。web クライアントは現在フォルダ内ソート (browse/matchSort.js) に移行したため呼び出さないが、API としては存続する。
 
 ### ファセットAPI (Facets API)
-- **根拠**: `GET /api/metadata/facets?path=` / `get_facets()` / `facets_for()` (app/metadata.py)
+- **根拠**: `GET /api/v1/facets?path=` / `get_facets()` / `facets_for()` (app/metadata.py)
 - **説明**: フィルタ選択肢（アーティスト・タグ）を path 指定でサブツリー限定取得できる。
 
 ### 画像一覧API (Image List API)
-- **根拠**: `GET /api/images?folder=` / `api_images()` / `list_images()` (app/scanner.py)
+- **根拠**: `GET /api/v1/images?folder=` / `api_images()` / `list_images()` (app/scanner.py)
 - **説明**: 指定フォルダ直下の画像一覧を返す（再帰しない）。
 
 ### 画像配信 (Image Serving)
@@ -371,7 +371,7 @@ bookq の画面・UI要素・機能・API・状態に正式な和名と英名を
 - **説明**: 閲覧したページを操作なしで保存し、容量不足でもダイアログを出さず静かにスキップする。
 
 ### API NetworkFirst戦略 (API NetworkFirst)
-- **根拠**: `API_CACHE = "bookq-api-v1"` (sw.js) （`/api/folders` は失敗時キャッシュへ特別フォールバック）
+- **根拠**: `API_CACHE = "bookq-api-v1"` (sw.js) （`/api/v1/tree` は失敗時キャッシュへ特別フォールバック）
 - **説明**: API はまずネットワークからの取得を試み、失敗時はキャッシュへフォールバックする。
 
 ### ナビゲーションフォールバック連鎖 (Navigate Fallback Chain)
@@ -383,11 +383,11 @@ bookq の画面・UI要素・機能・API・状態に正式な和名と英名を
 - **説明**: Range 付きリクエストをキャッシュを介さずネットワークへ直接渡す。
 
 ### オンラインチェックプローブ (Online-check Probe)
-- **根拠**: `GET /api/health?online_check=1` / `X-Online-Check` ヘッダ （sw.js が network-only でバイパス） / `updateOnlineStatus()`
+- **根拠**: `GET /api/v1/health?online_check=1` / `X-Online-Check` ヘッダ （sw.js が network-only でバイパス） / `updateOnlineStatus()`
 - **説明**: SW キャッシュを経由しない専用経路でオンライン判定を行う。
 
 ### 明示ダウンロード (Explicit Download)
-- **根拠**: `downloadWork()` (app.js) / `GET /api/images?folder=`
+- **根拠**: `downloadWork()` (app.js) / `GET /api/v1/images?folder=`
 - **説明**: 作品単位で全画像を取得して Cache Storage へ保存する。
 
 ### リーフ列挙 (Leaf Enumeration)
@@ -495,7 +495,7 @@ bookq の画面・UI要素・機能・API・状態に正式な和名と英名を
 - **説明**: QA専用。leaf enumeration の対象フォルダを選ぶセレクト。
 
 ### ヘルスシグナル監視 (Health Signal Probes) 【QA専用】
-- **根拠**: harness inline script （`GET /api/health?online_check=1` を10並列・1200msタイムアウト）
+- **根拠**: harness inline script （`GET /api/v1/health?online_check=1` を10並列・1200msタイムアウト）
 - **説明**: QA専用。複数プローブの並列結果からオンライン判定シグナルを作る。
 
 ### ハーネスゲート (Harness Gate) 【QA専用】

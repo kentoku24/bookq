@@ -37,7 +37,7 @@ LIBRARY_HOST_DIR=<source> ./dev.sh up perf-rs --ref <REF> --local --port 8099
 ### 3. Verify data + which side answers (STOP if empty)
 
 ```bash
-for p in 8081 8099; do curl -s "http://127.0.0.1:$p/api/folders?depth=1" | python3 -c "import sys,json;print(len(json.load(sys.stdin)))"; done
+for p in 8081 8099; do curl -s "http://127.0.0.1:$p/api/v1/tree?depth=1" | python3 -c "import sys,json;print(len(json.load(sys.stdin)['nodes']))"; done
 docker inspect bookq-dev-viewer-rs-dev-NN --format '{{range .Mounts}}{{if eq .Destination "/app/library"}}{{.Source}} {{.Mode}}{{end}}{{end}}'
 ```
 
@@ -55,7 +55,7 @@ python3 .claude/skills/rs-vs-py-perf/references/perf_compare.py http://127.0.0.1
 ```
 
 - Optional 2nd arg `docker restart`s the viewer container first for **cold-index timing** (`bookq-dev-viewer-dev-NN` for py env, `bookq-dev-viewer-rs-dev-NN` for rs env).
-- The script auto-discovers a large image folder and an archive from `/api/v1/tree`, then measures: cold first-hits, warm API p50s (`v1/tree`, v0 `folders?depth=1`, `?since=<cur-gen>`, `v1/images` dir + archive), sequential `/image` reads (loose + archive entries), and a 16-parallel wall-clock probe.
+- The script auto-discovers a large image folder and an archive from `/api/v1/tree`, then measures: cold first-hits, warm API p50s (`v1/tree`, `v1/tree?depth=1`, `?since=<cur-gen>`, `v1/images` dir + archive), sequential `/image` reads (loose + archive entries), and a 16-parallel wall-clock probe.
 - Then `measure.py` for end-to-end tile view, 3 runs each, same as `perf-measurement`:
 
 ```bash
@@ -65,7 +65,7 @@ ONLY=A uv run --with playwright --with-requirements requirements-dev.txt \
 
 ### 5. Report + tear down
 
-Report a `metric | py | rs` table (cold, warm p50s, sequential reads, parallel wall, measure.py medians), plus *native-vs-proxy confirmation*. Note proxy-hop tax on non-native routes (~2–8 ms, e.g. v0 `/api/folders`, `/`) as a structural constant, not a regression.
+Report a `metric | py | rs` table (cold, warm p50s, sequential reads, parallel wall, measure.py medians), plus *native-vs-proxy confirmation*. Note proxy-hop tax on non-native routes (~2–8 ms, e.g. `/`) as a structural constant, not a regression.
 
 Tear down only the envs you created: `./dev.sh down perf-py && ./dev.sh down perf-rs` — or leave running and tell the user, if they may want to browse. Never `--all`.
 
@@ -80,4 +80,4 @@ Tear down only the envs you created: `./dev.sh down perf-py && ./dev.sh down per
 
 ## Known structural results (2026-11, library ≈215k imgs / external volume)
 
-Hot paths after #258 hot-path fixes: rs native `/image` 1.4 ms, dir-1599 listing 1.4 ms (cached), `?since` 0.7 ms — all beat py. Remaining gaps: 12 MB `v1/tree` body send (~2×), proxy hop on v0/non-native routes, rar entry reads (proxied by design — the library's majority archive type).
+Hot paths after #258 hot-path fixes: rs native `/image` 1.4 ms, dir-1599 listing 1.4 ms (cached), `?since` 0.7 ms — all beat py. Remaining gaps: 12 MB `v1/tree` body send (~2×), proxy hop on non-native routes, rar entry reads (proxied by design — the library's majority archive type).
