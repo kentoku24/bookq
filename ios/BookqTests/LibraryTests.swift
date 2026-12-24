@@ -5,6 +5,18 @@ import Testing
 
 private let messy = ProcessInfo.processInfo.environment["BOOKQ_MESSY_SERVER_URL"].flatMap(URL.init(string:))
 
+/// Long enough for a busy machine: the server alone may take 25 seconds to
+/// answer, and the one the tests talk to is not built for speed.
+@MainActor
+func until(within seconds: Double = 90, _ isSo: () -> Bool) async -> Bool {
+    let end = Date(timeIntervalSinceNow: seconds)
+    while !isSo() {
+        if Date() > end { return false }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return true
+}
+
 /// Every book of a library as untidy as real ones are, read to its end with
 /// everything the reader is made of, except that nobody looks at a screen.
 ///
@@ -23,15 +35,6 @@ struct LibraryTests {
         let c = Credentials(server: server)
         c.bearer.token = "e30.\(who).x"
         return Account(credentials: c)
-    }
-
-    private func until(within seconds: Double = 20, _ isSo: () -> Bool) async -> Bool {
-        let end = Date(timeIntervalSinceNow: seconds)
-        while !isSo() {
-            if Date() > end { return false }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        return true
     }
 
     /// How bright the middle of a page is: the fixture draws every page in
@@ -62,12 +65,11 @@ struct LibraryTests {
                 }
                 #expect(s.leaf.face.first == 0, "\(s.leaf.book) does not begin at its beginning")
                 #expect(a.store.book(s.leaf.book)?.book == s.current.book)
-                let b = s.current
-                if b.book.pages[0].width > 0 {
-                    #expect(await until { a.previews.jpeg(b, 0) != nil }, "no small pictures of \(b.book.path)")
-                }
             }
             a.originals.want(s.wants())
+            let b = s.current
+            #expect(await until { s.leaf.face.pages.allSatisfy { b.book.pages[$0].width == 0 || a.previews.jpeg(b, $0) != nil } },
+                    "no small picture at \(b.book.path) page \(s.leaf.face.first + 1)")
             for i in s.leaf.face.pages {
                 let page = s.current.book.pages[i], name = "\(s.leaf.book) page \(i + 1), \(page.name)"
                 guard let ref = s.current.refs[i] else { Issue.record("\(name) lies nowhere"); continue }

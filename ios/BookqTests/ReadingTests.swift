@@ -75,6 +75,45 @@ import UIKit
         #expect(s.leaf(before: s.leaf)?.face.last == 1)
     }
 
+    /// The next ten pages may lie in as many volumes. What is near has its small
+    /// pictures at hand all the same, on the way there and on the way back.
+    @Test(arguments: [1, 3]) func shortVolumesKeepTheirSmallPictures(_ pages: Int) async throws {
+        let who = "\(account.server.absoluteString)|"
+        let kept = URL.applicationSupportDirectory.appending(path: "accounts/\(Digest.of(who))/previews")
+        var books: [BookSummary] = []
+        for n in 1...(36 / pages) {
+            let path = LibraryPath("短い話/第\(n)話")
+            let b = Book(path: path, work: "短い話", label: "第\(n)話", complete: true,
+                         parts: [Part(path: path, title: "第\(n)話", pages: pages)],
+                         pages: (1...pages).map { Page(name: "\($0).jpg", version: "v", width: 800, height: 1200) })
+            account.store.keep(b, etag: "1")
+            books.append(BookSummary(path: path, label: b.label, pages: pages, cover: path.child("1.jpg")))
+            // As the server packs them: how many, how long each is, one after the other.
+            let words = [UInt32(pages)] + Array(repeating: UInt32(1), count: pages)
+            let pack = words.reduce(into: Data()) { d, w in withUnsafeBytes(of: w.littleEndian) { d.append(contentsOf: $0) } }
+            try (pack + Data(repeating: 7, count: pages)).write(to: kept.appending(path: LoadedBook(b, trims: false).stamp))
+        }
+        let s = ReadingSession(account: account, work: Work(id: "短い話", title: "短い話", books: books),
+                               spot: Spot(book: books[0].path, page: 0))
+        defer { s.close() }
+        func look() async throws {
+            _ = s.wants()
+            let near = s.nearby()
+            try #require(await until(within: 10) { near.allSatisfy { account.previews.jpeg($0.book, $0.page) != nil } },
+                         "not all there at \(s.leaf.book) page \(s.leaf.face.first + 1)")
+        }
+        while let next = s.leaf(after: s.leaf), !next.isEnd {
+            try await look()
+            s.turned(to: next, forward: true)
+        }
+        #expect(s.leaf.book == books.last?.path)
+        while let last = s.leaf(before: s.leaf) {
+            try await look()
+            s.turned(to: last, forward: false)
+        }
+        #expect(s.leaf.book == books[0].path)
+    }
+
     private final class Listener: PagerDelegate {
         var looks: [(depth: Double, byHand: Bool)] = []
         func pagerTappedMiddle() {}

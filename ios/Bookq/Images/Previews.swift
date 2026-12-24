@@ -40,7 +40,12 @@ final class Previews {
     private let originals: Originals
     private let covers: Covers
     private var packs: [String: Pack] = [:]
+    /// Whose pictures are at hand, the one asked for last at the end.
     private var recent: [String] = []
+    /// The leaves around this one that are made ready, five back and eleven
+    /// ahead, may each lie in another volume. The pictures are mapped files and
+    /// cost next to nothing.
+    private static let most = 20
     private struct Small: Hashable {
         let book: String
         let page: Int
@@ -71,14 +76,15 @@ final class Previews {
 
     private func name(_ book: LoadedBook) -> String { book.stamp }
 
-    /// `soon`: the reader is in this volume, not merely near it.
+    /// Asked for again and again while the reader is near: whatever nobody asks
+    /// for any more is what goes. `soon`: the reader is in this volume.
     func load(_ book: LoadedBook, soon: Bool = true) {
+        guard !book.isGuess else { return }
         let name = name(book)
         recent.removeAll { $0 == name }
         recent.append(name)
-        if recent.count > 4 { packs[recent.removeFirst()] = nil }
-        guard packs[name] == nil, !loading.contains(name), !book.isGuess else { return }
-        loading.insert(name)
+        if recent.count > Self.most { packs[recent.removeFirst()] = nil }
+        guard packs[name] == nil, loading.insert(name).inserted else { return }
         let file = directory.appending(path: name), client = client, path = book.book.path
         Task {
             var data = await Task.detached { try? Data(contentsOf: file, options: .alwaysMapped) }.value
@@ -86,15 +92,18 @@ final class Previews {
             var wait = 1.0
             while data == nil, recent.contains(name) {
                 data = try? await client.previews(path)
-                if let data {
-                    await Task.detached { try? data.write(to: file, options: .atomic) }.value
+                if let fresh = data {
+                    data = await Task.detached {
+                        try? fresh.write(to: file, options: .atomic)
+                        return (try? Data(contentsOf: file, options: .alwaysMapped)) ?? fresh
+                    }.value
                 } else {
                     try? await Task.sleep(for: .seconds(wait))
                     wait = min(30, wait * 2)
                 }
             }
             loading.remove(name)
-            guard let data, let pack = Pack(data) else { return }
+            guard recent.contains(name), let data, let pack = Pack(data) else { return }
             packs[name] = pack
             changed.send()
         }
