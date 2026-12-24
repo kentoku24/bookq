@@ -101,7 +101,7 @@ final class ReadingSession {
     /// Make sure that `path` can be shown, at least roughly, and is on its way
     /// if it is not all there.
     private func ensure(_ path: LibraryPath, now: Bool = false) {
-        guard books[path] == nil else { return }
+        if let b = books[path] { return account.previews.load(b, soon: now) }
         let trims = Preferences.shared.trims
         var tag: String?
         if let kept = account.store.book(path) {
@@ -543,13 +543,14 @@ final class ReadingSession {
             // One of these lasts for a while, and is as large as six others.
             if out.count(where: { $0.book.book.pages[$0.page].isStrip }) > 5 { break }
             ahead = ahead.flatMap { leaf(after: $0) }
-            behind = behind.flatMap { leaf(before: $0) }
+            if i < 4 { behind = behind.flatMap { leaf(before: $0) } }
         }
         return out
     }
 
     /// Pages in the order the reader will need them.
     func wants() -> [Originals.Want] {
+        account.previews.load(current)
         var out: [Originals.Want] = []
         func add(_ l: Leaf?, _ u: Originals.Urgency) {
             guard let l, !l.isEnd, let b = books[l.book] else { return }
