@@ -380,18 +380,14 @@ impl AuthFlow {
     }
 
     /// `_issue_pair` — refresh token + HS256 access JWT, py's literal
-    /// response dict order.
-    fn issue_pair(&self, principal: Principal) -> rusqlite::Result<Value> {
-        let refresh = token_urlsafe(48);
-        let who = json!([principal.email, principal.name, principal.picture]).to_string();
-        let now = now_secs_f64();
-        self.refresh.put(&refresh, &who, now + REFRESH_TTL_S, now)?;
-        Ok(json!({
-            "access_token": mint_access(&self.secret_key, &principal),
+    /// response dict order. The refresh token has been stored already.
+    fn pair(&self, principal: &Principal, refresh: &str) -> Value {
+        json!({
+            "access_token": mint_access(&self.secret_key, principal),
             "token_type": "Bearer",
             "expires_in": ACCESS_TTL_S,
             "refresh_token": refresh,
-        }))
+        })
     }
 
     /// `exchange_token` — verbatim port: consume code (PKCE-verified) or
@@ -403,6 +399,8 @@ impl AuthFlow {
                 json!({"detail": "expected JSON object"}),
             );
         }
+        let refresh = token_urlsafe(48);
+        let now = now_secs_f64();
         let principal = match body.get("grant_type").and_then(Value::as_str) {
             Some("authorization_code") => {
                 let code = body.get("code").and_then(Value::as_str).unwrap_or("");
@@ -431,7 +429,13 @@ impl AuthFlow {
                         json!({"detail": "PKCE verification failed"}),
                     );
                 }
-                entry.principal
+                let p = entry.principal;
+                let who = json!([p.email, p.name, p.picture]).to_string();
+                let stored = self.refresh.put(&refresh, &who, now + REFRESH_TTL_S, now);
+                if stored.is_err() {
+                    return store_unavailable();
+                }
+                p
             }
             Some("refresh_token") => {
                 let token = body
@@ -445,8 +449,10 @@ impl AuthFlow {
                     );
                 }
                 // Rotation: the presented token is consumed whether or
-                // not it was still valid — a replayed old token dies.
-                let Ok(who) = self.refresh.take(token, now_secs_f64()) else {
+                // not it was still valid — a replayed old token dies. If its
+                // successor cannot be stored it stays, for the next try.
+                let exp = now + REFRESH_TTL_S;
+                let Ok(who) = self.refresh.rotate(token, &refresh, exp, now) else {
                     return store_unavailable();
                 };
                 let who = who.and_then(|w| serde_json::from_str::<[Value; 3]>(&w).ok());
@@ -469,10 +475,7 @@ impl AuthFlow {
                 )
             }
         };
-        match self.issue_pair(principal) {
-            Ok(pair) => (StatusCode::OK, pair),
-            Err(_) => store_unavailable(),
-        }
+        (StatusCode::OK, self.pair(&principal, &refresh))
     }
 }
 
@@ -1306,6 +1309,14 @@ mod tests {
         assert_ne!(pair2["refresh_token"].as_str().unwrap(), rt);
         // replayed old token dies
         assert_eq!(f.exchange(&second).0, StatusCode::UNAUTHORIZED);
+
+        // One that could not be replaced does not.
+        let third = json!({"grant_type": "refresh_token", "refresh_token": pair2["refresh_token"]});
+        f.refresh.refuse_new(true);
+        assert_eq!(f.exchange(&third).0, StatusCode::SERVICE_UNAVAILABLE);
+        f.refresh.refuse_new(false);
+        assert_eq!(f.exchange(&third).0, StatusCode::OK);
+        assert_eq!(f.exchange(&third).0, StatusCode::UNAUTHORIZED);
     }
 
     #[test]
