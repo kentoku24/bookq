@@ -17,6 +17,19 @@ public struct Part: Hashable, Sendable, Codable {
     }
 }
 
+extension [Part] {
+    /// The part that `page` of the volume lies in, and its index there.
+    fileprivate func locate(_ page: Int) -> (part: Part, index: Int)? {
+        guard page >= 0 else { return nil }
+        var start = 0
+        for p in self {
+            if page < start + p.pages { return (p, page - start) }
+            start += p.pages
+        }
+        return nil
+    }
+}
+
 /// A volume as the shelf knows it.
 public struct BookSummary: Hashable, Sendable, Codable {
     public var path: LibraryPath
@@ -56,6 +69,9 @@ public struct BookSummary: Hashable, Sendable, Codable {
     public var isDamaged: Bool { pages == 0 }
 
     public var parts: [Part] { partList ?? [Part(path: path, title: label, pages: pages)] }
+
+    /// The part `page` lies in and its index there.
+    public func locate(_ page: Int) -> (part: Part, index: Int)? { parts.locate(page) }
 
     /// The page of the volume that `index` of `part` is.
     public func page(of part: LibraryPath, _ index: Int) -> Int? {
@@ -259,15 +275,7 @@ public struct Book: Hashable, Sendable, Codable {
     }
 
     /// The part `page` lies in and its index there.
-    public func locate(_ page: Int) -> (part: Part, index: Int)? {
-        guard page >= 0 else { return nil }
-        var start = 0
-        for p in parts {
-            if page < start + p.pages { return (p, page - start) }
-            start += p.pages
-        }
-        return nil
-    }
+    public func locate(_ page: Int) -> (part: Part, index: Int)? { parts.locate(page) }
 
     public func page(of part: LibraryPath, _ index: Int) -> Int? {
         var start = 0
@@ -278,6 +286,24 @@ public struct Book: Hashable, Sendable, Codable {
             start += p.pages
         }
         return nil
+    }
+
+    /// Where `page` of an earlier list of this volume is now. Chapters often
+    /// use the same names for their pages, so it is looked for in its own.
+    public func page(_ page: Int, of old: Book) -> Int {
+        let last = pages.count - 1
+        guard old.pages.indices.contains(page), let at = old.locate(page) else { return min(max(page, 0), last) }
+        let name = LibraryPath(old.pages[page].name)
+        func isIt(_ p: Page) -> Bool { LibraryPath(p.name) == name }
+        if let start = self.page(of: at.part.path, 0) {
+            let part = pages[min(start, last)...min(self.page(of: at.part.path, .max) ?? start, last)]
+            let same = start + at.index
+            if part.indices.contains(same), isIt(part[same]) { return same }
+            return part.firstIndex(where: isIt) ?? min(same, part.endIndex - 1)
+        }
+        // The chapter has another name now, or is gone.
+        if old.pages.count(where: isIt) == 1, pages.count(where: isIt) == 1, let i = pages.firstIndex(where: isIt) { return i }
+        return min(page, last)
     }
 
     /// Where `page` lives on the server.

@@ -56,6 +56,55 @@ import Testing
     }
 }
 
+/// The list of pages changes while someone reads.
+@Suite struct RecountTests {
+    /// Chapters by name, each with the names of its pages.
+    private func book(_ parts: [(String, [String])]) -> Book {
+        Book(path: LibraryPath("w"), work: "w", label: "w",
+             parts: parts.map { Part(path: LibraryPath("w/\($0.0)"), title: $0.0, pages: $0.1.count) },
+             pages: parts.flatMap { $0.1.map { Page(name: $0) } })
+    }
+    private let four = ["1.jpg", "2.jpg", "3.jpg", "4.jpg"]
+
+    /// Every chapter has a "3.jpg".
+    @Test func aPageStaysInItsChapter() {
+        let old = book([("1", four), ("3", four)])
+        #expect(book([("1", four), ("2", four), ("3", four)]).page(6, of: old) == 10)
+        #expect(book([("0", four), ("1", four), ("3", four)]).page(2, of: old) == 6)
+        #expect(book([("1", four), ("3", ["0.jpg"] + four)]).page(6, of: old) == 7)
+        #expect(old.page(6, of: old) == 6)
+    }
+
+    @Test func aPageThatIsGoneLeavesItsPlaceToAnother() {
+        let old = book([("1", four), ("3", four)])
+        // Other files in the same chapter.
+        #expect(book([("1", four), ("2", four), ("3", ["a.webp", "b.webp", "c.webp", "d.webp"])]).page(6, of: old) == 10)
+        #expect(book([("1", four), ("2", four), ("3", ["a.webp"])]).page(6, of: old) == 8)
+        // No such chapter.
+        #expect(book([("1", four), ("2", four)]).page(6, of: old) == 6)
+        #expect(book([("1", four)]).page(6, of: old) == 3)
+        #expect(book([("1", four)]).page(99, of: old) == 3)
+    }
+
+    /// The folder has another name now.
+    @Test func aPageWithANameOfItsOwnIsFoundInAnyChapter() {
+        let old = book([("a", ["1.jpg", "2.jpg"]), ("b", ["3.jpg", "4.jpg"])])
+        #expect(book([("0", ["0.jpg"]), ("a", ["1.jpg", "2.jpg"]), ("c", ["3.jpg", "4.jpg"])]).page(3, of: old) == 4)
+    }
+
+    @Test func theWayBackIsCountedAnewToo() {
+        var w = Wayfinder(at: Spot(book: LibraryPath("w"), page: 3))
+        w.jump(to: Spot(book: LibraryPath("w"), page: 9))
+        w.recount(LibraryPath("w")) { $0 + 5 }
+        #expect(w.here.page == 14 && w.back?.page == 8)
+        w.recount(LibraryPath("other")) { _ in 0 }
+        #expect(w.here.page == 14 && w.back?.page == 8)
+        // Both are the same page now.
+        w.recount(LibraryPath("w")) { _ in 2 }
+        #expect(w.here.page == 2 && w.back == nil)
+    }
+}
+
 @Suite struct ShelfTests {
     private func book(_ p: String, pages: Int = 10, added: Int = 0, parts: [Part]? = nil) -> BookSummary {
         BookSummary(path: LibraryPath(p), label: p, pages: pages, cover: LibraryPath(p + "/1.jpg"),
@@ -83,6 +132,17 @@ import Testing
         let s = shelf([w], [read("w/1", 9, 100)])
         #expect(s.reading.first?.spot == Spot(book: LibraryPath("w/2"), page: 0))
         #expect(s.reading.first?.isFresh == true)
+    }
+
+    @Test func theNextVolumeGoesOnWhereItWasLeft() {
+        let w = Work(id: "w", title: "w", books: [book("w/1"), book("w/2", added: 5)])
+        // The second volume was begun, then the first one read once more.
+        let s = shelf([w], [read("w/2", 4, 100), read("w/1", 9, 200)])
+        #expect(s.start(w) == Spot(book: LibraryPath("w/2"), page: 4))
+        #expect(s.reading.first?.isFresh == false && s.reading.first?.at == 200)
+        // One that was read to its end begins again.
+        let t = shelf([w], [read("w/2", 9, 100), read("w/1", 9, 200)])
+        #expect(t.start(w) == Spot(book: LibraryPath("w/2"), page: 0) && t.reading.first?.isFresh == true)
     }
 
     @Test func aFinishedWorkLeavesUntilANewVolumeArrives() {
@@ -150,6 +210,20 @@ import Testing
         #expect(shelf([w], [read("w/1/a", 5, 10, of: 6), read("w/1/b", 1, 20, of: 4)])
             .reading.first?.spot.page == 7)
         #expect(shelf([w], [read("w/1/b", 3, 20, of: 4)]).reading.isEmpty)
+    }
+
+    /// The last chapter keeps the record of its last page while the first one
+    /// is read again.
+    @Test func aVolumeOfChaptersThatIsReadAgainIsNotFinished() {
+        let parts = [Part(path: LibraryPath("w/1/a"), title: "a", pages: 6),
+                     Part(path: LibraryPath("w/1/b"), title: "b", pages: 4)]
+        let w = Work(id: "w", title: "w", books: [book("w/1", parts: parts)])
+        let end = read("w/1/b", 3, 20, of: 4)
+        #expect(shelf([w], [end]).isDone(w.books[0]))
+        let s = shelf([w], [read("w/1/a", 2, 30, of: 6), end])
+        #expect(!s.isDone(w.books[0]) && s.page(in: w.books[0]) == 2)
+        // The last page of any other chapter is not the end.
+        #expect(!shelf([w], [read("w/1/a", 5, 30, of: 6), end]).isDone(w.books[0]))
     }
 }
 

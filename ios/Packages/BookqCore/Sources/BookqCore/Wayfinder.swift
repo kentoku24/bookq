@@ -75,6 +75,13 @@ public struct Wayfinder: Hashable, Sendable {
 
     /// The pages on screen were regrouped; the reader did not move.
     public mutating func regroup(to page: Int) { here.page = page }
+
+    /// The pages of a volume have other numbers now.
+    public mutating func recount(_ book: LibraryPath, _ new: (Int) -> Int) {
+        if here.book == book { here.page = new(here.page) }
+        if let b = back, b.book == book { back = Spot(book: book, page: new(b.page)) }
+        if back == here { back = nil }
+    }
 }
 
 /// The last page seen of one part of a volume, as kept on every device.
@@ -167,10 +174,13 @@ public struct Shelf: Sendable {
             .flatMap { r in b.page(of: r.part, r.page).map { ($0, r.ts) } }
     }
 
+    /// The newest record decides: the last chapter keeps its own while the
+    /// volume is read again from the first.
     private static func isDone(_ b: BookSummary, _ readings: [LibraryPath: Reading]) -> Bool {
-        guard let end = b.parts.last, let r = readings[end.path] else { return false }
-        return r.page >= min(r.total, max(end.pages, 1)) - 1
+        newest(b, readings).map { isEnd($0.page, of: b) } ?? false
     }
+
+    private static func isEnd(_ page: Int, of b: BookSummary) -> Bool { page >= b.pages - 1 }
 
     private static func resume(_ work: Work, _ readings: [LibraryPath: Reading])
         -> (read: Int, next: Ongoing?)? {
@@ -180,7 +190,7 @@ public struct Shelf: Sendable {
         guard let read = found.first?.ts else { return nil }
         for f in found {
             let book = work.books[f.index]
-            guard f.page >= book.pages - 1 else {
+            guard isEnd(f.page, of: book) else {
                 return (read, Ongoing(work: work, spot: Spot(book: book.path, page: f.page),
                                       bookIndex: f.index, at: read, isFresh: false))
             }
@@ -188,6 +198,12 @@ public struct Shelf: Sendable {
             // say what comes next. What was read before it does.
             if !work.isPlaced(book.path) { continue }
             guard let next = work.book(after: book.path), let index = work.index(of: next.path) else { break }
+            // It was begun before this one was read, perhaps not for the first
+            // time, and goes on where it was left.
+            if let n = newest(next, readings), !isEnd(n.page, of: next) {
+                return (read, Ongoing(work: work, spot: Spot(book: next.path, page: n.page),
+                                      bookIndex: index, at: read, isFresh: false))
+            }
             return (read, Ongoing(work: work, spot: Spot(book: next.path, page: 0),
                                   bookIndex: index, at: max(read, next.added * 1000),
                                   isFresh: true))
