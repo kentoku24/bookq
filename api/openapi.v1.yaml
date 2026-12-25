@@ -362,6 +362,8 @@ paths:
         復号して測るため、測り終えるまで `complete: false` で、
         分かったページにだけ付く。`wait` で測定完了を待てる。
         結果はサーバーに残り、ファイルが変わるまで再計算しない。
+        章かページのファイルがいまだけ読めないときの扱いは
+        `api/v1-semantics.md` §10（章なら 503）。
       parameters:
         - name: path
           in: query
@@ -486,13 +488,13 @@ paths:
                 default:
                   summary: しおり 1 件と、消されたしおり 1 件
                   value:
-                    rev: 3
+                    rev: 1716000100250
                     items:
                       - {key: "mark/潮風の町 第1巻/012.jpg", value: {}, ts: 1716000000000}
                       - {key: "mark/潮風の町 第1巻/030.jpg", value: null, ts: 1716000100000}
                 empty:
                   summary: 新しいものなし
-                  value: {rev: 3, items: []}
+                  value: {rev: 1716000100250, items: []}
         "400": {$ref: "#/components/responses/BadRequest"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
@@ -527,7 +529,7 @@ paths:
               examples:
                 default:
                   summary: すべて受理
-                  value: {rev: 4, items: []}
+                  value: {rev: 1716000200500, items: []}
         "400": {$ref: "#/components/responses/BadRequest"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
@@ -1808,7 +1810,11 @@ components:
       type: object
       required: [rev, items]
       properties:
-        rev: {type: integer, minimum: 0}
+        rev:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 書き込みの番号。サーバーの時刻（ミリ秒）に合わせて進む
         items:
           type: array
           items: {$ref: "#/components/schemas/ReaderStateItem"}
