@@ -193,6 +193,11 @@ final class LeafLayoutTests: XCTestCase {
         XCTAssertEqual(on.revealed(at: 0)?.minY, on.front.minY)
         XCTAssertEqual(on.revealed(at: 0)?.maxY, on.front.maxY)
         XCTAssertEqual(on.revealed(at: 1), on.revealed)
+        // In full before a second tap can lift it.
+        var book = CurlBook(count: 9, at: 0)
+        book.turn(to: 1, hold: 0.5)
+        for _ in 0..<12 { _ = book.step(1.0 / 120) }
+        XCTAssertEqual(on.revealed(at: book.leaves[0].travel), on.revealed)
         // A smaller page under a larger one is hidden anyway.
         let back = try layout(tall, wide, width: 400)
         XCTAssertEqual(back.revealed(at: 0), back.revealed)

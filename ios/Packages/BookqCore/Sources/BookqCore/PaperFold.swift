@@ -150,6 +150,10 @@ public struct PaperFold: Equatable, Sendable {
     /// Share of what is left of the turn that a leaning fold must leave for
     /// the bend, so that no pull of the finger creases the paper sharply.
     static let roomForBend = 0.7
+    /// How close to the end of the sheet the finger counts, as a share of its
+    /// height. Held right at a corner the spine would let the fold lean to
+    /// the last, and the other corner would never come over.
+    static let nearestHold = 0.1
 
     /// The fold of a sheet whose outer edge has been brought to `edge`
     /// (`width` = not turned … −`width` = turned over) at the height `hold`.
@@ -178,7 +182,8 @@ public struct PaperFold: Equatable, Sendable {
         // end of the spine must not lift.
         let toLeadingEnd = lean > 0 ? sheet.height - hold : hold
         let room = max(left * (1 - Self.roomForBend), left - sheet.roll) / 2
-        let limit = min(Self.steepestLean, min(gone, room) / max(toLeadingEnd, 1e-9))
+        let limit = min(Self.steepestLean,
+                        min(gone, room) / max(toLeadingEnd, Self.nearestHold * sheet.height, 1e-9))
         let slope = limit > 1e-9 ? limit * tanh(lean / limit) : 0
         let length = (1 + slope * slope).squareRoot()
         normal = SIMD2(1, slope) / length

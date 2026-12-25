@@ -65,6 +65,8 @@ public struct CurlBook: Sendable {
     static let stagger = 0.07
     /// …and how far over a sheet is by then.
     static let staggerTurn = 0.22
+    /// Air between two sheets in the middle of their way, in turns.
+    static let air = 0.05
     /// Turns over more spreads than this are one sheet.
     static let maxSteps = 2
     /// More sheets than this in the air and the first ones land at once.
@@ -160,12 +162,14 @@ public struct CurlBook: Sendable {
 
     /// Gives a new sheet its start: at once, or a moment after the sheet
     /// ahead of it (`gone` of its turn made, `wait` still to wait) if that
-    /// one has hardly left itself.
+    /// one has hardly left itself. Never later than one such moment: the
+    /// waits of a held key's sheets would add up until no sheet left at all.
     private func sendOff(_ leaf: inout CurlLeaf, after ahead: (gone: Double, wait: Double)?) {
         let direction = leaf.goal == 1 ? 1.0 : -1.0
         leaf.speed = direction * Self.tapSpeed
         if let ahead {
-            leaf.wait = ahead.wait + Self.stagger * max(1 - ahead.gone / Self.staggerTurn, 0)
+            leaf.wait = min(ahead.wait + Self.stagger * max(1 - ahead.gone / Self.staggerTurn, 0),
+                            Self.stagger)
         }
         guard leaf.wait == 0 else { return }
         let next = PagerSpring.step(.init(displacement: leaf.turned - leaf.goal, velocity: leaf.speed),
@@ -270,19 +274,23 @@ public struct CurlBook: Sendable {
     /// wait for it leaves the same way.
     private var lastHold = 0.5
 
-    /// No sheet passes the one ahead of it. A faster one pushes it along;
-    /// the finger's sheet always wins.
+    /// No sheet passes the one ahead of it, nor sticks to it while both are
+    /// up. A faster one pushes it along; the finger's sheet always wins.
     private mutating func keepOrder() {
         guard leaves.count > 1 else { return }
-        for i in stride(from: leaves.count - 2, through: 0, by: -1)
-        where leaves[i].turned < leaves[i + 1].turned {
-            if !leaves[i].isHeld, leaves[i].goal == 1 || leaves[i + 1].isHeld {
-                leaves[i].turned = leaves[i + 1].turned
-                leaves[i].speed = max(leaves[i].speed, leaves[i + 1].speed)
-            }
+        for i in stride(from: leaves.count - 2, through: 0, by: -1) {
+            let ahead = min(leaves[i + 1].turned + Self.air * sin(.pi * leaves[i + 1].turned), 1)
+            guard leaves[i].turned < ahead, !leaves[i].isHeld,
+                  leaves[i].goal == 1 || leaves[i + 1].isHeld else { continue }
+            leaves[i].turned = ahead
+            leaves[i].speed = max(leaves[i].speed, leaves[i + 1].speed)
         }
-        for i in 0..<(leaves.count - 1) where leaves[i].turned < leaves[i + 1].turned {
-            leaves[i + 1].turned = leaves[i].turned
+        for i in 0..<(leaves.count - 1) {
+            let behind = max(leaves[i].turned - Self.air * sin(.pi * leaves[i].turned), 0)
+            guard leaves[i + 1].turned > behind, !leaves[i + 1].isHeld,
+                  leaves[i + 1].goal == 0 || leaves[i].isHeld || leaves[i + 1].turned > leaves[i].turned
+            else { continue }
+            leaves[i + 1].turned = behind
             leaves[i + 1].speed = min(leaves[i + 1].speed, leaves[i].speed)
         }
     }
@@ -304,16 +312,20 @@ public struct CurlBook: Sendable {
 /// Where a sheet's outer edge is on its way over, measured along the turn
 /// (growing the way the pages go).
 public struct CurlPath: Equatable, Sendable {
-    public var start: Double
-    public var end: Double
+    public let start: Double
+    public let end: Double
     /// How much wider the sheet is at the end: the page on its back may be
     /// shown larger or smaller than the one on its front.
-    public var widening: Double
+    public let widening: Double
 
+    /// With a page much wider than the one on its other side the edge would
+    /// overshoot and come back. The way then widens less than the sheet does:
+    /// it leads on at every point, and the finger is a little off the edge.
     public init(start: Double, end: Double, widening: Double = 0) {
         self.start = start
         self.end = end
-        self.widening = widening
+        let most = max(end - start, 0) / 3
+        self.widening = min(max(widening, -most), most)
     }
 
     // The spine and the width go over evenly with the travel f, and the edge

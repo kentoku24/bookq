@@ -128,16 +128,38 @@ final class CurlBookTests: XCTestCase {
         }
         for _ in 0..<20 { _ = book.step(frame) }
         for (a, b) in zip(book.leaves, book.leaves.dropFirst()) {
-            XCTAssertGreaterThan(a.turned, b.turned + 0.08)
+            XCTAssertGreaterThan(a.turned, b.turned + 0.03)
         }
         settle(&book)
         for step in 1...4 { book.turn(to: 13 - step, hold: 0.5) }
         for _ in 0..<20 { _ = book.step(frame) }
         for (a, b) in zip(book.leaves, book.leaves.dropFirst()) {
-            XCTAssertGreaterThan(a.turned, b.turned + 0.08)
+            XCTAssertGreaterThan(a.turned, b.turned + 0.03)
         }
         settle(&book)
         XCTAssertEqual(book.target, 9)
+    }
+
+    func testHeldKeyKeepsPagesFlying() {
+        // The fastest key repeat of an iPad: a turn every 33 ms. The paper
+        // keeps moving all along, and comes down as soon as after one tap.
+        for direction in [1, -1] {
+            var book = CurlBook(count: 200, at: 100)
+            var most = 0.0
+            for turn in 1...60 {
+                book.turn(to: 100 + direction * turn, hold: 0.5)
+                check(book)
+                for _ in 0..<4 { _ = book.step(frame) }
+                if turn > 10 {
+                    let gone = book.leaves.map { direction > 0 ? $0.turned : 1 - $0.turned }
+                    most = max(most, gone.max() ?? 0)
+                    XCTAssertGreaterThan(gone.max() ?? 0, 0.3, "after \(turn) turns")
+                }
+            }
+            XCTAssertGreaterThan(most, 0.4)
+            XCTAssertLessThan(settle(&book), 0.8)
+            XCTAssertEqual(book.target, 100 + direction * 60)
+        }
     }
 
     func testTwoSpreadsAreTwoSheetsOneAfterTheOther() {
@@ -290,7 +312,8 @@ final class CurlBookTests: XCTestCase {
         XCTAssertEqual(next.low, 4)
         book.drag(turned: 0.9, hold: 0.5, lean: 0)
         check(book)
-        XCTAssertEqual(book.leaves[0].turned, 0.9, "the finger's sheet pushes the one ahead")
+        XCTAssertGreaterThan(book.leaves[0].turned, 0.9, "the finger's sheet pushes the one ahead")
+        XCTAssertEqual(book.leaves[1].turned, 0.9)
         book.release(commit: 1, speed: 0)
         settle(&book)
         XCTAssertEqual(book.target, 5)
@@ -338,12 +361,18 @@ final class CurlBookTests: XCTestCase {
         }
         XCTAssertEqual(wider.travel(edge: -50), 0)
         XCTAssertEqual(wider.travel(edge: 900), 1)
-        // Narrower works the same, down to a third of the width.
-        let narrower = CurlPath(start: 0, end: 500, widening: -200)
-        for i in 0...20 {
-            let f = Double(i) / 20
-            XCTAssertEqual(narrower.travel(edge: narrower.edge(travel: f)), f, accuracy: 1e-9)
+        // Narrower works the same, however much narrower.
+        for widening in [-200.0, -250, -600] {
+            let narrower = CurlPath(start: 0, end: 500, widening: widening)
+            XCTAssertEqual(narrower.edge(travel: 1), 500, accuracy: 1e-9)
+            for i in 0...20 {
+                let f = Double(i) / 20
+                XCTAssertEqual(narrower.travel(edge: narrower.edge(travel: f)), f, accuracy: 1e-6)
+            }
         }
+        // A page taken back where it lies does not move.
+        let wide = CurlGrab(finger: 460, turned: 1, path: CurlPath(start: 0, end: 500, widening: -600))
+        XCTAssertGreaterThan(wide.turned(finger: 459), 0.9)
     }
 
     func testGrabbingTheEdgeFollowsTheFingerExactly() {

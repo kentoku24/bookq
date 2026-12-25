@@ -129,14 +129,12 @@ static float shadow(constant CurlLeaf &leaf, constant CurlFrame &frame,
     const float2 p = float2((at.x - leaf.origin.x) * frame.towards, at.y - leaf.origin.y);
     const float past = dot(p, leaf.normal) - leaf.offset;
 
-    // Straight across the fold from here: how much paper has been lifted.
+    // Straight across the fold from here: how much paper has been lifted, up
+    // to the sheet's outer edge. Its upper and lower ends are left to the
+    // soft limits below: straight across a leaning fold the paper is over all
+    // at once there, and a shadow that went by it would end in a hard line.
     const float2 foot = p - leaf.normal * past;
-    float paper = (leaf.size.x - foot.x) / leaf.normal.x;
-    if (leaf.normal.y > 1e-4) {
-        paper = min(paper, (leaf.size.y - foot.y) / leaf.normal.y);
-    } else if (leaf.normal.y < -1e-4) {
-        paper = min(paper, -foot.y / leaf.normal.y);
-    }
+    const float paper = (leaf.size.x - foot.x) / leaf.normal.x;
     const float gone = saturate(paper / leaf.bend);
     const float3 rim = bendAt(bend, frame.bendCount, min(gone, 0.5));
     const float3 edge = bendAt(bend, frame.bendCount, gone);
@@ -159,7 +157,10 @@ static float shadow(constant CurlLeaf &leaf, constant CurlFrame &frame,
     const float over = max(covered(outside, high) + covered(back - paper, high) - 1, 0.0)
         * max(covered(overEnd.x, high) + covered(overEnd.y, high) - 1, 0.0);
 
-    const float side = own ? 0 : smoothstep(-0.15 * leaf.bend, 0.15 * leaf.bend, past);
+    // From the one to the other across the roll. Only what lies beyond the
+    // paper's ends can be seen there, where the shadow has to go on from the
+    // page without a step.
+    const float side = own ? 0 : smoothstep(0.0, max(leaf.bend * rim.x, 1e-3), past);
     return 1 - kShadow * leaf.relief * mix(over, under, side);
 }
 

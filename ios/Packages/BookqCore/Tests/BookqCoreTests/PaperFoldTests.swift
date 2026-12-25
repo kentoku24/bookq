@@ -126,7 +126,7 @@ final class PaperFoldTests: XCTestCase {
     func testFoldMovesSmoothlyWithTheFinger() {
         // One point of finger never moves any part of the paper by more than
         // a few points: no jump anywhere in a turn, at the ends included.
-        for hold in [60.0, 300, 560] {
+        for hold in [0.0, 60, 300, 560, 600] {
             for lean in [-0.4, 0, 0.4] {
                 var last = PaperFold(sheet: sheet, edge: 400, hold: hold, lean: lean)
                 for edge in stride(from: 399.0, through: -400, by: -1) {
@@ -147,10 +147,18 @@ final class PaperFoldTests: XCTestCase {
         XCTAssertGreaterThan(low.lifted([400, 600]), low.lifted([400, 0]) + 60)
         let high = PaperFold(sheet: sheet, edge: 200, hold: 40, lean: PaperFold.lead(hold: 40 / 600))
         XCTAssertGreaterThan(high.lifted([400, 0]), high.lifted([400, 600]) + 60)
-        // Whatever the finger asks for, the sheet comes down square.
-        let landing = PaperFold(sheet: sheet, edge: -396, hold: 300, lean: 4)
-        XCTAssertLessThan(abs(landing.normal.y), 0.01)
-        XCTAssertLessThan(landing.height, 2)
+        // Whatever the finger asks for, and wherever it holds the sheet, the
+        // sheet comes down square.
+        for (hold, lean) in [(300.0, 4.0), (0, -4), (600, 4)] {
+            let landing = PaperFold(sheet: sheet, edge: -396, hold: hold, lean: lean)
+            XCTAssertLessThan(abs(landing.normal.y), 0.02)
+            XCTAssertLessThan(landing.height, 2)
+            // Where `CurlBook` calls it down, no part of it is off by a point.
+            let down = PaperFold(sheet: sheet, edge: -399.9, hold: hold, lean: lean)
+            for v in [0.0, 600] {
+                XCTAssertLessThan(distance(down.place([400, v]), [-400, v, 0]), 1)
+            }
+        }
     }
 
     func testRollKeepsItsSizeInTheMiddleOfATurn() {

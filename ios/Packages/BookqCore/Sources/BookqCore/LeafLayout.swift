@@ -101,6 +101,10 @@ public struct LeafLayout: Equatable, Sendable {
 
     /// The roll of paper in a turn, as a share of the page's width.
     static let roll = 0.55
+    /// Travel over which a page under the sheet comes out to its full size,
+    /// and at the end of which one goes: a tapped sheet has made it before
+    /// the next tap, whose sheet shows the page in full.
+    static let reveal = 0.35
 
     /// Where the spine is while the spread in front lies open, and when the
     /// one behind does.
@@ -191,14 +195,14 @@ public struct LeafLayout: Equatable, Sendable {
     /// What there is to see of the page under the sheet, when the sheet has
     /// made `travel` of its way: at first no more than the sheet hides.
     public func revealed(at travel: Double) -> LeafPrint? {
-        revealed.flatMap { $0.cut(to: front.outline(to: $0, travel)) }
+        revealed.flatMap { $0.cut(to: front.outline(to: $0, min(travel / Self.reveal, 1))) }
     }
 
     /// The same of the page the sheet comes down on: at last no more than
     /// the sheet hides.
     public func covered(at travel: Double) -> LeafPrint? {
         guard let back else { return covered }
-        return covered.flatMap { $0.cut(to: $0.outline(to: back, travel)) }
+        return covered.flatMap { $0.cut(to: $0.outline(to: back, max(1 - (1 - travel) / Self.reveal, 0))) }
     }
 
     /// The way of the sheet's outer edge.

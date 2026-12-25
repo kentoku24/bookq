@@ -110,16 +110,17 @@ final class CurlRendererTests: XCTestCase {
     }
 
     /// One sheet from `low` to `high`, `turned` of its way over.
-    private func turning(_ low: [Int], _ high: [Int], turned: Double, direction: ReadingDirection,
-                         size: CGSize, background: CurlColour = .black,
+    private func turning(_ low: [Int], _ high: [Int], turned: Double, hold: Double = 0.7,
+                         direction: ReadingDirection, size: CGSize,
+                         background: CurlColour = .black,
                          print: (Int) -> CurlScene.Print) throws -> CurlScene {
         let layout = try XCTUnwrap(LeafLayout(
             from: spread(low, direction, size: size), to: spread(high, direction, size: size),
             direction: direction, screenWidth: size.width, gap: 1 / Self.scale))
         var book = CurlBook(count: 9, at: 3)
-        let leaf = try XCTUnwrap(book.grab(forward: true, hold: 0.7))
+        let leaf = try XCTUnwrap(book.grab(forward: true, hold: hold))
         XCTAssertEqual(leaf.low, 3)
-        book.drag(turned: turned, hold: 0.7, lean: 0)
+        book.drag(turned: turned, hold: hold, lean: 0)
         return CurlScene(run: [(layout, book.leaves[0])], size: size, direction: direction,
                          background: background, print: print)
     }
@@ -185,13 +186,15 @@ final class CurlRendererTests: XCTestCase {
         for direction in ReadingDirection.allCases {
             for background in [CurlColour.black, CurlColour(red: 1, green: 1, blue: 1)] {
                 for (low, high, size) in cases {
-                    for (turned, pages) in [(0.0, low), (0.004, low), (1, high), (0.996, high)] {
-                        let moving = try render(try turning(low, high, turned: turned,
+                    for (turned, hold, pages) in [(0.0, 0.7, low), (0.004, 0.2, low), (1, 0.7, high),
+                                                  (0.996, 0.0, high), (0.996, 0.7, high),
+                                                  (0.996, 1.0, high)] {
+                        let moving = try render(try turning(low, high, turned: turned, hold: hold,
                                                             direction: direction, size: size,
                                                             background: background, print: print))
                         let still = try render(resting(pages, direction: direction, size: size,
                                                        background: background, print: print))
-                        let label = "\(direction) \(low)→\(high) at \(turned)"
+                        let label = "\(direction) \(low)→\(high) at \(turned) held at \(hold)"
                         if turned == 0 || turned == 1 {
                             // Not a level apart but for the last bits of the
                             // level of detail.
@@ -249,6 +252,33 @@ final class CurlRendererTests: XCTestCase {
         let near = stride(from: 2, to: 200, by: 2).map { shown.colour(CGFloat($0), row)[0] }.min()!
         XCTAssertLessThan(near, far - 40)
         XCTAssertGreaterThan(far, 215)
+    }
+
+    /// Shadows have no edges of their own: on white pages before a white
+    /// background nothing but the paper itself may draw a line. (They did,
+    /// where the lifted part of a leaning sheet ends.)
+    func testShadowsAreSoftAllOver() throws {
+        let white = CurlColour(red: 1, green: 1, blue: 1)
+        for hold in [0.0, 0.2, 0.39, 0.5, 0.75, 1] {
+            for turned in [0.1, 0.2, 0.35, 0.5, 0.7] {
+                let scene = try turning([0], [1], turned: turned, hold: hold, direction: .rightToLeft,
+                                        size: Self.screen, background: white) { _ in .colour(white) }
+                let shown = try render(scene)
+                // Left of all of the sheet there is only the page that comes
+                // up, and what is around it.
+                let pose = scene.leaves[0].pose
+                let reach = pose.fold.strip(of: pose.sheet).map { pose.fold.place($0).x }.max() ?? 0
+                for x in stride(from: 1.0, to: scene.spine - 1.08 * reach - 2, by: 3) {
+                    var last = shown.colour(x, 0)[0]
+                    for y in stride(from: 0.5, to: Self.screen.height, by: 0.5) {
+                        let next = shown.colour(x, y)[0]
+                        XCTAssertLessThan(abs(next - last), 7,
+                                          "a line at \(x), \(y): turned \(turned), held at \(hold)")
+                        last = next
+                    }
+                }
+            }
+        }
     }
 
     /// A page that has not loaded yet turns as the frame the strip shows.
