@@ -108,6 +108,11 @@ final class AppModel: ObservableObject {
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
         showAll: { [weak self] in self?.visibility.showAll ?? false },
         works: keptWorks)
+    /// Small pictures of every page of a volume, for the reader.
+    private(set) lazy var previews = PreviewStore(
+        apiProvider: { [weak self] in self?.api },
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
+        facts: bookFacts)
     /// The works list as last read, one copy for all who need it.
     private lazy var keptWorks = KeptWorks(
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
@@ -243,6 +248,7 @@ final class AppModel: ObservableObject {
         // spec §6 gate: a download may only START while online — deletion
         // stays a local operation in every state.
         offline.onlineProvider = { [weak self] in self?.online.isOnline ?? false }
+        previews.follow(offline)
     }
 
     /// `BOOKQ_SERVER_URL` env var or `-serverURL <url>` argv pair, or nil.
