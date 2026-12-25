@@ -77,6 +77,9 @@ final class ExternalDisplayTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(half.content).layout.width, 972, accuracy: 0.001)
         XCTAssertEqual(half.scrollView.contentSize.height, 14580, accuracy: 0.001)
         XCTAssertEqual(half.offset, 7290, accuracy: 0.001)
+        let piece = try XCTUnwrap(half.pieces.values.first)
+        XCTAssertEqual(piece.convert(piece.bounds, to: half).midX, 960, accuracy: 0.5,
+                       "the strip is not in the middle")
         presentation.stripDepth = 0.99
         let end = try await draw(presentation)
         XCTAssertEqual(end.offset, 13500, accuracy: 0.001)

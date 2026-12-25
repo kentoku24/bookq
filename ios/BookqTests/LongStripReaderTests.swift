@@ -135,7 +135,8 @@ final class LongStripReaderTests: XCTestCase {
     /// has seen the pages before, so it knows their shapes.
     private func open(_ sizes: [CGSize], as path: String = "Book", on screen: CGSize = phone,
                       known: Bool = true, fromStart: Bool = false,
-                      facts: BookFactsStore? = nil) async throws
+                      facts: BookFactsStore? = nil, tree: [TreeNode]? = nil,
+                      external: ExternalDisplayStore? = nil) async throws
         -> (ReaderSession, ReaderPagerController) {
         let api = StubURLProtocol.api()
         if known {
@@ -147,8 +148,9 @@ final class LongStripReaderTests: XCTestCase {
         }
         let session = ReaderSession(
             path: path,
-            deps: .init(api: api, tree: [Self.book(path, pages: sizes.count)], progress: progress,
-                        offline: offline, originalImages: false, external: nil,
+            deps: .init(api: api, tree: tree ?? [Self.book(path, pages: sizes.count)],
+                        progress: progress,
+                        offline: offline, originalImages: false, external: external,
                         pipeline: pipeline, bookFacts: facts, stripDepths: depths),
             prefs: prefs, startFromBeginning: fromStart)
         session.setDisplayScale(3)
@@ -199,7 +201,103 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 4)
     }
 
+    /// A server that sends no sizes: the page being read turns out to be a
+    /// strip, or not to be the one it was taken for.
+    func testAPageThatTurnsOutToBeAStripIsReadAsOneAtOnce() async throws {
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        let (_, controller) = try await open([Self.strip, Self.plain], known: false)
+        let isFound = await eventually(within: 20) { self.position(controller) != nil }
+        XCTAssertTrue(isFound)
+        XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 1)
+        XCTAssertTrue(value(controller).hasSuffix("0パーセント"), value(controller))
+        closeAll()
+
+        pages[Self.name(0)] = Self.drawing(Self.plain)
+        let (_, other) = try await open([Self.strip, Self.plain], as: "Taken")
+        XCTAssertNotNil(position(other))
+        let isOrdinary = await eventually(within: 20) { self.position(other) == nil }
+        XCTAssertTrue(isOrdinary)
+        XCTAssertEqual(other.zoomScrollView.maximumZoomScale, 4)
+        XCTAssertFalse(value(other).contains("パーセント"), value(other))
+    }
+
     // MARK: - Pictures
+
+    /// Pixels held of a page that was cut in these ways: by the view that
+    /// shows it or by the cache, which is one bitmap either way.
+    private func pixelsHeld(_ cuts: [LongStripView.Content], by view: LongStripView?) -> CGFloat {
+        var held: Set<UIImage> = []
+        for piece in view?.pieces.values ?? [:].values {
+            if let image = piece.displayedImage { held.insert(image) }
+        }
+        for content in cuts {
+            for index in 0..<content.layout.pieceCount {
+                if let image = pipeline.cached(content.request(forPiece: index))?.image {
+                    held.insert(image)
+                }
+            }
+        }
+        return held.reduce(0) { $0 + $1.size.width * $1.size.height }
+    }
+
+    private func waitForPieces(_ controller: ReaderPagerController, _ what: String) async throws
+        -> LongStripView.Content {
+        let view = try XCTUnwrap(controller.currentStripView, what)
+        let isLoaded = await eventually(within: 30) {
+            !view.pieces.isEmpty && view.pieces.values.allSatisfy(\.showsOwnImage)
+        }
+        XCTAssertTrue(isLoaded, what)
+        await pipeline.drainBackgroundWorkForTesting()
+        return try XCTUnwrap(view.content, what)
+    }
+
+    /// Turned away from halfway down, a strip is held where it would be
+    /// entered next, and nowhere else.
+    func testLeavingAStripLetsGoOfItsPieces() async throws {
+        let tall = CGSize(width: 1600, height: 20000)
+        for page in [0, 2] { pages[Self.name(page)] = Self.drawing(Self.plain) }
+        pages[Self.name(1)] = Self.drawing(tall)
+        for (stops, next, entry) in [(4, 0, 0..<3), (1, 2, 4..<6)] {
+            let (session, controller) = try await open([Self.plain, tall, Self.plain],
+                                                       as: "To \(next)")
+            session.goTo(page: 1, animated: false)
+            for _ in 0..<stops { session.turn(.next) }
+            let content = try await waitForPieces(controller, "to \(next)")
+            session.goTo(page: next, animated: false)
+            let isReady = await eventually(within: 30) {
+                entry.allSatisfy { self.pipeline.cached(content.request(forPiece: $0)) != nil }
+            }
+            // Only the way back down is known in advance: jumps enter a page
+            // at its top, turns back at its end.
+            XCTAssertTrue(isReady, "to \(next): the way back is not warm")
+            await pipeline.drainBackgroundWorkForTesting()
+            let held = pixelsHeld([content], by: controller.spreadViews[1]?.stripView)
+            XCTAssertLessThanOrEqual(held, 1206 * 2622 * 5, "to \(next)")
+            XCTAssertGreaterThan(held, 1206 * 2622, "to \(next)")
+            closeAll()
+        }
+    }
+
+    /// Pieces cut for the other orientation are of no use in this one.
+    func testARotationLetsGoOfTheOldPieces() async throws {
+        prefs.landscapeSpread = false
+        let tall = CGSize(width: 1600, height: 20000)
+        pages[Self.name(0)] = Self.drawing(tall)
+        let (session, controller) = try await open([tall, Self.plain])
+        session.stripMoved(to: 2000)
+        controller.scrollStrip(to: 2000, animated: false)
+        let before = try await waitForPieces(controller, "upright")
+        let size = Self.phoneOnItsSide
+        controller.view.frame = CGRect(origin: .zero, size: size)
+        controller.view.layoutIfNeeded()
+        session.viewportChanged(size)
+        controller.view.layoutIfNeeded()
+        let after = try await waitForPieces(controller, "on its side")
+        XCTAssertNotEqual(before.layout.pieceCount, after.layout.pieceCount)
+        let held = pixelsHeld([before, after], by: controller.currentStripView)
+        XCTAssertLessThanOrEqual(held, 1206 * 2622 * 5)
+        XCTAssertGreaterThan(held, 1440 * 1206)
+    }
 
     func testPicturesKeepTheirWidthAndOnlyNearbyOnesAreHeld() async throws {
         let tall = CGSize(width: 1600, height: 20000)
@@ -484,6 +582,40 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(position(controller), 0)
     }
 
+    /// A strip that was left halfway down is entered from its end, or its
+    /// top — and is seen there from the start of the way back, not only once
+    /// it has arrived.
+    func testAStripWaitsWhereItWillBeEntered() async throws {
+        for animated in [false, true] {
+            let (session, controller) = try await open([Self.plain, Self.strip, Self.plain],
+                                                       as: "Left \(animated)")
+            session.goTo(page: 1, animated: false)
+            session.turn(.next)
+            session.turn(.next)
+            XCTAssertEqual(position(controller), 1486)
+            // Without a window even an animated turn is instant, as with
+            // Reduce Motion.
+            session.goTo(page: 2, animated: animated)
+            XCTAssertEqual(session.counterText, "3 / 3")
+            XCTAssertEqual(controller.spreadViews[1]?.stripView?.offset, 5156, "\(animated)")
+        }
+
+        // The End key slides there.
+        let (session, controller) = try await open([Self.plain, Self.strip], as: "End")
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        XCTAssertEqual(controller.spreadViews[1]?.stripView?.offset, 0)
+        session.goToChapterEnd()
+        XCTAssertTrue(controller.isMoving, "it did not slide")
+        XCTAssertEqual(controller.spreadViews[1]?.stripView?.offset, 5156)
+        let hasLanded = await eventually { !controller.isMoving }
+        XCTAssertTrue(hasLanded)
+        XCTAssertEqual(position(controller), 5156)
+    }
+
     /// A finger that takes the page halfway to the next one and back again
     /// finds the strip as it was.
     func testATurnTakenBackKeepsThePlace() async throws {
@@ -738,13 +870,147 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertTrue(try isOnScreen(2))
         XCTAssertFalse(try isOnScreen(3))
         XCTAssertEqual(try XCTUnwrap(controller.currentStripView?.content).layout.width, 480)
+        let piece = try XCTUnwrap(controller.currentStripView?.pieces.values.first)
+        XCTAssertEqual(piece.convert(piece.bounds, to: controller.view).midX, 437, accuracy: 0.5,
+                       "the strip is not in the middle")
 
         session.goTo(page: 3, animated: false)
         XCTAssertFalse(try isOnScreen(2))
         XCTAssertTrue(try isOnScreen(3))
     }
 
+    /// Beside a strip there is nothing to see, and past it the pages show
+    /// their neighbours again.
+    func testTheNeighboursComeBackPastALongStrip() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        let screen = CGRect(origin: .zero, size: Self.phoneOnItsSide)
+        // Read up to the strip, and opened on it.
+        for before in [2, 0] {
+            let sizes = Array(repeating: Self.plain, count: before) + [Self.strip]
+                + Array(repeating: Self.plain, count: 3)
+            let (session, controller) = try await open(sizes, as: "After \(before)",
+                                                       on: Self.phoneOnItsSide)
+            func seen(from page: Int) -> [Int] {
+                session.goTo(page: page, animated: false)
+                controller.view.layoutIfNeeded()
+                // The page after next lies under a curtain.
+                let covered = [controller.leftCurtain, controller.rightCurtain].map {
+                    $0.isHidden ? 0 : $0.frame.width
+                }
+                let open = screen.inset(by: .init(top: 0, left: covered[0],
+                                                  bottom: 0, right: covered[1]))
+                return controller.spreadViews.filter {
+                    $0.value.layoutIfNeeded()
+                    return $0.value.hasPage(inside: open, of: controller.view)
+                }.keys.sorted()
+            }
+            let strip = before
+            XCTAssertEqual(seen(from: strip), [strip])
+            XCTAssertEqual(seen(from: strip + 1), [strip + 1, strip + 2])
+            XCTAssertEqual(seen(from: strip + 2), [strip + 1, strip + 2, strip + 3])
+        }
+    }
+
+    // MARK: - The other screen
+
+    /// The step slides there exactly when it does here.
+    func testTheExternalScreenSlidesOnlyIfTheSettingSaysSo() async throws {
+        let external = ExternalDisplayStore()
+        external.markAccessoryPresented()
+        let (session, _) = try await open([Self.strip, Self.plain], external: external)
+        for slides in [true, false] {
+            prefs.pageTurnAnimation = slides
+            let before = try XCTUnwrap(external.presentation?.stripDepth)
+            session.turn(.next)
+            let now = try XCTUnwrap(external.presentation)
+            XCTAssertGreaterThan(now.stripDepth, before)
+            XCTAssertEqual(now.slidesToDepth, slides)
+        }
+    }
+
     // MARK: - Learning late
+
+    /// A regrouping would undo the zoom, so it waits — but not past the zoom,
+    /// or the next turn would pass over a page nobody could read.
+    func testAStripFoundWhileZoomedIsNotPassedOver() async throws {
+        let sizes = [Self.plain, Self.strip, Self.plain, Self.plain]
+        for unzooms in [true, false] {
+            let (session, controller) = try await open(
+                sizes, as: "Zoomed \(unzooms)", on: Self.phoneOnItsSide, known: false)
+            controller.zoomScrollView.setZoomScale(2, animated: false)
+            XCTAssertTrue(session.isZoomed)
+            session.pageDidLoad(1, aspectRatio: 400.0 / 6000)
+            await settle(0.1)
+            XCTAssertEqual(session.work?.spreads, [[0, 1], [2, 3]])
+            XCTAssertTrue(session.isZoomed)
+            if unzooms {
+                controller.zoomScrollView.setZoomScale(1, animated: false)
+                let isSplit = await eventually { session.work?.spreads == [[0], [1], [2, 3]] }
+                XCTAssertTrue(isSplit)
+                XCTAssertEqual(session.currentIdx, 0)
+            }
+            // Otherwise it is a key, which turns the page and ends the zoom.
+            session.turn(.next)
+            XCTAssertEqual(session.counterText, "2 / 4", "\(unzooms)")
+            XCTAssertEqual(position(controller), 0, "\(unzooms)")
+            XCTAssertFalse(session.isZoomed)
+        }
+    }
+
+    /// The server is asked about a volume while one of its chapters is being
+    /// read: not about a chapter that was left, nor after the book is closed.
+    func testClosingTheBookStopsTheQuestions() async throws {
+        let parts = ["S/V/1", "S/V/2"].map {
+            ["path": $0, "title": $0, "pages": 2] as [String: Any]
+        }
+        let works = StubURLProtocol.json(["works": [["id": "S", "title": "S", "books": [
+            ["path": "S/V", "label": "V", "kind": "volume", "pages": 4, "cover": "", "v": "",
+             "added": 1, "parts": parts] as [String: Any]]] as [String: Any]]])
+        let facts = StubURLProtocol.json([
+            "path": "S/V", "complete": false, "parts": parts,
+            "pages": [0, 1, 0, 1].map {
+                ["n": Self.name($0), "v": "1", "w": 0, "h": 0] as [String: Any]
+            }] as [String: Any])
+        // It answers off the main actor.
+        StubURLProtocol.handler = { @Sendable request in
+            switch request.url?.path {
+            case "/api/v1/works": return works
+            case "/api/v1/book": return facts
+            default: return StubURLProtocol.json([:], status: 404)
+            }
+        }
+        func questions() -> Int { StubURLProtocol.hits(path: "api/v1/book") }
+        let api = StubURLProtocol.api()
+        let clock = ManualClock()
+        let store = BookFactsStore(apiProvider: { api }, scopeProvider: { "unit.test|a@b" },
+                                   root: root.appendingPathComponent("facts"),
+                                   sleep: { try await clock.sleep($0) })
+        let tree = [TreeNode(name: "S", type: "folder", children: [
+            TreeNode(name: "V", type: "folder", children: [
+                Self.book("1", pages: 2), Self.book("2", pages: 2),
+            ]),
+        ])]
+        let (session, _) = try await open([Self.plain, Self.plain], as: "S/V/1", known: false,
+                                          facts: store, tree: tree)
+        let isAsked = await eventually { questions() == 2 && clock.sleeping == 1 }
+        XCTAssertTrue(isAsked, "\(questions())")
+
+        session.goToNextChapter()
+        XCTAssertEqual(session.counterText, "1 / 2")
+        XCTAssertEqual(session.work?.chapterInfo(at: session.currentIdx).chapterIdx, 1)
+        await settle()
+        clock.advance(by: 1)
+        let goesOn = await eventually { questions() == 3 && clock.sleeping == 1 }
+        XCTAssertTrue(goesOn, "\(questions())")
+
+        session.close()
+        let hasStopped = await eventually { clock.sleeping == 0 }
+        XCTAssertTrue(hasStopped)
+        clock.advance(by: 60)
+        await settle()
+        XCTAssertEqual(questions(), 3)
+    }
 
     private final class BusyEngine: ReaderEngine {
         var isMoving = true

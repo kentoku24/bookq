@@ -194,11 +194,9 @@ final class LongStripView: UIView {
     /// Distance from the page's top to the screen's, as the finger left it.
     var offset: CGFloat { scrollView.contentOffset.y }
 
-    private var isHeld: Bool {
-        scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking
-    }
-
-    /// The page is under way: a finger has it, or it glides.
+    /// The page is under way: a finger has it, or it glides. Not one that a
+    /// finger only touches (`isTracking`): so it is while a tap is judged,
+    /// and the step it asks for would be lost.
     var isMoving: Bool { scrollView.isDragging || scrollView.isDecelerating }
 
     /// A flick can be over before the page has moved far enough to be told
@@ -218,7 +216,8 @@ final class LongStripView: UIView {
     func scroll(to offset: CGFloat, animated: Bool) {
         guard animated, window != nil else {
             stopMoving()
-            place(at: offset)
+            content?.offset = offset
+            show(offset)
             updatePieces()
             return
         }
@@ -255,8 +254,12 @@ final class LongStripView: UIView {
 
     private func place(at offset: CGFloat) {
         content?.offset = offset
+        if !isMoving { show(offset) }
+    }
+
+    private func show(_ offset: CGFloat) {
         let y = align(offset) - scrollView.contentInset.top
-        guard !isHeld, abs(scrollView.contentOffset.y - y) > 0.5 else { return }
+        guard abs(scrollView.contentOffset.y - y) > 0.5 else { return }
         isPlacing = true
         scrollView.contentOffset = CGPoint(x: 0, y: y)
         isPlacing = false
@@ -413,7 +416,7 @@ final class LongStripView: UIView {
         if !pieces.values.contains(where: \.isLoading) {
             piecesEnded()
         } else if toldFailure != nil {
-            // The words stay on screen while the next piece is on its way.
+            // The words follow the screen while other pieces are on their way.
             tellFailure()
         }
         let note = failureNote
@@ -441,10 +444,17 @@ final class LongStripView: UIView {
     }
 
     /// While what is on screen is there, nothing has failed yet for the
-    /// reader.
+    /// reader. Nor while the middle of the screen is still loading: the rest
+    /// of a failed piece at the edge has no room for the words.
     private func tellFailure() {
         guard let content else { return }
-        let telling = failedPiece(in: content.layout.piecesSeen(at: offset))
+        let seen = content.layout.piecesSeen(at: offset)
+        let middle = middleOfScreen
+        let isMiddleLoading = seen.contains {
+            let frame = frame(ofPiece: $0)
+            return frame.minY <= middle && middle < frame.maxY && pieces[$0]?.isLoading == true
+        }
+        let telling = isMiddleLoading ? nil : failedPiece(in: seen)
         for (index, piece) in pieces {
             if index == telling {
                 piece.failureCenterY = middleOfScreen - frame(ofPiece: index).minY

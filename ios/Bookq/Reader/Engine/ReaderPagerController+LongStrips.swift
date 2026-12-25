@@ -27,10 +27,17 @@ extension ReaderPagerController: LongStripViewDelegate {
     /// Each strip where a turn would enter it, now that the reader is
     /// somewhere else.
     func placeStrips() {
-        for view in spreadViews.values {
-            guard let strip = view.stripView, let page = strip.content?.page,
-                  let offset = session.strips.offset(ofPage: page), !strip.isMoving else { continue }
+        for s in spreadViews.keys { placeStrip(inSpread: s) }
+    }
+
+    func placeStrip(inSpread s: Int) {
+        guard let strip = spreadViews[s]?.stripView, let page = strip.content?.page,
+              let offset = session.strips.offset(ofPage: page) else { return }
+        if page == session.currentIdx {
             strip.settle(at: offset)
+        } else {
+            // Nobody has it in hand any more, even if it still glides.
+            strip.scroll(to: offset, animated: false)
         }
     }
 

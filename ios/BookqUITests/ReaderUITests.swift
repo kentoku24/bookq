@@ -563,6 +563,60 @@ final class ReaderUITests: XCTestCase {
         app.assertExists(counter, within: 60, "reader never opened (counter missing)")
     }
 
+    /// Whether white shows a quarter in from the left, `y` points down. The
+    /// panels of `Series/webtoon`'s long page are dark there.
+    private func isWhite(at y: CGFloat) -> Bool {
+        guard let screen = XCUIScreen.main.screenshot().image.cgImage else { return false }
+        let scale = CGFloat(screen.width) / app.frame.width
+        var pixel: [UInt8] = [0]
+        guard let point = screen.cropping(to: CGRect(
+                  x: CGFloat(screen.width) / 4, y: y * scale, width: 1, height: 1)),
+              let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
+                                      bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        context.draw(point, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return pixel[0] > 230
+    }
+
+    private func waitFor(_ what: String, within seconds: TimeInterval = 20,
+                         file: StaticString = #filePath, line: UInt = #line,
+                         _ isSo: () -> Bool) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !isSo() {
+            guard Date() < deadline else {
+                app.attachUIState()
+                return XCTFail(what, file: file, line: line)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+    }
+
+    /// A real finger is still down when its tap is judged. With the turn
+    /// animation off the page itself must move all the same, not only the
+    /// depth it is said to be at.
+    func testStepsMoveTheLongPageWithoutAnimation() throws {
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+        UITestSupport.launch(app, extraArguments: ["-bookq.reader.pageTurnAnimation", "<false/>"])
+        openWebtoon()
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        XCTAssertEqual(waitForDepth("the top") { $0 == 0 }, 0)
+        // The first gutter: rows 560 to 600 of a page 400 wide.
+        let gutter = app.frame.width * 580 / 400
+        waitFor("the page is not drawn") { isWhite(at: gutter) }
+
+        tap(atX: 0.15)
+        _ = waitForDepth("a step down") { $0 > 0 }
+        waitFor("the page did not move") { !isWhite(at: gutter) }
+        tap(atX: 0.85)
+        _ = waitForDepth("back up") { $0 == 0 }
+        waitFor("the page did not move back") { isWhite(at: gutter) }
+
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+    }
+
     /// The middle page of `Series/webtoon` is 400 x 6000: taps go down (and
     /// up) it before they turn the page, and the app opens it again at the
     /// height it was left at.

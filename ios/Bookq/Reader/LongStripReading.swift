@@ -19,7 +19,8 @@ final class LongStripReading {
     /// Aspect ratio of every page known to be a long strip, by global index.
     private(set) var ratios: [Int: CGFloat] = [:]
     private var cuts: [Int: [Double]] = [:]
-    private var layouts: [Int: LongStrip] = [:]
+    /// What was asked for so far on these screens.
+    private(set) var layouts: [Int: LongStrip] = [:]
 
     var screen: CGSize = .zero {
         willSet { if newValue != screen { fixPlace() } }
@@ -36,6 +37,9 @@ final class LongStripReading {
     /// Where the reader was before a turn that has not come to rest yet: the
     /// finger may still take them back there.
     private var departed: (page: Int, place: Place)?
+    /// Strips the reader went away from or past, so that they are entered
+    /// somewhere else than before.
+    private var displaced: Set<Int> = []
 
     var pages: Set<Int> { Set(ratios.keys) }
 
@@ -44,6 +48,7 @@ final class LongStripReading {
         cuts = [:]
         layouts = [:]
         departed = nil
+        displaced = []
     }
 
     // MARK: Shapes
@@ -115,6 +120,7 @@ final class LongStripReading {
 
     /// The reader opened the work at `page`.
     func open(at page: Int, place: Place) {
+        displaceStrips(goingTo: page)
         self.page = page
         self.place = place
         departed = nil
@@ -123,15 +129,28 @@ final class LongStripReading {
     /// The reader turned to `page`.
     func turn(to page: Int, place: Place) {
         guard page != self.page else { return }
+        displaceStrips(goingTo: page)
         let old = (page: self.page, place: self.place)
         self.place = departed?.page == page ? departed?.place ?? place : place
         departed = departed ?? old
         self.page = page
     }
 
-    /// The turn came to rest.
+    /// The turn came to rest, or is one that nothing can take back.
     func settle() {
         departed = nil
+    }
+
+    private func displaceStrips(goingTo page: Int) {
+        let passed = min(page, self.page)...max(page, self.page)
+        displaced.formUnion(layouts.keys.filter(passed.contains))
+    }
+
+    /// The strips that wait at another place since the last call, without
+    /// the one being read.
+    func takeDisplaced() -> Set<Int> {
+        defer { displaced = [] }
+        return displaced.subtracting([page])
     }
 
     /// The next step down (or up) the page being read, as an offset. nil:

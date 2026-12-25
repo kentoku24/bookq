@@ -664,6 +664,7 @@ final class ReaderSession {
     func viewportChanged(_ size: CGSize) {
         guard size.width > 0, size.height > 0,
               size.width.isFinite, size.height.isFinite, size != viewport else { return }
+        dropStripPieces()
         viewport = size
         strips.screen = size
         guard let work, loadState == .ready else { return }
@@ -681,6 +682,7 @@ final class ReaderSession {
     /// the SwiftUI environment.
     func setDisplayScale(_ scale: CGFloat) {
         guard scale > 0, scale.isFinite, scale != displayScale else { return }
+        dropStripPieces()
         displayScale = scale
         guard loadState == .ready else { return }
         engine?.pageGeometryChanged()
@@ -794,6 +796,7 @@ final class ReaderSession {
     /// wherever an in-flight slide currently is), so rapid taps never lose
     /// a turn. At the ends it gives feedback instead of moving.
     func turn(_ intent: TapIntent) {
+        if intent == .next || intent == .previous { regroupBeforeTurn() }
         guard let work, loadState == .ready, !work.spreads.isEmpty else { return }
         // Opt-in measurement times the turn from here, the input.
         let perfStart = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
@@ -903,6 +906,7 @@ final class ReaderSession {
         scheduleSave()
         if let engine {
             let landingsBefore = landings
+            if !animated { strips.settle() }
             engine.scroll(to: s, animated: animated)
             // Animated moves land when the engine reports the settle; until
             // then the turn-start effects keep the display and the prefetch
@@ -1013,6 +1017,7 @@ final class ReaderSession {
     func engineZoomChanged(_ zoomed: Bool) {
         guard isZoomed != zoomed else { return }
         isZoomed = zoomed
+        if !zoomed { regroupAfterZoom() }
     }
 
     /// A page decoded and its real aspect ratio is known.
@@ -1058,6 +1063,7 @@ final class ReaderSession {
         guard !closed else { return }
         landings &+= 1
         strips.settle()
+        trimStripsLeft()
         regroupAroundStrips(landing: true)
         keepStripDepth()
         followChapterFacts()

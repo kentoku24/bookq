@@ -94,7 +94,7 @@ extension ReaderSession {
         dismissEndCard()
         engine?.scrollStrip(to: offset, animated: prefs.pageTurnAnimation)
         keepStripDepth()
-        publishExternal(slides: true)
+        publishExternal(slides: prefs.pageTurnAnimation)
         return true
     }
 
@@ -118,6 +118,60 @@ extension ReaderSession {
     /// For VoiceOver: "12パーセント".
     var stripDepthText: String? {
         strips.depth.map { "\(Int(($0 * 100).rounded()))パーセント" }
+    }
+
+    // MARK: Regrouping after a zoom
+
+    /// A regrouping undoes a zoom, so it waited for the end of this one.
+    /// Not from in here: the engine may be in the middle of a turn or a
+    /// layout, and the page still has to shrink back on screen.
+    func regroupAfterZoom() {
+        guard hasStripsToRegroup else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.zoomOutDuration)
+            self?.regroupAroundStrips()
+        }
+    }
+
+    /// A turn ends a zoom, and must not pass over a strip found during it:
+    /// where the turn goes is decided only after the regrouping.
+    func regroupBeforeTurn() {
+        guard hasStripsToRegroup else { return }
+        engine?.resetZoom(animated: false)
+        regroupAroundStrips()
+    }
+
+    private var hasStripsToRegroup: Bool {
+        work.map { $0.longStrips != strips.pages } ?? false
+    }
+
+    /// A little longer than UIKit takes for it.
+    nonisolated static let zoomOutDuration: Duration = .milliseconds(350)
+
+    // MARK: Pieces in memory
+
+    /// The reader came to rest somewhere else: a strip that was left halfway
+    /// down is held only where it would be entered next.
+    func trimStripsLeft() {
+        for page in strips.takeDisplaced() {
+            guard let layout = strips.layout(ofPage: page),
+                  let offset = strips.offset(ofPage: page) else { continue }
+            holdPieces(layout.piecesKept(at: offset), ofStrip: page, drawnAs: layout)
+        }
+    }
+
+    /// The screen is about to change. The pieces cut for this one do not fit
+    /// the next.
+    func dropStripPieces() {
+        for (page, layout) in strips.layouts {
+            holdPieces(0..<0, ofStrip: page, drawnAs: layout)
+        }
+    }
+
+    private func holdPieces(_ indices: Range<Int>, ofStrip page: Int, drawnAs layout: LongStrip) {
+        guard let url = pageURL(page) else { return }
+        deps.pipeline.keepPieces(indices, of: layout.pieceCount,
+                                 width: Self.pieceWidth(of: layout, scale: displayScale), for: url)
     }
 
     // MARK: Prefetch
