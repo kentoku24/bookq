@@ -22,13 +22,23 @@ final class ReaderOffers {
     struct Offer: Equatable {
         var place: ReadingPlace
         var text: String
+        /// Leads to another book, and names it.
+        var isOtherWork = false
     }
 
     /// Turning on past an offer this often is an answer, too.
     nonisolated static let ignoredTurns = 9
 
-    private(set) var elsewhere: Offer?
+    /// Stays unseen while it names another book and none may be named
+    /// (`nameOthers`). Turning on ends it all the same.
+    var elsewhere: Offer? {
+        offered.flatMap { $0.isOtherWork && !namesOthers ? nil : $0 }
+    }
     private(set) var back: Offer?
+    private var offered: Offer?
+    private var namesOthers = true
+    /// News of another book that came while none may be named.
+    @ObservationIgnored private(set) var withheld: [ProgressSync.Record] = []
     @ObservationIgnored private var turnsSinceOffered = 0
     @ObservationIgnored private var hasTurned = false
     @ObservationIgnored private var hasFollowed = false
@@ -37,15 +47,26 @@ final class ReaderOffers {
     /// keeps to one way back.
     var mayFollow: Bool { !hasTurned && !hasFollowed && back == nil }
 
-    func offer(_ place: ReadingPlace, name: String) {
-        elsewhere = Offer(place: place, text: "別の端末の続き: \(name) \(place.page + 1)ページへ")
+    func offer(_ place: ReadingPlace, name: String, isOtherWork: Bool = false) {
+        offered = Offer(place: place, text: "別の端末の続き: \(name) \(place.page + 1)ページへ",
+                        isOtherWork: isOtherWork)
         turnsSinceOffered = 0
+        withheld = []
+    }
+
+    /// Keeps `news` to be judged again.
+    func withhold(_ news: [ProgressSync.Record]) { withheld = news }
+
+    /// Whether other books may be named by now.
+    func nameOthers(_ may: Bool) {
+        if namesOthers != may { namesOthers = may }
     }
 
     /// The reader went on from `place`, by itself or from the offer.
     func left(_ place: ReadingPlace, name: String) {
         hasFollowed = true
-        elsewhere = nil
+        offered = nil
+        withheld = []
         setBack(place, name: name)
     }
 
@@ -53,21 +74,28 @@ final class ReaderOffers {
         back = Offer(place: place, text: "\(name) \(place.page + 1)ページへ戻る")
     }
 
-    func dropElsewhere() { elsewhere = nil }
+    func dropElsewhere() { offered = nil }
     func dropBack() { back = nil }
+    func dropAll() {
+        offered = nil
+        back = nil
+        withheld = []
+    }
 
     /// The user turned to another spread.
     func turned(forward: Bool) {
         hasTurned = true
+        // The open book is read later now than the one nobody has heard of.
+        withheld = []
         // Reading on from here settles the new place.
         if forward, back != nil { back = nil }
-        guard elsewhere != nil else { return }
+        guard offered != nil else { return }
         turnsSinceOffered += 1
-        if turnsSinceOffered >= Self.ignoredTurns { elsewhere = nil }
+        if turnsSinceOffered >= Self.ignoredTurns { offered = nil }
     }
 
     func recheck(canOffer: (String) -> Bool) {
-        if let offer = elsewhere, !canOffer(offer.place.path) { elsewhere = nil }
+        if let offer = offered, !canOffer(offer.place.path) { offered = nil }
         if let offer = back, !canOffer(offer.place.path) { back = nil }
     }
 

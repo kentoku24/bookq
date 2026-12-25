@@ -129,6 +129,29 @@ final class ReaderNewsTests: XCTestCase {
         try await check({ model.onlineRecovered() }, "online again")
     }
 
+    /// The hidden list could not be had when the news came: it is named, or
+    /// not, once the list is there.
+    func testABookIsNamedOnceTheHiddenListIsKnown() async throws {
+        for (n, (hidden, isNamed)) in [([], true), (["Other"], false)].enumerated() {
+            let ts = 2000 + n * 1000
+            let session = try await reading()
+            serve(hidden: nil, otherReadAt: ts)
+            model.foregrounded()
+            let arrived = await eventually { self.model.progress.entries["Other"]?.ts == ts }
+            XCTAssertTrue(arrived)
+            XCTAssertNil(session.elsewhere)
+            serve(hidden: hidden, otherReadAt: ts)
+            model.foregrounded()
+            let isKnown = await eventually { self.model.visibility.isCurrent }
+            XCTAssertTrue(isKnown)
+            // As the reader's view does (`ReaderOfferChecks`).
+            session.recheckOffers()
+            XCTAssertEqual(session.elsewhere?.text,
+                           isNamed ? "別の端末の続き: Other 2ページへ" : nil, "\(hidden)")
+            session.close()
+        }
+    }
+
     /// The app may start with a book open (`bookToResume`).
     func testABookHiddenElsewhereIsNotNamedAfterTheLaunch() async throws {
         try await check({ Task { await model.boot() } }, "launch")

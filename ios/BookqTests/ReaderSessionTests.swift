@@ -1378,15 +1378,99 @@ final class ReaderSessionTests: XCTestCase {
         progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 4000)
         s.recheckOffers()
         XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: Long 8ページへ")
+        knowsHidden = true
+        s.recheckOffers()
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: Long 8ページへ", "the later news")
+    }
+
+    /// News of another book that came while the hidden ones were unknown is
+    /// judged again once they are known.
+    func testWithheldNewsIsJudgedOnceTheHiddenOnesAreKnown() async throws {
+        let offer = "別の端末の続き: Other 3ページへ"
+        let rounds: [(String, (ReaderSession) -> Void, String?)] = [
+            ("nothing else happened", { _ in }, offer),
+            // The clock of this test stands still, so the turn's own record
+            // does not outdo the news.
+            ("read on here", { $0.turn(.next) }, nil),
+            ("hidden", { [unowned self] _ in canOffer = { !ServerPath.same($0, "Other") } }, nil),
+        ]
+        progress.nowMs = { 1500 }
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        for (n, (name, meanwhile, expected)) in rounds.enumerated() {
+            canOffer = { _ in true }
+            let s = try await reading("Long")
+            knowsHidden = false
+            progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000 + n)
+            meanwhile(s)
+            s.recheckOffers()
+            XCTAssertNil(s.elsewhere, name)
+            knowsHidden = true
+            s.recheckOffers()
+            XCTAssertEqual(s.elsewhere?.text, expected, name)
+            s.close()
+        }
+    }
+
+    /// An offer that was up already only goes out of sight meanwhile. It is
+    /// ended by what ends it at other times.
+    func testAnOfferComesBackOnceTheHiddenOnesAreKnown() async throws {
+        let s = try await readingLongFromPage3()
+        func unknown(_ meanwhile: () -> Void) {
+            knowsHidden = false
+            s.recheckOffers()
+            XCTAssertNil(s.elsewhere)
+            meanwhile()
+            XCTAssertNil(s.elsewhere)
+            knowsHidden = true
+            s.recheckOffers()
+        }
+        progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000)
+        let offer = try XCTUnwrap(s.elsewhere)
+        unknown { s.followElsewhere() }
+        XCTAssertEqual(s.elsewhere, offer)
+        XCTAssertEqual(hops, [], "nothing was there to tap")
+        unknown { for n in 1...8 { s.turn(n.isMultiple(of: 2) ? .previous : .next) } }
+        XCTAssertEqual(s.elsewhere, offer)
+        unknown { s.turn(.next) }
+        XCTAssertNil(s.elsewhere, "the ninth turn")
+
+        progress.mergeRemote(path: "Other", page: 3, total: 4, ts: 3000)
+        XCTAssertNotNil(s.elsewhere)
+        unknown { canOffer = { !ServerPath.same($0, "Other") } }
+        XCTAssertNil(s.elsewhere, "hidden")
+    }
+
+    /// What was held back for one account is not shown to the next.
+    func testNothingHeldBackIsShownToTheNextAccount() async throws {
+        for isUp in [true, false] {
+            var scope = Self.scope
+            progress = ReadingProgressStore(scopeProvider: { scope })
+            let s = try await reading("Long")
+            knowsHidden = isUp
+            progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000)
+            XCTAssertEqual(s.elsewhere != nil, isUp)
+            knowsHidden = false
+            s.recheckOffers()
+            scope = "reader-session.next|anon"
+            progress.scopeChanged()
+            knowsHidden = true
+            s.recheckOffers()
+            XCTAssertNil(s.elsewhere, "was up: \(isUp)")
+            UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: scope))
+            UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        }
+    }
+
+    /// A swipe: the finger takes the strip over `spreads`, and it lands on
+    /// the last of them.
+    private func swipe(_ s: ReaderSession, over spreads: Int...) {
+        for spread in spreads { s.engineDidChangeSpread(spread, userInitiated: true) }
+        s.engineDidSettle(on: spreads.last ?? s.currentSpread)
     }
 
     /// A finger that takes the strip past the midpoint and back has not
     /// turned a page.
     func testASwipeTakenBackIsNoTurn() async throws {
-        func swipe(_ s: ReaderSession, over spreads: Int...) {
-            for spread in spreads { s.engineDidChangeSpread(spread, userInitiated: true) }
-            s.engineDidSettle(on: spreads.last ?? s.currentSpread)
-        }
         progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
         let s = try await reading("Long")
         swipe(s, over: 3, 2)
@@ -1404,6 +1488,42 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertNotNil(s.elsewhere)
         swipe(s, over: 7)
         XCTAssertNil(s.elsewhere, "the ninth turn")
+    }
+
+    /// What comes before a swipe has landed does not undo that it was a
+    /// turn: the page is not taken away afterwards.
+    func testASwipeOvertakenByAnotherMoveIsATurn() async throws {
+        let moves: [(String, (ReaderSession) -> Void, Int)] = [
+            ("a turn back", { $0.turn(.previous) }, 2),
+            ("a jump back", { $0.scrub(to: 2) }, 2),
+            ("the device turned", { $0.viewportChanged(Self.landscape) }, 2),
+        ]
+        progress.nowMs = { 1500 }
+        for (n, (name, move, page)) in moves.enumerated() {
+            let base = 10_000 * (n + 1)
+            progress.mergeRemote(path: "Long", page: 2, total: 10, ts: base)
+            let s = try await reading("Long")
+            s.engineDidChangeSpread(3, userInitiated: true)
+            move(s)
+            XCTAssertEqual(s.currentIdx, page, name)
+            progress.mergeRemote(path: "Long", page: 7, total: 10, ts: base + 5000)
+            XCTAssertEqual(s.currentIdx, page, name)
+            XCTAssertNotNil(s.elsewhere, name)
+            s.close()
+        }
+    }
+
+    /// Every swipe of a quick run counts, and so does the tap that ends one.
+    func testSwipesThatDoNotLandCountOneByOne() async throws {
+        let s = try await readingLongFromPage3()
+        progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000)
+        swipe(s, over: 4, 5, 6, 7, 8, 9)
+        s.engineDidChangeSpread(8, userInitiated: true)
+        s.turn(.previous)
+        XCTAssertEqual(s.currentIdx, 7)
+        XCTAssertNotNil(s.elsewhere, "eight turns")
+        s.turn(.previous)
+        XCTAssertNil(s.elsewhere, "the ninth")
     }
 
     /// The page under a finger that is turning it stays.
