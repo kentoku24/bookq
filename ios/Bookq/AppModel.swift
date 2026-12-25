@@ -123,6 +123,11 @@ final class AppModel: ObservableObject {
         isWanted: { [weak self] in self?.config.sort == .added },
         isListed: { [weak self] in self?.library?.isListed($0) ?? false },
         showAll: visibility.$showAll)
+    /// The pictures on the 続きを読む cards.
+    private(set) lazy var scenes = SceneStore(
+        apiProvider: { [weak self] in self?.api },
+        facts: { [weak self] in self?.bookFacts.facts(for: $0) },
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
     /// Bookmarks and whatever else the reader notes about pages.
     private(set) lazy var notes = ReaderNotesStore(
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
