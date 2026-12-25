@@ -70,6 +70,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Boot the supplied simulator before building so its startup load is
+# part of the load-average wait below, not the measurement window.
+# Never create or erase it.
+SIM_STATE="$(xcrun simctl list devices -j | python3 -c '
+import json, sys
+udid = sys.argv[1]
+d = json.load(sys.stdin)
+for ds in d.get("devices", {}).values():
+    for x in ds:
+        if x.get("udid") == udid:
+            print(x.get("state", ""))
+            sys.exit(0)
+' "$UDID")"
+if [ "$SIM_STATE" = "Shutdown" ]; then
+  xcrun simctl boot "$UDID" 2>/dev/null || true
+  BOOTED_US=1
+fi
+xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 || true
+
 # 2. Build app and server before judging host load.
 echo "== build app (Release + DEBUG test hooks)"
 if ! xcodebuild build-for-testing \
@@ -140,23 +159,6 @@ if [ "$STARTED" != 1 ]; then
   echo "ERROR: viewer-rs did not become healthy" >&2
   exit 1
 fi
-
-# Boot the supplied simulator if needed; never create/erase it.
-SIM_STATE="$(xcrun simctl list devices -j | python3 -c '
-import json, sys
-udid = sys.argv[1]
-d = json.load(sys.stdin)
-for ds in d.get("devices", {}).values():
-    for x in ds:
-        if x.get("udid") == udid:
-            print(x.get("state", ""))
-            sys.exit(0)
-' "$UDID")"
-if [ "$SIM_STATE" = "Shutdown" ]; then
-  xcrun simctl boot "$UDID" 2>/dev/null || true
-  BOOTED_US=1
-fi
-xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 || true
 
 # Point the UI test runner at our server and enable the measurement test.
 XCTESTRUN="$(ls -t "$DD"/Build/Products/*.xctestrun 2>/dev/null | head -1)"
