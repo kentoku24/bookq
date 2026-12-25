@@ -29,6 +29,8 @@ final class PageImageView: UIView {
 
     /// Real aspect ratio (w/h) of the page once a bitmap is known.
     var onAspectRatio: ((CGFloat) -> Void)?
+    /// Another bitmap is on screen, of whichever kind.
+    var onDisplay: (() -> Void)?
 
     private let imageView = UIImageView()
     private let spinner = UIActivityIndicatorView(style: .medium)
@@ -170,6 +172,7 @@ final class PageImageView: UIView {
         activeRequest = nil
         resolutionFactor = 1
         onAspectRatio = nil
+        onDisplay = nil
         clearImage()
     }
 
@@ -283,6 +286,7 @@ final class PageImageView: UIView {
         shownURL = url
         showsPlaceholder = true
         applyFrameColor()
+        onDisplay?()
     }
 
     private func present(_ image: DecodedImage, url: URL, fade: Bool) {
@@ -305,6 +309,7 @@ final class PageImageView: UIView {
             imageView.alpha = 1
         }
         onAspectRatio?(image.aspectRatio)
+        onDisplay?()
     }
 
     private func showFailure() {
