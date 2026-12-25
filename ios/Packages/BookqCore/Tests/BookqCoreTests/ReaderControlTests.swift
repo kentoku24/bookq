@@ -15,17 +15,17 @@ final class ReaderControlTests: XCTestCase {
     }
 
     func testShownControlsByState() {
-        let portrait: [ReaderControl] = [.close, .overview, .light, .settings, .scrubber, .counter, .title]
+        let portrait: [ReaderControl] = [.close, .overview, .bookmark, .light, .settings, .scrubber, .counter, .title]
         XCTAssertEqual(shown(), portrait)
 
         // Chapter jumps need somewhere to jump to; a phone on its side has
         // them too.
         XCTAssertEqual(shown { $0.chapterCount = 0 }, portrait)
         XCTAssertEqual(shown { $0.chapterCount = 2 },
-                       [.close, .overview, .light, .settings, .previousChapter, .nextChapter,
+                       [.close, .overview, .bookmark, .light, .settings, .previousChapter, .nextChapter,
                         .scrubber, .counter, .title])
         XCTAssertEqual(shown { $0.isLandscape = true; $0.isSpread = true; $0.chapterCount = 2 },
-                       [.close, .overview, .spread, .coverAlone, .light, .settings,
+                       [.close, .overview, .bookmark, .spread, .coverAlone, .light, .settings,
                         .previousChapter, .nextChapter, .scrubber, .counter, .title])
         let low = ReaderPanelLayout(screenHeight: 402,
                                     safeArea: CGRect(x: 62, y: 0, width: 750, height: 382),
@@ -37,16 +37,16 @@ final class ReaderControlTests: XCTestCase {
 
         // The spread belongs to landscape, its cover to an actual spread.
         XCTAssertEqual(shown { $0.isLandscape = true },
-                       [.close, .overview, .spread, .light, .settings, .scrubber, .counter, .title])
+                       [.close, .overview, .bookmark, .spread, .light, .settings, .scrubber, .counter, .title])
         XCTAssertEqual(shown { $0.isSpread = true }, portrait)
 
         XCTAssertEqual(shown { $0.sliderMax = 0 },
-                       [.close, .overview, .light, .settings, .counter, .title])
+                       [.close, .overview, .bookmark, .light, .settings, .counter, .title])
         XCTAssertEqual(shown { $0.sliderMax = 1 }, portrait)
         XCTAssertEqual(shown { $0.hasTitle = false },
-                       [.close, .overview, .light, .settings, .scrubber, .counter])
+                       [.close, .overview, .bookmark, .light, .settings, .scrubber, .counter])
         XCTAssertEqual(shown { $0.hasExternalDisplay = true },
-                       [.close, .overview, .externalDisplay, .light, .settings, .scrubber, .counter, .title])
+                       [.close, .overview, .bookmark, .externalDisplay, .light, .settings, .scrubber, .counter, .title])
 
         XCTAssertEqual(shown { $0.phase = .loading }, [.close, .light, .settings, .title])
         XCTAssertEqual(shown { $0.phase = .loading; $0.hasTitle = false }, [.close, .light, .settings])
@@ -70,6 +70,23 @@ final class ReaderControlTests: XCTestCase {
         XCTAssertTrue(ReaderControl.light.isButton)
         XCTAssertEqual(ReaderControl.light.identifier, "readerLightBtn")
         XCTAssertEqual(ReaderControl.light.label, "明るさ")
+    }
+
+    /// There is nothing to bookmark until the pages are there.
+    func testTheBookmarkButtonNeedsALoadedBook() throws {
+        for landscape in [false, true] {
+            func controls(_ phase: ReaderControl.State.Phase) -> [ReaderControl] {
+                shown { $0.phase = phase; $0.isLandscape = landscape; $0.isSpread = landscape }
+            }
+            let buttons = controls(.ready).filter(\.isButton)
+            let overview = try XCTUnwrap(buttons.firstIndex(of: .overview))
+            XCTAssertEqual(buttons[overview + 1], .bookmark)
+            for phase in ReaderControl.State.Phase.allCases where phase != .ready {
+                XCTAssertFalse(controls(phase).contains(.bookmark), "\(phase)")
+            }
+        }
+        XCTAssertEqual(ReaderControl.bookmark.identifier, "readerBookmarkBtn")
+        XCTAssertEqual(ReaderControl.bookmark.label, "しおり")
     }
 
     func testIdentifiersAndLabels() {

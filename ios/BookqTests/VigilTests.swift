@@ -67,7 +67,7 @@ final class VigilTests: XCTestCase {
     }
 
     /// A 9-page book on page 1.
-    private func openBook(_ vigil: Vigil) async -> ReaderSession {
+    private func openBook(_ vigil: Vigil, fromStart: Bool = true) async -> ReaderSession {
         let tree = [TreeNode(name: "Book", type: "folder", children: (0..<9).map {
             TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
         })]
@@ -81,7 +81,7 @@ final class VigilTests: XCTestCase {
                                                 memoryLimitBytes: 8 * 1024 * 1024,
                                                 aspectRatioFile: nil),
                         brightness: { 1 }, vigil: vigil),
-            prefs: prefs, startFromBeginning: true)
+            prefs: prefs, startFromBeginning: fromStart)
         sessions.append(session)
         await session.load(viewport: CGSize(width: 390, height: 844))
         session.activate()
@@ -172,6 +172,21 @@ final class VigilTests: XCTestCase {
         XCTAssertFalse(vigil.isAsleep)
         XCTAssertTrue(device.shades.isEmpty)
         XCTAssertFalse(device.idleTimerDisabled)
+    }
+
+    /// The page another device turned to comes up by itself: nobody is
+    /// awake here for that. The way back from it is a tap.
+    func testFollowingAnotherDeviceDoesNotWakeTheScreen() async throws {
+        let vigil = makeVigil()
+        let session = await openBook(vigil, fromStart: false)
+        await pass(300)
+        XCTAssertTrue(vigil.isAsleep)
+        progress.mergeRemote(path: "Book", page: 4, total: 9, ts: 1000)
+        XCTAssertEqual(session.currentIdx, 4)
+        XCTAssertTrue(vigil.isAsleep, "the other device woke the screen")
+        session.goBack()
+        XCTAssertEqual(session.currentIdx, 0)
+        XCTAssertFalse(vigil.isAsleep)
     }
 
     private func press(_ input: String, on pager: ReaderPagerController) throws {

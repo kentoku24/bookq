@@ -112,6 +112,9 @@ struct ReaderPanel: View {
         case .overview:
             // OverviewView animates its own entrance (Reduce Motion aware).
             icon(control, "square.grid.3x3") { session.overviewPresented = true }
+        case .bookmark:
+            let on = session.isSpreadBookmarked
+            toggle(control, on ? "bookmark.fill" : "bookmark", isOn: on) { session.toggleBookmark() }
         case .spread:
             let on = session.prefs.landscapeSpread
             toggle(control, "book.pages", isOn: on) { session.setLandscapeSpread(!on) }
@@ -254,7 +257,7 @@ struct ReaderPanel: View {
 /// SwiftUI has laid anything out. Measuring the views instead would show
 /// each new counter once in the frame of the old one.
 @MainActor
-private struct ReaderPanelText {
+struct ReaderPanelText {
     static let arrowSpacing: CGFloat = 3
     private static let titlePadding: CGFloat = 4
     private static let chapterButtonPadding: CGFloat = 10

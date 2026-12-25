@@ -1,3 +1,4 @@
+import BookqCore
 import Foundation
 import SwiftUI
 
@@ -21,6 +22,14 @@ final class AppConfig: ObservableObject {
     var layoutMode: LayoutMode {
         get { LayoutMode(rawValue: browseLayout) ?? .tile }
         set { browseLayout = newValue.rawValue }
+    }
+
+    /// Order of the folders on every browse level.
+    @AppStorage("browseSort") var browseSort: String = BrowseSort.title.rawValue
+
+    var sort: BrowseSort {
+        get { BrowseSort(rawValue: browseSort) ?? .title }
+        set { browseSort = newValue.rawValue }
     }
 
     var baseURL: URL? {

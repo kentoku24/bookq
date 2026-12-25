@@ -163,10 +163,10 @@ final class PageImageViewTests: XCTestCase {
         XCTAssertTrue(view.displayedImage === shown)
     }
 
-    /// A page whose bytes from the server do not decode: loading it again
-    /// (the reader's prefetch on the next landing) fails on the cached
-    /// copy without downloading it again, but 再読み込み asks the server
-    /// once more.
+    /// A page whose bytes from the server do not decode: it is asked for
+    /// once more by itself; loading it again (the reader's prefetch on the
+    /// next landing) then fails on the cached copy without downloading it
+    /// again, but 再読み込み asks the server once more.
     func testRetryAsksTheServerAgainForBytesThatDidNotDecode() async throws {
         let server = Server()
         let pipeline = pipeline(server: server, thumb: Self.makePNG(width: 4, height: 4),
@@ -178,11 +178,208 @@ final class PageImageViewTests: XCTestCase {
         XCTAssertTrue(view.isShowingFailure)
         await pipeline.drainBackgroundWorkForTesting()
         _ = try? await pipeline.image(request, priority: .low)
-        XCTAssertEqual(server.pages.withLock { $0 }, 1, "a second load downloaded the page again")
+        XCTAssertEqual(server.pages.withLock { $0 }, 2, "a second load downloaded the page again")
 
         view.retry()
         await waitUntil { view.failed }
-        XCTAssertEqual(server.pages.withLock { $0 }, 2, "再読み込み did not ask the server again")
+        XCTAssertEqual(server.pages.withLock { $0 }, 3, "再読み込み did not ask the server again")
+        await pipeline.drainBackgroundWorkForTesting()
+        _ = try? await pipeline.image(request, priority: .low)
+        XCTAssertEqual(server.pages.withLock { $0 }, 3)
+    }
+
+    // MARK: - Pages that do not load
+
+    /// Counts the requests for `pageURL` and answers the n-th (from 1) with
+    /// `answer(n)`.
+    private func pipeline(_ server: Server,
+                          answer: @escaping @Sendable (Int) async throws -> Data) -> ImagePipeline {
+        let pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("disk"),
+                                     memoryLimitBytes: 64 * 1024 * 1024,
+                                     aspectRatioFile: nil)
+        pipeline.configure(ImagePipeline.Configuration(
+            scope: "page-image.test|anon",
+            fetch: { _, _ in
+                let n = server.pages.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                return .data(try await answer(n), etag: nil)
+            }))
+        return pipeline
+    }
+
+    /// What the failure overlay says, top to bottom; nil while it is down.
+    private func overlay(_ view: PageImageView) -> [String?]? {
+        guard view.isShowingFailure else { return nil }
+        return [view.failureNumber.text, view.failureMessage.text,
+                view.retryButton.configuration?.title]
+    }
+
+    func testAnUnreadablePageSaysSoAfterTwoAsks() async {
+        let server = Server()
+        let gate = AsyncGate()
+        let pipeline = pipeline(server) { n in
+            if n == 2 { await gate.wait() }
+            throw APIError.status(404)
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.pageNumber = 2
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        // The first answer is in, the second is on its way.
+        await waitUntil { server.pages.withLock { $0 } == 2 }
+        XCTAssertNil(overlay(view), "said so after one answer")
+        gate.resume()
+        await waitUntil { view.failed }
+        XCTAssertEqual(overlay(view), ["2", "このページは開けません", "再読み込み"])
+        XCTAssertEqual(view.failure, .unreadable)
+        XCTAssertEqual(server.pages.withLock { $0 }, 2)
+
+        // Narrower than the words (half a spread): they wrap inside it.
+        view.frame.size.width = 90
+        view.layoutIfNeeded()
+        let words = view.failureMessage.convert(view.failureMessage.bounds, to: view)
+        XCTAssertTrue(view.bounds.contains(words), "\(words)")
+    }
+
+    func testAPageFixedByTheSecondAskIsShown() async {
+        let server = Server()
+        let png = Self.makePNG(width: 60, height: 80)
+        let pipeline = pipeline(server) { n in
+            if n == 1 { throw APIError.status(404) }
+            return png
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        var changes = 0
+        view.onFailureChange = { changes += 1 }
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        await waitUntil { view.showsOwnImage || view.failed }
+        XCTAssertTrue(view.showsOwnImage)
+        XCTAssertEqual(changes, 0, "the failure was shown on the way")
+        XCTAssertEqual(server.pages.withLock { $0 }, 2)
+    }
+
+    /// Bytes that do not look like a picture are not kept on the device, so
+    /// nothing but the count stops them from being downloaded again.
+    func testAnUnreadablePageIsNotAskedForAgain() async {
+        let answers: [(String, @Sendable (Int) async throws -> Data)] = [
+            ("404", { _ in throw APIError.status(404) }),
+            ("not an image", { _ in Data("not an image".utf8) }),
+        ]
+        for (name, answer) in answers {
+            let server = Server()
+            let pipeline = pipeline(server, answer: answer)
+            let request = ImageRequest(url: pageURL, target: oneX)
+            let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+            view.setRequest(request, pipeline: pipeline, priority: .high)
+            await waitUntil { view.failed }
+            func expectNoMore(_ what: String) async {
+                await pipeline.drainBackgroundWorkForTesting()
+                XCTAssertEqual(server.pages.withLock { $0 }, 2, "\(name): \(what)")
+            }
+            await expectNoMore("the first two")
+
+            _ = try? await pipeline.image(request, priority: .low)
+            await expectNoMore("the prefetch")
+            let other = PageImageView(frame: view.frame)
+            other.setRequest(request, pipeline: pipeline, priority: .high)
+            await waitUntil { other.failed }
+            XCTAssertEqual(other.failure, .unreadable, name)
+            await expectNoMore("turned back to")
+            view.setRequest(ImageRequest(url: pageURL, target: .fit(width: 256, height: 128)),
+                            pipeline: pipeline, priority: .high)
+            await waitUntil { view.failed }
+            await expectNoMore("rotated")
+            view.setRequest(ImageRequest(url: pageURL, target: oneX, tone: .night),
+                            pipeline: pipeline, priority: .high)
+            await waitUntil { view.failed }
+            await expectNoMore("another paper")
+            view.setPriority(.normal)
+            view.setPriority(.high)
+            await settle()
+            await expectNoMore("current again")
+            ImageRetry.shared.networkReturned()
+            await settle()
+            await expectNoMore("the network is back")
+            await settle(1)
+            await expectNoMore("a second later")
+            XCTAssertTrue(view.isShowingFailure, name)
+        }
+    }
+
+    /// The automatic paper changes with the screen's brightness, also while
+    /// a page is on its way.
+    func testAnotherPaperMidLoadIsNotAnotherAsk() async {
+        let server = Server()
+        let gate = AsyncGate()
+        let pipeline = pipeline(server) { n in
+            if n == 1 { await gate.wait() }
+            throw APIError.status(404)
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        await waitUntil { server.pages.withLock { $0 } == 1 }
+        for tone in [Tone.cream, .night] {
+            view.setRequest(ImageRequest(url: pageURL, target: oneX, tone: tone),
+                            pipeline: pipeline, priority: .high)
+            await settle(0.05)
+            XCTAssertEqual(server.pages.withLock { $0 }, 1, "level \(tone.level)")
+        }
+        gate.resume()
+        await waitUntil { view.failed }
+        XCTAssertEqual(view.failure, .unreadable)
+        XCTAssertEqual(server.pages.withLock { $0 }, 2)
+    }
+
+    /// The words stand on the reader's background, which white paper gives
+    /// its own colour.
+    func testTheFailureCanBeReadOnEveryPaper() throws {
+        func luminance(_ colour: UIColor) -> CGFloat {
+            var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+            XCTAssertTrue(colour.getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+            XCTAssertEqual(alpha, 1)
+            func linear(_ c: CGFloat) -> CGFloat {
+                c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        for background in ReaderBackground.allCases {
+            for level in Tone.levels {
+                let canvas = background.uiColor(on: Tone(level: level))
+                view.frameColor = ReaderPagerController.frameColor(for: canvas)
+                let ground = luminance(view.frameColor)
+                for word in [view.failureNumber.textColor, view.failureMessage.textColor,
+                             view.retryButton.configuration?.baseForegroundColor] {
+                    let ink = luminance(try XCTUnwrap(word))
+                    let contrast = (max(ink, ground) + 0.05) / (min(ink, ground) + 0.05)
+                    XCTAssertGreaterThanOrEqual(contrast, 4.5, "\(background), level \(level)")
+                }
+            }
+        }
+    }
+
+    func testATemporaryFailureNamesThePage() async {
+        let answers: [(String, @Sendable (Int) async throws -> Data)] = [
+            ("no answer", { _ in throw URLError(.notConnectedToInternet) }),
+            ("503", { _ in throw APIError.status(503) }),
+        ]
+        for (name, answer) in answers {
+            let server = Server()
+            let pipeline = pipeline(server, answer: answer)
+            let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+            view.pageNumber = 2
+            view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                            priority: .high)
+            await waitUntil { view.failed }
+            await settle()
+            XCTAssertEqual(overlay(view), ["2", "このページは読み込めませんでした", "再読み込み"], name)
+            XCTAssertEqual(view.failure, .temporary, name)
+            XCTAssertEqual(server.pages.withLock { $0 }, 1, name)
+        }
     }
 
     // MARK: - Placeholder thumbnails

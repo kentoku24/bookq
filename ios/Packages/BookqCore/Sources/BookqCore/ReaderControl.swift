@@ -8,6 +8,7 @@
 @frozen public enum ReaderControl: String, CaseIterable, Sendable {
     case close = "readerClose"
     case overview = "readerOverviewBtn"
+    case bookmark = "readerBookmarkBtn"
     case spread = "readerSpreadToggle"
     case coverAlone = "readerOffsetToggle"
     case externalDisplay = "readerExternalBtn"
@@ -27,6 +28,7 @@
         switch self {
         case .close: return "閉じる"
         case .overview: return "ページ一覧"
+        case .bookmark: return "しおり"
         case .spread: return "見開き表示"
         case .coverAlone: return "表紙を単独で表示"
         case .externalDisplay: return "外部ディスプレイに表示"
@@ -95,7 +97,7 @@ extension ReaderControl {
         let isReady = state.phase == .ready
         switch self {
         case .close, .light, .settings: return true
-        case .overview, .counter: return isReady
+        case .overview, .bookmark, .counter: return isReady
         case .spread: return state.isLandscape
         case .coverAlone: return state.isLandscape && state.isSpread
         case .externalDisplay: return state.hasExternalDisplay
