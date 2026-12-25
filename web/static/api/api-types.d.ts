@@ -105,7 +105,8 @@ export interface paths {
         };
         /**
          * 1 冊の全ページと、見開き・余白・段の手がかり
-         * @description ページ一覧は常に全部返る。寸法などの手がかりは初回に全ページを
+         * @description ページ一覧は常に全部返る（消えた章があれば、残りの章のぶん）。
+         *     寸法などの手がかりは初回に全ページを
          *     復号して測るため、測り終えるまで `complete: false` で、
          *     分かったページにだけ付く。`wait` で測定完了を待てる。
          *     結果はサーバーに残り、ファイルが変わるまで再計算しない。
@@ -531,6 +532,7 @@ export interface components {
         };
         /** @description 1 冊を成すフォルダ（章）。`path` は読書位置の `folder` と同じ */
         BookPart: {
+            /** @description `/api/v1/tree` でそのページを並べているフォルダ。書庫の中のフォルダのこともある */
             path: string;
             title: string;
             pages: number;
@@ -542,7 +544,7 @@ export interface components {
          */
         BookKind: "volume" | "chapter" | "number" | "extra" | "alternate";
         Work: {
-            /** @description 不透明な識別子 */
+            /** @description 不透明な識別子。一覧の中で重ならない */
             id: string;
             title: string;
             author: string | null;
@@ -564,7 +566,7 @@ export interface components {
                 v: string;
                 /** @description 蔵書に入った時刻（秒） */
                 added: number;
-                /** @description 巻が 1 フォルダそのものなら省略 */
+                /** @description `path` がそのままページを並べているフォルダなら省略 */
                 parts?: components["schemas"]["BookPart"][];
             }[];
         };
@@ -581,7 +583,7 @@ export interface components {
         };
         /** @description 省略された手がかりは「無い」か「まだ測っていない」 */
         BookPage: {
-            /** @description 章フォルダ内のファイル名 */
+            /** @description `parts[].path` から見たファイルのパス。`/` でつなぐと `/image/` に渡すパスになる */
             n: string;
             /** @description ファイルの版。画像 URL に `?v=` で付けると差し替えを見分けられる */
             v: string;
@@ -1661,7 +1663,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
-            /** @description コード / verifier / refresh token 不正 */
+            /** @description コード / verifier / refresh token 不正、または member ではない */
             401: {
                 headers: {
                     [name: string]: unknown;
@@ -1669,6 +1671,7 @@ export interface operations {
                 content?: never;
             };
             429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["ServiceUnavailable"];
         };
     };
     redeemGuestToken: {
