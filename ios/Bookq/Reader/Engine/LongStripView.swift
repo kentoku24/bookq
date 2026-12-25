@@ -15,6 +15,8 @@ protocol LongStripViewDelegate: AnyObject {
 /// to the pager around it.
 ///
 /// The picture is made of pieces, and only those around the screen exist.
+/// They fail as the one page they are (`PageImageView`): it is asked for once
+/// more for all of them, and one of them has the words and the button.
 @MainActor
 final class LongStripView: UIView {
     struct Content {
@@ -47,9 +49,21 @@ final class LongStripView: UIView {
     private var spare: [PageImageView] = []
     private var pipeline: ImagePipeline = .shared
     private var onAspectRatio: ((CGFloat) -> Void)?
+    /// `failureNote` changed.
+    var onFailureChange: (() -> Void)?
+    /// The page's number inside its chapter, counted from 1.
+    var pageNumber: Int? {
+        didSet { for piece in pieces.values { piece.pageNumber = pageNumber } }
+    }
     private var laidOutSize: CGSize = .zero
     /// The pieces `updatePieces` last settled on.
     private var held: (wanted: Range<Int>, seen: Range<Int>)?
+    private var isUpdatingPieces = false
+    /// The piece that asks for the page again. The other failed ones wait for
+    /// it, or each would send a request of its own.
+    private var asking: Int?
+    private var askedAgain = false
+    private var toldFailure: String?
     /// The app moves the page itself: not a finger's doing.
     private var isPlacing = false
     /// Where a running step set out from.
@@ -105,6 +119,7 @@ final class LongStripView: UIView {
         let old = content
         if let old, old.url != new.url || old.layout.pieceCount != new.layout.pieceCount {
             dropPieces()
+            if old.url != new.url { askedAgain = false }
         }
         content = new
         self.pipeline = pipeline
@@ -128,9 +143,12 @@ final class LongStripView: UIView {
     }
 
     func prepareForReuse() {
+        onFailureChange = nil
         dropPieces()
         stopMoving()
         content = nil
+        askedAgain = false
+        pageNumber = nil
         onAspectRatio = nil
         delegate = nil
         laidOutSize = .zero
@@ -267,7 +285,12 @@ final class LongStripView: UIView {
     /// Pieces around the screen come, the others go. During a step only what
     /// slides past is held, so that both ends of it fit the limit.
     private func updatePieces() {
-        guard let content, laidOutSize != .zero else { return }
+        guard let content, laidOutSize != .zero, !isUpdatingPieces else { return }
+        isUpdatingPieces = true
+        defer {
+            isUpdatingPieces = false
+            piecesChanged()
+        }
         let layout = content.layout
         let y = offset
         let seen = layout.piecesSeen(at: y)
@@ -286,6 +309,7 @@ final class LongStripView: UIView {
             pieces[index] = nil
             changed = true
         }
+        if let asking, pieces[asking] == nil { callOffAsking() }
         UIView.performWithoutAnimation {
             // On screen first, then what comes next, then what was before.
             let order = seen.clamped(to: wanted) + wanted.filter { $0 >= seen.upperBound }
@@ -299,10 +323,22 @@ final class LongStripView: UIView {
                     piece.frame = frame(ofPiece: index)
                     piece.frameColor = frameColor
                     piece.offersRetry = offersRetry
+                    piece.pageNumber = pageNumber
+                    piece.asksAgain = false
+                    piece.tellsFailure = false
+                    piece.onRetry = { [weak self] in self?.retry() }
                     piece.onAspectRatio = { [weak self] in self?.onAspectRatio?($0) }
+                    piece.onLoadEnded = { [weak self] in self?.piecesChanged() }
+                    piece.onFailureChange = { [weak self] in self?.piecesChanged() }
                     picture.addSubview(piece)
                     pieces[index] = piece
                     changed = true
+                }
+                if let asking, asking != index {
+                    if !piece.showsOwnImage {
+                        piece.setRequest(nil, pipeline: pipeline, priority: .normal)
+                    }
+                    continue
                 }
                 piece.setRequest(content.request(forPiece: index), pipeline: pipeline,
                                  priority: isBeingRead && seen.contains(index) ? .high : .normal)
@@ -316,6 +352,7 @@ final class LongStripView: UIView {
 
     private func dropPieces() {
         held = nil
+        callOffAsking()
         for piece in pieces.values { retire(piece) }
         pieces = [:]
     }
@@ -338,10 +375,98 @@ final class LongStripView: UIView {
         return !seen.isEmpty && seen.allSatisfy(\.showsOwnImage)
     }
 
-    func retryFailedPieces() -> Bool {
-        let failed = pieces.values.filter(\.failed)
-        for piece in failed { piece.retry() }
-        return !failed.isEmpty
+    // MARK: - A page that does not load
+
+    /// What the page says in its place, for VoiceOver.
+    var failureNote: String? {
+        pieces.values.first { $0.tellsFailure && $0.isShowingFailure }?.failureNote
+    }
+
+    /// 再読み込み: the user asks for the page again. False when nothing of it
+    /// has failed.
+    @discardableResult
+    func retry() -> Bool {
+        guard let content, let failed = failedPiece(in: 0..<content.layout.pieceCount)
+        else { return false }
+        pipeline.forgetUndecodable(content.url)
+        askedAgain = false
+        ask(with: failed)
+        return true
+    }
+
+    /// Of these pieces, the failed one nearest to the middle of the screen.
+    private func failedPiece(in range: Range<Int>) -> Int? {
+        let middle = middleOfScreen
+        func distance(_ index: Int) -> CGFloat {
+            let frame = frame(ofPiece: index)
+            return max(frame.minY - middle, middle - frame.maxY, 0)
+        }
+        return range.filter { pieces[$0]?.isShowingFailure == true }
+            .min { distance($0) < distance($1) }
+    }
+
+    private var middleOfScreen: CGFloat { offset + bounds.height / 2 }
+
+    /// Some piece loaded, failed, came or went, or the page was moved.
+    private func piecesChanged() {
+        guard !isUpdatingPieces else { return }
+        if !pieces.values.contains(where: \.isLoading) {
+            piecesEnded()
+        } else if toldFailure != nil {
+            // The words stay on screen while the next piece is on its way.
+            tellFailure()
+        }
+        let note = failureNote
+        guard note != toldFailure else { return }
+        toldFailure = note
+        onFailureChange?()
+    }
+
+    /// No piece is on its way any more.
+    private func piecesEnded() {
+        guard let content else { return }
+        if offersRetry, !askedAgain, let failed = failedPiece(in: 0..<content.layout.pieceCount),
+           pieces[failed]?.failure == .unreadable, pipeline.allowsSecondAsk(for: content.url) {
+            askedAgain = true
+            ask(with: failed)
+        } else if asking != nil {
+            // Answered. The others find the bytes on this device, or that
+            // the server is not asked any more.
+            asking = nil
+            held = nil
+            updatePieces()
+        } else {
+            tellFailure()
+        }
+    }
+
+    /// While what is on screen is there, nothing has failed yet for the
+    /// reader.
+    private func tellFailure() {
+        guard let content else { return }
+        let telling = failedPiece(in: content.layout.piecesSeen(at: offset))
+        for (index, piece) in pieces {
+            if index == telling {
+                piece.failureCenterY = middleOfScreen - frame(ofPiece: index).minY
+            }
+            piece.tellsFailure = index == telling
+        }
+    }
+
+    private func ask(with index: Int) {
+        asking = index
+        isUpdatingPieces = true
+        pieces[index]?.load()
+        isUpdatingPieces = false
+        held = nil
+        updatePieces()
+    }
+
+    /// The asking piece was scrolled away before the answer came.
+    private func callOffAsking() {
+        guard asking != nil else { return }
+        asking = nil
+        askedAgain = false
     }
 }
 

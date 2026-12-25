@@ -153,10 +153,12 @@ foreground 復帰時は `AppModel.foregrounded()` が refresh を事前行使し
 失効したセッションをページをめくる前に検知する。
 リーダー/ペアリーダーのページ画像は失敗時に目立つ ⚠️ +「再読み込み」ボタンを
 表示し、タップでそのページだけ再取得する（グリッドのカバー類はバッジのみ）。
+リーダーはそこに章内のページ番号と理由も出す（下の「画像と先読み」）。
 失敗した画像は、アプリがオンラインに戻ったとき（`AppModel.onlineRecovered` →
 `ImageRetry.networkReturned`。通信が 1 つ通るか、アプリを前面に戻すと戻る。回線の
 監視はしない）に自分で読み直す。リーダーのページは、画面外で失敗した
 あと現在ページになったときにも読み直す（`PageImageView.setPriority`）。
+「このページは開けません」と出たページは、どちらでも読み直さない。
 DEBUG 起動では `-testToken` と併用する `-testRefreshToken <rt>` で refresh
 経路を再現できる — TEST_MODE サーバーが発行していない値を渡すと refresh が
 401 で拒否され、上記の sessionExpired → Login 遷移をそのまま検証できる。
@@ -239,7 +241,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Config/AppConfig.swift` | serverURL・原本/正規化切替（UserDefaults） |
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
-| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗・フォルダ名検索 |
+| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・階層の並べ替え・進捗・フォルダ名検索 |
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
@@ -253,7 +255,9 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 ```
 ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
  ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
- ├ ReaderChrome     SwiftUI クローム (縦: 上バー+下スクラバー / 横: 左右レール)
+ ├ ReaderChrome     SwiftUI クローム。画面下端の 1 枚のパネル (ReaderPanel) に全部の操作を置く
+ │                  (上から 題名 / 前後の章とページ数 / スクラバー / ボタン。
+ │                  画面高 500pt 未満はボタンの段とその上の 1 段にまとめる)
  ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
  └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
 ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主。
@@ -264,7 +268,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 純粋ロジック（`PagerStrip` の RTL/LTR スロット計算と指を離したときの行き先、
 `PagerSpring` のめくりのばね、`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、
 `PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift` にあり、`swift test` で
-検証する。
+検証する。パネルに出す操作の一覧と条件は `BookqCore/ReaderControl.swift`、置き場所の計算は
+`BookqCore/ReaderPanelLayout.swift` にある。操作を足すときは `ReaderControl` に項目と出る条件を
+足し、`ReaderPanel` にその描き方を足す（手が届く高さ・重なり・はみ出しは、足した項目も
+`ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。
 
 ### ページ送り
 
@@ -363,10 +370,15 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `min(原本の幅, 表示の幅 × 画面の倍率)` 画素）。持つのは見えている範囲・次の 1 画面・前の
   半画面に掛かる片だけで、離れた片はメモリのキャッシュからも外す（`keepPieces`）。形式に
   よっては 1 片のために全体を展開するので、片の復号は 1 つずつ行う。
+- 開けないときは、片ごとではなくページ 1 つの失敗として扱う（下の「読めないページ」）。
+  サーバーへもう 1 回頼むのは 1 つの片だけで、ほかの片は答えを待つ。番号・理由・
+  「再読み込み」は、画面の中央に一番近い失敗した片に 1 組だけ出し、スクロールしても画面の
+  中に置く。1 つの片が読めても失敗の回数は 0 に戻さない。段送りとめくりはそのまま動く。
 - 深さ（絵の上端から画面の上端までの距離 ÷ 全高）は、向きや画面の大きさが変わっても同じ
   値のまま。端末の `bookq_strip_depth_v1:<host>|<email>`（`StripDepthStore`、UserDefaults）に
   章ごとに 1 件、新しい 30 件まで控え、同じページから再開するときだけ使う。キーは本を
   開いた時のアカウントのもの（ログアウトではアカウントが先に変わり、読む画面は後から閉じる）。
+  サインインの情報が無い間は読み書きしない。起動時に自動で開く本も同じ深さから始まる。
   サーバーへは送らず、段を送っても読書位置は保存し直さない。
 - `BookFactsStore` の `open`・`close` は `ChapterFacts` が行う（読んでいる章だけを開く）。
 - ペアリーダーでは、縦長のページも全体を収めて表示する。
@@ -398,8 +410,21 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   スワイプでめくるたびに更新し、ページ一覧・スクラバー・章移動などのジャンプでは
   前向きに戻す。表示中 spread は `.high`、保持中の隣接は `.normal`、
   現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
-- 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
-  届いたら 0.15 秒フェードイン。
+- 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ + 章内のページ番号 +
+  理由 +「再読み込み」、届いたら 0.15 秒フェードイン。
+- 読めないページ（`BookqCore.PageFailure`）: デコードできないバイトと 404・410・415・
+  501 は「このページは開けません」、ほかの応答と応答なしは「このページは
+  読み込めませんでした」。前者は何度頼んでも変わらないので、サーバーへ頼むのは本を
+  1 回開くごとに 2 回まで（最初の 1 回と、`PageImageView` が続けて頼む 1 回）で、
+  2 回目も駄目だったときに初めて表示する。先読みも表示も同じ回数に数え
+  （`PageFailureLedger`、鍵はページの URL、時刻は見ない）、2 回を超えると `ImagePipeline` が
+  通信せずに前回と同じエラーを返す。1 回増えるのは「再読み込み」を押したとき
+  （`forgetUndecodable`）、0 に戻るのは読めたときと本を開き直したとき
+  （`ReaderSession.load` → `reopenPages`。ペアでは作品の一覧表が新しく届いたとき、
+  `PairStore.openings`。接続が戻ったときと、ページの組をずらしたときは戻さない）。
+  表紙と縮小画像は数えない。回数を戻すきっかけが無く、2 回失敗した表紙がアプリの
+  終了まで出なくなるため。本は開いたままで、めくりも位置の保存も続く。VoiceOver には
+  `readerPager` の値で「2 ページ目 このページは開けません」と伝える。
 - メモリに無いページは、まずメモリにあるものを出す。同じ URL の別サイズのデコードが
   あればそれ、無ければ同じページの別のレンディション（ページ一覧の `/thumb?w=400`、
   スクラバーの `w=200`、ブラウズの表紙など、`ImagePipeline.cachedPlaceholder`）を
@@ -484,11 +509,24 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ルートは `TabView`（ライブラリ / ダウンロード、iPad ではサイドバーに切替可）。
   設定は従来どおりツールバーの `settingsBtn` からシート。
 - リーダーの表示は `MainTabView` の `fullScreenCover(item:)` 1 か所に統一
-  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。作品を開く経路は全て
+  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。利用者が作品を開く経路は全て
   `AppModel.openWork` を通る（ペア leader の OPEN_WORK、オフライン可読判定、
   非表示ルートの判定）。「最初から読む」（`fromStart`）はペアの OPEN_WORK にも渡り、
   共有の作品を最初のページで開く（`PairStore.pickWork(folder:fromStart:)`）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
   で拡大遷移する（iOS 18 以降。Reduce Motion と iOS 17 では通常の遷移）。
+- 起動すると、読みかけの本の前回のページを、棚を経由せずに開く。
+  - 選ぶ規則は `BookqCore.ResumeOpenTarget.resolve`: 端末の記録のうち未読了で `ts` が最大の本。
+    非表示の本、控えた木に無い本、画像の無い章が混じる本は飛ばして次を見る。同じ `ts` は
+    パスのバイト列が小さい方。隣の巻と続けて表示する本は、その巻のどれかが非表示なら飛ばす。
+  - 開くかどうかは `AppModel.bookToResume` が決める。サインインの情報が無い、このアカウントの
+    非表示の一覧の控えが無い（圏外でも `failOpen` は使わない）、ペア読書の続きの控えがある、の
+    どれかなら棚のまま。
+  - 開くのはプロセスの最初の `boot()` だけ。`openReader` を `.ready` と同時に入れ、サーバーの
+    応答は待たず、下からせり上がる動きも付けない。棚に戻して終えたことは覚えない。
+- `openReader` は、ログインが切れても残り、同じアカウントで戻れば同じ本に戻る。開いたときの
+  サーバー（origin）とアカウントの組（`ReaderOwner`）を覚え、`didLogin()` と
+  `serverURLChanged()` で別の組になっていれば閉じる。切り替えの後に閉じるリーダーは、
+  次のアカウントの記録に位置を書かない（`ReaderSession.saveNow`）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
   画像スコープ確認 → `progress.syncWithServer()`（single-flight）。サーバーの位置は最新の
   1 件だけでなく、フォルダごとに端末より新しいものを全部取り込む。ただし、残り 1 ページの
@@ -496,7 +534,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （見開きで読み終えた巻もこの位置になり、サーバーの位置からは区別できない。取り込むと、
   読み終えた巻が 1 冊ずつ「続きを読む」に戻る）。開いたままのリーダーは、自分がめくって
   いなければ保存しない（`ReaderSession.isUnmoved`。回転で見開きの先頭ページに移っただけの
-  ときも同じ）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
+  ときも、記録した後にページ数が変わった本を開いただけのときも同じ。「最初から読む」で
+  開いたときは保存する）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
 - ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
   新しい順に最大 12 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
   作品は親フォルダが同じでも別カード。非表示ルートとツリーに無いものは除外）→
@@ -598,9 +637,50 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   (<最後に読み終えた巻より後の、最初の未読の巻>)」（後ろに無ければ全体で最初の未読の巻）、
   全部読み終えていれば「最初から読む」（`SeriesHeader.primary`）。先頭から探さないのは、
   端末に残る位置が新しい 50 件までで、前の巻が未読に見えることがあるため。
+- 壊れた巻（`LibraryStore.isBroken`、`BrokenVolumeCheck`）: ツリーは、開けない書庫と
+  PDF、画像の入っていない書庫、いまだけ読めない書庫を、どれも中身の無いフォルダとして
+  返す（`BrokenVolumes.candidates`）。そのうち、`/api/v1/works` に `pages: 0` で載り、
+  `/api/v1/book` が 404 を返したものだけを壊れた巻とする。問い合わせるのは候補がある
+  ときだけで、ツリーが変わったとき・引き下げたとき・回線が戻ったとき・全表示モードに
+  替えたときの 1 回ずつ。答えが無い間は判定を変えない。通常モードでは隠した巻のことを
+  サーバーに聞かない。ダウンロード済みの巻は対象外。
+  - 一覧と検索結果では元の場所に残り、名前の下に「ファイルが壊れていて開けません」が
+    出て、押せない。続きを読む棚のカードは、ページ数の代わりに同じ文を出す。ほかの
+    入口から開いても `AppModel.openWork` が同じ文を知らせて止める（通常モードで隠れて
+    いる作品なら何も出さない）。シリーズヘッダの冊数と主ボタンには数えない。
+- 並べ替え（⋯ メニューの「並べ替え」。全階層で共通、`AppConfig.browseSort` に残る）:
+  - 「題名（読み順）」（既定。五十音順、数字は大きさ、英字の題名はかなの読み）、
+    「届いた順」（配下の本の `added` の最大値）、「読んだ順」（配下の読書位置の時刻の最大値）。
+    時刻の無いフォルダは末尾で題名順、同じ時刻は題名順、題名も同じならパスのバイト順
+    （`BookqCore.BrowseSort`）。題名の空白と記号は数えないが、数字と数字の間では区切りに
+    なる（「1・2の三四郎」は 12 ではない）。
+  - 読みは端末に控え（`book-facts/<サーバーとアカウント>/readings.json`、`-uitestReset` で
+    消える）、起動した直後の画面から前回の読みで並べる。控えが無い初回は、読みができるまで
+    サーバーの順のまま。読みのまだ無い新しい名前は、できるまで末尾に置く。
+  - 並びは `LevelOrders` が階層ごとに控え、フォルダの一覧・時刻・読みのどれかが変わった
+    ときだけ並べ直す。描き直し（3 秒ごとの取得、読書位置の保存）では並べ直さない。
+  - 並べるのはその階層のフォルダだけで、「このフォルダを読む」のタイルは最後に残る。
+    検索結果と続きを読む棚の順は変えない。最上位以外で、画像だけのフォルダ（巻）が直下に
+    ある階層は、どれを選んでもサーバーの順（巻の順）のまま。
+  - `added` は `/api/v1/works` にしか無いので、「届いた順」を選んだときと、その間に新しい木
+    （304 以外）が届いたときに 1 回ずつ読む（`ArrivalDates`）。読めなかった分は次に木の取得が
+    成功したときに読み、それまでは前に読んだ時刻で並べる。一覧の控えは
+    `BookFactsStore` と 1 つを共有する（`KeptWorks`、サーバーとアカウントごと。読み書きと
+    集計は主スレッドの外）。`added` が 0 以下の本は時刻なしで、前の控えに時刻があれば
+    それを残す（サーバーは、蔵書のドライブが外れている間 0 を返す）。
+    全表示モードの間だけ `?hidden=only` も読む。こちらは端末に書かない。通常モードでは、
+    「隠す」を解いた作品が通常の一覧に載るまでの代わりにだけ使う。
 - 検索: サーバーのメタデータ検索（作品）に、ツリーのフォルダ名一致（NFC・大文字小文字
-  無視・最大 100 件、「フォルダ名で一致」節）を加える。フォルダ名一致はオフラインでも
-  使える（ダウンロード済みの枝のみ）。作者・タグのチップはフォルダ名一致にも当てる
+  無視・最大 100 件、「フォルダ名で一致」節）を加える。読みだけの一致は、書かれたとおりの
+  一致が使わなかった残りの枠に入れる。フォルダ名一致はオフラインでも
+  使える（ダウンロード済みの枝のみ）。名前は読みでも当たる: `しおかぜ`・`ｼｵｶｾﾞ`・
+  `shiokaze` のどれでも「潮風の町」が見つかり、濁点・空白・記号の有無は問わない
+  （`TitleIndex`。下層の「この階層を検索」も同じ規則で、パスの一部でも当たる）。
+  読みは `CFStringTokenizer` で作るので、辞書に無い読み（「夜汽車」の `よぎしゃ`）では
+  当たらない。読みは起動ごとに 1 回と、知らないフォルダ名が現れたときに、主スレッドの外で
+  作り直す（`TitleReadings`）。読みの無い名前は書かれたとおりの部分一致で答え、終わったら表示中の
+  検索のフォルダ名一致だけを照合し直す。サーバーへ送る検索語は打たれたままで、
+  サーバーの結果の順も変えない。作者・タグのチップはフォルダ名一致にも当てる
   （`BrowseModel.matchesFacets`、web の `nodeMatchesFilters` と同じ規則で `subtree_facets` を
   見る。キーの中は OR、キーの間は AND。facets の無いフォルダは、チップがあるときは外す）。
   作品の検索がどうなったか（`SearchModel.serverStatus`）
@@ -684,7 +764,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   いるあいだに返ってきた失敗（同時に出ていたもう 1 本）は数えず、止めを伸ばさない。
   どの画像の取得でもサーバーが答えれば再開する。404 などは
   その画像についての答えなので、バイトを残して時刻を進める。ETag の無いバイトは
-  再検証しない。
+  再検証しない。本を開いてから読めなかったページのバイトも再検証せず、下の
+  「デコードできないとき」のとおり表示の中で取り直す。裏の確かめは画面に出ないので、
+  「再読み込み」の 1 回をそれに使うと、直ったページが出ない。
 - 古いバイトのデコードが新しいバイトの結果を上書きしないよう、メモリキャッシュは
   URL ごとの版を持つ。取得の前に版を控え、差し替えで版が進んでいたら、そのデコードは
   呼び出し元には返すがキャッシュには入れない。
@@ -705,7 +787,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   替わった版）には印は効かず、上の回復の経路を通る。⚠ の再読み込み
   （`PageImageView.retry` / `RemoteImageView`）は印を外してから読むので、サーバーで
   直ったファイルは利用者の操作 1 回につき 1 回だけ取り直せる
-  （`ImagePipeline.forgetUndecodable`）。取り消された読み込み（デコードの枠を
+  （`ImagePipeline.forgetUndecodable`）。リーダーのページは、その前に自動で 1 回
+  取り直す（上の「読めないページ」）。本を開き直したときも印を外す。取り消された読み込み（デコードの枠を
   待つ間のキャンセルなど）は `.decodeFailed` にならないので、印も付けず、消しも
   取り直しもしない。
   `ai/ios-reading-ux-rewrite` の `evictUndecodableBytes`（866a38fb、バイトが同じときだけ
@@ -1063,8 +1146,9 @@ cold のめくりを測るには先読みより速くめくる必要があり、
 - `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/spreadOffset/
   landscapeSpread/landscapePeek/direction/stripDepth/slidesToDepth/urlFor）を `ExternalDisplayStore.shared` に公開。
   リーダー本体（`ReaderSessionView`）は `ExternalDisplayStore` を observe しない。observe するのは
-  tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier`（`userEnabled` を読み、
-  接続の可否は `onAvailabilityChange` でストアに報告する）で、modifier が公開のたびに描き直しても、
+  tv ボタンを出すパネル（`ReaderPanel`。操作の表示中だけある）と、accessory シーンを
+  宣言する `ExternalAccessoryModifier`（`userEnabled` を読み、接続の可否は
+  `onAvailabilityChange` でストアに報告する）で、modifier が公開のたびに描き直しても、
   渡された中身のリーダーは描き直さない。
   paired（dual-reader）中は投影しない（solo リーダーのみ）。
 - iOS <27 では accessory API が無いため外部投影は無効（tv ボタン非表示）。
@@ -1109,10 +1193,12 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   （Application Support の `tree-<host>.json`。前のテストの木が最初の描画に出ないよう、
   `LibraryStore` を作る前に消す。`ai/ios-reading-ux-rewrite` 9e322b88 の 935600a8）
   とサーバー側の reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
-  テスト間の状態持ち越しによるフレーク防止（#551）。タップ対象は
+  テスト間の状態持ち越しによるフレーク防止（#551）。`launch(app, reset: false)` で起動し
+  直すと、読みかけの本があれば棚ではなくリーダーから始まる。タップ対象は
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
-  `readerOverviewBtn` / `overviewCell:<idx>` / `layoutMenuBtn` /
+  `readerOverviewBtn` / `readerPanel` / `readerTitle` /
+  `overviewCell:<idx>` / `layoutMenuBtn` /
   `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
   リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に
   中央をタップして表示させる。

@@ -17,6 +17,8 @@ final class SpreadView: UIView {
         var pages: [Int]
         var aspectRatios: [CGFloat]
         var requests: [ImageRequest?]
+        /// Page numbers inside the chapter, for a page that does not load.
+        var pageNumbers: [Int] = []
         /// The spread is one long strip: this is shown instead of the page.
         var strip: LongStripView.Content?
     }
@@ -51,6 +53,7 @@ final class SpreadView: UIView {
     /// (and their bitmaps) and only updates what changed.
     func configure(_ content: Content, style: Style, pipeline: ImagePipeline,
                    priority: ImagePriority,
+                   onFailureChange: @escaping () -> Void = {},
                    onAspectRatio: @escaping (_ page: Int, _ ratio: CGFloat,
                                              _ laidOut: CGFloat?) -> Void) {
         if content.spread != spreadIndex || content.pages != pages {
@@ -81,20 +84,24 @@ final class SpreadView: UIView {
             view.onAspectRatio = { [weak self] ratio in
                 onAspectRatio(page, ratio, self?.aspectRatios[safe: i])
             }
+            view.pageNumber = content.pageNumbers[safe: i]
+            view.onFailureChange = onFailureChange
             view.setRequest(content.requests[safe: i] ?? nil, pipeline: pipeline,
                             priority: priority)
         }
-        configureStrip(content.strip, pipeline: pipeline, priority: priority) { [weak self] ratio in
+        configureStrip(content, pipeline: pipeline, priority: priority,
+                       onFailureChange: onFailureChange) { [weak self] ratio in
             guard let self, let page = self.pages.first else { return }
             onAspectRatio(page, ratio, self.aspectRatios.first)
         }
         setNeedsLayout()
     }
 
-    private func configureStrip(_ content: LongStripView.Content?, pipeline: ImagePipeline,
+    private func configureStrip(_ content: Content, pipeline: ImagePipeline,
                                 priority: ImagePriority,
+                                onFailureChange: @escaping () -> Void,
                                 onAspectRatio: @escaping (CGFloat) -> Void) {
-        guard let content else {
+        guard let strip = content.strip else {
             stripView?.prepareForReuse()
             stripView?.removeFromSuperview()
             stripView = nil
@@ -107,7 +114,9 @@ final class SpreadView: UIView {
         }
         view.frame = bounds.insetBy(dx: style.horizontalInset, dy: 0)
         view.frameColor = style.frameColor
-        view.configure(content, pipeline: pipeline, priority: priority,
+        view.pageNumber = content.pageNumbers.first
+        view.onFailureChange = onFailureChange
+        view.configure(strip, pipeline: pipeline, priority: priority,
                        onAspectRatio: onAspectRatio)
     }
 
@@ -149,9 +158,14 @@ final class SpreadView: UIView {
         }
     }
 
+    /// What the pages of this spread that did not load say, in page order.
+    var failureNotes: [String] {
+        pageViews.compactMap(\.failureNote) + [stripView?.failureNote].compactMap { $0 }
+    }
+
     /// Re-request every failed page (VoiceOver's 再読み込み action).
     func retryFailedPages() -> Bool {
-        var any = stripView?.retryFailedPieces() ?? false
+        var any = stripView?.retry() ?? false
         for view in pageViews where view.failed {
             view.retry()
             any = true

@@ -29,11 +29,33 @@ final class LongStripReaderTests: XCTestCase {
 
     /// Page bytes by file name; a page without any never arrives.
     private final class Pages: Sendable {
-        private let files = OSAllocatedUnfairLock<[String: Data]>(initialState: [:])
+        private struct State {
+            var files: [String: Data] = [:]
+            var errors: [String: any Error & Sendable] = [:]
+            var asks: [String: Int] = [:]
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
 
         subscript(name: String) -> Data? {
-            get { files.withLock { $0[name] } }
-            set { files.withLock { $0[name] = newValue } }
+            get { state.withLock { $0.files[name] } }
+            set { state.withLock { $0.files[name] = newValue } }
+        }
+
+        func fail(_ name: String, with error: (any Error & Sendable)?) {
+            state.withLock { $0.errors[name] = error }
+        }
+
+        /// How often the server was asked for it.
+        func asks(for name: String) -> Int { state.withLock { $0.asks[name, default: 0] } }
+
+        func answer(_ name: String) async throws -> Data {
+            state.withLock { $0.asks[name, default: 0] += 1 }
+            while true {
+                let (data, error) = state.withLock { ($0.files[name], $0.errors[name]) }
+                if let error { throw error }
+                if let data { return data }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
         }
     }
     private let pages = Pages()
@@ -55,12 +77,7 @@ final class LongStripReaderTests: XCTestCase {
         let pages = self.pages
         pipeline.configure(ImagePipeline.Configuration(
             scope: Self.scope,
-            fetch: { url, _ in
-                while true {
-                    if let data = pages[url.lastPathComponent] { return .data(data, etag: nil) }
-                    try await Task.sleep(nanoseconds: 5_000_000)
-                }
-            }))
+            fetch: { url, _ in .data(try await pages.answer(url.lastPathComponent), etag: nil) }))
     }
 
     override func tearDown() async throws {
@@ -266,6 +283,149 @@ final class LongStripReaderTests: XCTestCase {
 
         pipeline.keepPieces(1..<3, of: 7, width: 300, for: url)
         XCTAssertNil(pipeline.cached(piece(0, width: 300)))
+    }
+
+    // MARK: - Pages that do not load
+
+    /// The JPEG cut off where its picture begins: its type and size can be
+    /// read, and nothing else.
+    private static func withoutPicture(_ jpeg: Data) throws -> Data {
+        let start = try XCTUnwrap(jpeg.range(of: Data([0xFF, 0xDA])), "no scan").lowerBound
+        return jpeg[..<start] + Data([0xFF, 0xD9])
+    }
+
+    private func value(_ controller: ReaderPagerController) -> String {
+        controller.pagerScrollView.accessibilityValue ?? ""
+    }
+
+    /// The one piece that says what is wrong, its words and button all on
+    /// screen.
+    private func telling(_ controller: ReaderPagerController,
+                         _ what: String) throws -> PageImageView {
+        controller.view.layoutIfNeeded()
+        let view = try XCTUnwrap(controller.currentStripView, what)
+        let telling = view.pieces.values.filter { $0.tellsFailure && $0.isShowingFailure }
+        XCTAssertEqual(telling.count, 1, what)
+        let piece = try XCTUnwrap(telling.first, what)
+        piece.layoutIfNeeded()
+        for part in [piece.failureNumber, piece.failureMessage, piece.retryButton] as [UIView] {
+            let frame = part.convert(part.bounds, to: controller.view)
+            XCTAssertTrue(controller.view.bounds.contains(frame), "\(what): \(frame)")
+        }
+        XCTAssertEqual(piece.failureNumber.text, "2", what)
+        XCTAssertEqual(piece.retryButton.configuration?.title, "再読み込み", what)
+        return piece
+    }
+
+    /// The pieces of a long page are one page to the server and to the
+    /// reader: two requests, one message, and it reads on past it.
+    func testALongPageThatCannotBeOpenedFailsAsOnePage() async throws {
+        let name = Self.name(1)
+        let words = "2 ページ目 このページは開けません"
+        let answers: [(String, Data?, (any Error & Sendable)?)] = [
+            ("Gone", nil, APIError.status(404)),
+            ("Empty", try Self.withoutPicture(Self.drawing(Self.strip)), nil),
+        ]
+        for (book, data, error) in answers {
+            pages[name] = data
+            pages.fail(name, with: error)
+            let before = pages.asks(for: name)
+            func expectAsks(_ count: Int, _ what: String) async {
+                await pipeline.drainBackgroundWorkForTesting()
+                XCTAssertEqual(pages.asks(for: name) - before, count, "\(book): \(what)")
+            }
+            let (session, controller) = try await open([Self.plain, Self.strip, Self.plain], as: book)
+            session.turn(.next)
+            let isSaid = await eventually(within: 20) { self.value(controller).contains(words) }
+            XCTAssertTrue(isSaid, "\(book): \(value(controller))")
+            XCTAssertEqual(session.loadState, .ready)
+            XCTAssertTrue(value(controller).hasSuffix("0パーセント、\(words)"), value(controller))
+            _ = try telling(controller, book)
+            await expectAsks(2, "opened")
+
+            for stop in Self.steps {
+                session.turn(.next)
+                XCTAssertEqual(position(controller), stop)
+                // The next piece finds out for itself; nobody hears of that.
+                let isSaid = await eventually { self.value(controller).hasSuffix("パーセント、\(words)") }
+                XCTAssertTrue(isSaid, "\(book) at \(stop): \(value(controller))")
+                _ = try telling(controller, "\(book) at \(stop)")
+            }
+            await expectAsks(2, "stepped down")
+            session.turn(.next)
+            XCTAssertEqual(session.counterText, "3 / 3")
+            XCTAssertFalse(value(controller).contains(words))
+            session.turn(.previous)
+            let isBack = await eventually { self.value(controller).contains(words) }
+            XCTAssertTrue(isBack, value(controller))
+            await expectAsks(2, "turned back to")
+
+            // 再読み込み: one request each time, whatever comes of it.
+            try telling(controller, book).retryButton.sendActions(for: .primaryActionTriggered)
+            XCTAssertFalse(value(controller).contains(words), "said while it loads again")
+            let isSaidAgain = await eventually { self.value(controller).contains(words) }
+            XCTAssertTrue(isSaidAgain, value(controller))
+            await expectAsks(3, "asked for again")
+
+            pages.fail(name, with: nil)
+            pages[name] = Self.drawing(Self.strip)
+            try telling(controller, book).retryButton.sendActions(for: .primaryActionTriggered)
+            let isShown = await eventually(within: 20) {
+                controller.currentStripView?.showsPicture == true
+            }
+            XCTAssertTrue(isShown, "\(book): the mended page is not shown")
+            XCTAssertTrue(value(controller).hasSuffix("86パーセント"), value(controller))
+            XCTAssertEqual(position(controller), 5156)
+            await expectAsks(4, "mended")
+            closeAll()
+        }
+    }
+
+    /// Out of reach for a moment: other words, and it comes by itself.
+    func testALongPageOutOfReachLoadsWhenTheServerIsBack() async throws {
+        let name = Self.name(1)
+        let words = "2 ページ目 このページは読み込めませんでした"
+        pages.fail(name, with: URLError(.notConnectedToInternet))
+        let (session, controller) = try await open([Self.plain, Self.strip, Self.plain])
+        session.turn(.next)
+        let isSaid = await eventually { self.value(controller).hasSuffix("0パーセント、\(words)") }
+        XCTAssertTrue(isSaid, value(controller))
+        _ = try telling(controller, "out of reach")
+
+        pages.fail(name, with: nil)
+        pages[name] = Self.drawing(Self.strip)
+        ImageRetry.shared.networkReturned()
+        let isShown = await eventually(within: 20) {
+            controller.currentStripView?.showsPicture == true
+        }
+        XCTAssertTrue(isShown)
+        XCTAssertFalse(value(controller).contains(words), value(controller))
+    }
+
+    /// One piece of a page fails for good while another can be drawn: the
+    /// page has failed, so the count must not start over with each piece.
+    func testAPieceThatDecodesDoesNotMakeUpForOneThatDoesNot() async throws {
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        let url = StubURLProtocol.api().pageURL(folder: "Book", name: Self.name(0), original: false)
+        func load(_ index: Int, width: Int) async throws {
+            _ = try await pipeline.image(ImageRequest(
+                url: url, target: .piece(.init(index: index, count: 7), width: width)))
+        }
+        for round in 1...4 {
+            do {
+                // There is no eighth of seven.
+                try await load(7, width: 100)
+                XCTFail("round \(round): drawn")
+            } catch {
+                XCTAssertEqual(error as? ImagePipelineError, .decodeFailed, "round \(round)")
+            }
+            XCTAssertEqual(pipeline.allowsSecondAsk(for: url), round == 1, "round \(round)")
+            // The bytes are on the device by then.
+            await pipeline.drainBackgroundWorkForTesting()
+            // Wider each time, or it would come from memory.
+            try await load(0, width: 100 + round)
+        }
+        XCTAssertEqual(pages.asks(for: Self.name(0)), 2)
     }
 
     // MARK: - Steps
