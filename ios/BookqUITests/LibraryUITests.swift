@@ -356,4 +356,60 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
                          "resume card for Series/vol1 missing")
     }
+
+    // MARK: - Launch
+
+    private func openVol1() {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+    }
+
+    /// Turns `pages` pages forward (left edge) and reads the counter there.
+    /// The first turn hides the chrome; a centre tap brings it back, but
+    /// not while it could still be one more tap of the turning.
+    private func turnForward(_ pages: Int, to text: String) {
+        for _ in 0..<pages {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+        }
+        app.assertGone(counter, within: 10, "chrome did not hide on the first page turn")
+        for _ in 0..<5 where !counter.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            _ = counter.waitForExistence(timeout: 2)
+        }
+        expectCounter(text)
+    }
+
+    /// The app comes back to the page being read without a tap, and to the
+    /// shelf once that book is closed.
+    func testRelaunchOpensTheBookBeingRead() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(1, to: "2 / 3")
+        // The position is saved 0.5 s after the turn.
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        expectCounter("2 / 3")
+        closeReader()
+        app.assertExists(tile("Series"), within: 30, "closing did not lead to the shelf")
+    }
+
+    /// A book read to its last page is not opened again.
+    func testRelaunchAfterTheLastPageShowsTheShelf() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(2, to: "3 / 3")
+        closeReader()
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        app.assertExists(tile("Series"), within: 60, "the shelf did not come up")
+        XCTAssertFalse(app.buttons["readerClose"].waitForExistence(timeout: 2),
+                       "a finished book was opened")
+        XCTAssertFalse(counter.exists, "a finished book was opened")
+    }
 }

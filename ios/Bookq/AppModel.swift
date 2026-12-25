@@ -17,9 +17,14 @@ final class AppModel: ObservableObject {
     @Published var navPath: [BrowseRoute] = []
     /// The solo reader request — only `.solo` is ever stored here; the
     /// paired reader derives from PairStore in the presentation host.
-    /// Kept across session expiry: re-login returns to `.ready` and the
-    /// host re-presents the reader at its saved page.
-    @Published var openReader: ReaderPresentation?
+    /// Kept across session expiry: the same account's re-login returns to
+    /// `.ready` and the host re-presents the reader at its saved page.
+    @Published var openReader: ReaderPresentation? {
+        didSet { if oldValue == nil { readerOwner = currentOwner } }
+    }
+    /// Who `openReader` was opened under. Kept while it is only replaced:
+    /// an expired session rewrites it after the user is gone.
+    private var readerOwner: ReaderOwner?
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
@@ -134,6 +139,9 @@ final class AppModel: ObservableObject {
     /// dismissal causes can run before this report.
     let readerPresentedChanges = PassthroughSubject<Bool, Never>()
     private var noticeTask: Task<Void, Never>?
+
+    /// `boot()` has run in this process.
+    private var hasBooted = false
 
     init() {
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
@@ -593,6 +601,8 @@ final class AppModel: ObservableObject {
     /// stays time-boxed at 15 s (dead hosts blackhole TCP inside the
     /// default ~75 s connection timeout).
     func boot() async {
+        let launching = !hasBooted
+        hasBooted = true
         guard let api else { phase = .onboarding; return }
         bootError = nil
         #if DEBUG
@@ -606,7 +616,16 @@ final class AppModel: ObservableObject {
             }
         }
         #endif
-        phase = .ready
+        // The book being read comes up in the place of the shelf, not over
+        // it: together with `.ready`, no await between, and without the
+        // cover's slide. Not through `openWork`: at launch the app still
+        // counts as offline and would refuse it.
+        withTransaction(\.disablesAnimations, true) {
+            if launching, let path = bookToResume {
+                presentSolo(path, fromStart: false, sourceID: nil)
+            }
+            phase = .ready
+        }
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
         do {
             _ = try await Self.withTimeout(seconds: 15) { try await api.version() }
@@ -679,6 +698,7 @@ final class AppModel: ObservableObject {
     /// hidden-root set.
     func serverURLChanged() {
         auth.logout()
+        closeReaderOfAnotherOwner()
         browseScroll.clear()
         visibility.accountChanged()
         configureAPI()
@@ -732,7 +752,21 @@ final class AppModel: ObservableObject {
         offline.scopeChanged()
         bookFacts.scopeChanged()
         progress.scopeChanged()
+        closeReaderOfAnotherOwner()
         phase = .ready
+    }
+
+    private var currentOwner: ReaderOwner {
+        ReaderOwner(server: config.baseURL, account: auth.user?.email)
+    }
+
+    /// The reader kept across a sign-in or a server change goes when it
+    /// was opened under another server or account: the next person must not
+    /// see the previous one's book.
+    private func closeReaderOfAnotherOwner() {
+        if openReader != nil, let readerOwner, readerOwner.gaveWay(to: currentOwner) {
+            openReader = nil
+        }
     }
 
     func logout() {
