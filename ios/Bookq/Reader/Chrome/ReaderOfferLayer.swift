@@ -23,7 +23,7 @@ struct ReaderOfferLayer: View {
                 button(offer, identifier: "readerReturn") { session.goBack() }
             }
         }
-        .padding(.top, ReaderTransientLayer.bannerTopInset(in: session))
+        .padding(.top, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.28), value: shown)
         .animation(.easeInOut(duration: 0.2), value: session.chapterBanner)
@@ -44,7 +44,7 @@ struct ReaderOfferLayer: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
                 .frame(minHeight: 44)
-                .readerChromeSurface(Capsule(), interactive: true)
+                .readerChromeSurface(Capsule())
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
