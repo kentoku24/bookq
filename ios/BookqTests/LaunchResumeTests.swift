@@ -50,10 +50,11 @@ final class LaunchResumeTests: XCTestCase {
 
     /// An app about to boot on a device that keeps `Series/vol1`, read up
     /// to its second page of three, the tree it is in, and the hidden list
-    /// (`hidden` nil: none kept).
+    /// (`hidden` nil: none kept). `damaged`: the server could not open the
+    /// file of vol1, so the tree has it without a page.
     private func app(server: String = LaunchResumeTests.server,
                      account: String? = LaunchResumeTests.me,
-                     hidden: [String]? = []) throws -> AppModel {
+                     hidden: [String]? = [], damaged: Bool = false) throws -> AppModel {
         let model = AppModel()
         model.config.serverURLString = server
         if let account { model.auth.testSeed(Self.pair(account), origin: model.config.baseURL) }
@@ -69,7 +70,8 @@ final class LaunchResumeTests: XCTestCase {
         }
         let pages = (0..<3).map { TreeNode(name: "p\($0).jpg", type: "image") }
         let tree = [TreeNode(name: "Series", type: "folder", children: [
-            TreeNode(name: "vol1", type: "folder", children: pages),
+            TreeNode(name: "vol1", type: "folder", children: damaged ? [] : pages,
+                     archive: damaged ? true : nil),
             TreeNode(name: "vol2", type: "folder", children: pages),
         ])]
         let file = Self.support.appendingPathComponent(
@@ -167,6 +169,22 @@ final class LaunchResumeTests: XCTestCase {
         await model.boot()
         XCTAssertEqual(model.phase, .ready)
         XCTAssertNil(model.openReader)
+    }
+
+    /// Nobody asked for it, so nothing is said either; the book read before
+    /// it comes up instead.
+    func testADamagedBookIsPassedOver() async throws {
+        let shelf = try app(damaged: true)
+        await shelf.boot()
+        XCTAssertEqual(shelf.phase, .ready)
+        XCTAssertNil(shelf.openReader)
+        XCTAssertNil(shelf.notice)
+
+        let next = try app(damaged: true)
+        next.progress.mergeRemote(path: "Series/vol2", page: 1, total: 3, ts: 500)
+        await next.boot()
+        XCTAssertEqual(next.openReader, .solo(path: "Series/vol2", fromStart: false))
+        XCTAssertNil(next.notice)
     }
 
     /// Its last two pages were on screen together: the saved page alone
