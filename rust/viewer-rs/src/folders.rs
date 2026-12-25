@@ -33,6 +33,8 @@ const FOLDERS_CACHE_CONTROL: &str = "private, max-age=60";
 /// accumulate unboundedly. On overflow the whole map is cleared (amortized;
 /// entries re-mint on demand) so the cap is hard.
 const BODY_CACHE_CAP: usize = 64 * 1024 * 1024;
+/// How often an index looks for what could not be read for it.
+const UNREAD_TRIED_SECS: u64 = 60;
 
 pub struct IndexState {
     /// `metadata_index_cache` — check-and-swap only, never held over a build.
@@ -72,6 +74,10 @@ pub struct CacheData {
     pub generation: i64,
     /// `signature` — the post-scan compute_signature the next expiry gates on.
     pub signature: Option<String>,
+    /// The folders and archives that could not be read for it.
+    pub(crate) unread: Vec<PathBuf>,
+    /// When they were last tried, in epoch seconds.
+    tried: AtomicU64,
     /// `folders_body_cache` — (key_ns, path, depth) → (body, etag). Lives
     /// per-swap; an in-place timestamp re-stamp keeps the tree identical so
     /// hits stay semantically correct. `key_ns` mirrors Python's namespace
@@ -132,6 +138,23 @@ impl IndexState {
         let st = self.clone();
         tokio::spawn(async move {
             let _ = ensure_tree_and_index(&st, &library).await;
+        });
+    }
+
+    /// Nothing tells when what could not be read for the index can be read again, so
+    /// that is tried now and then while somebody reads. Then the index is made again.
+    fn try_unread(self: &Arc<Self>, c: &Arc<CacheData>, library: &Path) {
+        let (now, tried) = (now_secs() as u64, c.tried.load(Ordering::Relaxed));
+        if c.unread.is_empty() || now.saturating_sub(tried) < UNREAD_TRIED_SECS {
+            return;
+        }
+        c.tried.store(now, Ordering::Relaxed);
+        let (st, c, library) = (self.clone(), c.clone(), library.to_path_buf());
+        tokio::spawn(async move {
+            let is_any_open = move || c.unread.iter().any(|p| !crate::serve::is_closed(p));
+            if let Ok(true) = tokio::task::spawn_blocking(is_any_open).await {
+                st.schedule_refresh(&library);
+            }
         });
     }
 
@@ -218,7 +241,7 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
     let _write = st.updating.lock().await;
     let built = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
-        move || build_cache(&d)
+        move || build_cache(&d, Some(&cur.fs))
     })
     .await
     .ok()
@@ -346,6 +369,8 @@ fn snapshot_parse(bytes: &[u8]) -> Option<CacheData> {
         timestamp_micros: AtomicU64::new(0),
         generation: v.generation,
         signature,
+        unread: Vec::new(),
+        tried: AtomicU64::new(0),
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
     })
@@ -364,9 +389,10 @@ pub struct RebuildResult {
 }
 
 async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
+    let last = st.current().await;
     let mut data = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
-        move || build_cache_authoritative(&d)
+        move || build_cache_authoritative(&d, last.as_ref().map(|c| &c.fs))
     })
     .await
     .ok()
@@ -436,6 +462,10 @@ pub async fn refresh_path(
             partial: false,
         });
     };
+    // Those outside the path are as they were.
+    let elsewhere = cur.unread.iter().filter(|p| !data.unread.contains(p));
+    let elsewhere: Vec<_> = elsewhere.cloned().collect();
+    data.unread.extend(elsewhere);
     let changed = !tree::cache_content_equal(&cur.tree, &cur.facets, &data.tree, &data.facets);
     let folders = data.comics.len();
     {
@@ -485,6 +515,8 @@ fn finish_cache(
         timestamp_micros: AtomicU64::new((now_secs() * 1e6) as u64),
         generation,
         signature,
+        unread: std::mem::take(&mut interner.unread),
+        tried: AtomicU64::new(now_secs() as u64),
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
     }
@@ -500,7 +532,12 @@ fn build_cache_from_fs(library: &Path, fs: FsDir, signature: Option<String>) -> 
 }
 
 /// `_scan_and_rebuild` — full tree + metadata + attaches in one walk.
-fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheData> {
+/// `last` is the tree there was before.
+fn build_cache_inner(
+    library: &Path,
+    last: Option<&FsDir>,
+    authoritative_media: bool,
+) -> Option<CacheData> {
     // The signature walk is independent of the scan/metadata walk — run it
     // on its own thread so the two full-tree traversals overlap instead of
     // serialising back to back (each is a complete stat-walk of the volume).
@@ -510,7 +547,10 @@ fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheD
     };
     let mut interner = tree::Interner::default();
     let scan = bookq_core::scan_fs_report(library)?;
-    let (fs, has_gap) = (scan.tree, scan.has_gap);
+    let (mut fs, closed) = (scan.tree, scan.closed);
+    if let Some(last) = last {
+        tree::keep_closed(&mut fs, library, &closed, last);
+    }
     if authoritative_media {
         // Explicit full refreshes are authoritative. The scan already knows
         // every media path, so drop their memos before assembly without any
@@ -520,18 +560,20 @@ fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheD
         tree::invalidate_metadata_prefix("");
     }
     let t = tree::assemble_tree(&fs, library, &mut interner);
+    interner.unread.extend(closed);
+    let has_gap = !interner.unread.is_empty();
     // The signature describes the disk, not the scan. Beside a tree with a gap it
     // would vouch for the gap, also after a restart, once the folder is back.
     let signature = signature_walk.join().ok().flatten().filter(|_| !has_gap);
     Some(finish_cache(library, fs, t, &mut interner, signature))
 }
 
-fn build_cache(library: &Path) -> Option<CacheData> {
-    build_cache_inner(library, false)
+fn build_cache(library: &Path, last: Option<&FsDir>) -> Option<CacheData> {
+    build_cache_inner(library, last, false)
 }
 
-fn build_cache_authoritative(library: &Path) -> Option<CacheData> {
-    build_cache_inner(library, true)
+fn build_cache_authoritative(library: &Path, last: Option<&FsDir>) -> Option<CacheData> {
+    build_cache_inner(library, last, true)
 }
 
 pub enum Ensure {
@@ -548,6 +590,7 @@ pub enum Ensure {
 pub async fn ensure_tree_and_index(st: &Arc<IndexState>, library: &PathBuf) -> Ensure {
     if let Some(c) = st.current().await {
         if c.fresh() {
+            st.try_unread(&c, library);
             return Ensure::Fresh(c);
         }
         // The refresh that runs will do. Another pass, as after a write, would be
@@ -616,7 +659,7 @@ pub async fn ensure_tree_and_index(st: &Arc<IndexState>, library: &PathBuf) -> E
 
 /// Builder branch: scan outside the lock, swap under it, wake the waiters.
 async fn build_and_serve(st: &Arc<IndexState>, library: PathBuf, done: Arc<Notify>) -> Ensure {
-    let built = tokio::task::spawn_blocking(move || build_cache(&library))
+    let built = tokio::task::spawn_blocking(move || build_cache(&library, None))
         .await
         .ok()
         .flatten();
@@ -1012,6 +1055,8 @@ pub(crate) fn test_cache_data(comics: Vec<ComicRec>) -> CacheData {
         timestamp_micros: AtomicU64::new((now_secs() * 1e6) as u64),
         generation: 1,
         signature: None,
+        unread: Vec::new(),
+        tried: AtomicU64::new(0),
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
     }
@@ -1036,6 +1081,8 @@ mod tests {
             timestamp_micros: AtomicU64::new((now_secs() * 1e6) as u64),
             generation,
             signature: None,
+            unread: Vec::new(),
+            tried: AtomicU64::new(0),
             body_cache: Mutex::new(HashMap::new()),
             body_bytes: AtomicU64::new(0),
         })
@@ -1207,9 +1254,9 @@ mod tests {
         mode(0o000).unwrap();
         // Root reads everything.
         let is_closed = std::fs::read_dir(&closed).is_err();
-        let with_gap = build_cache(&library);
+        let with_gap = build_cache(&library, None);
         mode(0o755).unwrap();
-        let whole = build_cache(&library).unwrap();
+        let whole = build_cache(&library, None).unwrap();
         let _ = std::fs::remove_dir_all(&library);
 
         let with_gap = with_gap.expect("the rest can be read");
@@ -1217,6 +1264,35 @@ mod tests {
         assert_eq!(with_gap.signature.is_none(), is_closed);
         assert_eq!(whole.tree.len(), 2);
         assert!(whole.signature.is_some());
+    }
+
+    #[test]
+    fn nothing_vouches_for_an_archive_that_could_not_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let library = tmp_library("unread");
+        let page = [("1.png", b"x".to_vec())];
+        crate::thumbs::tests::write_zip(&library.join("a.zip"), &page);
+        std::fs::write(library.join("b.pdf"), b"1 0 obj << /Type /Page >> endobj").unwrap();
+        // Broken for good, and nothing to look at: that is all there is to know.
+        std::fs::write(library.join("c.zip"), b"no archive").unwrap();
+        std::fs::write(library.join("d.pdf"), b"no document").unwrap();
+        crate::thumbs::tests::write_zip(&library.join("e.zip"), &[("1.txt", b"x".to_vec())]);
+        for name in ["a.zip", "b.pdf"] {
+            let file = library.join(name);
+            let mode = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
+            tree::invalidate_archive_listing(&file);
+            bookq_core::invalidate_pdf_page_count(&file);
+            mode(0o000).unwrap();
+            let is_closed = std::fs::File::open(&file).is_err();
+            let with_gap = build_cache(&library, None).unwrap();
+            mode(0o644).unwrap();
+            assert_eq!(with_gap.signature.is_none(), is_closed, "{name}");
+            let whole = build_cache(&library, None).unwrap();
+            assert!(whole.signature.is_some(), "{name}");
+            let folder = whole.tree.iter().find(|n| n.name() == name).unwrap();
+            assert_eq!(folder.as_folder().unwrap().children.len(), 1, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&library);
     }
 
     #[test]
@@ -1239,7 +1315,7 @@ mod tests {
         let closed = library.join("closed");
         let mode = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
         let st = Arc::new(IndexState::new());
-        *st.cache.lock().await = Some(Arc::new(build_cache(&library).unwrap()));
+        *st.cache.lock().await = Some(Arc::new(build_cache(&library, None).unwrap()));
         let refreshed = || async {
             st.current().await.unwrap().mark_stale();
             background_index_refresh(&st, &library).await;
@@ -1248,7 +1324,9 @@ mod tests {
         mode(0o000).unwrap();
         if std::fs::read_dir(&closed).is_err() {
             let with_gap = refreshed().await;
-            assert_eq!((with_gap.tree.len(), &with_gap.signature), (1, &None));
+            // Known from before, it stays.
+            assert_eq!((with_gap.tree.len(), &with_gap.signature), (2, &None));
+            assert_eq!(with_gap.unread, [closed.clone()]);
             // Whoever only reads meanwhile asks for no further pass.
             with_gap.mark_stale();
             *st.refreshing.lock().await = true;
@@ -1257,10 +1335,25 @@ mod tests {
             assert!(!st.refresh_pending.load(Ordering::SeqCst));
             *st.refreshing.lock().await = false;
         }
+        // As after a start with the folder closed.
+        *st.cache.lock().await = Some(Arc::new(build_cache(&library, None).unwrap()));
         mode(0o755).unwrap();
-        let whole = refreshed().await;
+        // A minute later the first who reads sets it going.
+        st.current()
+            .await
+            .unwrap()
+            .tried
+            .store(0, Ordering::Relaxed);
+        for _ in 0..500 {
+            ensure_tree_and_index(&st, &library).await;
+            if st.current().await.unwrap().signature.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let whole = st.current().await.unwrap();
         assert_eq!(whole.tree.len(), 2);
-        assert!(whole.signature.is_some());
+        assert!(whole.signature.is_some() && whole.unread.is_empty());
         let _ = std::fs::remove_dir_all(&library);
     }
 
@@ -1270,7 +1363,7 @@ mod tests {
         std::fs::create_dir_all(library.join("series")).unwrap();
         std::fs::write(library.join("series/p1.png"), b"x").unwrap();
         let st = Arc::new(IndexState::new());
-        let initial = build_cache(&library).unwrap();
+        let initial = build_cache(&library, None).unwrap();
         *st.cache.lock().await = Some(Arc::new(initial));
         let g0 = st.current().await.unwrap().generation;
 

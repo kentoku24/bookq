@@ -275,16 +275,16 @@ pub fn scan_dir_entries(base: &Path) -> Option<FsDirEntries> {
 fn scan_dir_report(
     base: &Path,
     visited: &mut HashSet<(u64, u64)>,
-    has_gap: &mut bool,
+    closed: &mut Vec<PathBuf>,
 ) -> Option<(FsDir, bool)> {
     let level = scan_dir_level(base, visited)?;
     let mut has_symlinked_dirs = !level.symlinked_dirs.is_empty();
     let mut subdirs = Vec::with_capacity(level.dirs.len());
     for d in &level.dirs {
         let path = base.join(d);
-        let Some((child, child_has_symlink)) = scan_dir_report(&path, visited, has_gap) else {
+        let Some((child, child_has_symlink)) = scan_dir_report(&path, visited, closed) else {
             if is_closed(&path) {
-                *has_gap = true;
+                closed.push(path);
                 continue;
             }
             return None;
@@ -304,14 +304,14 @@ fn scan_dir_report(
 }
 
 fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
-    scan_dir_report(base, visited, &mut false).map(|(dir, _)| dir)
+    scan_dir_report(base, visited, &mut Vec::new()).map(|(dir, _)| dir)
 }
 
 pub struct FsScan {
     pub tree: FsDir,
     pub has_symlinked_dirs: bool,
-    /// A folder is missing here because it could not be read.
-    pub has_gap: bool,
+    /// The folders that are missing here because they could not be read.
+    pub closed: Vec<PathBuf>,
 }
 
 /// `scan_fs` plus the metadata a partial refresh needs to decide whether a
@@ -327,18 +327,18 @@ pub fn scan_fs_report(base: &Path) -> Option<FsScan> {
                 subdirs: vec![],
             },
             has_symlinked_dirs: false,
-            has_gap: false,
+            closed: Vec::new(),
         });
     }
     let mut visited = HashSet::new();
     if let Ok(st) = fs::metadata(base) {
         visited.insert((st.dev(), st.ino()));
     }
-    let mut has_gap = false;
-    scan_dir_report(base, &mut visited, &mut has_gap).map(|(tree, has_symlinked_dirs)| FsScan {
+    let mut closed = Vec::new();
+    scan_dir_report(base, &mut visited, &mut closed).map(|(tree, has_symlinked_dirs)| FsScan {
         tree,
         has_symlinked_dirs,
-        has_gap,
+        closed,
     })
 }
 
@@ -671,11 +671,12 @@ mod tests {
         let scan = scan_fs_report(&d);
         let signature = tree_signature(&d);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!scan_fs_report(&d).unwrap().has_gap);
+        assert!(scan_fs_report(&d).unwrap().closed.is_empty());
         let _ = fs::remove_dir_all(&d);
 
         let scan = scan.expect("the rest can be read");
-        assert_eq!(scan.has_gap, is_closed, "or it would pass for complete");
+        let expected = if is_closed { vec![closed] } else { vec![] };
+        assert_eq!(scan.closed, expected, "or it would pass for complete");
         let tree = scan.tree;
         let names: Vec<&str> = tree.subdirs.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["open", "work"]);
