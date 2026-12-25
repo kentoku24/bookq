@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import SwiftUI
 import UIKit
 
@@ -35,6 +36,37 @@ final class ReaderSession {
         case loading, ready, empty, failed(String)
     }
 
+    /// Another device's continuation offered in the reader (C17/C18).
+    struct Offer: Equatable {
+        var text: String
+        /// The record's folder (a chapter leaf for a multi-chapter work).
+        var path: String
+        /// Chapter-local page (0-based).
+        var page: Int
+        var total: Int
+        var ts: Int
+        /// True when the record belongs to the work this reader has open.
+        var isSameWork: Bool
+    }
+
+    /// Where "戻る" leads: a position in another work (opened from that
+    /// work's offer, C24) or an earlier position in this work (C22).
+    struct Back: Equatable {
+        var path: String
+        var page: Int
+        var total: Int? = nil
+    }
+
+    /// The "戻る" chip (C22/C24).
+    struct ReturnTarget: Equatable {
+        var text: String
+        var path: String
+        var page: Int
+        var total: Int? = nil
+        var ts: Int
+        var isSameWork: Bool
+    }
+
     struct Dependencies {
         var api: BookqAPI?
         var tree: [TreeNode]
@@ -44,6 +76,18 @@ final class ReaderSession {
         /// nil = no projection (tests).
         var external: ExternalDisplayStore?
         var pipeline: ImagePipeline = .shared
+        /// `LibraryStore.canOffer` (C21): visible, in the tree, and online
+        /// or readable offline.
+        var canOffer: (String) -> Bool = { _ in true }
+        /// `WorkTitle.full(_:in:)` — the session holds no LibraryStore.
+        var workTitle: (String) -> String = { WorkTitle.lastComponent($0) }
+        /// Open another work from its offered position (C19/C24), passing
+        /// the position to come back to.
+        var openOther: ((Offer, Back) -> Void)? = nil
+        /// Reopen the work a `Back` target points at (C24).
+        var returnTo: ((Back) -> Void)? = nil
+        /// A work opened from another work's offer: show "戻る".
+        var back: Back? = nil
     }
 
     // MARK: Tuning
@@ -99,6 +143,10 @@ final class ReaderSession {
     private(set) var isZoomed = false
     /// Chapter name shown for 1.5 s after a turn crosses into it.
     private(set) var chapterBanner: String?
+    /// Another device's position, offered above the pages (C17/C18).
+    private(set) var offer: Offer?
+    /// "戻る" after an automatic or offered move (C22/C24).
+    private(set) var returnOffer: ReturnTarget?
     /// "Next" was pressed on the last spread.
     private(set) var endReached = false
     /// Which way the last page turn went: the prefetch window leans that
@@ -127,6 +175,16 @@ final class ReaderSession {
     @ObservationIgnored private var idleTimerBefore: Bool?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
+    @ObservationIgnored private var adoptedSubscription: AnyCancellable?
+    /// The reader has turned a page itself (C12/C15). Automatic moves,
+    /// offer/return taps, rotation and spread regrouping do not count.
+    @ObservationIgnored private var hasUserTurned = false
+    /// C12 follows once; a later newer position is only offered.
+    @ObservationIgnored private var followedOnce = false
+    /// Turns since the current offer appeared (C20).
+    @ObservationIgnored private var offerTurns = 0
+    /// Newest ts among this work's records (C16).
+    @ObservationIgnored private var newestWorkTs = Int.min
     /// Prefetch submissions are chained so a newer window can never be
     /// overtaken by an older one on its way to the pipeline actor.
     @ObservationIgnored private var prefetchTask: Task<Void, Never>?
@@ -216,6 +274,9 @@ final class ReaderSession {
         self.startFromBeginning = startFromBeginning
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
+        adoptedSubscription = deps.progress.adopted.sink { [weak self] records in
+            self?.handleAdopted(records)
+        }
     }
 
     // MARK: - Derived state
@@ -416,7 +477,9 @@ final class ReaderSession {
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         endReached = false
         loadState = .ready
+        newestWorkTs = newestSameWorkTs(in: assembled)
         if let position = position(in: assembled) { notePosition(position) }
+        restoreBackOffer()
         engine?.reloadLayout(scrollTo: currentSpread)
         prefetchAround()
         publishExternal()
@@ -620,9 +683,18 @@ final class ReaderSession {
 
     // MARK: - Viewport and layout mode
 
+    /// A real reading viewport: the presentation animations pass through
+    /// tiny intermediate sizes (e.g. 212×102) whose landscape shape would
+    /// otherwise assemble the work in spread mode and snap a resumed page
+    /// back to the start of its pair.
+    nonisolated private static func isUsableViewport(_ size: CGSize) -> Bool {
+        size.width.isFinite && size.height.isFinite
+            && min(size.width, size.height) >= 240
+    }
+
     func viewportChanged(_ size: CGSize) {
         guard size.width > 0, size.height > 0,
-              size.width.isFinite, size.height.isFinite, size != viewport else { return }
+              Self.isUsableViewport(size), size != viewport else { return }
         viewport = size
         guard let work, loadState == .ready else { return }
         if pageMode != work.pageMode {
@@ -716,8 +788,10 @@ final class ReaderSession {
     }
 
     private static func pageMode(for viewport: CGSize, landscapeSpread: Bool) -> ReaderPageMode {
-        // Before the first layout there is no orientation to speak of.
-        guard viewport.width > 0, viewport.height > 0 else { return .single }
+        // Before the first layout there is no orientation to speak of (nor
+        // during a presentation transition's tiny intermediate frames).
+        guard viewport.width > 0, viewport.height > 0,
+              isUsableViewport(viewport) else { return .single }
         return ReaderWork.pageMode(for: viewport, landscapeSpread: landscapeSpread)
     }
 
@@ -825,15 +899,27 @@ final class ReaderSession {
     }
 
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
-                      isJump: Bool = false) {
+                      isJump: Bool = false, userTurn: Bool = true, saves: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
-        applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
+        let oldSpread = currentSpread
+        let targetPage = page ?? first
+        applyPosition(spread: s, page: targetPage, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
-        // The resume point follows the counter from the turn's start, as the
-        // web's snapTo does: waiting for the strip to settle let a process
-        // ended mid-turn (a crash, a kill without a scene change) resume
-        // one page back.
-        scheduleSave()
+        if userTurn, s != oldSpread {
+            noteUserTurn(forward: s > oldSpread)
+        }
+        if saves {
+            // The resume point follows the counter from the turn's start, as
+            // the web's snapTo does: waiting for the strip to settle let a
+            // process ended mid-turn (a crash, a kill without a scene change)
+            // resume one page back.
+            scheduleSave()
+        } else if let position = position(in: work) {
+            // A move that is not the reader's own reading (C12 follow, an
+            // offered page): it is already the stored position, not a new
+            // record (C13).
+            noted = (position, deps.progress.entries[position.path]?.ts, false)
+        }
         if let engine {
             let landingsBefore = landings
             engine.scroll(to: s, animated: animated)
@@ -844,12 +930,12 @@ final class ReaderSession {
             // Motion, a dragging finger, no window): it settled inside
             // `scroll`, and the turn-start run would repeat the landing.
             if !animated {
-                landed()
+                landed(saves: saves)
             } else if landings == landingsBefore {
                 scheduleTurnStartEffects()
             }
         } else {
-            landed()
+            landed(saves: saves)
         }
     }
 
@@ -930,7 +1016,11 @@ final class ReaderSession {
     func engineDidChangeSpread(_ s: Int, userInitiated: Bool) {
         guard let work, loadState == .ready, s != currentSpread,
               let first = work.spreads[safe: s]?.first else { return }
+        let oldSpread = currentSpread
         applyPosition(spread: s, page: first, in: work, hidesChrome: userInitiated)
+        if userInitiated {
+            noteUserTurn(forward: s > oldSpread)
+        }
         scheduleTurnStartEffects()
     }
 
@@ -939,7 +1029,9 @@ final class ReaderSession {
         guard let work, loadState == .ready,
               let first = work.spreads[safe: s]?.first else { return }
         if s != currentSpread {
+            let oldSpread = currentSpread
             applyPosition(spread: s, page: first, in: work, hidesChrome: true)
+            noteUserTurn(forward: s > oldSpread)
         }
         landed()
     }
@@ -982,10 +1074,10 @@ final class ReaderSession {
 
     /// Effects of coming to rest on the current position: save (debounced),
     /// warm the neighbourhood, update the external display.
-    private func landed() {
+    private func landed(saves: Bool = true) {
         guard !closed else { return }
         landings &+= 1
-        scheduleSave()
+        if saves { scheduleSave() }
         prefetchAround()
         publishExternal()
         // Entering a chapter asks for the next one's page sizes.
@@ -1034,6 +1126,207 @@ final class ReaderSession {
             },
             direction: prefs.direction,
             landscapePeek: prefs.landscapePeek))
+    }
+
+    // MARK: - Another device's position
+
+    /// Another device's records were adopted by the progress store.
+    /// A batch carrying this work handles only this work (its own work
+    /// wins over another one in the same sync).
+    private func handleAdopted(_ records: [ProgressSync.Record]) {
+        guard !closed, loadState == .ready, let work else { return }
+        let same = records.filter { chapterIndex(for: $0.folder, in: work) != nil }
+        if !same.isEmpty {
+            handleSameWork(same, work: work)
+        } else {
+            handleOtherWork(records)
+        }
+    }
+
+    private func chapterIndex(for folder: String, in work: ReaderWork) -> Int? {
+        work.chapters.firstIndex { ServerPath.same($0.fullPath, folder) }
+    }
+
+    private func newestSameWorkTs(in work: ReaderWork) -> Int {
+        var newest = Int.min
+        for chapter in work.chapters {
+            if let entry = deps.progress.entries[chapter.fullPath] {
+                newest = max(newest, entry.ts)
+            }
+        }
+        return newest
+    }
+
+    private func handleSameWork(_ records: [ProgressSync.Record], work: ReaderWork) {
+        guard let rec = records.max(by: { $0.ts < $1.ts }) else { return }
+        let previousNewest = newestWorkTs
+        if rec.ts > newestWorkTs { newestWorkTs = rec.ts }
+        // Older than (or the same as) the newest record for this work
+        // changes nothing (C16).
+        guard rec.ts > previousNewest else { return }
+        guard let ci = chapterIndex(for: rec.folder, in: work) else { return }
+        let chapter = work.chapters[ci]
+        guard rec.page >= 0, rec.page < chapter.images.count else { return }
+        let global = work.resumeGlobalIndex(chapterIdx: ci, localIdx: rec.page)
+        guard let page = work.images[safe: global], !page.isSpacer else { return }
+        // The page is already on the face shown (a spread's second page,
+        // or the page being read).
+        if let spread = work.spreads[safe: currentSpread], spread.contains(global) { return }
+
+        let offer = Offer(text: "別の端末の続き: \(chapter.name) \(rec.page + 1)ページへ",
+                          path: rec.folder, page: rec.page, total: rec.total,
+                          ts: rec.ts, isSameWork: true)
+        if startFromBeginning || hasUserTurned || followedOnce {
+            guard deps.canOffer(rec.folder) else { return }
+            present(offer)
+            return
+        }
+        // C12: before the first turn the reader follows the newer page.
+        let old = position(in: work)
+        setOffer(nil)
+        move(toSpread: clampedSpread(work.spreadOf(global), in: work), page: global,
+             animated: false, hidesChrome: false, isJump: true,
+             userTurn: false, saves: false)
+        if let old { presentReturn(returnTarget(for: old, in: work)) }
+        followedOnce = true
+    }
+
+    private func handleOtherWork(_ records: [ProgressSync.Record]) {
+        guard let rec = records.max(by: { $0.ts < $1.ts }) else { return }
+        // Newer than every record on the device (C17).
+        let incoming = ServerPathSet(records.filter { $0.ts == rec.ts }.map(\.folder))
+        let newestElsewhere = deps.progress.entries
+            .filter { !incoming.contains($0.key) }
+            .map(\.value.ts)
+            .max() ?? Int.min
+        guard rec.ts > newestElsewhere else { return }
+        guard rec.page >= 0, rec.total <= 0 || rec.page < rec.total else { return }
+        guard deps.canOffer(rec.folder) else { return }
+        let name = deps.workTitle(rec.folder)
+        let shownName = name.isEmpty ? WorkTitle.lastComponent(rec.folder) : name
+        present(Offer(text: "別の端末の続き: \(shownName) \(rec.page + 1)ページへ",
+                       path: rec.folder, page: rec.page, total: rec.total,
+                       ts: rec.ts, isSameWork: false))
+    }
+
+    private func present(_ offer: Offer) {
+        if self.offer != offer {
+            self.offer = offer
+            offerTurns = 0
+        }
+    }
+
+    private func setOffer(_ offer: Offer?) {
+        guard self.offer != offer else { return }
+        self.offer = offer
+        offerTurns = 0
+    }
+
+    private func returnTarget(for position: Position, in work: ReaderWork) -> ReturnTarget {
+        let name: String
+        if let ci = chapterIndex(for: position.path, in: work) {
+            name = work.chapters[ci].name
+        } else {
+            name = workTitle
+        }
+        let total = chapterIndex(for: position.path, in: work)
+            .flatMap { work.chapters[safe: $0]?.images.count }
+        return ReturnTarget(text: "\(name) \(position.page + 1)ページへ戻る",
+                            path: position.path, page: position.page,
+                            total: total, ts: 0, isSameWork: true)
+    }
+
+    private func presentReturn(_ target: ReturnTarget?) {
+        guard let target, deps.canOffer(target.path) else {
+            returnOffer = nil
+            return
+        }
+        returnOffer = target
+    }
+
+    private func restoreBackOffer() {
+        guard returnOffer == nil, let back = deps.back else { return }
+        let name = deps.workTitle(back.path)
+        let shownName = name.isEmpty ? WorkTitle.lastComponent(back.path) : name
+        presentReturn(ReturnTarget(text: "\(shownName) \(back.page + 1)ページへ戻る",
+                                   path: back.path, page: back.page,
+                                   total: back.total, ts: 0, isSameWork: false))
+    }
+
+    /// A turn by the reader (C15/C20/C23). Automatic moves, offer/return
+    /// taps, rotation and spread regrouping do not call this.
+    private func noteUserTurn(forward: Bool) {
+        hasUserTurned = true
+        if offer != nil {
+            offerTurns += 1
+            if offerTurns >= 9 {
+                offer = nil
+                offerTurns = 0
+            }
+        }
+        if forward, returnOffer != nil {
+            returnOffer = nil
+        }
+    }
+
+    /// Tap on the "別の端末の続き" chip (C19/C24).
+    func acceptOffer() {
+        guard let offer, loadState == .ready, let work else { return }
+        if offer.isSameWork {
+            guard let ci = chapterIndex(for: offer.path, in: work) else { return }
+            let chapter = work.chapters[ci]
+            guard offer.page >= 0, offer.page < chapter.images.count else { return }
+            let global = work.resumeGlobalIndex(chapterIdx: ci, localIdx: offer.page)
+            let old = position(in: work)
+            setOffer(nil)
+            let oldTarget = old.map { returnTarget(for: $0, in: work) }
+            move(toSpread: clampedSpread(work.spreadOf(global), in: work), page: global,
+                 animated: false, hidesChrome: false, isJump: true,
+                 userTurn: false, saves: false)
+            if let oldTarget { presentReturn(oldTarget) }
+        } else {
+            guard let pos = position(in: work) else { return }
+            let back = Back(path: pos.path, page: pos.page, total: nil)
+            setOffer(nil)
+            deps.openOther?(offer, back)
+        }
+    }
+
+    /// Tap on the "戻る" chip (C19/C22/C24).
+    func acceptReturn() {
+        guard let back = returnOffer, loadState == .ready, let work else { return }
+        if back.isSameWork {
+            guard let ci = chapterIndex(for: back.path, in: work) else { return }
+            let chapter = work.chapters[ci]
+            guard back.page >= 0, back.page < chapter.images.count else { return }
+            let global = work.resumeGlobalIndex(chapterIdx: ci, localIdx: back.page)
+            returnOffer = nil
+            move(toSpread: clampedSpread(work.spreadOf(global), in: work), page: global,
+                 animated: false, hidesChrome: false, isJump: true,
+                 userTurn: false, saves: true)
+            // Going back is a deliberate move: record it now rather than
+            // waiting out the turn debounce.
+            saveTask?.cancel()
+            saveTask = nil
+            saveNow()
+        } else {
+            let target = Back(path: back.path, page: back.page, total: back.total)
+            returnOffer = nil
+            deps.returnTo?(target)
+        }
+    }
+
+    /// C21: drop offers/returns whose book became hidden, left the tree, or
+    /// is unreachable offline. Called by ReaderScreen when visibility, the
+    /// tree, connectivity or downloads change.
+    func recheckOffers() {
+        if let offer, !deps.canOffer(offer.path) {
+            self.offer = nil
+            offerTurns = 0
+        }
+        if let returnOffer, !deps.canOffer(returnOffer.path) {
+            self.returnOffer = nil
+        }
     }
 
     // MARK: - Progress
@@ -1102,7 +1395,9 @@ final class ReaderSession {
     }
 
     private func notePosition(_ position: Position) {
-        noted = (position, deps.progress.entries[position.path]?.ts, false)
+        let storedAt = deps.progress.entries[position.path]?.ts
+        if let storedAt { newestWorkTs = max(newestWorkTs, storedAt) }
+        noted = (position, storedAt, false)
     }
 
     /// The reader has not moved since `noted`, and saving would still write
@@ -1142,6 +1437,8 @@ final class ReaderSession {
         flush()
         closed = true
         loadGeneration += 1
+        adoptedSubscription?.cancel()
+        adoptedSubscription = nil
         bannerTask?.cancel()
         for task in sizeTasks { task.cancel() }
         sizeTasks = []

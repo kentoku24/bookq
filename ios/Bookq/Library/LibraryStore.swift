@@ -688,6 +688,14 @@ final class LibraryStore: ObservableObject {
         visibilityGate?.isVisible(path) ?? true
     }
 
+    /// Whether a book can be offered or returned to right now: listed by
+    /// the visibility gate, still in the tree, and readable — online, or
+    /// downloaded when offline (C21).
+    func canOffer(_ path: String) -> Bool {
+        guard isListed(path), node(at: path) != nil else { return false }
+        return online?.isOnline == true || workReadable(path)
+    }
+
     /// Downloads that write into `key`'s records: the path itself, an
     /// ancestor whose download spans it, one of its leaves, or one that
     /// lands its records under it. The Downloads tab offers 停止 for them

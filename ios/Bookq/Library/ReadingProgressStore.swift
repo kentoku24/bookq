@@ -33,6 +33,10 @@ final class ReadingProgressStore: ObservableObject {
         /// Spread mode saves a spread's first page, so without this the
         /// final two-page spread would read as one page short of the end.
         var lastVisible: Int?
+        /// Not yet accepted by the server. Absent only in records written
+        /// by the version before this field existed; `true` = waiting to be
+        /// sent, `false` = on the server (accepted or adopted).
+        var unsent: Bool? = nil
 
         var isFinished: Bool {
             ReadingProgressMath.isFinished(page: page, total: total, lastVisible: lastVisible)
@@ -44,6 +48,11 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     @Published private(set) var entries: ServerPathMap<Entry> = [:]
+
+    /// Records imported from the server (or another device simulation) —
+    /// `ReaderSession` watches this to follow or offer another device's
+    /// position.
+    let adopted = PassthroughSubject<[ProgressSync.Record], Never>()
 
     /// Every UserDefaults key this store has used starts with this
     /// (`bookq_progress_v1`, `bookq_progress_v1:<scope>`,
@@ -83,7 +92,9 @@ final class ReadingProgressStore: ObservableObject {
     /// the previous identity's position into the new server slot.
     func attach(_ sync: ProgressSync?) {
         self.sync?.reset()
+        self.sync?.store = nil
         self.sync = sync
+        sync?.store = self
         // A merge still pulling from the previous server must neither be
         // joined by the new server's sync nor land in the new scope.
         cancelSync()
@@ -152,7 +163,18 @@ final class ReadingProgressStore: ObservableObject {
         }
     }
 
-    private var nowMs: Int { Int(Date().timeIntervalSince1970 * 1000) }
+    /// Injectable clock for tests (C9).
+    var nowMs: () -> Int = { Int(Date().timeIntervalSince1970 * 1000) }
+
+    /// A new record's ts: never behind the record already stored for the
+    /// same folder — unless that record sits 300,000 ms or more in the
+    /// future (a wrong clock), in which case the clock value wins.
+    private func nextTs(for path: String, now: Int) -> Int {
+        if let before = entries[path]?.ts, before >= now, before - now < 300_000 {
+            return before + 1
+        }
+        return now
+    }
 
     /// Record a position locally + push to the server (web `save()`):
     /// debounced by callers, writes ts=now, pushes {folder,page,total,ts}.
@@ -181,8 +203,9 @@ final class ReadingProgressStore: ObservableObject {
             if changed { save() }
             return
         }
-        let ts = nowMs
-        store(path, page: page, total: total, ts: ts, title: title, lastVisible: lastVisible)
+        let ts = nextTs(for: path, now: nowMs())
+        store(path, page: page, total: total, ts: ts, title: title,
+              lastVisible: lastVisible, unsent: true)
         sync?.push(.init(folder: path, page: page, total: total, ts: ts))
     }
 
@@ -193,32 +216,54 @@ final class ReadingProgressStore: ObservableObject {
         mergeRemote([.init(folder: path, page: page, total: total, ts: ts)])
     }
 
-    /// Several at once: one trim and one write for all of them.
+    /// Several at once: one trim, one write, one `adopted` emission. Only
+    /// positions newer than the local record for the same folder are
+    /// taken; equal/older remote records leave the local one in place.
     private func mergeRemote(_ positions: [ProgressSync.Record]) {
         var merged = entries
+        var taken: [ProgressSync.Record] = []
         for pos in positions {
             let cur = merged[pos.folder]
+            if let cur, pos.ts <= cur.ts { continue }
             let kept = (cur?.page == pos.page && cur?.total == pos.total) ? cur?.lastVisible : nil
             merged[pos.folder] = Entry(page: pos.page, total: pos.total, ts: pos.ts,
-                                       title: nil, lastVisible: kept)
+                                       title: nil, lastVisible: kept, unsent: false)
+            taken.append(pos)
         }
+        guard !taken.isEmpty else { return }
         adopt(merged)
+        adopted.send(taken)
     }
 
     private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?,
-                       lastVisible: Int? = nil) {
+                       lastVisible: Int? = nil, unsent: Bool? = true) {
         var next = entries
         next[path] = Entry(page: page, total: total, ts: ts, title: title,
-                           lastVisible: lastVisible)
+                           lastVisible: lastVisible, unsent: unsent)
+        adopt(next)
+    }
+
+    /// The server accepted `ts` for `folder`. Only a record whose `ts` is
+    /// still the stored one is marked sent — a page turned during the PUT
+    /// stays unsent (C5).
+    func markSent(folder: String, ts: Int) {
+        guard var entry = entries[folder], entry.ts == ts, entry.unsent != false else { return }
+        entry.unsent = false
+        var next = entries
+        next[folder] = entry
         adopt(next)
     }
 
     private func adopt(_ next: ServerPathMap<Entry>) {
         var next = next
-        // cap 50 newest by ts (web behavior)
+        // cap 50 newest by ts (web behavior); unsent records (and legacy
+        // records whose mark is absent) are never evicted (C11)
         if next.count > 50 {
             let sorted = next.sorted { $0.value.ts > $1.value.ts }
-            for (k, _) in sorted.dropFirst(50) { next.removeValue(forKey: k) }
+            for (i, kv) in sorted.enumerated() where i >= 50
+                && kv.value.unsent == false {
+                next.removeValue(forKey: kv.key)
+            }
         }
         // Positions older than the ones kept change nothing: each sync
         // would publish and write for them again.
@@ -304,6 +349,30 @@ final class ReadingProgressStore: ObservableObject {
         }.map(\.folder))
     }
 
+    /// Classify records written before the `unsent` mark existed: a
+    /// folder the server already has at this ts (or newer) is marked sent;
+    /// one missing on the server or newer here is marked unsent so it is
+    /// sent once (C10).
+    private func reconcileUnsentWithServer(
+        _ server: ServerPathMap<ProgressSync.Record>) {
+        var next = entries
+        var changed = false
+        for (path, var entry) in next {
+            if let remote = server[path], remote.ts >= entry.ts {
+                if entry.unsent != false {
+                    entry.unsent = false
+                    next[path] = entry
+                    changed = true
+                }
+            } else if entry.unsent == nil {
+                entry.unsent = true
+                next[path] = entry
+                changed = true
+            }
+        }
+        if changed { adopt(next) }
+    }
+
     private func runSync() async {
         guard let sync else { return }
         let scope = lastScope
@@ -319,10 +388,9 @@ final class ReadingProgressStore: ObservableObject {
         mergeRemote(positions.filter { pos in
             entries[pos.folder].map { $0.ts < pos.ts } ?? !left.contains(pos.folder)
         })
-        if let newest = entries.max(by: { $0.value.ts < $1.value.ts }),
-           newest.value.ts > (positions.map(\.ts).max() ?? 0) {
-            sync.push(.init(folder: newest.key, page: newest.value.page,
-                            total: newest.value.total, ts: newest.value.ts))
-        }
+        var server: ServerPathMap<ProgressSync.Record> = [:]
+        for pos in positions { server[pos.folder] = pos }
+        reconcileUnsentWithServer(server)
+        await sync.syncNow()
     }
 }

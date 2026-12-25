@@ -15,13 +15,16 @@ struct ReaderScreen: View {
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var progress: ReadingProgressStore
+    @EnvironmentObject private var visibility: VisibilityStore
+    @EnvironmentObject private var online: OnlineStatusStore
     @Environment(OfflineStore.self) private var offline
     /// Environment objects are not available in `init`, so the session is
     /// created on the first body pass and kept for the view's lifetime.
     @State private var holder = SessionHolder()
 
     var body: some View {
-        ReaderSessionView(session: holder.session(make: makeSession))
+        let session = holder.session(make: makeSession)
+        ReaderSessionView(session: session)
             // External display: the accessory declares on the reader so the
             // attached screen leaves mirroring only while a book is open.
             // The modifier observes the store (it reads `userEnabled`; the
@@ -30,19 +33,68 @@ struct ReaderScreen: View {
             // not. `model.external`, not an environment subscription, keeps
             // ReaderScreen itself out of it.
             .modifier(ExternalAccessoryModifier(ext: model.external))
+            // C21: offers/returns depend on the tree, visibility, downloads
+            // and connectivity — re-judge them whenever any of those move.
+            .onChange(of: visibility.hiddenRoots, initial: true) { _, _ in
+                session.recheckOffers()
+            }
+            .onChange(of: visibility.showAll, initial: true) { _, _ in
+                session.recheckOffers()
+            }
+            .onChange(of: online.state, initial: true) { _, _ in
+                session.recheckOffers()
+            }
+            .onChange(of: offline.recordsRevision, initial: true) { _, _ in
+                session.recheckOffers()
+            }
+            .background {
+                if let library = model.library {
+                    LibraryTreeObserver(library: library) {
+                        session.recheckOffers()
+                    }
+                }
+            }
     }
 
     private func makeSession() -> ReaderSession {
-        ReaderSession(
+        let model = model
+        return ReaderSession(
             path: path,
             deps: .init(api: model.api,
                         tree: model.library?.tree ?? [],
                         progress: progress,
                         offline: offline,
                         originalImages: model.config.originalImages,
-                        external: model.external),
+                        external: model.external,
+                        canOffer: { [weak model] path in
+                            model?.library?.canOffer(path) ?? false
+                        },
+                        workTitle: { [weak model] path in
+                            WorkTitle.full(path, in: model?.library)
+                        },
+                        openOther: { [weak model] offer, back in
+                            model?.openFromElsewhere(offer.path, back: back)
+                        },
+                        returnTo: { [weak model] back in
+                            model?.returnToEarlierWork(back)
+                        },
+                        back: model.readerBack),
             prefs: .shared,
             startFromBeginning: startFromBeginning)
+    }
+}
+
+/// Observes the LibraryStore's tree without making ReaderScreen itself
+/// depend on every library change (C21 recheck).
+private struct LibraryTreeObserver: View {
+    @ObservedObject var library: LibraryStore
+    let onTreeChanged: () -> Void
+
+    var body: some View {
+        Color.clear
+            .onChange(of: library.tree, initial: true) { _, _ in
+                onTreeChanged()
+            }
     }
 }
 

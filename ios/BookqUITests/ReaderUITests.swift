@@ -312,4 +312,62 @@ final class ReaderUITests: XCTestCase {
         app.typeKey("g", modifierFlags: .shift)
         app.assertGone(overview, within: 10, "Shift+G did not close the overview")
     }
+
+    /// C15, C18, C19: another device's newer page while reading is offered,
+    /// not taken; the counter stays, and tapping the offer goes there.
+    func testAnotherDevicesPageIsOfferedNotTaken() async throws {
+        app.terminate()
+        try await Server.forget()
+        UITestSupport.launch(app)
+        openVol1Reader()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        let sent = try await Server.waits("Series/vol1", for: 1)
+        XCTAssertTrue(sent, "the server still has the old page")
+        try await Task.sleep(for: .milliseconds(50))
+        try await Server.put("Series/vol1", page: 2, of: 3)
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+
+        let offer = app.buttons["readerElsewhere"]
+        app.assertExists(offer, within: 20, "no offer from the other device")
+        XCTAssertEqual(offer.label, "別の端末の続き: vol1 3ページへ")
+        expectCounter("2 / 3")
+
+        offer.tap()
+        expectCounter("3 / 3")
+    }
+
+    /// C17, C19, C24: another device's other book opens only when the
+    /// offer is tapped, and "戻る" leads back to the original book and page.
+    func testAnotherDevicesBookOpensAndLeadsBack() async throws {
+        app.terminate()
+        try await Server.forget()
+        UITestSupport.launch(app)
+        openVol1Reader()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        let sent = try await Server.waits("Series/vol1", for: 1)
+        XCTAssertTrue(sent, "the server still has the old page")
+        try await Task.sleep(for: .milliseconds(50))
+        try await Server.put("Other", page: 0, of: 1)
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+
+        let offer = app.buttons["readerElsewhere"]
+        app.assertExists(offer, within: 20, "no offer for the other book")
+        XCTAssertEqual(offer.label, "別の端末の続き: Other 1ページへ")
+        offer.tap()
+
+        expectCounter("1 / 1")
+        let back = app.buttons["readerReturn"]
+        app.assertExists(back, within: 20, "no 戻る after opening the other book")
+        XCTAssertEqual(back.label, "Series vol1 2ページへ戻る")
+        back.tap()
+        expectCounter("2 / 3")
+    }
 }

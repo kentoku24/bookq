@@ -1058,6 +1058,80 @@ final class LibraryStoreTests: XCTestCase {
             inFlightKey: { _ in "Author/Series" })
         XCTAssertEqual(groups.map(\.key), ["Author/Series"])
     }
+
+    /// C21: a book may be offered/returned to only while it is visible,
+    /// still in the tree, and online or downloaded on the device.
+    func testOnlyBooksThatCanBeOpenedAreOffered() async throws {
+        let nodes: [[String: Any]] = [
+            ["name": "Other", "type": "folder",
+             "children": [["name": "p1.png", "type": "image"]]],
+        ]
+        let tree = StubURLProtocol.json(
+            ["kind": "tree", "nodes": nodes, "generation": 1])
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/tree" ? tree
+                : StubURLProtocol.json([:], status: 404)
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+
+        let visDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-offer-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: visDir) }
+        let visibility = VisibilityStore(apiProvider: { self.api() },
+                                         scopeProvider: { "anon|anon" },
+                                         cacheDir: visDir)
+        let snapshot = { (hidden: [String], rev: Int) in
+            StubURLProtocol.json(["owner": "o", "revision": rev,
+                                  "hiddenRoots": hidden])
+        }
+        StubURLProtocol.handler = { _ in snapshot([], 1) }
+        await visibility.refresh()
+        s.visibility = visibility
+        let online = OnlineStatusStore(apiProvider: { self.api() })
+        online.reportSuccess()
+        s.online = online
+        s.offline = OfflineStore(apiProvider: { nil }, root:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("off-offer-\(UUID().uuidString)",
+                                        isDirectory: true))
+
+        XCTAssertTrue(s.canOffer("Other"), "visible while online")
+
+        // Hidden.
+        StubURLProtocol.handler = { _ in snapshot(["Other"], 2) }
+        await visibility.refresh()
+        XCTAssertFalse(s.canOffer("Other"), "hidden")
+
+        // Visible again, then gone from the tree.
+        StubURLProtocol.handler = { _ in snapshot([], 3) }
+        await visibility.refresh()
+        XCTAssertTrue(s.canOffer("Other"))
+        let gone = StubURLProtocol.json(
+            ["kind": "tree", "nodes": [], "generation": 2])
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/tree" ? gone
+                : StubURLProtocol.json([:], status: 404)
+        }
+        await s.load()
+        XCTAssertNil(s.node(at: "Other"))
+        XCTAssertFalse(s.canOffer("Other"), "gone from the tree")
+
+        // Back in the tree, offline and not on the device.
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/tree" ? tree
+                : StubURLProtocol.json([:], status: 404)
+        }
+        await s.load(force: true)
+        XCTAssertNotNil(s.node(at: "Other"))
+        s.online = OnlineStatusStore(apiProvider: { nil })   // offline
+        XCTAssertFalse(s.online?.isOnline ?? true)
+        XCTAssertFalse(s.canOffer("Other"), "offline and not downloaded")
+
+        // Offline but downloaded.
+        s.offline?.testPut(leafRec("Other"))
+        XCTAssertTrue(s.canOffer("Other"), "offline but downloaded")
+    }
 }
 
 /// ReadingProgressStore.syncWithServer is single-flight (spec 7.1):

@@ -356,4 +356,29 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
                          "resume card for Series/vol1 missing")
     }
+
+    /// C1, C12: two positions sent from another device reach the shelf —
+    /// vol2 first, then vol1 (reversing them would leave vol1 behind as
+    /// the finished-previous-volume rule drops it) — and opening vol1
+    /// resumes at page 2.
+    func testPositionsFromAnotherDeviceReachTheShelf() async throws {
+        app.terminate()
+        try await Server.forget()
+        UITestSupport.launch(app)
+        app.assertExists(tile("Series"), within: 60)
+
+        try await Server.put("Series/vol2", page: 0, of: 2)
+        try await Task.sleep(for: .milliseconds(50))
+        try await Server.put("Series/vol1", page: 1, of: 3)
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+
+        app.assertExists(app.buttons["resume:Series/vol2"], within: 30,
+                         "vol2 never appeared on the continue shelf")
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
+                         "vol1 never appeared on the continue shelf")
+        app.buttons["resume:Series/vol1"].tap()
+        expectCounter("2 / 3")
+    }
 }

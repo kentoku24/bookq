@@ -35,6 +35,25 @@ struct ReaderTransientLayer: View {
                                 ? .opacity
                                 : .opacity.combined(with: .offset(y: -10)))
             }
+            if let offer = session.offer {
+                ReaderElsewhereButton(title: offer.text, identifier: "readerElsewhere") {
+                    session.acceptOffer()
+                }
+                .padding(.top, offerTopInset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .transition(reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .offset(y: -10)))
+            } else if let back = session.returnOffer {
+                ReaderElsewhereButton(title: back.text, identifier: "readerReturn") {
+                    session.acceptReturn()
+                }
+                .padding(.top, offerTopInset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .transition(reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .offset(y: -10)))
+            }
             stateContent
             if session.endReached {
                 ReaderEndCard(workTitle: session.workTitle,
@@ -48,6 +67,10 @@ struct ReaderTransientLayer: View {
         }
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.28),
                    value: session.chapterBanner)
+        .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.28),
+                   value: session.offer)
+        .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.28),
+                   value: session.returnOffer)
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.3),
                    value: session.endReached)
         .animation(.easeInOut(duration: 0.2), value: showSpinner)
@@ -72,6 +95,12 @@ struct ReaderTransientLayer: View {
     /// from the chrome's own buttons keeps it visible).
     private var bannerTopInset: CGFloat {
         session.chromeVisible && !session.isLandscape ? 60 : 10
+    }
+
+    /// The offer/return chip sits below the top bar and below the chapter
+    /// banner while that is showing.
+    private var offerTopInset: CGFloat {
+        bannerTopInset + (session.chapterBanner != nil ? 48 : 0)
     }
 
     @ViewBuilder
@@ -134,6 +163,31 @@ struct ReaderChapterBanner: View {
             .padding(.horizontal, 24)
             .allowsHitTesting(false)
             .accessibilityIdentifier("readerChapterBanner")
+    }
+}
+
+/// Tappable capsule for "別の端末の続き" (readerElsewhere) and "戻る"
+/// (readerReturn). A Button so it takes touches and surfaces as one
+/// labelled control to XCUITest.
+struct ReaderElsewhereButton: View {
+    let title: String
+    let identifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .readerChromeSurface(Capsule(), interactive: true)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 24)
+        .accessibilityIdentifier(identifier)
     }
 }
 
