@@ -400,9 +400,10 @@ actor ImagePipeline {
     private var nextID: UInt64 = 0
     private var decodeJobs: [ImageRequest: DecodeJob] = [:]
     private var dataJobs: [DataKey: DataJob] = [:]
-    /// Fire-and-forget disk writes still running, so a test can wait for
-    /// them to land (`drainBackgroundWorkForTesting`) instead of sleeping.
-    private var pendingWrites: [UInt64: Task<Void, Never>] = [:]
+    /// Disk writes still running. Nobody waits for them but a load of the
+    /// same page — or it would find nothing on disk and fetch the bytes once
+    /// more — and the tests (`drainBackgroundWorkForTesting`).
+    private var pendingWrites: [UInt64: (url: URL, task: Task<Void, Never>)] = [:]
     private var prefetchSet: Set<ImageRequest> = []
     private var networkSlots = SlotLimiter(limit: ImagePipeline.networkConcurrency)
     private var decodeSlots = SlotLimiter(limit: ImagePipeline.decodeConcurrency)
@@ -680,7 +681,7 @@ actor ImagePipeline {
     /// whose stub fetch parks a revalidation must release it first.
     func drainBackgroundWorkForTesting() async {
         while true {
-            let tasks = Array(pendingWrites.values) + revalidations.values.compactMap(\.task)
+            let tasks = pendingWrites.values.map(\.task) + revalidations.values.compactMap(\.task)
             if tasks.isEmpty { return }
             for task in tasks { await task.value }
         }
@@ -1032,8 +1033,12 @@ actor ImagePipeline {
             return (data, .offline, nil, asked: false)
         }
         try Task.checkCancellation()
-        // 2. Byte cache of this scope. The generation is taken before the
-        //    bytes are, so bytes fetched across a clear are never stored.
+        // 2. Byte cache of this scope, with what is on its way there. The
+        //    generation is taken before the bytes are, so bytes fetched
+        //    across a clear are never stored.
+        if key.from <= .disk {
+            for write in pendingWrites.values where write.url == url { await write.task.value }
+        }
         let root = diskRoot
         let scope = configuration.scope
         let generation = diskGeneration.current
@@ -1105,7 +1110,7 @@ actor ImagePipeline {
         let id = makeID()
         // Registered before this actor turn ends, so the task's own
         // removal (an actor hop) always finds it.
-        pendingWrites[id] = Task.detached(priority: .utility) {
+        pendingWrites[id] = (url, Task.detached(priority: .utility) {
             if ImageDecoder.looksLikeImage(data), sync.withLock({ $0.epoch }) == epoch {
                 ImageDiskCache(root: root, scope: scope).write(
                     data, etag: etag, validatedAt: Date(), for: url,
@@ -1113,7 +1118,7 @@ actor ImagePipeline {
                 if checkTrim { await self.trimDiskIfNeeded() }
             }
             await self.finishPendingWrite(id)
-        }
+        })
     }
 
     private func finishPendingWrite(_ id: UInt64) {

@@ -732,6 +732,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - `ImagePipeline`（actor）。読み順はメモリ → オフライン保存ファイル → ディスク
   キャッシュ → ネットワーク。main スレッドではデコードもファイル I/O もしない。
 - 同じ URL の取得、同じ `ImageRequest` のデコードはそれぞれ 1 本にまとめる。
+  取得したばかりでディスクへ書いている途中の URL は、書き終わりを待ってディスクから読む。
   待っている全員がキャンセルし prefetch でもないときだけ下のジョブを取り消す。
   並列上限はネットワーク 6・デコード 3、priority の高い順。
 - ImageIO で表示サイズに縮小デコード（`CGImageSourceCreateThumbnailAtIndex`）。
