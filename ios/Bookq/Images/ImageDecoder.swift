@@ -25,6 +25,12 @@ enum ImageDecoder {
             onSourceSize(size)
             let maxPixel: Int
             switch target {
+            case .exact(let width, let height, let crop):
+                guard let picture = PageRenderer.picture(of: source, size: size, crop: crop,
+                                                         width: width, height: height)
+                else { return try fallbackDecode(data, target: target, onSourceSize: onSourceSize) }
+                return DecodedImage(image: UIImage(cgImage: picture, scale: 1, orientation: .up),
+                                    sourcePixelSize: size, crop: crop)
             case .fit(let width, let height):
                 maxPixel = DecodeMath.maxPixelSize(
                     source: size, box: CGSize(width: width, height: height))
@@ -95,7 +101,8 @@ enum ImageDecoder {
         onSourceSize(size)
         let prepared: UIImage?
         switch target {
-        case .fit(let width, let height):
+        // Such a page is shown whole, margins and all.
+        case .fit(let width, let height), .exact(let width, let height, _):
             let fit = DecodeMath.fitPixelSize(
                 source: size, box: CGSize(width: width, height: height))
             if fit.width < size.width || fit.height < size.height {

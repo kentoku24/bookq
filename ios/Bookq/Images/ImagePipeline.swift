@@ -13,6 +13,9 @@ struct ImageRequest: Hashable, Sendable {
         case fit(width: Int, height: Int)
         /// Full-resolution decode (zoom).
         case original
+        /// A part of the page at exactly these pixels, enlarged if need be
+        /// (`PageRenderer`): what a page's frame on screen has.
+        case exact(width: Int, height: Int, crop: PageCrop)
     }
 
     var url: URL
@@ -42,10 +45,12 @@ struct DecodedImage: @unchecked Sendable {
     let image: UIImage
     /// The source's pixel size after EXIF orientation.
     let sourcePixelSize: CGSize
+    /// The part of the page the bitmap shows.
+    var crop = PageCrop.whole
 
     var aspectRatio: CGFloat { sourcePixelSize.width / max(sourcePixelSize.height, 1) }
 
-    /// The bitmap's own pixel size (≤ `sourcePixelSize`).
+    /// The bitmap's own pixel size (≤ `sourcePixelSize`, but for `.exact`).
     var pixelSize: CGSize {
         CGSize(width: image.size.width * image.scale,
                height: image.size.height * image.scale)
@@ -53,10 +58,13 @@ struct DecodedImage: @unchecked Sendable {
 
     /// Whether this bitmap has at least the detail `target` would decode,
     /// so a request for `target` can be served by it without a re-decode.
-    /// 1 px slack absorbs ImageIO's rounding of the short side.
+    /// 1 px slack absorbs ImageIO's rounding of the short side. `.exact`
+    /// wants its very pixels, not more of them.
     func covers(_ target: ImageRequest.Target) -> Bool {
         let need: CGSize
         switch target {
+        case .exact(let width, let height, let crop):
+            return crop == self.crop && pixelSize == CGSize(width: width, height: height)
         case .original:
             need = sourcePixelSize
         case .fit(let width, let height):
@@ -64,7 +72,8 @@ struct DecodedImage: @unchecked Sendable {
                 source: sourcePixelSize, box: CGSize(width: width, height: height))
         }
         let have = pixelSize
-        return have.width + 1 >= need.width && have.height + 1 >= need.height
+        return crop == .whole
+            && have.width + 1 >= need.width && have.height + 1 >= need.height
     }
 }
 

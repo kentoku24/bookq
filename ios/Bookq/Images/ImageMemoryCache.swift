@@ -78,6 +78,9 @@ final class ImageMemoryCache: @unchecked Sendable {
         switch target {
         case .fit(let width, let height): return "\(urlKey) fit:\(width)x\(height)" as NSString
         case .original: return "\(urlKey) original" as NSString
+        case .exact(let width, let height, let crop):
+            return "\(urlKey) exact:\(width)x\(height) \(crop.x),\(crop.y),\(crop.width),\(crop.height)"
+                as NSString
         }
     }
 
@@ -166,7 +169,7 @@ final class ImageMemoryCache: @unchecked Sendable {
         return best
     }
 
-    /// The most detailed cached decode of `url`, at any target.
+    /// The most detailed cached decode of `url`'s whole page, at any target.
     func largest(for url: URL) -> DecodedImage? {
         let urlKey = url.absoluteString
         let cache = cache(for: url)
@@ -174,7 +177,7 @@ final class ImageMemoryCache: @unchecked Sendable {
         var best: DecodedImage?
         for target in targets {
             guard let entry = cache.object(forKey: Self.key(urlKey, target)),
-                  entry.version == version else { continue }
+                  entry.version == version, entry.image.crop == .whole else { continue }
             if let current = best, Self.area(current) >= Self.area(entry.image) { continue }
             best = entry.image
         }

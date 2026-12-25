@@ -1,3 +1,4 @@
+import BookqCore
 import UIKit
 import XCTest
 @testable import Bookq
@@ -44,6 +45,28 @@ final class ImageMemoryCacheTests: XCTestCase {
         }
         XCTAssertGreaterThan(kept, 0)
         XCTAssertLessThanOrEqual(kept, 6)
+    }
+
+    /// A page without its margins only ever serves the request for just
+    /// that: the page list and the external display show all of it.
+    func testACutPageIsNotServedAsTheWholeOne() throws {
+        let cache = ImageMemoryCache(costLimit: 64 * 1024 * 1024)
+        let url = try Self.url("view/a/1.png")
+        let crop = PageCrop(x: 0.068, y: 0, width: 0.864, height: 1)
+        let cut = ImageRequest(url: url, target: .exact(width: 400, height: 600, crop: crop))
+        var picture = Self.decoded(width: 400, height: 600)
+        picture.crop = crop
+        cache.insert(picture, for: cut, version: 0)
+        XCTAssertNotNil(cache.covering(cut))
+
+        XCTAssertNil(cache.largest(for: url))
+        XCTAssertNil(cache.covering(ImageRequest(url: url, target: .fit(width: 100, height: 150))))
+        XCTAssertNil(cache.covering(ImageRequest(url: url, target: .original)))
+        XCTAssertNil(cache.covering(ImageRequest(
+            url: url, target: .exact(width: 400, height: 600, crop: .whole))))
+        // Nor scaled on the screen.
+        XCTAssertNil(cache.covering(ImageRequest(
+            url: url, target: .exact(width: 200, height: 300, crop: crop))))
     }
 
     /// Replaced bytes drop every decode of the URL, and a decode of the
