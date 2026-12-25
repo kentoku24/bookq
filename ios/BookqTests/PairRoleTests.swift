@@ -33,6 +33,47 @@ final class PairRoleTests: XCTestCase {
         XCTAssertEqual(pair.projection?.chapterFolder, "作品A/第1話")
     }
 
+    /// A file that cannot be opened is refused before anyone hears of it.
+    func testADamagedVolumeIsNeverShared() async throws {
+        let host = "damaged-\(UUID().uuidString).test"
+        StubLibrary.shelf(["S/v1.zip", "S/v2.zip"], broken: ["S/v2.zip"]).serve()
+        let library = LibraryStore(api: StubURLProtocol.api(host: host))
+        defer { LibraryStore.removeSnapshot(host: host) }
+        await library.loadAndCheck()
+        PairBench.stubHTTP()
+        model.library = library
+
+        try await bench.startReading(as: .leader)
+        model.openWork("S/v2.zip")
+        XCTAssertEqual(model.notice, "ファイルが壊れていて開けません")
+        await settle()
+        XCTAssertEqual(exchange.opened, [])
+        XCTAssertNil(model.openReader)
+
+        model.openWork("S/v1.zip")
+        let isShared = await eventually { self.exchange.opened == ["S/v1.zip"] }
+        XCTAssertTrue(isShared)
+    }
+
+    /// Going on where another device reads is for the solo reader: the
+    /// shared one neither offers it nor goes there.
+    func testAnotherDevicesPositionLeavesThePairAlone() async throws {
+        for role in [PairRole.leader, .follower] {
+            bench.tearDown()
+            PairBench.stubHTTP()
+            bench = await PairBench.open()
+            try await bench.startReading(as: role)
+            let screen = model.pairScreen
+            model.progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 5000)
+            XCTAssertFalse(model.openBook(ReaderHop(path: "Other")))
+            await settle()
+            XCTAssertNil(model.openReader)
+            XCTAssertEqual(model.pairScreen, screen)
+            XCTAssertTrue(model.showsPairedReader)
+            XCTAssertEqual(exchange.opened, [])
+        }
+    }
+
     func testTheLeaderClosesAndComesBack() async throws {
         try await bench.startReading(as: .leader)
         model.suppressPairedReader()

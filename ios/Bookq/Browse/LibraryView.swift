@@ -178,6 +178,13 @@ struct LibraryView: View {
                     Label("リスト", systemImage: "list.bullet").tag(AppConfig.LayoutMode.list)
                     Label("カード", systemImage: "rectangle.stack").tag(AppConfig.LayoutMode.card)
                 }
+                Picker("並べ替え", selection: Binding(get: { model.config.sort },
+                                                  set: { model.chooseSort($0) })) {
+                    Text("題名（読み順）").tag(BrowseSort.title)
+                    Text("届いた順").tag(BrowseSort.added)
+                    Text("読んだ順").tag(BrowseSort.read)
+                }
+                .pickerStyle(.menu)
                 Divider()
                 Button { Task { await model.library?.refresh() } } label: {
                     Label("再読み込み", systemImage: "arrow.clockwise")

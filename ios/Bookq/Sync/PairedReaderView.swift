@@ -33,6 +33,7 @@ struct PairedReaderView: View {
                     }
                     .statusBarHidden(isPage(screen) && !showChrome)
                 }
+                .onAppear { model.pairedReaderCameUp() }
             }
         }
         // Full-screen geometry (ReaderView parity): pages use every point
@@ -83,6 +84,7 @@ struct PairedReaderView: View {
                     onZoomChange: { z in zoom.zoomChanged(z, on: key) },
                     onZoomSettled: { scale in zoom.settled(at: scale, on: key) }) {
                     RemoteImageView(url: url, contentMode: .fit, retryable: true,
+                                    asksAnew: true,
                                     resolutionScale: zoom.resolutionScale(for: key),
                                     onLoadFailed: { model.pairPageFailed(ref, $0) })
                         .background(Color.black)

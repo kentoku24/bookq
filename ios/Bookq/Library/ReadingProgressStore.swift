@@ -4,7 +4,8 @@ import Foundation
 
 /// Local reading positions — `bookq_progress` equivalent (user-defaults
 /// JSON, cap 50 newest). Wire-format mirrors the web: {page,total,ts} per
-/// path. `ProgressSync` carries them to and from the server.
+/// path. `ProgressSync` carries them to and from the server; each stays
+/// marked `unsent` here until the server has taken it.
 ///
 /// Storage is namespaced per server+account (#375, absorbs #265): the
 /// UserDefaults key is `bookq_progress_v2:<host>|<email>` via
@@ -33,6 +34,10 @@ final class ReadingProgressStore: ObservableObject {
         /// Spread mode saves a spread's first page, so without this the
         /// final two-page spread would read as one page short of the end.
         var lastVisible: Int?
+        /// The server has not taken this record yet (not on the wire).
+        /// Absent only in entries an older build saved: the first sync
+        /// tells from the server's list (`markEntriesOfOlderBuilds`).
+        var unsent: Bool?
 
         var isFinished: Bool {
             ReadingProgressMath.isFinished(page: page, total: total, lastVisible: lastVisible)
@@ -44,6 +49,9 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     @Published private(set) var entries: ServerPathMap<Entry> = [:]
+    /// The server's positions this store just took, after `entries` has
+    /// them: an open reader follows or offers them.
+    let adopted = PassthroughSubject<[ProgressSync.Record], Never>()
 
     /// Every UserDefaults key this store has used starts with this
     /// (`bookq_progress_v1`, `bookq_progress_v1:<scope>`,
@@ -60,9 +68,12 @@ final class ReadingProgressStore: ObservableObject {
 
     private let legacyKey = ReadingProgressStore.v1Prefix
     private let scopeProvider: () -> String
-    private var lastScope: String?
-    private var scopedKey: String { Self.storageKey(scope: scopeProvider()) }
-    private var scopedV1Key: String { Self.v1StorageKey(scope: scopeProvider()) }
+    /// The scope `entries` belong to. They are saved under it even when the
+    /// account has changed already: one saved into the next account's key
+    /// would be lost to its owner and sent as the other's.
+    private(set) var lastScope: String
+    private var scopedKey: String { Self.storageKey(scope: lastScope) }
+    private var scopedV1Key: String { Self.v1StorageKey(scope: lastScope) }
     private(set) var sync: ProgressSync?
 
     /// The UserDefaults key a scope's entries are stored under.
@@ -84,6 +95,8 @@ final class ReadingProgressStore: ObservableObject {
     func attach(_ sync: ProgressSync?) {
         self.sync?.reset()
         self.sync = sync
+        sync?.unsent = { [weak self] in self?.unsentRecords ?? [] }
+        sync?.onAccepted = { [weak self] in self?.markSent($0) }
         // A merge still pulling from the previous server must neither be
         // joined by the new server's sync nor land in the new scope.
         cancelSync()
@@ -112,6 +125,7 @@ final class ReadingProgressStore: ObservableObject {
         guard s != lastScope else { return }
         lastScope = s
         cancelSync()
+        sync?.reset()
         migrateLegacyIfNeeded()
         load()
     }
@@ -152,10 +166,13 @@ final class ReadingProgressStore: ObservableObject {
         }
     }
 
-    private var nowMs: Int { Int(Date().timeIntervalSince1970 * 1000) }
+    /// The device's clock (ms).
+    var nowMs: () -> Int = { Int(Date().timeIntervalSince1970 * 1000) }
 
     /// Record a position locally + push to the server (web `save()`):
-    /// debounced by callers, writes ts=now, pushes {folder,page,total,ts}.
+    /// debounced by callers, writes ts=now (later than the folder's last
+    /// one, `ReadingProgressMath.nextTimestamp`), pushes
+    /// {folder,page,total,ts}.
     /// Same-position re-saves (close/inactive flush without a page move)
     /// are no-ops — a fresh ts on a stale page would clobber a newer
     /// remote position from another device.
@@ -181,44 +198,103 @@ final class ReadingProgressStore: ObservableObject {
             if changed { save() }
             return
         }
-        let ts = nowMs
+        let ts = ReadingProgressMath.nextTimestamp(after: entries[path]?.ts, now: nowMs())
         store(path, page: page, total: total, ts: ts, title: title, lastVisible: lastVisible)
         sync?.push(.init(folder: path, page: page, total: total, ts: ts))
     }
 
+    /// The user came back to `path` from a place read later (「戻る」): its
+    /// record becomes the newest of all, on every device.
+    func makeNewest(_ path: String) {
+        guard let cur = entries[path], let newest = entries.values.map(\.ts).max(),
+              cur.ts < newest else { return }
+        let ts = ReadingProgressMath.nextTimestamp(after: newest, now: nowMs())
+        // The newest is too far ahead to go on from.
+        guard ts > cur.ts else { return }
+        var next = entries
+        next[path]?.ts = ts
+        next[path]?.unsent = true
+        adopt(next)
+        sync?.push(.init(folder: path, page: cur.page, total: cur.total, ts: ts))
+    }
+
     /// Adopt a server-pulled position: same write, remote ts verbatim,
-    /// never re-pushes (no echo loop). The wire has no `lastVisible`; a
+    /// never re-pushes (no echo loop). One no newer than this device's own
+    /// for the folder is left alone. The wire has no `lastVisible`; a
     /// remote that names the page already stored here keeps the local one.
     func mergeRemote(path: String, page: Int, total: Int, ts: Int) {
         mergeRemote([.init(folder: path, page: page, total: total, ts: ts)])
     }
 
-    /// Several at once: one trim and one write for all of them.
+    /// Several at once: one trim, one write and one `adopted` for all of
+    /// them.
     private func mergeRemote(_ positions: [ProgressSync.Record]) {
         var merged = entries
+        var newer: [ProgressSync.Record] = []
         for pos in positions {
             let cur = merged[pos.folder]
+            if let cur, cur.ts >= pos.ts { continue }
             let kept = (cur?.page == pos.page && cur?.total == pos.total) ? cur?.lastVisible : nil
             merged[pos.folder] = Entry(page: pos.page, total: pos.total, ts: pos.ts,
-                                       title: nil, lastVisible: kept)
+                                       title: nil, lastVisible: kept, unsent: false)
+            newer.append(pos)
         }
         adopt(merged)
+        // Those past the cap were not kept.
+        let kept = newer.filter { entries.contains(path: $0.folder) }
+        if !kept.isEmpty { adopted.send(kept) }
     }
 
     private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?,
                        lastVisible: Int? = nil) {
         var next = entries
         next[path] = Entry(page: page, total: total, ts: ts, title: title,
-                           lastVisible: lastVisible)
+                           lastVisible: lastVisible, unsent: true)
+        adopt(next)
+    }
+
+    // MARK: - Unsent records
+
+    /// What `ProgressSync` sends. Nothing while the account has changed
+    /// and `scopeChanged` has not run: these are the previous one's.
+    private var unsentRecords: [ProgressSync.Record] {
+        guard scopeProvider() == lastScope else { return [] }
+        return entries.compactMap { path, entry in
+            guard entry.unsent == true else { return nil }
+            return .init(folder: path, page: entry.page, total: entry.total, ts: entry.ts)
+        }
+    }
+
+    /// The server took `rec`. A page turned while it was on its way bears a
+    /// later ts and stays unsent.
+    private func markSent(_ rec: ProgressSync.Record) {
+        guard entries[rec.folder]?.ts == rec.ts else { return }
+        var next = entries
+        next[rec.folder]?.unsent = false
+        adopt(next)
+    }
+
+    /// Entries an older build saved do not say whether the server has
+    /// them. Its list does: what is missing there or older is unsent.
+    private func markEntriesOfOlderBuilds(against positions: [ProgressSync.Record]) {
+        var listed: ServerPathMap<Int> = [:]
+        for pos in positions { listed[pos.folder] = pos.ts }
+        var next = entries
+        for (path, entry) in entries where entry.unsent == nil {
+            next[path]?.unsent = entry.ts > (listed[path] ?? .min)
+        }
         adopt(next)
     }
 
     private func adopt(_ next: ServerPathMap<Entry>) {
         var next = next
-        // cap 50 newest by ts (web behavior)
+        // cap 50 newest by ts (web behavior). One the server may not have
+        // stays past the cap: this is the only copy.
         if next.count > 50 {
             let sorted = next.sorted { $0.value.ts > $1.value.ts }
-            for (k, _) in sorted.dropFirst(50) { next.removeValue(forKey: k) }
+            for (path, entry) in sorted.dropFirst(50) where entry.unsent == false {
+                next.removeValue(forKey: path)
+            }
         }
         // Positions older than the ones kept change nothing: each sync
         // would publish and write for them again.
@@ -263,13 +339,15 @@ final class ReadingProgressStore: ObservableObject {
 
     /// Boot-time remote merge (`_syncRemoteProgressRun` in app.js):
     /// pull → adopt every remote position newer than this device's own for
-    /// its folder → push local newest if it beats remote. Pull-fail does
-    /// nothing (never clobber remote).
+    /// its folder → send everything the server has not taken yet.
+    /// Pull-fail does nothing (never clobber remote).
     /// Single-flight: a call made while a merge runs awaits that merge —
     /// only while the transport and scope it started with are current;
     /// a switch in between cancels it (`cancelSync`), so the next call
     /// starts a merge of its own.
     func syncWithServer() async {
+        // Never one account's entries under the credentials of the next.
+        scopeChanged()
         if let syncTask {
             await syncTask.value
             return
@@ -312,17 +390,15 @@ final class ReadingProgressStore: ObservableObject {
         // belongs to the previous server/account and must not be merged
         // into (or pushed from) the current one.
         guard ok, !Task.isCancelled, self.sync === sync,
-              lastScope == scope else { return }
+              lastScope == scope, scopeProvider() == scope else { return }
+        // Before the merge: its cap must not drop one that is unsent.
+        markEntriesOfOlderBuilds(against: positions)
         // All of them, not only the newest: volumes finished on another
         // device are what 次を読む and the read counts go by.
         let left = leftBehind(among: positions)
         mergeRemote(positions.filter { pos in
             entries[pos.folder].map { $0.ts < pos.ts } ?? !left.contains(pos.folder)
         })
-        if let newest = entries.max(by: { $0.value.ts < $1.value.ts }),
-           newest.value.ts > (positions.map(\.ts).max() ?? 0) {
-            sync.push(.init(folder: newest.key, page: newest.value.page,
-                            total: newest.value.total, ts: newest.value.ts))
-        }
+        sync.sendAll()
     }
 }

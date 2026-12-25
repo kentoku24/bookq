@@ -24,12 +24,15 @@ final class StubURLProtocol: URLProtocol {
     /// reaching `handler` — the only way to exercise "no response" paths
     /// (URLError, never an HTTP status) under a URLProtocol stub.
     nonisolated(unsafe) static var failWith: URLError.Code?
+    /// The requests nobody answers while the others are.
+    nonisolated(unsafe) static var isUnanswered: ((URLRequest) -> Bool)?
     nonisolated(unsafe) static var requests: [Rec] = []
 
     static func reset() {
         handler = nil
         asyncHandler = nil
         failWith = nil
+        isUnanswered = nil
         requests = []
     }
 
@@ -40,6 +43,10 @@ final class StubURLProtocol: URLProtocol {
         Self.requests.append(Rec(request: request, body: Self.body(of: request)))
         if let code = Self.failWith {
             client?.urlProtocol(self, didFailWithError: URLError(code))
+            return
+        }
+        if Self.isUnanswered?(request) == true {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
             return
         }
         if let h = Self.asyncHandler {

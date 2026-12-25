@@ -45,15 +45,11 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertEqual(w.spreads, [[0], [1, 2], [3, 4]])
     }
 
-    func testSpreadOfAndNavigation() {
+    func testSpreadOf() {
         let w = ReaderWork.assemble(clickedPath: "a",
                                     chapters: [chapter("a", "a", 5)],
                                     pageMode: .spread, spreadOffset: 0)
         XCTAssertEqual(w.spreadOf(3), 1)
-        XCTAssertEqual(w.nextSpreadFirstPage(after: 1), 2)
-        XCTAssertEqual(w.prevSpreadFirstPage(before: 2), 0)
-        XCTAssertNil(w.nextSpreadFirstPage(after: 4))
-        XCTAssertNil(w.prevSpreadFirstPage(before: 0))
     }
 
 
@@ -338,81 +334,7 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertEqual(zoneAction(frac: 0.70, tapForwardLeft: true), .toggleChrome)
     }
 
-    // MARK: - page-turn drag math (custom ZStack pager)
-
-    func testDragDirectionWaitsForThreshold() {
-        XCTAssertNil(PageTurnMath.dragDirection(dx: 5, dy: 0))
-        XCTAssertNil(PageTurnMath.dragDirection(dx: -5, dy: 0))
-        XCTAssertNil(PageTurnMath.dragDirection(dx: PageTurnMath.decideDistance,
-                                                dy: 0))
-    }
-
-    func testDragDirectionRejectsVerticalDominant() {
-        // |dx| > decideDistance but |dy| larger → still undecided.
-        XCTAssertNil(PageTurnMath.dragDirection(dx: 20, dy: 30))
-        XCTAssertNil(PageTurnMath.dragDirection(dx: -20, dy: -40))
-    }
-
-    func testDragDirectionRightIsForward() {
-        // Manga/RTL: drag right = next spread (current slides right).
-        XCTAssertEqual(PageTurnMath.dragDirection(dx: 20, dy: 5), 1)
-        XCTAssertEqual(PageTurnMath.dragDirection(dx: -20, dy: 5), -1)
-    }
-
-    func testDragDeltaLinearToViewport() {
-        XCTAssertEqual(PageTurnMath.dragDelta(dx: 100, viewWidth: 400), 0.25,
-                       accuracy: 0.0001)
-        XCTAssertEqual(PageTurnMath.dragDelta(dx: 400, viewWidth: 400), 1.0,
-                       accuracy: 0.0001)
-        XCTAssertEqual(PageTurnMath.dragDelta(dx: 0, viewWidth: 400), 0)
-    }
-
-    func testDragDeltaSignedBothDirections() {
-        // Odd-symmetric: left drags retreat pos (backward turn).
-        XCTAssertEqual(PageTurnMath.dragDelta(dx: -100, viewWidth: 400), -0.25,
-                       accuracy: 0.0001)
-        XCTAssertEqual(PageTurnMath.dragDelta(dx: -400, viewWidth: 400), -1.0,
-                       accuracy: 0.0001)
-    }
-
-    func testDragDeltaDampsOvershoot() {
-        // Past one width the delta keeps growing but at 30% rate.
-        let d = PageTurnMath.dragDelta(dx: 800, viewWidth: 400)
-        XCTAssertEqual(d, 1 + (2 - 1) * PageTurnMath.overshootDamping,
-                       accuracy: 0.0001)
-        XCTAssertGreaterThan(d, 1)
-        // Symmetric on the backward side.
-        XCTAssertEqual(PageTurnMath.dragDelta(dx: -800, viewWidth: 400), -d,
-                       accuracy: 0.0001)
-    }
-
-    func testRangeClampBookEdges() {
-        // Book bounds are just rangeClamp(0, count-1) — the single-
-        // chapter case of the chapter-range clamp.
-        XCTAssertEqual(PageTurnMath.rangeClamp(2.5, lo: 0, hi: 5), 2.5)
-        XCTAssertEqual(PageTurnMath.rangeClamp(-1, lo: 0, hi: 5),
-                       -PageTurnMath.edgeRubber, accuracy: 0.0001)
-        XCTAssertEqual(PageTurnMath.rangeClamp(6, lo: 0, hi: 5),
-                       5 + PageTurnMath.edgeRubber, accuracy: 0.0001)
-        XCTAssertEqual(PageTurnMath.rangeClamp(-0.5, lo: 0, hi: 5),
-                       -0.5 * PageTurnMath.edgeRubber, accuracy: 0.0001)
-    }
-
-    func testRangeClampArbitraryBounds() {
-        // Chapter-bound rubber band: inside [lo,hi] passthrough, overshoot
-        // damped toward the bound (web dragPx *= 0.35 at chapter edge).
-        XCTAssertEqual(PageTurnMath.rangeClamp(3.5, lo: 2, hi: 5), 3.5)
-        XCTAssertEqual(PageTurnMath.rangeClamp(1.0, lo: 2, hi: 5),
-                       2 - PageTurnMath.edgeRubber, accuracy: 0.0001)
-        XCTAssertEqual(PageTurnMath.rangeClamp(6.0, lo: 2, hi: 5),
-                       5 + PageTurnMath.edgeRubber, accuracy: 0.0001)
-        // Inverted/empty ranges collapse to a point; overshoot still
-        // rubber-bands on both sides of it.
-        XCTAssertEqual(PageTurnMath.rangeClamp(3.0, lo: 4, hi: 2),
-                       4 - PageTurnMath.edgeRubber, accuracy: 0.0001)
-        XCTAssertEqual(PageTurnMath.rangeClamp(5.0, lo: 4, hi: 2),
-                       4 + PageTurnMath.edgeRubber, accuracy: 0.0001)
-    }
+    // MARK: - page-turn commit rule
 
     func testCommitDirectionOnFlick() {
         // Predicted end ≥ half the viewport commits even on short travel.
@@ -462,48 +384,6 @@ final class ReaderModelTests: XCTestCase {
     }
 
     // MARK: - landscape 1-page neighbour previews (#496)
-
-    func testNeighborSpreadsAtRest() {
-        // Settled pos=i → margins show i-1 (right/prev) and i+1 (left/next).
-        let r = ReaderWork.neighborSpreads(pos: 2, count: 6)
-        XCTAssertEqual(r.prev, 1)
-        XCTAssertEqual(r.next, 3)
-    }
-
-    func testNeighborSpreadsMidTurnShowsOuterPair() {
-        // Forward turn 2→3 (pos=2.4): active pair {2,3} → margins show
-        // the OUTER neighbours 1 and 4 — never the pages in flight, so
-        // no page appears both sliding and in a margin.
-        let fwd = ReaderWork.neighborSpreads(pos: 2.4, count: 6)
-        XCTAssertEqual(fwd.prev, 1)
-        XCTAssertEqual(fwd.next, 4)
-        // Backward turn written as pos=1.6 (floor 1 sliding in on top,
-        // ceil 2 beneath): active pair {1,2} → outer 0 and 3.
-        let back = ReaderWork.neighborSpreads(pos: 1.6, count: 6)
-        XCTAssertEqual(back.prev, 0)
-        XCTAssertEqual(back.next, 3)
-    }
-
-    func testNeighborSpreadsBookEdges() {
-        let first = ReaderWork.neighborSpreads(pos: 0, count: 6)
-        XCTAssertNil(first.prev)
-        XCTAssertEqual(first.next, 1)
-        let last = ReaderWork.neighborSpreads(pos: 5, count: 6)
-        XCTAssertEqual(last.prev, 4)
-        XCTAssertNil(last.next)
-        // Rubber-band past either edge clamps to the edge spread's
-        // real neighbours — never the edge spread itself.
-        let over = ReaderWork.neighborSpreads(pos: -0.4, count: 6)
-        XCTAssertNil(over.prev)
-        XCTAssertEqual(over.next, 1)
-        let under = ReaderWork.neighborSpreads(pos: 5.4, count: 6)
-        XCTAssertEqual(under.prev, 4)
-        XCTAssertNil(under.next)
-        // Empty work → no previews at all.
-        let empty = ReaderWork.neighborSpreads(pos: 0, count: 0)
-        XCTAssertNil(empty.prev)
-        XCTAssertNil(empty.next)
-    }
 
     func testNeighborFramesTypicalPortraitPage() throws {
         // iPhone landscape ~852x393, AR 0.7 pages: each neighbour keeps

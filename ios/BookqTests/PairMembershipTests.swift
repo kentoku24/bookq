@@ -99,6 +99,34 @@ final class PairMembershipTests: XCTestCase {
         XCTAssertEqual(pair.role, .leader)
     }
 
+    /// The book a follower read alone and the seat go by the same account.
+    func testTheNextAccountGetsNeitherBookNorSeat() async throws {
+        /// As `AuthManager` ends a session: the user goes first.
+        func expire() {
+            model.auth.logout()
+            model.auth.onSessionExpired?()
+            XCTAssertEqual(model.phase, .login)
+        }
+        try await bench.startReading(as: .follower)
+        model.openWork("Other")
+        expire()
+        XCTAssertNotNil(model.openReader)
+
+        bench.signIn("b@x.jp")
+        await settle()
+        XCTAssertNil(model.openReader)
+        XCTAssertFalse(pair.soloReaderIsUp)
+        XCTAssertEqual(exchange.heard("RESUME").count, 0)
+
+        expire()
+        bench.signIn("a@x.jp")
+        try await bench.acceptResume()
+        let isBack = await eventually { self.pair.isLive }
+        XCTAssertTrue(isBack)
+        XCTAssertNil(model.openReader)
+        XCTAssertTrue(model.showsPairedReader)
+    }
+
     // MARK: Leaving
 
     func testSigningOutLeavesThePair() async throws {

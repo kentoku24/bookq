@@ -218,13 +218,13 @@ final class PairStore: ObservableObject {
     private var seatKey: String?
     private var credStore: Member? {
         get {
-            guard let data = UserDefaults.standard.data(forKey: seatKey ?? persistKey()),
+            guard let data = UserDefaults.standard.data(forKey: savedMemberKey),
                   let m = try? JSONDecoder().decode(Member.self, from: data)
             else { return nil }
             return m
         }
         set {
-            let key = seatKey ?? persistKey()
+            let key = savedMemberKey
             if let n = newValue, let d = try? JSONEncoder().encode(n) {
                 seatKey = key
                 UserDefaults.standard.set(d, forKey: key)
@@ -233,6 +233,8 @@ final class PairStore: ObservableObject {
             }
         }
     }
+    /// The UserDefaults key the seat is kept under.
+    var savedMemberKey: String { seatKey ?? persistKey() }
 
     /// Where a seat is saved for one account on one server ("host|email").
     nonisolated static func storageKey(scope: String) -> String {

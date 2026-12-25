@@ -19,6 +19,8 @@ struct FolderTileView: View {
     /// spec §6 `.off-unavail` — offline/connecting + no download record:
     /// greyscale + dimmed + "オフライン" badge (tap rejected upstream).
     var unavailable: Bool = false
+    /// The file is damaged: says so under the name.
+    var isBroken = false
     /// `/thumb` width bucket (ThumbWidth) for the cover's pixel size.
     var thumbWidth: Int = 400
     /// Cover box (points) from `BrowseCover.coverSize` — decoded at this
@@ -120,6 +122,12 @@ struct FolderTileView: View {
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText)
                     .lineLimit(1)
+            }
+            if isBroken {
+                // The name's colour: the disabled tile dims it once already.
+                Text(BrokenVolumes.notice)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let meta, meta.has_metadata {
                 metadataBadges(meta)

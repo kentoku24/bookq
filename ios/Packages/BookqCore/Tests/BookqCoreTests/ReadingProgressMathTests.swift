@@ -39,4 +39,13 @@ final class ReadingProgressMathTests: XCTestCase {
         XCTAssertEqual(ReadingProgressMath.fraction(page: 7, total: 4, lastVisible: 12), 1)
         XCTAssertEqual(ReadingProgressMath.furthestPage(page: -3, total: 4, lastVisible: nil), 0)
     }
+
+    func testANewRecordIsLaterThanTheLast() {
+        XCTAssertEqual(ReadingProgressMath.nextTimestamp(after: nil, now: 1000), 1000)
+        XCTAssertEqual(ReadingProgressMath.nextTimestamp(after: 999, now: 1000), 1000)
+        XCTAssertEqual(ReadingProgressMath.nextTimestamp(after: 1000, now: 1000), 1001)
+        XCTAssertEqual(ReadingProgressMath.nextTimestamp(after: 300_999, now: 1000), 301_000)
+        XCTAssertEqual(ReadingProgressMath.nextTimestamp(after: 301_000, now: 1000), 1000,
+                       "the server would refuse it")
+    }
 }

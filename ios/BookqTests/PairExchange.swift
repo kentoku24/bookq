@@ -232,10 +232,10 @@ final class PairBench {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [StubURLProtocol.self]
         model = AppModel(
+            network: cfg,
             pairTransport: { [exchange] in exchange.open() },
             clock: PairClock(now: { [clock, sleep] in clock.now + sleep.seconds },
-                             sleep: { [clock] in try await clock.sleep($0) }),
-            apiConfiguration: cfg)
+                             sleep: { [clock] in try await clock.sleep($0) }))
         model.config.serverURLString = server
         signIn("a@x.jp")
         model.online.reportSuccess()

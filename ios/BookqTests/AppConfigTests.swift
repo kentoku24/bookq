@@ -48,4 +48,17 @@ final class AppConfigTests: XCTestCase {
         XCTAssertNil(config("").baseURL)
         XCTAssertNil(config("ftp://x").baseURL)
     }
+
+    func testBrowseSortPersistsAndFallsBackToTitle() {
+        let key = "browseSort"
+        let before = UserDefaults.standard.string(forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertEqual(AppConfig().sort, .title)
+        AppConfig().sort = .read
+        XCTAssertEqual(UserDefaults.standard.string(forKey: key), "read")
+        XCTAssertEqual(AppConfig().sort, .read)
+        UserDefaults.standard.set("zzz", forKey: key)
+        XCTAssertEqual(AppConfig().sort, .title)
+    }
 }

@@ -156,6 +156,27 @@ final class PairHiddenWorkTests: XCTestCase {
         }
     }
 
+    func testAMissingPageIsAskedForAgainAfterTheBlack() async throws {
+        await start(hidden: [], page: 404)
+        try await shareSecret()
+        let isMissed = await eventually { self.model.pairScreen.texts == [self.barred] }
+        XCTAssertTrue(isMissed)
+        let asked = PairBench.pageImageRequests
+
+        await exchange.state(.paused, Self.secret, side: bench.side, leader: "offline")
+        let isDark = await eventually { self.pair.isBlackedOut }
+        XCTAssertTrue(isDark)
+        await settle()
+        XCTAssertEqual(model.pairScreen.texts, [])
+        XCTAssertEqual(PairBench.pageImageRequests, asked)
+
+        PairBench.stubHTTP(page: 200)
+        await exchange.state(.reading, Self.secret, side: bench.side)
+        let isVisible = await eventually { self.bench.pageIsVisible }
+        XCTAssertTrue(isVisible)
+        XCTAssertEqual(model.pairScreen.texts, [])
+    }
+
     func testShowAllOpensAndClosesTheBook() async throws {
         await start(hidden: ["Secret"])
         try await shareSecret()
