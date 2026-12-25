@@ -656,6 +656,12 @@ actor ImagePipeline {
     /// Revalidations queued or running — for tests.
     var pendingRevalidationCount: Int { revalidations.count }
 
+    /// The URLs in line for a network slot — for tests.
+    var queuedURLs: [URL] {
+        let line = Set(networkSlots.waiting.map(\.ticket))
+        return dataJobs.values.filter { line.contains($0.id) }.map(\.key.url)
+    }
+
     /// The revalidation pause as it stands — for tests.
     var revalidationBackoffForTesting: RevalidationBackoff { revalidationBackoff }
 

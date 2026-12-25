@@ -174,9 +174,9 @@ struct ContinueShelf: View {
         .accessibilityIdentifier(sourceID)
     }
 
-    /// The cover a card without a scene shows. The widths are part of the URL,
-    /// and so of the copy kept on the device: another one would not be found
-    /// offline.
+    /// The cover a card without a scene shows. The width is part of the URL,
+    /// and so of the copy kept on the device: the one a card asked for itself
+    /// is found first, one of another width stands in for it.
     static func coverURL(_ path: String, node: TreeNode?, api: BookqAPI?,
                          widthClass: UserInterfaceSizeClass?, scale: CGFloat) -> URL? {
         guard let api, let node else { return nil }

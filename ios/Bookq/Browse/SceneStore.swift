@@ -94,21 +94,22 @@ final class SceneStore {
     }
 
     /// Makes the picture unless it is there. A server that does not answer
-    /// takes minutes to fail: once it has to be asked, `waiting` gets the
-    /// `cover` as the device has it. A copy, never a request.
+    /// takes minutes to fail: once it has to be asked, `waiting` is told,
+    /// with the `cover` as the device has it. A copy, never a request.
     ///
     /// Cancelling the caller — its card is gone — stops the work and the
     /// request, unless another card waits for the same picture.
     func outcome(for request: Request?, cover: URL? = nil,
-                 waiting: (UIImage) -> Void = { _ in }) async -> Outcome {
+                 waiting: (UIImage?) -> Void = { _ in }) async -> Outcome {
         guard let request else { return .cover }
         if let hit = kept(request) { return .scene(hit) }
         let job = making[request.id] ?? start(request)
         job.cards += 1
         let made = await withTaskCancellationHandler { () -> UIImage? in
             if let made = await job.local.value { return made }
-            if let cover, let copy = await keptCover(cover, instead: request), !Task.isCancelled {
-                waiting(copy)
+            if await !hasThumb(request) {
+                let copy = await keptCover(cover, for: request)
+                if !Task.isCancelled { waiting(copy) }
             }
             return await job.picture.value
         } onCancel: {
@@ -146,15 +147,35 @@ final class SceneStore {
         apiProvider()?.thumbURL(folder: request.leaf, name: request.name, w: Self.thumbWidth)
     }
 
-    /// The device's copy of the cover at `url`. nil also when the page's
-    /// `/thumb` is here: then the picture is moments away.
-    private func keptCover(_ url: URL, instead request: Request) async -> UIImage? {
-        guard let thumb = thumbURL(request), await pipeline.localBytes(for: thumb) == nil,
-              let bytes = await pipeline.localBytes(for: url) else { return nil }
-        return await Task.detached(priority: .userInitiated) {
-            let target = ImageRequest.Target.fit(width: request.width, height: request.height)
-            return (try? ImageDecoder.decode(bytes, target: target, onSourceSize: { _ in }))?.image
-        }.value
+    /// The page's `/thumb` is on the device: its picture is moments away.
+    private func hasThumb(_ request: Request) async -> Bool {
+        guard let thumb = thumbURL(request) else { return false }
+        return await pipeline.localBytes(for: thumb) != nil
+    }
+
+    /// The device's copy of `cover`, at the nearest width there is one of:
+    /// the screens that show the same cover smaller leave theirs.
+    private func keptCover(_ cover: URL?, for request: Request) async -> UIImage? {
+        for url in cover.map(Self.widths) ?? [] {
+            guard let bytes = await pipeline.localBytes(for: url) else { continue }
+            let copy = await Task.detached(priority: .userInitiated) {
+                let target = ImageRequest.Target.fit(width: request.width, height: request.height)
+                return (try? ImageDecoder.decode(bytes, target: target, onSourceSize: { _ in }))?.image
+            }.value
+            if let copy { return copy }
+        }
+        return nil
+    }
+
+    /// `cover`, a `BookqAPI.thumbURL`, at each width, its own first.
+    private static func widths(of cover: URL) -> [URL] {
+        guard var parts = URLComponents(url: cover, resolvingAgainstBaseURL: false),
+              let width = parts.queryItems?.first(where: { $0.name == "w" })?.value.flatMap(Int.init)
+        else { return [cover] }
+        return ThumbWidth.nearest(to: width).compactMap {
+            parts.percentEncodedQuery = "w=\($0)"
+            return parts.url
+        }
     }
 
     private func cutLocalPage(_ request: Request) async -> UIImage? {

@@ -10,6 +10,7 @@ import XCTest
 final class SceneStoreTests: XCTestCase {
     private var root: URL!
     private var window: UIWindow?
+    private var borrowsSharedPipeline = false
     private let scope = "scene.test|a@b"
     private let api = StubURLProtocol.api(host: "scene.test")
     private let progressScope = "scene-store.test|anon"
@@ -23,6 +24,10 @@ final class SceneStoreTests: XCTestCase {
     override func tearDown() async throws {
         window?.isHidden = true
         window = nil
+        if borrowsSharedPipeline {
+            await ImagePipeline.shared.clearDiskCache()
+            ImagePipeline.shared.reset()
+        }
         try? FileManager.default.removeItem(at: root)
         UserDefaults.standard.removeObject(
             forKey: ReadingProgressStore.storageKey(scope: progressScope))
@@ -100,7 +105,7 @@ final class SceneStoreTests: XCTestCase {
 
     /// Puts `view` on the screen. A window without the app's scene never
     /// commits SwiftUI's view removals.
-    private func show(_ view: some View) throws -> UIView {
+    private func show<Content: View>(_ view: Content) throws -> UIHostingController<Content> {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first)
         let host = UIHostingController(rootView: view)
@@ -108,16 +113,32 @@ final class SceneStoreTests: XCTestCase {
         window.rootViewController = host
         window.makeKeyAndVisible()
         self.window = window
-        return host.view
+        return host
     }
 
-    private func look(_ view: UIView) -> UIImage {
+    private func look(_ host: UIViewController) -> UIImage {
+        let view: UIView = host.view
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.preferredRange = .standard
         return UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { _ in
             _ = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
         }
+    }
+
+    /// What is in the middle of the card. Neither: a mix, a grey or white.
+    private enum Middle { case red, green, blue, neither }
+
+    private func middle(_ card: UIViewController) -> Middle {
+        guard let got = try? pixel(look(card)) else { return .neither }
+        if got.r > max(got.g, got.b) + 60 { return .red }
+        if got.g > max(got.r, got.b) + 60 { return .green }
+        return got.b > max(got.r, got.g) + 60 ? .blue : .neither
+    }
+
+    /// The copy of the cover of `leaf` at width `w`.
+    private func cover(_ leaf: String = SceneStoreTests.leaf, w: Int = 800) -> URL {
+        api.thumbURL(folder: leaf, name: "1.jpg", w: w)
     }
 
     private var asked: [String] {
@@ -403,27 +424,147 @@ final class SceneStoreTests: XCTestCase {
         XCTAssertNil(neither)
     }
 
+    // MARK: - Waiting for the server
+
     /// A server that says nothing, not even no: the card shows the copy of
     /// the cover until the page comes.
     func testTheCoverStandsInWhileTheServerIsSilent() async throws {
         let device = device()
         let answers = silentServer(Self.plain(.blue))
-        let cover = api.thumbURL(folder: Self.leaf, name: "1.jpg", w: 800)
-        keep(Self.plain(.red), for: cover, on: device)
+        keep(Self.plain(.red), for: cover(), on: device)
         let card = try show(SceneView(scenes: device.scenes, request: request(device, page: 1),
-                                      coverURL: cover))
-        let coverIsUp = await eventually(within: 20) {
-            (try? pixel(look(card))).map { $0.r > $0.b + 60 } ?? false
-        }
+                                      coverURL: cover()))
+        let coverIsUp = await eventually(within: 20) { middle(card) == .red }
         XCTAssertTrue(coverIsUp)
         XCTAssertEqual(asked, ["/thumb/S/1/2.jpg?w=800"], "the cover is a copy, not a request")
 
         answers.withLock { $0 = true }
-        let pageIsUp = await eventually(within: 20) {
-            (try? pixel(look(card))).map { $0.b > $0.r + 60 } ?? false
-        }
+        let pageIsUp = await eventually(within: 20) { middle(card) == .blue }
         XCTAssertTrue(pageIsUp)
         XCTAssertEqual(asked, ["/thumb/S/1/2.jpg?w=800"])
+    }
+
+    /// The copy may have been left by a screen that shows the cover at
+    /// another width.
+    func testTheCopyOfTheNearestWidthStandsIn() async throws {
+        StubURLProtocol.failWith = .notConnectedToInternet
+        let red = Self.plain(.red), blue = Self.plain(.blue)
+        // On a 3x phone the card's own width is 800, on a 2x one 400.
+        let cases: [(own: Int, copies: [Int: Data])] = [
+            (800, [800: red, 400: blue, 200: blue]), (800, [400: red, 200: blue]), (800, [200: red]),
+            (400, [800: red, 200: blue]), (400, [200: red]), (800, [:]),
+        ]
+        for (own, copies) in cases {
+            let device = device()
+            for (width, picture) in copies { keep(picture, for: cover(w: width), on: device) }
+            StubURLProtocol.requests = []
+            var told: [UIImage?] = []
+            let outcome = await device.scenes.outcome(
+                for: request(device, page: 1), cover: cover(w: own)) { told.append($0) }
+            guard case .cover = outcome else { return XCTFail("a scene out of nothing") }
+            let message = "\(own) of \(copies.keys.sorted())"
+            XCTAssertEqual(told.count, 1, message)
+            if !copies.isEmpty {
+                try assertColor(told.first ?? nil, self.red, message)
+            } else {
+                XCTAssertNil(told.first ?? nil, message)
+            }
+            XCTAssertEqual(asked, ["/thumb/S/1/2.jpg?w=800"], message)
+        }
+    }
+
+    /// Nobody waits for the server when the page's `/thumb` is here.
+    func testTheCoverDoesNotStandInForACopyOfThePage() async throws {
+        let device = device()
+        keep(Self.plain(.blue), for: api.thumbURL(folder: Self.leaf, name: "2.jpg", w: 800),
+             on: device)
+        keep(Self.plain(.red), for: cover(), on: device)
+        var told = 0
+        let outcome = await device.scenes.outcome(for: request(device, page: 1),
+                                                  cover: cover()) { _ in told += 1 }
+        guard case .scene(let made) = outcome else { return XCTFail("no scene") }
+        try assertColor(made, blue)
+        XCTAssertEqual(told, 0)
+    }
+
+    /// The page cannot be had after all: the copy that stood in stays, and
+    /// makes room only for the cover itself.
+    func testTheCopyStaysUntilTheCoverIsHere() async throws {
+        let device = device()
+        keep(Self.plain(.red), for: cover(w: 400), on: device)
+        let answers = OSAllocatedUnfairLock(initialState: (page: false, cover: false))
+        StubURLProtocol.asyncHandler = { _ in
+            while !answers.withLock({ $0.page }) { try? await Task.sleep(nanoseconds: 5_000_000) }
+            return .init(status: 404, body: Data("{}".utf8))
+        }
+        // `RemoteImageView` loads through the app's own pipeline.
+        borrowsSharedPipeline = true
+        let blue = Self.plain(.blue), covers = OSAllocatedUnfairLock(initialState: [URL]())
+        ImagePipeline.shared.configure(.init(scope: "scene-\(UUID().uuidString)", fetch: { url, _ in
+            covers.withLock { $0.append(url) }
+            while !answers.withLock({ $0.cover }) { try await Task.sleep(nanoseconds: 5_000_000) }
+            return .data(blue, etag: nil)
+        }))
+        let card = try show(SceneView(scenes: device.scenes, request: request(device, page: 1),
+                                      coverURL: cover()))
+        let copyIsUp = await eventually(within: 20) { middle(card) == .red }
+        XCTAssertTrue(copyIsUp)
+        XCTAssertEqual(covers.withLock { $0 }, [], "the server is asked for the page first")
+
+        answers.withLock { $0.page = true }
+        let hasFailed = await eventually(within: 20) {
+            _ = look(card)
+            return covers.withLock { $0 } == [cover()]
+        }
+        XCTAssertTrue(hasFailed)
+        for _ in 0..<5 {
+            XCTAssertEqual(middle(card), .red, "the copy went before the cover came")
+            await settle(0.05)
+        }
+        answers.withLock { $0.cover = true }
+        let coverIsUp = await eventually(within: 20) { middle(card) == .blue }
+        XCTAssertTrue(coverIsUp)
+    }
+
+    /// Reading on while the server is silent: the scene of the page before
+    /// must not pass for the new one, with a cover to show or without.
+    func testTheSceneOfThePageBeforeIsNotKept() async throws {
+        let answers = silentServer(Self.plain(.green))
+        defer { answers.withLock { $0 = true } }
+        for hasCover in [true, false] {
+            let device = device()
+            keep(Self.plain(.blue), for: api.pageURL(folder: Self.leaf, name: "2.jpg", original: false),
+                 on: device)
+            if hasCover { keep(Self.plain(.red), for: cover(), on: device) }
+            func card(_ page: Int) -> SceneView {
+                SceneView(scenes: device.scenes, request: request(device, page: page), coverURL: cover())
+            }
+            let host = try show(card(1))
+            let sceneIsUp = await eventually(within: 20) { middle(host) == .blue }
+            XCTAssertTrue(sceneIsUp)
+            host.rootView = card(2)
+            let isGone = await eventually(within: 20) { middle(host) == (hasCover ? .red : .neither) }
+            XCTAssertTrue(isGone, hasCover ? "with a cover" : "without a cover")
+        }
+    }
+
+    /// The library has another cover for the book now.
+    func testTheCopyOfAnEarlierCoverIsNotKept() async throws {
+        let answers = silentServer(Self.plain(.blue))
+        defer { answers.withLock { $0 = true } }
+        let device = device()
+        keep(Self.plain(.red), for: cover(), on: device)
+        keep(Self.plain(.green), for: cover("S/2"), on: device)
+        func card(_ cover: URL?) -> SceneView {
+            SceneView(scenes: device.scenes, request: request(device, page: 1), coverURL: cover)
+        }
+        let host = try show(card(cover()))
+        for (next, wanted) in [(cover(), Middle.red), (cover("S/2"), .green), (cover("S/3"), .neither),
+                               (cover(), .red), (nil, .neither)] {
+            host.rootView = card(next)
+            let isUp = await eventually(within: 20) { middle(host) == wanted }
+            XCTAssertTrue(isUp, "\(next?.path ?? "no cover") is not \(wanted)")
+        }
     }
 
     /// One of two cards with the same picture goes: the other still gets it.
@@ -438,6 +579,22 @@ final class SceneStoreTests: XCTestCase {
         answers.withLock { $0 = true }
         try assertColor(await stays.value, blue)
         XCTAssertEqual(asked, ["/thumb/S/1/2.jpg?w=800"])
+    }
+
+    /// The only card goes and comes back, scrolled out of view and in.
+    func testAStoppedPictureIsMadeWhenItIsAskedForAgain() async throws {
+        let answers = silentServer(Self.plain(.blue))
+        let device = device()
+        let gone = Task { await scene(device, page: 1) }
+        let isAsked = await eventually { asked.count == 1 }
+        XCTAssertTrue(isAsked)
+        gone.cancel()
+        // Comes back only when the work has stopped: the server says nothing.
+        let stopped = await gone.value
+        XCTAssertNil(stopped)
+        let again = Task { await scene(device, page: 1) }
+        answers.withLock { $0 = true }
+        try assertColor(await again.value, blue)
     }
 
     // MARK: - Hidden works
@@ -536,12 +693,22 @@ final class SceneStoreTests: XCTestCase {
         let isBusy = await eventually { asked.count == slots }
         XCTAssertTrue(isBusy)
 
+        func lineBecomes(_ names: [String]) async -> Bool {
+            let wanted = Set(names.map { api.thumbURL(folder: $0, name: "2.jpg", w: 800) })
+            for _ in 0..<500 {
+                if Set(await device.pipeline.queuedURLs) == wanted { return true }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return false
+        }
         shelf.visibility.showAll = true
         _ = try show(Cards(shelf: shelf, device: device, visibility: shelf.visibility))
-        await settle(0.5)
-        XCTAssertEqual(asked.count, slots, "the cards wait for a free slot")
+        let bothWait = await lineBecomes(["Secret", "Shown"])
+        XCTAssertTrue(bothWait)
         shelf.visibility.showAll = false
-        await settle(0.5)
+        let onlyShownWaits = await lineBecomes(["Shown"])
+        XCTAssertTrue(onlyShownWaits)
+        XCTAssertEqual(asked.count, slots, "a slot was free all along")
 
         answers.withLock { $0 = true }
         let isShownAsked = await eventually { asked.contains("/thumb/Shown/2.jpg?w=800") }
