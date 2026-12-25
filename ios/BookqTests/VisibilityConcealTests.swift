@@ -130,7 +130,8 @@ final class VisibilityConcealTests: XCTestCase {
         model.progress.record(path: "Secret/1", page: 0, total: 3)
         XCTAssertNil(model.bookToResume)
         let library = try XCTUnwrap(model.library)
-        XCTAssertTrue(ContinueShelf.items(model.progress.recentEntries, in: library).isEmpty)
+        XCTAssertTrue(ContinueShelf.items(progress: model.progress, library: library,
+                                          visibility: model.visibility, isOnline: true).isEmpty)
     }
 
     /// Reading position, download and search results of `Secret/1` are all
@@ -170,12 +171,13 @@ final class VisibilityConcealTests: XCTestCase {
         func lists() -> [String: [String]] {
             let works = SearchResultsView.serverItems(search.results, in: library, visibility: visibility)
             return [
-                "shelf": ContinueShelf.items(progress.recentEntries, in: library).map(\.path),
+                "shelf": ContinueShelf.items(progress: progress, library: library,
+                                             visibility: visibility, isOnline: true).map(\.path),
                 "works": works.map(\.path),
                 "folders": SearchResultsView.localItems(search.localMatches,
                                                         besides: ServerPathSet(works.map(\.path)),
                                                         in: library).map(\.path),
-                "level": library.levelFolders(path: "").map(\.path),
+                "level": library.levelItems(path: "", sort: .title).map(\.path),
                 "downloads": library.downloadGroups().map(\.key).sorted(),
             ]
         }

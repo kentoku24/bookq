@@ -10,6 +10,8 @@ struct BrowseTileCell: View {
     let path: String
     let node: TreeNode
     var meta: ComicMetadata? = nil
+    /// The file is damaged: the tile stays, says so, and does nothing.
+    var isBroken = false
     /// Explicit cell width from the row-chunked grid (points).
     let width: CGFloat
     @ObservedObject var library: LibraryStore
@@ -46,21 +48,24 @@ struct BrowseTileCell: View {
                 FolderTileView(
                     path: path, node: node, layout: layout,
                     progress: fraction, meta: meta, vis: pres,
-                    unavailable: unavailable,
+                    unavailable: unavailable, isBroken: isBroken,
                     thumbWidth: BrowseCover.thumbWidth(layout: layout, cellWidth: width,
                                                        scale: displayScale),
                     coverSize: BrowseCover.coverSize(layout: layout, cellWidth: width))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isBroken)
             .accessibilityLabel(name)
-            .accessibilityValue(fraction > 0 ? "\(Int((min(fraction, 1) * 100).rounded()))% 読了" : "")
+            .accessibilityValue(isBroken ? BrokenVolumes.notice
+                : fraction > 0 ? "\(Int((min(fraction, 1) * 100).rounded()))% 読了" : "")
             // The dimming alone says nothing to VoiceOver (the web marks
             // it aria-disabled); the tile stays tappable for the notice.
             .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
             .accessibilityIdentifier("tile:\(path)")
             .accessibilityAddTraits(.isButton)
-            .contextMenu { menu(leaves: leaves, pres: pres) }
+            // An empty menu does not open.
+            .contextMenu { if !isBroken { menu(leaves: leaves, pres: pres) } }
 
             if pres?.toggle == true {
                 // Tile: bottom-trailing corner of the cover; rows: left of

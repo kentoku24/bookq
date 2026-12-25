@@ -102,7 +102,7 @@ struct SearchResultsView: View {
             .filter { visibility.isVisible($0.folder_path) }
             .map { BrowseGridItem(kind: .folder, path: $0.folder_path,
                                   node: library.node(at: $0.folder_path) ?? placeholder($0),
-                                  meta: $0) }
+                                  meta: $0, isBroken: library.isBroken($0.folder_path)) }
     }
 
     /// The folder-name section's items. A folder the index already
@@ -115,7 +115,8 @@ struct SearchResultsView: View {
         matches
             .filter { !serverPaths.contains($0.path) && library.isListed($0.path) }
             .map { BrowseGridItem(kind: .folder, path: $0.path, node: $0.node,
-                                  meta: $0.node.metadata, chain: $0.chain) }
+                                  meta: $0.node.metadata, chain: $0.chain,
+                                  isBroken: library.isBroken($0.path)) }
     }
 
     /// The web clears the input on a result tap. A shelf hit then drills

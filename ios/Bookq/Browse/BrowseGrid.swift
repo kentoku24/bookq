@@ -15,6 +15,8 @@ struct BrowseGridItem {
     var meta: ComicMetadata? = nil
     /// Ancestors of a search hit, root first (search results only).
     var chain: [String]? = nil
+    /// The volume cannot be opened (`LibraryStore.isBroken`).
+    var isBroken = false
 
     /// A mixed folder shows BOTH a folder tile and a "read self" tile at
     /// the same path, so the two kinds are namespaced. The path goes in as
@@ -37,6 +39,7 @@ struct BrowseGridItem {
         var firstImage: String?
         var archive: Bool?
         var pdf: Bool?
+        var isBroken: Bool
     }
 
     var signature: Signature {
@@ -49,7 +52,8 @@ struct BrowseGridItem {
         }
         return Signature(name: node.name, thumb: node.thumb, thumbs: node.thumbs,
                          meta: meta, childCount: children.count, imageChildren: images,
-                         firstImage: firstImage, archive: node.archive, pdf: node.pdf)
+                         firstImage: firstImage, archive: node.archive, pdf: node.pdf,
+                         isBroken: isBroken)
     }
 }
 
@@ -487,7 +491,7 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
                 switch item.kind {
                 case .folder:
                     BrowseTileCell(path: item.path, node: item.node, meta: item.meta,
-                                   width: width, library: library,
+                                   isBroken: item.isBroken, width: width, library: library,
                                    onTap: { [weak self] in self?.tap(id) })
                 case .selfTile:
                     SelfTileCell(path: item.path, node: item.node, width: width,

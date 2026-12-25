@@ -1,4 +1,5 @@
 import BookqCore
+import os
 import XCTest
 import SwiftUI
 @testable import Bookq
@@ -774,5 +775,113 @@ final class PairStoreTests: XCTestCase {
         }
         let closes = await fake.closeCount
         XCTAssertEqual(closes, 1)
+    }
+
+    // MARK: - Unreadable pages
+
+    /// The manifest of load number `load`, whole.
+    private func deliver(_ manifest: [String: Any], load: Int) async throws {
+        var manifest = manifest
+        manifest["digest"] = CanonicalJSON.manifestDigest(manifest)
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: manifest), as: UTF8.self)
+        await fake.emit(wire([
+            "v": 1, "type": "MANIFEST", "kind": "manifest-chunk",
+            "sessionId": "s1", "workEpoch": load, "manifestVersion": load,
+            "digest": manifest["digest"] as Any, "index": 0, "count": 1, "data": text]))
+    }
+
+    /// Waits for the `n`-th READY: the manifest before it was taken up.
+    private func waitForReady(_ n: Int, file: StaticString = #filePath,
+                              line: UInt = #line) async {
+        for _ in 0..<200 {
+            let ready = decoded(await fake.sent()).filter { $0["type"] as? String == "READY" }
+            if ready.count >= n { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("no READY number \(n)", file: file, line: line)
+    }
+
+    /// A shift is the load right after, of the same session. Whatever was
+    /// loaded in between while this device was away counts as an opening.
+    func testWhichLoadsOpenABook() {
+        func page(_ name: String) -> PairPageRef { PairPageRef(folder: "A", name: name) }
+        let book = PairManifest(spreadTable: [
+            PairSpread(id: "s0", chapterFolder: "A", right: page("1"), left: page("2")),
+            PairSpread(id: "s1", chapterFolder: "A", right: page("3"))])
+        let shifted = PairManifest(spreadTable: [
+            PairSpread(id: "s0", chapterFolder: "A", right: page("1")),
+            PairSpread(id: "s1", chapterFolder: "A", right: page("2"), left: page("3"))])
+        let last = PairLoad(session: "s1", epoch: 4, book: book)
+        XCTAssertTrue(last.isOpening(after: nil))
+        XCTAssertFalse(last.isOpening(after: last), "the link came back")
+        XCTAssertFalse(PairLoad(session: "s1", epoch: 5, book: shifted).isOpening(after: last))
+        XCTAssertTrue(PairLoad(session: "s1", epoch: 5, book: book).isOpening(after: last))
+        XCTAssertTrue(PairLoad(session: "s1", epoch: 6, book: shifted).isOpening(after: last))
+        XCTAssertTrue(PairLoad(session: "s2", epoch: 5, book: shifted).isOpening(after: last))
+        XCTAssertTrue(PairLoad(session: "s2", epoch: 4, book: book).isOpening(after: last))
+    }
+
+    /// A page that cannot be opened is asked for twice each time the pair
+    /// opens the book, as when it is opened alone. The link coming back and
+    /// a shifted pairing open nothing.
+    func testOpeningABookInThePairAsksForItsUnreadablePagesAgain() async throws {
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+        let model = AppModel()
+        model.config.serverURLString = "http://127.0.0.1:9"
+        defer {
+            UserDefaults.standard.removeObject(forKey: "serverURL")
+            ImagePipeline.shared.reset()
+        }
+        model.pair = store
+        model.configureAPI()
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        ImagePipeline.shared.configure(ImagePipeline.Configuration(
+            scope: "pair-pages.test|anon", fetch: { _, _ in
+                asked.withLock { $0 += 1 }
+                throw APIError.status(404)
+            }))
+        let page = ImageRequest(url: try XCTUnwrap(model.api).pageURL(
+            folder: "作品A/第1話", name: "p1.png", original: model.config.originalImages),
+                                target: .original)
+        func requestsAfterThreeLooks() async -> Int {
+            for _ in 1...3 { _ = try? await ImagePipeline.shared.image(page) }
+            return asked.withLock { $0 }
+        }
+
+        try await enterReading()
+        var requests = await requestsAfterThreeLooks()
+        XCTAssertEqual(requests, 2)
+
+        await fake.drop()
+        for _ in 0..<200 where await fake.connectCount < 2 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        await hello()
+        let sent = await waitForSent(3)
+        let resume = try XCTUnwrap(sent.last)
+        XCTAssertEqual(resume["type"] as? String, "RESUME")
+        await ack(try XCTUnwrap(resume["requestId"] as? String), request: "RESUME", data: bindData)
+        let book = PairTestFixture.manifest()
+        try await deliver(book, load: 1)
+        await waitForReady(2)
+        requests = await requestsAfterThreeLooks()
+        XCTAssertEqual(requests, 2, "the link came back")
+
+        func ref(_ name: String) -> [String: Any] { ["folder": "作品A/第1話", "name": name] }
+        var shifted = book
+        shifted["offset"] = 0
+        shifted["spreadTable"] = [
+            ["id": "s0", "chapterFolder": "作品A/第1話", "right": ref("p1.png"), "left": NSNull()],
+            ["id": "s1", "chapterFolder": "作品A/第1話", "right": ref("p2.png"), "left": ref("p3.png")],
+        ] as [[String: Any]]
+        try await deliver(shifted, load: 2)
+        await waitForReady(3)
+        requests = await requestsAfterThreeLooks()
+        XCTAssertEqual(requests, 2, "shifted by a page")
+
+        try await deliver(shifted, load: 3)
+        await waitForReady(4)
+        requests = await requestsAfterThreeLooks()
+        XCTAssertEqual(requests, 4, "the same book, opened again")
     }
 }
