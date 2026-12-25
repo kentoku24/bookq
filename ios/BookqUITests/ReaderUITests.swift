@@ -355,6 +355,30 @@ final class ReaderUITests: XCTestCase {
                          "the second pair's slides did not come to rest (\(String(describing: element("readerPager").value)))")
     }
 
+    /// The middle page of three holds no picture. The book says so in its
+    /// place and reads on.
+    func testAnUnreadablePageDoesNotStopTheBook() throws {
+        try fromServer("positions forgotten") { try await Server.forget() }
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/y-damaged"), within: 30)
+        tile("Series/y-damaged").tap()
+        app.assertExists(tile("Series/y-damaged/第1巻.zip"), within: 30)
+        tile("Series/y-damaged/第1巻.zip").tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 3")
+
+        tap(atX: 0.05)
+        let said = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == 'readerPager' AND value CONTAINS %@",
+            "2 ページ目 このページは開けません")).firstMatch
+        app.assertExists(said, within: 30, "the page does not say why it is empty")
+        XCTAssertFalse(element("readerError").exists)
+
+        tap(atX: 0.05)
+        expectCounter("3 / 3")
+    }
+
     /// A turn past the last page brings up the end card, and its 閉じる
     /// closes the book. The pause is the card's own: it takes no tap that
     /// may still belong to the page turns (`TapBurstGuard`). ("Other" has

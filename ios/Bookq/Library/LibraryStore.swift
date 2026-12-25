@@ -33,8 +33,15 @@ final class LibraryStore: ObservableObject {
     /// guarded). Set post-init so the store can be constructed first;
     /// attaching republishes the top-level set (snapshot trees too).
     var visibility: VisibilityStore? {
-        didSet { republishTopLevel() }
+        didSet {
+            republishTopLevel()
+            // 全表示 lists the hidden volumes too: ask about those as well.
+            showAllTurnedOn = visibility?.$showAll.removeDuplicates().dropFirst()
+                .filter { $0 }
+                .sink { [weak self] _ in self?.brokenCheck.start() }
+        }
     }
+    private var showAllTurnedOn: AnyCancellable?
 
     /// Offline download records + connectivity state (docs/offline-spec.md
     /// §6). Set post-init by AppModel — while the machine is not `.online`
@@ -134,10 +141,19 @@ final class LibraryStore: ObservableObject {
             if refreshVisibility { Task { await visibility?.refresh() } }
             if treeChanged {
                 saveSnapshot()
+                brokenCheck.start()
             }
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    /// The server is reachable again: the tree, and the broken volumes also
+    /// when it did not change.
+    func loadAfterRecovery() async {
+        let asked = brokenCheck.starts
+        await load()
+        if brokenCheck.starts == asked { brokenCheck.start() }
     }
 
     /// Republish the top-level _fullPath set to the visibility store —
@@ -426,6 +442,25 @@ final class LibraryStore: ObservableObject {
         browse.node(at: path)
     }
 
+    // MARK: - Volumes that cannot be opened
+
+    private(set) lazy var brokenCheck = BrokenVolumeCheck(
+        api: api,
+        // What is on the device can be read whatever happened to the file.
+        candidates: { [weak self] in
+            guard let self else { return [] }
+            return BrokenVolumes.candidates(in: self.tree).filter { !self.subtreeHasDownload($0) }
+        },
+        showAll: { [weak self] in self?.visibility?.showAll ?? false },
+        isHidden: { [weak self] in self?.visibility?.guardPath($0) == .hidden },
+        willChange: { [weak self] in self?.objectWillChange.send() })
+
+    /// The server says that the file of `path` is damaged. True also for a
+    /// folder inside a damaged archive, which the tree no longer has.
+    func isBroken(_ path: String) -> Bool {
+        brokenCheck.volume(of: path).map { !subtreeHasDownload($0) } ?? false
+    }
+
     // MARK: - Offline predicates (spec §6 — web app.js parity)
 
     /// Any usable download record at all.
@@ -482,8 +517,8 @@ final class LibraryStore: ObservableObject {
         guard offlineMode else { return entries }
         let levelHasDl = path.isEmpty ? hasAnyDownload() : subtreeHasDownload(path)
         return entries.filter {
-            BrowseModel.hasOnlyImages($0.node) ? levelHasDl
-                                               : subtreeHasDownload($0.path)
+            BrowseModel.hasOnlyImages($0.node) || isBroken($0.path)
+                ? levelHasDl : subtreeHasDownload($0.path)
         }
     }
 

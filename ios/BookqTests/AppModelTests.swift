@@ -47,6 +47,55 @@ final class AppModelTests: XCTestCase {
         XCTAssertGreaterThan(ImageRetry.shared.epoch, before)
     }
 
+    /// A volume whose file is damaged does not open and says so — but not
+    /// when it is hidden: nothing may tell that it is there.
+    func testOpeningABrokenVolumeIsRefused() async {
+        let host = "app-\(UUID().uuidString).test"
+        StubURLProtocol.reset()
+        defer {
+            StubURLProtocol.reset()
+            LibraryStore.removeSnapshot(host: host)
+        }
+        StubLibrary.shelf(["S/v1.zip", "S/v2.zip"], broken: ["S/v2.zip"]).serve()
+        let library = LibraryStore(api: StubURLProtocol.api(host: host))
+        await library.loadAndCheck()
+        // The model keeps its snapshots where the app does.
+        let owner = "app-model-tests-\(UUID().uuidString)"
+        let snapshots = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("visibility", isDirectory: true)
+        let lastOwner = snapshots.appendingPathComponent("last-owner.txt")
+        let before = try? Data(contentsOf: lastOwner)
+        defer {
+            try? FileManager.default.removeItem(at: snapshots.appendingPathComponent("\(owner).json"))
+            try? FileManager.default.removeItem(at: lastOwner)
+            try? before?.write(to: lastOwner)
+        }
+        let model = AppModel()
+        model.library = library
+        model.visibility.testApply(owner: owner, revision: 1, roots: [])
+        model.openWork("S/v2.zip")
+        XCTAssertNil(model.openReader)
+        XCTAssertEqual(model.notice, "ファイルが壊れていて開けません")
+        XCTAssertTrue(model.noticeIsError)
+
+        func openHidden(showAll: Bool) -> AppModel {
+            let model = AppModel()
+            model.library = library
+            model.visibility.testApply(owner: owner, revision: 2, roots: ["S"])
+            model.visibility.showAll = showAll
+            model.openWork("S/v2.zip")
+            return model
+        }
+        let normal = openHidden(showAll: false)
+        await settle()
+        XCTAssertNil(normal.openReader)
+        XCTAssertNil(normal.notice)
+        let all = openHidden(showAll: true)
+        XCTAssertNil(all.openReader)
+        XCTAssertEqual(all.notice, "ファイルが壊れていて開けません")
+    }
+
     /// The wiring init installs — `auth.onSessionExpired` must actually
     /// reach `sessionDidExpire` (calling the method directly can't catch
     /// a missing/broken closure).

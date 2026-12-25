@@ -19,7 +19,8 @@ extension LibraryStore {
             query: query.text) { titles.matches($0, query) }
         let selfTiles = query.isEmpty ? selfTiles(path: path) : []
         return folders.map {
-            BrowseGridItem(kind: .folder, path: $0.path, node: $0.node, meta: $0.node.metadata)
+            BrowseGridItem(kind: .folder, path: $0.path, node: $0.node, meta: $0.node.metadata,
+                           isBroken: isBroken($0.path))
         } + selfTiles.map {
             BrowseGridItem(kind: .selfTile, path: $0.path, node: $0.node)
         }

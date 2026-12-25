@@ -131,15 +131,16 @@ final class AppModel: ObservableObject {
     private(set) lazy var online = OnlineStatusStore(
         apiProvider: { [weak self] in self?.api })
     /// Dual-reader sync (reader_sync server-ws equivalent).
-    private(set) lazy var pair = PairStore(
+    lazy var pair = PairStore(
         url: { [weak self] in self?.api?.readerSyncURL },
         token: { [weak self] in self?.auth.tokenBox.token },
         persistKey: { [weak self] in
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
+    private var pairOpenings: AnyCancellable?
     private(set) var api: BookqAPI?
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
-    @Published private(set) var library: LibraryStore?
+    @Published var library: LibraryStore?
 
     /// The API the image pipeline's fetch closure reads per request. The
     /// pipeline is reconfigured only when the cache scope changes (that
@@ -467,6 +468,9 @@ final class AppModel: ObservableObject {
     func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil) {
         // Opt-in measurement: the open is timed from the tap, gates included.
         let tappedAt = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
+        // Before anything else: neither the partner nor a connection can
+        // open a damaged file.
+        if refusesBroken(path) { return }
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse.
@@ -479,10 +483,7 @@ final class AppModel: ObservableObject {
         if !online.isOnline, library?.workReadable(path) != true {
             // The web's wording and its error toast; felt and spoken too,
             // so a glance away from the screen does not miss it.
-            let text = "オフラインのため読めません"
-            showNotice(text, isError: true)
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            UIAccessibility.post(notification: .announcement, argument: text)
+            refuse("オフラインのため読めません")
             return
         }
         // spec §9 fail-open: offline with no snapshot, pending can never
@@ -502,6 +503,31 @@ final class AppModel: ObservableObject {
         case .allow:
             presentSolo(path, fromStart: fromStart, sourceID: sourceID, tappedAt: tappedAt)
         }
+    }
+
+    /// A volume whose file is damaged says so instead of opening — unless it
+    /// is hidden, in which case nothing may tell that it is there.
+    private func refusesBroken(_ path: String) -> Bool {
+        guard library?.isBroken(path) == true else { return false }
+        let mayTell = {
+            self.visibility.failOpen(isOnline: self.online.isOnline)
+                || self.visibility.guardPath(path) == .allow
+        }
+        if mayTell() {
+            refuse(BrokenVolumes.notice)
+        } else if visibility.guardPath(path) == .pending {
+            Task {
+                await visibility.refresh()
+                if mayTell() { refuse(BrokenVolumes.notice) }
+            }
+        }
+        return true
+    }
+
+    private func refuse(_ text: String) {
+        showNotice(text, isError: true)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        UIAccessibility.post(notification: .announcement, argument: text)
     }
 
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
@@ -558,7 +584,7 @@ final class AppModel: ObservableObject {
     /// a query is live, and reading-position sync.
     func onlineRecovered() {
         Task {
-            await library?.load()
+            await library?.loadAfterRecovery()
             library?.startPolling()
             ImageRetry.shared.networkReturned()
             await visibility.refresh()
@@ -582,6 +608,13 @@ final class AppModel: ObservableObject {
                   let ref = await self.resolveInitialPageRef(last.path)
             else { return nil }
             return (last.path, ref)
+        }
+        // As when a book is opened alone (`ReaderSession.load`).
+        pairOpenings = pair.openings.sink { [weak self] book in
+            guard let self, let api = self.api else { return }
+            ImagePipeline.shared.reopenPages(under: book.folders.map {
+                api.pageURL(folder: $0, name: "", original: self.config.originalImages)
+            })
         }
     }
 
