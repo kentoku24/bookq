@@ -166,6 +166,10 @@ runs ios "$(run 10)"; jobs 10 "$CHANGES" "$(job ios-test failure)"
 expect "a job that GitHub refused to start"
 
 reset
+runs ios "$(run 10)"; jobs 10 "$(job changes-ios cancelled)" "$(job ios-test skipped)"
+expect "no runner for the job that decides whether the tests run" 10
+
+reset
 runs ios "$(run 10)"; jobs 10 "$CHANGES" "$(job ios-test cancelled hosted-1 | jq -c '.steps = []')"
 expect "a job cancelled between its runner and its first step"
 

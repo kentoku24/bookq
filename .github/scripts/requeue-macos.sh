@@ -28,7 +28,9 @@ candidates='
   | select((.created_at | fromdateiso8601) > now - '"$MAX_AGE_DAYS"' * 86400)
   | "\(.id) \(.head_sha) \(.run_attempt)"'
 
-# safari-gate-all has a runner of its own and fails because a leg did.
+# safari-gate-all has a runner of its own and fails because a leg did. What kind
+# of runner a job waited for does not matter: without changes-ios, ios-test is
+# skipped, and a skipped check counts as passed.
 verdict='
   [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .name != "safari-gate-all")]
   | if length > 0 and all(.conclusion == "cancelled" and (.runner_name // "") == "" and (.steps | length) == 0)
