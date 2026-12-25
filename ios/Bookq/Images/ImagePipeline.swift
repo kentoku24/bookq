@@ -637,6 +637,23 @@ actor ImagePipeline {
         }
     }
 
+    /// The bytes of `url` as this device has them — a downloaded page, else
+    /// this scope's byte cache — or nil. Never sends a request: bytes that
+    /// are due to be re-checked with the server are returned all the same.
+    func localBytes(for url: URL) async -> Data? {
+        let (epoch, configuration) = sync.withLock { ($0.epoch, $0.configuration) }
+        guard let configuration else { return nil }
+        var bytes: Data?
+        if let file = await configuration.offlineFile(url) {
+            bytes = await Self.readFileDetached(file)
+        }
+        if bytes == nil {
+            let disk = ImageDiskCache(root: diskRoot, scope: configuration.scope)
+            bytes = await Task.detached(priority: .userInitiated) { disk.read(url)?.data }.value
+        }
+        return currentEpoch == epoch ? bytes : nil
+    }
+
     // MARK: - Pages on screen first
 
     /// Keeps fetches of other pages from starting while the pages on screen
@@ -692,6 +709,12 @@ actor ImagePipeline {
 
     /// Revalidations queued or running — for tests.
     var pendingRevalidationCount: Int { revalidations.count }
+
+    /// The URLs in line for a network slot — for tests.
+    var queuedURLs: [URL] {
+        let line = Set(networkSlots.waiting.map(\.ticket))
+        return dataJobs.values.filter { line.contains($0.id) }.map(\.key.url)
+    }
 
     /// The revalidation pause as it stands — for tests.
     var revalidationBackoffForTesting: RevalidationBackoff { revalidationBackoff }
