@@ -71,44 +71,38 @@ ADR 0002 の共存期間に残るクライアント側規則は 2 種類しか�
 ## Decision
 
 1. **ADR 0002 を主提案として採択し、その進行を本 ADR の前提条件にしない。**
-   0002 の Phase 0（#518 の §2.4 判定）は本 ADR の成果物を必要としない。
-   `solo-spreads` / `chapter-padding` の `languages` に `rust` を足し、
-   `conformance_vectors.rs` から `reader_sync::model::build_spread_plan` を呼ぶだけで判定できる。
+   0002 の Phase 0（#518 の §2.4 判定）は本 ADR の成果物を必要としない。2026-12-13 時点では #518 は完了し、solo/pair spread は別モデルと確定している。
 
-2. **クロスランタイム契約（全ポートが同じケースを読む義務）は protocol 規則だけに課す。**
+2. **クロスランタイムで byte 一致を要求する恒久契約は protocol 規則だけに課す。**
    protocol の golden は 1 ファイルに統合し、rust / js / swift / kotlin の全ポートが同じファイルを読む。
-   移行期の vectors（`work-chapters` / `path-lookup` / `encode-path` / `solo-spreads` / `chapter-padding`）は
-   0002 の各 Phase がクライアント実装を削除する PR で、同時に `languages` から該当言語を外す。
+   server に移る移行期 vectors（`work-chapters` / `path-lookup` / `encode-path`）は、legacy reconstruction を含むクライアント実装を削除する PR で `languages` から該当言語を外す。
+   2026-12-13 修正: T01/#518 で solo/pair spread は別モデルと確定したため、`solo-spreads` / `chapter-padding` は rust-only にしない。これらは置き場としては client-resident だが、cross-client conformance obligation を持つ bounded exception として vectors を維持する。
 
-3. **新しい契約インフラは作らない。** 置き場は既存の `api/vectors/` と `api/reader-sync-cases.json`、
-   宣言検査は既存の `tests/test_vectors_declaration.py`。マニフェスト・ポート別宣言・専用 CI ジョブは追加しない。
+3. **契約インフラは最小限に留める。** 置き場は既存の `api/vectors/` と `api/reader-sync-cases.json`、宣言検査は既存の `tests/test_vectors_declaration.py` を使う。マニフェスト・ポート別宣言・専用 CI ジョブは追加しない。owner が一致を選んだ data-visible semantic outcome だけは、ADR 0005 に従って scenario ID/input/action/normative outcome を持つ 1 ファイルの cases を追加してよい。これは byte-match golden や UI screenshot 一致ではなく、client 個別期待値の寄せ集めを防ぐための bounded exception とする。
 
 4. **適合テストは本番の入口を呼ぶ。** テスト内の再実装、ソースからの関数切り出し、出力からの逆算は、
    既存箇所を解消したうえで新規には認めない。既存の 2 箇所は以下で解消する:
    - Rust `conformance_vectors.rs::chapter_pages` → 0002 Phase 1（#521）の `domain::work` を直接呼ぶ。
    - JS の `app.js` 切り出し → 0002 Phase 2（#523）で対象関数自体が削除される。それまでは現状維持。
 
-5. **platform-local 規則はクロスランタイム契約にしない。** 各ランタイムの単体テスト（`BookqCoreTests` / `:core:test` / JS）で守る。
-   プラットフォーム間の意図的な差は、コード内の分岐ではなく関数の入力（例: `ChapterPolicy`）として表現する。
+5. **platform-local 規則はクロスランタイム契約にしない。** 見た目、アニメーション、flick 閾値、タップ領域寸法、viewport-fit などは各ランタイムの単体テスト（`BookqCoreTests` / `:core:test` / JS）で守る。プラットフォーム間の意図的な差は、コード内の分岐ではなく関数の入力（例: `ChapterPolicy`）として表現する。一方、ページが進んだか・章を跨いだか・位置が保存されたかのような data-visible semantic outcome は platform-local の見た目とは別に扱い、owner が一致を選んだものだけ semantic behavior cases で検証する。
 
-6. **デプロイ順序で共存を解く。** サーバ機能を使う新ネイティブクライアントは、そのサーバ機能が本番に出てからリリースする。
-   クライアントに旧規則のフォールバック実装は残さない。旧サーバ（`/api/v1/work` が 404 等）を検知したら、
-   黙って旧経路に戻らず「サーバの更新が必要」を明示する。
+6. **デプロイ順序と capability declaration で共存を解く。** サーバ機能を使う新ネイティブクライアントは、そのサーバ機能が本番に出てからリリースする。クライアントに旧規則の silent fallback は残さない。bookq の native client は user-configured server URL を持つため、version 文字列から capability を推測せず、additive な capability declaration と response echo で必要機能を検出する。不足時は黙って旧経路に戻らず「サーバの更新が必要」を明示し、offline migration 用の期限付き互換経路と削除期限は移行計画で別に定義する。
 
-7. **規則を追加・変更するときの置き場は次の順で決める**（台帳とレビューでこれを適用する）:
-   1. 入力がサーバに揃うか → **server**（viewer-rs に 1 実装。クライアントは結果を描画）
-   2. ワイヤ上でバイト一致が必要か → **protocol**（golden に追加し、全ポートが読む）
-   3. 端末状態にしか依存しないか → **platform-local**（各ランタイムの単体テスト）
-   4. どれでもないのに 2 ランタイム以上で同じ規則を書く必要がある → 設計を見直す。やむを得ず残すなら
-      vector を同じ PR で追加し、台帳に「解消予定」として載せる
+7. **規則を追加・変更するときは、置き場と conformance obligation を別々に決める**（台帳とレビューでこれを適用する）:
+   1. 置き場: 入力がサーバに揃うか → **server**（viewer-rs に 1 実装。クライアントは結果を描画）
+   2. 置き場: ワイヤ上でバイト一致が必要か → **protocol**（golden に追加し、全ポートが読む）
+   3. 置き場: 端末状態にしか依存しないか → **platform-local / client-resident**（各ランタイムの単体テスト）
+   4. どれでもないのに 2 ランタイム以上で同じ規則を書く必要がある → まず設計を見直す。T01/#518 の solo spread のように server 化できないことが確定し、cross-client で一致が必要なものだけ、bounded exception として vectors を維持する
+   5. obligation: byte 一致が要るか、data-visible semantic outcome の一致だけでよいか、platform-local でよいかを各行に記す。`product-behavior` は置き場ではなくこの obligation の名前としてだけ使う
 
 ## Consequences
 
 **Positive**
 
-- ADR 0002 の進行を何も遅らせない。#518 は今すぐ着手できる。
-- 長期的にクロスランタイムで維持するテスト資産が「protocol golden 1 本 + Rust 単一実装の単体テスト」に収束する。
-  4 実装を契約で縛り続ける構造を作らないので、規則の追加コストが恒久的に下がる。
+- ADR 0002 の進行を遅らせない。#518 の判定は本 ADR の成果物なしに実行でき、実際に完了済みである。
+- 長期的にクロスランタイムで維持する byte-exact 資産は「protocol golden 1 本 + Rust 単一実装の単体テスト」に収束し、client-resident の bounded vectors と semantic behavior cases は明示的な例外として数を絞る。
+  4 実装を広く契約で縛り続ける構造を作らないので、規則の追加コストが恒久的に下がる。
 - platform-local をはっきり切り離すことで、iPhone / Android タブレット / web それぞれのビュー調整が
   他プラットフォームとの一致に縛られない。
 - 追加の仕組みが無いので、メンテナンス対象（スクリプト・CI ジョブ・マニフェスト）が増えない。
@@ -118,8 +112,7 @@ ADR 0002 の共存期間に残るクライアント側規則は 2 種類しか�
 - platform-local 規則（見開き寸法・ページモード等）は、プラットフォーム間で**意図せず**ずれても CI では検出されない。
   ずれがユーザーに見える問題になった時点で、それは server か protocol に昇格させる判断材料として扱う。
 - 「サーバを先にデプロイする」運用規律が 1 つ増える（ネイティブのリリース手順に明記する）。
-- 0002 の §2.4 が No-Go の場合、見開き（規則 7・8）が 3 クライアントに残る。この場合は platform-local ではなく
-  「解消予定の重複」として vectors を維持し、どちらを正とするかを先に決める（0002 §2.4 の方針どおり）。
+- T01/#518 は No-Go で確定し、見開き（規則 7・8）は 3 クライアントに残る。これは「解消予定」ではなく、solo spread の正規は client-resident だが cross-client conformance obligation を持つ bounded exception として vectors を維持する。viewport/page mode 依存の入力は server に移さない。
 
 **Neutral**
 
@@ -140,7 +133,7 @@ ADR 0002 の共存期間に残るクライアント側規則は 2 種類しか�
 1. **protocol golden の統合**（独立して着手可能・小）: `tests/fixtures/reader_sync_cases.json` の関数別ケースと
    Android の直書き digest を `api/reader-sync-cases.json` に統合し、rust / js / swift / kotlin の全ポートが同じファイルを読む。
    `test_vectors_declaration.py` と同等の宣言検査をこのファイルにも適用する。
-2. **#518 の完了条件に追記**: 判定結果（Go / No-Go と不一致ケース）を台帳の規則 7・8 に反映する。
+2. **#518 の判定結果を台帳へ反映する**: No-Go と不一致ケースを規則 7・8 に反映し、solo spread vectors を bounded exception として分類し直す。
 3. **#521 の完了条件に追記**: `conformance_vectors.rs` の `chapter_pages` 再実装を削除し、`domain::work` を呼ぶ。
 4. **#523–#528 の完了条件に追記**: クライアント実装を削除する PR で、対応する vector の `languages` から該当言語を外し、台帳を更新する。
 5. **ネイティブのリリース手順**（`docs/ios-app.md` / `docs/android-app.md`）に「依存するサーバ機能が本番に出ていること」を追記する。
