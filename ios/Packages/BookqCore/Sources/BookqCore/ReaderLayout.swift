@@ -441,14 +441,6 @@ public enum PrefetchPlan {
 }
 
 extension ReaderWork {
-    /// Chapter that spread `s` belongs to (via its first page). Spreads
-    /// never mix chapters — spacer padding aligns every boundary — so the
-    /// first page is representative. 0 for an out-of-range spread.
-    public func chapterIndex(ofSpread s: Int) -> Int {
-        guard spreads.indices.contains(s), let first = spreads[s].first else { return 0 }
-        return chapterInfo(at: first).chapterIdx
-    }
-
     /// First real page (global index) of the chapter after the one
     /// `globalIdx` belongs to; nil on the last chapter. `assemble` puts a
     /// padding spacer BEFORE a boundary, so `boundaries[c]` normally is

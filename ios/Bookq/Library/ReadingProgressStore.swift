@@ -71,7 +71,7 @@ final class ReadingProgressStore: ObservableObject {
     /// The scope `entries` belong to. They are saved under it even when the
     /// account has changed already: one saved into the next account's key
     /// would be lost to its owner and sent as the other's.
-    private var lastScope: String
+    private(set) var lastScope: String
     private var scopedKey: String { Self.storageKey(scope: lastScope) }
     private var scopedV1Key: String { Self.v1StorageKey(scope: lastScope) }
     private(set) var sync: ProgressSync?
