@@ -2,7 +2,7 @@ import BookqCore
 import SwiftUI
 import UIKit
 
-/// iOS 27+ external-display plumbing. Applied to ReaderView: declares an
+/// iOS 27+ external-display plumbing. Applied to ReaderScreen: declares an
 /// `ExternalNonInteractiveAccessory` the system presents on an attached
 /// display (kicking out of mirroring); `isEnabled` mirrors `userEnabled`,
 /// so toggling it returns the display to mirroring. `onAvailabilityChange`
@@ -85,13 +85,28 @@ private struct ScreenProbe: UIViewRepresentable {
 /// settled neighbours only, since the projection has no pager position.
 struct ExternalReaderView: View {
     let p: ExternalDisplayStore.Presentation
+    /// The external screen's own scale (the projection window lives on it).
+    @Environment(\.displayScale) private var displayScale
+
+    /// One device pixel of the external screen: the seam between the two
+    /// pages of a spread and around the side previews — the same hairline
+    /// as the device reader (`ReaderSession.pageGap(scale:)`).
+    static func gap(scale: CGFloat) -> CGFloat { ReaderSession.pageGap(scale: scale) }
+
+    /// The previous and next pages beside a single landscape page — only
+    /// while the reader's neighbour setting is on (it was drawn regardless,
+    /// so turning it off on the device left it on the screen).
+    static func showsNeighbors(pageMode: ReaderPageMode, landscapePeek: Bool, in size: CGSize) -> Bool {
+        landscapePeek && pageMode == .single && size.width >= size.height
+    }
 
     var body: some View {
         GeometryReader { geo in
             let ext = externalWork(in: geo.size)
             let s = ext.spreadOf(p.currentIdx)
             ZStack {
-                if ext.pageMode == .single, geo.size.width >= geo.size.height {
+                if Self.showsNeighbors(pageMode: ext.pageMode,
+                                       landscapePeek: p.landscapePeek, in: geo.size) {
                     neighborCells(ext: ext, around: s, in: geo.size)
                 }
                 spreadCell(ext: ext, pages: ext.spreads[safe: s] ?? [],
@@ -116,11 +131,21 @@ struct ExternalReaderView: View {
             else { return nil }
             return p.pageAR[g] ?? p.lastAR
         }
-        let frames = ReaderWork.neighborFrames(
-            curAR: curAR,
-            prevAR: s > 0 ? ar(s - 1) : nil,
-            nextAR: s + 1 < n ? ar(s + 1) : nil,
-            in: size)
+        let prevAR = s > 0 ? ar(s - 1) : nil
+        let nextAR = s + 1 < n ? ar(s + 1) : nil
+        // `neighborFrames` lays out manga order (previous on the right).
+        // Left-to-right books mirror it: feed the sides swapped and swap
+        // the answer back so `prev`/`next` keep their meaning.
+        let gap = Self.gap(scale: displayScale)
+        let frames: (prev: CGRect?, next: CGRect?)
+        if p.direction == .rightToLeft {
+            frames = ReaderWork.neighborFrames(
+                curAR: curAR, prevAR: prevAR, nextAR: nextAR, in: size, gap: gap)
+        } else {
+            let mirrored = ReaderWork.neighborFrames(
+                curAR: curAR, prevAR: nextAR, nextAR: prevAR, in: size, gap: gap)
+            frames = (mirrored.next, mirrored.prev)
+        }
         @ViewBuilder
         func cell(_ spread: Int, _ frame: CGRect?) -> some View {
             if spread >= 0 && spread < n, let frame,
@@ -152,7 +177,7 @@ struct ExternalReaderView: View {
     }
 
     private func spreadCell(ext: ReaderWork, pages: [Int], in size: CGSize) -> some View {
-        let gap: CGFloat = 5
+        let gap = Self.gap(scale: displayScale)
         let ars = pages.map { p.pageAR[$0] ?? p.lastAR }
         let fit = ReaderWork.spreadFit(ars: ars, gap: gap, in: size)
         return HStack(spacing: gap) {
@@ -164,6 +189,9 @@ struct ExternalReaderView: View {
         }
         .frame(width: fit.width, height: fit.height)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .environment(\.layoutDirection, .rightToLeft)
+        // The spread's first page sits on the reading side: right for
+        // manga, left for left-to-right books (device SpreadView parity).
+        .environment(\.layoutDirection,
+                     p.direction == .rightToLeft ? .rightToLeft : .leftToRight)
     }
 }

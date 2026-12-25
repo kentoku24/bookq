@@ -89,13 +89,17 @@ public enum PairModel {
     /// Contiguous `chapterFolder` run containing `index` — the chapter's
     /// spread bounds [lo, hi] inclusive. Chapters never share a spread,
     /// so the run is exact (web getChapterSpreadRange for the pair table).
+    /// Folders compare by bytes: NFC and NFD siblings sort next to each
+    /// other and are two chapters.
     public static func chapterRange(in table: [PairSpread],
                              index: Int) -> (lo: Int, hi: Int)? {
         guard table.indices.contains(index) else { return nil }
         let chapter = table[index].chapterFolder
         var lo = index, hi = index
-        while lo > 0 && table[lo - 1].chapterFolder == chapter { lo -= 1 }
-        while hi + 1 < table.count && table[hi + 1].chapterFolder == chapter { hi += 1 }
+        while lo > 0 && ServerPath.same(table[lo - 1].chapterFolder, chapter) { lo -= 1 }
+        while hi + 1 < table.count && ServerPath.same(table[hi + 1].chapterFolder, chapter) {
+            hi += 1
+        }
         return (lo, hi)
     }
 

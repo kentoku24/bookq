@@ -37,7 +37,9 @@ enum UITestSupport {
     }()
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
-    static func launch(_ app: XCUIApplication) {
+    /// `extraArguments` follow the standard ones (`-perfMonitor`).
+    @MainActor
+    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
@@ -45,7 +47,7 @@ enum UITestSupport {
             // positions/pair-sync/layout prefs would otherwise leak
             // between tests sharing one app install.
             "-uitestReset",
-        ]
+        ] + extraArguments
         app.launch()
     }
 }
@@ -69,6 +71,44 @@ extension XCUIApplication {
         XCTFail("text input never accepted '\(text)' "
                     + "(current value: '\(textInputValue(of: element))')",
                 file: file, line: line)
+    }
+
+    /// Select a main tab by its title. The tab bar item is the reliable
+    /// handle; a plain label match would also hit other controls that
+    /// share the word (every idle download button is "ダウンロード").
+    func tapTab(_ title: String,
+                file: StaticString = #filePath, line: UInt = #line) {
+        let item = tabBars.buttons[title].firstMatch
+        if item.waitForExistence(timeout: 10) {
+            item.tap()
+            return
+        }
+        // Sidebar presentation (regular width): the tab is a cell or a
+        // button outside any tab bar, never one of the tile controls.
+        let fallback = descendants(matching: .any).matching(NSPredicate(
+            format: "label == %@ AND NOT (identifier BEGINSWITH 'offlineBtn:')",
+            title)).firstMatch
+        assertExists(fallback, within: 10, "tab '\(title)' not found",
+                     file: file, line: line)
+        fallback.tap()
+    }
+
+    /// Pop one level of the navigation stack. Back-button labels vary by
+    /// OS styling (previous title, "戻る", "Back", chevron-only), so try
+    /// the known handles first and fall back to the edge-swipe gesture,
+    /// which every style supports.
+    func tapNavigationBack() {
+        let bar = navigationBars.firstMatch
+        for key in ["BackButton", "bookq", "戻る", "Back"] {
+            let button = bar.buttons[key].firstMatch
+            if button.exists, button.isHittable {
+                button.tap()
+                return
+            }
+        }
+        let start = coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+        let end = coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end)
     }
 
     /// Clear a text input and verify the empty state. SearchField exposes
@@ -134,7 +174,9 @@ extension XCUIApplication {
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
-        return false
+        // One read can outlast the whole timeout on a loaded runner: read
+        // once more rather than fail on a read that started too early.
+        return keyboard.exists && reportsKeyboardFocus(element)
     }
 
     /// XCTest does not expose keyboard focus in XCUIElementAttributes.
@@ -143,7 +185,9 @@ extension XCUIApplication {
     /// was verified against the iOS 27 search field while its public
     /// hasFocus property remained false.
     private func reportsKeyboardFocus(_ element: XCUIElement) -> Bool {
-        let selector = Selector("hasKeyboardFocus")
+        // Double parentheses: a private selector, deliberately not
+        // checked against declared Objective-C methods.
+        let selector = Selector(("hasKeyboardFocus"))
         if element.responds(to: selector),
            let focused = element.value(forKey: "hasKeyboardFocus") as? Bool,
            focused {
@@ -169,6 +213,20 @@ extension XCUIApplication {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
         return textInputValue(of: element) == expected
+    }
+
+    /// Wait until the element `identifier` in `query` is labelled `label`.
+    /// The label is part of the element's predicate, so the wait goes
+    /// through `waitForExistence`, which reads once more at its deadline.
+    /// An `XCTNSPredicateExpectation` on the element stops at the
+    /// deadline instead: on a loaded runner one read can take 30 s, and a
+    /// read that started before the state arrived failed the wait.
+    func assertLabel(_ identifier: String, in query: XCUIElementQuery, equals label: String,
+                     within timeout: TimeInterval, _ message: @autoclosure () -> String = "",
+                     file: StaticString = #filePath, line: UInt = #line) {
+        let match = query.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", identifier, label)).firstMatch
+        assertExists(match, within: timeout, message(), file: file, line: line)
     }
 
     /// Wait for `element` to appear; on timeout attach a screenshot and
@@ -202,7 +260,8 @@ extension XCUIApplication {
                 file: file, line: line)
     }
 
-    private func attachUIState() {
+    /// A screenshot and the accessibility tree, for a wait that failed.
+    func attachUIState() {
         XCTContext.runActivity(named: "UI state at timeout") { activity in
             activity.add(XCTAttachment(screenshot: screenshot()))
             activity.add(XCTAttachment(string: debugDescription))

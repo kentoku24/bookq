@@ -20,7 +20,12 @@ public enum ImageURL {
     }
 
     /// Per-segment encode of a composed path (`/` stays a separator).
+    /// Split at every "/" byte, like JS `split("/")`: `components(separatedBy:)`
+    /// skips a "/" that a combining mark follows (the pair is one grapheme)
+    /// and would encode it as "%2F" inside a segment. Segment bytes pass
+    /// through unchanged — `addingPercentEncoding` escapes the UTF-8 bytes
+    /// as stored, so NFC and NFD names stay distinct URLs.
     public static func encodePath(_ path: String) -> String {
-        path.components(separatedBy: "/").map(encodeSegment).joined(separator: "/")
+        ServerPath.components(path).map(encodeSegment).joined(separator: "/")
     }
 }

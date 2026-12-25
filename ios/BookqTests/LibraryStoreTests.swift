@@ -93,6 +93,29 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 2)
     }
 
+    /// `leafPaths(under:)` is memoized per tree (review
+    /// DC_kwDOU81-HM4BOHJA): a new tree must never serve the old answer.
+    func testLeafPathsFollowTreeChanges() async {
+        func volume(_ name: String) -> [String: Any] {
+            ["name": name, "type": "folder", "children": [["name": "p.png", "type": "image"]]]
+        }
+        // Responses are built here, outside the handler, which runs off the
+        // main actor.
+        let first = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [
+            ["name": "S", "type": "folder", "children": [volume("v1")]]]])
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "S", "type": "folder", "children": [volume("v1"), volume("v2")]]]])
+        StubURLProtocol.handler = { req in
+            req.url?.query?.contains("since=") == true ? second : first
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+        XCTAssertEqual(s.leafPaths(under: "S"), ["S/v1"])
+        XCTAssertEqual(s.leafPaths(under: "S"), ["S/v1"], "cached answer is the same")
+        await s.load()
+        XCTAssertEqual(s.leafPaths(under: "S"), ["S/v1", "S/v2"])
+    }
+
     /// Fetch failure keeps the snapshot tree and surfaces error —
     /// offline launch degrades to browsing, not a dead screen.
     func testFailedLoadKeepsSnapshot() async {
@@ -295,6 +318,827 @@ final class LibraryStoreTests: XCTestCase {
                        "snapshot hidden roots stay fail-closed offline")
     }
 
+    // MARK: - Browse surface memo (offline and online)
+
+    private func bytes(_ paths: [String]) -> [[UInt8]] { paths.map { Array($0.utf8) } }
+
+    /// Offline the surface (snapshot + synthesized records) is built once
+    /// and every query of a render pass reads it — it used to be rebuilt
+    /// on each call.
+    func testOfflineSurfaceIsBuiltOncePerInput() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec("作品A"))
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        let before = s.browseBuilds
+        for _ in 0..<3 {
+            _ = s.levelFolders(path: "")
+            _ = s.selfTiles(path: "")
+            _ = s.node(at: "dl-only/ch-1")
+            _ = s.leafPaths(under: "dl-only")
+            _ = s.workReadable("series")
+            _ = s.folderMatches("ch")
+        }
+        XCTAssertEqual(s.browseBuilds, before + 1)
+        XCTAssertEqual(s.leafPaths(under: "dl-only"), ["dl-only/ch-1"])
+    }
+
+    /// Never a stale answer: a record that appears, changes its listing,
+    /// stops being usable or goes away shows in the next query.
+    func testOfflineSurfaceFollowsRecordChanges() async throws {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec("作品A"))
+        XCTAssertNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertFalse(s.leafPaths(under: "").contains("dl-only/ch-1"))
+
+        s.offline?.testPut(leafRec("dl-only/ch-1", ["p1.png"]))
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name), ["p1.png"])
+        XCTAssertTrue(s.leafPaths(under: "").contains("dl-only/ch-1"))
+        XCTAssertTrue(s.levelFolders(path: "").contains { $0.path == "dl-only" })
+
+        s.offline?.testPut(leafRec("dl-only/ch-1", ["p1.png", "p2.png"]))
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name),
+                       ["p1.png", "p2.png"], "a new listing reaches the synthesized leaf")
+
+        var unusable = leafRec("dl-only/ch-1")
+        unusable.cachedCount = 0
+        s.offline?.testPut(unusable)
+        XCTAssertNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertEqual(s.leafPaths(under: "dl-only"), [])
+        XCTAssertFalse(s.levelFolders(path: "").contains { $0.path == "dl-only" })
+
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        let offline = try XCTUnwrap(s.offline)
+        offline.delete(path: "dl-only/ch-1", leaves: ["dl-only/ch-1"])
+        for _ in 0..<100 where offline.records["dl-only/ch-1"] != nil {
+            await Task.yield()
+        }
+        XCTAssertNil(offline.records["dl-only/ch-1"])
+        XCTAssertNil(s.node(at: "dl-only/ch-1"), "a deleted record leaves the surface")
+        XCTAssertFalse(s.leafPaths(under: "").contains("dl-only/ch-1"))
+    }
+
+    /// Opening a chapter stamps `lastReadAt` (`touchRead`): the records
+    /// change, the surface does not, so it is not rebuilt.
+    func testReadStampDoesNotRebuildOfflineSurface() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        _ = s.levelFolders(path: "")
+        let builds = s.browseBuilds
+        let revision = s.offline?.recordsRevision
+        s.offline?.touchRead(leaf: "dl-only/ch-1")
+        XCTAssertNotEqual(s.offline?.recordsRevision, revision)
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        _ = s.leafPaths(under: "")
+        XCTAssertEqual(s.browseBuilds, builds)
+    }
+
+    /// The surface follows the online/offline gate both ways: online it
+    /// is the tree alone (nothing synthesized), offline the records are
+    /// back.
+    func testOnlineOfflineSwitchRebuildsSurface() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        let online = OnlineStatusStore(apiProvider: { nil }, probeTimeout: 0.05,
+                                       backoffs: [], maxAttempts: 1)
+        s.online = online
+        s.offline?.testPut(leafRec("dl-only/ch-1"))
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertTrue(s.leafPaths(under: "").contains("dl-only/ch-1"))
+
+        online.reportSuccess()                     // .online
+        XCTAssertNil(s.node(at: "dl-only/ch-1"), "online: nothing synthesized")
+        XCTAssertFalse(s.leafPaths(under: "").contains("dl-only/ch-1"))
+        XCTAssertEqual(s.levelFolders(path: "").map(\.path).sorted(),
+                       ["series", "作品A", "作品B"].sorted())
+
+        let cycle = online.reportFail()            // .connecting = offline surface
+        XCTAssertEqual(online.state, .connecting)
+        XCTAssertNotNil(s.node(at: "dl-only/ch-1"))
+        XCTAssertTrue(s.leafPaths(under: "").contains("dl-only/ch-1"))
+        _ = await cycle?.value
+    }
+
+    /// A new tree while offline replaces the synthesized node with the
+    /// real one (the record's path is now in the snapshot).
+    func testTreeChangeWhileOfflineRebuildsSurface() async {
+        let first = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "a1.png", "type": "image"]]]]])
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "a1.png", "type": "image"]]],
+            ["name": "dl-only", "type": "folder", "children": [
+                ["name": "ch-1", "type": "folder", "children": [
+                    ["name": "real1.png", "type": "image"],
+                    ["name": "real2.png", "type": "image"]]]]]]])
+        StubURLProtocol.handler = { req in
+            req.url?.query?.contains("since=") == true ? second : first
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+        s.offline = offlineStore()
+        s.online = OnlineStatusStore(apiProvider: { nil })
+        s.offline?.testPut(leafRec("dl-only/ch-1", ["p1.png"]))
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name), ["p1.png"])
+
+        await s.load()
+        XCTAssertEqual(s.node(at: "dl-only/ch-1")?.children?.map(\.name),
+                       ["real1.png", "real2.png"])
+        XCTAssertEqual(s.levelFolders(path: "dl-only").map(\.path), ["dl-only/ch-1"])
+    }
+
+    /// NFC and NFD records are two synthesized works; losing one leaves
+    /// the other.
+    func testOfflineSurfaceKeepsNFCAndNFDRecordsApart() async {
+        let nfc = "\u{30AC}"            // ガ
+        let nfd = "\u{30AB}\u{3099}"    // カ + combining dakuten
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.offline?.testPut(leafRec(nfc + "/v1"))
+        s.offline?.testPut(leafRec(nfd + "/v1"))
+        let synthesized = s.levelFolders(path: "").map(\.path)
+            .filter { !["series", "作品A", "作品B"].contains($0) }
+        XCTAssertEqual(Set(bytes(synthesized)), Set(bytes([nfc, nfd])))
+        XCTAssertEqual(bytes(s.leafPaths(under: nfd)), bytes([nfd + "/v1"]))
+
+        var gone = leafRec(nfc + "/v1")
+        gone.cachedCount = 0
+        s.offline?.testPut(gone)
+        XCTAssertNil(s.node(at: nfc + "/v1"))
+        XCTAssertEqual(bytes(s.leafPaths(under: nfd)), bytes([nfd + "/v1"]))
+        XCTAssertEqual(bytes(s.leafPaths(under: nfc)), [])
+    }
+
+    /// What the offline surface reads: usable records, their folder,
+    /// names and cover — by bytes. Read stamps and byte counts do not.
+    func testOfflineTreeInputsChanged() {
+        let nfc = "\u{30AC}", nfd = "\u{30AB}\u{3099}"
+        let base = leafRec("S/v1", ["p1.png", "p2.png"])
+        func changed(_ edit: (inout OfflineStore.LeafRecord) -> Void) -> Bool {
+            var rec = base
+            edit(&rec)
+            return LibraryStore.offlineTreeInputsChanged(from: ["S/v1": base],
+                                                         to: ["S/v1": rec])
+        }
+        XCTAssertFalse(changed { _ in })
+        XCTAssertFalse(changed { $0.lastReadAt = 99; $0.addedAt = 7 })
+        XCTAssertFalse(changed { $0.bytes = 1234; $0.pageCount = 9; $0.cachedCount = 1 })
+        XCTAssertTrue(changed { $0.cachedCount = 0 })
+        XCTAssertTrue(changed { $0.names = ["p1.png"] })
+        XCTAssertTrue(changed { $0.names = ["p1.png", "p3.png"] })
+        XCTAssertTrue(changed { $0.thumb = nil })
+        XCTAssertTrue(changed { $0.thumb = nfc }, "cover p1.png → ガ")
+        // Same `String`, other bytes.
+        var a = base, b = base
+        a.names = [nfc]; b.names = [nfd]
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(from: ["S/v1": a], to: ["S/v1": b]))
+        a.thumb = nfc; b.thumb = nfd; b.names = [nfc]
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(from: ["S/v1": a], to: ["S/v1": b]))
+
+        var unusable = leafRec("T")
+        unusable.cachedCount = 0
+        XCTAssertFalse(LibraryStore.offlineTreeInputsChanged(
+            from: ["S/v1": base], to: ["S/v1": base, "T": unusable]),
+            "an unusable record shows nowhere")
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(
+            from: ["S/v1": base], to: ["S/v1": base, "T": leafRec("T")]))
+        XCTAssertTrue(LibraryStore.offlineTreeInputsChanged(from: ["S/v1": base], to: [:]))
+    }
+
+    /// Online the memo outlives downloads: a record change is no input of
+    /// the online surface.
+    func testOnlineSurfaceIgnoresRecordChanges() async {
+        let s = await loadedOfflineStore(offlineTreeJSON)
+        s.online?.reportSuccess()
+        _ = s.levelFolders(path: "")
+        let builds = s.browseBuilds
+        s.offline?.testPut(leafRec("作品A"))
+        _ = s.levelFolders(path: "")
+        _ = s.leafPaths(under: "series")
+        XCTAssertEqual(s.browseBuilds, builds)
+    }
+
+    // MARK: - Reader presentation pauses the poll (spec 7.1)
+
+    /// A cover on screen stops the 3 s tree poll; dismissing resumes it —
+    /// but only if the shell still wants polling (it went offline in
+    /// between → stopPolling → resume must not restart it).
+    func testPollingSuspendedWhileReaderPresented() {
+        let s = LibraryStore(api: api())
+        s.startPolling()                       // no online store → allowed
+        XCTAssertTrue(s.isPolling)
+        s.pollingSuspended = true
+        XCTAssertFalse(s.isPolling, "reader on screen stops the poll")
+        s.pollingSuspended = false
+        XCTAssertTrue(s.isPolling, "dismiss resumes the requested poll")
+        s.stopPolling()
+        s.pollingSuspended = true
+        s.pollingSuspended = false
+        XCTAssertFalse(s.isPolling, "resume never restarts a stopped poll")
+    }
+
+    /// Online recovery while a reader is up requests the poll; it starts
+    /// only once the cover goes away.
+    func testStartPollingWhileSuspendedWaitsForResume() {
+        let s = LibraryStore(api: api())
+        s.pollingSuspended = true
+        s.startPolling()
+        XCTAssertFalse(s.isPolling)
+        s.pollingSuspended = false
+        XCTAssertTrue(s.isPolling)
+        s.stopPolling()
+        XCTAssertFalse(s.isPolling)
+    }
+
+    // MARK: - Pull to refresh
+
+    /// Requests to the tree endpoint, in order.
+    private func treeRequests() -> [URLRequest] {
+        StubURLProtocol.requests.map(\.request)
+            .filter { $0.url?.path == "/api/v1/tree" }
+    }
+
+    /// A pull on an idle store fetches the WHOLE tree again — never the
+    /// `since` delta the poll sends.
+    func testReloadForcesFullTreeFetch() async {
+        let env = StubURLProtocol.json(envelope(1))
+        StubURLProtocol.handler = { _ in env }
+        let s = LibraryStore(api: api())
+        await s.load()
+        await s.load()      // the poll: a delta
+        await s.reload()
+        let trees = treeRequests()
+        XCTAssertEqual(trees.count, 3)
+        XCTAssertEqual(trees[1].url?.query?.contains("since=1"), true, "poll sends the delta")
+        XCTAssertFalse(trees[2].url?.query?.contains("since") ?? false,
+                       "pull asks for the whole tree")
+        XCTAssertFalse(s.loading)
+    }
+
+    /// A pull asks the server to scan the library first — a work added a
+    /// moment ago is not in the tree it already has — and fetches the tree
+    /// also when the scan is refused.
+    func testReloadAsksForARescanFirst() async {
+        let env = StubURLProtocol.json(envelope(1))
+        for status in [200, 500] {
+            StubURLProtocol.reset()
+            StubURLProtocol.handler = { req in
+                req.url?.path == "/api/v1/index/refresh"
+                    ? StubURLProtocol.json(["status": "ok"], status: status) : env
+            }
+            let s = LibraryStore(api: api())
+            await s.reload()
+            XCTAssertEqual(StubURLProtocol.requests.compactMap(\.request.url?.path),
+                           ["/api/v1/index/refresh", "/api/v1/tree"], "HTTP \(status)")
+            XCTAssertFalse(s.tree.isEmpty)
+            XCTAssertNil(s.error)
+        }
+    }
+
+    /// Without a connection there is no server to ask for a scan: the pull
+    /// tries the tree once instead of waiting out two timeouts.
+    func testReloadOfflineDoesNotAskForARescan() async {
+        let s = await loadedOfflineStore(searchTreeJSON)
+        StubURLProtocol.reset()
+        let env = StubURLProtocol.json(envelope(1))
+        StubURLProtocol.handler = { _ in env }
+        await s.reload()
+        XCTAssertEqual(StubURLProtocol.requests.compactMap(\.request.url?.path), ["/api/v1/tree"])
+    }
+
+    /// A pull while a load is in flight is not dropped (the plain
+    /// `load()` guard would): it waits for the running load, then
+    /// fetches once more — that load may have been sent before the change
+    /// the user is pulling for — and the second answer wins.
+    func testReloadDuringLoadWaitsThenFetchesAgain() async throws {
+        let gate = ResponseGate()
+        let first = StubURLProtocol.json(envelope(1))
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+            ["name": "作品B", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+        ]])
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/tree" else {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            // The first tree request is held until the test opens the gate.
+            if await gate.claimFirst() {
+                await gate.wait()
+                return first
+            }
+            return second
+        }
+        let s = LibraryStore(api: api())
+        let poll = Task { await s.load() }
+        var waited = 0
+        while treeRequests().isEmpty, waited < 500 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+            waited += 1
+        }
+        XCTAssertTrue(s.loading, "the first load is in flight")
+
+        let pull = Task { await s.reload() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(treeRequests().count, 1,
+                       "the pull waits instead of stacking a second request")
+
+        await gate.open()
+        await poll.value
+        await pull.value
+        XCTAssertEqual(treeRequests().count, 2, "the pull fetched again after the load")
+        XCTAssertEqual(s.generation, 2)
+        XCTAssertEqual(s.tree.map(\.name), ["作品A", "作品B"])
+        XCTAssertFalse(s.loading)
+    }
+
+    /// The menu's 再読み込み (a server rescan) during a running load waits
+    /// for it and then fetches the whole tree: before, its load returned at
+    /// once and the rescanned tree waited for the next poll.
+    func testRefreshDuringLoadWaitsThenFetchesTheWholeTree() async throws {
+        let gate = ResponseGate()
+        let first = StubURLProtocol.json(envelope(1))
+        let second = StubURLProtocol.json(["kind": "tree", "generation": 2, "nodes": [
+            ["name": "作品A", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+            ["name": "作品B", "type": "folder", "children": [["name": "p1.png", "type": "image"]]],
+        ]])
+        let ok = StubURLProtocol.json([:])
+        StubURLProtocol.asyncHandler = { req in
+            if req.url?.path == "/api/v1/index/refresh" { return ok }
+            guard req.url?.path == "/api/v1/tree" else {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            if await gate.claimFirst() {
+                await gate.wait()
+                return first
+            }
+            return second
+        }
+        let s = LibraryStore(api: api())
+        let poll = Task { await s.load() }
+        var waited = 0
+        while treeRequests().isEmpty, waited < 500 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+            waited += 1
+        }
+        XCTAssertTrue(s.loading, "the poll's load is in flight")
+
+        var menuDone = false
+        let menu = Task { await s.refresh(); menuDone = true }
+        waited = 0
+        while s.loadWaiterCountForTesting == 0, !menuDone, waited < 1500 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+            waited += 1
+        }
+        XCTAssertFalse(menuDone, "the rescan's load must wait, not drop its fetch")
+
+        await gate.open()
+        await poll.value
+        await menu.value
+        let trees = treeRequests()
+        XCTAssertEqual(trees.count, 2, "fetched again after the running load")
+        XCTAssertFalse(trees.last?.url?.query?.contains("since") ?? false,
+                       "the whole tree, not a delta")
+        XCTAssertEqual(s.generation, 2)
+        XCTAssertEqual(s.tree.map(\.name), ["作品A", "作品B"])
+        XCTAssertFalse(s.loading)
+    }
+
+    // MARK: - Local folder-name search (spec 7.4)
+
+    /// Series/vol1, Series/vol2, Other, and a name written with a
+    /// decomposed "が" (か + U+3099) the way macOS file names arrive.
+    nonisolated private var searchTreeJSON: [[String: Any]] {
+        [
+            ["name": "Series", "type": "folder", "children": [
+                ["name": "vol1", "type": "folder", "children":
+                    [["name": "p.jpg", "type": "image"]]],
+                ["name": "vol2", "type": "folder", "children":
+                    [["name": "p.jpg", "type": "image"]]]]],
+            ["name": "Other", "type": "folder", "children":
+                [["name": "p.jpg", "type": "image"]]],
+            ["name": "か\u{3099}っこう", "type": "folder", "children":
+                [["name": "p.jpg", "type": "image"]]],
+        ]
+    }
+
+    /// No online store attached → online browse rules (no download gate).
+    private func loadedOnlineStore(_ nodes: [[String: Any]]) async -> LibraryStore {
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["kind": "tree", "nodes": nodes, "generation": 1])
+        }
+        let s = LibraryStore(api: api())
+        await s.load()
+        return s
+    }
+
+    /// Case-insensitive, tree order, with the ancestor chain a drill
+    /// needs to rebuild the navigation stack.
+    func testFolderMatchesCaseInsensitiveWithChain() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        let hits = s.folderMatches("VOL")
+        XCTAssertEqual(hits.map(\.path), ["Series/vol1", "Series/vol2"])
+        XCTAssertEqual(hits.first?.chain, ["Series"])
+        XCTAssertEqual(s.folderMatches("series").map(\.path), ["Series"])
+        XCTAssertEqual(s.folderMatches("series").first?.chain, [])
+        XCTAssertTrue(s.folderMatches("zzqx").isEmpty)
+        XCTAssertTrue(s.folderMatches("   ").isEmpty, "blank query matches nothing")
+    }
+
+    /// A precomposed query finds a decomposed (NFD) folder name.
+    func testFolderMatchesNormalizesToNFC() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        XCTAssertEqual(s.folderMatches("がっこう").count, 1)
+        XCTAssertEqual(s.folderMatches("がっ").count, 1)
+    }
+
+    /// The cap applies in tree order.
+    func testFolderMatchesLimit() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        XCTAssertEqual(s.folderMatches("o", limit: 2).map(\.path),
+                       ["Series/vol1", "Series/vol2"])
+    }
+
+    /// Offline the search obeys the download filter: only branches that
+    /// hold a download are offered (anything else could not be read).
+    func testFolderMatchesOfflineOnlyDownloadedBranches() async {
+        let s = await loadedOfflineStore(searchTreeJSON)
+        s.offline?.testPut(leafRec("Series/vol1"))
+        XCTAssertEqual(s.folderMatches("vol").map(\.path), ["Series/vol1"])
+        XCTAssertEqual(s.folderMatches("series").map(\.path), ["Series"])
+        XCTAssertTrue(s.folderMatches("Other").isEmpty)
+    }
+
+    /// Hidden roots stay out of local results (fail-closed snapshot).
+    func testFolderMatchesSkipHiddenRoots() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "v": 1, "owner": "o", "revision": 1, "hiddenRoots": ["Series"],
+        ]).write(to: dir.appendingPathComponent("o.json"))
+        try "o".write(to: dir.appendingPathComponent("last-owner.txt"),
+                      atomically: true, encoding: .utf8)
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.visibility = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        XCTAssertTrue(s.folderMatches("vol").isEmpty,
+                      "descendants of a hidden root never surface")
+        XCTAssertEqual(s.folderMatches("other").map(\.path), ["Other"])
+    }
+
+    /// A folder hidden after the search ran (the snapshot landed, another
+    /// device hid it) leaves the results on the next render: the matches
+    /// are judged again there, like the server's hits.
+    func testFolderNameResultsFollowTheHiddenRoots() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        vis.testApply(owner: "o", revision: 1, roots: [])
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.visibility = vis
+        let matches = s.folderMatches("vol")
+        func shown() -> [String] {
+            SearchResultsView.localItems(matches, besides: [], in: s).map(\.path)
+        }
+        XCTAssertFalse(matches.isEmpty)
+        XCTAssertEqual(shown(), matches.map(\.path))
+
+        vis.testApply(owner: "o", revision: 2, roots: ["Series"])
+        XCTAssertFalse(shown().contains { $0.hasPrefix("Series") })
+        vis.showAll = true
+        XCTAssertEqual(shown(), matches.map(\.path), "全表示 lists them")
+    }
+
+    /// The chips are judged before a match counts toward the limit: the
+    /// only folder carrying the artist is the 150th name match, and the
+    /// first 100 then filtered (the earlier order) lost it.
+    func testFolderMatchesJudgeChipsBeforeTheLimit() async {
+        var nodes: [[String: Any]] = (0..<149).map { i in
+            ["name": String(format: "vol%03d", i), "type": "folder",
+             "children": [["name": "p.jpg", "type": "image"]]]
+        }
+        nodes.append(["name": "vol149", "type": "folder",
+                      "subtree_facets": ["artists": ["Hokusai"], "tags": [String]()],
+                      "children": [["name": "p.jpg", "type": "image"]]])
+        let s = await loadedOnlineStore(nodes)
+        XCTAssertEqual(s.folderMatches("vol").count, 100, "without chips: the first 100")
+        XCTAssertEqual(s.folderMatches("vol", artists: ["hokusai"]).map(\.path), ["vol149"])
+        XCTAssertTrue(s.folderMatches("vol", artists: ["hiroshige"]).isEmpty)
+    }
+
+    // MARK: - Hierarchy helpers
+
+    /// Parents come from the tree — a flattened root node ("A/B" as one
+    /// name) has the root as parent; unknown paths split on "/".
+    func testParentPathAndWorkKey() async {
+        let tree: [[String: Any]] = [
+            ["name": "Series", "type": "folder", "children": [
+                ["name": "vol1", "type": "folder", "children":
+                    [["name": "p.jpg", "type": "image"]]]]],
+            ["name": "A/B", "type": "folder", "children":
+                [["name": "p.jpg", "type": "image"]]],
+        ]
+        let s = await loadedOnlineStore(tree)
+        XCTAssertEqual(s.parentPath(of: "Series/vol1"), "Series")
+        XCTAssertEqual(s.workKey(for: "Series/vol1"), "Series")
+        XCTAssertEqual(s.parentPath(of: "A/B"), "", "flattened root node")
+        XCTAssertEqual(s.workKey(for: "A/B"), "A/B")
+        XCTAssertEqual(s.parentPath(of: "x/y/z"), "x/y", "unknown path splits")
+    }
+
+    // MARK: - Downloads grouping (spec 7.5)
+
+    /// A hidden work stays hidden on the Downloads tab: in normal mode its
+    /// leaves — and a download of it still in flight — are left out, by
+    /// the same gate as the browse levels. The tab listed them with cover
+    /// and title, rows `openWork` then refused. showAll lists them again.
+    func testDownloadGroupsLeaveOutHiddenWorks() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "v": 1, "owner": "o", "revision": 1, "hiddenRoots": ["Series"],
+        ]).write(to: dir.appendingPathComponent("o.json"))
+        try "o".write(to: dir.appendingPathComponent("last-owner.txt"),
+                      atomically: true, encoding: .utf8)
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = OfflineStore(apiProvider: { nil }, root:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("off-\(UUID().uuidString)", isDirectory: true))
+        s.offline?.testPut(leafRec("Series/vol1"))
+        s.offline?.testPut(leafRec("Other"))
+        let visibility = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        s.visibility = visibility
+
+        XCTAssertEqual(s.downloadGroups().map(\.key), ["Other"],
+                       "a hidden series is not listed in normal mode")
+        visibility.showAll = true
+        XCTAssertEqual(Set(s.downloadGroups().map(\.key)), ["Series", "Other"],
+                       "showAll lists it, so it can still be deleted")
+    }
+
+    /// Until the hidden roots are known (online, no snapshot) the count is
+    /// what is on the device — the fail-closed gate hid every work, and
+    /// Settings and the ⋯ menu read 0 works. The Downloads tab's list
+    /// stays empty meanwhile (it shows 読込中… instead).
+    func testDownloadSummaryCountsEverythingWhileHiddenRootsArePending() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = OfflineStore(apiProvider: { nil }, root:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("off-\(UUID().uuidString)", isDirectory: true))
+        s.offline?.testPut(leafRec("Series/vol1"))
+        s.offline?.testPut(leafRec("Other"))
+        let visibility = VisibilityStore(apiProvider: { nil }, cacheDir:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        s.visibility = visibility
+        XCTAssertNotEqual(visibility.blockedState, .none, "no snapshot yet")
+        XCTAssertTrue(s.downloadGroups().isEmpty, "the list waits for the judgment")
+        XCTAssertEqual(s.downloadSummary(), DownloadGroup.Summary(works: 2, bytes: 2))
+    }
+
+    /// A delete waits for every download that writes into the work: its
+    /// own, a leaf's under it (the tile's check saw only the path itself,
+    /// so deleting a series under a running volume let the volume write a
+    /// record back with its pages gone), an ancestor's, and one landing in it.
+    func testDownloadTouchesTheWorkItWritesInto() {
+        XCTAssertTrue(LibraryStore.download("S", touches: "S", landsIn: "S"))
+        XCTAssertTrue(LibraryStore.download("S/vol2", touches: "S", landsIn: "S"))
+        XCTAssertTrue(LibraryStore.download("S/vol2", touches: "S", landsIn: "Other"),
+                      "a leaf under the work, whatever its group")
+        XCTAssertTrue(LibraryStore.download("Lib", touches: "Lib/S", landsIn: "Lib/A"),
+                      "an ancestor's download spans the work")
+        XCTAssertFalse(LibraryStore.download("T/vol1", touches: "S", landsIn: "T"))
+        XCTAssertFalse(LibraryStore.download("Series2", touches: "Series", landsIn: "Series2"),
+                       "a sibling sharing the prefix is not under it")
+    }
+
+    /// The ⋯ menu, Settings and the Downloads tab heading show one count:
+    /// works with saved pages (a 2-volume series is 1, not 2 leaf records),
+    /// hidden works left out like the rows, a download still waiting for
+    /// its first leaf not counted yet. They read 2 件 / 1 作品 / 1 作品.
+    func testDownloadSummaryCountsWorksLikeTheDownloadsTab() async throws {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = OfflineStore(apiProvider: { nil }, root:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("off-\(UUID().uuidString)", isDirectory: true))
+        s.offline?.testPut(leafRec("Series/vol1"))
+        s.offline?.testPut(leafRec("Series/vol2"))
+        s.offline?.testPut(leafRec("Other"))
+
+        XCTAssertEqual(s.downloadSummary(), DownloadGroup.Summary(works: 2, bytes: 3))
+        XCTAssertEqual(s.downloadSummary(), DownloadGroup.summary(s.downloadGroups()))
+        XCTAssertEqual(DownloadGroup.summary(DownloadGroup.build(
+            records: [:], inFlight: ["New/ep1"], workKey: { $0 })).works, 0,
+                       "an in-flight row with nothing saved is not counted")
+    }
+
+    /// One group per work: leaves summed and naturally ordered, newest
+    /// download first, in-flight downloads without a record listed first.
+    func testDownloadGroupsPerWork() {
+        func rec(_ folder: String, pages: Int, cached: Int, bytes: Int64,
+                 added: Int64) -> OfflineStore.LeafRecord {
+            OfflineStore.LeafRecord(folder: folder, pageCount: pages,
+                                    cachedCount: cached, bytes: bytes,
+                                    thumb: "p00.jpg", names: [],
+                                    addedAt: added, lastReadAt: added)
+        }
+        let records: ServerPathMap<OfflineStore.LeafRecord> = [
+            "Series/vol10": rec("Series/vol10", pages: 10, cached: 10, bytes: 200, added: 5),
+            "Series/vol2": rec("Series/vol2", pages: 10, cached: 4, bytes: 100, added: 3),
+            "Other": rec("Other", pages: 5, cached: 5, bytes: 50, added: 9),
+            "Gone": rec("Gone", pages: 5, cached: 0, bytes: 0, added: 99),
+        ]
+        let groups = DownloadGroup.build(records: records, inFlight: ["New/ep1"]) { leaf in
+            leaf.split(separator: "/").count > 1
+                ? leaf.split(separator: "/").dropLast().joined(separator: "/") : leaf
+        }
+        XCTAssertEqual(groups.map(\.key), ["New", "Other", "Series"],
+                       "in-flight first, then newest; empty records skipped")
+        let series = groups[2]
+        XCTAssertEqual(series.leaves, ["Series/vol2", "Series/vol10"], "natural order")
+        XCTAssertEqual(series.pageCount, 20)
+        XCTAssertEqual(series.cachedCount, 14)
+        XCTAssertEqual(series.bytes, 300)
+        XCTAssertFalse(series.isComplete)
+        XCTAssertEqual(series.fraction, 0.7, accuracy: 0.0001)
+        XCTAssertEqual(series.coverLeaf, "Series/vol2")
+        XCTAssertTrue(groups[1].isComplete)
+        XCTAssertTrue(groups[0].leaves.isEmpty)
+    }
+
+    /// 完了 is for the whole work: with some volumes not downloaded the row
+    /// says how many are there, although every page asked for is saved.
+    func testDownloadGroupIsCompleteOnlyWithEveryVolume() {
+        func rec(_ folder: String, cached: Int = 10) -> OfflineStore.LeafRecord {
+            OfflineStore.LeafRecord(folder: folder, pageCount: 10, cachedCount: cached, bytes: 1,
+                                    thumb: nil, names: [], addedAt: 1, lastReadAt: 1)
+        }
+        func group(_ records: [OfflineStore.LeafRecord], volumes: Int) -> DownloadGroup? {
+            var map: ServerPathMap<OfflineStore.LeafRecord> = [:]
+            for r in records { map[r.folder] = r }
+            return DownloadGroup.build(
+                records: map, inFlight: [], workKey: { _ in "S" },
+                leaves: { _ in (1...volumes).map { "S/vol\($0)" } }).first
+        }
+        let two = group([rec("S/vol1"), rec("S/vol2")], volumes: 10)
+        XCTAssertEqual(two?.isComplete, false)
+        XCTAssertEqual(two?.stateText, "2/10 冊")
+        XCTAssertEqual(group([rec("S/vol1"), rec("S/vol2", cached: 5)], volumes: 10)?.stateText,
+                       "1/10 冊", "a volume counts when all of it is here")
+        XCTAssertEqual(group([rec("S/vol1"), rec("S/vol2")], volumes: 2)?.stateText, "完了")
+        XCTAssertEqual(group([rec("S/vol1"), rec("S/vol2", cached: 5)], volumes: 2)?.stateText,
+                       "一部 75%")
+    }
+
+    /// The Downloads tab's groups know the volumes the tree lists.
+    func testDownloadGroupsCountTheVolumesNotDownloaded() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = offlineStore()
+        let volumes = s.leafPaths(under: "Series")
+        XCTAssertGreaterThan(volumes.count, 1)
+        s.offline?.testPut(leafRec(volumes[0]))
+        XCTAssertEqual(s.downloadGroups().first?.missingLeaves, volumes.count - 1)
+    }
+
+    /// Only the group's own volumes count: a folder of extras inside the
+    /// series is a group of its own, and loose images at the top of the
+    /// library are not one of all its volumes. Both rows could never read
+    /// 完了.
+    func testDownloadGroupsCountOnlyTheirOwnVolumes() async {
+        func folder(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
+            ["name": name, "type": "folder", "children": children]
+        }
+        let page: [String: Any] = ["name": "p.jpg", "type": "image"]
+        let s = await loadedOnlineStore([
+            folder("Series", [folder("vol1", [page]), folder("vol2", [page]),
+                              folder("番外編", [folder("ex1", [page]), folder("ex2", [page])])]),
+            page,
+        ])
+        s.offline = offlineStore()
+        let leaves = s.leafPaths()
+        XCTAssertTrue(leaves.contains(""), "the loose images are a leaf")
+        XCTAssertEqual(leaves.count, 5)
+        for leaf in leaves { s.offline?.testPut(leafRec(leaf)) }
+        let groups = s.downloadGroups()
+        XCTAssertEqual(Set(groups.map(\.key)), ["", "Series", "Series/番外編"])
+        for group in groups {
+            XCTAssertEqual(group.missingLeaves, 0, group.key)
+            XCTAssertEqual(group.stateText, "完了", group.key)
+        }
+    }
+
+    /// The question names the volume, not only the series it belongs to:
+    /// one volume's delete read like the whole series'.
+    func testDeleteQuestionNamesTheVolume() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        let store = offlineStore()
+        s.offline = store
+        let volume = s.leafPaths(under: "Series")[0]
+        let request = OfflineDeleteRequest.make(path: volume, leaves: [volume],
+                                                offline: store, library: s)
+        XCTAssertEqual(request.title, "Series " + volume.dropFirst("Series/".count))
+        XCTAssertEqual(OfflineDeleteRequest.make(path: "Series", leaves: [volume],
+                                                 offline: store, library: s).title, "Series")
+    }
+
+    /// A download started on a series tile below an author folder lands
+    /// its records under the series (the leaves' work key). Its in-flight
+    /// row must join that group instead of adding an empty row named
+    /// after the author.
+    func testInFlightSeriesDownloadJoinsItsLeavesGroup() {
+        let records: ServerPathMap<OfflineStore.LeafRecord> = [
+            "Author/Series/vol1": OfflineStore.LeafRecord(
+                folder: "Author/Series/vol1", pageCount: 3, cachedCount: 3,
+                bytes: 30, thumb: "p00.jpg", names: [], addedAt: 1, lastReadAt: 1),
+        ]
+        let parent: (String) -> String = { path in
+            let parts = path.split(separator: "/")
+            return parts.count > 1 ? parts.dropLast().joined(separator: "/") : path
+        }
+        let groups = DownloadGroup.build(
+            records: records, inFlight: ["Author/Series"], workKey: parent,
+            inFlightKey: { _ in "Author/Series" })
+        XCTAssertEqual(groups.map(\.key), ["Author/Series"])
+    }
+}
+
+/// ReadingProgressStore.syncWithServer is single-flight (spec 7.1):
+/// boot, online recovery and every foreground ask for a merge; calls
+/// that overlap join the running one instead of issuing parallel GETs.
+@MainActor
+final class ReadingProgressSyncSingleFlightTests: XCTestCase {
+    private var sync: ProgressSync?
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        for key in UserDefaults.standard.dictionaryRepresentation().keys
+            where key.hasPrefix(ReadingProgressStore.storagePrefix) {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    override func tearDown() async throws {
+        sync?.reset()
+        sync = nil
+        StubURLProtocol.reset()
+    }
+
+    private func pulls() -> Int {
+        StubURLProtocol.requests.filter {
+            $0.request.httpMethod == "GET"
+                && $0.request.url?.path == "/api/v1/reading-positions"
+        }.count
+    }
+
+    func testOverlappingSyncsShareOnePull() async {
+        StubURLProtocol.asyncHandler = { _ in
+            // Hold the GET so the second call surely overlaps the first.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            return StubURLProtocol.json(["positions": [
+                ["folder": "A", "page": 2, "total": 9, "ts": 1234]]])
+        }
+        let sync = ProgressSync(api: StubURLProtocol.api())
+        sync.sleep = { _ in }
+        self.sync = sync
+        let store = ReadingProgressStore()
+        store.attach(sync)
+
+        async let first: Void = store.syncWithServer()
+        async let second: Void = store.syncWithServer()
+        _ = await (first, second)
+        XCTAssertEqual(pulls(), 1, "overlapping calls coalesce")
+        XCTAssertEqual(store.entries["A"]?.page, 2, "both callers see the merge")
+
+        // Once finished, the next call runs a fresh merge.
+        await store.syncWithServer()
+        XCTAssertEqual(pulls(), 2)
+    }
+
+    /// A server/account switch (a new transport attached) must not let the
+    /// new server's sync join the previous server's merge still in flight:
+    /// it runs a pull of its own.
+    func testTransportSwitchStartsItsOwnMerge() async {
+        StubURLProtocol.asyncHandler = { _ in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return StubURLProtocol.json(["positions": [
+                ["folder": "A", "page": 2, "total": 9, "ts": 1234]]])
+        }
+        let old = ProgressSync(api: StubURLProtocol.api())
+        old.sleep = { _ in }
+        let store = ReadingProgressStore()
+        store.attach(old)
+        async let stale: Void = store.syncWithServer()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let fresh = ProgressSync(api: StubURLProtocol.api())
+        fresh.sleep = { _ in }
+        self.sync = fresh
+        store.attach(fresh)
+        let before = pulls()
+        await store.syncWithServer()
+        XCTAssertEqual(pulls(), before + 1, "the new transport pulls for itself")
+        XCTAssertEqual(store.entries["A"]?.page, 2)
+        _ = await stale
+        old.reset()
+    }
 }
 
 /// AppModel.initialPageRef — web `_resolveInitialPageRef`/`_pickRef`
@@ -365,3 +1209,29 @@ final class InitialPageRefTests: XCTestCase {
 
 }
 
+
+/// Holds the first stubbed response until `open()`. Opening before the
+/// handler reaches `wait()` is not lost (the flag is checked first).
+private actor ResponseGate {
+    private var claimed = false
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    /// true exactly once — for the request the gate holds.
+    func claimFirst() -> Bool {
+        defer { claimed = true }
+        return !claimed
+    }
+
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        opened = true
+        let pending = waiters
+        waiters = []
+        for waiter in pending { waiter.resume() }
+    }
+}

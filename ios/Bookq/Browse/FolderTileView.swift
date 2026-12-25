@@ -1,17 +1,16 @@
 import BookqCore
 import SwiftUI
 
-/// A single browse tile/row/card for a folder. Cover = `/thumb/` single
-/// image, or `/api/thumb-sprite` composite when `thumbs` has 2+ entries.
+/// The visual of one browse tile/row/card for a folder. Cover = `/thumb/`
+/// single image, or `/api/v1/thumb-sprite` composite when `thumbs` has 2+
+/// entries. The cover is the hero: 2:3, rounded, hairline-bordered, with
+/// reading progress along its bottom edge; the title sits below in two
+/// lines so long manga titles stay readable.
 struct FolderTileView: View {
     let path: String
     let node: TreeNode
     var layout: AppConfig.LayoutMode = .tile
     var progress: Double = 0
-    /// Download targets for the offline button (empty = no button) —
-    /// rendered by the caller as a sibling overlay (a Button inside a
-    /// Button label never receives taps).
-    var leaves: [String] = []
     /// Search-result metadata — badge row under the title (artist≤2,tag≤4).
     var meta: ComicMetadata? = nil
     /// Visibility presentation (showAll only): badge text + whether
@@ -20,98 +19,88 @@ struct FolderTileView: View {
     /// spec §6 `.off-unavail` — offline/connecting + no download record:
     /// greyscale + dimmed + "オフライン" badge (tap rejected upstream).
     var unavailable: Bool = false
+    /// `/thumb` width bucket (ThumbWidth) for the cover's pixel size.
+    var thumbWidth: Int = 400
+    /// Cover box (points) from `BrowseCover.coverSize` — decoded at this
+    /// size so the grid's cover prefetch hits the same request.
+    var coverSize: CGSize? = nil
 
     @EnvironmentObject private var model: AppModel
+
+    /// Row thumbnail heights (points) — list is a dense index, card a
+    /// browsable row with a readable cover.
+    static func rowThumbHeight(_ layout: AppConfig.LayoutMode) -> CGFloat {
+        layout == .card ? 84 : 52
+    }
 
     var body: some View {
         Group {
             switch layout {
             case .tile: tileBody
-            case .list: rowBody(thumbSize: 44)
-            case .card: rowBody(thumbSize: 72)
+            case .list, .card: rowBody(thumbHeight: Self.rowThumbHeight(layout))
             }
         }
         .saturation(unavailable ? 0 : 1)
         .opacity(unavailable ? 0.55 : 1)
-        .overlay(alignment: .top) { unavailableBadge }
-        // Web parity: hidden tiles are NOT dimmed — `is-hidden` has no
-        // visual rule; the badge alone marks them.
-        .overlay(alignment: .topLeading) { visBadge }
     }
 
-    /// `.off-unavail-badge` equivalent.
-    @ViewBuilder
-    private var unavailableBadge: some View {
-        if unavailable {
-            Text("オフライン")
-                .font(.system(size: 9, weight: .semibold))
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(.black.opacity(0.7), in: Capsule())
-                .foregroundStyle(.white)
-                .padding(4)
-        }
-    }
-
-    @ViewBuilder
-    private var visBadge: some View {
-        if let badge = vis?.badge {
-            Text(badge)
-                .font(.system(size: 9, weight: .semibold))
-                .padding(.horizontal, 5).padding(.vertical, 2)
-                .background(.black.opacity(0.7), in: Capsule())
-                .foregroundStyle(.white)
-                .padding(4)
-                .accessibilityIdentifier("visBadge:\(path)")
-        }
-    }
+    // MARK: - Tile
 
     private var tileBody: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             // Fixed-ratio cover box — a resizable image reports its
             // intrinsic size as the ideal width and would overflow the
             // grid column; the clear box proposes a bounded frame and the
             // image fills+clips inside it.
             Color.clear
-                .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay { cover.clipped() }
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(alignment: .bottom) { progressBar }
+                .aspectRatio(Theme.coverAspect, contentMode: .fit)
+                .overlay { cover }
+                .overlay(alignment: .bottom) { CoverProgressBar(fraction: progress) }
+                .clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.coverCorner)
+                        .strokeBorder(Theme.hairline, lineWidth: 1)
+                }
+                .overlay(alignment: .top) { unavailableBadge }
+                // Web parity: hidden tiles are NOT dimmed — `is-hidden`
+                // has no visual rule; the badge alone marks them.
+                .overlay(alignment: .topLeading) { visBadge }
+                .readerZoomSource("tile:\(path)")
             titleStack
         }
     }
 
-    private func rowBody(thumbSize: CGFloat) -> some View {
-        HStack(spacing: 10) {
-            cover
-                .frame(width: thumbSize * 2 / 3, height: thumbSize)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+    // MARK: - Rows (list / card)
+
+    private func rowBody(thumbHeight: CGFloat) -> some View {
+        HStack(spacing: 12) {
+            Color.clear
+                .frame(width: thumbHeight * Theme.coverAspect, height: thumbHeight)
+                .overlay { cover }
+                .overlay(alignment: .bottom) { CoverProgressBar(fraction: progress, height: 2) }
+                .clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner * 0.6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.coverCorner * 0.6)
+                        .strokeBorder(Theme.hairline, lineWidth: 1)
+                }
+                .overlay(alignment: .topLeading) { visBadge }
+                .readerZoomSource("tile:\(path)")
             titleStack
-            Spacer()
-            Image(systemName: "chevron.right")
-                .font(.caption).foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+            if unavailable { unavailableBadge }
         }
+        .padding(.vertical, 6)
+        // The download button sits over the trailing edge (caller).
+        .padding(.trailing, 48)
         .contentShape(Rectangle())
-        .overlay(alignment: .bottom) { progressBar }
     }
+
+    // MARK: - Parts
 
     private var cover: some View {
-        RemoteImageView(url: coverURL, contentMode: .fill)
-            .clipped()
-    }
-
-    private var coverURL: URL? {
-        guard let api = model.api else { return nil }
-        let pathIsEmpty = path.isEmpty
-        if let thumbs = node.thumbs, thumbs.count >= 2,
-           let spec = BrowseModel.multiThumbSpec(thumbs.count) {
-            return api.thumbSpriteURL(folder: path,
-                                      names: Array(thumbs.prefix(9)),
-                                      rows: spec.rows,
-                                      w: 400)
-        }
-        guard let thumb = node.thumb, !thumb.isEmpty else { return nil }
-        // Root-level loose images have no parent folder; thumb is root-relative.
-        return api.thumbURL(folder: pathIsEmpty ? "" : path, name: thumb, w: 400)
+        RemoteImageView(url: BrowseCover.folderURL(path: path, node: node, api: model.api,
+                                                   thumbWidth: thumbWidth),
+                        contentMode: .fill, decodeSize: coverSize)
     }
 
     private var displayName: (leaf: String, parent: String?) {
@@ -119,19 +108,48 @@ struct FolderTileView: View {
     }
 
     private var titleStack: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(displayName.leaf)
-                .font(.caption)
+                .font(layout == .list ? .body.weight(.semibold)
+                                      : .subheadline.weight(.semibold))
                 .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
             if let parent = displayName.parent {
                 Text(parent)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryText)
                     .lineLimit(1)
             }
             if let meta, meta.has_metadata {
                 metadataBadges(meta)
             }
+        }
+    }
+
+    /// `.off-unavail-badge` equivalent.
+    @ViewBuilder
+    private var unavailableBadge: some View {
+        if unavailable {
+            Text("オフライン")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(.black.opacity(0.7), in: Capsule())
+                .foregroundStyle(.white)
+                .padding(5)
+        }
+    }
+
+    @ViewBuilder
+    private var visBadge: some View {
+        if let badge = vis?.badge {
+            Text(badge)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 5).padding(.vertical, 2)
+                .background(.black.opacity(0.7), in: Capsule())
+                .foregroundStyle(.white)
+                .padding(5)
+                .accessibilityIdentifier("visBadge:\(path)")
         }
     }
 
@@ -146,25 +164,13 @@ struct FolderTileView: View {
             FlowLayout(spacing: 3) {
                 ForEach(Array(badges.enumerated()), id: \.offset) { _, b in
                     Text(b.0 + " " + b.1)
-                        .font(.system(size: 8))
-                        .padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(.quaternary, in: Capsule())
+                        .font(.caption2)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Theme.surfaceRaised, in: Capsule())
                         .lineLimit(1)
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private var progressBar: some View {
-        if progress > 0 {
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(Color.accentColor)
-                    .frame(width: geo.size.width * min(progress, 1), height: 3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(height: 3)
+            .padding(.top, 2)
         }
     }
 }

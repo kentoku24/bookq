@@ -11,6 +11,11 @@ final class AuthManagerTests: XCTestCase {
         StubURLProtocol.reset()
     }
 
+    /// Refresh and login persist the pair — don't leave it for the next test.
+    override func tearDown() async throws {
+        KeychainStore.delete(account: AuthManager.keychainAccount)
+    }
+
     private func manager() -> AuthManager {
         AuthManager(session: StubURLProtocol.session())
     }
@@ -246,27 +251,233 @@ final class AuthManagerTests: XCTestCase {
         _ = await auth.refreshAccessToken()
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/auth/token"), 1)
     }
+
+    // MARK: - Credential origin (server switch)
+
+    /// `/api/v1/auth/token` response body. Static so `@Sendable` stub
+    /// handlers can build it off the main actor.
+    nonisolated private static func tokenResponse(access: String,
+                                                  refresh: String) -> StubURLProtocol.Response {
+        StubURLProtocol.json([
+            "access_token": access, "token_type": "Bearer",
+            "expires_in": 3600, "refresh_token": refresh,
+        ])
+    }
+
+    private func waitForTokenHits(_ n: Int) async throws {
+        var waited = 0
+        while StubURLProtocol.hits(path: "api/v1/auth/token") < n, waited < 2000 {
+            try await Task.sleep(nanoseconds: 1_000_000)
+            waited += 1
+        }
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/auth/token"), n)
+    }
+
+    /// The refresh target is fixed when the refresh is requested. A server
+    /// switch between the request and the exchange task's first turn must
+    /// not send the old refresh token to the new host. (FIFO main queue:
+    /// the refresh's synchronous part runs, then this test, then the
+    /// exchange task — the window the old code read the provider in.)
+    func testRefreshTargetFixedWhenRequested() async {
+        let auth = manager()
+        var host = "old.test"
+        auth.baseURLProvider = { URL(string: "http://\(host)")! }
+        let access = jwt()
+        StubURLProtocol.handler = { _ in Self.tokenResponse(access: access, refresh: "r2") }
+        auth.testSeed(TokenPair(.init(access_token: jwt(), token_type: "Bearer",
+                                      expires_in: 3600, refresh_token: "r1")))
+        let pending = Task { await auth.refreshAccessToken() }
+        await Task.yield()
+        host = "new.test"
+        _ = await pending.value
+        XCTAssertEqual(StubURLProtocol.requests.map { $0.request.url?.host },
+                       ["old.test"])
+        let rec = StubURLProtocol.last(path: "api/v1/auth/token")
+        XCTAssertEqual(StubURLProtocol.decodedBody(rec)?["refresh_token"] as? String, "r1")
+    }
+
+    /// A pair minted by another server is never refreshed against the one
+    /// the app points at now — no exchange, no session-death signal, the
+    /// credential is left for the caller's 401 to deal with.
+    func testRefreshRefusesPairFromAnotherServer() async {
+        let auth = manager()
+        auth.baseURLProvider = { URL(string: "http://new.test")! }
+        var expired = false
+        auth.onSessionExpired = { expired = true }
+        auth.testSeed(TokenPair(.init(access_token: jwt(), token_type: "Bearer",
+                                      expires_in: 3600, refresh_token: "r1")),
+                      origin: URL(string: "http://old.test")!)
+        XCTAssertEqual(auth.credentialOrigin, "http://old.test:80")
+        let tok = await auth.refreshAccessToken()
+        XCTAssertNil(tok)
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+        XCTAssertFalse(expired)
+    }
+
+    /// A refresh still out for a replaced session (a dead server can hold
+    /// it for the whole request timeout) must not stall or fail the new
+    /// session's refresh, and its late result must not clobber it.
+    func testRefreshDoesNotJoinReplacedSessionsExchange() async throws {
+        let auth = manager()
+        auth.baseURLProvider = { URL(string: "http://unit.test")! }
+        let gate = AsyncGate()
+        let calls = LockedCounter()
+        let newAccess = jwt(sub: "b@x.jp", name: "B")
+        StubURLProtocol.asyncHandler = { _ in
+            if calls.next() == 1 { await gate.wait() }
+            return Self.tokenResponse(access: newAccess, refresh: "r3")
+        }
+        auth.testSeed(TokenPair(.init(access_token: jwt(), token_type: "Bearer",
+                                      expires_in: 3600, refresh_token: "r1")))
+        let stale = Task { await auth.refreshAccessToken() }
+        try await waitForTokenHits(1)
+        auth.logout()
+        auth.testSeed(TokenPair(.init(access_token: jwt(sub: "b@x.jp"), token_type: "Bearer",
+                                      expires_in: 3600, refresh_token: "r2")))
+        let fresh = await auth.refreshAccessToken()
+        XCTAssertEqual(fresh, newAccess)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/auth/token"), 2)
+        gate.resume()
+        let staleResult = await stale.value
+        XCTAssertNil(staleResult)
+        XCTAssertEqual(auth.token, newAccess)
+    }
+
+    /// A login whose credentials were cleared while the browser / code
+    /// exchange was out (a `bookq://config` deep link logs out and repoints
+    /// the app) is void: its pair belongs to the previous server.
+    func testLoginDiscardedWhenLoggedOutMidExchange() async throws {
+        let auth = manager()
+        let gate = AsyncGate()
+        let access = jwt()
+        StubURLProtocol.asyncHandler = { _ in
+            await gate.wait()
+            return Self.tokenResponse(access: access, refresh: "r1")
+        }
+        let epoch = auth.credentialEpoch
+        let pending = Task {
+            try await auth.finishLogin(
+                callback: URL(string: "bookq://auth?code=c1&state=s1")!,
+                baseURL: URL(string: "http://old.test")!,
+                state: "s1", verifier: "v1", epoch: epoch)
+        }
+        try await waitForTokenHits(1)
+        auth.logout()
+        gate.resume()
+        do {
+            try await pending.value
+            XCTFail("expected superseded")
+        } catch AuthManager.AuthError.superseded {
+        } catch {
+            XCTFail("expected superseded, got \(error)")
+        }
+        XCTAssertNil(auth.token)
+        XCTAssertNil(auth.credentialOrigin)
+        XCTAssertNil(KeychainStore.load(account: AuthManager.keychainAccount))
+    }
+
+    /// A completed login binds the pair to the server it was minted by,
+    /// in memory and in the Keychain item.
+    func testLoginBindsPairToItsServer() async throws {
+        let auth = manager()
+        let access = jwt()
+        StubURLProtocol.handler = { _ in Self.tokenResponse(access: access, refresh: "r1") }
+        try await auth.finishLogin(
+            callback: URL(string: "bookq://auth?code=c1&state=s1")!,
+            baseURL: URL(string: "https://lib.example")!,
+            state: "s1", verifier: "v1", epoch: auth.credentialEpoch)
+        XCTAssertEqual(StubURLProtocol.last(path: "api/v1/auth/token")?.request.url?.host,
+                       "lib.example")
+        XCTAssertEqual(auth.credentialOrigin, "https://lib.example:443")
+        XCTAssertEqual(storedPair()?.origin, "https://lib.example:443")
+        auth.logout()
+    }
+
+    /// A login retires the API clients of the previous session before the
+    /// new token lands — the app's rebuild (`didLogin`) comes a moment
+    /// later, and a client of the old account must not read the new token
+    /// in between.
+    func testLoginRetiresPreviousSessionsClients() async throws {
+        let auth = manager()
+        let previous = auth.credentialScope.advance()
+        let access = jwt()
+        StubURLProtocol.handler = { _ in Self.tokenResponse(access: access, refresh: "r1") }
+        try await auth.finishLogin(
+            callback: URL(string: "bookq://auth?code=c1&state=s1")!,
+            baseURL: URL(string: "https://lib.example")!,
+            state: "s1", verifier: "v1", epoch: auth.credentialEpoch)
+        XCTAssertFalse(previous.isCurrent)
+        let readThroughPrevious = previous.withCurrent { auth.tokenBox.token }
+        XCTAssertTrue(readThroughPrevious == nil, "a retired lease reads nothing")
+        auth.logout()
+    }
+
+    // MARK: - Restore (Keychain item bound to its server)
+
+    private func store(_ pair: [String: String]) throws {
+        let data = try JSONSerialization.data(withJSONObject: pair)
+        try KeychainStore.save(token: String(decoding: data, as: UTF8.self),
+                               account: AuthManager.keychainAccount)
+    }
+
+    private func storedPair() -> TokenPair? {
+        KeychainStore.load(account: AuthManager.keychainAccount)
+            .flatMap { try? JSONDecoder().decode(TokenPair.self, from: Data($0.utf8)) }
+    }
+
+    private let here = URL(string: "https://here.example")!
+
+    func testRestoreKeepsPairFromSameServer() throws {
+        try store(["accessToken": jwt(), "refreshToken": "r1",
+                   "origin": "https://here.example:443"])
+        let auth = manager()
+        auth.restore(boundTo: here, allowUnbound: false)
+        XCTAssertNotNil(auth.token)
+        XCTAssertEqual(auth.credentialOrigin, "https://here.example:443")
+        auth.logout()
+    }
+
+    /// `-serverURL` / `BOOKQ_SERVER_URL` repoint the app without a logout:
+    /// a pair from the previous server is deleted, never sent.
+    func testRestoreDropsPairFromAnotherServer() throws {
+        try store(["accessToken": jwt(), "refreshToken": "r1",
+                   "origin": "https://old.example:443"])
+        let auth = manager()
+        auth.restore(boundTo: here, allowUnbound: true)
+        XCTAssertNil(auth.token)
+        XCTAssertNil(auth.user)
+        XCTAssertNil(storedPair())
+    }
+
+    /// A pair saved before origins were recorded is adopted (and the item
+    /// rewritten with the origin) — unless this launch overrides the URL.
+    func testRestoreLegacyPair() throws {
+        try store(["accessToken": jwt(), "refreshToken": "r1"])
+        let adopted = manager()
+        adopted.restore(boundTo: here, allowUnbound: true)
+        XCTAssertNotNil(adopted.token)
+        XCTAssertEqual(storedPair()?.origin, "https://here.example:443")
+
+        try store(["accessToken": jwt(), "refreshToken": "r1"])
+        let overridden = manager()
+        overridden.restore(boundTo: here, allowUnbound: false)
+        XCTAssertNil(overridden.token)
+        XCTAssertNil(storedPair())
+    }
+
+    /// Items written before `origin` existed still decode.
+    func testTokenPairDecodesWithoutOrigin() throws {
+        let data = Data(#"{"accessToken":"a","refreshToken":"r"}"#.utf8)
+        let pair = try JSONDecoder().decode(TokenPair.self, from: data)
+        XCTAssertEqual(pair.accessToken, "a")
+        XCTAssertNil(pair.origin)
+    }
 }
 
-/// One-shot async gate for `StubURLProtocol.asyncHandler` — `wait()`
-/// suspends the stub's response until the test calls `resume()`.
-private final class AsyncGate: @unchecked Sendable {
+/// Thread-safe call counter for async stub handlers.
+private final class LockedCounter: @unchecked Sendable {
     private let lock = NSLock()
-    private var cont: CheckedContinuation<Void, Never>?
-
-    func wait() async {
-        await withCheckedContinuation { c in
-            lock.lock()
-            cont = c
-            lock.unlock()
-        }
-    }
-
-    func resume() {
-        lock.lock()
-        let c = cont
-        cont = nil
-        lock.unlock()
-        c?.resume()
-    }
+    private var n = 0
+    /// Increments and returns the new count.
+    func next() -> Int { lock.lock(); defer { lock.unlock() }; n += 1; return n }
 }

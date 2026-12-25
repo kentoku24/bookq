@@ -42,8 +42,14 @@ final class OnlineStatusStore: ObservableObject {
     }
 
     /// Boot trigger — the first render is offline-first; start ONE cycle.
-    /// No polling: spec §3 retires the old 30 s health loop.
+    /// No polling: spec §3 retires the old 30 s health loop. Already
+    /// online (the shell remounted after a re-login) it leaves the state
+    /// alone: demoting to connecting would probe again and, meanwhile,
+    /// put the browse grid under the offline filter (downloads only,
+    /// greyed tiles). The shell reconciles that case itself.
+    /// (From ai/ios-reading-ux-rewrite 1c92a733.)
     func start() {
+        guard state != .online else { return }
         _ = connect()
     }
 

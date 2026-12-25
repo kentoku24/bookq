@@ -75,9 +75,18 @@ struct TreeResponse: Codable {
 }
 
 /// `/api/v1/images` response — direct children only, non-recursive.
+/// `sizes` (optional) is aligned with `images`: each page's displayed pixel
+/// size read from its header, `nil` where unknown. Absent for archives/PDF.
 struct ImagesResponse: Codable {
     var folder: String
     var images: [String]
+    var sizes: [PagePixelSize?]?
+}
+
+/// One page's displayed pixel size (EXIF orientation already applied).
+struct PagePixelSize: Codable, Hashable {
+    var w: Int
+    var h: Int
 }
 
 /// `/api/v1/auth/token` response — short-lived access + rotating refresh.

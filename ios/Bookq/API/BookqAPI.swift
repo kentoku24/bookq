@@ -21,17 +21,32 @@ final class BookqAPI: Sendable {
     private let tokenRefresher: (@Sendable () async -> String?)?
     /// Verdict sink — nil in tests/harnesses that don't own a state machine.
     private let reporter: ConnectivityReporter?
+    /// The credential scope this client was built in (`AppModel.configureAPI`
+    /// advances it on every rebuild). Once stale, the client attaches no
+    /// Bearer and starts no refresh: it would read the shared token box,
+    /// which by then holds the replacement server's or account's token.
+    /// nil = unscoped (unit tests, the onboarding health probe).
+    private let lease: CredentialScope.Lease?
+    /// The only origin this client sends a Bearer to.
+    private let origin: CredentialOrigin?
 
     init(baseURL: URL, session: URLSession = .shared,
          tokenProvider: @escaping @Sendable () -> String?,
          tokenRefresher: (@Sendable () async -> String?)? = nil,
-         reporter: ConnectivityReporter? = nil) {
+         reporter: ConnectivityReporter? = nil,
+         lease: CredentialScope.Lease? = nil) {
         self.baseURL = baseURL
         self.session = session
         self.tokenProvider = tokenProvider
         self.tokenRefresher = tokenRefresher
         self.reporter = reporter
+        self.lease = lease
+        self.origin = CredentialOrigin(baseURL)
     }
+
+    /// False once the app rebuilt its client — every call then throws
+    /// `APIError.staleCredentialScope` without touching the network.
+    var isCurrent: Bool { lease?.isCurrent ?? true }
 
     /// `ws(s)://<host>/ws/reader-sync` — the dual-reader sync endpoint.
     /// Bearer auth rides the upgrade request (server accepts it on the WS
@@ -89,32 +104,70 @@ final class BookqAPI: Sendable {
         // heuristically caches error responses, and a stale 404 caught
         // during a server restart poisons later boots until it expires.
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        if let token = tokenProvider() {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         return req
     }
 
+    /// Every request goes out through here; the Bearer is attached at send
+    /// time (`authorize`), never when the request is built, so a request
+    /// built before a rebuild can't leave with a token read afterwards.
     private func send(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        var (data, resp) = try await sendOnce(req)
+        var first = req
+        try authorize(&first)
+        var (data, resp) = try await sendOnce(first)
         guard var http = resp as? HTTPURLResponse else {
             throw APIError.protocolError
         }
         // RFC 6750: an expired access token answers 401 — refresh once and
         // replay the request with the rotated Bearer (refresh rotation is
         // serialized inside AuthManager, so parallel 401s coalesce).
-        if http.statusCode == 401, let tokenRefresher,
-           let fresh = await tokenRefresher() {
-            var retry = req
-            retry.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
-            (data, resp) = try await sendOnce(retry)
-            guard let h2 = resp as? HTTPURLResponse else {
-                throw APIError.protocolError
+        if http.statusCode == 401, let tokenRefresher {
+            // The first leg can come back after the app rebuilt its client
+            // (server switch, re-login). Don't start a refresh for a scope
+            // that is gone — it would rotate the replacement session's
+            // token — and check again after the exchange, which is another
+            // point where the scope can move on underneath us.
+            try ensureCurrent()
+            let fresh = await tokenRefresher()
+            try ensureCurrent()
+            if let fresh {
+                var retry = req
+                try authorize(&retry, token: fresh)
+                (data, resp) = try await sendOnce(retry)
+                guard let h2 = resp as? HTTPURLResponse else {
+                    throw APIError.protocolError
+                }
+                http = h2
             }
-            http = h2
         }
         return (data, http)
+    }
+
+    private func ensureCurrent() throws {
+        if let lease, !lease.isCurrent { throw APIError.staleCredentialScope }
+    }
+
+    /// Attach the Bearer for this client's scope: `token` (what the
+    /// refresher just returned) or the provider's current one. Throws —
+    /// and nothing is sent — when the URL is outside `baseURL`'s origin or
+    /// the scope moved on. The scope check and the token read are one
+    /// atomic step (`Lease.withCurrent`), so a token installed after the
+    /// rebuild can never be read here.
+    private func authorize(_ req: inout URLRequest, token: String? = nil) throws {
+        guard let url = req.url, let origin, CredentialOrigin(url) == origin else {
+            throw APIError.foreignOrigin
+        }
+        let read = { token ?? self.tokenProvider() }
+        let bearer: String?
+        if let lease {
+            guard let current = lease.withCurrent(read) else {
+                throw APIError.staleCredentialScope
+            }
+            bearer = current
+        } else {
+            bearer = read()
+        }
+        req.setValue(bearer.map { "Bearer \($0)" }, forHTTPHeaderField: "Authorization")
     }
 
     /// One network leg + spec §5 verdict reporting. The classification is
@@ -241,9 +294,15 @@ final class BookqAPI: Sendable {
     /// GET /api/v1/images?folder= — direct image entries of a leaf (files,
     /// archive entries or PDF pages). `folder` is a composed path.
     func images(folder: String) async throws -> [String] {
+        try await imageListing(folder: folder).images
+    }
+
+    /// The full `/api/v1/images` envelope, including the optional per-page
+    /// `sizes` the reader lays spreads out with before any image arrives.
+    func imageListing(folder: String) async throws -> ImagesResponse {
         let q = [URLQueryItem(name: "folder", value: folder)]
         let (data, resp) = try await send(makeRequest(path: "api/v1/images", query: q))
-        return try decode(ImagesResponse.self, data, resp).images
+        return try decode(ImagesResponse.self, data, resp)
     }
 
     // MARK: - Image URLs
@@ -306,22 +365,43 @@ final class BookqAPI: Sendable {
         encodedURL(encodedPath, query: query)
     }
 
-    /// Authenticated image fetch used by `RemoteImageView` and the
-    /// offline downloader. Reader pages and archive entries can be tens of
-    /// MB, and solid-RAR page extraction decompresses every preceding entry
+    /// Authenticated image GET — the image pipeline's fetch. Passing
+    /// `ifNoneMatch` (the ETag the disk cache holds) makes it conditional:
+    /// an unchanged image answers 304 → `.notModified`, without a body.
+    /// viewer-rs sends an ETag with every `/image`, `/view` and `/thumb`
+    /// 200 and answers a matching If-None-Match with 304 (after the auth
+    /// check, so the Bearer rides along — and a 401 is refreshed once like
+    /// any request). Reader pages and archive entries can be tens of MB,
+    /// and solid-RAR page extraction decompresses every preceding entry
     /// server-side — far beyond the 60s default request timeout.
-    func imageData(url: URL) async throws -> Data {
+    ///
+    /// The pipeline always fetches through the *current* client, so a URL
+    /// built by the previous server's client can reach a newer one here;
+    /// `send` refuses any URL outside this client's origin
+    /// (`APIError.foreignOrigin`) instead of handing it this server's token,
+    /// and attaches the Bearer itself right before sending.
+    func imageFetch(url: URL, ifNoneMatch: String? = nil) async throws -> ImageFetchResult {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 300
-        if let token = tokenProvider() {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let ifNoneMatch {
+            req.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
         }
         let (data, resp) = try await send(req)
+        if ifNoneMatch != nil, resp.statusCode == 304 { return .notModified }
         guard resp.statusCode == 200 else {
             throw APIError.status(resp.statusCode)
         }
-        return data
+        return .data(data, etag: resp.value(forHTTPHeaderField: "ETag"))
+    }
+
+    /// Unconditional image bytes — the offline downloader.
+    func imageData(url: URL) async throws -> Data {
+        switch try await imageFetch(url: url) {
+        case .data(let data, _): return data
+        // Not sent without If-None-Match; kept a failure all the same.
+        case .notModified: throw APIError.status(304)
+        }
     }
 
     // MARK: - Reading position / visibility
@@ -449,11 +529,24 @@ enum TreeResult {
     case notModified
 }
 
+/// One image GET (`BookqAPI.imageFetch`).
+enum ImageFetchResult: Sendable, Equatable {
+    /// 200: the bytes and the ETag the server sent with them.
+    case data(Data, etag: String?)
+    /// 304 to a conditional request: the cached bytes are still current.
+    case notModified
+}
+
 enum APIError: LocalizedError {
     case unauthorized(status: Int)
     case status(Int)
     case decode(Error)
     case protocolError
+    /// The app rebuilt its API client (server switch, re-login) while this
+    /// call was pending; nothing was sent with the replacement's token.
+    case staleCredentialScope
+    /// The URL is not on this client's server; no request was sent.
+    case foreignOrigin
 
     var errorDescription: String? {
         switch self {
@@ -461,6 +554,8 @@ enum APIError: LocalizedError {
         case .status(let s): return "サーバーエラー (HTTP \(s))"
         case .decode(let e): return "レスポンス解析エラー: \(e.localizedDescription)"
         case .protocolError: return "不正なレスポンス"
+        case .staleCredentialScope: return "接続先かアカウントが切り替わったため中断しました"
+        case .foreignOrigin: return "接続先のサーバー以外には送信できません"
         }
     }
 }

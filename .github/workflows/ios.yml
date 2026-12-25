@@ -1,8 +1,9 @@
-# iOS native client — unit tests (incl. SpecConformanceTests contract
-# suite) + XCUITest UX suite on an iOS simulator, against the same
-# TEST_MODE synthetic tree android.yml uses. macOS runner minutes cost
-# ~10x ubuntu, so path gating keeps this off unrelated PRs and the
-# script pays the Xcode build cost once for both test bundles.
+# iOS native client — the BookqCore package tests on the host, then unit
+# tests (incl. SpecConformanceTests contract suite) + XCUITest UX suite on
+# an iOS simulator, against the same TEST_MODE synthetic tree android.yml
+# uses. macOS runner minutes cost ~10x ubuntu, so path gating keeps this
+# off unrelated PRs and the script pays the Xcode build cost once for both
+# app test bundles.
 name: ios
 
 on:
@@ -43,6 +44,7 @@ jobs:
               - "api/**"
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
+              - "scripts/ios-release-hooks-check.sh"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
@@ -119,6 +121,17 @@ jobs:
               echo "- expected on the \`xcode-27\` image; investigate the runner image if this fires"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # The pure rules (paging, spring, server paths, pair sync vectors)
+      # live in a package whose tests the Bookq scheme does not include.
+      # They need no simulator and no server, so they run first and fail
+      # before the expensive steps. The scratch path keeps `.build` out of
+      # ios/, which hashFiles() below turns into the DerivedData key.
+      - name: Run BookqCore tests
+        if: steps.sdk.outputs.ok == 'true'
+        run: |
+          swift test --package-path ios/Packages/BookqCore \
+            --scratch-path "$RUNNER_TEMP/bookqcore-build"
 
       - uses: astral-sh/setup-uv@v7
         if: steps.sdk.outputs.ok == 'true'
@@ -213,6 +226,26 @@ jobs:
             echo "- wall time: ${ELAPSED}s"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$RC"
+
+      # The test-only entry points (-testToken, -uitestReset, testSeed)
+      # are `#if DEBUG`. Every test above runs Debug, so only the binaries
+      # show one slipping out of its `#if`: the Release app must hold none
+      # of them, and the Debug app the tests just built must hold all of
+      # them (proof the patterns still match the source). Same DerivedData
+      # as the tests, so the cache keeps the Release build warm too.
+      - name: Check Release build has no test hooks
+        if: steps.sdk.outputs.ok == 'true'
+        run: |
+          xcodebuild build -quiet \
+            -project ios/Bookq.xcodeproj -scheme Bookq \
+            -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$DERIVED_DATA_PATH" \
+            CODE_SIGNING_ALLOWED=NO
+          bash scripts/ios-release-hooks-check.sh --expect-present \
+            "$DERIVED_DATA_PATH/Build/Products/Debug-iphonesimulator/Bookq.app"
+          bash scripts/ios-release-hooks-check.sh \
+            "$DERIVED_DATA_PATH/Build/Products/Release-iphonesimulator/Bookq.app"
 
       - name: Collect diagnostics
         if: always()

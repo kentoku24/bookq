@@ -1,4 +1,5 @@
 import AuthenticationServices
+import BookqCore
 import Combine
 import CryptoKit
 import Foundation
@@ -17,13 +18,17 @@ final class TokenBox: @unchecked Sendable {
 
 /// Access + refresh pair — persisted as ONE Keychain item so the pair is
 /// written atomically (a refresh response must never land half-saved).
+/// `origin` (`CredentialOrigin.serialized`) is the server that minted the
+/// pair; items saved before it existed decode it as nil.
 struct TokenPair: Codable {
     var accessToken: String
     var refreshToken: String
+    var origin: String?
 
-    init(_ r: TokenPairResponse) {
+    init(_ r: TokenPairResponse, origin: String? = nil) {
         accessToken = r.access_token
         refreshToken = r.refresh_token ?? ""
+        self.origin = origin
     }
 }
 
@@ -33,10 +38,18 @@ struct TokenPair: Codable {
 @MainActor
 final class AuthManager: ObservableObject {
     static let callbackScheme = "bookq"
-    private let account = "native-token-pair"
+    /// Keychain account of the persisted pair.
+    nonisolated static let keychainAccount = "native-token-pair"
+    private let account = AuthManager.keychainAccount
 
     /// Nonisolated token storage for the API layer (see TokenBox).
     nonisolated let tokenBox = TokenBox()
+    /// Generations of the API clients reading `tokenBox`. AppModel
+    /// advances it on every client rebuild; a login advances it before
+    /// installing the new pair, so a client of the previous session can
+    /// never read the new token — not even in the moment between the login
+    /// and the rebuild that follows it.
+    nonisolated let credentialScope = CredentialScope()
     @Published private(set) var user: AuthUser?
 
     /// Injected for tests — defaults to a cookie-free ephemeral session
@@ -52,20 +65,44 @@ final class AuthManager: ObservableObject {
 
     var token: String? { tokenBox.token }
     private var refreshToken: String?
+    /// The server (`CredentialOrigin.serialized`) the current pair was
+    /// minted by. A refresh goes only there; nil when signed out.
+    private(set) var credentialOrigin: String?
 
-    /// Restore the persisted pair at launch.
-    func restore() {
+    /// Restore the persisted pair at launch — only when it was minted by
+    /// the server the app points at (`CredentialRestore`). A pair from
+    /// another server is deleted, never sent: `-serverURL` /
+    /// `BOOKQ_SERVER_URL` repoint the app without the logout every other
+    /// server switch performs. `allowUnbound` = no such override this
+    /// launch, so a pair saved before origins were recorded can be adopted.
+    func restore(boundTo baseURL: URL?, allowUnbound: Bool) {
         guard let data = KeychainStore.load(account: account).flatMap({ Data($0.utf8) }),
-              let pair = try? JSONDecoder().decode(TokenPair.self, from: data)
+              var pair = try? JSONDecoder().decode(TokenPair.self, from: data)
         else { return }
+        let current = baseURL.flatMap(CredentialOrigin.init)
+        switch CredentialRestore.decide(stored: pair.origin, current: current,
+                                        allowUnbound: allowUnbound) {
+        case .discard:
+            logout()
+            return
+        case .bind:
+            pair.origin = current?.serialized
+            try? persist(pair)
+        case .keep:
+            break
+        }
         tokenBox.token = pair.accessToken
         refreshToken = pair.refreshToken
+        credentialOrigin = pair.origin
         apply(user: Self.user(fromAccessToken: pair.accessToken))
     }
 
     /// RFC 8252: PKCE login via system browser → `bookq://auth?code=&state=`
     /// → token exchange → Keychain.
     func login(baseURL: URL) async throws {
+        // Captured before the browser opens: a logout or server switch
+        // while it is up (a `bookq://config` deep link) voids this login.
+        let epoch = credentialEpoch
         let verifier = Self.makeVerifier()
         let challenge = Self.makeChallenge(verifier: verifier)
         let state = Self.makeVerifier()
@@ -102,7 +139,18 @@ final class AuthManager: ObservableObject {
             session.prefersEphemeralWebBrowserSession = false
             session.start()
         }
+        try await finishLogin(callback: callback, baseURL: baseURL,
+                              state: state, verifier: verifier, epoch: epoch)
+    }
 
+    /// The part of `login` after the browser returns: validate the
+    /// callback, exchange the code at `baseURL`, and install the pair —
+    /// unless the credentials were replaced or cleared since `epoch`
+    /// (logout, server switch, another login). The pair would then belong
+    /// to a server the app no longer points at, and the next request would
+    /// carry it to the new one.
+    func finishLogin(callback: URL, baseURL: URL, state: String,
+                     verifier: String, epoch: Int) async throws {
         guard let parts = URLComponents(url: callback, resolvingAgainstBaseURL: false),
               let code = parts.queryItems?.first(where: { $0.name == "code" })?.value,
               !code.isEmpty
@@ -116,42 +164,58 @@ final class AuthManager: ObservableObject {
             "code": code,
             "code_verifier": verifier,
         ])
-        let pair = TokenPair(resp)
+        guard credentialEpoch == epoch else { throw AuthError.superseded }
+        let pair = TokenPair(resp, origin: CredentialOrigin(baseURL)?.serialized)
         try persist(pair)
         // A refresh exchange from the previous session may still be in
         // flight — bump the epoch so its result is discarded on resume.
         credentialEpoch += 1
+        // Retire the previous session's clients before the token lands.
+        credentialScope.advance()
         self.tokenBox.token = pair.accessToken
         self.refreshToken = pair.refreshToken
+        self.credentialOrigin = pair.origin
         apply(user: Self.user(fromAccessToken: pair.accessToken))
     }
 
     /// Rotation contract: the presented refresh token is consumed whether
     /// or not it was still valid — a replayed old token dies. Concurrent
-    /// 401s coalesce on one in-flight exchange.
-    private var refreshTask: Task<String?, Never>?
+    /// 401s coalesce on one in-flight exchange — of the same credential
+    /// epoch only: an exchange still out for a replaced session (a dead
+    /// server can hold it for the full request timeout) must not stall or
+    /// fail the new session's refresh.
+    private var refreshTask: (epoch: Int, task: Task<String?, Never>)?
 
     /// Bumped on every credential replace/clear (logout, login, testSeed).
     /// An exchange suspended across one of those must not write the old
     /// session's pair back — nor clobber a newer login — when it resumes.
-    private var credentialEpoch = 0
+    private(set) var credentialEpoch = 0
 
     /// Return a fresh access token, or nil when refresh is impossible /
     /// failed (caller then drops to the login screen).
     func refreshAccessToken() async -> String? {
-        if let t = refreshTask { return await t.value }
+        if let inFlight = refreshTask, inFlight.epoch == credentialEpoch {
+            return await inFlight.task.value
+        }
         // An empty refresh can never succeed — exchanging it would earn a
         // 400 that reads as session death (e.g. -testToken seeds "").
         guard let refreshToken, !refreshToken.isEmpty else { return nil }
+        // The target is fixed now, when the refresh is requested, and only
+        // if it is the server that minted this refresh token. Reading it
+        // later (when the task first runs) could pick up a server switch
+        // that happened in between and send this token to the new host.
+        guard let base = baseURLProvider?(), let origin = credentialOrigin,
+              CredentialOrigin(base)?.serialized == origin
+        else { return nil }
         let epoch = credentialEpoch
         let t = Task { [weak self] () -> String? in
-            guard let self, let base = self.baseURLProvider?() else { return nil }
+            guard let self else { return nil }
             do {
                 let resp = try await self.exchange(baseURL: base, body: [
                     "grant_type": "refresh_token",
                     "refresh_token": refreshToken,
                 ])
-                let pair = TokenPair(resp)
+                let pair = TokenPair(resp, origin: origin)
                 guard self.credentialEpoch == epoch else { return nil }
                 try self.persist(pair)
                 self.tokenBox.token = pair.accessToken
@@ -174,12 +238,15 @@ final class AuthManager: ObservableObject {
                 return nil
             }
         }
-        refreshTask = t
-        defer { refreshTask = nil }
-        return await t.value
+        refreshTask = (epoch, t)
+        let value = await t.value
+        if refreshTask?.task == t { refreshTask = nil }
+        return value
     }
 
-    /// Server base URL the refresh exchange must target — set by AppModel.
+    /// The server the app points at — set by AppModel. A refresh reads it
+    /// once, when requested, and goes ahead only if it is the server that
+    /// minted the pair.
     var baseURLProvider: (() -> URL?)?
 
     /// Definitive session-death signal — fired once when the refresh
@@ -187,13 +254,21 @@ final class AuthManager: ObservableObject {
     /// `.login`; transient failures (network, 5xx) never fire it.
     var onSessionExpired: (@MainActor () -> Void)?
 
-    /// Test hook — inject a pair as if login/refresh had returned it.
-    func testSeed(_ pair: TokenPair) {
+    #if DEBUG
+    /// Test hook — inject a pair as if login/refresh had returned it,
+    /// minted by `origin` (default: the server `baseURLProvider` names).
+    /// Debug-only: a release build has no way to install a credential
+    /// that did not come from the server's token endpoint.
+    func testSeed(_ pair: TokenPair, origin: URL? = nil) {
         credentialEpoch += 1
+        credentialScope.advance()
         tokenBox.token = pair.accessToken
         refreshToken = pair.refreshToken
+        credentialOrigin = (origin ?? baseURLProvider?())
+            .flatMap(CredentialOrigin.init)?.serialized
         apply(user: Self.user(fromAccessToken: pair.accessToken))
     }
+    #endif
 
     private func persist(_ pair: TokenPair) throws {
         let data = try JSONEncoder().encode(pair)
@@ -225,6 +300,7 @@ final class AuthManager: ObservableObject {
         KeychainStore.delete(account: account)
         tokenBox.token = nil
         refreshToken = nil
+        credentialOrigin = nil
         user = nil
     }
 
@@ -266,12 +342,16 @@ final class AuthManager: ObservableObject {
 
     enum AuthError: LocalizedError {
         case cancelled, noToken, stateMismatch, exchange(Int)
+        /// Logged out or repointed while the login was in progress.
+        case superseded
         var errorDescription: String? {
             switch self {
             case .cancelled: return "ログインがキャンセルされました"
             case .noToken: return "認証トークンを取得できませんでした"
             case .stateMismatch: return "認証状態が一致しません (state)"
             case .exchange(let s): return "トークン交換に失敗しました (HTTP \(s))"
+            case .superseded:
+                return "ログイン中に接続先が変わったため中断しました。もう一度ログインしてください"
             }
         }
     }

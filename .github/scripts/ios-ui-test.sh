@@ -410,13 +410,21 @@ if [ "$INJECTED" != 1 ]; then
 fi
 
 # One test-without-building invocation runs BOTH bundles from the
-# xctestrun (BookqTests + BookqUITests) in a single clone session —
+# xctestrun (BookqTests + BookqUITests) in a single session —
 # halves the clone-creation surface where the "device remained in
 # Creating state" flake lives, and skips a second device setup.
-# Parallel testing stays ON (the default): the per-run device clone is
-# the test-isolation boundary — running directly on the booted device
-# lets app/UserDefaults state leak between suites (ProgressSyncTests
-# fail on leftovers from UI-test runs).
+#
+# Parallel testing is OFF: with it on, two simulator clones ran the UI
+# suite concurrently and starved each other — every test in a run was
+# inflated 4-10x from the first one (a trivial render check took
+# 16-25 s, a sheet open/close 123 s), and the tail of that starvation
+# is what pushed testmanagerd past its own launch/snapshot deadlines
+# (PR #744, 2026-12-22). One device gets the whole runner instead.
+# The cost: test classes no longer spread over two clones, so a run
+# that does not speed up per-test takes up to twice as long — and the
+# booted device replaces the per-run clone as the isolation boundary,
+# which relies on each launch's -uitestReset (ProgressSyncTests failing
+# on leftovers is the signal this tradeoff did not hold).
 #
 # Retry ONCE, and only when the failure looks infrastructural — real
 # assertion failures must never get a second chance to pass. Console
@@ -425,6 +433,23 @@ fi
 # only inside the xcresult, so failure messages there are inspected as
 # a second signal: retry only when EVERY recorded failure is
 # launch/transport-class.
+#
+# A timeout is not one of them. A product that never shows what a test
+# waits for (waitForExistence → XCTAssert, an XCTWaiter "Exceeded
+# timeout", "Timed out while evaluating UI query") is recorded in the
+# xcresult as an ordinary failure message, and the INFRA pattern below
+# deliberately lists no timeout phrase: a retry could let a slow or
+# broken screen pass on its second attempt and hide the regression.
+# "Failed to get launch progress" is not that timeout: no screen exists
+# while the app is still launching, so there is no slow screen for a
+# retry to excuse — and a genuinely broken launch fails its retry too.
+# It is the same transport class as the "Failed to get background
+# assertion" entry ai/ios-reading-ux-rewrite carries.
+# (Idea from ai/ios-reading-ux-rewrite 09bade0b.) The console patterns
+# are meant for xcodebuild's runner-level messages; "timed out waiting"
+# and "encountered an error" there are broad enough that a test failure
+# printing them would still be retried — narrowing them changes which
+# runs retry and is left to its own change.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
@@ -436,6 +461,7 @@ import json, re, sys
 INFRA = re.compile(
     r"does not have a process ID|[Ff]ailed to launch|[Uu]nable to launch|"
     r"[Ff]ailed to terminate|[Ll]ost connection|[Ff]ailed to install|"
+    r"[Ff]ailed to get launch progress|"
     r"testmanagerd|process exited", re.I)
 try:
     root = json.load(sys.stdin)
@@ -458,6 +484,7 @@ for attempt in 1 2; do
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
+      -parallel-testing-enabled NO \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
     exit 0
   fi

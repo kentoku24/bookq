@@ -1,7 +1,29 @@
 # iOS ネイティブクライアント (`ios/`)
 
-SwiftUI 製の iOS/iPadOS クライアント。iOS 17+、依存ゼロ（URLSession/Keychain/
-CryptoKit/Vision のみ）。認証 + ブラウズ + 本リーダー（spread/chapter/進捗同期）。
+SwiftUI + UIKit 製の iOS/iPadOS クライアント。iOS 17+、依存ゼロ（URLSession/
+Keychain/CryptoKit/ImageIO/Vision のみ）。認証 + ブラウズ + 本リーダー
+（spread/chapter/進捗同期）。2026-12 にリーダー・画像パイプライン・シェルを
+全面的に書き直した（設計: `docs/superpowers/specs/2026-12-15-ios-reader-rewrite-design.md`）。
+
+## 他のエントリーから取り込んだもの
+
+Discussion #736 では複数のエージェントがこのクライアントを別々に作り直し、互いに
+レビューした。ブランチ `ai/ios-reader-integrated` は、`ai/ios-reader-rewrite`
+（ 6c80b476 ）に、他のエントリーの良い点と、レビューで見つかった不具合の修正を
+取り込んだもの。取り込みはコピーではなく、このブランチの構造に合わせて書き直し、
+レビューで相手の欠点とした点は持ち込んでいない。各コミットの本文に元のエントリーと
+コミットを書いてある。
+
+| 取り込んだもの | 元 | 主な場所 |
+| --- | --- | --- |
+| ブラウズのグリッドを UICollectionView + diffable にし、項目が変わってもグリッドを作り直さない。表紙の先読み、引き下ろして更新、検索を閉じたときの位置の復元 | `ai/ios-reading-experience-rewrite` c91d5d76、`ai/ios-reading-ux-rewrite` 9e322b88 | `Browse/BrowseGrid.swift`、`Browse/BrowseCover.swift`、BookqCore `BrowseGrid` |
+| 画像の ETag 再検証、表紙とページで分けたメモリの予算、途中で終わっても消し切るディスクの消去、壊れたバイトからの立ち直り | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/ios-reading-experience-rewrite` b1d5b0fb | `Images/`、BookqCore `ImageCachePolicy` |
+| 先読みを直前にめくった向きへ寄せる、ばねの 1 歩を純関数にする、短いドラッグでもめくる、回転と再デコード失敗の回帰テスト、ジャンプ直後の仮のサムネイル | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/ios-reading-experience-rewrite` c91d5d76 | `Reader/`、BookqCore `ReaderLayout` |
+| 資格情報の世代ガードと発行元への束縛、Release でテスト用の注入を外す（と、それを CI で確かめる）、実機 deploy の bundle ID の確認 | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/unity-ios-reader-poc` 9ba8c545 | `API/BookqAPI.swift`、`Auth/AuthManager.swift`、BookqCore `CredentialScope`、`scripts/` |
+| パスを UTF-8 のバイト列で比べる（NFC と NFD の別フォルダを潰さない）。読書位置とオフラインの記録は新しい名前（v2）で保存し、v1 は書き換えない | `ai/ios-reading-ux-rewrite` 9e322b88 の ServerPathEncoding、`ai/unity-ios-reader-poc` のレビュー | BookqCore `ServerPath`、`Library/`、`Offline/` |
+| `-perfMonitor` で有効にする計測（signpost・HUD・ログ）と、決定的な fixture | `ai/ios-reading-ux-rewrite` 9e322b88 の PerfMonitor、`ai/unity-ios-reader-poc` 9ba8c545 の perf-fixture | `Perf/`、BookqCore `PerfMetrics`、`scripts/ios-perf-fixture.py` |
+| 長い日本語のパスでも保存できる固定長の名前、ダウンロードを始めたときのアカウントに結び付ける | `ai/ios-reading-ux-rewrite` 9e322b88 | `Offline/OfflineStore.swift`、BookqCore `OfflineStorageName` |
+| オフラインの面のメモ、可視性の refresh を 1 本にする、接続状態を保つ | `ai/ios-reading-ux-rewrite` 9e322b88、`ai/ios-reading-experience-rewrite` b1d5b0fb | `Library/LibraryStore.swift`、`Visibility/`、`OnlineStatus.swift`、BookqCore `BrowseIndex` |
 
 ## ビルド
 
@@ -16,10 +38,19 @@ xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
 プロジェクトは PBXFileSystemSynchronizedRootGroup（フォルダ自動同期）なので
 `Bookq/` 配下にファイルを置くだけでビルド対象になる。
 
+実機へは `scripts/ios-device-deploy.sh`（既定は開発版 `dev.bookq.reader.dev`、
+`--prd` で通常版）。ビルドした .app の `CFBundleIdentifier` を読み、狙った
+variant と違えば install・launch をせずに止める — override の取り違えで開発版の
+ビルドが通常版を置き換え、通常版の Keychain・ダウンロード・進捗を開発中の
+コードに渡すことを防ぐ。
+
 ## ドメイン規則パッケージ (`ios/Packages/BookqCore`)
 
-シミュレータ不要の純粋な規則（`BrowseModel` / `ReaderWork` / `PairModels` /
-`CanonicalJSON` / `ImageURL` / `TreeNode` / `PairJoinCode`）はローカル
+シミュレータ不要の純粋な規則（`BrowseModel` / `BrowseIndex`（木の索引）/
+`BrowseGrid`（グリッドの寸法・
+表紙の先読み範囲・スナップショットの差分・スクロール位置の記憶）/ `ReaderWork` /
+`PairModels` / `CanonicalJSON` / `ImageURL` / `ServerPath` / `TreeNode` /
+`PairJoinCode` / `CredentialScope` / `CredentialOrigin` / `PerfMetrics`（性能の計測の区間・百分位））はローカル
 SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode プロジェクト
 は `XCLocalSwiftPackageReference` で参照し、`Bookq` / `BookqTests` ターゲット
 がリンクする。UI に依存しないためシミュレータなしでテストできる：
@@ -28,9 +59,54 @@ SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode �
 swift test --package-path ios/Packages/BookqCore
 ```
 
+`Bookq` スキームには入っていないので、CI では `ios-test` がシミュレータの準備より先に
+この `swift test` を走らせる（`.github/workflows/ios.yml` の "Run BookqCore tests"）。
+
 ドメインのテストは言語共通テストケース（`api/vectors/*.json`、#280）を
 `TestRepo` 経由の `#filePath` 相対パスで読む。Linux でも通ること
 （CryptoKit/`CGFloat` を使わず純粋 Swift のみ）が条件。
+
+### サーバーのパスはバイト列で比べる（`ServerPath`）
+
+viewer-rs はディレクトリ名をバイト列のまま読み（`tree.rs` の `file_name()`）、
+`/image/<path>` もデコードしたバイト列をライブラリのルートに `join` するだけで
+（`serve.rs`）、Unicode の正規化はしない。Linux のサーバーでは、Mac から
+コピーしたライブラリによくある NFC の「ガ」と NFD の「カ + U+3099」は別の
+フォルダとして並ぶ。一方 Swift の `String` は `==`・ハッシュ・`hasPrefix` を
+正準等価で比べるので、パスをキーにした辞書や集合はこの 2 つを 1 つに潰す
+（実験で確認: `[String: …]` で 1 件になり、`JSONDecoder` で `[String: …]` に
+読むと JSON のキーも 1 件になる。`url.path` も同じ。パーセントエンコードした URL・
+`absoluteString`・URL をキーにした辞書は区別する）。潰れると、片方の読書位置が
+もう片方を上書きし、オフラインの記録が混ざり、グリッドが重複 ID として片方を
+落とし、リーダーが別の章を開く。
+
+- 比べるときは `ServerPath.same` / `isDescendant` / `isSameOrDescendant` /
+  `relative`（UTF-8 のバイト列で比べる）、分けるときは `ServerPath.components` /
+  `parent` / `ancestors`（"/" のバイトで切る。`Character` 単位の `split` は "/" の
+  直後に結合文字があると切らない）を使う。
+- パスをキーにする入れ物は `ServerPathMap<Value>` / `ServerPathSet`
+  （`ServerPathKey` がバイト列でハッシュ・比較する）。辞書・集合と同じ書き方で
+  使え、取り出すパスは元のバイト列のまま。使っている所: `ReadingProgressStore`
+  の読書位置、`OfflineStore` の記録とダウンロード中などの状態、
+  `BrowseIndex` のフォルダの索引、`LibraryStore` の葉のメモ・親の索引・
+  ダウンロードのまとめ、`ReaderSession` の
+  寸法取得の記録、続きを読む棚、ブラウズのスクロール位置。`AspectRatioStore` は
+  `ServerPathKey` をキーにする。
+- `String` が要る所（保存するキー、グリッド・一覧の ID、ズーム遷移の ID、
+  `ReaderPresentation` / `BrowseRoute` の同一性、`ProgressSync` の重複判定）は
+  `ServerPath.key(path)` を使う。印字可能な ASCII（`%` を除く）はそのまま、
+  それ以外のバイトは `%XX` にした ASCII 文字列で、ASCII だけのパスはパスそのもの
+  （`folder|Series/vol1` のような ID は変わらない）。`ServerPath.path(forKey:)` で
+  戻せ、この関数が書けない形（小文字の 16 進、不要なエスケープ、UTF-8 でない
+  バイト）は受け付けない。UTF-8 のバイト列を保つキーにする考え方は
+  ai/ios-reading-ux-rewrite（9e322b88）の `ServerPathEncoding`（base64）から
+  取り込み、ID と保存した JSON が読めるようにエスケープを必要な所だけにした。
+- サーバーへ送る URL（`ImageURL.encodePath`、クエリ値）はバイト列を保つ
+  （`addingPercentEncoding` は保存されたバイトをそのままエスケープする）。
+  セグメントは "/" のバイトで切る（JS の `split("/")` と同じ）。
+- 例外: 非表示ルート（`VisibilityStore`）は web の `visibility.js` と同じく
+  NFC + 小文字で照合する。非表示にしたルートの別の綴りも隠す方向（fail-closed）
+  なので、わざと潰したままにしている。
 
 ## 開発用サーバーへの接続
 
@@ -77,148 +153,806 @@ foreground 復帰時は `AppModel.foregrounded()` が refresh を事前行使し
 失効したセッションをページをめくる前に検知する。
 リーダー/ペアリーダーのページ画像は失敗時に目立つ ⚠️ +「再読み込み」ボタンを
 表示し、タップでそのページだけ再取得する（グリッドのカバー類はバッジのみ）。
+失敗した画像は、アプリがオンラインに戻ったとき（`AppModel.onlineRecovered` →
+`ImageRetry.networkReturned`。通信が 1 つ通るか、アプリを前面に戻すと戻る。回線の
+監視はしない）に自分で読み直す。リーダーのページは、画面外で失敗した
+あと現在ページになったときにも読み直す（`PageImageView.setPriority`）。
 DEBUG 起動では `-testToken` と併用する `-testRefreshToken <rt>` で refresh
 経路を再現できる — TEST_MODE サーバーが発行していない値を渡すと refresh が
 401 で拒否され、上記の sessionExpired → Login 遷移をそのまま検証できる。
 
 native フローは TEST_MODE でも Google OAuth を通る（`?client=native` は
 `_TEST_MODE` をバイパスしない）。dev 環境でのアプリ側フロー検証には
-`AuthManager.testSeed(_:)` フックか実 OAuth が必要。
+`AuthManager.testSeed(_:origin:)` フックか実 OAuth が必要。
+
+テスト用のトークン注入（`-testToken` / `BOOKQ_TEST_TOKEN`、`-testRefreshToken`）、
+`-uitestReset`（`BOOKQ_UI_TEST_RESET`）、`AuthManager.testSeed` は `#if DEBUG` の
+中にだけあり、Release ビルドには入らない。単体テストも UI テストも Debug で動くので、
+これらを `#if DEBUG` の外へ出してもテストは落ちない。そこで CI（`ios.yml` の
+「Check Release build has no test hooks」）が、Release のシミュレータ向けビルドの
+`Bookq.app` の Mach-O に、`testSeed` / `injectedTestToken` /
+`injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` のシンボル
+（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
+`BOOKQ_UI_TEST_RESET` / `-testRefreshToken` とログの文字列が無いことを
+`scripts/ios-release-hooks-check.sh` で確かめる。同じ検査を、テストが作った Debug の
+`Bookq.app` には全部有ることとして流し（`--expect-present`）、関数や文字列の名前が
+変わって検査が空振りしていないことも確かめる（どちらの向きでも、常に有るはずの
+`AppModel` のシンボルと `BOOKQ_SERVER_URL` が見つからなければ失敗にする）。
+`#if DEBUG` を外した Release では検査が落ちることも確かめた。15 バイト以下の文字列
+（`-testToken`・`-uitestReset`）は -O で命令の即値になり、Release では有っても
+見つからない（Release でも使う `-serverURL` も見つからない）ので、それを読む関数の
+シンボルで見る。Release でも効くのは
+`-serverURL` / `BOOKQ_SERVER_URL` だけで、下の origin の束縛により、注入した
+接続先へ別のサーバーのトークンは送られない。
 
 Android は #701 で HTTPS App Links callback に移行したが、iOS は引き続き
 `bookq://auth` custom scheme を使う。サーバーは `redirect_mode=https` を付けない
 legacy native flow を iOS 向けに残している。legacy flow は custom scheme の ownership
 を証明できないため、長期的には iOS Universal Links / AASA への移行と legacy 停止が必要。
 
+### 資格情報を別のサーバー・アカウントへ持ち出さない
+
+トークンは 1 つの `TokenBox` を全 API クライアントが読む。サーバー切り替えや
+再ログインで API クライアントを作り直しても、古いクライアントが要求・202 の
+再試行・401 の refresh の途中で残っていると、新しいトークンを古いサーバーへ
+（あるいは前のアカウントの書き込みを新しいアカウントで）送ってしまう。次の
+仕組みで塞いでいる（考え方は ai/ios-reading-ux-rewrite 9e322b88 の
+`credentialScopeValidator` と refresh の base URL 固定から取り入れた）。
+
+- **世代（`CredentialScope`、BookqCore）**: `AuthManager.credentialScope` を、
+  `AppModel.configureAPI()` が作り直すたびと、ログインが新しい組を入れる直前に
+  進める（ログインから `didLogin()` の作り直しまでの間にも、前のセッションの
+  クライアントが新しいトークンを読まない）。`BookqAPI` は作られた世代の
+  `Lease` を持つ。Bearer は要求を組み立てるときではなく送る直前
+  （`BookqAPI.send` → `authorize`）に付け、「世代がまだ現在か」と「トークンを
+  読む」をロックの中で 1 手で行う。古い世代のクライアントは何も送らずに
+  `APIError.staleCredentialScope` を投げる。401 の
+  refresh は前後で世代を確かめ、古ければ refresh を始めず、refresh 後に古く
+  なっていれば新しいトークンで再送しない（`AppModel.refreshAccessToken(for:)` も
+  main actor 上で同じ確認をする）。作り直しをまたいだ `boot()` の結果は、
+  phase も `bootError` も書かない。
+- **origin への束縛（`CredentialOrigin`、BookqCore）**: トークンの組は発行した
+  サーバーの origin（scheme・host・port）と一緒に Keychain に保存する。
+  - 起動時の `restore` は、保存された origin が今のサーバーと違えば組を消す
+    （`-serverURL` / `BOOKQ_SERVER_URL` はログアウトせずに接続先を変えるため）。
+    origin を記録する前の組は今のサーバーのものとして引き継ぐが、URL を注入した
+    起動では引き継がずに消す（どちらのサーバーの組か分からない）。
+  - refresh の送り先は要求した時点のベース URL に固定し、それが組の origin と
+    違えば交換しない（タスクが走る時点で読み直すと、その間のサーバー切り替えで
+    古い refresh token を新しいホストへ送ってしまう）。同時の refresh は同じ
+    資格情報の世代（`credentialEpoch`）のものだけに合流し、差し替え前の交換が
+    死んだサーバーで止まっていても新しいセッションの refresh を待たせない。
+  - ログインはブラウザを開く前の `credentialEpoch` を覚え、コードの交換から
+    戻ったときに変わっていれば（`bookq://config` のディープリンクによる
+    ログアウトと切り替えなど）組を捨てて `AuthError.superseded` にする。
+  - `BookqAPI` は `baseURL` と同じ origin の URL にしか要求を送らない。画像
+    パイプラインは常に最新のクライアントで取得するため、前のサーバーで組み
+    立てた URL が届くことがあり、それは `APIError.foreignOrigin` で送らずに
+    失敗させる。
+
 ## 構成
 
 | パス | 役割 |
 |------|------|
-| `Bookq/BookqApp.swift`, `AppModel.swift` | ルーティング（onboarding→login→library） |
+| `Bookq/BookqApp.swift`, `AppModel.swift` | ルーティング（onboarding→login→library）、リーダー表示の一本化（`openWork`）、画像パイプラインのスコープ管理 |
+| `Onboarding/MainTabView.swift` | `TabView`（ライブラリ / ダウンロード。iOS 18 以降は `Tab` API と `.sidebarAdaptable`、iOS 17 は従来のタブバー）+ リーダー用の唯一の `fullScreenCover` |
 | `Config/AppConfig.swift` | serverURL・原本/正規化切替（UserDefaults） |
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
-| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗 |
-| `Browse/` | タイル/リスト/カードグリッド・認証付き画像ローダ |
-| `Reader/` | リーダー（`ReaderModel`=spread/chapter 組立、`ReaderView`=UI、`ZoomableScrollView`=ズーム、`ProgressSync`=進捗同期、`OverviewView`=複数ページグリッド） |
+| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗・フォルダ名検索 |
+| `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
+| `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
+| `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
+| `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
 
-## リーダー仕様（web parity）
+## リーダー
 
-- 縦=1ページ / 横=spread（spreadOffset 0=通常ペア、1=表紙単独、spread 離脱で 0 に
-  リセット）を `spread.js` 通りに再現。
-  RTL: 右端=最初のページ。タップゾーンは端30%=送り / 反対端30%=戻し /
-  中央=UI トグルで、`tapForward` 相当の方向切替ボタンあり
-  （セッション限定・デフォルト左=次）。
-- ページ送りは TabView ではなく自前の ZStack ページャ。視覚状態は連続値
-  `pos`（spread 単位、小数=めくり途中）で、**全スプレッドが
-  `(pos - index) * 幅` で一様に並進するスライド式**（web strip の
-  translate と同じモデル）— pos 上昇で現在 spread が右へ出て次が
-  左から入ってきて中央へ、pos 下降で前 spread が右から入って現在が
-  左へ出る。旧スタック式（floor のみ移動・ceil 静止+scrim の
-  ページめくり風）は「めくったページがどこへ行ったか分かりにくい」
-  とのユーザ報告で置き換え。1 つの式で両方向を表現するため、ドラッグ中
-  の指の反転は向きの再判定なしに `pos` が原点を通って戻るだけで
-  処理できる。`PageTurnMath` 純粋関数がドラッグデルタ・端ラバーバンド・
-  コミット方向判定を担当。
-  ドラッグと ←/→ キーは**章をまたぐ**（本全体 `[0, spreads.count-1]`
-  にクランプ、両端のみラバーバンド→バウンスバック）。タップゾーン・
-  スワイプ・矢印キーの全ページ送り操作が章跨ぎ可 — エピソード間の
-  移動は「最後のページでの送り」「最初のページでの戻し」でのみ起きる
-  （**web/Android はスワイプ・キーを章内 clamp するが、iOS はユーザ
-  要望で意図的に全操作を章跨ぎにしている差異**）。コミット閾値は
-  web touchend と同じ `min(10%幅, 70pt)` + flick 予測 50%。
-  `currentIdx` はコミット開始時点で着地し、カウンタ/スライダー/外部
-  ディスプレイはアニメーションと同時に動く（web の strip 追従と同じ）。
-- **landscape 1ページモードの隣ページプレビュー (#496)**: 横画面で
-  見開きOFF のとき、現在ページを中央に維持したまま左右の余白に
-  前ページ（右）・次ページ（左）を表示する。隣は自身が current の
-  時と同じ contain-fit サイズを保ち、現在ページとの間に固定 gap
-  （10pt）を空けて画面端方向へ置く — はみ出す分は画面端でクリップ
-  （web strip の overflow と同じ振る舞い）。選択は `pos` 駆動の
-  「アクティブペアの外側」ルール（`ReaderWork.neighborSpreads`）で、
-  めくり中にスライド面とマージンへ同じページが二重に出ない。
-  フレーム計算は `ReaderWork.neighborFrames`（`spreadFit` 再利用）。
-  プレビューは pager 最背面・hit-test/VoiceOver 無効の装飾レイヤで、
-  タップは `SpatialTapGesture` がプレビューフレームとの交差を先に
-  判定して `snapTo` で直接ジャンプ（「見えているページをタップ」）。
-  本の端では存在しない側は黒のまま。外部ディスプレイ投影も同じ
-  レイアウトを settled ±1 で適用（非対話なので視覚のみ）。
-  **web parity との差異**: web は `gapBefore()` が隣を覗かせない
-  仕様のまま — `app/` frozen (#410) のため Web 側は #473 の
-  frontend 移設後にフォローアップ予定。
-- ページスライダーは**現在エピソード (章) のみにスコープ**
-  （web `syncChapterSlider`/`idxToChapterSlider`/`chapterSliderToIdx`
-  相当の `chapterSliderMax`/`idxToChapterSlider`/`chapterSliderToIdx`
-  を `ReaderWork` に実装）。RTL: 右端=章の最初のページ、左端=最後の
-  ページ。章をまたいだ時点で範囲が新しい章に追従する。スライダーから
-  他エピソードへは飛べない（ジャンプはページ送りのみ）。
-- 連打は合流しない: タップ毎に `posTarget` が 1 spread 進み、`pos` が
-  定速チェイスで追従する。10 taps/s 程度でも各タップが 1 ページ送りとして
-  計上され、ページは連続値を通って高速にめくれる（アニメーションの
-  キューイングは発生しない）。
-- 章結合: 兄弟 leaf を一続きで読み、各章境の前にスペーサーを挿入して
-  spread ペア境界に揃える（app.js と同一式 `(startIdx-spreadOff+2)%2`）。
-- 進捗は常に「leaf パス + 章ローカル page」で保存・同期（`sync.js`
-  と同じワイヤ {folder,page,total,ts}、2s デバウンス+バックオフ）。
-- ズームは UIScrollView ベース（pinch/pan のみ、double-tap 拡大なし）。
-  1x 時は pan ジェスチャを無効化して外側ページングにスワイプを渡す。
-  ピンチ中は `onPinchState` でページドラッグを停止する。
-- 複数ページ（`overview.js` 相当）: 右上グリッドボタン or ピンチインで
-  `OverviewView` を開く。章見出し・章ローカルページ番号・現ページ
-  ハイライト・現ページへ 1/3 位置スクロール・タップジャンプ
-  （ページャと同じアニメーションで遷移）。
-- キーボード（iPad/外付け）: ←=次 / →=前（章跨ぎ可、両端で no-op）/
-  Home=即時で章頭・End=章末 spread 先頭ページへアニメーション遷移
-  （web `spreads[r.hi].pages[0]` と同じ着地）/ G=複数ページ
-  （web・Android と同じ RTL 規約）。
-- chrome 配置は向きで分岐: **縦=従来の上部バー+下部スライダー**、
-  **横=左右分割レール+下部コーナーのタップ方向ボタン**。見開きは
-  高さ制約 fit で上下に余裕がなく左右に大きな余白ができるため、
-  iPhone Duo HIG の "vertical controls" 指針（側面レールで
-  コンテンツ縦幅を確保）に倣いつつ、Web クライアントの
-  `#tapmode-controls`（画面下部左右のタップ方向ボタン）にも準拠する。
-  - **左レール**（leading・上→下・上寄せ）: 閉じる / 見開き on/off /
-    見開きずらし（spread 時のみ）
-  - **右レール**（trailing）: カウンタ / 複数ページ / ⋯メニュー /
-    縦章スライダー（`VerticalSlider`、上=章先頭・下=章末・下ドラッグ
-    で進む）
-  - **下部コーナー**: ◀=左タップで次へ（`tapForwardLeft`）を
-    bottom-left、▶=右タップで次へを bottom-right に分割配置
-    （web `#tapmode-controls` と同じ左右分割。アクティブ方向は
-    accent 強調）
-  - ⋯メニューには外部ディスプレイ切替+診断のみ残る（表示条件を
-    満たさない時はボタン自体を非表示）
-  画像は `spreadFit`/`spreadCell` 無変更で最大サイズのまま中央配置
-  — 広い AR の見開きでレールが画像端に重なり得るが、レール背後の
-  スクリムで可読性を担保する。`PairedReaderView` は対象外。
-  Android は上部バー+overflow の構成で、iOS の横置きレールとは意図的に
-  異なる。
+### 構成
 
-## ブラウズ仕様（web parity）
+```
+ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
+ ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
+ ├ ReaderChrome     SwiftUI クローム (縦: 上バー+下スクラバー / 横: 左右レール)
+ ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
+ └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
+ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主。
+                    エンジンへは ReaderEngine プロトコルで命令する
+ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
+```
 
-- タイル/リスト/カード切替（永続化）、マルチサムネスプライト、
-  単一子 flatten、self-tile（直下画像・混合フォルダの「このフォルダを読む」）、
-  `N 件` カウンタ、`続きから: <name> p.<page>` ピル。
-- ツリー自動更新: web の fill-poll 相当（3s 間隔・active 時のみ、
-  `?since=<gen>` 差分）。手動「再読み込み」は /api/v1/index/refresh + 強制再取得。
-- 隠しルート: GET で読み取り、トップレベルでフィルタ +
-  「隠しルートを表示」トグル（web の 全表示 相当）。hide/unhide 操作 UI は Phase 5。
+純粋ロジック（`PagerStrip` の RTL/LTR スロット計算と指を離したときの行き先、
+`PagerSpring` のめくりのばね、`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、
+`PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift` にあり、`swift test` で
+検証する。
+
+### ページ送り
+
+- ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
+  OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 1px`
+  （`ReaderPagerController.gutter(scale:)`。spread 間の溝は 1 デバイスピクセルで、
+  見開きの 2 ページの間 `ReaderSession.pageGap(scale:)` と同じ。それより広いと、
+  めくるたびに暗い帯が横切って見える）。spread s のスロットは `PagerStrip.slot(of:)`
+  （RTL では右端が 0）。
+- 指を離したときの行き先は web と同じ確定の規則（`PageTurnMath.commitDirection`）で
+  決める（`PagerStrip.releaseSpread`）。予測移動量（ドラッグの移動量 + 離した速度を
+  UIScrollView の通常の減速で投影した距離 `PageTurnMath.projectedDistance`）が
+  スロット幅の 50% 以上のフリック、または移動量がスロット幅の 10% と 70pt の小さい方
+  以上なら、その向きで離した位置の次の spread へ進む（スロットの半分まで引かなくても
+  短いドラッグでめくれる）。`isPagingEnabled` のまま `scrollViewWillEndDragging` で
+  `targetContentOffset` だけを差し替え、規則が確定しないときは UIKit のページングに
+  任せる。
+- タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
+  （`PagerSpring`、ω = 24。1 見開きが約 0.25 秒で見た目上着地し、約 0.35〜0.45 秒で
+  止まる）で動かす。1 ステップは厳密解で、表示リンクが詰まっても 1 回に進めるのは
+  1/30 秒ぶんまで（跳ばない）。連打は 1 回ごとに目標 spread を 1 つ進め、走っている
+  スプリングの目標を差し替える（止まってから動き直さない。同じ向きの連打と逆向きへの
+  差し替えでは目標を行き過ぎない）。3 spread 以上の跳躍は目標の隣まで瞬間移動してから
+  動かす。Reduce Motion と `pageTurnAnimation=false` では即時切り替え。
+  スライドで送るかどうかは、指が帯を引いている間（`isDragging`）だけ止める。
+  `isTracking` では判定しない: 端のタップは、タップの認識器がまだ指を離す前の
+  タッチの中で `turn` を呼ぶので、`isTracking` で止めるとタップのめくりだけが
+  毎回即時切り替えになり、前へ進んだのか戻ったのかが見分けられなくなる
+  （UI テスト `testTapTurnSlides` で固定）。
+- タップ判定: どのゾーンも指を離した瞬間に反応する（ダブルタップを待たない）。ズーム中は
+  端のタップは何もせず、中央のタップで 1 倍に戻す（`TapIntent.resetZoom`。web の zoom.js
+  と同じ）。ダブルタップでのズームは入れていない（main の製品判断。PR #173 で依頼者が
+  「ダブルタップで拡大は不要」とした。入れると中央の 1 回タップが 0.25 秒遅れる）。`tapForwardLeft`
+  で左右の意味を入れ替える。指で内容を 8pt 以上動かしたタッチ、または離した瞬間の
+  横速度が 200pt/s を超えるタッチはスワイプとみなし、タップとしては数えない
+  （短いフリックでスワイプとタップが二重に、時に逆方向へめくれるのを防ぐ）。
+  減速中の帯を止めるだけのタップは数える。
+- 最後の spread での「次へ」で読了カード（`readerEndCard`、閉じる / 最初から読む）、
+  最初の spread での「前へ」はハプティクスのみ。カードはめくっている親指の下に出るので、
+  0.5 秒の間が空くまでは続きのタップとみなして受け付けない（`TapBurstGuard`）。章をまたぐと章名バナーを 1.5 秒出す。
+- クロームは開いた直後だけ表示し、最初のページ送りで隠す。ステータスバーと
+  ホームインジケータも連動して隠す。
+- キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
+  Home/End=章頭・章末、G=一覧の開閉（Shift の有無を問わない）、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
+- 縦=1 ページ、横=見開き（`landscapeSpread`）。見開きずらし（表紙単独）は
+  `spreadOffset`。モード切替・回転でも現在ページを保つ。回転の途中に幅か高さが 0 の
+  サイズや縦横どちらでもない途中のサイズを通っても、拡大用とページング用の
+  scroll view は inset なし・等倍・現在 spread の位置で落ち着く（SwiftUI の viewport
+  通知と UIKit の bounds 変更がどちらの順で来ても。`ReaderPagerControllerTests`）。
+  章は兄弟 leaf を連結し、
+  章境にスペーサーを入れて右ページ始まりに揃える（app.js と同じ式）。
+- 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
+  「現在ページの fit 幅 + 1px」にし、ページング用 scroll view を中央に置いて
+  `clipsToBounds=false` にする。左右の余白に前後ページが見え、スワイプで帯ごと動く。
+  隣のページは自分の縦横比で収めた大きさで、1px の間を空けて並べる（`placePeekSpreads`）。
+  スクロールの計算は等幅のスロットのままで、帯の位置（spread の小数）から各ページの場所を
+  決める。めくっても大きさは変わらない（以前は現在ページの幅に押し込んだので、縦長の隣の
+  見開き画像が半分の大きさで見え、めくり終わった時に跳ねた）。動いている間に届いた
+  ページの幅は、止まってから使う。
+  スロット幅を組み直すのは現在ページ自身の縦横比が分かっているときだけ
+  （`knownAspectRatio`）。未読み込みのページは直前に測った比で仮に置くので、幅の違う 2 枚の
+  間ではその仮の比が描くたびに変わり、組み直しが終わらず固まっていた。
+  余白に見えている隣ページをタップすると、タップのゾーンより先にそのページへ 1 つめくる。
+  判定は、タップした位置がページング用 scroll view の bounds（画面上のスロット）の左右
+  どちらの外か（`PagerStrip.turn(towardMarginOnLeft:)`。そこにページがあるときだけ）。
+  めくりの途中で bounds が動いても、続けて叩いたタップが同じ向きにめくる
+  （main の「見えているページをタップ」）。
+  次のスワイプのために ±2 を作っておき、隣（±1）より外の画面は背景色の帯で覆う
+  （`leftCurtain`・`rightCurtain`。左右それぞれ、隣のページの外側の端から画面の端まで。
+  1 倍のときだけ出し、拡大中も、一覧へ向かう 1 倍未満のピンチ中も外す）。帯が無いと 2 つ先のページの端が画面の両端に細く出て、±1 だけを作ると
+  めくり始めにそのページが端に急に現れていた。
+
+### ズーム・一覧
+
+- spread 全体をズームする（見開きの両ページをまたいでパンできる）。最大 4 倍。
+  ピンチとパンで拡大し、ズーム中の中央タップで 1 倍に戻す。めくると必ず 1 倍に戻る。
+- ズーム中に内容の端を 60pt 越えて離すとその方向へめくる。
+- 1.5 倍以上で止まると表示中のページを箱 × min(倍率, 3) で再デコードする。
+  再デコードに失敗しても表示中の画像は消さない（⚠ と「再読み込み」は何も表示して
+  いないページにだけ出す。`PageImageViewTests`）。
+- 1 倍からのピンチイン（開始倍率 × 指の比率 ≤ 0.6）で一覧を開く。一覧は章見出し付き、
+  章ローカル番号、現在ページを枠で強調、タップでアニメーションなしに着地。
+- 拡大中はページャーのアクセシビリティ値に「拡大中」が入る（スワイプがパンになる
+  ことを VoiceOver に伝える。UI テストはこれでピンチの拡大を確かめる）。
+- `Info.plist` の `CADisableMinimumFrameDurationOnPhone` で、iPhone でも
+  `CADisplayLink` を 120Hz で回す。
+
+### 画像と先読み
+
+- ページは `ReaderSession.pageRequest(_:)` が唯一の組み立て場所。箱は
+  viewport × displayScale を 128px 単位に切り上げ（回転・微小なサイズ差で別デコードを
+  作らない）。
+- 先読みはアニメーションするめくりを始めた時点（1 フレーム後。`scheduleTurnStartEffects`）と着地で
+  `PrefetchPlan.pages(around:heading:)` を `ImagePipeline.prefetch` へ。直前にめくった向き（`ReaderSession.prefetchHeading`）に 4 spread、逆向きに
+  2 spread を、近い順・めくった向きを先に並べる（前へ読むとき s, s+1, s-1, s+2, s-2,
+  s+3, s+4、戻り読みのとき s, s-1, s+1, s-2, s+2, s-3, s-4）。向きはタップ・キー・
+  スワイプでめくるたびに更新し、ページ一覧・スクラバー・章移動などのジャンプでは
+  前向きに戻す。表示中 spread は `.high`、保持中の隣接は `.normal`、
+  現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
+- 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
+  届いたら 0.15 秒フェードイン。
+- メモリに無いページは、まずメモリにあるものを出す。同じ URL の別サイズのデコードが
+  あればそれ、無ければ同じページの別のレンディション（ページ一覧の `/thumb?w=400`、
+  スクラバーの `w=200`、ブラウズの表紙など、`ImagePipeline.cachedPlaceholder`）を
+  仮の画像として出す。ページ一覧やスクラバーで遠くへ飛んだ直後も、枠ではなく
+  粗い目的のページがすぐ見える。仮の画像のために取得はしない（2 段の取得は持ち込んで
+  いない）。仮の画像はページそのものではないので、縦横比を報告せず（配置を
+  動かさない）、性能の計測の「表示した」に数えず（`showsOwnImage`）、スピナーは
+  出したままにし、ページの読み込みが失敗したら消して ⚠ の枠にする。拡大の再デコードは
+  ページ自身のリクエストから決め、本物の画像が届いたらフェードなしで置き換える
+  （`PageImageViewTests`、ページ一覧からのジャンプは `ReaderJumpPlaceholderTests`）。
+  同じページかどうかは `BookqCore.ImagePageKey` で決める: ルート（`view`・`image`・
+  `thumb`）の後ろのパスをパーセントエスケープを戻したバイト列で比べ、クエリは見ない
+  ので、NFC と NFD の名前は別のページのまま。`thumb-sprite` は 1 ページではないので
+  対象外。`ai/ios-reading-experience-rewrite` c91d5d76（高画質の読み込み中も軽い版を
+  出し続ける）と `ai/ios-reading-ux-rewrite` 9e322b88 の考え方を、取得を増やさない形で
+  入れた。
+- UI テストでは確かめていない。ページの画像はページャー（1 つのアクセシビリティ要素）
+  の中にあって XCUITest から見えず、仮の画像が見えている短い間をとらえるには
+  テスト専用の表示と遅いネットワークが要るため、セッション・ページャー・ページの
+  ビューをそのまま使う単体テスト（`ReaderJumpPlaceholderTests`）で確かめている。
+- ページの縦横比: `/api/v1/images` の任意フィールド `sizes`（画像ヘッダから読んだ
+  ページ寸法。サーバー側の変更 #735 で入る。このツリーのサーバーはまだ返さない）を
+  `AspectRatioStore` に入れ、画像が届く前から正しい形で並べる。ツリーから組み立てた章は
+  名前しか持たないため、開いた直後に現在の章と前後の章の一覧をバックグラウンドで 1 回ずつ
+  取得する。寸法が欠けた返答（サーバーが計測中のフォルダ）は、その章に入ったときに 1 回
+  だけ取り直す。`sizes` のキーそのものが無い返答は、このツリーのサーバーなら常に、#735 でも
+  まだ測っていないフォルダでは来るので、最初の返答では決めない。一度もキーを送ってこない
+  サーバーで、サーバーから届いた（ダウンロード済みの名前で代わりにしたものではない）普通の
+  空でないフォルダの返答のうち、取り直しの返答にもキーが無ければ、そのリーダーのセッション
+  ではもう聞かない（`ReaderSession.sizesUnavailable`）。取り直しは、最初の返答が届いた章に
+  入ったとき。古いサーバーに聞くのは leaf ごとに最大 2 回（N 章で 2N 件。止まって送らなかった
+  分は数え直す）。単章なら 1 件。先頭の章から順に読むと 3 件（ch1・ch2、ch2 に入ったときの
+  取り直しで止まる）、途中の章から読むと 4 件。スクラバーや一覧で一度も聞いていない章へだけ
+  飛び続けると、取り直しが起きるまで新しい章を 1 回ずつ聞く。最初の返答が届く前に入った章や、
+  最初の要求が失敗した章は、2 回目も最初の要求として扱って止めないので、遅い・不安定な回線
+  では 2N 件まで聞く。
+  #735 でも計測が追いつかない（計測のジョブが埋まっている、ディスクが遅い）と止まりうるが、
+  そのときはデコードで縦横比を覚える古いサーバーと同じ経路に落ちるだけで、次に開いたときに
+  また聞く。前は章ごとに最大 2 回、何も得られない一覧を取っていた。一度でもキーを送って
+  きたサーバー（#735）では止めない。書庫・PDF は寸法を測らないので最初から聞かない。寸法が無ければ従来どおりデコード時に学習し、デコードした比率がセルの
+  配置と食い違うときだけ現在 spread を保ったまま再配置する。
+
+### 進捗
+
+- 保存は従来と同じ意味: 複数章なら leaf パス + 章ローカル page、単章なら開いた
+  パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
+  非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
+  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。401/403 は再送せず捨てる。
+- 端末内の記録は `bookq_progress_v2:<host>|<email>`（UserDefaults）。
+  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible}}}`
+  で、NFC と NFD の綴りのフォルダは別の記録になる。v2 が無いスコープは最初の読み込みで
+  v1（`bookq_progress_v1:<scope>`、生のパスをキーにした JSON）を読んで v2 に書く。
+  v1 は書き換えないので、古いビルドに戻しても v1 の時点の記録を読める。v1 の中で
+  すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。スコープ以前の
+  `bookq_progress_v1` は従来どおりアカウントの v1 キーへ移してから v2 にする。
+  UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
+- 外部ディスプレイへは、アニメーションするめくりを始めた時点（カウンタとほぼ同時。入力を
+  受け付けたフレームのコミットの後に回すため 1 フレーム後。`scheduleTurnStartEffects`。
+  外部ディスプレイが接続されているときだけ）・着地・アスペクト比判明・再構成のたびに
+  `ExternalDisplayStore.Presentation`（読む方向を含む）を公開する。着地まで待っていたときは、
+  タップのたびにモニタが約 0.4 秒遅れ、連打の間は前のページのまま止まっていた（main は
+  めくりの開始時に公開していた）。
+
+### 読書設定（`ReaderPreferences`）
+
+| キー（`bookq.reader.` + ） | 既定 | 意味 |
+|---|---|---|
+| direction | rtl | 読む方向。切り替えると tapForwardLeft も追従 |
+| landscapeSpread | true | 横向きで見開き |
+| tapForwardLeft | true | 左タップで次へ |
+| pageTurnAnimation | true | タップ・キーのめくりをアニメーションする |
+| keepScreenOn | true | 読書中は消灯しない |
+| landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
+| background | black | black / gray / white |
+| haptics | true | 章移動・本の端のハプティクス |
+
+リーダー内の設定シート（`readerSettingsBtn`）とアプリの設定画面が同じ
+`ReaderPreferencesSections` を使う。
+
+## ライブラリ・シェル
+
+- ルートは `TabView`（ライブラリ / ダウンロード、iPad ではサイドバーに切替可）。
+  設定は従来どおりツールバーの `settingsBtn` からシート。
+- リーダーの表示は `MainTabView` の `fullScreenCover(item:)` 1 か所に統一
+  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。作品を開く経路は全て
+  `AppModel.openWork` を通る（ペア leader の OPEN_WORK、オフライン可読判定、
+  非表示ルートの判定）。「最初から読む」（`fromStart`）はペアの OPEN_WORK にも渡り、
+  共有の作品を最初のページで開く（`PairStore.pickWork(folder:fromStart:)`）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
+  で拡大遷移する（iOS 18 以降。Reduce Motion と iOS 17 では通常の遷移）。
+- リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
+  画像スコープ確認 → `progress.syncWithServer()`（single-flight）。サーバーの位置は最新の
+  1 件だけでなく、フォルダごとに端末より新しいものを全部取り込む。ただし、残り 1 ページの
+  位置で、隣の巻にもっと新しい位置があり、この端末に記録の無いものは取り込まない
+  （見開きで読み終えた巻もこの位置になり、サーバーの位置からは区別できない。取り込むと、
+  読み終えた巻が 1 冊ずつ「続きを読む」に戻る）。開いたままのリーダーは、自分がめくって
+  いなければ保存しない（`ReaderSession.isUnmoved`。回転で見開きの先頭ページに移っただけの
+  ときも同じ）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
+- ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
+  新しい順に最大 12 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
+  作品は親フォルダが同じでも別カード。非表示ルートとツリーに無いものは除外）→
+  「すべての作品」`N 件` → グリッド。
+- 読了の判定は棚・シリーズヘッダ・タイル・ダウンロードで 1 つ
+  （`BookqCore.ReadingProgressMath.isFinished`）。保存するページは再開するページ
+  （めくって着地したときは見開きの先頭）なので、表示していた見開きの最後のページを
+  `lastVisible` として端末内の記録だけに残し（サーバーには送らない。同じ位置では
+  大きくなる方向にだけ更新する）、最後のページが表示されたかで判定する。
+  `lastVisible` の無い記録（サーバーの位置、旧版の記録）は保存ページで判定する。
+- ブラウズの面（オンラインは木そのもの、オフラインは木 + ダウンロードの記録から
+  合成した節）は `LibraryStore` が 1 回作って持ち続ける。`BookqCore.BrowseIndex`
+  がフォルダを合成パス（`ServerPathMap`、バイト列で比べる）で引けるようにし、
+  `node(at:)`・階層の一覧・self タイル・フォルダ名検索はそこから答える。
+  `leafPaths(under:)` の答えもパスごとに一緒に持つ（タイル・棚・シリーズ見出し・
+  検索結果が描画のたびに呼ぶため）。以前はオフラインの間、呼ばれるたびに記録の数
+  だけ木を辿って面を作り直し、葉のメモもしていなかった。
+  - 捨てるのは、木が変わったとき、`offline` / `online` を差し替えたとき、オンラインと
+    オフライン（接続中を含む）が切り替わったとき。オフラインの間は
+    `OfflineStore.recordsRevision`（記録が変わるたびに増える）を見て、面に表れる
+    変化（使える記録の増減、フォルダ・ページ名・表紙の変化。バイト列で比べる）の
+    ときだけ作り直す。章を開くたびの `touchRead`（`lastReadAt` だけ）では作り直さない。
+  - 考え方は ai/ios-reading-ux-rewrite の `BrowseIndex` と
+    ai/ios-reading-experience-rewrite（b1d5b0fb）の `recordsRevision` から取り入れた。
+    相手の欠点（`touchRead` のたびの索引と全セルの作り直し）は持ち込んでいない。
+    古い答えを返さないことは `LibraryStoreTests` の `testOfflineSurface…` /
+    `testOnlineOfflineSwitchRebuildsSurface` / `testTreeChangeWhileOfflineRebuildsSurface`
+    で、索引が `BrowseModel` と同じ答えを返すことは `BrowseIndexTests` で確かめる。
+- グリッド（`Browse/BrowseGrid.swift`）は UICollectionView + diffable data source。
+  セルの中身は従来の SwiftUI（`BrowseTileCell` / `SelfTileCell`）を
+  `UIHostingConfiguration` で載せ、棚・シリーズヘッダ・見出しも先頭のセルに入る。
+  - 以前の行分割 `LazyVStack` は、項目が増減するたびに `.id(items)` でグリッドごと
+    作り直していた（#390 の「タップが右隣に届く」対策。`.searchable` 配下の
+    `LazyVGrid` でセルの当たり判定が描画位置とずれた）。いまはセルの枠を UIKit が
+    決めるので当たり判定は枠そのもので、作り直しは要らない。項目 ID は
+    `folder|<ServerPath.key(path)>` / `self|<…>`（検索結果は節 ID を前置）で固定。
+    ASCII のパスはそのまま、NFC と NFD の綴りは別の ID になる（生のパスの ID では
+    重複として片方が落ちていた）。
+  - 更新は、ID の並びが変わったときだけ新しいスナップショットを当て（残るセルは
+    移動するだけ）、同じ ID で表示内容（名前・表紙・子の数・メタデータ）が変わった
+    項目だけ `reconfigureItems` で同じセルのまま設定し直す。`reloadItems` は使わない
+    （押している指の下でセルが差し替わる）。進捗・ダウンロード・可視性・接続状態の
+    変化はセル自身がストアを観測して描き直すので、コレクションビューには触れない。
+    接続状態はセルが `OnlineStatusStore` を観測し、その値を
+    `LibraryStore.tileUnavailable(…, isOnline:)` に渡して灰色にするかを決める
+    （接続状態だけが変わったとき `LibraryStore` は何も publish しないので、
+    以前は表示中のタイルが接続が切れても灰色にならなかった）。
+  - タップは SwiftUI の `Button` のまま（ジェスチャなので、タイルから始めた
+    ドラッグはスクロールになる。セル全体を覆う UIButton は `touchesShouldCancel`
+    で取り消されない）。UIKit の選択は切ってある。
+  - セル幅は端末のピクセルに切り捨て、列 × 幅 + 間隔が必ず幅に収まる
+    （`BrowseGridGeometry`。丸めで 1 列減る幅が無い）。
+  - セルの中（`UIHostingConfiguration`）からの提示には頼らず、一部ダウンロード
+    済みの「続き / 削除」ダイアログは `OfflinePartialPromptAction` で階層のビューに
+    渡して、そこから出す。環境オブジェクトとズーム遷移の名前空間はセルごとに
+    注入する（タイルからリーダーへの拡大遷移はセルの中でも効く）。
+  - SwiftUI は自分の ScrollView しかナビゲーションバーに知らせないので、
+    グリッドは自分をナビゲーション項目の content scroll view に登録する。これが無いと
+    下層の「この階層を検索」（引き下ろすと出る）が出せない。
+- 表紙の先読み: 表示中の範囲の先 3 行（逆方向に 1 行）の表紙を、近い順に
+  `ImagePipeline.prefetch` に渡す（`BrowsePrefetchPlan`、レイアウトのたびに計画し、
+  同じ内容なら送らない）。リクエストはセルと同じ `BrowseCover`（表紙の寸法・URL・
+  `RemoteImageView.imageRequest`）で組み立て、セルは `decodeSize` で同じ寸法を渡す
+  ので、先読みしたデコードがそのままセルのキャッシュヒットになる。リーダー表示中と、
+  グリッドがウィンドウから外れている間（リーダーのカバーや押し込んだ階層の下）は
+  先読みしない（パイプラインの先読みの集合は 1 つで、リーダーのページや押し込んだ
+  階層のグリッドが置き換える）。その間に送った集合は置き換えられたものとして扱い、
+  ウィンドウに戻ったとき（`didMoveToWindow`）とリーダーが閉じたとき
+  （`AppModel.readerPresentedChanges`。閉じたことで走る更新はこの報告より先に
+  来ることがある）に、範囲が同じでも送り直す。以前は同じ範囲なら送らなかったので、
+  リーダーを閉じた後や下の階層から戻った後は 1 行動かすまで先読みが無く、
+  外れた階層の表紙の先読みも取り続けていた。
+- 引き下ろして更新（各階層）: サーバーにライブラリを調べ直させてから
+  （`POST /api/v1/index/refresh`。断られても続ける。オフライン中は頼まない）、木を差分ではなく丸ごと取り直し、
+  可視性も取り直す（`LibraryStore.reload`）。3 秒ポーリングなどの読み込み中に引いたときは、それが
+  終わるのを待ってからもう一度取り直す（その読み込みは変更より前に出ていた
+  かもしれない）。可視性も同じで、引く前に出ていた GET では済ませない
+  （`refresh(afterChange: true)`）。
+- 検索を閉じるとルートのスクロール位置に戻る。検索中はルートのグリッドが外れるので、
+  外れるときに表示中の項目の ID と、その上端と画面上端の距離を記録し
+  （`BrowseScrollAnchor`。位置番号は使わない）、作り直したグリッドで最初に残っている
+  項目を同じ距離に置く。幅が決まるまでは復元を保留する。記録はアカウント・サーバー
+  （`host|email`）ごとで、切り替え・ログアウトで消える。レイアウト切替と画面幅の変化
+  （回転など）でも同じ仕組みで位置を保つ。
+- タイル: 2:3 カバー + 下端の進捗バー、題名、親名、44pt のダウンロードボタン。
+  長押しメニューは 読む / 最初から読む / ダウンロード・削除・停止 / 非表示・表示。
+  「読む」は、階層ならシリーズヘッダの主ボタンと同じ巻を開く（`SeriesHeader.opening`）。
+  削除は、ダウンロード画面と同じ確認（「題名 巻」を削除しますか？ と消える容量。
+  `offlineDeleteConfirmation`）を挟む。グリッドのセルは UIKit がホストするので、確認は
+  階層・検索の画面が出す（`OfflineDeletePromptAction`）。消す作品に書き込むダウンロード
+  （同じパス・その下・範囲を含む上のパス）が走っている間は、どの経路（長押しメニュー・
+  丸ボタンの一部ダウンロードのダイアログと 2 回タップ・ダウンロード画面）の削除も
+  `OfflineStore.delete` が断り、「ダウンロード中のため削除できません」と知らせる。
+  タイル/リスト/カード切替（永続化）、マルチサムネ、単一子 flatten、self-tile は従来どおり。
+- シリーズヘッダ（`seriesHeader`）: 直下に作品がある階層の先頭。「N 冊」/「全 N 話」、
+  読了数、主ボタン（`seriesPrimaryBtn`）は読み具合で変わる。読みかけの巻があれば
+  「続きから読む (<leaf> p.N)」（いちばん新しいもの）、まだ 1 冊も読んでいなければ
+  「読み始める (<最初の巻>)」、読み終えた巻があり読みかけが無ければ「次を読む
+  (<最後に読み終えた巻より後の、最初の未読の巻>)」（後ろに無ければ全体で最初の未読の巻）、
+  全部読み終えていれば「最初から読む」（`SeriesHeader.primary`）。先頭から探さないのは、
+  端末に残る位置が新しい 50 件までで、前の巻が未読に見えることがあるため。
+- 検索: サーバーのメタデータ検索（作品）に、ツリーのフォルダ名一致（NFC・大文字小文字
+  無視・最大 100 件、「フォルダ名で一致」節）を加える。フォルダ名一致はオフラインでも
+  使える（ダウンロード済みの枝のみ）。作者・タグのチップはフォルダ名一致にも当てる
+  （`BrowseModel.matchesFacets`、web の `nodeMatchesFilters` と同じ規則で `subtree_facets` を
+  見る。キーの中は OR、キーの間は AND。facets の無いフォルダは、チップがあるときは外す）。
+  作品の検索がどうなったか（`SearchModel.serverStatus`）
+  で結果の画面を出し分ける。失敗（エラー、索引の作成待ちで諦めた）は「作品の検索に
+  失敗しました」と「再試行」、オフラインで飛ばしたときは「オフライン: ダウンロード済みの
+  フォルダ名だけを検索しています」を添え、「一致する結果がありません」は検索して 0 件の
+  ときだけに使う。
+- ダウンロード画面: 作品単位にまとめ、カバー・ページ数・サイズ・状態（完了 / 2/10 冊 /
+  一部 N% / ダウンロード中 N%）。完了は作品の全巻がそろったときだけで、足りない巻が
+  あれば冊数を出す（下の階層の番外編などは別の行なので数えない）。タップで開く（シリーズヘッダの主ボタンと同じ巻）、スワイプで削除（確認付き。ダウンロード中の
+  作品は削除の代わりに停止）、上部に合計容量。
+- ツリー自動更新: web の fill-poll 相当（3s 間隔・active 時のみ、`?since=<gen>` 差分）。
+  手動「再読み込み」は /api/v1/index/refresh + 強制再取得。
+- 隠しルート: トップレベルでフィルタ + 「隠しルートを表示」トグル（web の 全表示 相当）。
+  - `VisibilityStore.refresh()` の GET は同時に 1 本。3 秒ポーリング・オンライン復帰・
+    判定待ちの画面遷移が同時に呼んでも、出ている GET を待って同じ結果を使う
+    （以前は呼ぶたびに GET を出し、後から返った古い応答も `allowDownrev` でそのまま
+    当てはめていた）。
+  - GET が出ている間に状態が変わったら（保存、全表示の切り替え、再試行、引き下ろし、
+    409、保存後の収束）、その GET が返ったあとに 1 回だけ取り直す（`afterChange`。
+    何回変わっても 1 回）。保存の前に出た GET が保存の後に返ったときは、その応答を
+    当てはめずに取り直す（非表示にしたフォルダが一瞬戻らない）。
+  - アカウントが変わったら進行中の GET を取り消し、新しいアカウントの refresh は
+    それを待たない。古い応答は当てはめない（以前からの `accountEpoch`）。
+  - 保存したスナップショットにはアプリ側のスコープ（`host|email`）も書き、boot・ログインでの
+    照合と起動時の復元はそれで行う。応答の `owner` はサーバーだけが計算できる ID なので、
+    メールアドレスとは一致しない（以前は比べていたので、起動のたびに非表示の一覧を捨て、
+    最初の GET の前に回線が切れると非表示の作品が見えていた）。
+  - 全表示では、非表示のフォルダに「非表示」、その下に「上位フォルダが非表示」、上に
+    「配下に非表示」の印を出す（web と同じ）。
+  - フォルダ名の検索結果は、サーバーの結果と同じく描画のたびに照合し直す
+    （`LibraryStore.isListed`）。
+  - 考え方は ai/ios-reading-ux-rewrite（9e322b88）の 99d8fc28・4b8a5209 から取り入れた。
+- 接続状態（`OnlineStatusStore`）: `MainTabView` が表示のたびに `start()` を呼ぶ。
+  すでにオンライン（再ログインで作り直したとき）なら何もしない — 以前は接続中に
+  戻して確認をやり直し、その間はオフラインの表示規則（ダウンロード済みだけ・
+  灰色のタイル）が当たっていた。そのときの取り直し（`onlineRecovered`）は `.task` の分岐が、
+  オフラインから上がるときは `onChange(of: online.state)` が行い、二重には走らない
+  （ai/ios-reading-ux-rewrite 1c92a733 から）。
+
+## 画像パイプライン（`Images/`）
+
+- `ImagePipeline`（actor）。読み順はメモリ → オフライン保存ファイル → ディスク
+  キャッシュ → ネットワーク。main スレッドではデコードもファイル I/O もしない。
+- 同じ URL の取得、同じ `ImageRequest` のデコードはそれぞれ 1 本にまとめる。
+  待っている全員がキャンセルし prefetch でもないときだけ下のジョブを取り消す。
+  並列上限はネットワーク 6・デコード 3、priority の高い順。
+- ImageIO で表示サイズに縮小デコード（`CGImageSourceCreateThumbnailAtIndex`）。
+  デコード前にヘッダから画素寸法を読み、`AspectRatioStore`
+  （`Application Support/bookq-aspect-ratios.json`、キーは `url.path` なので
+  `/view` と `/image` を同一視。メモリ上は `ServerPathKey` でバイト列として比べ、
+  ファイルの形式は変えていない）に記録する。記録は閲覧したページのパスで、
+  アカウントごとに分けていないので、「画像キャッシュを消去」とログアウトで
+  ファイルごと消す（`AspectRatioStore.removeAll`）。
+- メモリは `ImageMemoryCache`（上限 min(物理メモリ/8, 384MB)、メモリ警告で破棄）。
+  表紙（`/thumb/`・`thumb-sprite`。ページ一覧のサムネイルも含む）に 1/4、ページ
+  （`/view/`・`/image/`）に残りを割り当て、別々の `NSCache` に入れるので、大きな
+  ページが表紙を追い出さない（`BookqCore.ImageCacheClass` / `ImageMemoryBudget`）。
+  ページ（`ImagePageKey`）ごとに、メモリにデコードがある URL を最大 6 つ控えておき、
+  リーダーのページの仮の画像を探すのに使う（`largestOtherRendition`）。
+- ディスクは `Caches/BookqImages/<sha256(scope) 先頭16>/<sha256(url)>`、1.5GB 超で 80% まで
+  古い順に削る（書き込み 32 回に 1 回、裏で確かめる）。scope は `host|email` —
+  アカウント・サーバーごとに分かれる。
+- ETag の再検証: ディスクのファイルは、サーバーの ETag と最後に確かめた時刻を
+  拡張属性（`dev.bookq.image.etag` / `.validated`）に持つ。置き換えは一時ファイルからの
+  改名なのでバイトと ETag が一緒に入れ替わり、読み込みは 1 つの開いたファイルから
+  両方を読む。ディスクから読んだバイトが 24 時間を過ぎていたら
+  （`BookqCore.ImageRevalidationPolicy`）、そのバイトをすぐ返して表示し、裏で
+  `If-None-Match`（Bearer 付き、`BookqAPI.imageFetch`）を送る。304 なら時刻だけ
+  進め、200 で中身が変わっていればバイトを差し替えてから、その URL のデコード済みの
+  画像を捨てる（表示中の画像はそのまま、次に読み込むときから新しい画像になる）。
+  確かめるのはディスクから読んだときだけで、メモリに残っている画像は確かめない。
+  viewer-rs は `/image`・`/view`・`/thumb` の 200 に ETag を付け、一致する
+  If-None-Match に認証の確認のあと 304 を返す（`serve.rs` / `thumbs.rs`）。
+- 再検証は URL ごとに 1 本、専用の 2 枠（表示の取得と枠を取り合わない）、同時に
+  64 本まで。サーバーに届かなかったとき（通信エラー、5xx、401/403/408/429、画像で
+  ない 200）は、再検証を全体で止める（30 秒から倍々で最大 15 分、
+  `RevalidationBackoff`）。止めは積むときだけでなく枠を取った直後にも確かめるので、
+  起動直後などに一度に積まれて枠を待っていた再検証も、止めのあとは送らずに捨てる
+  （時刻は進めないので、次にディスクから読んだときにまた確かめる）。止めがかかって
+  いるあいだに返ってきた失敗（同時に出ていたもう 1 本）は数えず、止めを伸ばさない。
+  どの画像の取得でもサーバーが答えれば再開する。404 などは
+  その画像についての答えなので、バイトを残して時刻を進める。ETag の無いバイトは
+  再検証しない。
+- 古いバイトのデコードが新しいバイトの結果を上書きしないよう、メモリキャッシュは
+  URL ごとの版を持つ。取得の前に版を控え、差し替えで版が進んでいたら、そのデコードは
+  呼び出し元には返すがキャッシュには入れない。
+- 端末の中のバイトがデコードできないとき（`ByteSource`）: オフライン保存のファイル
+  なら、そのファイルには触らず、ディスクキャッシュ → ネットワークの順に読み直す。
+  ディスクキャッシュのバイトなら、そのエントリがまだ同じバイトのときだけ消して
+  （`ImageDiskCache.removeIfUnchanged`。比べて消すのを書き込みと同じロックの中で行う
+  ので、再検証が直したばかりのバイトは消さない）、ネットワークから 1 回だけ取り直す。
+  取り直したバイトは普通の取得と同じくディスクキャッシュに入るので、オフライン保存の
+  ファイルが壊れたページも、次からはディスクキャッシュから出る。読む元は先へ進む
+  だけなので、1 回の読み込みでネットワークへ行くのは多くて 1 回。ネットワークの
+  バイトがデコードできなければそこで失敗にする。そのバイトもヘッダが画像らしければ
+  ディスクキャッシュに入るので、URL と ETag の組（ETag が無ければ URL だけ）を
+  「サーバーのバイトがデコードできない」印としてプロセスの間だけ覚える（エポックが
+  進めば捨てる。`ServerPath.key` で比べる）。同じ組のディスクのバイトがデコード
+  できなくても、消しも取り直しもせずに失敗にする。印が無いと、リーダーの先読みが
+  着地のたびにそのページを全量取り直していた。ETag の違うバイト（サーバーで差し
+  替わった版）には印は効かず、上の回復の経路を通る。⚠ の再読み込み
+  （`PageImageView.retry` / `RemoteImageView`）は印を外してから読むので、サーバーで
+  直ったファイルは利用者の操作 1 回につき 1 回だけ取り直せる
+  （`ImagePipeline.forgetUndecodable`）。取り消された読み込み（デコードの枠を
+  待つ間のキャンセルなど）は `.decodeFailed` にならないので、印も付けず、消しも
+  取り直しもしない。
+  `ai/ios-reading-ux-rewrite` の `evictUndecodableBytes`（866a38fb、バイトが同じときだけ
+  消す）とオフラインの壊れたファイルの扱い（58dbe1e0）、`ai/ios-reading-experience-rewrite`
+  の壊れたディスクのファイルからネットワークへ戻る考え方（ee2c7833）を、こちらの
+  データジョブの形に合わせて入れた。
+- `configure`/`reset` で epoch を進め、それ以前に始まったジョブの結果はキャッシュに
+  書かない。設定画面に画像キャッシュの容量と消去がある。
+- 消去（`ImageDiskCache.clear`）は世代を進めてから、ルートを `BookqImages.trash-<uuid>`
+  に改名して消す。改名した時点でキャッシュは空として読まれ、削除の途中でアプリが
+  終わっても、次の起動の最初の `configure` で残りを消し切る。書き込みは一時ファイルから
+  改名で置き、その改名を世代の確認と同じロックの中で行うので、消去より前に取得を
+  始めた画像の書き込みが消去のあとに戻ってくることはない。
+- `?w=1600` の「速い層」は廃止（`/view` は jpg/png では原本を返すため二重取得になっていた）。
+
+## 性能の計測（`Perf/`）
+
+読書体験の要になる区間を、起動引数で有効にしたときだけ測る。考え方は
+ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に有効にする
+計測、signpost、HUD）と、ai/unity-ios-reader-poc 9ba8c545 の `poc/perf-fixture`
+（決定的な合成 fixture と、前提が合わなければ止める検査）から取り入れた。
+
+### 有効にする
+
+- 起動引数 `-perfMonitor`（`-perfMonitor NO` なら無効）か、環境変数
+  `BOOKQ_PERF_MONITOR=1`。プロセスにつき 1 回だけ読む（`PerfSwitch`）。
+  ```bash
+  xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080 -perfMonitor
+  ```
+  実機は Xcode のスキームの Arguments に `-perfMonitor` を足す。
+- 付けない通常の起動では `PerfMonitor.shared` が nil で、各フックは
+  `PerfMonitor.shared?.…` の nil の確認 1 回だけになる。表示リンク・HUD・signpost・
+  集計はどれも動かない。めくりの同期経路（`ReaderSession.turn`、ばねの 1 ステップ）に
+  入るのはこの確認だけ。
+- 認証・テスト用の経路とはつながっていない。Release でも有効にできる（利用者と同じ
+  ビルドを測るため）が、資格情報の注入（`-testToken` など）と `-uitestReset` は
+  `#if DEBUG` の中のままで、`PerfSwitch` はそれらを読まず、それらも `PerfSwitch` を
+  読まない。9e322b88 では `-perfSession` を付けると Release でもテスト用トークンの
+  注入と `-uitestReset` が効いた。その形は持ち込んでいない（`PerfMonitorTests`）。
+  Release のシミュレータ向けビルドで、`PerfSwitch` / `PerfMonitor` のシンボルと
+  `BOOKQ_PERF_MONITOR` の文字列は有り、`injectedTestToken` / `testSeed` /
+  `uitestResetRequested` / `wipeUITest*` のシンボルと `BOOKQ_TEST_TOKEN` /
+  `BOOKQ_UI_TEST_RESET` の文字列は無いことを `nm` と `grep -a` で確かめた。
+  後者は CI が `scripts/ios-release-hooks-check.sh` で毎回確かめる（上の
+  「テスト用のトークン注入」の段落）。
+
+### 測る区間
+
+| 区間（HUD の名前） | 始まり | 終わり |
+|---|---|---|
+| めくり（`turn`）— 入力への応答 | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム。着地は含まない（タップ・キー・VoiceOver ではばねの着地、約 0.25 秒。上の「めくり」の節。スワイプではページングの減速の着地） |
+| 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
+| 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
+| hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |
+
+- 「最初のフレーム」の時刻は、変化を置いたあとの最初の表示リンクのコールバックが
+  準備するフレームの提示時刻（`targetTimestamp`）。めくりのばねの中で行き先が画面に
+  入ったときは、そのコールバックのフレーム。コールバックが遅れて `targetTimestamp` が
+  もう過ぎているときは、同じ周期で今より後の最初のリフレッシュにする
+  （`FramePresentation`。負荷の高いシミュレータでは、遅れたコールバックの
+  `targetTimestamp` がタップより前になり、めくりがすべて無効になっていた）。
+  フェードイン（0.15 秒）は始まったフレームで数える。横向きの隣ページ表示
+  （`landscapePeek`）では行き先が最初から余白に見えているので、warm のめくりは
+  次のフレームで終わる。
+- 帯を組んだ直後（`layoutStrip` の最後）にも開くの終わりを判定する。その前に帯の
+  中の spread のページの frame を決める（`pagerScrollView.layoutIfNeeded()`。計測が
+  有効なときだけ。決めなくても同じレイアウトパスの中で決まるので、出るフレームは
+  変わらない）。開くページがメモリにある作品（閉じてすぐ開き直したとき）は
+  `configure` の中で同期に描かれ、あとからページが届いたと知らせる呼び出しが来ない
+  ため。frame が `.zero` のまま判定していたころは画面外と見なされ、open が 15 秒後に
+  timedOut になるか、最初のめくりまでの時間が open として記録されていた。
+- warm / cold: 始まった時点で画像が手元にあったか（めくり: 行き先のビットマップが
+  もうビューにある。表紙: メモリキャッシュにある）。cold は取得かデコードを待った。
+  数 ms の warm と数百 ms の cold を混ぜないよう、分けて p50 / p95 を出す。
+- 終わりまで行かなかった区間は捨てるが、数える（遅い入力ほど分布から消えて速く
+  見える偏りを避ける）: superseded（次のめくり・ジャンプが来た）、hidden（表紙が
+  出る前にセルが画面外へ）、closed（リーダーを閉じた）、interrupted（アプリが前面を
+  離れた）、timedOut（15 秒以内に出ない、または出たフレームが 15 秒より後）、
+  overflow（同時に 256 を超えた）、invalid（時刻がおかしい）。
+- 区間の対応付け・捨てる規則・百分位（nearest-rank。補間しない）は BookqCore の
+  `PerfRecorder` / `PerfSummary` / `FrameHitchDetector` / `FramePresentation` /
+  `PerfReport`（`PerfMetricsTests`）。百分位は指標ごとに直近 2048 件、件数は全件。
+- アプリ側の印は最小限: `ReaderSession.turn` と `close`、`ReaderPagerController`
+  （`PerfReaderProbe` として spread のビットマップと画面内かを答え、ページが届いた・
+  帯を組んだ・帯が動いた・スワイプを離したときに知らせる）、`BrowseGrid` の
+  `willDisplay` / `didEndDisplaying`、`RemoteImageView.present`、`AppModel.openWork`。
+
+### 出力と見方
+
+- HUD: 画面左下の小さな別ウィンドウ（タッチは下へ素通りし、アプリのレイアウト・
+  セーフエリア・ステータスバーに関わらない）。めくり・開く・表紙・hitch の件数、
+  p50、p95（ms）、warm / cold、捨てた数と、環境（リフレッシュレート・発熱・
+  低電力モード）。0.5 秒ごとに、変わったときだけ書き換える。アクセシビリティ
+  識別子は `perfHUD`、value は機械可読の要約
+  （`turn:n=…,p50=…,p95=…,warm=…,warmP95=…,cold=…,coldP95=…,drop=…,drop.<理由>=…;open:…;cover:…;hitch:…,msPerS=…;env:hz=…,thermal=…,lowPower=…`）。
+- ログ: 5 秒ごと（変わったとき）と前面を離れるときに、同じ要約を
+  subsystem `dev.bookq.reader`・category `perf` の notice で出す。
+  ```bash
+  xcrun simctl spawn <udid> log stream --level info \
+    --predicate 'subsystem == "dev.bookq.reader" AND category == "perf"'
+  ```
+- Instruments: os_signpost の区間 `PageTurn`（入力の種類 `command` / `swipe`）、
+  `ReaderOpen`、`CoverShown`（`warm` / `cold`）と、イベント `Hitch`（長さ）。
+  Instruments の「os_signpost」インストゥルメントで subsystem `dev.bookq.reader` を
+  選ぶ（Logging テンプレートにも入っている）。区間の終わりには結果
+  （`warm 12.3 ms`、`dropped superseded` など）が付く。Instruments の区間は変化を
+  載せたフレームのコールバックの時点で閉じるので、HUD の値（そのフレームの
+  提示時刻まで）より最大 1 フレーム短い。描画側の遅れと実際の提示は、同じ記録に
+  Animation Hitches を重ねて確かめる。
+- 計測の影響: 有効な間は表示リンクが 120Hz を要求し続け（ProMotion が下がらない）、
+  HUD が書き換わる。数値は有効にした状態どうしで比べる。シミュレータの数値は Mac の
+  負荷に引きずられ、実機の代わりにはならない。
+
+### 自動での測り方と fixture
+
+- `BookqUITests/PerfUITests` が `-perfMonitor` で起動し、作品を開いて、左タップで
+  進み、右タップで戻り、スワイプで進み、HUD の要約を読む。CI（3 ページの fixture）では
+  スモークテストで、開くとめくりが数えられたこと（標本か捨てた数）だけを確かめ、
+  時間は検査しない。漫画らしいライブラリに向けると計測になり、要約が
+  `PERF_SUMMARY …` としてログに出て xcresult にも添付される（`TURNS` 回進み、その
+  半分戻り、`SWIPES` 回スワイプで進む。入力が巻の終わりを越えると読了カードに
+  吸われるので、ページ数に収まるように選ぶ）:
+  ```bash
+  TEST_RUNNER_BOOKQ_UI_TEST_SERVER_URL=http://127.0.0.1:8112 \
+  TEST_RUNNER_BOOKQ_PERF_DRILL='長編' TEST_RUNNER_BOOKQ_PERF_WORK='長編/第1巻' \
+  TEST_RUNNER_BOOKQ_PERF_TURNS=20 TEST_RUNNER_BOOKQ_PERF_SWIPES=10 \
+    xcodebuild test -project ios/Bookq.xcodeproj -scheme Bookq \
+      -destination 'platform=iOS Simulator,name=iPhone 17' \
+      -only-testing:BookqUITests/PerfUITests
+  ```
+- 決定的な fixture: `scripts/ios-perf-fixture.py`（依存は `uv` のスクリプト
+  メタデータで Python 3.12・Pillow 13.0.0 に固定）。1200×1700 のグレースケール JPEG
+  で、コマ枠・スクリーントーン・集中線・吹き出しを、パスの sha256 から作った種で
+  描く（Python の `hash()` は使わない）。`長編/第1巻..第3巻`（24 ページ × 3）、
+  `短編`（12 ページ、7 ページ目は見開き）、`作品01..作品24`
+  （表紙用に 1 ページずつ）の 108 ファイル・約 56MiB。
+  ```bash
+  uv run scripts/ios-perf-fixture.py /path/to/empty-dir     # 作って検査
+  uv run scripts/ios-perf-fixture.py --check /path/to/tree  # 既存の木を検査
+  ```
+  全ファイルのパスと sha256 から作った digest が、スクリプトに固定した値と一致しな
+  ければ終了コード 2 で止まる（別の Pillow・libjpeg・Python で作った木で測った数は
+  比べられない）。digest は macOS arm64 で固定した。意図して変えたときは
+  `--print-digest` で作り直して固定し直す。
+
+### 測った値（2026-12-18、シミュレータ）
+
+iPhone 17 シミュレータ（iOS 27.2、60Hz）、Debug ビルド、`viewer-rs`（debug ビルド、
+TEST_MODE、127.0.0.1）、ライブラリは 1200×1700 の JPEG の漫画らしい合成ページ。
+`PerfUITests` で 27 ページの巻を開き、左タップで 24 回進み、右タップで 12 回戻り、
+スワイプで 10 回進んだ（入力の間隔は約 1 秒）。ホストは他の作業で load average が
+400〜900 あり、hitch と表紙の時間はその影響を強く受けている。シミュレータの値で、
+実機の代わりにはならない。
+
+| 区間 | 件数 | p50 | p95 | 備考 |
+|---|---|---|---|---|
+| めくり | 46（warm 46、cold 0、捨てた 0） | 15.8 ms | 16.0 ms | 約 1 フレーム。入力から行き先が映り始めるまでで、着地ではない。1 秒間隔では先読みが間に合い、全件 warm |
+| 開く | 1 | 248 ms | — | |
+| 表紙 | 7（cold 7） | 5211 ms | 5217 ms | `-uitestReset` で端末のキャッシュを消し、サーバーも初回の `/thumb` 生成 |
+| hitch | 91 | 34.5 ms | 148.8 ms | 116.5 ms/s、最大 2864 ms |
+
+同じ条件で別の巻（23 ページ）を測った回では cold のめくりが 4 件あり、p50 166 ms・
+p95 749 ms だった（その回は入力が巻の終わりを越え、読了カードに吸われた入力が
+あったので、全体の件数は比べない）。
+
+`scripts/ios-perf-fixture.py` の木（digest `7795c54c…`）で、`長編/第1巻`（24 ページ）を
+左タップ 20 回・右タップ 10 回・スワイプ 10 回（load average 約 470）:
+
+| 区間 | 件数 | p50 | p95 | 備考 |
+|---|---|---|---|---|
+| めくり | 40（warm 40、cold 0、捨てた 0） | 15.8 ms | 15.9 ms | |
+| 開く | 1 | 149 ms | — | |
+| 表紙 | 29（warm 16、cold 13） | 31.8 ms | 1387 ms | warm p95 33 ms、cold p50 432 ms・p95 1388 ms |
+| hitch | 104 | 34.4 ms | 139.4 ms | 58.6 ms/s |
+
+1 秒に 1 回ほどのめくりでは先読みが間に合い、どの回も入力の次のフレームで行き先が映り始めた（ばねの着地はその約 0.25 秒後）。
+cold のめくりを測るには先読みより速くめくる必要があり、XCUITest の入力の間隔
+（約 1 秒）ではほぼ起きない。実機で指で速くめくるときに測る。
 
 ## オフラインDL（web parity: `offline-core.js` + `storeAdapter.js`）
 
 - 作品タイル/行の右上円ボタン（`OfflineButton` = web `offlineControlsHtml` 相当）。
   状態機械: idle ↓ / listing 回転弧 / downloading 進捗リング+■ / stopping /
-  partial ↓◯(黄) / complete ✓(緑) / confirm-delete 🗑(赤) / deleting。
+  partial ↓◯(アクセント色) / complete ✓(緑) / confirm-delete 🗑(赤) / deleting。
 - タップ: idle→即DL / downloading→中断(部分保持→partial) / partial→
   「続きをDL or 削除」シート / complete→確認armed(3s)→再タップで削除。
 - 列挙: leaf フォルダをツリーから展開（親が直接画像を持つ場合は自身も leaf）。
   各 leaf を `/api/v1/images?folder=` で listing → `/view/`（原本設定時 `/image/`）で
-  `Documents/BookqOffline/<enc(folder)>/<name>` へ逐次保存。
-  records は leaf 毎に works.json へ永続化 {pageCount,cachedCount,bytes,names,…}。
-- 読み出し: `RemoteImageLoader` が remote URL (`/view/`,`/image/`,`/thumb/`) を
-  folder+name に戻してローカル優先（SW cache-first 相当）。Reader の leaf
-  listing も `/api/v1/images` 失敗時は record の names ∩ 実在ファイルで代替。
+  `Documents/BookqOffline/<scope>/<leafDirectory(folder)>/<pageFile(name)>` へ逐次保存
+  （名前の規則は BookqCore の `OfflineStorageName`）。
+  - leaf のディレクトリ名は leaf のバイト列のパーセントエンコード（NFC と NFD の綴りは
+    別のディレクトリ）。日本語は 1 文字 9 バイトになり、ファイル名の上限（APFS は
+    正準分解した UTF-16 で 255。実測）を 29 文字ほどで超えて `createDirectory` が
+    POSIX 63（File name too long）で失敗し「DL失敗」になっていたので、上限を超える
+    ときだけ `+` と UTF-8 バイト列の SHA-256（16 進 64 桁）の固定長の名前にする。
+    `+` はパーセントエンコードで必ず `%2B` になるので、どの leaf の名前とも重ならない。
+    収まる名前は前と同じなので、既存のダウンロードは移動も改名もせずそのまま読め、
+    古いビルドも同じ場所を見る。古いビルドは自分の記録（`works.json`）にある
+    ディレクトリしか開かないので、`+` の名前を自分のものと取り違えない
+    （ai/ios-reading-ux-rewrite の OfflinePathEncoding の考え方。全部をハッシュの名前に
+    移して別のルートに置く形は、既存の保存の読み方が 2 通りになるので取らない）。
+  - ページのファイル名は一覧のまま（アーカイブの `sub/p.jpg` はサブディレクトリ）。
+    要素のどれかが上限を超えるか、空・`.`・`..` のときだけ、名前全体を同じ形の固定長の
+    1 ファイルにする。サーバーのファイル名は収まるが、アーカイブのエントリーは収まら
+    ないことがあり、`..` を含む名前は leaf の外（`works-v2.json` の隣）に書いていた。
+    パス全体の上限（PATH_MAX 1024 バイト）は見ていない。
+  - 1 つの leaf の一覧に、正規化だけが違う名前（NFC の「ガ.jpg」と NFD の「ガ.jpg」）が
+    あると、APFS（正規化を区別しない）では同じ 1 ファイルになる。一覧のまま保存すると、
+    2 つ目は 1 つ目のファイルを見つけて取得せずに保存済みと数え、オンラインでも 1 つ目の
+    画像を出していた。そうした名前（`OfflineStorageName.normalizationTwins`。組の
+    全部の綴り）だけを、名前全体の固定長の 1 ファイルに保存し、どれをそうしたかを
+    記録の `hashedNames`（バイト列で比べる）に書く。`fileURL`・`downloadedNames`・
+    `candidateFile`（`OfflineFileIndex` は leaf ごとの `hashedNames` を持つ）は記録に
+    従って保存先を選ぶ。組の全部を固定長にするのは、一覧の順や、前のダウンロードが
+    どちらの綴りを一覧のまま保存したかで行き先が変わらないようにするため。
+    `hashedNames` の無い記録（それより前の記録・v1 から読んだ記録）は全部一覧のままの
+    場所を見るので、既存のダウンロードは移動しない（組を含む古いダウンロードは、消して
+    ダウンロードし直すと直る）。大文字小文字は畳まない（端末の APFS は区別する）。
+  - `dirURL`・`fileURL`・`candidateFile`（`OfflineFileIndex`）・`pruneOrphans`・`delete`
+    はどれも同じ関数で名前を引く。
+
+  records は leaf 毎に `works-v2.json` へ永続化
+  `{"version":2,"records":{<ServerPath.key(leaf)>: {folder,pageCount,cachedCount,bytes,names,…}}}`。
+  v2 が無いスコープは最初の読み込みで v1 の `works.json`（生のパスがキー）を読んで
+  v2 に書き、v1 は書き換えない（古いビルドに戻すと v1 の時点の記録が見える。その後の
+  ダウンロードのファイルは古いビルドからは記録の無いディレクトリになるだけ）。
+  逆の向き（新しいビルド→古いビルド→新しいビルド）では、古いビルドがその間に
+  ダウンロードした作品は v1 にしか記録されない。v2 があるスコープでも読み込みのたびに
+  v1 を読み、v2 に記録の無い leaf（バイト列で比べる）のうち、ディレクトリが実在して
+  `cachedCount > 0` のものを、実際にあるページを数え直して v2 に取り込む（v1 は書き換えない。
+  数え直さないと、削除して途中まで落とし直した作品が v1 の記録で「完了」に戻る）。これが無いと、その
+  作品はタイル・ダウンロード一覧・設定の合計のどれにも出ず、消す操作もできないまま
+  容量だけを使っていた。新しいビルドで消した作品はディレクトリも消えているので
+  戻ってこない。v2 にある leaf は v2 の記録のまま（古いビルドが続きをダウンロード
+  していても数は v2 のまま。読むときはファイルの実在で決まる）。
+- スコープ（`host|email`）: 記録・ファイル・保存先は `lastScope`（`scopeChanged()` だけが
+  動かす）のディレクトリで決める。`scopeProvider` が先に変わっても（トークン更新で
+  アカウントが変わり、切り替えがまだ届いていない間）、保存は読み込んだスコープに行く。
+  ダウンロードは始めたときのスコープに結び付く（`Job`: id・スコープ・そのディレクトリ。
+  ai/ios-reading-ux-rewrite の 50a1ac52 の考え方）。`scopeChanged()` は追跡をやめて
+  キャンセルするだけで待たないので、キャンセルが届くまでに返ってきたページと途中までの
+  記録は、始めたスコープのディレクトリとその `works-v2.json` に書き、新しいスコープの
+  記録とメモリには入れない（同じスコープに戻っていればメモリの記録に書く）。
+  後片付け（ダウンロード中・進捗の表示、トースト）は、まだ追跡しているジョブだけが
+  行うので、次のスコープで始めた同じパスのダウンロードを消さない。リクエストの前にも
+  追跡を確かめるので、追跡が外れたジョブは次のアカウントの API を使わない。
+- 読み出し: `ImagePipeline` が remote URL (`/view/`,`/image/`,`/thumb/`) を
+  `OfflineFileIndex.candidateFile(for:)` で folder+name に戻してローカル優先。
+  索引は `OfflineStore` が records とスコープの変化のたびに作り直すスナップショット
+  （ロック付き）で、パイプラインはメインアクターを待たずに引き、ファイルの存在は
+  読み込み（メインスレッド外）で確かめる
+  （SW cache-first 相当。パスは `percentEncodedPath` を 1 回だけデコードするので
+  `%` を含むファイル名も一致する）。Reader の leaf listing も `/api/v1/images`
+  失敗時は record の names ∩ 実在ファイルで代替する。listing を 4 秒で打ち切って
+  ダウンロード済みの名前で開くのは、章の全ページを保存してあるとき
+  （`OfflineStore.isFullyDownloaded`）か、端末がオフラインのときだけ。オンラインで一部だけ
+  保存した章は listing を 15 秒まで待つ（4 秒で打ち切ると、遅いサーバーでは保存済みのページだけの
+  短い章を黙って開き、その短い総ページ数を読書位置に残していた。上限が無いと、状態がまだオンラインの
+  まま回線が切れたときに、リクエストの既定の 60 秒まで待っていた）。
+- ダウンロード中の描き直し: `OfflineStore` は `@Observable` で、ビューは読んだ
+  プロパティが変わったときだけ描き直す。ダウンロードはページごとに `progressPct` を
+  書くので、それを読むのは進捗リングを出しているボタン（`OfflineButton` はリングを
+  出す間だけ読む）とダウンロード画面の行のバー（`DownloadRowProgress`）だけにする。
+  ライブラリの階層・メニューの容量表示（`OfflineStorageMenuRow`）・リーダーは
+  進捗を読まないので、ページでは描き直さない。`ObservableObject` だったときは、
+  1 ページごとにストアを持つ全ビューが無効になり、各階層がグリッドを組み直して
+  （`BrowseGridCoordinator.update`。全項目の signature・差分・header の reconfigure）、
+  リーダーの下でも走り続けていた。シミュレータでの計測（1228 作品・Debug）では、
+  ダウンロード中の hitch が待機で約 12 倍、読書で約 4 倍になり、速い回線ではダウンロード
+  そのものも主スレッドで頭打ちになっていた（44.7 ページ/秒。観測をやめると 405）。
+  オフライン中の階層の絞り込みは `recordsRevision` を読むので、記録が変われば描き直す。
+- 主スレッドの外で行うこと: ページの保存（保存済みかの確認・取得・`createDirectory`・
+  アトミックな書き込み）は `OfflineStore.savePage`（nonisolated）で行い、主スレッドに
+  戻るのはページの数と進捗だけ。`works-v2.json` の書き込みは `OfflineRecordsWriter`
+  （全ストア・全スコープで 1 本の直列キュー）が行う。書き込みは作った順に着き、
+  まだ待っている書き込みは同じスコープの新しいもので置き換わる。記録を読む
+  `readRecords`（起動・スコープの切り替え・別スコープへの記録）はキューを待ってから
+  読むので、古いファイルを読まない。起動時の移行の書き込みと `pruneOrphans` は今までどおり
+  書き終わるまで待つ。アプリがバックグラウンドに入るとき（`RootView`）もキューを待つ。
+  作品を開いたときの `lastReadAt` は全章をまとめて 1 回だけ書き換える
+  （`touchRead(leaves:)`）。
 - オフライン起動: ツリーは最終成功取得を Application Support に snapshot
   (`tree-<host>.json`)。boot probe（`/api/v1/version`）失敗でも snapshot があれば `.ready` で
   ライブラリを開き、ダウンロード済み作品を読める（web の SW cache parity）。
@@ -248,15 +982,21 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   （`PairModel.chapterRange` で現在 chapterFolder の spread 範囲に
   スコープ）、offset/入替トグル。leader が閉じると
   SET_ACTIVITY selecting。
-- `LibraryView` — leader+paired の作品タップは OPEN_WORK intent に
+- `AppModel.openWork` — leader+paired の作品タップは OPEN_WORK intent に
   ルーティング（solo リーダーは開かない）。phase→reading で
-  PairedReaderView が全画面自動表示、手動 dismiss は workEpoch 毎に
-  記憶され「同期中」バナーから再入室。
+  PairedReaderView が `MainTabView` の同じ cover に全画面表示（solo リーダー
+  表示中は閉じた後）、手動 dismiss は workEpoch 毎に `AppModel` が記憶し
+  「同期中」バナーから再入室。ペアリーダーは従来の `ZoomableScrollView` を使い、
+  新エンジンへの統合は後続。`ZoomableScrollView` は transform で拡大するため、
+  拡大が止まった倍率を `onZoomSettled` で受け取り、ソロリーダーと同じ規則
+  （`DecodeMath.zoomResolutionFactor`: 1.5 倍以上で box × min(倍率, 3)）で
+  `RemoteImageView(resolutionScale:)` に再デコードさせる。拡大状態はページごとに
+  持ち、そのページの拡大コンテナが消えたら捨てる（`PairedPageZoom`）。
 
 ## 外部ディスプレイ投影（USB-C → モニタ）
 
 - iOS 27+ の `ExternalNonInteractiveAccessory`（SwiftUI `.sceneAccessory`）
-  を `ReaderView` に宣言。システムが接続ディスプレイに accessory シーンを
+  を `ReaderScreen` に宣言。システムが接続ディスプレイに accessory シーンを
   作成して投影（ミラーリング解除）。非対話のため操作は端末側のみ。
 - 発動: リーダー表示中にディスプレイ接続すると自動投影（accessory の
   `isEnabled` = `userEnabled` 既定 ON）。リーダー内クロームの tv ボタンで
@@ -272,12 +1012,22 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   残るため（TV では端クリップの可能性あり）。
 - `ExternalDisplayRootView`/`ExternalReaderView` は端末リーダーと同じ
   規則で描画（外部 geometry から pageMode 決定、`work.withMode` で
-  spread 再構成、`ReaderWork.spreadFit` 共有、RTL、chrome/gesture なし）。
-  画像は `RemoteImageLoader.shared` のキャッシュをそのまま共用。
+  spread 再構成、`ReaderWork.spreadFit` 共有、読む方向は `Presentation.direction`、
+  chrome/gesture なし）。見開きの 2 ページの間と横向き単ページの左右の
+  隣ページとの間は、外部ディスプレイの 1 デバイスピクセル
+  （`ExternalReaderView.gap(scale:)`、SwiftUI の `displayScale` から。端末の
+  リーダーの `ReaderSession.pageGap(scale:)` と同じ規則）。横向き単ページの
+  隣ページは、読書設定「単ページで前後のページを見せる」（`Presentation.landscapePeek`）が
+  オンの間だけ出す（`ExternalReaderView.showsNeighbors`）。
+  画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。
-- `ReaderView` が `Presentation`（work/currentIdx/pageAR/spreadOffset/
-  landscapeSpread/urlFor）を `ExternalDisplayStore.shared` に公開。
+- `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/spreadOffset/
+  landscapeSpread/landscapePeek/direction/urlFor）を `ExternalDisplayStore.shared` に公開。
+  リーダー本体（`ReaderSessionView`）は `ExternalDisplayStore` を observe しない。observe するのは
+  tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier`（`userEnabled` を読み、
+  接続の可否は `onAvailabilityChange` でストアに報告する）で、modifier が公開のたびに描き直しても、
+  渡された中身のリーダーは描き直さない。
   paired（dual-reader）中は投影しない（solo リーダーのみ）。
 - iOS <27 では accessory API が無いため外部投影は無効（tv ボタン非表示）。
 
@@ -289,6 +1039,23 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 - idb の HID 注入では swipe/pinch が成立しないため実機 QA が必要
 - 外部ディスプレイはシミュレータで生成できないため投影経路は実機 QA のみ
   （単体テストは state machine/レイアウト helper のみカバー）
+- ページ寸法の `sizes` は、サーバー側の変更 #735 が入ったサーバーだけが返す（このツリーの
+  サーバーは返さない）。返さないサーバー、書庫・PDF、寸法が取れなかったページは、直前の
+  実測値（既定 0.7）で仮配置してデコード時に直す
+- 横向き単ページの隣ページ表示では、全スロットの幅が今のページの幅なので、形の違う
+  ページ（縦長の本に混ざった見開きのスキャンなど）が隣にあると、隣ページは縮んで低く
+  見え、逆の組み合わせでは隙間が 1px より広く空く。着地すると幅を測り直して組み直す。
+  spread ごとにスロット幅を変えるとページングを自前で組むことになるので、見開きのスキャンが
+  混ざる本に限った見た目の制約として受け入れている（依頼者の判断）
+- 縦スクロール（webtoon）モード、バックグラウンドダウンロード、ペアリーダーの
+  新エンジン統合は未対応
+- 1 つのフォルダの中に、正規化だけが違う 2 つのページ名（NFC と NFD）があるとき、
+  この扱いを入れる前にダウンロードした分は 1 つのファイルを共有したまま（記録に
+  `hashedNames` が無いので一覧のままの場所を見る）。消してダウンロードし直すと
+  別々のファイルになる
+- NFC と NFD のフォルダを並べた UI テストの fixture は作れない。macOS の APFS が
+  2 つ目の作成を「File exists」で断るため（CI も macOS）。区別は単体テスト
+  （`ServerPathTests` / `ServerPathIdentityTests`）で確かめる
 
 ## テスト
 
@@ -299,13 +1066,49 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   `-testToken` 起動引数で TEST_MODE サーバーへ直接接続する（fixture は
   android.yml と同じ合成木: Series/vol1+vol2, Other）。`-uitestReset`
   （または `BOOKQ_UI_TEST_RESET`）で起動毎に永続状態を初期化する —
-  ローカルの読書位置・pair-sync・レイアウト設定を init で wipe し、
-  Documents/ 配下のオフラインダウンロードとサーバー側の
-  reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
+  ローカルの読書位置・pair-sync・レイアウト設定・読書設定（`bookq.reader.*`）を
+  init で wipe し、Documents/ 配下のオフラインダウンロード、画像キャッシュ
+  （`Caches/BookqImages`・アスペクト比ストア）、ライブラリの木のスナップショット
+  （Application Support の `tree-<host>.json`。前のテストの木が最初の描画に出ないよう、
+  `LibraryStore` を作る前に消す。`ai/ios-reading-ux-rewrite` 9e322b88 の 935600a8）
+  とサーバー側の reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
   テスト間の状態持ち越しによるフレーク防止（#551）。タップ対象は
-  `tile:<path>` / `selfTile:<path>` / `readerClose` / `readerCounter` /
-  `layoutMenuBtn` / `offlineBtn:<path>` 等の accessibilityIdentifier
-  （Android の testTag 相当。Browse/Search/Reader/Offline の主要操作をカバー）。
+  `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
+  `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
+  `readerOverviewBtn` / `overviewCell:<idx>` / `layoutMenuBtn` /
+  `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
+  リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に
+  中央をタップして表示させる。
+- 性能の計測は `PerfMonitorTests`（スイッチが自分の引数だけを読むこと、実際の
+  セッションとページャーで開く・cold と warm のめくり・ジャンプでの superseded・
+  閉じたときの closed が数えられること、開くページがメモリにある作品を開くと次の
+  フレームで終わること）、`BrowseGridHostTests` の表紙の区間、
+  `PerfUITests`（上の「性能の計測」）で確かめる。
+- ブラウズのグリッドは `BrowseGridHostTests`（実際のウィンドウに載せ、更新で
+  セルが差し替わらないこと・作り直したグリッドで ID から位置が戻ること・先読みの
+  中身・覆われて戻ったときとリーダーが閉じたときに同じ範囲を送り直すこと・
+  接続が切れたら表示中のタイルがその場で灰色になり戻れば元に戻ること）と
+  UI テスト（項目を絞って戻したあとのタップが正しいタイルに届くこと＝
+  #390 の回帰防止、長押しメニュー、引き下ろして更新）で確かめる。
+- 画像は `ImagePipelineTests`（取得とデコードのまとめ、エポック、ETag の再検証、
+  壊れたバイトからの回復、ヘッダだけの JPEG（最初の SOS の手前で切って EOI を
+  付けたもの。`looksLikeImage` は通るがデコードできない）をサーバーが返すときに
+  読み込みを繰り返しても取り直さないこと、EXIF の向き（Orientation=6 の JPEG が表示用のデコードでも
+  原寸でも縦長になる）、用途ごとの縮小の上限（表紙・ページ・3 倍の拡大・原寸を
+  1 枚の大きい画像で）、ディスクキャッシュの LRU（更新時刻を明示的に決めて古い順に
+  消えること、読み込みが使用として数えられること））、`ImageMemoryCacheTests`、
+  `PageImageViewTests`。裏で走るディスクへの書き込みと再検証は、時間で待たず
+  `ImagePipeline.drainBackgroundWorkForTesting` で待ちきってから確かめる
+  （200ms 待つだけのテストは、書き込みが遅ければ保存されていても通ってしまう）。
+  `waitUntil` のポーリングは、取得が始まった・取り消しが届いたなど、待ちきる口の
+  無い出来事にだけ使う。EXIF・LRU・保存しない判定のテストは、それぞれ対応する
+  処理を壊した版で落ちることを確かめた。`ai/ios-reading-experience-rewrite`
+  b1d5b0fb の `RemoteImageLoaderTests`（向き・LRU・`flushPendingWorkForTesting`）と
+  `ai/ios-reading-ux-rewrite` ffc548a3 の用途ごとの縮小のテストの考え方を取り入れた。
+- 単体テストのホストはシミュレータの `UserDefaults.standard` を共有する。
+  アプリを `-serverURL` 付きで起動したことのあるシミュレータでは値が残るため、
+  `AppModelTests` は setUp で `serverURL` を消す（CI はスクリプトが専用シミュレータを
+  毎回掃除する）。
 - CI: `.github/workflows/ios.yml`（`xcode-27` イメージ = Xcode 27 /
   iOS 27 SDK 搭載の arm64 runner。2026-10-15 に GA、ベース OS は
   macOS 27。GitHub は Xcode メジャーバージョン軸のイメージ体系に
@@ -322,12 +1125,23 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   がシミュレータ選択（iPhone 13 優先・最新 runtime へフォールバック）→
   DerivedData キャッシュ → `build-for-testing` → `BookqTests` →
   `BookqUITests` を一括実行し、xcresult + サーバーログを artifact 化する。
+  失敗したときに 1 回だけ再試行するのは infra の失敗（端末の複製・起動・転送）
+  のときだけ。xcresult の失敗の文言で判定する側はタイムアウトの文言を含めない
+  （製品のタイムアウトを再試行すると、遅い・壊れた画面が 2 回目に通って回帰を
+  隠すため）。コンソールの文言で判定する側の "timed out waiting" /
+  "encountered an error" は広く、テストの失敗が出す文言でも当たりうる
+  （スクリプトのコメント参照。判定は変えていない）。
   実行時間はジョブサマリに記録される（macOS 分は ubuntu の約10倍のため、
   required 化の判断材料とする）。
+  テストのあと、同じ DerivedData に Release のシミュレータ向けビルドを作り、
+  `scripts/ios-release-hooks-check.sh` でテスト用の入口（`-testToken`・
+  `-uitestReset`・`testSeed`）が Release に無く、Debug に有ることを確かめる
+  （「認証」の節）。ローカルでも同じ `xcodebuild build -configuration Release
+  -sdk iphonesimulator … CODE_SIGNING_ALLOWED=NO` とスクリプトで再現できる。
   **SDK ゲート**: アプリは iOS 27 SDK のシンボル
   （`ExternalNonInteractiveAccessory` / `sceneAccessory`、
   `ios/Bookq/External/`）を使うため、runner の iPhoneOS SDK が 27 未満
   ならテストはスキップされる（`#available` は実行時ガードのみで
   コンパイルには SDK 自体が必要）。イメージが再指向・退行した場合の
   安全網としてゲートは残してある。
-  ローカル再現は `.github/scripts/ios-ui-test.sh`。
+  ローカル再現は `.github/scripts/ios-ui-test.sh`（BookqCore は別に `swift test`）。

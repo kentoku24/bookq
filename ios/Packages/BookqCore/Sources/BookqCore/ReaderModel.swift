@@ -135,6 +135,24 @@ public enum PageTurnMath {
         return nil
     }
 
+    /// Deceleration rate (per millisecond) a release's momentum is
+    /// projected with to get `commitDirection`'s `predicted` end:
+    /// UIScrollView's normal rate — how far the content would coast if the
+    /// finger let go of a freely scrolling view, whatever deceleration the
+    /// pager itself snaps with.
+    public static let flickDecelerationRate: CGFloat = 0.998
+
+    /// Coasting distance (pt) after a release at `velocity` (pt/s) under
+    /// `decelerationRate`: UIScrollView's per-millisecond exponential
+    /// deceleration summed over the coast, v/1000 × r / (1 − r) (WWDC18
+    /// "Designing Fluid Interfaces"). Signed like `velocity`; 0 for a
+    /// non-finite velocity or a rate outside (0, 1).
+    public static func projectedDistance(velocity: CGFloat,
+                                         decelerationRate: CGFloat = flickDecelerationRate)
+        -> CGFloat {
+        guard velocity.isFinite, decelerationRate > 0, decelerationRate < 1 else { return 0 }
+        return velocity / 1000 * decelerationRate / (1 - decelerationRate)
+    }
 }
 
 public struct ReaderWork: Equatable {
@@ -156,12 +174,12 @@ public struct ReaderWork: Equatable {
     /// Depth guard parity with `SIBLING_AUTOLOAD_MIN_DEPTH = 2`: a folder at
     /// raw depth < 2 never concatenates siblings (web/server parity, #274).
     public static func siblingLeaves(of path: String, in roots: [TreeNode]) -> [(node: TreeNode, path: String)]? {
-        guard path.split(separator: "/").count - 1 >= 2 else { return nil }
+        guard ServerPath.components(path, omittingEmpty: true).count - 1 >= 2 else { return nil }
         func walk(_ nodes: [TreeNode], _ parent: String) -> [(node: TreeNode, path: String)]? {
             for n in nodes where n.isFolder {
                 let full = parent.isEmpty ? n.name : parent + "/" + n.name
                 for c in n.children ?? [] {
-                    if full + "/" + c.name == path {
+                    if ServerPath.same(full + "/" + c.name, path) {
                         return (n.children ?? []).map { ($0, full + "/" + $0.name) }
                     }
                 }
