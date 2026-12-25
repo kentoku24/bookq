@@ -151,6 +151,10 @@ final class PairStore: ObservableObject {
             }
         }
     }
+    /// A pair to go back to is kept on the device (`bootResume` takes it up).
+    var hasSavedMember: Bool { credStore != nil }
+    /// The UserDefaults key it is kept under.
+    var savedMemberKey: String { persistKey() }
 
     init(url: @escaping () -> URL?, token: @escaping () -> String?,
          transportFactory: @escaping () -> PairTransporting = { PairSocket() },

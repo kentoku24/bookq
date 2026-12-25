@@ -983,6 +983,51 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(progress.entries["Long"]?.total, 10)
     }
 
+    /// A book opened at its saved page and closed without a turn (every
+    /// launch opens one) stays as old as it was, and nothing is sent.
+    func testOpeningAtTheSavedPageAndClosingKeepsTheRecord() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+        let host = "resume-\(UUID().uuidString.lowercased())"
+        let sync = ProgressSync(api: StubURLProtocol.api(host: host))
+        sync.sleep = { _ in }
+        progress.attach(sync)
+        defer { progress.attach(nil) }
+        func puts() -> Int {
+            StubURLProtocol.requests.filter {
+                $0.request.url?.host == host && $0.request.httpMethod == "PUT"
+            }.count
+        }
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long")
+        XCTAssertEqual(s.currentIdx, 2)
+        s.close()
+        await settle()
+        XCTAssertEqual(progress.entries["Long"]?.page, 2)
+        XCTAssertEqual(progress.entries["Long"]?.ts, 1000)
+        XCTAssertEqual(puts(), 0)
+
+        // The count above sees a position that is sent.
+        progress.record(path: "Long", page: 3, total: 10)
+        let sent = await eventually { puts() == 1 }
+        XCTAssertTrue(sent)
+    }
+
+    /// A server switch closes the reader after the store has moved to the
+    /// next account: its last save must not put the book there.
+    func testAReaderClosedAfterAnAccountChangeSavesNothing() async {
+        var scope = Self.scope
+        progress = ReadingProgressStore(scopeProvider: { scope })
+        let s = await loaded("Long")
+        s.turn(.next)
+        scope = "reader-session.next|anon"
+        defer {
+            UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: scope))
+        }
+        progress.scopeChanged()
+        s.close()
+        XCTAssertTrue(progress.entries.isEmpty)
+    }
+
     /// The external display moves with the counter — at the start of an
     /// animated turn, not when the strip settles (~0.4 s later per tap,
     /// and never through a burst of taps, whose spring never settles in

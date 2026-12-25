@@ -205,6 +205,8 @@ final class ReaderSession {
     @ObservationIgnored private var sizeChapter: Int?
     /// In-flight size requests, cancelled on close.
     @ObservationIgnored private var sizeTasks: [Task<Void, Never>] = []
+    /// Whose positions this reader reads and saves (`saveNow`).
+    @ObservationIgnored private let progressScope: String?
     @ObservationIgnored private let selectionFeedback: UISelectionFeedbackGenerator
     @ObservationIgnored private let edgeFeedback: UIImpactFeedbackGenerator
 
@@ -214,6 +216,7 @@ final class ReaderSession {
         self.deps = deps
         self.prefs = prefs
         self.startFromBeginning = startFromBeginning
+        progressScope = deps.progress.lastScope
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
     }
@@ -1059,6 +1062,10 @@ final class ReaderSession {
     /// chapter saves the opened path with the page index.
     private func saveNow() {
         guard loadState == .ready, let work, !work.images.isEmpty else { return }
+        // A server switch takes the reader off the screen after the store
+        // has moved on: its last save would put the book on the next
+        // account's shelf.
+        guard deps.progress.lastScope == progressScope else { return }
         // The spread's last page, so a final two-page spread counts as read
         // to the end (`ReadingProgressMath`). The saved page is unchanged:
         // `currentIdx`, the page to resume on (a spread's first page after

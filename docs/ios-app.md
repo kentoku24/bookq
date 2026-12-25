@@ -450,11 +450,24 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ルートは `TabView`（ライブラリ / ダウンロード、iPad ではサイドバーに切替可）。
   設定は従来どおりツールバーの `settingsBtn` からシート。
 - リーダーの表示は `MainTabView` の `fullScreenCover(item:)` 1 か所に統一
-  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。作品を開く経路は全て
+  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。利用者が作品を開く経路は全て
   `AppModel.openWork` を通る（ペア leader の OPEN_WORK、オフライン可読判定、
   非表示ルートの判定）。「最初から読む」（`fromStart`）はペアの OPEN_WORK にも渡り、
   共有の作品を最初のページで開く（`PairStore.pickWork(folder:fromStart:)`）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
   で拡大遷移する（iOS 18 以降。Reduce Motion と iOS 17 では通常の遷移）。
+- 起動すると、読みかけの本の前回のページを、棚を経由せずに開く。
+  - 選ぶ規則は `BookqCore.ResumeOpenTarget.resolve`: 端末の記録のうち未読了で `ts` が最大の本。
+    非表示の本、控えた木に無い本、画像の無い章が混じる本は飛ばして次を見る。同じ `ts` は
+    パスのバイト列が小さい方。隣の巻と続けて表示する本は、その巻のどれかが非表示なら飛ばす。
+  - 開くかどうかは `AppModel.bookToResume` が決める。サインインの情報が無い、このアカウントの
+    非表示の一覧の控えが無い（圏外でも `failOpen` は使わない）、ペア読書の続きの控えがある、の
+    どれかなら棚のまま。
+  - 開くのはプロセスの最初の `boot()` だけ。`openReader` を `.ready` と同時に入れ、サーバーの
+    応答は待たず、下からせり上がる動きも付けない。棚に戻して終えたことは覚えない。
+- `openReader` は、ログインが切れても残り、同じアカウントで戻れば同じ本に戻る。開いたときの
+  サーバー（origin）とアカウントの組（`ReaderOwner`）を覚え、`didLogin()` と
+  `serverURLChanged()` で別の組になっていれば閉じる。切り替えの後に閉じるリーダーは、
+  次のアカウントの記録に位置を書かない（`ReaderSession.saveNow`）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
   画像スコープ確認 → `progress.syncWithServer()`（single-flight）。サーバーの位置は最新の
   1 件だけでなく、フォルダごとに端末より新しいものを全部取り込む。ただし、残り 1 ページの
@@ -1072,7 +1085,8 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   （Application Support の `tree-<host>.json`。前のテストの木が最初の描画に出ないよう、
   `LibraryStore` を作る前に消す。`ai/ios-reading-ux-rewrite` 9e322b88 の 935600a8）
   とサーバー側の reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
-  テスト間の状態持ち越しによるフレーク防止（#551）。タップ対象は
+  テスト間の状態持ち越しによるフレーク防止（#551）。`launch(app, reset: false)` で起動し
+  直すと、読みかけの本があれば棚ではなくリーダーから始まる。タップ対象は
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
   `readerOverviewBtn` / `overviewCell:<idx>` / `layoutMenuBtn` /
