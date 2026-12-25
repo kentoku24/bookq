@@ -40,7 +40,8 @@ struct ReaderScreen: View {
                         progress: progress,
                         offline: offline,
                         originalImages: model.config.originalImages,
-                        external: model.external),
+                        external: model.external,
+                        notes: model.notes),
             prefs: .shared,
             startFromBeginning: startFromBeginning)
     }

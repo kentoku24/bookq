@@ -104,6 +104,9 @@ struct ReaderPanel: View {
         case .overview:
             // OverviewView animates its own entrance (Reduce Motion aware).
             icon(control, "square.grid.3x3") { session.overviewPresented = true }
+        case .bookmark:
+            let on = session.isSpreadBookmarked
+            toggle(control, on ? "bookmark.fill" : "bookmark", isOn: on) { session.toggleBookmark() }
         case .spread:
             let on = session.prefs.landscapeSpread
             toggle(control, "book.pages", isOn: on) { session.setLandscapeSpread(!on) }
