@@ -31,27 +31,3 @@ final class TouchWatcher: UIGestureRecognizer {
     override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
     override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
 }
-
-/// Puts the shade and the watcher on the app's window, once it has one: one
-/// of each per scene, for as long as the scene shows the app.
-struct ShadeInstaller: UIViewRepresentable {
-    func makeUIView(context: Context) -> Probe { Probe() }
-    func updateUIView(_ view: Probe, context: Context) {}
-
-    final class Probe: UIView {
-        private let watcher = TouchWatcher(vigil: .shared)
-        /// A visible window lives only as long as somebody keeps it.
-        private var shade: ShadeWindow?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            // Off the last window first, or a scene could end up with two.
-            watcher.view?.removeGestureRecognizer(watcher)
-            shade?.isHidden = true
-            shade = nil
-            guard let window, let scene = window.windowScene else { return }
-            window.addGestureRecognizer(watcher)
-            shade = ShadeWindow(in: scene, vigil: .shared)
-        }
-    }
-}

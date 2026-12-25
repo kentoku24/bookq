@@ -119,7 +119,6 @@ final class ReaderJumpPlaceholderTests: XCTestCase {
     }
 
     func testOverviewJumpShowsThePagesThumbnailAtOnce() async throws {
-        prefs.paper = .white
         let (session, controller) = try await openReader()
         // The page list drew page 8's cell (`OverviewView`: /thumb?w=400).
         let thumbURL = try XCTUnwrap(session.thumbnailURL(ofPage: 7, width: 400))

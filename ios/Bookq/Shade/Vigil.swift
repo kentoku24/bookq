@@ -2,7 +2,8 @@ import BookqCore
 import SwiftUI
 import UIKit
 
-/// Watches whether anyone is still reading.
+/// Watches whether anyone is still reading in its window. Every window has
+/// one of its own (`WindowVigil`): two can show books side by side.
 ///
 /// While pages turn, the screen stays on, however long a page takes. When
 /// nothing has happened for `patience`, the reader has probably fallen
@@ -14,21 +15,6 @@ import UIKit
 @MainActor
 @Observable
 final class Vigil {
-    /// The device's own switch for turning the screen off when nobody
-    /// touches it.
-    struct IdleTimer {
-        var isDisabled: @MainActor () -> Bool
-        var disable: @MainActor (Bool) -> Void
-
-        @MainActor static let device = IdleTimer(
-            isDisabled: { UIApplication.shared.isIdleTimerDisabled },
-            disable: { UIApplication.shared.isIdleTimerDisabled = $0 })
-    }
-
-    static let shared = Vigil(prefs: .shared, darken: { darkness, seconds in
-        for shade in ShadeWindow.all { shade.set(darkness, over: seconds) }
-    })
-
     nonisolated static let fallingAsleep: TimeInterval = 4
     nonisolated static let waking: TimeInterval = 0.25
     /// Follows the slider without a visible step.
@@ -65,17 +51,19 @@ final class Vigil {
     /// Must throw when its task is cancelled.
     @ObservationIgnored private let sleep: @Sendable (TimeInterval) async throws -> Void
     @ObservationIgnored private let idleTimer: IdleTimer
-    @ObservationIgnored private let darken: (_ darkness: Double, _ seconds: TimeInterval) -> Void
-    /// What `idleTimer` said before the reader opened; nil while none is.
-    @ObservationIgnored private var idleTimerBefore: Bool?
+    /// Shows `darkness`; the window's shade sets it.
+    @ObservationIgnored var darken: (_ darkness: Double, _ seconds: TimeInterval) -> Void
+    @ObservationIgnored private var isReading = false
+    /// The window is on the screen: nobody reads in one that is not.
+    @ObservationIgnored private var isInFront = true
     @ObservationIgnored private var waiting: Task<Void, Never>?
 
-    init(prefs: ReaderPreferences, patience: TimeInterval = Vigil.defaultPatience,
+    init(prefs: ReaderPreferences = .shared, patience: TimeInterval = Vigil.defaultPatience,
          sleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
              try await Task.sleep(for: .seconds($0))
          },
          idleTimer: IdleTimer = .device,
-         darken: @escaping (_ darkness: Double, _ seconds: TimeInterval) -> Void) {
+         darken: @escaping (_ darkness: Double, _ seconds: TimeInterval) -> Void = { _, _ in }) {
         self.prefs = prefs
         self.patience = patience
         self.sleep = sleep
@@ -85,7 +73,7 @@ final class Vigil {
 
     var darkness: Double { Shade.darkness(prefs.shade, isAsleep: isAsleep) }
 
-    /// 「さらに暗く」 was moved.
+    /// 「さらに暗く」 was moved, in this window or in another.
     func shadeChanged() {
         darken(darkness, Self.adjusting)
     }
@@ -93,18 +81,18 @@ final class Vigil {
     // MARK: - Reading
 
     func begin(_ session: ReaderSession) {
-        if idleTimerBefore == nil { idleTimerBefore = idleTimer.isDisabled() }
+        isReading = true
         reader = session
         touched()
     }
 
     /// A reader that closes after the next one opened ends nothing.
     func end(_ session: ReaderSession) {
-        guard reader === session, let before = idleTimerBefore else { return }
+        guard isReading, reader === session else { return }
         waiting?.cancel()
         reader = nil
-        idleTimerBefore = nil
-        idleTimer.disable(before)
+        isReading = false
+        idleTimer.forget(self)
         wake()
     }
 
@@ -112,8 +100,8 @@ final class Vigil {
     /// over. True when this only woke the screen.
     @discardableResult
     func touched() -> Bool {
-        guard idleTimerBefore != nil else { return false }
-        idleTimer.disable(true)
+        guard isReading, isInFront else { return false }
+        idleTimer.watch(self, isAwake: true)
         waiting?.cancel()
         waiting = Task { [weak self, patience, sleep] in
             try? await sleep(patience)
@@ -127,8 +115,13 @@ final class Vigil {
     /// in the background and starts over in front.
     func sceneChanged(to phase: ScenePhase) {
         switch phase {
-        case .active: touched()
-        case .background: waiting?.cancel()
+        case .active:
+            isInFront = true
+            touched()
+        case .background:
+            isInFront = false
+            waiting?.cancel()
+            idleTimer.forget(self)
         default: break
         }
     }
@@ -136,7 +129,7 @@ final class Vigil {
     private func fallAsleep() {
         isAsleep = true
         darken(darkness, Self.fallingAsleep)
-        idleTimer.disable(false)
+        idleTimer.watch(self, isAwake: false)
     }
 
     @discardableResult

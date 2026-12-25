@@ -10,14 +10,7 @@ import UIKit
 /// it takes them, and keeps taking them until every finger that woke the
 /// screen has left it.
 final class ShadeWindow: UIWindow {
-    /// The ones there are, one per scene (iPad).
-    static var all: [ShadeWindow] {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows.compactMap { $0 as? ShadeWindow } }
-    }
-
-    private let vigil: Vigil
+    let vigil: Vigil
     private let root: ShadeRoot
     private var fingers: Set<UITouch> = []
 
@@ -32,6 +25,7 @@ final class ShadeWindow: UIWindow {
         isUserInteractionEnabled = false
         isMultipleTouchEnabled = true
         set(vigil.darkness, over: 0)
+        vigil.darken = { [weak self] in self?.set($0, over: $1) }
         isHidden = false
         followStatusBar()
     }
@@ -143,8 +137,18 @@ extension View {
     /// system only asks the topmost window, which cannot tell what is
     /// wanted below it.
     func statusBarHiddenUnderShade(_ hidden: Bool) -> some View {
-        statusBarHidden(hidden)
-            .onChange(of: hidden, initial: true) { Vigil.shared.hidesStatusBar = hidden }
-            .onDisappear { Vigil.shared.hidesStatusBar = false }
+        modifier(StatusBarWish(hidden: hidden))
+    }
+}
+
+private struct StatusBarWish: ViewModifier {
+    let hidden: Bool
+    @Environment(Vigil.self) private var vigil: Vigil?
+
+    func body(content: Content) -> some View {
+        content
+            .statusBarHidden(hidden)
+            .onChange(of: hidden, initial: true) { vigil?.hidesStatusBar = hidden }
+            .onDisappear { vigil?.hidesStatusBar = false }
     }
 }

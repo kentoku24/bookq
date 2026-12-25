@@ -323,7 +323,7 @@ struct OverviewView: View {
     /// landed, so the fade reveals it in place.
     private func close() {
         // Its keys never pass the pager, which asks this for all others.
-        guard !session.keySpentOnWaking() else { return }
+        guard !session.spentOnWaking() else { return }
         guard session.overviewPresented else { return }
         withAnimation(.easeInOut(duration: 0.2)) {
             session.overviewPresented = false

@@ -753,4 +753,26 @@ final class ReaderUITests: XCTestCase {
         expectCounter("3 / 3")
         XCTAssertFalse(endCard.exists)
     }
+
+    /// The page list lies over the pager and has keys of its own.
+    func testTheKeyThatWakesTheScreenLeavesThePageListOpen() throws {
+        try startOver(extraArguments: ["-idleSeconds", "10"])
+        openVol1Reader()
+        let overview = element("readerOverview")
+        var awake: Double?
+        for key in [XCUIKeyboardKey(rawValue: "g"), .escape] {
+            app.typeKey("g", modifierFlags: [])
+            app.assertExists(overview, within: 10, "page overview did not open")
+            // Compared with the same picture: a new one may already be dark.
+            let bright = try awake ?? Display.luminance()
+            awake = bright
+            XCTAssertGreaterThan(bright, 0.005, "nothing to compare with")
+            try Display.waitForDark(comparedTo: bright, within: 40, "never went dark")
+            app.typeKey(key, modifierFlags: [])
+            XCTAssertFalse(overview.waitForNonExistence(timeout: 2),
+                           "\(key.rawValue.debugDescription) closed the page list, too")
+            app.typeKey(key, modifierFlags: [])
+            app.assertGone(overview, within: 10, "\(key.rawValue.debugDescription) did not close it")
+        }
+    }
 }

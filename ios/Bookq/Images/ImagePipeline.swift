@@ -489,8 +489,13 @@ actor ImagePipeline {
     /// stand in while `url` itself loads. Memory only: never fetches, so
     /// a jump costs no extra request. Its pixels are a thumbnail's, and
     /// its size says nothing about the page's own bitmap.
+    ///
+    /// The shelf's covers are white whatever the reader's paper: one that is
+    /// all there is gets the paper's colour here. Small enough for the main
+    /// thread.
     nonisolated func cachedPlaceholder(forPage url: URL, on tone: Tone = .white) -> DecodedImage? {
         memory.largestOtherRendition(ofPage: url, on: tone)
+            ?? memory.largestOtherRendition(ofPage: url)?.printed(on: tone)
     }
 
     /// Aspect ratio (w/h) recorded from any earlier header read of this

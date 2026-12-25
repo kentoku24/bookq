@@ -234,6 +234,8 @@ final class ReaderSession {
 
     /// Chapter the last size request was made from (retry trigger).
     @ObservationIgnored private var sizeChapter: Int?
+    /// An external display came or went.
+    @ObservationIgnored private var display: AnyCancellable?
     /// In-flight size requests, cancelled on close.
     @ObservationIgnored private var sizeTasks: [Task<Void, Never>] = []
     /// Whose positions this reader reads and saves (`saveNow`).
@@ -258,6 +260,9 @@ final class ReaderSession {
             offers.setBack(back, name: deps.fullTitle(back.path))
         }
         news = deps.progress.adopted.sink { [weak self] in self?.heard($0) }
+        // A turn later: `$connected` speaks before the store holds the value.
+        display = deps.external?.$connected.dropFirst().removeDuplicates()
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.prefetchAround() }
     }
 
     // MARK: - Derived state
@@ -749,7 +754,6 @@ final class ReaderSession {
 
     func setShade(_ shade: Double) {
         prefs.shade = Shade.clamped(shade)
-        deps.vigil?.shadeChanged()
     }
 
     /// The setting or the brightness changed: the pages on screen are asked
@@ -1094,9 +1098,27 @@ final class ReaderSession {
     @ObservationIgnored private var landings = 0
 
     private func prefetchAround() {
-        guard !closed, work != nil else { return }
-        submitPrefetch(prefetchPages.compactMap { pageRequest($0) })
+        guard !closed, let work else { return }
+        let projected = deps.external?.connected == true && tone != .white
+            ? Set(PrefetchPlan.pages(around: currentSpread, in: work, heading: prefetchHeading,
+                                     ahead: Self.projectedAhead, behind: Self.projectedBehind))
+            : []
+        submitPrefetch(prefetchPages.flatMap { page -> [ImageRequest] in
+            guard let request = pageRequest(page) else { return [] }
+            guard projected.contains(page) else { return [request] }
+            var plain = request
+            plain.tone = .white
+            return [request, plain]
+        })
     }
+
+    /// Spreads around the one being read that are also kept as they came
+    /// while an external display shows the book: it has no paper of its own,
+    /// and would begin every turn with an empty frame. Two ahead, because it
+    /// may show pairs where the device turns single pages; no more, because
+    /// each of these pages is in memory twice.
+    nonisolated static let projectedAhead = 2
+    nonisolated static let projectedBehind = 1
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
         let pipeline = deps.pipeline
@@ -1280,9 +1302,7 @@ final class ReaderSession {
 
     /// The 札 was tapped.
     func followElsewhere() {
-        // As in `turn`: VoiceOver taps without touching the screen.
-        deps.vigil?.touched()
-        guard !closed, loadState == .ready, let work,
+        guard !spentOnWaking(), !closed, loadState == .ready, let work,
               let place = offers.elsewhere?.place else { return }
         guard let index = work.index(of: place) else {
             open(ReaderHop(path: place.path, back: work.place(at: currentIdx)))
@@ -1298,8 +1318,7 @@ final class ReaderSession {
 
     /// 「戻る」 was tapped.
     func goBack() {
-        deps.vigil?.touched()
-        guard !closed, let place = offers.back?.place else { return }
+        guard !spentOnWaking(), !closed, let place = offers.back?.place else { return }
         guard loadState == .ready, let work, let index = work.index(of: place) else {
             open(ReaderHop(path: place.path, page: place.page))
             return
@@ -1359,9 +1378,10 @@ final class ReaderSession {
         followPaper()
     }
 
-    /// A key was pressed. True when that only woke the screen: the key does
+    /// Somebody asks for something without a finger on the screen: a key, a
+    /// VoiceOver command. True when that only woke the screen: it does
     /// nothing else then.
-    func keySpentOnWaking() -> Bool {
+    func spentOnWaking() -> Bool {
         deps.vigil?.touched() ?? false
     }
 
@@ -1385,6 +1405,7 @@ final class ReaderSession {
         loadGeneration += 1
         bannerTask?.cancel()
         news = nil
+        display = nil
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
         deps.external?.endPresentation()

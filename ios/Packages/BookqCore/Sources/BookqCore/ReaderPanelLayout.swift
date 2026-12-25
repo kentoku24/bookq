@@ -12,7 +12,8 @@ import Foundation
 ///
 /// What a button opens inside the panel, its drawer, goes right above the
 /// buttons, so the button that closes it again stays under the thumb. On a
-/// low screen it takes the place of the upper row.
+/// low screen it takes the place of the upper row, which is kept free for it
+/// even with nothing else to go there: the panel never grows.
 public struct ReaderPanelLayout: Equatable, Sendable {
     /// Height of a row and least size of a button.
     public static let target: CGFloat = 44
@@ -62,7 +63,9 @@ public struct ReaderPanelLayout: Equatable, Sendable {
                               chapterButtonWidth: max(chapterButtonWidth, Self.target))
         let drawers = drawerHeight > 0 ? [Row(height: drawerHeight, spans: [], isDrawer: true)] : []
         let upper = low ? (drawers.isEmpty ? [content.lowRow] : []) : content.highRows
-        let rows = (upper + drawers + content.buttonRows).filter { $0.isDrawer || !$0.spans.isEmpty }
+        let keepsUpper = low && controls.contains(.light)
+        let rows = upper.filter { keepsUpper || !$0.spans.isEmpty } + drawers
+            + content.buttonRows.filter { !$0.spans.isEmpty }
 
         let height = Self.paddingTop + rows.reduce(0) { $0 + $1.height } + Self.paddingBottom
         let panel = CGRect(x: safeArea.minX + (safeArea.width - width) / 2,

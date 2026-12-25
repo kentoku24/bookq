@@ -136,15 +136,18 @@ final class ReaderPaperTests: XCTestCase {
             .first { $0.request?.url == url })
     }
 
-    private func show(_ view: some View) throws {
+    @discardableResult
+    private func show(_ view: some View,
+                      in size: CGSize = CGSize(width: 390, height: 844)) throws -> UIWindow {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.frame = CGRect(origin: .zero, size: size)
         window.rootViewController = UIHostingController(rootView: view)
         window.isHidden = false
         window.layoutIfNeeded()
         windows.append(window)
+        return window
     }
 
     /// The levels at which `ImagePipeline.shared` holds a bitmap of `url`.
@@ -345,6 +348,93 @@ final class ReaderPaperTests: XCTestCase {
         return pair
     }
 
+    /// What the external screen shows of `store`.
+    private struct Projection: View {
+        @ObservedObject var store: ExternalDisplayStore
+        var body: some View {
+            if let presentation = store.presentation { ExternalReaderView(p: presentation) }
+        }
+    }
+
+    /// The projection has no paper, so the reader's own pictures are of no
+    /// use to it: the next pages have to be there as they came, too, or
+    /// every turn begins with an empty frame and a fade.
+    func testTheExternalDisplayTurnsWithoutAnEmptyFrame() async throws {
+        let png = Self.png([.white])
+        for size in [CGSize(width: 390, height: 844), CGSize(width: 844, height: 390)] {
+            ImagePipeline.shared.configure(ImagePipeline.Configuration(
+                scope: "\(Self.scope)|\(UUID().uuidString)",
+                fetch: { _, _ in .data(png, etag: nil) }))
+            let external = ExternalDisplayStore()
+            let (session, _) = try await openReader(pages: 9, pipeline: .shared, external: external)
+            XCTAssertEqual(session.tone.level, 1)
+            // The second time, the book opens where the first has left it.
+            session.goTo(page: 0, animated: false)
+            // The display comes while the book is open.
+            external.markAccessoryPresented()
+            let window = try show(Projection(store: external), in: size)
+            /// The left and the right half, as they are on the screen now.
+            func shown() throws -> [[Int]] {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let picture = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    _ = window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+                }
+                return [try pixel(picture, at: 0.3), try pixel(picture, at: 0.7)]
+            }
+            let white = [[255, 255, 255, 255], [255, 255, 255, 255]]
+            let began = await eventually { (try? shown()) == white }
+            XCTAssertTrue(began, "\(size): nothing on the display")
+
+            for page in 1...4 {
+                let ahead = try (page...(page + 1)).map { try XCTUnwrap(session.pageURL($0)) }
+                let ready = await eventually(within: 2) { ahead.allSatisfy { levels($0).contains(0) } }
+                XCTAssertTrue(ready, "\(size): page \(page) is not there as it came")
+                session.turn(.next)
+                let turned = await eventually { external.presentation?.currentIdx == page }
+                XCTAssertTrue(turned)
+                let end = Date().addingTimeInterval(0.3)
+                while Date() < end {
+                    let now = try shown()
+                    guard now == white else {
+                        XCTFail("\(size): page \(page) began with \(now)")
+                        break
+                    }
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                }
+            }
+            session.close()
+            window.isHidden = true
+        }
+    }
+
+    /// The shelf's covers are white whatever the paper. The page a book
+    /// opens on begins with its cover all the same, on the reader's paper.
+    func testTheShelfsCoverStandsInOnThePaper() async throws {
+        let png = Self.png([.white])
+        let isOpen = OSAllocatedUnfairLock(initialState: false)
+        let pipeline = pipeline { url, _ in
+            while !url.path.hasPrefix("/thumb/"), !isOpen.withLock({ $0 }) {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            return .data(png, etag: nil)
+        }
+        let cover = StubURLProtocol.api().thumbURL(folder: "Book", name: "p00.jpg", w: 400)
+        _ = try await pipeline.image(ImageRequest(url: cover, target: .fit(width: 384, height: 384)))
+
+        XCTAssertEqual(prefs.paper, .auto)
+        brightness = 0.05
+        let (session, controller) = try await openReader(pages: 3, pipeline: pipeline)
+        let view = try pageView(showing: 0, session: session, in: controller)
+        XCTAssertTrue(view.showsPlaceholder, "the book opened on an empty frame")
+        assert(try pixel(view.displayedImage), is: [106, 91, 70])
+
+        isOpen.withLock { $0 = true }
+        let arrived = await eventually { view.showsOwnImage }
+        XCTAssertTrue(arrived)
+        assert(try pixel(view.displayedImage), is: [106, 91, 70])
+    }
+
     // MARK: - Changing over
 
     func testABrightnessChangeRedrawsTheShownPage() async throws {
@@ -366,7 +456,8 @@ final class ReaderPaperTests: XCTestCase {
         XCTAssertTrue(loaded)
         XCTAssertEqual(session.tone.level, 1)
         assert(try pixel(view.displayedImage), is: [253, 250, 243])
-        await settle()
+        // The other papers are made from what is on the device by then.
+        await pipeline.drainBackgroundWorkForTesting()
         let requests = StubURLProtocol.requests.count
         XCTAssertGreaterThanOrEqual(requests, 3)
 

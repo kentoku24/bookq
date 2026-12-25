@@ -246,7 +246,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
-| `Shade/` | `Vigil`（読んでいる人がいるかの見張り）、`ShadeWindow`（アプリ全体に重ねる黒い窓）、`TouchWatcher`（触り始めを見張りに知らせる）。下の「暗い部屋」 |
+| `Shade/` | `Vigil`（読んでいる人がいるかの見張り）、`WindowVigil`（窓ごとに 1 つ持たせる）、`IdleTimer`（端末の自動消灯）、`ShadeWindow`（アプリ全体に重ねる黒い窓）、`TouchWatcher`（触り始めを見張りに知らせる）。下の「暗い部屋」 |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 | `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
 
@@ -277,8 +277,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 
 パネルの中に開く中身（いまは「明るさ」）は `BookqCore/ReaderDrawer.swift` に項目と高さを足し、
 `ReaderPanel` にその描き方を足す。ボタンの段のすぐ上に入るので、開いてもボタンは動かない
-（画面高 500pt 未満では上の段と入れ替わる）。開いているものは `ReaderSession.openDrawer` が
-1 つだけ持ち、クロームを出し直すと閉じている。
+（画面高 500pt 未満では上の段と入れ替わる。読み込みの失敗や空の本のように上の段に何も
+無いときも 1 段分を空けておくので、パネルの高さは変わらない）。開いているものは
+`ReaderSession.openDrawer` が 1 つだけ持ち、クロームを出し直すと閉じている。
 
 ### ページ送り
 
@@ -526,19 +527,23 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   置き換える。0 は原本のまま。「自動」は画面の明るさから段階を選び、
   `UIScreen.brightnessDidChangeNotification` で追う。色は復号の直後に付ける
   （`PaperTint.swift`）。段階は `ImageRequest.tone` で頼み、メモリのデコードも段階ごとに分かれる
-  （別の段階の絵は代わりに出さない）。バイト列は 1 つのままなので、段階が変わっても取り直さない。
+  （別の段階の絵は代わりに出さない。棚の表紙のように元の色の小さな絵しか無いときは、
+  紙の色を付けてから仮の画像にする。`ImagePipeline.cachedPlaceholder`）。バイト列は 1 つの
+  ままなので、段階が変わっても取り直さない。
   付くのはリーダーの中の絵（ページ・ページ一覧・スクラバーの吹き出し）だけで、棚の表紙・
   「続きを読む」・外部ディスプレイ・ペア読書は 0 のまま。
 - **さらに暗く**: `ShadeWindow` がステータスバーより上に黒い窓を重ね、アプリ全体を覆う。
-  濃さは `Shade`（BookqCore）が決める（普段は値 × 0.7）。`RootView` に置いた `ShadeInstaller` が、
+  濃さは `Shade`（BookqCore）が決める（普段は値 × 0.7）。`RootView` に付けた `WindowVigil` が、
   場面ごとに 1 つずつ付ける。一番上の窓なので、ステータスバーとホームインジケータの出し入れは、
   この窓が下の画面に代わって答える（ペア読書は `statusBarHiddenUnderShade` で伝える）。
 - **見張り**: 1 人で読む画面が開いている間、`Vigil` が画面を点けたままにする。300 秒のあいだ
   触り・キー・ページめくりのどれも無ければ、4 秒かけて濃さ 0.86 まで暗くし、端末の自動消灯を
   許す。起こした触りは、指が全部離れるまで暗幕の窓が受け取り、下の画面には届かない。
-  起こしたキーも何もしない（`ReaderSession.keySpentOnWaking`）。別の端末の続きへひとりでに
-  移ったときは、起こさず、300 秒も数え直さない。リーダーを閉じると
-  `isIdleTimerDisabled` は開く前の値に戻る。ペア読書では「さらに暗く」だけが効く。
+  起こしたキーと VoiceOver の操作も何もしない（`ReaderSession.spentOnWaking`）。別の端末の
+  続きへひとりでに移ったときは、起こさず、300 秒も数え直さない。リーダーを閉じると
+  `isIdleTimerDisabled` は開く前の値に戻る。見張りは窓ごとに別で（iPad では 2 つの窓に本を
+  並べられる）、起きて読んでいる窓が 1 つでもあれば端末は消灯しない。最後の本が閉じるか、
+  その窓が画面から消えると元の値に戻す（`IdleTimer`）。ペア読書では「さらに暗く」だけが効く。
 
 ## ライブラリ・シェル
 
@@ -1173,7 +1178,11 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   リーダーの `ReaderSession.pageGap(scale:)` と同じ規則）。横向き単ページの
   隣ページは、読書設定「単ページで前後のページを見せる」（`Presentation.landscapePeek`）が
   オンの間だけ出す（`ExternalReaderView.showsNeighbors`）。
-  画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
+  画像は `ImagePipeline.shared` のキャッシュを共用する。ただし紙の色は投影に付けないので、
+  リーダーが自分用に先読みした色付きの絵は使えない。接続されている間だけ、現在の spread と、
+  めくった向きに 2 つ・逆向きに 1 つの spread を、元の色でも先読みする
+  （`ReaderSession.prefetchAround`。バイト列の取得は 1 回のまま）。めくった直後に空の枠を
+  挟まないため。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。
 - `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/spreadOffset/

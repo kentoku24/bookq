@@ -738,13 +738,16 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "メニューの表示切替") { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.session.toggleChrome()
-                    return self != nil
+                    guard let self else { return false }
+                    if !self.session.spentOnWaking() { self.session.toggleChrome() }
+                    return true
                 }
             },
             UIAccessibilityCustomAction(name: "ページ一覧") { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.session.loadState == .ready else { return false }
+                    guard let self else { return false }
+                    if self.session.spentOnWaking() { return true }
+                    guard self.session.loadState == .ready else { return false }
                     self.session.overviewPresented = true
                     return true
                 }
@@ -752,6 +755,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             UIAccessibilityCustomAction(name: "再読み込み") { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return false }
+                    if self.session.spentOnWaking() { return true }
                     return self.spreadViews[self.reportedSpread]?.retryFailedPages() ?? false
                 }
             },
@@ -792,7 +796,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     #endif
 
     private func accessibilityTurn(_ intent: TapIntent) {
-        guard session.loadState == .ready else { return }
+        guard !session.spentOnWaking(), session.loadState == .ready else { return }
         session.turn(intent)
         updateAccessibility()
         UIAccessibility.post(notification: .pageScrolled,
@@ -854,29 +858,29 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     @objc private func keyPreviousPage() { keyTurn(.previous) }
 
     private func keyTurn(_ intent: TapIntent) {
-        guard !session.keySpentOnWaking(), readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.turn(intent)
     }
 
     @objc private func keyChapterStart() {
-        guard !session.keySpentOnWaking(), readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.goToChapterStart()
     }
 
     @objc private func keyChapterEnd() {
-        guard !session.keySpentOnWaking(), readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.goToChapterEnd()
     }
 
     @objc private func keyOverview() {
-        guard !session.keySpentOnWaking(), session.loadState == .ready,
+        guard !session.spentOnWaking(), session.loadState == .ready,
               !session.settingsPresented else { return }
         let open = !session.overviewPresented
         withAnimation(.easeInOut(duration: 0.2)) { session.overviewPresented = open }
     }
 
     @objc private func keyEscape() {
-        guard !session.keySpentOnWaking() else { return }
+        guard !session.spentOnWaking() else { return }
         if session.overviewPresented {
             withAnimation(.easeInOut(duration: 0.2)) { session.overviewPresented = false }
             return
@@ -886,7 +890,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     @objc private func keyToggleChrome() {
-        guard !session.keySpentOnWaking(), readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.toggleChrome()
     }
 }

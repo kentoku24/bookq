@@ -169,6 +169,17 @@ final class ReaderPanelLayoutTests: XCTestCase {
         XCTAssertEqual(Set(lowOpen.frames.keys), Set(buttons(low).keys), "the upper row is still there")
         XCTAssertEqual(try XCTUnwrap(lowOpen.drawer).minY, try XCTUnwrap(low.frames[.scrubber]).minY)
         XCTAssertEqual(try XCTUnwrap(lowOpen.drawer).height, 44)
+
+        // A book that failed to load, or has no pages: only buttons are left.
+        for phase in [ReaderControl.State.Phase.failed, .empty] {
+            let left = ReaderControl.shown(in: .init(phase: phase, isLandscape: true, hasTitle: true))
+            let closed = layout(screens[4], left)
+            let opened = layout(screens[4], left, drawerHeight: ReaderDrawer.light.height(low: true))
+            XCTAssertEqual(opened.panel, closed.panel, "\(phase)")
+            XCTAssertEqual(buttons(opened), buttons(closed), "\(phase)")
+            XCTAssertEqual(try XCTUnwrap(opened.drawer).maxY, try XCTUnwrap(opened.frames[.light]).minY)
+            XCTAssertTrue(opened.panel.contains(try XCTUnwrap(opened.drawer)))
+        }
     }
 
     func testButtonsWrapWhenTheyDoNotFit() {

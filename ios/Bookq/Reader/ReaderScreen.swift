@@ -14,6 +14,7 @@ struct ReaderScreen: View {
     }
 
     @EnvironmentObject private var model: AppModel
+    @Environment(Vigil.self) private var vigil: Vigil?
     /// Environment objects are not available in `init`, so the session is
     /// created on the first body pass and kept for the view's lifetime.
     @State private var holder = SessionHolder()
@@ -35,7 +36,7 @@ struct ReaderScreen: View {
     private func makeSession() -> ReaderSession {
         ReaderSession(
             path: path,
-            deps: .init(model: model),
+            deps: .init(model: model, vigil: vigil),
             prefs: .shared,
             startFromBeginning: startFromBeginning,
             hop: model.takeReaderHop(to: path))
@@ -43,9 +44,9 @@ struct ReaderScreen: View {
 }
 
 extension ReaderSession.Dependencies {
-    /// Those of a reader in the app.
+    /// Those of a reader in the app. `vigil` is its window's.
     @MainActor
-    init(model: AppModel) {
+    init(model: AppModel, vigil: Vigil? = nil) {
         self.init(
             api: model.api,
             tree: model.library?.tree ?? [],
@@ -53,7 +54,7 @@ extension ReaderSession.Dependencies {
             offline: model.offline,
             originalImages: model.config.originalImages,
             external: model.external,
-            vigil: .shared,
+            vigil: vigil,
             canOffer: { [weak model] in model?.library?.canOffer($0) == true },
             knowsHidden: { [weak model] in
                 guard let visibility = model?.visibility else { return false }

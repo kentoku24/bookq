@@ -11,9 +11,12 @@ final class VigilTests: XCTestCase {
     nonisolated private static let scope = "vigil.test|anon"
 
     /// The device's idle switch and what was asked of the shade.
-    private final class Device {
+    @MainActor private final class Device {
         var idleTimerDisabled = false
         var shades: [(darkness: Double, seconds: TimeInterval)] = []
+        private(set) lazy var idleTimer = IdleTimer(
+            isDisabled: { [unowned self] in idleTimerDisabled },
+            disable: { [unowned self] in idleTimerDisabled = $0 })
     }
 
     private var suiteName = ""
@@ -42,7 +45,10 @@ final class VigilTests: XCTestCase {
     override func tearDown() async throws {
         for session in sessions { session.close() }
         sessions = []
-        for window in windows { window.isHidden = true }
+        for window in windows {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
         windows = []
         defaults.removePersistentDomain(forName: suiteName)
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
@@ -52,18 +58,14 @@ final class VigilTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeVigil(prefs other: ReaderPreferences? = nil,
-                           onDarken: @escaping (Double, TimeInterval) -> Void = { _, _ in }) -> Vigil {
+    /// The vigil of one window; all of them share the device.
+    private func makeVigil() -> Vigil {
         let clock = clock!, device = device!
-        return Vigil(prefs: other ?? prefs,
+        return Vigil(prefs: prefs,
                      patience: 300,
                      sleep: { try await clock.sleep($0) },
-                     idleTimer: .init(isDisabled: { device.idleTimerDisabled },
-                                      disable: { device.idleTimerDisabled = $0 }),
-                     darken: { darkness, seconds in
-                         device.shades.append((darkness, seconds))
-                         onDarken(darkness, seconds)
-                     })
+                     idleTimer: device.idleTimer,
+                     darken: { device.shades.append(($0, $1)) })
     }
 
     /// A 9-page book on page 1.
@@ -88,14 +90,28 @@ final class VigilTests: XCTestCase {
         return session
     }
 
-    /// Lets `seconds` pass, once the wait before it has begun. Only the
-    /// latest wait counts: those it replaced are gone.
-    private func pass(_ seconds: TimeInterval, file: StaticString = #filePath,
+    /// Lets `seconds` pass once `waits` vigils are waiting: each has one wait
+    /// at a time, and none while asleep or without a reader.
+    private func pass(_ seconds: TimeInterval, waits: Int = 1, file: StaticString = #filePath,
                       line: UInt = #line) async {
-        await settle(0.05)
-        XCTAssertLessThanOrEqual(clock.sleeping, 1, "two waits at once", file: file, line: line)
+        let waiting = await eventually { self.clock.sleeping == waits }
+        XCTAssertTrue(waiting, "\(clock.sleeping) waits, not \(waits)", file: file, line: line)
         clock.advance(by: seconds)
         await settle(0.05)
+    }
+
+    /// The same, and the vigil falls asleep over it.
+    private func pass(_ seconds: TimeInterval, waits: Int = 1, until vigil: Vigil,
+                      _ message: String = "still awake", file: StaticString = #filePath,
+                      line: UInt = #line) async {
+        XCTAssertFalse(vigil.isAsleep, message, file: file, line: line)
+        await pass(seconds, waits: waits, file: file, line: line)
+        let slept = await eventually { vigil.isAsleep }
+        XCTAssertTrue(slept, message, file: file, line: line)
+    }
+
+    private func shades(in scene: UIWindowScene) -> [ShadeWindow] {
+        scene.windows.compactMap { $0 as? ShadeWindow }
     }
 
     private func appScene() throws -> UIWindowScene {
@@ -114,14 +130,13 @@ final class VigilTests: XCTestCase {
         XCTAssertTrue(device.shades.isEmpty)
         XCTAssertTrue(device.idleTimerDisabled)
 
-        await pass(0.1)
-        XCTAssertTrue(vigil.isAsleep)
+        await pass(0.1, until: vigil)
         XCTAssertEqual(device.shades.count, 1)
         XCTAssertEqual(device.shades.first?.darkness, 0.86)
         XCTAssertEqual(device.shades.first?.seconds, 4)
         XCTAssertFalse(device.idleTimerDisabled)
         // It goes dark once, however long nobody comes.
-        await pass(3000)
+        await pass(3000, waits: 0)
         XCTAssertEqual(device.shades.count, 1)
         // Unless a test asks for less, that is how long the app waits.
         XCTAssertEqual(Vigil.defaultPatience, 300)
@@ -142,8 +157,7 @@ final class VigilTests: XCTestCase {
             await pass(299.9)
             XCTAssertFalse(vigil.isAsleep, "\(name): asleep too early")
             XCTAssertTrue(device.idleTimerDisabled, name)
-            await pass(0.1)
-            XCTAssertTrue(vigil.isAsleep, "\(name): still awake")
+            await pass(0.1, until: vigil, "\(name): still awake")
             vigil.touched()
         }
 
@@ -168,7 +182,7 @@ final class VigilTests: XCTestCase {
         session.close()
         device.shades = []
         vigil.touched()
-        await pass(1000)
+        await pass(1000, waits: 0)
         XCTAssertFalse(vigil.isAsleep)
         XCTAssertTrue(device.shades.isEmpty)
         XCTAssertFalse(device.idleTimerDisabled)
@@ -179,14 +193,15 @@ final class VigilTests: XCTestCase {
     func testFollowingAnotherDeviceDoesNotWakeTheScreen() async throws {
         let vigil = makeVigil()
         let session = await openBook(vigil, fromStart: false)
-        await pass(300)
-        XCTAssertTrue(vigil.isAsleep)
+        await pass(300, until: vigil)
         progress.mergeRemote(path: "Book", page: 4, total: 9, ts: 1000)
         XCTAssertEqual(session.currentIdx, 4)
         XCTAssertTrue(vigil.isAsleep, "the other device woke the screen")
         session.goBack()
-        XCTAssertEqual(session.currentIdx, 0)
         XCTAssertFalse(vigil.isAsleep)
+        XCTAssertEqual(session.currentIdx, 4, "what woke the screen turned back, too")
+        session.goBack()
+        XCTAssertEqual(session.currentIdx, 0)
     }
 
     private func press(_ input: String, on pager: ReaderPagerController) throws {
@@ -202,8 +217,7 @@ final class VigilTests: XCTestCase {
         prefs.shade = 0.5
         let vigil = makeVigil()
         let session = await openBook(vigil)
-        await pass(300)
-        XCTAssertTrue(vigil.isAsleep)
+        await pass(300, until: vigil)
         device.shades = []
 
         XCTAssertTrue(vigil.touched())
@@ -222,8 +236,7 @@ final class VigilTests: XCTestCase {
         for key in [UIKeyCommand.inputLeftArrow, UIKeyCommand.inputEnd, UIKeyCommand.inputHome,
                     "g", "\r", UIKeyCommand.inputEscape] {
             let chrome = session.chromeVisible
-            await pass(300)
-            XCTAssertTrue(vigil.isAsleep)
+            await pass(300, until: vigil)
             try press(key, on: pager)
             XCTAssertFalse(vigil.isAsleep)
             XCTAssertEqual(session.currentIdx, 0, "\(key.debugDescription) turned the page")
@@ -234,15 +247,48 @@ final class VigilTests: XCTestCase {
         XCTAssertEqual(session.currentIdx, 1)
     }
 
+    /// VoiceOver turns pages without touching the screen: the first of its
+    /// commands only wakes, too.
+    func testTheFirstVoiceOverCommandOnlyWakes() async throws {
+        let vigil = makeVigil()
+        let session = await openBook(vigil)
+        let pager = ReaderPagerController(session: session, onClose: {})
+        pager.loadViewIfNeeded()
+        defer { pager.teardown() }
+        let element = pager.pagerScrollView
+        func action(_ name: String) throws -> () -> Void {
+            let action = try XCTUnwrap(element.accessibilityCustomActions?.first { $0.name == name })
+            return { _ = action.actionHandler?(action) }
+        }
+        let commands: [(String, () -> Void)] = [
+            ("increment", { element.accessibilityIncrement() }),
+            ("decrement", { element.accessibilityDecrement() }),
+            ("three fingers", { _ = element.accessibilityScroll(.right) }),
+            ("chrome", try action("メニューの表示切替")),
+            ("page list", try action("ページ一覧")),
+        ]
+        session.goTo(page: 3, animated: false)
+        for (name, command) in commands {
+            let chrome = session.chromeVisible
+            await pass(300, until: vigil)
+            command()
+            XCTAssertFalse(vigil.isAsleep, name)
+            XCTAssertEqual(session.currentIdx, 3, "\(name) turned the page")
+            XCTAssertEqual(session.chromeVisible, chrome, name)
+            XCTAssertFalse(session.overviewPresented, name)
+        }
+        element.accessibilityIncrement()
+        XCTAssertEqual(session.currentIdx, 4)
+    }
+
     func testTheShadeTakesTouchesOnlyWhileAsleep() async throws {
         let scene = try appScene()
-        XCTAssertEqual(ShadeWindow.all.count, 1, "one shade per scene")
+        let one = await eventually { self.shades(in: scene).count == 1 }
+        XCTAssertTrue(one, "one shade per scene")
         let app = try XCTUnwrap(scene.windows.first { !($0 is ShadeWindow) })
-        weak var weakShade: ShadeWindow?
-        let vigil = makeVigil { darkness, seconds in weakShade?.set(darkness, over: seconds) }
+        let vigil = makeVigil()
         let shade = ShadeWindow(in: scene, vigil: vigil)
         windows.append(shade)
-        weakShade = shade
         let middle = CGPoint(x: shade.bounds.midX, y: shade.bounds.midY)
         XCTAssertGreaterThan(shade.windowLevel, .statusBar)
         XCTAssertFalse(shade.isHidden)
@@ -257,7 +303,7 @@ final class VigilTests: XCTestCase {
         XCTAssertFalse(shade.isUserInteractionEnabled)
         XCTAssertNil(shade.hitTest(middle, with: nil))
 
-        await pass(300)
+        await pass(300, until: vigil)
         XCTAssertEqual(try XCTUnwrap(shade.rootViewController?.view.alpha), 0.86, accuracy: 0.001)
         XCTAssertTrue(shade.isUserInteractionEnabled)
         XCTAssertTrue(shade.hitTest(middle, with: nil) === shade)
@@ -285,7 +331,7 @@ final class VigilTests: XCTestCase {
                 let vigil = makeVigil()
                 let session = await openBook(vigil)
                 XCTAssertTrue(device.idleTimerDisabled)
-                if asleep { await pass(300) }
+                if asleep { await pass(300, until: vigil) }
                 XCTAssertEqual(vigil.isAsleep, asleep)
                 session.close()
                 XCTAssertEqual(device.idleTimerDisabled, before)
@@ -294,7 +340,7 @@ final class VigilTests: XCTestCase {
                 if asleep {
                     XCTAssertEqual(try XCTUnwrap(device.shades.last).darkness, 0.35, accuracy: 1e-9)
                 }
-                await pass(1000)
+                await pass(1000, waits: 0)
                 XCTAssertFalse(vigil.isAsleep, "went on after the end")
                 XCTAssertEqual(device.idleTimerDisabled, before)
             }
@@ -305,13 +351,12 @@ final class VigilTests: XCTestCase {
         await pass(250)
         vigil.sceneChanged(to: .inactive)
         vigil.sceneChanged(to: .background)
-        await pass(1000)
+        await pass(1000, waits: 0)
         XCTAssertFalse(vigil.isAsleep, "fell asleep in the background")
         vigil.sceneChanged(to: .active)
         await pass(299.9)
         XCTAssertFalse(vigil.isAsleep)
-        await pass(0.1)
-        XCTAssertTrue(vigil.isAsleep)
+        await pass(0.1, until: vigil)
         // Away while asleep: awake again in front.
         vigil.sceneChanged(to: .background)
         vigil.sceneChanged(to: .active)
@@ -322,8 +367,81 @@ final class VigilTests: XCTestCase {
         let next = await openBook(vigil)
         session.close()
         XCTAssertTrue(vigil.reader === next)
-        await pass(300)
-        XCTAssertTrue(vigil.isAsleep)
+        await pass(300, until: vigil)
+    }
+
+    /// Two books side by side (iPad): what ends in one window goes on in the
+    /// other.
+    func testEveryWindowHasItsOwnVigil() async throws {
+        for before in [false, true] {
+            for closes in [true, false] {
+                let what = "before \(before), closes \(closes)"
+                device.idleTimerDisabled = before
+                let left = makeVigil(), right = makeVigil()
+                let gone = await openBook(left), read = await openBook(right)
+                let shades = try [left, right].map { ShadeWindow(in: try appScene(), vigil: $0) }
+                defer { for shade in shades { shade.isHidden = true } }
+                let bars = try shades.map { try XCTUnwrap($0.rootViewController) }
+                await pass(200, waits: 2)
+
+                // One is closed, or its window leaves the screen.
+                if closes { gone.close() } else { left.sceneChanged(to: .background) }
+                XCTAssertTrue(right.reader === read, what)
+                XCTAssertTrue(device.idleTimerDisabled, "\(what): the screen may go off over a book")
+                read.toggleChrome()
+                XCTAssertEqual(bars[1].prefersStatusBarHidden, !read.chromeVisible, what)
+                XCTAssertNotEqual(bars[0].prefersStatusBarHidden, bars[1].prefersStatusBarHidden, what)
+                await pass(99.9)
+                XCTAssertFalse(right.isAsleep, what)
+                await pass(0.1, until: right, "\(what): the other book is watched no more")
+                XCTAssertFalse(left.isAsleep, what)
+                XCTAssertFalse(device.idleTimerDisabled, "\(what): nobody is awake")
+
+                right.touched()
+                XCTAssertTrue(device.idleTimerDisabled, what)
+                read.close()
+                XCTAssertEqual(device.idleTimerDisabled, before, what)
+                gone.close()
+                XCTAssertEqual(device.idleTimerDisabled, before, what)
+            }
+        }
+
+        // One asleep, the other not: somebody still reads.
+        let left = makeVigil(), right = makeVigil()
+        _ = await openBook(left)
+        _ = await openBook(right)
+        await pass(200, waits: 2)
+        right.touched()
+        await pass(100, waits: 2, until: left)
+        XCTAssertFalse(right.isAsleep)
+        XCTAssertTrue(device.idleTimerDisabled)
+        await pass(200, until: right)
+        XCTAssertFalse(device.idleTimerDisabled)
+    }
+
+    func testTheAppsWindowsDoNotShareAVigil() async throws {
+        let scene = try appScene()
+        let before = shades(in: scene).count
+        for _ in 0..<2 {
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(rootView: Color.clear.modifier(WindowVigil()))
+            window.isHidden = false
+            window.layoutIfNeeded()
+            windows.append(window)
+        }
+        let came = await eventually { self.shades(in: scene).count == before + 2 }
+        XCTAssertTrue(came)
+        let all = shades(in: scene)
+        XCTAssertEqual(Set(all.map { ObjectIdentifier($0.vigil) }).count, all.count)
+
+        // 「さらに暗く」 is one setting for all of them.
+        let shade = ReaderPreferences.shared.shade
+        defer { ReaderPreferences.shared.shade = shade }
+        ReaderPreferences.shared.shade = 1
+        let dark = await eventually {
+            all.allSatisfy { ($0.rootViewController?.view.alpha ?? 0) > 0.69 }
+        }
+        XCTAssertTrue(dark, "a window did not follow the slider")
     }
 
     func testTheOldKeepScreenOnValueIsIgnored() async throws {
@@ -339,7 +457,7 @@ final class VigilTests: XCTestCase {
         let scene = try appScene()
         let app = try XCTUnwrap(scene.windows.first { !($0 is ShadeWindow) && $0.isKeyWindow }
             ?? scene.windows.first { !($0 is ShadeWindow) })
-        let shade = try XCTUnwrap(ShadeWindow.all.first)
+        let shade = try XCTUnwrap(shades(in: scene).first)
         let root = try XCTUnwrap(shade.rootViewController)
         let statusBar = try XCTUnwrap(scene.statusBarManager)
 
@@ -350,8 +468,8 @@ final class VigilTests: XCTestCase {
         XCTAssertTrue(shown)
 
         // The app's own shade and vigil: what the system makes of them.
-        let session = await openBook(.shared)
-        XCTAssertTrue(Vigil.shared.reader === session)
+        let session = await openBook(shade.vigil)
+        XCTAssertTrue(shade.vigil.reader === session)
         for visible in [false, true, false] {
             session.toggleChrome()
             XCTAssertEqual(session.chromeVisible, visible)
@@ -374,7 +492,7 @@ final class VigilTests: XCTestCase {
         // A full screen without a reader of its own (a pair's) still hides
         // the bar with its chrome.
         let chrome = Chrome()
-        let screen = UIHostingController(rootView: FullScreen(chrome: chrome))
+        let screen = UIHostingController(rootView: FullScreen(chrome: chrome).environment(shade.vigil))
         screen.modalPresentationStyle = .fullScreen
         let presenter = try XCTUnwrap(app.rootViewController)
         presenter.present(screen, animated: false)

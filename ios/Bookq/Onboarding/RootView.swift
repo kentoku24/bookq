@@ -16,14 +16,13 @@ struct RootView: View {
                 MainTabView()
             }
         }
-        .background { ShadeInstaller().accessibilityHidden(true) }
+        .modifier(WindowVigil())
         // web 'online' window-event equivalent — re-probe on foreground.
         // `model.foregrounded()` is the session keepalive: it exercises
         // the refresh token so a server restart's wiped refresh store
         // surfaces as sessionExpired → .login at resume, not dead pages,
         // and then pulls the reading position (single-flight).
         .onChange(of: scenePhase) { _, ph in
-            Vigil.shared.sceneChanged(to: ph)
             if ph == .active {
                 model.online.foregrounded()
                 model.foregrounded()
