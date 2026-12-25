@@ -29,4 +29,18 @@ public enum ReadingProgressMath {
         let seen = furthestPage(page: page, total: total, lastVisible: lastVisible) + 1
         return min(Double(seen) / Double(total), 1)
     }
+
+    /// How far ahead of its own clock the server takes a record (ms). One
+    /// further ahead is refused.
+    public static let clockTolerance = 300_000
+
+    /// The time a new record gets at `now`, when the folder's last one
+    /// bears `previous`. The newest time wins on every device, so a clock
+    /// that was set back must not make the page just read the older one. A
+    /// `previous` too far ahead is no time to go on from: the server would
+    /// refuse what follows it, too.
+    public static func nextTimestamp(after previous: Int?, now: Int) -> Int {
+        guard let previous, previous >= now, previous - now < clockTolerance else { return now }
+        return previous + 1
+    }
 }
