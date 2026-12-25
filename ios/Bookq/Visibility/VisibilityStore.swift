@@ -1,13 +1,15 @@
+import BookqCore
 import Combine
 import Foundation
 
-/// Per-user hidden top-level roots — `browse/visibility.js` equivalent.
+/// Hidden top-level roots — `browse/visibility.js` equivalent.
 ///
-/// The hidden set is server-owned, keyed by the authenticated user, and
-/// revisioned. This store holds the last-synced snapshot (memory + one
-/// owner-scoped on-disk entry for offline boot), the transient show-all
-/// mode (never persisted), and the O(1) predicates the renderers and the
-/// navigation guard consume.
+/// The hidden set is server-owned and revisioned, and there is one for the
+/// whole library: what one user hides is gone from everybody's shelf
+/// (`owner` only proves which account a change comes from). This store
+/// holds the last-synced snapshot (memory + one owner-scoped on-disk entry
+/// for offline boot), the transient show-all mode (never persisted), and
+/// the O(1) predicates the renderers and the navigation guard consume.
 ///
 /// Fail-closed: until ANY snapshot (cache or server) has been applied,
 /// `isVisible` returns false and the grid shows the blocked placeholder —
@@ -15,10 +17,10 @@ import Foundation
 @MainActor
 final class VisibilityStore: ObservableObject {
     enum Status: String { case idle, loading, ready, readonly, error }
-    enum LastError: String { case fetch, auth, save, owner }
+    enum LastError: String { case fetch, auth, owner }
     enum MatchKind { case self_, descendant, ancestor }
     enum GuardResult { case allow, pending, hidden }
-    enum SaveError: Error { case invalid, busy, offline, conflict, save, net }
+    enum SaveError: Error { case invalid, offline, conflict, save, net }
 
     struct Presentation: Equatable {
         var badge: String?      // 非表示 / 上位フォルダが非表示 / 配下に非表示
@@ -37,8 +39,12 @@ final class VisibilityStore: ObservableObject {
             guard showAll != oldValue else { return }
             objectWillChange.send()
             scheduleRefresh()
+            if !showAll { onJudged?() }
         }
     }
+    /// Called whenever what is hidden was judged anew: a snapshot was taken
+    /// over, changed or not, or 全表示 ended. What is open may be hidden now.
+    var onJudged: (() -> Void)?
 
     private(set) var owner: String?
     private(set) var revision = 0
@@ -61,6 +67,10 @@ final class VisibilityStore: ObservableObject {
     /// verbatim (`allowDownrev`), it brought a folder the user had just
     /// hidden back until the convergence GET hid it again.
     private var saveGeneration = 0
+    /// The change confirmed last, which the next one waits for, and how
+    /// many are not answered yet.
+    private var lastChange: Task<Void, any Error>?
+    private var unanswered = 0
     private var coalesceTask: Task<Void, Never>?
     private var convergenceSent = false
     /// Bumped on account/server switch — in-flight refreshes whose
@@ -160,6 +170,10 @@ final class VisibilityStore: ObservableObject {
         refreshTask = nil
         refreshTaskSeq += 1
         refreshQueued = false
+        // Nor do the new owner's changes wait for the previous one's.
+        lastChange = nil
+        unanswered = 0
+        saving = false
         accountEpoch += 1
         objectWillChange.send()
     }
@@ -202,11 +216,11 @@ final class VisibilityStore: ObservableObject {
     private func applySnapshot(owner: String, revision: Int, roots: [String],
                                cache: Bool = true, force: Bool = false,
                                allowDownrev: Bool = false) -> Bool {
-        if owner != self.owner {
+        let ownerChanged = owner != self.owner
+        if ownerChanged {
             self.owner = owner
             self.revision = 0
             appliedSig = ""
-            showAll = false
         }
         if revision < self.revision && !allowDownrev { return false }
         let list = roots.filter { !$0.isEmpty }
@@ -225,7 +239,10 @@ final class VisibilityStore: ObservableObject {
             snapshotScope = scopeProvider()
             writeCache()
         }
+        // Only now: ending it judges what is open, by the list just set.
+        if ownerChanged { showAll = false }
         if changed || force { objectWillChange.send() }
+        onJudged?()
         return changed
     }
 
@@ -363,9 +380,7 @@ final class VisibilityStore: ObservableObject {
     /// NFC+lowercase compare key — case-insensitive filesystems resolve
     /// "HIDE_ME" to "hide_me"; matching uses this normalization while the
     /// stored keys keep their original names (display/PUT/tree lookup).
-    private func normKey(_ p: String) -> String {
-        p.precomposedStringWithCanonicalMapping.lowercased()
-    }
+    private func normKey(_ p: String) -> String { VisibilityImpact.key(p) }
 
     /// covering (self/descendant — longest key wins) + ancestor (shortest
     /// key wins). Returns the ORIGINAL hidden key.
@@ -475,17 +490,53 @@ final class VisibilityStore: ObservableObject {
         return root
     }
 
-    /// `setHidden` — one in-flight PUT; response snapshot commits verbatim.
-    /// Throws SaveError so the caller can toast the right failure.
-    func setHidden(_ root: String, hidden: Bool) async throws {
-        guard validRootPath(root) != nil else { throw SaveError.invalid }
-        guard !saving else { throw SaveError.busy }
-        guard !readOnly, let api = apiProvider() else { throw SaveError.offline }
+    /// Takes a change the user confirmed. One PUT is out at a time; the
+    /// others follow in the order they were confirmed, also after one that
+    /// failed. The task throws `SaveError` when the change was not made, and
+    /// `CancellationError` when the account it was made under is gone.
+    func change(_ root: String, hidden: Bool) -> Task<Void, any Error> {
+        let previous = lastChange
+        let epoch = accountEpoch
+        unanswered += 1
         saving = true
-        defer { saving = false }
+        let task = Task {
+            defer {
+                if epoch == accountEpoch {
+                    unanswered -= 1
+                    if unanswered == 0 { saving = false }
+                }
+            }
+            _ = await previous?.result
+            // Never to another server or account: the folder of the same
+            // name there would vanish from everybody's shelf.
+            guard epoch == accountEpoch else { throw CancellationError() }
+            try await save(root, hidden: hidden)
+        }
+        lastChange = task
+        return task
+    }
+
+    func setHidden(_ root: String, hidden: Bool) async throws {
+        try await change(root, hidden: hidden).value
+    }
+
+    /// The spelling the server has a hidden folder under: it takes a folder
+    /// off the list by that one only, and this device may know it by another
+    /// (case, NFC/NFD).
+    private func storedSpelling(of root: String) -> String {
+        guard let match = hiddenMatch(root), match.kind == .self_ else { return root }
+        return match.key
+    }
+
+    /// One PUT; the response snapshot commits verbatim.
+    private func save(_ root: String, hidden: Bool) async throws {
+        guard validRootPath(root) != nil else { throw SaveError.invalid }
+        guard !readOnly, let api = apiProvider() else { throw SaveError.offline }
+        let epoch = accountEpoch
         do {
             let snap = try await api.setFolderVisibility(
-                root: root, hidden: hidden, owner: owner ?? "")
+                root: storedSpelling(of: root), hidden: hidden, owner: owner ?? "")
+            guard epoch == accountEpoch else { throw CancellationError() }
             saveGeneration += 1
             status = .ready; readOnly = false; lastError = nil
             if snap.owner != owner || snap.revision >= revision {
@@ -499,7 +550,9 @@ final class VisibilityStore: ObservableObject {
                 convergenceSent = true
                 scheduleRefresh()
             }
-        } catch let e as APIError {
+        } catch {
+            guard epoch == accountEpoch else { throw CancellationError() }
+            guard let e = error as? APIError else { throw SaveError.net }
             if case .unauthorized = e {
                 status = .error; lastError = .auth; throw SaveError.net
             }
@@ -510,9 +563,7 @@ final class VisibilityStore: ObservableObject {
                 Task { await refresh(afterChange: true) }
                 throw SaveError.conflict
             }
-            lastError = .save; throw SaveError.save
-        } catch {
-            lastError = .save; throw SaveError.net
+            throw SaveError.save
         }
     }
 
@@ -530,9 +581,7 @@ final class VisibilityStore: ObservableObject {
         case .loading: return "読込中…"
         case .readonly where readOnly: return "オフライン（変更不可）"
         case .error: return "取得失敗"
-        default:
-            if lastError == .save { return "保存失敗" }
-            return nil
+        default: return nil
         }
     }
 }

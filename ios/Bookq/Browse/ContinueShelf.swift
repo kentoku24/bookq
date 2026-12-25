@@ -15,6 +15,7 @@ struct ContinueShelf: View {
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var progress: ReadingProgressStore
+    /// These two are observed for the gate `items` asks `library` about.
     @EnvironmentObject private var visibility: VisibilityStore
     @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.horizontalSizeClass) private var hSize
@@ -30,7 +31,7 @@ struct ContinueShelf: View {
     }
 
     var body: some View {
-        let items = shelfItems
+        let items = Self.items(progress.recentEntries, in: library)
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "続きを読む")
@@ -56,16 +57,11 @@ struct ContinueShelf: View {
     /// the same work key — a series read volume after volume does not fill
     /// the shelf with its finished volumes, while unfinished works that
     /// merely share a parent folder (短編集/A, 短編集/B) all stay.
-    private var shelfItems: [Item] {
-        let gate = (!visibility.showAll && !visibility.failOpen(isOnline: online.isOnline))
-            ? visibility : nil
-        let library = library
-        return Self.select(progress.recentEntries,
-                           include: { path in
-                               library.node(at: path) != nil
-                                   && (gate?.isVisible(path) ?? true)
-                           },
-                           workKey: { library.workKey(for: $0) })
+    static func items(_ entries: [(path: String, entry: ReadingProgressStore.Entry)],
+                      in library: LibraryStore) -> [Item] {
+        select(entries,
+               include: { library.node(at: $0) != nil && library.isListed($0) },
+               workKey: { library.workKey(for: $0) })
             .map { Item(path: $0.path, entry: $0.entry) }
     }
 

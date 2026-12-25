@@ -93,9 +93,17 @@ final class AppModel: ObservableObject {
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
         showAll: { [weak self] in self?.visibility.showAll ?? false })
     /// Hidden-root state machine (browse/visibility.js equivalent).
-    private(set) lazy var visibility = VisibilityStore(
-        apiProvider: { [weak self] in self?.api },
-        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
+    private(set) lazy var visibility: VisibilityStore = {
+        let store = VisibilityStore(
+            apiProvider: { [weak self] in self?.api },
+            scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
+            cacheDir: visibilityCache)
+        store.onJudged = { [weak self] in self?.closeWhatIsHidden() }
+        return store
+    }()
+    /// Asks before a folder is hidden or shown again.
+    private(set) lazy var visibilityPrompt = VisibilityPrompt(
+        visibility: visibility, apiProvider: { [weak self] in self?.api })
     /// Global search (search/facets.js equivalent) + local folder names.
     private(set) lazy var search = SearchModel(
         apiProvider: { [weak self] in self?.api },
@@ -143,7 +151,12 @@ final class AppModel: ObservableObject {
     /// `boot()` has run in this process.
     private var hasBooted = false
 
-    init() {
+    /// Where the hidden list is kept; nil = the app's own place.
+    private let visibilityCache: URL?
+
+    /// `visibilityCache` injectable for tests.
+    init(visibilityCache: URL? = nil) {
+        self.visibilityCache = visibilityCache
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -730,7 +743,8 @@ final class AppModel: ObservableObject {
     /// transient refresh failures are ignored (nil → nothing happens).
     /// Then pulls the reading position (spec 7.1): a book read on another
     /// device shows up on the continue shelf without a relaunch. The
-    /// store coalesces this with boot/online-recovery syncs.
+    /// store coalesces this with boot/online-recovery syncs. The hidden
+    /// list is read again too.
     func foregrounded() {
         guard phase == .ready else { return }
         Task {
@@ -740,6 +754,9 @@ final class AppModel: ObservableObject {
             // pages a same-account re-login re-presents.
             guard phase == .ready else { return }
             syncImageScope()
+            // Someone may have hidden the book on screen, and the poll that
+            // would tell is paused while the reader is up.
+            Task { await visibility.refresh(afterChange: true) }
             await progress.syncWithServer()
         }
     }

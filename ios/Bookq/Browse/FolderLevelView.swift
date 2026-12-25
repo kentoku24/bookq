@@ -19,7 +19,6 @@ struct FolderLevelView: View {
     @EnvironmentObject private var progress: ReadingProgressStore
     @Environment(OfflineStore.self) private var offline
     @State private var query = ""
-    @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?
     @State private var deleteRequest: OfflineDeleteRequest?
 
@@ -94,7 +93,6 @@ struct FolderLevelView: View {
                     deleteRequest = $0
                 }),
             onFolderTap: { onFolderTap(path: $0.path, node: $0.node) },
-            onSaveError: { saveError = $0 },
             // Pull to refresh: tree + visibility again; a pull during a
             // running poll waits for it and fetches once more.
             onRefresh: { [library] in await library.reload() },
@@ -162,16 +160,6 @@ struct FolderLevelView: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(.ultraThinMaterial, in: Capsule())
             .padding(.bottom, 14)
-        } else if let saveError {
-            Text(saveError).font(.caption)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.bottom, 14)
-                .task(id: saveError) {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard !Task.isCancelled else { return }
-                    self.saveError = nil
-                }
         }
     }
 

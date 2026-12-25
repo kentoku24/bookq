@@ -56,6 +56,7 @@ struct MainTabView: View {
         tabs
         .environment(\.readerZoomNamespace, reduceMotion ? nil : zoomNamespace)
         .fullScreenCover(item: presentation) { cover($0) }
+        .background(VisibilityAlert(prompt: model.visibilityPrompt))
         .onChange(of: readerOnScreen, initial: true) { _, on in
             model.setReaderPresented(on)
         }
