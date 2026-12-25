@@ -223,12 +223,17 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Pull-to-refresh on a browse level: fetch the whole tree again
-    /// (not a `since` delta) and the visibility snapshot. A pull during a
-    /// running load (the 3 s poll, an online recovery) waits for it and
-    /// then fetches once more — that load may have been sent before the
-    /// change the user is pulling for, so it cannot stand in for this one.
+    /// Pull-to-refresh on a browse level: ask the server to scan the
+    /// library again — the tree it already has does not hold a work added
+    /// a moment ago — then fetch the whole tree (not a `since` delta) and
+    /// the visibility snapshot, also when the scan was refused. Offline
+    /// the scan is not asked for: the tree request alone finds out whether
+    /// the server is back. A pull during a running load (the 3 s poll, an
+    /// online recovery) waits for it and then fetches once more — that load
+    /// may have been sent before the change the user is pulling for, so it
+    /// cannot stand in for this one.
     func reload() async {
+        if !offlineMode { try? await api.refresh() }
         await waitForRunningLoad()
         await load(force: true, refreshVisibility: false)
         // Same for visibility: a GET the poll sent before the pull cannot

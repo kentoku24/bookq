@@ -572,6 +572,37 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(s.loading)
     }
 
+    /// A pull asks the server to scan the library first — a work added a
+    /// moment ago is not in the tree it already has — and fetches the tree
+    /// also when the scan is refused.
+    func testReloadAsksForARescanFirst() async {
+        let env = StubURLProtocol.json(envelope(1))
+        for status in [200, 500] {
+            StubURLProtocol.reset()
+            StubURLProtocol.handler = { req in
+                req.url?.path == "/api/v1/index/refresh"
+                    ? StubURLProtocol.json(["status": "ok"], status: status) : env
+            }
+            let s = LibraryStore(api: api())
+            await s.reload()
+            XCTAssertEqual(StubURLProtocol.requests.compactMap(\.request.url?.path),
+                           ["/api/v1/index/refresh", "/api/v1/tree"], "HTTP \(status)")
+            XCTAssertFalse(s.tree.isEmpty)
+            XCTAssertNil(s.error)
+        }
+    }
+
+    /// Without a connection there is no server to ask for a scan: the pull
+    /// tries the tree once instead of waiting out two timeouts.
+    func testReloadOfflineDoesNotAskForARescan() async {
+        let s = await loadedOfflineStore(searchTreeJSON)
+        StubURLProtocol.reset()
+        let env = StubURLProtocol.json(envelope(1))
+        StubURLProtocol.handler = { _ in env }
+        await s.reload()
+        XCTAssertEqual(StubURLProtocol.requests.compactMap(\.request.url?.path), ["/api/v1/tree"])
+    }
+
     /// A pull while a load is in flight is not dropped (the plain
     /// `load()` guard would): it waits for the running load, then
     /// fetches once more — that load may have been sent before the change
