@@ -48,13 +48,6 @@ enum ReaderBackground: String, CaseIterable, Sendable {
     var chromeColorScheme: ColorScheme {
         self == .white ? .light : .dark
     }
-
-    /// Tone of the soft gradient behind the landscape rails. It fades the
-    /// page edge toward the canvas colour, so a black scrim on a white
-    /// canvas (a grey smudge) is avoided.
-    var scrimColor: Color {
-        self == .white ? .white : .black
-    }
 }
 
 /// Reader settings (spec 2026-12-15 §6.5), one UserDefaults key per value

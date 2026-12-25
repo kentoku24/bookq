@@ -68,11 +68,9 @@ struct ReaderTransientLayer: View {
         .tint(Theme.accent)
     }
 
-    /// Clears the portrait top bar when the chrome is up (a chapter jump
-    /// from the chrome's own buttons keeps it visible).
-    private var bannerTopInset: CGFloat {
-        session.chromeVisible && !session.isLandscape ? 60 : 10
-    }
+    /// The chapter banner sits 10 pt from the top edge whether or not the
+    /// chrome is up — the old top bar it cleared is gone (#778).
+    private var bannerTopInset: CGFloat { 10 }
 
     @ViewBuilder
     private var stateContent: some View {
