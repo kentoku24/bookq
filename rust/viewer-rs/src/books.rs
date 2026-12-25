@@ -52,6 +52,8 @@ struct Shelf {
     roots: Vec<Vec<String>>,
     /// Book path → its place in `works`.
     book_at: HashMap<String, (usize, usize)>,
+    /// Every folder of the tree, and whether it lists pages itself.
+    folders: HashMap<String, bool>,
 }
 
 /// One volume to be measured. `pages` fills in as workers get to them, each
@@ -181,6 +183,8 @@ impl Shelf {
             .map(|f| &*f.name)
             .collect();
         let roots: Vec<Vec<String>> = works.iter().map(|w| roots_of(&w.books, &roots)).collect();
+        let mut folders = HashMap::new();
+        collect_folders(&data.tree, "", &mut folders);
         let mut book_at = HashMap::new();
         let mut bodies = Vec::with_capacity(works.len());
         for (wi, w) in works.iter().enumerate() {
@@ -210,8 +214,9 @@ impl Shelf {
                     body["of"] = json!(of);
                 }
                 // A volume that is one folder needs no list of its parts.
-                if b.parts.len() != 1 || b.parts[0].path != b.path {
-                    body["parts"] = parts_json(b);
+                if b.parts.len() != 1 || listed_at(&folders, &b.parts[0].path) != b.path {
+                    let parts = b.parts.iter().map(|p| part_json(&folders, p, p.pages));
+                    body["parts"] = parts.collect();
                 }
                 books.push(body);
             }
@@ -229,6 +234,7 @@ impl Shelf {
             bodies,
             roots,
             book_at,
+            folders,
         }
     }
 
@@ -299,11 +305,38 @@ fn roots_of<'a>(books: impl IntoIterator<Item = &'a Book>, roots: &HashSet<&str>
     found
 }
 
-fn parts_json(b: &Book) -> Value {
-    b.parts
-        .iter()
-        .map(|p| json!({"path": p.path, "title": p.title, "pages": p.pages}))
-        .collect()
+/// Whether the library is there to have lost anything: a mount point is empty while its
+/// drive is away.
+fn is_there(library: &Path) -> bool {
+    let is_visible = |e: std::fs::DirEntry| !e.file_name().as_encoded_bytes().starts_with(b".");
+    std::fs::read_dir(library).is_ok_and(|all| all.flatten().any(is_visible))
+}
+
+fn collect_folders(nodes: &[tree::Node], parent: &str, out: &mut HashMap<String, bool>) {
+    for f in nodes.iter().filter_map(tree::Node::as_folder) {
+        let path = match parent {
+            "" => f.name.to_string(),
+            _ => format!("{parent}/{}", f.name),
+        };
+        collect_folders(&f.children, &path, out);
+        let has_pages = f.children.iter().any(|c| !c.is_folder());
+        out.insert(path, has_pages);
+    }
+}
+
+/// The folder under which the tree lists the pages of a part: `第1巻` for those in
+/// `第1巻/scan`, when that is all there is. Whoever browses the tree keeps the place
+/// in a book there, so that is the path clients are told.
+fn listed_at<'a>(folders: &HashMap<String, bool>, part: &'a str) -> &'a str {
+    if folders.contains_key(part) {
+        return part;
+    }
+    let outer = on_the_way(part).filter(|p| folders.get(*p) == Some(&true));
+    outer.last().unwrap_or(part)
+}
+
+fn part_json(folders: &HashMap<String, bool>, p: &works::Part, pages: usize) -> Value {
+    json!({"path": listed_at(folders, &p.path), "title": p.title, "pages": pages})
 }
 
 impl Books {
@@ -459,8 +492,27 @@ async fn asked(st: &AppState, req: Request<Body>) -> Result<Asked, Response> {
     let list_from = shelf.clone();
     let listed = tokio::task::spawn_blocking(move || {
         let mut refs = Vec::new();
-        for part in &list_from.works[at.0].books[at.1].parts {
-            for name in serve::page_names(&library, &part.path)? {
+        let mut is_gone = false;
+        let parts = &list_from.works[at.0].books[at.1].parts;
+        let folders: HashSet<&str> = parts.iter().map(|p| p.path.as_str()).collect();
+        for part in parts {
+            let names = match serve::page_names(&library, &part.path) {
+                Ok(names) => names,
+                // Renamed or deleted since the index was made. The others are
+                // still there to be read.
+                Err(refused) if refused.status() == StatusCode::NOT_FOUND => {
+                    is_gone = true;
+                    continue;
+                }
+                Err(refused) => return Err(refused),
+            };
+            // An archive lists what is in its folders, too, and those are parts of
+            // their own.
+            let is_own = |name: &String| {
+                let mut above = name.match_indices('/').map(|(i, _)| &name[..i]);
+                !above.any(|dir| folders.contains(&*format!("{}/{dir}", part.path)))
+            };
+            for name in names.into_iter().filter(is_own) {
                 refs.push(PageRef {
                     v: page_version(&library, &part.path, &name),
                     part: part.path.clone(),
@@ -468,11 +520,17 @@ async fn asked(st: &AppState, req: Request<Body>) -> Result<Asked, Response> {
                 });
             }
         }
-        Ok::<_, Response>(refs)
+        // When nothing is left it may be the library that is away, and the shelf
+        // would be made anew without it.
+        let is_gone = is_gone && (!refs.is_empty() || is_there(&library));
+        Ok::<_, Response>((refs, is_gone))
     })
     .await;
+    if matches!(&listed, Ok(Ok((_, true)))) {
+        st.index.schedule_refresh(&st.library);
+    }
     let refs = match listed {
-        Ok(Ok(refs)) if !refs.is_empty() => Arc::new(refs),
+        Ok(Ok((refs, _))) if !refs.is_empty() => Arc::new(refs),
         Ok(Err(refused)) => return Err(refused),
         _ => return Err(state::detail(StatusCode::NOT_FOUND, "no such book")),
     };
@@ -558,12 +616,18 @@ pub async fn book(State(st): State<AppState>, req: Request<Body>) -> Response {
     let parts: Vec<Value> = b
         .parts
         .iter()
-        .map(|p| json!({"path": p.path, "title": p.title, "pages": counts.get(p.path.as_str()).unwrap_or(&0)}))
+        .filter_map(|p| Some(part_json(&shelf.folders, p, *counts.get(&*p.path)?)))
         .collect();
     let pages: Vec<Value> = refs
         .iter()
         .zip(&facts)
-        .map(|(r, f)| page_json(r, f.as_ref()))
+        .map(|(r, f)| {
+            let mut page = page_json(r, f.as_ref());
+            // The path of the part and this are that of the page.
+            let within = &r.part[listed_at(&shelf.folders, &r.part).len()..];
+            page["n"] = json!(format!("{within}/{}", r.name)[1..]);
+            page
+        })
         .collect();
     let body = json!({
         "path": b.path,
@@ -1117,18 +1181,23 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
-    /// A server over a library of folders with so many small pages each.
-    fn server(folders: &[(&str, usize)]) -> AppState {
-        let dir = scratch();
+    fn small_page() -> Vec<u8> {
         let mut page = std::io::Cursor::new(Vec::new());
         image::GrayImage::from_fn(60, 85, |x, y| image::Luma([(x * y % 251) as u8]))
             .write_to(&mut page, image::ImageFormat::Png)
             .unwrap();
+        page.into_inner()
+    }
+
+    /// A server over a library of folders with so many small pages each.
+    fn server(folders: &[(&str, usize)]) -> AppState {
+        let dir = scratch();
+        let page = small_page();
         for (folder, pages) in folders {
             let folder = dir.join("lib").join(folder);
             std::fs::create_dir_all(&folder).unwrap();
             for i in 1..=*pages {
-                std::fs::write(folder.join(format!("{i:03}.png")), page.get_ref()).unwrap();
+                std::fs::write(folder.join(format!("{i:03}.png")), &page).unwrap();
             }
         }
         state::tests::vis_state(&dir)
@@ -1483,6 +1552,254 @@ mod tests {
         assert_eq!(list(hidden(1), true), []);
         assert_eq!(list(hidden(2), false), []);
         assert_eq!(list(hidden(2), true), whole);
+    }
+
+    async fn opened(st: &AppState, path: &str) -> Value {
+        let (status, body) = get(st, "book", path, 20_000).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Whoever browses the tree remembers the place in a book by the folder that
+    /// lists its pages, and whoever goes by volumes by `parts`: the same strings.
+    #[tokio::test]
+    async fn the_place_in_a_book_is_known_by_the_same_path_in_the_tree() {
+        let st = server(&[
+            ("潮風/第1巻", 3),
+            ("潮風/第2巻/scan", 3),
+            ("潮風/第3巻/第1話", 2),
+            ("潮風/第3巻/第2話/scan/web", 2),
+            ("潮風/第3巻/おまけ", 1),
+        ]);
+        let zip = |name: &str, pages: &[&str]| {
+            let pages: Vec<_> = pages.iter().map(|p| (*p, small_page())).collect();
+            crate::thumbs::tests::write_zip(&st.library.join(name), &pages);
+        };
+        zip("坂 第1巻.zip", &["1.png", "2.png", "10.png"]);
+        zip("坂 第2巻.zip", &["坂 第2巻/1.png", "坂 第2巻/2.png"]);
+        zip("坂 第3巻.zip", &["坂/scan/1.png", "坂/scan/2.png"]);
+        zip("坂 第4巻.zip", &["ch1/1.png", "ch1/2.png", "ch2/1.png"]);
+        zip("坂 第5巻.zip", &["000.png", "ch1/1.png", "ch2/1.png"]);
+        zip("坂 第6巻.zip", &["ch1/1.png", "ch2/1.png", "あとがき.png"]);
+        // Its loose page can be read in its place only if all is one part.
+        let mixed = "坂 第7巻.zip";
+        zip(mixed, &["ch1/1.png", "ch1a.png", "ch2/1.png"]);
+
+        let works = listed(&st, "").await;
+        let mut in_tree = HashMap::new();
+        fn walk(nodes: &[tree::Node], parent: &str, out: &mut HashMap<String, Vec<String>>) {
+            for f in nodes.iter().filter_map(tree::Node::as_folder) {
+                let path = format!("{parent}{}", f.name);
+                walk(&f.children, &format!("{path}/"), out);
+                let pages = f.children.iter().filter(|c| !c.is_folder());
+                let pages: Vec<_> = pages.map(|p| format!("{path}/{}", p.name())).collect();
+                if !pages.is_empty() {
+                    out.insert(path, pages);
+                }
+            }
+        }
+        walk(&st.index.current().await.unwrap().tree, "", &mut in_tree);
+        in_tree.retain(|path, _| !path.starts_with(mixed));
+
+        let mut in_books = HashMap::new();
+        for of_shelf in works.iter().flat_map(|w| w["books"].as_array().unwrap()) {
+            let path = of_shelf["path"].as_str().unwrap();
+            let book = opened(&st, path).await;
+            let itself = json!([{"path": path, "title": book["parts"][0]["title"],
+                                 "pages": of_shelf["pages"]}]);
+            let parts = of_shelf.get("parts").unwrap_or(&itself);
+            assert_eq!(&book["parts"], parts, "{path}");
+            let pages = book["pages"].as_array().unwrap();
+            assert_eq!(pages.len(), of_shelf["pages"], "{path}");
+            assert!(
+                pages.iter().all(|p| p["w"] == 60),
+                "{path}: each can be read"
+            );
+
+            let mut rest = pages.iter().map(|p| p["n"].as_str().unwrap());
+            let mut all = Vec::new();
+            for part in parts.as_array().unwrap() {
+                let folder = part["path"].as_str().unwrap();
+                let own = rest.by_ref().take(part["pages"].as_u64().unwrap() as usize);
+                let own: Vec<_> = own.map(|n| format!("{folder}/{n}")).collect();
+                all.extend(own.clone());
+                assert_eq!(in_books.insert(folder.to_string(), own), None, "{folder}");
+            }
+            assert_eq!(rest.next(), None, "{path}");
+            let cover = of_shelf["cover"].as_str().unwrap();
+            let at = all.iter().position(|p| p == cover).expect(cover);
+            assert_eq!(pages[at]["v"], of_shelf["v"], "{path}");
+        }
+        assert_eq!(
+            in_books.remove(mixed).unwrap(),
+            ["ch1/1.png", "ch1a.png", "ch2/1.png"].map(|n| format!("{mixed}/{n}"))
+        );
+        assert_eq!(in_books, in_tree);
+    }
+
+    #[tokio::test]
+    async fn a_chapter_that_is_gone_does_not_close_the_volume() {
+        let st = server(&[
+            ("潮風/第1巻/第1話", 3),
+            ("潮風/第1巻/第2話", 3),
+            ("潮風/第1巻/第3話", 2),
+            ("潮風/第2巻", 3),
+        ]);
+        let volume = "潮風/第1巻";
+        assert_eq!(
+            opened(&st, volume).await["parts"][1]["path"],
+            "潮風/第1巻/第2話"
+        );
+        let chapters = |book: &Value| -> Vec<String> {
+            let parts = book["parts"].as_array().unwrap().iter();
+            parts
+                .map(|p| format!("{} {}", p["title"], p["pages"]))
+                .collect()
+        };
+        let shelf_is = |want: &'static [&'static str]| {
+            let st = st.clone();
+            async move {
+                for _ in 0..400 {
+                    let works = listed(&st, "").await;
+                    if chapters(&works[0]["books"][0]) == want {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                false
+            }
+        };
+        let of_shelf = st.library.join(volume);
+        std::fs::remove_dir_all(of_shelf.join("第2話")).unwrap();
+        let left = opened(&st, volume).await;
+        assert_eq!(chapters(&left), ["\"第1話\" 3", "\"第3話\" 2"]);
+        assert_eq!(left["pages"].as_array().unwrap().len(), 5);
+        assert_eq!(left["complete"], true);
+        let (status, _) = get(&st, "book-previews", volume, 20_000).await;
+        assert_eq!(status, StatusCode::OK);
+        // Asking was enough for the shelf to learn of it.
+        assert!(shelf_is(&["\"第1話\" 3", "\"第3話\" 2"]).await);
+
+        std::fs::rename(of_shelf.join("第3話"), of_shelf.join("第4話")).unwrap();
+        assert_eq!(chapters(&opened(&st, volume).await), ["\"第1話\" 3"]);
+        assert!(shelf_is(&["\"第1話\" 3", "\"第4話\" 2"]).await);
+
+        // All of it goes by another name now, and nobody asks for more than this.
+        std::fs::rename(&of_shelf, st.library.join("潮風/第01巻")).unwrap();
+        for what in ["book", "book-previews"] {
+            let (status, _) = get(&st, what, volume, 0).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{what}");
+        }
+        let mut found = Value::Null;
+        for _ in 0..400 {
+            found = listed(&st, "").await[0]["books"][0]["path"].clone();
+            if found != volume {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(found, "潮風/第01巻");
+
+        // The only one is taken out, and its folder stays behind.
+        std::fs::create_dir(st.library.join("坂")).unwrap();
+        std::fs::rename(st.library.join("潮風/第01巻"), st.library.join("坂/第1巻")).unwrap();
+        let (status, _) = get(&st, "book", "潮風/第01巻", 0).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for _ in 0..400 {
+            found = listed(&st, "").await[0]["books"][0]["path"].clone();
+            if found == "坂/第1巻" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("still {found}");
+    }
+
+    #[test]
+    fn a_library_is_there_when_something_is_left_in_it() {
+        let library = scratch().join("lib");
+        assert!(!is_there(&library), "no library at all");
+        // A mount point, with what macOS leaves in it.
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join(".DS_Store"), "").unwrap();
+        assert!(!is_there(&library));
+        // The last volume was taken out of it.
+        std::fs::create_dir(library.join("潮風")).unwrap();
+        assert!(is_there(&library));
+    }
+
+    #[tokio::test]
+    async fn a_library_that_is_away_is_not_forgotten() {
+        let st = server(&[("潮風/第1巻/第1話", 2), ("潮風/第1巻/第2話", 2), ("坂", 2)]);
+        let shelf = listed(&st, "").await;
+        assert_eq!(shelf.len(), 2);
+        let away = st.library.with_extension("away");
+        std::fs::rename(&st.library, &away).unwrap();
+        // An empty mount point.
+        std::fs::create_dir(&st.library).unwrap();
+        for path in ["潮風/第1巻", "坂"] {
+            let (status, _) = get(&st, "book", path, 0).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::remove_dir(&st.library).unwrap();
+        std::fs::rename(&away, &st.library).unwrap();
+        assert_eq!(listed(&st, "").await, shelf);
+        opened(&st, "潮風/第1巻").await;
+    }
+
+    /// `潮風` in Shift JIS, which nothing in the archive says, was read as this.
+    #[tokio::test]
+    async fn a_position_under_the_old_name_of_a_folder_is_one_under_the_new() {
+        let st = server(&[("棚", 1)]);
+        let (raw, old) = (b"\x92\xaa\x95\x97".as_slice(), "Æ¬òù");
+        for zip in ["棚/潮風 第1巻.zip", "b.zip"] {
+            let page = [raw, b"/001.png"].concat();
+            crate::thumbs::tests::write_zip(&st.library.join(zip), &[(page, small_page())]);
+        }
+        let store = &st.position_store;
+        let kept = || {
+            let all = store.list_positions("u", None).unwrap().into_iter();
+            let mut all: Vec<_> = all.map(|r| (r.folder, r.page)).collect();
+            all.sort();
+            all
+        };
+        for (page, zip) in [(1, "棚/潮風 第1巻.zip"), (2, "b.zip")] {
+            store
+                .put_v1("u", &format!("{zip}/{old}"), page, 9, 100)
+                .unwrap();
+        }
+        store.put_v1("u", "棚", 3, 9, 100).unwrap();
+        let now = |folder: &str| serve::folder_now(&st.library, folder);
+        assert_eq!(store.rename(now).unwrap(), 2);
+        let volume = "棚/潮風 第1巻.zip/潮風".to_string();
+        let others = [("b.zip/潮風".to_string(), 2), ("棚".to_string(), 3)];
+        let with = |page| [others.to_vec(), vec![(volume.clone(), page)]].concat();
+        assert_eq!(kept(), with(1));
+        // A page that is still open goes on writing the old one.
+        let body = json!({"page": 5, "total": 9, "ts": 200}).to_string();
+        let of_old = format!("棚/潮風 第1巻.zip/{old}");
+        let put = state::put_position(store.clone(), &st.library, "u", &of_old, body.as_bytes());
+        assert_eq!(put.await.status(), StatusCode::OK);
+        assert_eq!(kept(), with(5));
+        state::delete_positions(store.clone(), &st.library, "u", Some(&of_old)).await;
+        assert_eq!(kept(), others);
+        // One that stayed there, as the archive was away at the start, goes with it.
+        store.put_v1("u", &of_old, 7, 9, 300).unwrap();
+        state::delete_positions(store.clone(), &st.library, "u", Some(&of_old)).await;
+        assert_eq!(kept(), others);
+        store.rename(now).unwrap();
+        assert_eq!(kept(), others);
+        // What was sent before that and comes after it does not bring it back.
+        for name in [&of_old, &volume] {
+            let sent = br#"{"page":7,"total":9,"ts":300}"#;
+            state::put_position(store.clone(), &st.library, "u", name, sent).await;
+            assert_eq!(kept(), others);
+        }
+        // Nor does it stay when it is wiped by the name of today.
+        store.put_v1("u", &of_old, 8, 9, 400).unwrap();
+        state::delete_positions(store.clone(), &st.library, "u", Some(&volume)).await;
+        assert_eq!(kept(), others);
     }
 
     #[test]
