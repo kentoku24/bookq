@@ -460,4 +460,72 @@ final class LibraryUITests: XCTestCase {
                        "a finished book was opened")
         XCTAssertFalse(counter.exists, "a finished book was opened")
     }
+
+    // MARK: - 並べ替え
+
+    /// Wait until the tile `a` stands before the tile `b`.
+    private func expect(_ a: String, before b: String, file: StaticString = #filePath,
+                        line: UInt = #line) {
+        app.assertExists(tile(a), within: 60, file: file, line: line)
+        app.assertExists(tile(b), within: 15, file: file, line: line)
+        var frames = (CGRect.zero, CGRect.zero)
+        for _ in 0..<30 {
+            frames = (tile(a).frame, tile(b).frame)
+            let sameRow = abs(frames.0.minY - frames.1.minY) < frames.0.height / 2
+            if sameRow ? frames.0.minX < frames.1.minX : frames.0.minY < frames.1.minY { return }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        }
+        app.attachUIState()
+        XCTFail("\(a) \(frames.0) does not stand before \(b) \(frames.1)", file: file, line: line)
+    }
+
+    /// Open ⋯ > 並べ替え.
+    private func openSortMenu() {
+        app.buttons["layoutMenuBtn"].tap()
+        let sort = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "並べ替え")).firstMatch
+        app.assertExists(sort, within: 10, "the ⋯ menu does not offer 並べ替え")
+        sort.tap()
+    }
+
+    func testSortMenuReordersAndSurvivesRelaunch() throws {
+        try fromServer("the positions are gone") { try await Server.forget() }
+        UITestSupport.launch(app)
+        // By reading: おてへる, せりえす.
+        expect("Other", before: "Series")
+
+        // The same menu on the level below; the order there stays.
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        openSortMenu()
+        let names = ["題名（読み順）", "届いた順", "読んだ順"]
+        for name in names { app.assertExists(app.buttons[name], within: 10, "\(name) is not offered") }
+        XCTAssertEqual(names.map { app.buttons[$0].frame.minY },
+                       names.map { app.buttons[$0].frame.minY }.sorted(), "from top to bottom")
+        app.buttons["題名（読み順）"].tap()
+
+        // Read a page of the first volume.
+        app.assertExists(tile("Series/vol1"), within: 15)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+        turnForward(1, to: "2 / 3")
+        closeReader()
+
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+        expect("Other", before: "Series")
+        openSortMenu()
+        app.assertExists(app.buttons["読んだ順"], within: 10)
+        app.buttons["読んだ順"].tap()
+        expect("Series", before: "Other")
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app may begin with the book that was being read, on top of
+        // the library.
+        let begun = app.buttons.matching(NSPredicate(
+            format: "identifier IN %@", ["readerClose", "tile:Series"])).firstMatch
+        app.assertExists(begun, within: 60, "neither the library nor the reader came up")
+        if app.buttons["readerClose"].waitForExistence(timeout: 5) { closeReader() }
+        expect("Series", before: "Other")
+    }
 }

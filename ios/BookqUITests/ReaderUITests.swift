@@ -82,6 +82,194 @@ final class ReaderUITests: XCTestCase {
         XCTFail("counter never became '\(text)' (was \(shown))", file: file, line: line)
     }
 
+    /// Starts over with no reading position on the device or the server, and
+    /// leaves none behind: these tests turn pages and rotate, and the next
+    /// one expects to open its book upright on page 1.
+    private func startOver(extraArguments: [String] = []) throws {
+        app.terminate()
+        try forgetPositions()
+        addTeardownBlock {
+            MainActor.assumeIsolated {
+                XCUIDevice.shared.orientation = .portrait
+                self.app.terminate()
+                try? self.forgetPositions()
+            }
+        }
+        UITestSupport.launch(app, extraArguments: extraArguments)
+    }
+
+    private func forgetPositions() throws {
+        try fromServer("the server forgot every position") { try await Server.forget() }
+    }
+
+    /// Turns the device and waits until the reader shows the controls of
+    /// that orientation.
+    private func rotate(to orientation: UIDeviceOrientation) {
+        XCUIDevice.shared.orientation = orientation
+        let spread = app.buttons["readerSpreadToggle"]
+        if orientation.isLandscape {
+            app.assertExists(spread, within: 15, "no landscape controls after the turn")
+        } else {
+            app.assertGone(spread, within: 15, "landscape controls left after the turn")
+        }
+    }
+
+    /// The panel and everything on it, where the thumb is: inside the
+    /// panel, clear of each other, and low enough on the screen.
+    private func checkPanel(landscape: Bool, shows expected: [String],
+                            file: StaticString = #filePath, line: UInt = #line) {
+        let screen = app.frame
+        XCTAssertEqual(screen.width > screen.height, landscape, file: file, line: line)
+        let panel = element("readerPanel")
+        app.assertExists(panel, within: 10, "no panel", file: file, line: line)
+        let bounds = panel.frame.insetBy(dx: -0.5, dy: -0.5)
+        XCTAssertGreaterThanOrEqual(panel.frame.minY / screen.height, landscape ? 0.6 : 0.65,
+                                    "the panel covers the page", file: file, line: line)
+
+        let buttons = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'reader'"))
+            .allElementsBoundByIndex.map { (id: $0.identifier, frame: $0.frame, isHittable: $0.isHittable) }
+        for id in expected {
+            XCTAssertTrue(buttons.contains { $0.id == id }, "\(id) missing from \(buttons.map(\.id))",
+                          file: file, line: line)
+        }
+        for (i, button) in buttons.enumerated() {
+            let what = "\(button.id) at \(button.frame), panel \(panel.frame), screen \(screen)"
+            XCTAssertTrue(button.isHittable, "cannot be pressed: \(what)", file: file, line: line)
+            XCTAssertTrue(screen.contains(button.frame), "off screen: \(what)", file: file, line: line)
+            XCTAssertTrue(bounds.contains(button.frame), "outside: \(what)", file: file, line: line)
+            XCTAssertGreaterThanOrEqual(button.frame.midY / screen.height, landscape ? 0.5 : 0.6,
+                                        "out of reach: \(what)", file: file, line: line)
+            for other in buttons[(i + 1)...] {
+                let shared = button.frame.intersection(other.frame)
+                XCTAssertTrue(shared.isNull || min(shared.width, shared.height) <= 1,
+                              "\(other.id) at \(other.frame) overlaps \(what)", file: file, line: line)
+            }
+        }
+        for id in ["readerCounter", "readerSlider", "readerTitle"] {
+            let found = app.descendants(matching: .any).matching(identifier: id)
+            XCTAssertEqual(found.count, 1, "\(id) on screen", file: file, line: line)
+            XCTAssertTrue(bounds.contains(found.firstMatch.frame),
+                          "\(id) at \(found.firstMatch.frame) outside \(panel.frame)",
+                          file: file, line: line)
+        }
+    }
+
+    private static let portraitButtons = ["readerClose", "readerOverviewBtn", "readerSettingsBtn"]
+    private static let landscapeButtons = portraitButtons + ["readerSpreadToggle", "readerOffsetToggle"]
+
+    /// Every control sits in the one panel at the bottom, whichever way the
+    /// device is held and however often it was turned. A touch between the
+    /// buttons does nothing: it lies in the left turn zone, so one that fell
+    /// through would turn to page 2.
+    func testControlsStayAtBottomInPortraitAndLandscape() throws {
+        try startOver()
+        openVol1Reader()
+        expectCounter("1 / 3")
+        checkPanel(landscape: false, shows: Self.portraitButtons)
+
+        let panel = element("readerPanel")
+        let row = app.buttons["readerClose"].frame.midY - panel.frame.minY
+        panel.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: 4, dy: row)).tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(panel.exists, "a touch beside the buttons closed the panel")
+        XCTAssertEqual(counter.label, "1 / 3")
+
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        tap(atX: 0.15)
+        expectCounter("3 / 3")
+        checkPanel(landscape: false, shows: Self.portraitButtons)
+        rotate(to: .landscapeLeft)
+        expectCounter("3 / 3")
+        checkPanel(landscape: true, shows: Self.landscapeButtons)
+        rotate(to: .portrait)
+        expectCounter("3 / 3")
+        checkPanel(landscape: false, shows: Self.portraitButtons)
+    }
+
+    /// The chapter jumps work from the panel upright and on the side, where
+    /// a phone had none before; so does the cover on its own.
+    func testChapterButtonsAndCoverToggleWorkFromThePanel() throws {
+        try startOver()
+        for path in ["Series", "Series/x-chapters", "Series/x-chapters/a"] {
+            app.assertExists(tile(path), within: 60)
+            tile(path).tap()
+        }
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 4")
+
+        let next = app.buttons["readerNextChapterBtn"], previous = app.buttons["readerPrevChapterBtn"]
+        let title = element("readerTitle")
+        func jumpThereAndBack() {
+            XCTAssertTrue(next.isHittable)
+            XCTAssertTrue(previous.isHittable)
+            next.tap()
+            expectCounter("1 / 2")
+            XCTAssertTrue(title.label.hasSuffix("b"), title.label)
+            previous.tap()
+            expectCounter("1 / 4")
+            XCTAssertTrue(title.label.hasSuffix("a"), title.label)
+        }
+        jumpThereAndBack()
+        rotate(to: .landscapeLeft)
+        expectCounter("1 / 4")
+        jumpThereAndBack()
+
+        let cover = app.buttons["readerOffsetToggle"]
+        XCTAssertEqual(cover.value as? String, "オフ")
+        cover.tap()
+        app.assertExists(app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "readerOffsetToggle", "オン")).firstMatch,
+                         within: 10, "the cover did not go on its own")
+    }
+
+    /// The panel's text grows with the setting only up to a point, and the
+    /// chapter buttons drop their words: their size is the one that would
+    /// follow the text.
+    func testControlsFitAtTheLargestTextSize() throws {
+        let title = element("readerTitle")
+        openVol1Reader()
+        let usualHeight = title.frame.height
+        try startOver(extraArguments: [
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ])
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        // The header of the series fills the screen at this size.
+        let open = app.buttons["seriesPrimaryBtn"]
+        app.assertExists(open, within: 30)
+        open.tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 3")
+        XCTAssertGreaterThan(title.frame.height, usualHeight * 1.2, "the text did not grow")
+        checkPanel(landscape: false, shows: Self.portraitButtons)
+        rotate(to: .landscapeLeft)
+        checkPanel(landscape: true, shows: Self.landscapeButtons)
+
+        rotate(to: .portrait)
+        app.buttons["readerClose"].tap()
+        app.assertGone(counter, within: 10, "reader cover did not dismiss")
+        let chapters = tile("Series/x-chapters")
+        for _ in 0..<15 where !(chapters.exists && chapters.isHittable) { app.swipeUp() }
+        app.assertExists(chapters, within: 10)
+        chapters.tap()
+        app.assertGone(chapters, within: 15, "the level of the chapters did not open")
+        app.assertExists(open, within: 30)
+        open.tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 4")
+        let jumps = ["readerPrevChapterBtn", "readerNextChapterBtn"]
+        func checkArrows() {
+            for id in jumps { XCTAssertEqual(app.buttons[id].frame.width, 44, accuracy: 0.5, id) }
+        }
+        checkPanel(landscape: false, shows: Self.portraitButtons + jumps)
+        checkArrows()
+        rotate(to: .landscapeLeft)
+        checkPanel(landscape: true, shows: Self.landscapeButtons + jumps)
+        checkArrows()
+    }
+
     func testReaderOpensAndTurnsPages() throws {
         openVol1Reader()
         expectCounter("1 / 3")

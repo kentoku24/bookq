@@ -1,0 +1,81 @@
+import XCTest
+@testable import BookqCore
+
+/// Which controls the reader's panel offers in which state.
+final class ReaderControlTests: XCTestCase {
+
+    /// A book of one chapter on a phone held upright; each case changes
+    /// what it is about.
+    private func shown(_ change: (inout ReaderControl.State) -> Void = { _ in }) -> [ReaderControl] {
+        var state = ReaderControl.State(phase: .ready, isLandscape: false, isSpread: false,
+                                        chapterCount: 1, sliderMax: 9,
+                                        hasExternalDisplay: false, hasTitle: true)
+        change(&state)
+        return ReaderControl.shown(in: state)
+    }
+
+    func testShownControlsByState() {
+        let portrait: [ReaderControl] = [.close, .overview, .settings, .scrubber, .counter, .title]
+        XCTAssertEqual(shown(), portrait)
+
+        // Chapter jumps need somewhere to jump to; a phone on its side has
+        // them too.
+        XCTAssertEqual(shown { $0.chapterCount = 0 }, portrait)
+        XCTAssertEqual(shown { $0.chapterCount = 2 },
+                       [.close, .overview, .settings, .previousChapter, .nextChapter,
+                        .scrubber, .counter, .title])
+        XCTAssertEqual(shown { $0.isLandscape = true; $0.isSpread = true; $0.chapterCount = 2 },
+                       [.close, .overview, .spread, .coverAlone, .settings,
+                        .previousChapter, .nextChapter, .scrubber, .counter, .title])
+        let low = ReaderPanelLayout(screenHeight: 402,
+                                    safeArea: CGRect(x: 62, y: 0, width: 750, height: 382),
+                                    controls: shown { $0.isLandscape = true; $0.chapterCount = 2 },
+                                    direction: .rightToLeft, titleHeight: 44, counterWidth: 60,
+                                    chapterButtonWidth: 44)
+        XCTAssertNotNil(low.frames[.previousChapter])
+        XCTAssertNotNil(low.frames[.nextChapter])
+
+        // The spread belongs to landscape, its cover to an actual spread.
+        XCTAssertEqual(shown { $0.isLandscape = true },
+                       [.close, .overview, .spread, .settings, .scrubber, .counter, .title])
+        XCTAssertEqual(shown { $0.isSpread = true }, portrait)
+
+        XCTAssertEqual(shown { $0.sliderMax = 0 },
+                       [.close, .overview, .settings, .counter, .title])
+        XCTAssertEqual(shown { $0.sliderMax = 1 }, portrait)
+        XCTAssertEqual(shown { $0.hasTitle = false },
+                       [.close, .overview, .settings, .scrubber, .counter])
+        XCTAssertEqual(shown { $0.hasExternalDisplay = true },
+                       [.close, .overview, .externalDisplay, .settings, .scrubber, .counter, .title])
+
+        XCTAssertEqual(shown { $0.phase = .loading }, [.close, .settings, .title])
+        XCTAssertEqual(shown { $0.phase = .loading; $0.hasTitle = false }, [.close, .settings])
+        XCTAssertEqual(shown { $0.phase = .loading; $0.isLandscape = true; $0.isSpread = true },
+                       [.close, .spread, .coverAlone, .settings, .title])
+        for phase in [ReaderControl.State.Phase.failed, .empty] {
+            XCTAssertEqual(shown { $0.phase = phase }, [.close, .settings])
+            XCTAssertEqual(shown { $0.phase = phase; $0.chapterCount = 2 }, [.close, .settings])
+        }
+    }
+
+    func testIdentifiersAndLabels() {
+        let all = ReaderControl.allCases
+        for control in all {
+            XCTAssertTrue(control.identifier.hasPrefix("reader"), control.identifier)
+            XCTAssertFalse(control.label.isEmpty, control.identifier)
+        }
+        XCTAssertEqual(Set(all.map(\.identifier)).count, all.count)
+
+        // What UI tests and scripts already know these controls by.
+        let known: [ReaderControl: String] = [
+            .close: "readerClose", .overview: "readerOverviewBtn",
+            .spread: "readerSpreadToggle", .coverAlone: "readerOffsetToggle",
+            .externalDisplay: "readerExternalBtn", .settings: "readerSettingsBtn",
+            .previousChapter: "readerPrevChapterBtn", .nextChapter: "readerNextChapterBtn",
+            .scrubber: "readerSlider", .counter: "readerCounter",
+        ]
+        XCTAssertEqual(known.count, 10)
+        for (control, identifier) in known { XCTAssertEqual(control.identifier, identifier) }
+        XCTAssertEqual(ReaderControl.title.identifier, "readerTitle")
+    }
+}
