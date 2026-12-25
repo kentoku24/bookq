@@ -37,18 +37,72 @@ enum UITestSupport {
     }()
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
-    /// `extraArguments` follow the standard ones (`-perfMonitor`).
+    /// `reset` wipes local persisted state (the default: every test method
+    /// starts clean); pass false to keep the device's data across a
+    /// relaunch. `extraArguments` follow the standard ones (`-perfMonitor`).
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
+    static func launch(_ app: XCUIApplication, reset: Bool = true,
+                       extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
-            // Every test method starts from clean persisted state —
-            // positions/pair-sync/layout prefs would otherwise leak
-            // between tests sharing one app install.
-            "-uitestReset",
-        ] + extraArguments
+        ] + (reset ? ["-uitestReset"] : []) + extraArguments
         app.launch()
+    }
+}
+
+/// The test-mode server, seen from another device.
+enum Server {
+    private static func ask(_ method: String, _ path: String,
+                            _ query: [URLQueryItem],
+                            _ body: [String: Int]? = nil,
+                            at server: String? = nil) async throws -> Data {
+        var c = URLComponents(string: server ?? UITestSupport.serverURL)!
+        // Nothing here may ever write to a real library.
+        precondition(c.host == "127.0.0.1" || c.host == "localhost")
+        c.path = path
+        c.queryItems = query.isEmpty ? nil : query
+        var r = URLRequest(url: c.url!)
+        r.httpMethod = method
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try body.map { try JSONEncoder().encode($0) }
+        let (d, answer) = try await URLSession.shared.data(for: r)
+        guard (answer as? HTTPURLResponse)?.statusCode ?? 0 < 300 else {
+            throw URLError(.badServerResponse)
+        }
+        return d
+    }
+
+    /// As if nobody had read anything yet.
+    static func forget(at server: String? = nil) async throws {
+        _ = try await ask("DELETE", "/api/v1/test-positions-reset", [], at: server)
+    }
+
+    /// Record a reading position as another device would.
+    static func put(_ part: String, page: Int, of total: Int) async throws {
+        _ = try await ask("PUT", "/api/v1/reading-positions",
+                          [URLQueryItem(name: "folder", value: part)],
+                          ["page": page, "total": total,
+                           "ts": Int(Date().timeIntervalSince1970 * 1000)])
+    }
+
+    /// True once the server has this page (counted from 0).
+    static func waits(_ part: String, for page: Int,
+                      seconds: Double = 40) async throws -> Bool {
+        struct All: Decodable {
+            struct One: Decodable { var folder: String?; var page: Int }
+            var positions: [One]
+        }
+        let until = Date().addingTimeInterval(seconds)
+        while Date() < until {
+            let all = try JSONDecoder().decode(
+                All.self, from: await ask("GET", "/api/v1/reading-positions", []))
+            if all.positions.contains(where: { $0.folder == part && $0.page == page }) {
+                return true
+            }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        return false
     }
 }
 
