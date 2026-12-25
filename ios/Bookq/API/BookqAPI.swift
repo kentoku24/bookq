@@ -366,6 +366,42 @@ final class BookqAPI: Sendable {
                       etag: resp.value(forHTTPHeaderField: "ETag"))
     }
 
+    /// How long the server may hold a `book-previews` answer while it makes
+    /// the pictures, in milliseconds.
+    static let previewsWait = 25_000
+
+    private func bookPreviewsRequest(path: String, headers: [String: String] = [:]) -> URLRequest {
+        makeRequest(path: "api/v1/book-previews",
+                    query: [URLQueryItem(name: "path", value: path),
+                            URLQueryItem(name: "wait", value: String(Self.previewsWait))],
+                    headers: headers)
+    }
+
+    /// What `bookPreviews(path:)` asks for — also the name the device keeps
+    /// the answer under (`PreviewStore`).
+    func bookPreviewsURL(path: String) -> URL { bookPreviewsRequest(path: path).url! }
+
+    /// GET /api/v1/book-previews — a small picture of every page of a volume
+    /// (`PreviewPack`). `path` is the volume's own, as for `bookFacts`.
+    func bookPreviews(path: String, etag: String? = nil) async throws -> BookPreviewsResult {
+        let (data, resp) = try await send(
+            bookPreviewsRequest(path: path, headers: etag.map { ["If-None-Match": $0] } ?? [:]),
+            unavailableIsAnswer: true)
+        switch resp.statusCode {
+        case 202:
+            let wait = resp.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 2
+            return .making(retryAfter: wait.isFinite && wait > 0 ? wait : 2)
+        case 304 where etag != nil:
+            return .notModified
+        case 200..<300:
+            return .pack(data, etag: resp.value(forHTTPHeaderField: "ETag"))
+        case 401, 403:
+            throw APIError.unauthorized(status: resp.statusCode)
+        default:
+            throw APIError.status(resp.statusCode)
+        }
+    }
+
     /// GET /api/v1/book for its status alone: 404 for a volume that cannot
     /// be opened, 503 for one that cannot be read just now.
     func bookStatus(path: String) async throws -> Int {
@@ -622,6 +658,16 @@ enum TreeResult {
 enum BookFactsResult: Sendable {
     case facts(BookFacts, etag: String?)
     /// 304 to a conditional request: the kept facts are still current.
+    case notModified
+}
+
+/// One `BookqAPI.bookPreviews` answer.
+enum BookPreviewsResult: Sendable {
+    /// 200: the body as sent (`PreviewPack`) and its ETag.
+    case pack(Data, etag: String?)
+    /// 202: the server is still making them; ask again in so many seconds.
+    case making(retryAfter: TimeInterval)
+    /// 304 to a conditional request: the kept pack is still current.
     case notModified
 }
 

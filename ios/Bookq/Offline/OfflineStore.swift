@@ -95,6 +95,9 @@ final class OfflineStore {
     /// this to `online.isOnline`. Defaults permissive for harnesses with
     /// no connectivity machine.
     @ObservationIgnored var onlineProvider: () -> Bool = { true }
+    /// Called after a delete with the leaves whose records it removed
+    /// (`PreviewStore.follow`).
+    @ObservationIgnored var onDeleted: ([String]) -> Void = { _ in }
     /// The download the store tracks for each path.
     @ObservationIgnored private var tasks: ServerPathMap<Running> = [:]
     @ObservationIgnored private var nextDownloadID = 0
@@ -765,8 +768,10 @@ final class OfflineStore {
                 try? fm.removeItem(at: dir)   // could not move it aside
             }
         }
+        let removed = targets.filter { records[$0] != nil }
         records = next
         persist()
+        if !removed.isEmpty { onDeleted(removed) }
         let remove = removeTree
         let aside = trashed
         let epoch = scopeEpoch
