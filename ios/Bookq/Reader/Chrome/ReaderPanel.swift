@@ -228,7 +228,7 @@ struct ReaderPanel: View {
 /// SwiftUI has laid anything out. Measuring the views instead would show
 /// each new counter once in the frame of the old one.
 @MainActor
-private struct ReaderPanelText {
+struct ReaderPanelText {
     static let arrowSpacing: CGFloat = 3
     private static let titlePadding: CGFloat = 4
     private static let chapterButtonPadding: CGFloat = 10

@@ -16,7 +16,8 @@ final class SearchModel: ObservableObject {
     @Published var query = "" { didSet { queryChanged() } }
     @Published private(set) var active = false        // searchMode
     @Published private(set) var results: [ComicMetadata] = []
-    /// Tree folders whose name contains the query (max 100).
+    /// Tree folders whose name contains the query, as written or as read
+    /// (max 100).
     @Published private(set) var localMatches: [FolderMatch] = []
     @Published private(set) var searching = false
     @Published var artists: Set<String> = []
@@ -50,6 +51,8 @@ final class SearchModel: ObservableObject {
     /// Query the current server `results` belong to — a failed or skipped
     /// server call clears results that answered an older query.
     private var resultsQuery: String?
+    /// Query `localMatches` belong to; nil outside search mode.
+    private var matchedQuery: String?
 
     init(apiProvider: @escaping () -> BookqAPI?,
          showAll: @escaping () -> Bool = { false },
@@ -86,12 +89,14 @@ final class SearchModel: ObservableObject {
         guard !query.isEmpty else {
             active = false; results = []; localMatches = []; searching = false
             resultsQuery = nil
+            matchedQuery = nil
             serverStatus = .idle
             return
         }
         // The chips narrow the folder-name matches too (web
         // `nodeMatchesFilters`), not only the works the server returns.
         localMatches = localMatcher(query, artists, tags)
+        matchedQuery = query
         active = true
         guard isOnline(), let api = apiProvider() else {
             dropStaleResults(for: query)
@@ -128,6 +133,14 @@ final class SearchModel: ObservableObject {
                 serverStatus = .failed
             }
         }
+    }
+
+    /// The folder names can be told better than when the query was typed
+    /// (their readings are in place): match them again. The works the
+    /// server found stay as they are.
+    func matchFoldersAgain() {
+        guard let matchedQuery else { return }
+        localMatches = localMatcher(matchedQuery, artists, tags)
     }
 
     private func dropStaleResults(for query: String) {
@@ -172,6 +185,7 @@ final class SearchModel: ObservableObject {
         localMatches = []
         serverStatus = .idle
         resultsQuery = nil
+        matchedQuery = nil
         searching = false
     }
 }

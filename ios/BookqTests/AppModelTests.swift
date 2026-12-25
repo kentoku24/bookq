@@ -105,12 +105,13 @@ final class AppModelTests: XCTestCase {
         defaults.set("x", forKey: "bookq.pairSync.v1.example.com")
         defaults.set(true, forKey: "originalImages")
         defaults.set("list", forKey: "browseLayout")
+        defaults.set("read", forKey: "browseSort")
         defaults.set("http://localhost:8080", forKey: "serverURL")
         AppModel.wipeUITestState(in: defaults)
         for key in ["bookq_progress_v1", "bookq_progress_v1:host|a@b.c",
                     "bookq_progress_v2:host|a@b.c",
                     "bookq.pairSync.v1.example.com", "originalImages",
-                    "browseLayout"] {
+                    "browseLayout", "browseSort"] {
             XCTAssertNil(defaults.object(forKey: key), key)
         }
         XCTAssertEqual(defaults.string(forKey: "serverURL"),
@@ -217,6 +218,105 @@ final class AppModelTests: XCTestCase {
         let model = AppModel()
         model.reenterPairedReader()
         XCTAssertEqual(model.pairSuppressedEpoch, -1)
+    }
+
+    // MARK: - Order and readings of the shelf
+
+    /// The app, before its server was asked anything, against a stubbed
+    /// server with the works 潮風の町 (added 10) and 灯台 (added 50).
+    private func appWithShelf() -> AppModel {
+        let host = "app-\(UUID().uuidString.prefix(8).lowercased()).test"
+        let sort = UserDefaults.standard.string(forKey: "browseSort")
+        UserDefaults.standard.removeObject(forKey: "browseSort")
+        StubURLProtocol.reset()
+        let tree = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": ["潮風の町", "灯台"].map {
+            ["name": $0, "type": "folder", "children": [["name": "1.jpg", "type": "image"]]]
+        }])
+        let works = StubURLProtocol.json(["works": [("潮風の町", 10), ("灯台", 50)].map { path, added in
+            ["id": path, "title": path, "books": [
+                ["path": path, "label": path, "kind": "volume", "pages": 1, "added": added]]]
+        }])
+        // Called off the main actor: the answers are made up front.
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/api/v1/tree": return tree
+            case "/api/v1/works": return works
+            default: return .init(status: 404, body: Data("{}".utf8))
+            }
+        }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let files = [support.appendingPathComponent(LibraryStore.snapshotFileName(host: host)),
+                     BookFactsStore.defaultRoot.appendingPathComponent(ScopedFiles.name("\(host)|anon"))]
+        addTeardownBlock {
+            StubURLProtocol.reset()
+            UserDefaults.standard.set(sort, forKey: "browseSort")
+            for file in files { try? FileManager.default.removeItem(at: file) }
+        }
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [StubURLProtocol.self]
+        let model = AppModel(network: network)
+        model.config.serverURLString = "https://\(host)"
+        model.visibility.testApply(owner: "o", revision: 1, roots: [])
+        model.configureAPI()
+        return model
+    }
+
+    /// 届いた順 from the menu to the shelf: the list is read when the order
+    /// is chosen and again for a new tree, and the shelf follows it.
+    func testChoosingTheArrivalOrderReadsAndUsesTheDates() async throws {
+        let model = appWithShelf()
+        let library = try XCTUnwrap(model.library)
+        func shelf() -> [String] {
+            library.levelItems(path: "", sort: model.config.sort).map(\.path)
+        }
+        await library.load()
+        let isRead = await eventually { shelf() == ["潮風の町", "灯台"] }
+        XCTAssertTrue(isRead)
+        await settle()
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 0)
+
+        model.chooseSort(.added)
+        let isAsked = await eventually { StubURLProtocol.hits(path: "api/v1/works") == 1 }
+        XCTAssertTrue(isAsked, "without waiting for the next tree")
+        let isInOrder = await eventually { shelf() == ["灯台", "潮風の町"] }
+        XCTAssertTrue(isInOrder)
+
+        await library.load(force: true)
+        let isAskedAgain = await eventually { StubURLProtocol.hits(path: "api/v1/works") == 2 }
+        XCTAssertTrue(isAskedAgain)
+    }
+
+    /// A search made before the readings are there gets their matches when
+    /// they are.
+    func testReadingsJoinTheSearchOnScreen() async throws {
+        let model = appWithShelf()
+        await model.library?.load()
+        let isOnline = await eventually { model.online.isOnline }
+        XCTAssertTrue(isOnline)
+        // The readings are made from the first look at the shelf on, which
+        // is this search.
+        let search = Task { await model.search.search("しおかぜ") }
+        await Task.yield()
+        XCTAssertEqual(model.search.localMatches.count, 0)
+        let joined = await eventually { model.search.localMatches.map(\.path) == ["潮風の町"] }
+        XCTAssertTrue(joined)
+        await search.value
+    }
+
+    /// The device keeps the readings per account, where `-uitestReset`
+    /// finds them.
+    func testReadingsAreKeptForTheNextLaunch() async throws {
+        let model = appWithShelf()
+        await model.library?.load()
+        _ = model.library?.levelItems(path: "", sort: .title)
+        let scope = AppModel.imageScope(baseURL: model.config.baseURL, email: nil)
+        let files = ScopedFiles(root: BookFactsStore.defaultRoot)
+        let areKept = await eventually {
+            files.read(TitleIndex.self, from: "readings.json", scope: scope) != nil
+        }
+        XCTAssertTrue(areKept)
+        model.configureAPI()
+        XCTAssertNotNil(model.library?.titles.index.place(of: "潮風の町"))
     }
 
     // MARK: - Credential scope
