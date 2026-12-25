@@ -1,8 +1,6 @@
 import BookqCore
 import Combine
-import CryptoKit
 import Foundation
-import os
 
 /// A leaf's volume with what the server measured on its pages, and where
 /// in it the leaf lies.
@@ -54,18 +52,15 @@ final class BookFactsStore {
     private let showAll: () -> Bool
     /// Injectable for tests; must throw when its task is cancelled.
     private let sleep: @Sendable (TimeInterval) async throws -> Void
-    private let root: URL
+    private let files: ScopedFiles
+    /// The regular `/api/v1/works` list, for when it cannot be read.
+    private let works: KeptWorks
 
     /// What this scope's directory holds, read once per scope.
     private struct Shelf {
         var scope: String
         /// Leaf → `path` of its volume, for every kept volume.
         var books: ServerPathMap<String>
-        /// The regular `/api/v1/works` list, for when it cannot be read.
-        /// The hidden list is never written to the device.
-        var listing: WorksListing?
-        /// The server's tag for `listing`, when this run fetched it.
-        var listingTag: String?
     }
     private var shelf: Shelf?
     /// Kept volumes already read from disk.
@@ -96,13 +91,15 @@ final class BookFactsStore {
          scopeProvider: @escaping () -> String,
          showAll: @escaping () -> Bool = { false },
          root: URL? = nil,
+         works: KeptWorks? = nil,
          sleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
              try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
          }) {
         self.apiProvider = apiProvider
         self.scopeProvider = scopeProvider
         self.showAll = showAll
-        self.root = root ?? Self.defaultRoot
+        files = ScopedFiles(root: root ?? Self.defaultRoot)
+        self.works = works ?? KeptWorks(scopeProvider: scopeProvider, root: root)
         self.sleep = sleep
     }
 
@@ -212,10 +209,10 @@ final class BookFactsStore {
         let listing: WorksListing
         do {
             listing = try await api.works()
-            if isCurrent(epoch) { keep(listing, tag: api.worksETag()) }
+            if isCurrent(epoch) { works.keep(listing, tag: api.worksETag()) }
         } catch {
             guard isCurrent(epoch),
-                  let place = currentShelf().listing?.place(ofLeaf: leaf) else { throw error }
+                  let place = works.listing?.place(ofLeaf: leaf) else { throw error }
             return place
         }
         if let place = listing.place(ofLeaf: leaf) { return place }
@@ -291,32 +288,16 @@ final class BookFactsStore {
 
     // MARK: - Files
 
-    private static let log = Logger(subsystem: "dev.bookq.reader", category: "book-facts")
-
-    private func directory(scope: String) -> URL {
-        root.appendingPathComponent(Self.fileName(scope), isDirectory: true)
-    }
-
-    /// Any string as a file name of fixed length, distinct by its bytes.
-    nonisolated static func fileName(_ s: String) -> String {
-        SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
     private func currentShelf() -> Shelf {
         let scope = scopeProvider()
         if let shelf, shelf.scope == scope { return shelf }
         let isSwitch = shelf != nil
-        let dir = directory(scope: scope)
         var books: ServerPathMap<String> = [:]
         // Arrays of pairs, not a dictionary: JSON keys would come back
         // folded by `String` equality.
-        if let data = try? Data(contentsOf: dir.appendingPathComponent("leaves.json")),
-           let pairs = try? JSONDecoder().decode([[String]].self, from: data) {
-            for pair in pairs where pair.count == 2 { books[pair[0]] = pair[1] }
-        }
-        let listing = (try? Data(contentsOf: dir.appendingPathComponent("works.json")))
-            .flatMap { try? JSONDecoder().decode(WorksListing.self, from: $0) }
-        let read = Shelf(scope: scope, books: books, listing: listing)
+        for pair in files.read([[String]].self, from: "leaves.json", scope: scope) ?? []
+        where pair.count == 2 { books[pair[0]] = pair[1] }
+        let read = Shelf(scope: scope, books: books)
         shelf = read
         if isSwitch { startOver() }
         return read
@@ -338,9 +319,8 @@ final class BookFactsStore {
     private func kept(_ book: String) -> Kept? {
         let scope = currentShelf().scope
         if let hit = loaded[book] { return hit }
-        let url = directory(scope: scope).appendingPathComponent(Self.fileName(book) + ".json")
-        guard let data = try? Data(contentsOf: url),
-              let read = try? JSONDecoder().decode(Kept.self, from: data) else { return nil }
+        guard let read = files.read(Kept.self, from: ScopedFiles.name(book) + ".json",
+                                    scope: scope) else { return nil }
         loaded[book] = read
         return read
     }
@@ -355,32 +335,7 @@ final class BookFactsStore {
         }
         for leaf in leaves { shelf.books[leaf] = book }
         self.shelf = shelf
-        write(new, to: Self.fileName(book) + ".json", scope: shelf.scope)
-        write(shelf.books.map { [$0.key, $0.value] }, to: "leaves.json", scope: shelf.scope)
-    }
-
-    private func keep(_ listing: WorksListing, tag: String?) {
-        var shelf = currentShelf()
-        // Asked at every opening; it rarely changes.
-        if let tag, shelf.listingTag == tag { return }
-        shelf.listing = listing
-        shelf.listingTag = tag
-        self.shelf = shelf
-        write(listing, to: "works.json", scope: shelf.scope)
-    }
-
-    private func write(_ value: some Encodable, to name: String, scope: String) {
-        do {
-            var dir = directory(scope: scope)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            // Derived from the server, and it can be fetched again.
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? dir.setResourceValues(values)
-            try JSONEncoder().encode(value)
-                .write(to: dir.appendingPathComponent(name), options: .atomic)
-        } catch {
-            Self.log.error("cannot keep \(name, privacy: .public): \(error)")
-        }
+        files.write(new, to: ScopedFiles.name(book) + ".json", scope: shelf.scope)
+        files.write(shelf.books.map { [$0.key, $0.value] }, to: "leaves.json", scope: shelf.scope)
     }
 }
