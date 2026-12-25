@@ -1306,7 +1306,7 @@ pub fn thumb_sprite(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
@@ -1963,7 +1963,7 @@ mod tests {
         bytes
     }
 
-    fn write_zip(path: &Path, entries: &[(&str, Vec<u8>)]) {
+    pub(crate) fn write_zip<N: AsRef<[u8]>>(path: &Path, entries: &[(N, Vec<u8>)]) {
         // Minimal stored (no compression) ZIP — enough for the ported
         // central-directory reader; avoids a `zip` dev-dependency.
         use std::io::Write;
@@ -1973,6 +1973,7 @@ mod tests {
         for (name, data) in entries {
             offsets.push(out.len() as u64);
             let crc = crc32fast::hash(data);
+            let name = name.as_ref();
             let nlen = name.len() as u16;
             out.extend_from_slice(b"PK\x03\x04");
             out.extend_from_slice(&20u16.to_le_bytes()); // version needed
@@ -1985,13 +1986,14 @@ mod tests {
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&nlen.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(name);
             out.extend_from_slice(data);
         }
         let cd_start = out.len() as u64;
         let mut cd_len = 0u64;
         for ((name, data), off) in entries.iter().zip(offsets.iter()) {
             let crc = crc32fast::hash(&data);
+            let name = name.as_ref();
             let nlen = name.len() as u16;
             let before = central.len();
             central.extend_from_slice(b"PK\x01\x02");
@@ -2011,7 +2013,7 @@ mod tests {
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
             central.extend_from_slice(&(*off as u32).to_le_bytes());
-            central.extend_from_slice(name.as_bytes());
+            central.extend_from_slice(name);
             cd_len += (central.len() - before) as u64;
         }
         out.extend_from_slice(&central);

@@ -310,6 +310,20 @@ pub(crate) fn archive_read_entry(archive: &Path, inner: &str) -> Option<Vec<u8>>
     }
 }
 
+/// What a folder in a ZIP is called now, if `folder` is what it was called while
+/// every unmarked name was taken for IBM437.
+pub(crate) fn folder_now(library: &Path, folder: &str) -> Option<String> {
+    if folder.is_ascii() {
+        return None;
+    }
+    let (archive, inner) = resolve_archive(library, folder)?;
+    if !bookq_core::may_be_old_name(&inner) || !is_within(library, &archive) {
+        return None;
+    }
+    let now = bookq_core::open_archive(&archive)?.folder_now(&inner)?;
+    Some(format!("{}{now}", folder.strip_suffix(&inner)?))
+}
+
 /// `_list_archive_prefix`: entries under an inner prefix, relative to it.
 pub(crate) fn list_archive_prefix(archive: &Path, inner: &str) -> Vec<String> {
     let prefix = inner.trim_matches('/');
@@ -317,11 +331,13 @@ pub(crate) fn list_archive_prefix(archive: &Path, inner: &str) -> Vec<String> {
     {
         return Vec::new();
     }
-    let head = format!("{prefix}/");
-    list_archive_entries(archive)
-        .into_iter()
-        .filter(|e| e.starts_with(&head))
-        .map(|e| e[head.len()..].to_string())
+    // A folder is known by the name it had before, too.
+    let now = bookq_core::open_archive(archive).and_then(|a| a.folder_now(prefix));
+    let head = format!("{}/", now.as_deref().unwrap_or(prefix));
+    // From the memo: a volume may ask for hundreds of folders of one archive.
+    crate::tree::cached_archive_entries(archive)
+        .iter()
+        .filter_map(|e| Some(e.strip_prefix(&head)?.to_string()))
         .collect()
 }
 

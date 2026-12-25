@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 /// IBM437 code page, high half (0x80..=0xFF). Python `bytes.decode("cp437")`
 /// never fails; every byte maps to exactly one char.
+/// (0xD7 should be `╫`. Folders are remembered by the names this has given
+/// them, see [`ZipEntry::old_name`], so it stays.)
 const CP437_HIGH: [char; 128] = [
     'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
     'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
@@ -45,12 +47,24 @@ fn decode_cp437(b: &[u8]) -> String {
 /// Names that a ZIP does not mark as UTF-8. The format says they are IBM437,
 /// but Windows in Japan wrote Shift JIS, and macOS writes UTF-8 without saying
 /// so. One name may be good in all three; all names of an archive rarely are.
+/// Those of a western one may be: `Köln` is `K罵n` as well. There, unlike in
+/// Japanese, letters above ASCII stand alone among others, and no capital follows
+/// a small one: `page１` would be `pageéP`, `Dキス` `DâLâX`.
 fn decode_unmarked(names: &[&[u8]]) -> Vec<String> {
+    let has_accents_only = |b: &&[u8]| {
+        b.iter().enumerate().all(|(i, c)| {
+            let is_small = matches!(c, 0x81..=0x8d | 0x91 | 0x93..=0x98 | 0xa0..=0xa4);
+            let next_fits = |n: &u8| n.is_ascii() && !(is_small && n.is_ascii_uppercase());
+            c.is_ascii()
+                || (i > 0 && b[i - 1].is_ascii_alphabetic() && b.get(i + 1).is_none_or(next_fits))
+        })
+    };
+    let is_western = names.iter().all(has_accents_only);
     let utf8 = |b: &[u8]| std::str::from_utf8(b).ok().map(str::to_string);
     let shift_jis = |b: &[u8]| {
         encoding_rs::SHIFT_JIS
             .decode_without_bom_handling_and_without_replacement(b)
-            .filter(|s| !s.chars().any(char::is_control))
+            .filter(|s| !is_western && !s.chars().any(char::is_control))
             .map(|s| s.into_owned())
     };
     names
@@ -238,6 +252,9 @@ const MAX_CD_ENTRIES: usize = 1 << 20;
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
     pub filename: String,
+    /// How `filename` was spelled as long as every unmarked name was taken for
+    /// IBM437, where that is something else: places and links are kept under it.
+    pub old_name: Option<String>,
     pub flag_bits: u16,
     pub compress_type: u16,
     pub crc: u32,
@@ -528,6 +545,7 @@ fn read_cd(f: &mut File) -> Result<Option<Vec<ZipEntry>>, ()> {
         }
         entries.push(ZipEntry {
             filename,
+            old_name: None,
             flag_bits,
             compress_type,
             crc,
@@ -539,8 +557,12 @@ fn read_cd(f: &mut File) -> Result<Option<Vec<ZipEntry>>, ()> {
         total = total + SIZE_CD_ENTRY as u64 + fnlen as u64 + extralen as u64 + commentlen as u64;
     }
     let (places, raw): (Vec<usize>, Vec<&[u8]>) = unmarked.into_iter().unzip();
-    for (i, name) in places.into_iter().zip(decode_unmarked(&raw)) {
-        entries[i].filename = sanitize_filename(&name);
+    let names = decode_unmarked(&raw);
+    for ((i, raw), name) in places.into_iter().zip(raw).zip(names) {
+        let e = &mut entries[i];
+        e.filename = sanitize_filename(&name);
+        let old = sanitize_filename(&decode_cp437(raw));
+        e.old_name = (old != e.filename).then_some(old);
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].header_offset);
@@ -560,9 +582,41 @@ enum ReadOutcome {
     Bail, // uncertain — let the Python implementation decide
 }
 
+/// Whether a name can be an old one, which tells it from most of the new ones
+/// without opening the archive.
+pub fn may_be_old_name(name: &str) -> bool {
+    let mut letters = name.chars().filter(|c| !c.is_ascii()).peekable();
+    letters.peek().is_some() && letters.all(|c| CP437_HIGH.contains(&c))
+}
+
+/// The entry that `inner` leads to by its [`ZipEntry::old_name`]. Any part of the
+/// path may be the new one: a listing gives those.
+fn by_old_name<'a>(entries: &'a [ZipEntry], inner: &str) -> Option<&'a ZipEntry> {
+    entries
+        .iter()
+        .rev()
+        .find(|e| now_called(e, inner) == Some(&*e.filename))
+}
+
+/// The beginning of the entry's path that `inner` spells, in part or all, as before.
+fn now_called<'a>(e: &'a ZipEntry, inner: &str) -> Option<&'a str> {
+    let old = e.old_name.as_deref()?;
+    let mut names = e.filename.split('/').zip(old.split('/'));
+    let mut end = 0;
+    for part in inner.split('/') {
+        let (now, old) = names.next()?;
+        if part != now && part != old {
+            return None;
+        }
+        end += now.len() + 1;
+    }
+    e.filename.get(..end - 1)
+}
+
 fn zip_read_with(f: &mut File, entries: &[ZipEntry], inner: &str) -> ReadOutcome {
     // NameToInfo: last duplicate wins.
-    let e = match entries.iter().rev().find(|e| e.filename == inner) {
+    let e = entries.iter().rev().find(|e| e.filename == inner);
+    let e = match e.or_else(|| by_old_name(entries, inner)) {
         Some(e) => e,
         None => return ReadOutcome::None,
     };
@@ -2700,9 +2754,10 @@ impl OpenArchive {
         else {
             return None;
         };
-        let i = *name_idx.get(inner)?;
+        let e = name_idx.get(inner).map(|&i| &entries[i]);
+        let e = e.or_else(|| by_old_name(entries, inner))?;
         let mut f = file.lock().ok()?;
-        match zip_read_data(&mut f, &entries[i]) {
+        match zip_read_data(&mut f, e) {
             ReadOutcome::Data(b) => Some(b),
             _ => None,
         }
@@ -2716,6 +2771,21 @@ impl OpenArchive {
             }
             _ => None,
         }
+    }
+
+    /// What the folder is called that had the name `inner` before (see
+    /// [`ZipEntry::old_name`]). `None` when there is no other name for it.
+    pub fn folder_now(&self, inner: &str) -> Option<String> {
+        let Parsed::Zip { entries, .. } = &self.parsed else {
+            return None;
+        };
+        let inner = inner.trim_matches('/');
+        let head = format!("{inner}/");
+        if entries.iter().any(|e| e.filename.starts_with(&head)) {
+            return None;
+        }
+        let now = entries.iter().find_map(|e| now_called(e, inner))?;
+        Some(now.to_string())
     }
 
     /// Format-dispatched entry bytes — `read_archive_entry`'s shape.
@@ -2970,10 +3040,11 @@ mod memo_tests {
     }
 
     /// Minimal stored-method ZIP writer — local headers + CD + EOCD.
-    fn make_zip(path: &Path, members: &[(&str, &[u8])]) {
+    fn make_zip<N: AsRef<[u8]>>(path: &Path, members: &[(N, &[u8])]) {
         let mut local: Vec<u8> = Vec::new();
         let mut cd: Vec<u8> = Vec::new();
         for (name, data) in members {
+            let name = name.as_ref();
             let crc = crc32fast::hash(data);
             let off = local.len() as u32;
             local.extend_from_slice(&le32(0x0403_4b50));
@@ -2987,7 +3058,7 @@ mod memo_tests {
             local.extend_from_slice(&le32(data.len() as u32));
             local.extend_from_slice(&le16(name.len() as u16));
             local.extend_from_slice(&le16(0)); // extra
-            local.extend_from_slice(name.as_bytes());
+            local.extend_from_slice(name);
             local.extend_from_slice(data);
 
             cd.extend_from_slice(&le32(0x0201_4b50));
@@ -3007,7 +3078,7 @@ mod memo_tests {
             cd.extend_from_slice(&le16(0)); // int attr
             cd.extend_from_slice(&le32(0)); // ext attr
             cd.extend_from_slice(&le32(off));
-            cd.extend_from_slice(name.as_bytes());
+            cd.extend_from_slice(name);
         }
         let mut out = local;
         let cd_off = out.len() as u32;
@@ -4202,6 +4273,73 @@ mod memo_tests {
         );
         // `\x82` alone is no Shift JIS, so nothing in this archive is.
         assert_eq!(of(&[b"caf\x82", b"\x83\x5c.jpg"]), ["café", "â\\.jpg"]);
+        // These would do as Shift JIS.
+        assert_eq!(
+            of(&[b"Pok\x82mon Adventures 01/001.jpg", b"K\x94ln/Gr\x81n.jpg"]),
+            ["Pokémon Adventures 01/001.jpg", "Köln/Grün.jpg"]
+        );
+        for (raw, name) in [
+            (&b"Pok\x82mon/001.jpg"[..], "Pokémon/001.jpg"),
+            (b"K\x94ln 1/001.jpg", "Köln 1/001.jpg"),
+            (b"S\x82rie 1/001.jpg", "Série 1/001.jpg"),
+            (b"M\x8eRCHEN/001.jpg", "MÄRCHEN/001.jpg"),
+        ] {
+            assert_eq!(of(&[raw]), [name]);
+        }
+        for name in [
+            "page１０.jpg",
+            "vol１/001.jpg",
+            "ch１２/001.jpg",
+            "Dキス/001.jpg",
+            "Aコ.jpg",
+        ] {
+            let raw = encoding_rs::SHIFT_JIS.encode(name).0;
+            assert_eq!(of(&[&raw]), [name]);
+        }
+        assert_eq!(
+            of(&[b"vol.1 \x92\xaa\x95\x97/A\x89\xe6.jpg"]),
+            ["vol.1 潮風/A画.jpg"]
+        );
+    }
+
+    #[test]
+    fn what_a_name_was_taken_for_still_leads_to_it() {
+        // As Windows in Japan makes it: Shift JIS, and nothing says so.
+        let raw = |name: &str| encoding_rs::SHIFT_JIS.encode(name).0.into_owned();
+        let p = tmp_cbz("oldnames");
+        make_zip(
+            &p,
+            &[
+                (raw("潮風/第1話/表紙.jpg"), b"one"),
+                (raw("潮風/第2話/001.jpg"), b"two"),
+                (raw("cover.jpg"), b"cover"),
+            ],
+        );
+        let old = |name: &str| decode_cp437(&raw(name));
+        let a = open_archive(&p).unwrap();
+        let names = a.zip_names().unwrap();
+        assert_eq!(names[0], "潮風/第1話/表紙.jpg");
+        for name in &names {
+            let want = a.read_entry(&p, name).unwrap();
+            assert_eq!(a.read_entry(&p, &old(name)).unwrap(), want, "{name}");
+            assert_eq!(zip_read_entry(&p, &old(name)).unwrap(), want, "{name}");
+        }
+        // A listing of the old folder names its pages anew.
+        let mixed = format!("{}/表紙.jpg", old("潮風/第1話"));
+        assert_eq!(a.read_entry(&p, &mixed).unwrap(), b"one");
+        assert_eq!(a.folder_now(&old("潮風")).as_deref(), Some("潮風"));
+        assert_eq!(
+            a.folder_now(&old("潮風/第2話")).as_deref(),
+            Some("潮風/第2話")
+        );
+        assert_eq!(a.folder_now("潮風/第2話"), None, "that is its name");
+        assert_eq!(a.folder_now(&old("潮風/第3話")), None);
+        assert_eq!(a.folder_now(&old("潮")), None);
+        assert!(may_be_old_name(&old("潮風/第1話")));
+        assert!(!may_be_old_name("潮風/第1話") && !may_be_old_name("ch 1"));
+        assert_eq!(a.read_entry(&p, &old("潮風/第3話/001.jpg")), None);
+        assert_eq!(a.read_entry(&p, &old("潮風/第1話")), None);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

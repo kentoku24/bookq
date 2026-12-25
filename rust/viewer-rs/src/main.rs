@@ -489,11 +489,13 @@ async fn reading_positions(State(st): State<AppState>, req: Request<Body>) -> Re
                     return state::detail(StatusCode::BAD_REQUEST, "invalid body");
                 }
             };
-            state::put_position(st.position_store.clone(), &key, &folder, &body).await
+            let store = st.position_store.clone();
+            state::put_position(store, &st.library, &key, &folder, &body).await
         }
         axum::http::Method::DELETE => {
             state::delete_positions(
                 st.position_store.clone(),
+                &st.library,
                 &key,
                 q.get("folder").map(|s| s.as_str()),
             )
@@ -1944,6 +1946,19 @@ async fn main() {
                 if let Ok(Err(e)) = tokio::task::spawn_blocking(move || dir.refresh()).await {
                     tracing::debug!(error = %e, "user directory refresh failed");
                 }
+            }
+        });
+    }
+
+    // Positions in a ZIP whose names were misread go on under the right ones. An
+    // archive that is away now has its turn at the next start.
+    {
+        let (positions, library) = (st.position_store.clone(), library.clone());
+        tokio::task::spawn_blocking(move || {
+            match positions.rename(|folder| serve::folder_now(&library, folder)) {
+                Ok(0) => {}
+                Ok(moved) => tracing::info!(moved, "positions moved to renamed folders"),
+                Err(e) => tracing::warn!(error = %e, "positions in renamed folders not moved"),
             }
         });
     }
