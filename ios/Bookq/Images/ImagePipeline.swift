@@ -560,6 +560,11 @@ actor ImagePipeline {
         return sync.withLock { $0.pageFailures.refusal(for: key) }.map(ImagePipelineError.init)
     }
 
+    private nonisolated func hasFailed(_ url: URL) -> Bool {
+        let key = Self.undecodableKey(url)
+        return sync.withLock { $0.pageFailures.hasFailed(key) }
+    }
+
     private static func countsFailures(of url: URL) -> Bool {
         ImageCacheClass.of(path: url.path) == .page
     }
@@ -995,8 +1000,10 @@ actor ImagePipeline {
         if key.from <= .disk, let cached = await Task.detached(priority: .userInitiated, operation: {
             ImageDiskCache(root: root, scope: scope).read(url)
         }).value {
-            // Served now; re-checked in the background when due.
-            let asked = refusal(for: url) == nil
+            // Served now; re-checked in the background when due — but not a
+            // page that has failed: the answer would come after these bytes
+            // failed again, and use up the request the reader asked for.
+            let asked = !hasFailed(url)
                 && revalidateIfDue(url: url, cached: cached, epoch: epoch,
                                    generation: generation, configuration: configuration)
             return (cached.data, .disk, cached.etag, asked: asked)

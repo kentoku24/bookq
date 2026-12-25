@@ -61,6 +61,9 @@ public struct PageFailureLedger: Sendable {
         return entry.last
     }
 
+    /// `page` could not be opened since its book was.
+    public func hasFailed(_ page: String) -> Bool { pages[page] != nil }
+
     /// `ask` names the request that ended this way: two decodes of one
     /// download fail twice, but the server was asked once. Temporary
     /// failures are not counted.

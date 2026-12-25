@@ -29,7 +29,9 @@ final class PageFailureTests: XCTestCase {
         }
 
         XCTAssertNil(ledger.refusal(for: page))
+        XCTAssertFalse(ledger.hasFailed(page))
         fail(.status(404), page)
+        XCTAssertTrue(ledger.hasFailed(page))
         XCTAssertNil(ledger.refusal(for: page), "one answer may have been a fluke")
         ledger.record(.status(404), for: page, ask: ask)
         XCTAssertNil(ledger.refusal(for: page), "the same request, reported twice")
@@ -56,6 +58,7 @@ final class PageFailureTests: XCTestCase {
 
         // It loaded after all: the count is back at nothing.
         ledger.recordSuccess(for: page)
+        XCTAssertFalse(ledger.hasFailed(page))
         fail(.status(404), page)
         XCTAssertNil(ledger.refusal(for: page))
 

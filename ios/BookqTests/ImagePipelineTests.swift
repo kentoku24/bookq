@@ -868,6 +868,36 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(asked.value, 2)
     }
 
+    /// 再読み込み a day later, when the bytes on the device are due to be
+    /// confirmed: its one request fetches the page, so a mended file shows.
+    func testRetryOfAnOldUndecodablePageFetchesIt() async throws {
+        let broken = try Self.headerOnlyJPEG()
+        let mended = Self.makePNG(width: 8, height: 8)
+        let url = try Self.pageURL("a/broken.jpg")
+        let asked = OSAllocatedUnfairLock<[String?]>(initialState: [])
+        let isMended = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            asked.withLock { $0.append(etag) }
+            return isMended.value == 0 ? .data(broken, etag: "\"b1\"")
+                                       : .data(mended, etag: "\"b2\"")
+        }))
+        let request = ImageRequest(url: url, target: .fit(width: 64, height: 64))
+        for _ in 1...2 {
+            _ = try? await pipeline.image(request)
+            _ = pipeline.allowsSecondAsk(for: url)
+            await pipeline.drainBackgroundWorkForTesting()
+        }
+        XCTAssertEqual(asked.withLock { $0 }, [nil, nil])
+
+        seedDisk(broken, etag: "\"b1\"", age: 2 * Self.day, url: url)
+        isMended.increment()
+        pipeline.forgetUndecodable(url)
+        _ = try await pipeline.image(request)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(asked.withLock { $0 }, [nil, nil, nil])
+    }
+
     /// Only pages are given up on: nothing starts a cover's count over, so
     /// one that failed twice would stay away until the app is started again.
     func testCoversAreNotCountedAsPages() async throws {
