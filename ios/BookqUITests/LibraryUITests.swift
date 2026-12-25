@@ -61,6 +61,25 @@ final class LibraryUITests: XCTestCase {
                          "drilled level did not show Series/vol2")
     }
 
+    /// 第2巻 is a file of 0 bytes: its tile stays between its neighbours,
+    /// says why, and cannot be pressed.
+    func testADamagedVolumeStaysOnTheShelf() throws {
+        try fromServer("positions forgotten") { try await Server.forget() }
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/y-damaged"), within: 30)
+        tile("Series/y-damaged").tap()
+        app.assertExists(tile("Series/y-damaged/第1巻.zip"), within: 30)
+        let damaged = tile("Series/y-damaged/第2巻.zip")
+        // The verdict comes after the tile.
+        let marked = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "tile:Series/y-damaged/第2巻.zip",
+            "ファイルが壊れていて開けません")).firstMatch
+        app.assertExists(marked, within: 30, "the damaged volume does not say so")
+        XCTAssertFalse(damaged.isEnabled)
+        XCTAssertTrue(tile("Series/y-damaged/第1巻.zip").isEnabled)
+    }
+
     func testSearchModeToggles() throws {
         app.assertExists(tile("Series"), within: 60)
         let field = openSearchField()
@@ -355,6 +374,33 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(shelf, within: 15, "continue shelf missing after reading")
         app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
                          "resume card for Series/vol1 missing")
+    }
+
+    /// Two volumes read on another device are on the shelf once the app is
+    /// back in front, and open where that device left them.
+    func testPositionsFromAnotherDeviceReachTheShelf() throws {
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+        UITestSupport.launch(app)
+        app.assertExists(tile("Series"), within: 60)
+        XCTAssertFalse(app.buttons["resume:Series/vol1"].exists)
+        // vol1 last: an older volume that stopped one page short of its end
+        // counts as finished and is not taken.
+        try fromServer("put both volumes") {
+            try await Server.put("Series/vol2", page: 0, of: 2)
+            try await Server.put("Series/vol1", page: 1, of: 3)
+        }
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended)
+        app.activate()
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 30, "vol1 never arrived")
+        app.assertExists(app.buttons["resume:Series/vol2"], within: 10, "vol2 never arrived")
+        app.buttons["resume:Series/vol1"].tap()
+        expectCounter("2 / 3")
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
     }
 
     // MARK: - Launch

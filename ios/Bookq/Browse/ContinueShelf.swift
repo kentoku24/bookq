@@ -69,7 +69,7 @@ struct ContinueShelf: View {
             ? visibility : nil
         return select(progress.recentEntries,
                       include: { path in
-                          library.node(at: path) != nil
+                          knows(path, in: library)
                               && (gate?.isVisible(path) ?? true)
                       },
                       workKey: { library.workKey(for: $0) })
@@ -98,6 +98,21 @@ struct ContinueShelf: View {
         return out
     }
 
+    /// The library still has `path`. A damaged archive keeps the cards of
+    /// its folders, which are gone from the tree.
+    static func knows(_ path: String, in library: LibraryStore) -> Bool {
+        library.node(at: path) != nil || library.isBroken(path)
+    }
+
+    /// The card's last line: the page to resume on, or why there is none.
+    static func detail(_ entry: ReadingProgressStore.Entry, isBroken: Bool) -> String {
+        isBroken ? BrokenVolumes.notice : "p.\(resumePage(entry)) / \(entry.total)"
+    }
+
+    private static func resumePage(_ entry: ReadingProgressStore.Entry) -> Int {
+        min(entry.page + 1, entry.total)
+    }
+
     private func card(_ item: Item) -> some View {
         let names = WorkTitle.of(item.path, in: library)
         let node = library.node(at: item.path)
@@ -105,7 +120,8 @@ struct ContinueShelf: View {
         // The label names the page to resume on; the bar shows how far the
         // book was read. They differ on a final two-page spread (p.9 / 10,
         // full bar) — by design.
-        let page = min(item.entry.page + 1, item.entry.total)
+        let page = Self.resumePage(item.entry)
+        let isBroken = library.isBroken(item.path)
         let fraction = item.entry.fraction
         let unavailable = library.tileUnavailable(path: item.path, episodeLike: true)
         let sourceID = "resume:\(item.path)"
@@ -141,7 +157,7 @@ struct ContinueShelf: View {
                         .foregroundStyle(Theme.secondaryText)
                         .lineLimit(1)
                 }
-                Text("p.\(page) / \(item.entry.total)")
+                Text(Self.detail(item.entry, isBroken: isBroken))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Theme.tertiaryText)
             }
@@ -152,7 +168,8 @@ struct ContinueShelf: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel([names.title, names.chapter].compactMap { $0 }.joined(separator: " "))
-        .accessibilityValue("\(page) ページ目 / \(item.entry.total)")
+        .accessibilityValue(isBroken ? BrokenVolumes.notice
+                                     : "\(page) ページ目 / \(item.entry.total)")
         .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
         .accessibilityIdentifier(sourceID)
     }
