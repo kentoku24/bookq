@@ -43,6 +43,7 @@ jobs:
               - "api/**"
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
+              - "scripts/ios_sim.py"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
@@ -62,6 +63,9 @@ jobs:
       # Workspace-local DerivedData so actions/cache can persist it —
       # the default ~/Library path is outside the checkout.
       DERIVED_DATA_PATH: ${{ github.workspace }}/.dd/ios
+      # The image can ship an Xcode whose matching iOS runtime is absent.
+      # Test on the newest bundled one rather than fetch ~8GB every run.
+      IOS_SIM_USE_INSTALLED: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -89,11 +93,9 @@ jobs:
 
       - name: Ensure iOS simulator runtime
         run: |
-          if ! xcrun simctl list runtimes | grep -q "iOS"; then
-            echo "no iOS runtime — downloading platform"
-            xcodebuild -downloadPlatform iOS
-          fi
-          xcrun simctl list devices available | grep -i iphone | head -10
+          # Downloads only when the image has no usable iOS runtime at all.
+          python3 scripts/ios_sim.py runtime || xcodebuild -downloadPlatform iOS
+          python3 scripts/ios_sim.py check
 
       # The app compiles against iOS 27 SDK symbols
       # (ExternalNonInteractiveAccessory / sceneAccessory in

@@ -64,6 +64,7 @@ jobs:
               - "web/static/**"
               - "web/templates/**"
               - "web/perf/**"
+              - "scripts/ios_sim.py"
               - "api/openapi.v1.yaml"
               - "api/vectors/**"
 

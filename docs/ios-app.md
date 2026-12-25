@@ -8,10 +8,14 @@ CryptoKit/Vision のみ）。認証 + ブラウズ + 本リーダー（spread/ch
 ```
 open ios/Bookq.xcodeproj        # Xcode 27+
 xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
-  -destination 'platform=iOS Simulator,name=iPhone 13' build
+  -destination "id=$(./scripts/ios_sim.py udid iphone)" build
 xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
-  -destination 'platform=iOS Simulator,name=iPhone 13' test
+  -destination "id=$(./scripts/ios_sim.py udid iphone)" test
 ```
+
+テスト端末は `scripts/ios_sim.py` の標準（iPhone 18 Pro。見開き・横向き・iPad の
+レイアウトを変えたら `udid ipad` でも）。選び方とランタイムのルールは
+`.claude/skills/ios-simulator/references/devices.md`。
 
 プロジェクトは PBXFileSystemSynchronizedRootGroup（フォルダ自動同期）なので
 `Bookq/` 配下にファイルを置くだけでビルド対象になる。
@@ -318,7 +322,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
   `/image/` のみを消費するため、シェルアセット変更は iOS に影響しない。
   PR 単位の `concurrency` で superseded push は cancel される。
   `.github/scripts/ios-ui-test.sh`
-  がシミュレータ選択（iPhone 13 優先・最新 runtime へフォールバック）→
+  が標準端末の用意（`scripts/ios_sim.py`、iPhone 18 Pro）→
   DerivedData キャッシュ → `build-for-testing` → `BookqTests` →
   `BookqUITests` を一括実行し、xcresult + サーバーログを artifact 化する。
   実行時間はジョブサマリに記録される（macOS 分は ubuntu の約10倍のため、

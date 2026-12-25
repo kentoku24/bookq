@@ -1,18 +1,54 @@
-# Devices
+# Devices — iOS テスト端末の標準
 
-- iPhone 13（既定、`.claude/skills/ios-simulator` の `SIMULATOR_DEVICE` 未指定時）
-- 次の検証端末: Android 15（1920x1200, SoC Unisoc T620 2.2GHz / GPU Mali-G57）— 実機、Simulator 外
-- iPad 例: `iPad Pro 13-inch (M4) (16GB)` / `iPad Pro 13-inch (M5) (16GB)` など、M4/M5 は `(16GB)`/`(8GB)` suffix 付き
+端末とランタイムは `scripts/ios_sim.py` だけで決める。ほかのスクリプトと文書はここを参照し、機種名や版を個別に持たない。
+
+| 役割 | 端末 | 使うとき |
+|---|---|---|
+| `iphone`（既定） | iPhone 18 Pro（402×874pt、1206×2622px） | 常に。CI の UI テストもこれだけ |
+| `ipad` | iPad Pro 13-inch (M5) | 見開き・横向き・iPad のレイアウトを変えたとき |
+| `duo` | iPhone Duo | 折りたたみ対応を変えたときだけ |
+
+ランタイムは、使用中の Xcode の SDK に対応する iOS **1 つだけ**（Xcode 27.3 なら iOS 27.3）。3 台とも同じランタイムで動く。CI だけは、runner のイメージに対応する版が無いとき、入っている最新の版で動かす（毎回 8GB を取得しないため。`IOS_SIM_USE_INSTALLED=1`）。
+
+次の検証端末: Android 15（1920x1200, SoC Unisoc T620 2.2GHz / GPU Mali-G57）— 実機、Simulator 外。
 
 ```bash
-# 利用可能なデバイス一覧
-xcrun simctl list devicetypes | grep -E "iPhone 13|iPad"
-# 正確な名前を確認（suffix 付きに注意）
-xcrun simctl list devicetypes | grep iPad
-
-# 複数 Booted の確認
-xcrun simctl list | grep Booted
-xcrun simctl shutdown <UDID>  # 不要な Simulator を落とす
+./scripts/ios_sim.py check                 # 標準の状態と、標準外の iOS ランタイム
+./scripts/ios_sim.py udid ipad             # 標準端末の UDID（無ければ端末を作る。ダウンロードはしない）
+SIMULATOR_DEVICE=ipad ./scripts/open-simulator.sh <url>   # iphone / ipad / duo。端末名や UDID も可
+xcodebuild test ... -destination "id=$(./scripts/ios_sim.py udid iphone)"
 ```
 
-複数台が `Booted` だと `openurl booted` はいずれか1台に解決される。ヘルパーは複数 boot 時に警告を出す。
+iPhone Duo は画面が 2 枚あるので、撮影する画面を指定する（指定しないと `Cannot choose between 2 displays` で失敗し、`open-simulator.sh screenshot` も使えない）:
+
+```bash
+xcrun simctl io <UDID> screenshot --display=primary out.png     # 外側 1398×2034px（閉じているとき）
+xcrun simctl io <UDID> screenshot --display=primary-1 out.png   # 内側 2007×2853px（開いているとき。閉じていると真っ黒）
+```
+
+## ルール
+
+- **ローカルで `xcodebuild -downloadPlatform` や Xcode の Platforms 画面からランタイムを足さない**（1 つ約 8GB）。`ios_sim.py` が「標準ランタイムがありません」と言ったときだけ、ユーザーに確認して取得する。
+- 標準外の端末や版での確認が要るときは、先にユーザーに確認する。終わったら下の手順で消す。
+- **`prune --apply` もユーザーの確認を取ってから実行する**。ほかのセッションの端末も、停止中ならデータごと消える。
+- 自動テスト用に端末を分けたいときは、機種を変えずに名前だけ変える: `./scripts/ios_sim.py udid iphone --name <名前>`。
+
+## Xcode を更新したとき
+
+1. `./scripts/ios_sim.py check` を実行する。標準ランタイムが無ければ `xcodebuild -downloadPlatform iOS` で取得する。
+2. `./scripts/ios_sim.py prune` の一覧をユーザーに見せ、消してよいか確認する。停止中でも、ほかのセッションが後で使う端末かもしれない。
+3. **ほかのセッションも含め、起動中の Simulator が無いとき**に `./scripts/ios_sim.py prune --apply` で消す。端末のデータも消え、元に戻せない。
+   消す前に標準端末 3 台が揃い、UDID が表示される。消えた端末を使っていたセッションには、この UDID を伝える。
+
+ランタイムを 1 つ消すと、別のランタイム（watchOS も）で動いている Simulator まですべて止まる。`prune --apply` は、並列 UI テストの Clone も含めて 1 台でも起動していれば何も消さずに終わる。`simctl runtime delete` を直接使うとこの確認が働かないので使わない。
+
+## 複数台が Booted のとき
+
+`openurl booted` はいずれか 1 台に解決される。`--udid` で対象を指定する。
+
+```bash
+xcrun simctl list devices booted
+./scripts/open-simulator.sh open <url> --udid "$(./scripts/ios_sim.py udid iphone)"
+```
+
+ほかのセッションが Simulator を使っている間は、自分の端末だけを止める: `./scripts/open-simulator.sh shutdown --udid <UDID>`。`sim-teardown.sh` は `--udid` を付けても、Clone の削除や `idb_companion` の停止が全体に及ぶ。

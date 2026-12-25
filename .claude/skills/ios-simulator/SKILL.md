@@ -21,10 +21,11 @@ Not for: pure API/logic (`pytest`), Chromium motion (`video-verification`), 7-da
 
 | Task | Command |
 |---|---|
-| Open (default iPhone 13) | `./scripts/open-simulator.sh https://dev-demo.<your-tailnet>.ts.net` |
+| Open (default iPhone 18 Pro) | `./scripts/open-simulator.sh https://dev-demo.<your-tailnet>.ts.net` |
 | Open current env | `./scripts/open-simulator.sh $(./dev.sh url demo)` |
 | Open local env (no tailscale) | `./dev.sh up demo --local --fixture` → `./scripts/open-simulator.sh http://127.0.0.1:8080` |
-| Device override | `SIMULATOR_DEVICE="iPad Pro 13-inch (M4) (16GB)" ./scripts/open-simulator.sh <url>` |
+| Device override | `SIMULATOR_DEVICE=ipad ./scripts/open-simulator.sh <url>` (`iphone` / `ipad` / `duo`) |
+| **端末・ランタイムの標準** | `./scripts/ios_sim.py check` / `udid iphone\|ipad\|duo` — 選び方とルールは `references/devices.md` |
 | Next device (Android) | Android 15 1920x1200 Unisoc T620 2.2GHz / Mali-G57 — real hardware |
 | Preflight | `./scripts/open-simulator.sh check` |
 | List devices | `./scripts/open-simulator.sh list` |
@@ -53,6 +54,7 @@ Details: `references/quickstart.md`, `references/devices.md`.
 
 ## Constraints
 
+- **端末は標準から選び、ランタイムを足さない**（1 つ約 8GB）。`xcodebuild -downloadPlatform`・`simctl runtime delete`・`ios_sim.py prune --apply` は、ユーザーの確認なしに実行しない。ランタイムを 1 つ消すと、起動中の Simulator がすべて止まる。詳細: `references/devices.md`。
 - 7-day LRU not reproducible in Simulator — verify `touch` logic only; real wait needs iPad hardware. Source: `README.md: Safari 7日注意`.
 - `video-verification` is Chromium-only; Simulator uses `recordVideo`.
 - Booted sim は ~160 の背景デーモンで数GBを常駐させる。`simslim` 導入済みなら `open-simulator.sh` が open 時に自動 slim (永続 override、実測 6.6GB→2.7GB)。`web` カテゴリは Safari 検証のため残す。検証後は `./scripts/sim-teardown.sh` で解放 + CPU 監査まで行うこと (`references/teardown.md`)。`shutdown` だけでは `simctl diagnose` 孤児・テスト Clone デバイス・idb_companion が残り得る。

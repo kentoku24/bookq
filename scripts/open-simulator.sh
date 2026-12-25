@@ -2,7 +2,7 @@
 set -euo pipefail
 # Usage: ./scripts/open-simulator.sh https://dev-xxx.<your-tailnet>.ts.net
 #       ./scripts/open-simulator.sh http://127.0.0.1:8080   # ./dev.sh up --local の環境
-#       SIMULATOR_DEVICE="iPad Pro 13-inch (M4) (16GB)" ./scripts/open-simulator.sh https://dev-xxx.<your-tailnet>.ts.net
+#       SIMULATOR_DEVICE=ipad ./scripts/open-simulator.sh https://dev-xxx.<your-tailnet>.ts.net
 #       ./scripts/open-simulator.sh check | list | screenshot [path] [--udid <udid>] | shutdown [--udid <udid>] | verify | open <url> [--udid <udid>] | tap <x> <y> [--udid <udid>] | swipe <x1> <y1> <x2> <y2> [--duration <s>] [--udid <udid>]
 # iOS Simulator の Safari で URL を開くヘルパー
 # Supports both bare https:// URL and subcommands for backward compatibility
@@ -10,8 +10,16 @@ set -euo pipefail
 # boot 後に simslim (brew install mobai-app/tap/simslim) があれば不要デーモンを止めて
 # メモリを削減する (実測 ~4x)。無効化するには SIMSLIM=0 を付ける。
 
-DEVICE=${SIMULATOR_DEVICE:-"iPhone 13"}
-[ -z "$DEVICE" ] && DEVICE="iPhone 13"
+# 既定は標準端末。iphone / ipad / duo は scripts/ios_sim.py の標準端末に、
+# それ以外の値は端末名か UDID としてそのまま使う。
+DEVICE=${SIMULATOR_DEVICE:-iphone}
+IOS_SIM="$(dirname "$0")/ios_sim.py"
+
+resolve_device() {
+  case "$DEVICE" in
+    iphone|ipad|duo) DEVICE=$(python3 "$IOS_SIM" udid "$DEVICE") || exit $? ;;
+  esac
+}
 
 usage() {
   echo "Usage: $0 <dev-url> | $0 {check|list|screenshot [path] [--udid <u>]|shutdown [--udid <u>]|verify|open <url> [--udid <u>]|tap <x> <y> [--udid <u>]|swipe <x1> <y1> <x2> <y2> [--duration <s>] [--udid <u>]}" >&2
@@ -74,13 +82,7 @@ cmd_check() {
     exit 2
   fi
   echo "Xcode path: $xcode_path" >&2
-  if ! xcrun simctl list runtimes 2>/dev/null | grep -q "iOS"; then
-    echo "Error: No iOS Runtime found. Install via Xcode > Settings > Platforms." >&2
-    echo "  → Run: xcode-select --install" >&2
-    echo "  → Or open Xcode > Settings > Platforms > iOS" >&2
-    exit 2
-  fi
-  echo "iOS Runtime: available" >&2
+  python3 "$IOS_SIM" check >&2 || exit $?
   if command -v idb >/dev/null 2>&1; then
     echo "idb: available ($(command -v idb))" >&2
   else
@@ -205,7 +207,7 @@ cmd_tap() {
       udid=$(idb list-targets --json 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); targets=d if isinstance(d,list) else d.get('targets',[]); print(next((t.get('udid','') for t in targets if t.get('state')=='Booted' or t.get('isAvailable',False)), ''))" 2>/dev/null || true)
     fi
     if [ -z "$udid" ]; then
-      echo "Error: no booted Simulator found. Boot one via 'xcrun simctl boot \"$DEVICE\"' or specify --udid." >&2
+      echo "Error: no booted Simulator found. Open one via '$0 <url>' or specify --udid." >&2
       exit 1
     fi
   fi
@@ -261,7 +263,7 @@ cmd_swipe() {
     if [ -z "$udid" ] && command -v idb >/dev/null 2>&1; then
       udid=$(idb list-targets --json 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); targets=d if isinstance(d,list) else d.get('targets',[]); print(next((t.get('udid','') for t in targets if t.get('state')=='Booted' or t.get('isAvailable',False)), ''))" 2>/dev/null || true)
     fi
-    if [ -z "$udid" ]; then echo "Error: no booted Simulator found. Boot one via 'xcrun simctl boot \"$DEVICE\"' or specify --udid." >&2; exit 1; fi
+    if [ -z "$udid" ]; then echo "Error: no booted Simulator found. Open one via '$0 <url>' or specify --udid." >&2; exit 1; fi
   fi
   idb ui swipe "$x1" "$y1" "$x2" "$y2" --duration "$duration" --udid "$udid"
   echo "Swiped ($x1,$y1)->($x2,$y2) duration $duration on $udid via idb (use ?touch=1 URL for red dot in recordVideo)"
@@ -307,8 +309,6 @@ open_url_on() {
   local ready=0
   for _ in $(seq 1 30); do
     if xcrun simctl bootstatus "$target" -b >/dev/null 2>&1; then ready=1; break; fi
-    # booted エイリアスでも確認（DEVICE名解決が不安定な環境向けフォールバック）
-    if [ "$target" = "$DEVICE" ] && xcrun simctl bootstatus booted -b >/dev/null 2>&1; then ready=1; break; fi
     sleep 1
   done
   if [ "$ready" -eq 0 ]; then
@@ -328,6 +328,7 @@ open_url() {
   if ! command -v xcrun >/dev/null 2>&1; then
     linux_skip
   fi
+  resolve_device
   open_url_on "$url" "$DEVICE"
   # 複数台 boot 時の警告（booted はいずれか1台に解決される）
   local booted_count
@@ -385,7 +386,7 @@ cmd_verify() {
   echo "== screenshot ==" >&2
   mkdir -p .omo/evidence 2>/dev/null || true
   local dest=".omo/evidence/sim-verify.png"
-  if xcrun simctl io booted screenshot "$dest" 2>/dev/null; then
+  if xcrun simctl io "$DEVICE" screenshot "$dest" 2>/dev/null; then
     echo "Screenshot saved to $dest" >&2
   else
     echo "Warning: screenshot failed (Simulator may not be fully ready)" >&2
