@@ -79,6 +79,84 @@ import UIKit
         #expect(grid.numberOfItems(inSection: 0) == 2)
     }
 
+    // MARK: Hidden works
+
+    private let night = LibraryPath("夜汽車/1.zip")
+
+    private func hideOne() async {
+        let a = volume(one), b = volume(night)
+        var sea = work(a), train = work(b)
+        sea.roots = [one.root]
+        train.id = "夜汽車"
+        train.title = "夜汽車"
+        train.roots = [night.root]
+        host.set([sea, train], [a, b])
+        host.hide(night.root)
+        await account.library.refresh()
+    }
+
+    private func menu(of w: Work) async throws -> [String] {
+        let v = VolumesController(work: w, account: account), window = try put(v)
+        defer { window.isHidden = true }
+        let more = try #require(find(UIButton.self, in: v.view).first { $0.accessibilityLabel == "この作品の操作" })
+        #expect(await until(within: 10) { more.menu != nil })
+        #expect(more.isHidden == more.menu?.children.isEmpty)
+        return more.menu?.children.map(\.title) ?? []
+    }
+
+    @Test func nothingTellsOfHiddenWorksUntilTheyAreRevealed() async throws {
+        await hideOne()
+        let shelf = ShelfController(account: account), w = try put(shelf)
+        defer { w.isHidden = true; account.close() }
+        let grid = try #require(find(UICollectionView.self, in: shelf.view).first)
+        func words(_ v: UIView? = nil) -> [String] {
+            grid.layoutIfNeeded()
+            return (v ?? shelf.view).subviews.filter { !$0.isHidden }.flatMap { v in [(v as? UILabel)?.text].compactMap { $0 } + words(v) }
+        }
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        #expect(!words().contains { $0.contains("夜汽車") || $0.contains("非表示") || $0.contains("全表示") })
+        let name = try #require(find(NameView.self, in: shelf.view).first)
+        #expect(try await menu(of: account.library.works[0]) == [])
+
+        name.onPull?()
+        #expect(await until(within: 10) { grid.numberOfItems(inSection: 0) == 2 })
+        #expect(await until(within: 10) { words().contains("夜汽車") && words().contains { $0.contains("非表示") } })
+        #expect(try await menu(of: account.library.works[0]) == ["棚から隠す"])
+        #expect(try await menu(of: account.library.works[1]) == ["棚に戻す"])
+
+        name.onPull?()
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        #expect(!words().contains { $0.contains("夜汽車") || $0.contains("非表示") })
+    }
+
+    /// Someone hides the book that is being read here.
+    @Test func aBookThatIsHiddenLeavesTheScreen() async throws {
+        final class Room: ReaderHost {
+            var closed = 0
+            func readerWantsToClose(_ reader: ReaderController) { closed += 1 }
+            func readerWantsToOpen(_ work: Work, _ spot: Spot) {}
+            func readerPulled(_ y: CGFloat) {}
+            func readerTouched() -> Bool { false }
+        }
+        await hideOne()
+        host.hide()
+        await account.library.refresh()
+        let book = try #require(account.library.work(with: night)), room = Room()
+        let reader = ReaderController(session: ReadingSession(account: account, work: book, spot: Spot(book: night, page: 1)))
+        reader.host = room
+        let w = try put(reader)
+        defer { w.isHidden = true; reader.willClose(); account.close() }
+        #expect(account.unfinished?.work == book)
+        host.hide(one.root)
+        await account.library.refresh()
+        #expect(room.closed == 0)
+        host.hide(night.root)
+        await account.library.refresh()
+        #expect(await until(within: 10) { room.closed > 0 })
+        // Nor does it come back with the app.
+        #expect(account.open?.reading == true && account.unfinished == nil)
+    }
+
     // MARK: The volumes
 
     /// Notices when it is taken off the screen, as a finger on it would.

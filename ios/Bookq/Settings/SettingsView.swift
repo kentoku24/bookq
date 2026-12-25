@@ -9,7 +9,6 @@ struct SettingsView: View {
     @State private var room = Preferences.shared.roomGB
     @State private var used = 0
     @State private var kept: [(path: LibraryPath, title: String)] = []
-    @State private var hidden: [Work]?
     @State private var asking = false
 
     var body: some View {
@@ -33,30 +32,6 @@ struct SettingsView: View {
                     Text("読みかけの巻と次の巻は、Wi-Fi につながっているあいだに自動で端末に入り、古いものから消えます。ダウンロードした巻は消えません。")
                 }
                 Section {
-                    if let hidden {
-                        if hidden.isEmpty { Text("ありません").foregroundStyle(.secondary) }
-                        ForEach(hidden) { w in
-                            let others = w.returning(with: hidden)
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(w.title)
-                                    if !others.isEmpty {
-                                        Text("\(others.names)も一緒に戻ります").font(.footnote).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                Button("棚に戻す") { unhide(w) }.buttonStyle(.borderless)
-                            }
-                        }
-                    } else {
-                        Text("サーバーにつながると表示します").foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("隠している作品")
-                } footer: {
-                    Text("隠すのも戻すのも、このサーバーを使う全員の棚に効きます。")
-                }
-                Section {
                     LabeledContent("サーバー", value: account.server.host() ?? "")
                     if let e = account.credentials.email { LabeledContent("アカウント", value: e) }
                     Button("サインアウト", role: .destructive) { asking = true }
@@ -75,25 +50,16 @@ struct SettingsView: View {
         .tint(Color(.words))
         .onChange(of: room) { _, new in Preferences.shared.roomGB = new }
         .task { await load() }
-        .task { hidden = try? await account.client.hiddenWorks() }
     }
 
     private func load() async {
         let store = account.store
         let books = await Task.detached { store.keptBooks() }.value
         used = await account.used()
-        kept = books.map { path in
+        kept = books.filter { !account.library.isConcealed($0) }.map { path in
             let w = account.library.work(with: path)
             let label = w?.books.first { $0.path == path }?.label ?? ""
             return (path, [w?.title ?? path.raw, label].joined(separator: " "))
-        }
-    }
-
-    private func unhide(_ w: Work) {
-        Task {
-            try? await account.client.setHidden(w.roots, false)
-            hidden = try? await account.client.hiddenWorks()
-            await account.library.refreshAfterChange()
         }
     }
 }

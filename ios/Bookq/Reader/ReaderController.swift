@@ -34,6 +34,11 @@ final class ReaderController: UIViewController, PagerDelegate {
         shownBook = session.leaf.book
         super.init(nibName: nil, bundle: nil)
         session.onMove = { [weak self] in self?.moved() }
+        session.onConceal = { [weak self] in
+            guard let self else { return }
+            presentedViewController?.dismiss(animated: false)
+            host?.readerWantsToClose(self)
+        }
         session.onRegroup = { [weak self] asked in
             self?.pager.regroup(now: asked)
             self?.makeWay()

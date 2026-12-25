@@ -187,6 +187,7 @@ final class Client: Sendable {
         _ = try await data(r)
     }
 
+    /// Works that are not on the shelf, with only those of their volumes.
     func hiddenWorks() async throws -> [Work] {
         try decoded(Works.self, try await data(request("/api/v1/works", [("hidden", "only")])).0).works
     }
@@ -262,10 +263,19 @@ final class Client: Sendable {
         })
     }
 
+    // MARK: Hidden folders
+
+    private struct Visibility: Decodable { var owner: String; var hiddenRoots: [LibraryPath] }
+
+    private func visibility() async throws -> Visibility {
+        try decoded(Visibility.self, try await data(request("/api/v1/folder-visibility")).0)
+    }
+
+    func hiddenRoots() async throws -> [LibraryPath] { try await visibility().hiddenRoots }
+
     func setHidden(_ roots: [LibraryPath], _ hidden: Bool) async throws {
-        struct Snapshot: Decodable { var owner: String }
         struct Change: Encodable { var root: String; var hidden: Bool }
-        let owner = try decoded(Snapshot.self, try await data(request("/api/v1/folder-visibility")).0).owner
+        let owner = try await visibility().owner
         for root in roots {
             let body = try JSONEncoder().encode(Change(root: root.raw, hidden: hidden))
             _ = try await data(request("/api/v1/folder-visibility", method: "PUT", body: body,

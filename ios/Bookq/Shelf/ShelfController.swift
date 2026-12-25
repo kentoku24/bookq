@@ -17,6 +17,8 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     }
 
     private let account: Account
+    private let name = NameView()
+    private static let nameKind = "name"
     private lazy var scenes = Scenes(account: account)
     private lazy var grid = UICollectionView(frame: .zero, collectionViewLayout: layout())
     private var source: UICollectionViewDiffableDataSource<Section, Item>!
@@ -84,6 +86,9 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             empty.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -40),
             empty.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -56),
         ])
+        name.onPull = { [weak self] in self?.reveal() }
+        // The shelf only moves up and down; it waits until this is neither.
+        grid.panGestureRecognizer.require(toFail: name.pan)
         makeSource()
         reload()
     }
@@ -194,6 +199,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         guard isViewLoaded, source != nil else { return }
         let library = account.library
         let shelf = library.shelf
+        name.isRevealed = library.isRevealed
         works = Dictionary(library.works.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         reading = Dictionary(shelf.reading.map { ($0.work.id, $0) }, uniquingKeysWith: { a, _ in a })
         reindex()
@@ -238,6 +244,13 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
 
         wasCutOff = isCutOff
         if isCutOff { findLocal() } else { onDevice = [:] }
+    }
+
+    /// Hidden works come and go. Only now there is anything to do with them.
+    private func reveal() {
+        let on = !account.library.isRevealed
+        account.library.reveal(on)
+        say(on ? "全表示モードにしました。もう一度右端まで引くと戻ります" : "通常モードに戻しました")
     }
 
     /// Books that were just put into the library's folders.
@@ -329,6 +342,10 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     private func layout() -> UICollectionViewLayout {
         let c = UICollectionViewCompositionalLayoutConfiguration()
         c.interSectionSpacing = 0
+        c.boundarySupplementaryItems = [
+            .init(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(48)),
+                  elementKind: Self.nameKind, alignment: .top),
+        ]
         return UICollectionViewCompositionalLayout(sectionProvider: { [weak self] i, env in
             guard let self, let section = source.sectionIdentifier(for: i) else { return nil }
             let width = env.container.effectiveContentSize.width
@@ -434,7 +451,21 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             [weak self] v, _, i in
             v.label.text = self?.source.sectionIdentifier(for: i.section) == .reading ? "続きを読む" : "すべての作品"
         }
-        source.supplementaryViewProvider = { c, _, i in c.dequeueConfiguredReusableSupplementary(using: head, for: i) }
+        let top = UICollectionView.SupplementaryRegistration<UICollectionReusableView>(elementKind: Self.nameKind) { [name] v, _, _ in
+            guard name.superview !== v else { return }
+            name.translatesAutoresizingMaskIntoConstraints = false
+            v.addSubview(name)
+            NSLayoutConstraint.activate([
+                name.topAnchor.constraint(equalTo: v.topAnchor),
+                name.bottomAnchor.constraint(equalTo: v.bottomAnchor),
+                name.leadingAnchor.constraint(equalTo: v.safeAreaLayoutGuide.leadingAnchor),
+                name.trailingAnchor.constraint(equalTo: v.safeAreaLayoutGuide.trailingAnchor),
+            ])
+        }
+        source.supplementaryViewProvider = { c, kind, i in
+            kind == Self.nameKind ? c.dequeueConfiguredReusableSupplementary(using: top, for: i)
+                : c.dequeueConfiguredReusableSupplementary(using: head, for: i)
+        }
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held))
         hold.minimumPressDuration = 0.35
         grid.addGestureRecognizer(hold)
@@ -548,8 +579,10 @@ private final class SceneCell: UICollectionViewCell {
         let volume = p.work.books.count > 1 ? p.book.label + "  " : ""
         place.text = p.isFresh ? "\(volume)はじめから" : "\(volume)\(p.spot.page + 1) / \(p.book.pages)"
         if let here, here > 0, here < p.book.pages { place.text! += "  端末に\(here)ページ" }
-        contentView.alpha = here == 0 ? 0.4 : 1
+        if p.work.isHidden { place.text! += "  非表示" }
+        contentView.alpha = here == 0 ? 0.4 : p.work.isHidden ? 0.55 : 1
         accessibilityLabel = "続きを読む、\(p.work.title)、\(volume)\(p.isFresh ? "はじめから" : "\(p.spot.page + 1)ページ")"
+            + (p.work.isHidden ? "、非表示" : "")
     }
 
     func load(_ get: @escaping @MainActor () async -> Picture?) {
@@ -633,10 +666,10 @@ private final class CoverCell: UICollectionViewCell {
     func show(_ w: Work, cover b: BookSummary, _ covers: Covers, isRead: Bool, dim: Bool) {
         title.text = w.title
         let n = w.volumes.count, isLost = w.firstBook == nil
-        count.text = [n > 1 ? "\(n)冊" : nil, isLost ? "開けません" : isRead ? "読了" : nil].compactMap { $0 }.joined(separator: "  ")
+        count.text = [w.isHidden ? "非表示" : nil, n > 1 ? "\(n)冊" : nil, isLost ? "開けません" : isRead ? "読了" : nil].compactMap { $0 }.joined(separator: "  ")
         count.isHidden = count.text!.isEmpty
-        contentView.alpha = dim ? 0.35 : 1
-        accessibilityLabel = "\(w.title)、\(n)冊" + (isLost ? "、開けません" : isRead ? "、読了" : "") + (dim ? "、いまは読めません" : "")
+        contentView.alpha = dim ? 0.35 : w.isHidden ? 0.55 : 1
+        accessibilityLabel = "\(w.title)、\(n)冊" + (w.isHidden ? "、非表示" : "") + (isLost ? "、開けません" : isRead ? "、読了" : "") + (dim ? "、いまは読めません" : "")
         let key = b.cover.raw + b.v
         guard key != shown else { return }
         shown = key
@@ -669,6 +702,66 @@ private final class CoverCell: UICollectionViewCell {
     }
 
     override var isHighlighted: Bool { didSet { alpha = isHighlighted ? 0.7 : 1 } }
+}
+
+/// The app's name, at the head of the shelf. Pulled to the right edge of the
+/// screen it reveals hidden works, and the next time hides them again. The app
+/// never says so before somebody has done it.
+final class NameView: UIView, UIGestureRecognizerDelegate {
+    var onPull: (() -> Void)?
+    private(set) lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(pulled))
+    private let label = UILabel(.text(.title3, .bold))
+    /// So much of the way across the window.
+    private static let far = 0.9
+
+    var isRevealed = false {
+        didSet {
+            label.textColor = isRevealed ? UIColor(red: 0.95, green: 0.36, blue: 0.33, alpha: 1) : .words
+            label.accessibilityValue = isRevealed ? "全表示モード" : nil
+            label.accessibilityCustomActions = isRevealed
+                ? [UIAccessibilityCustomAction(name: "通常モードに戻す") { [weak self] _ in self?.onPull?(); return true }] : nil
+        }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        label.text = "bookq"
+        label.isUserInteractionEnabled = true
+        label.accessibilityTraits = .header
+        label.accessibilityIdentifier = "name"
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            label.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = self
+        label.addGestureRecognizer(pan)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Rightwards, or it is the shelf that is being moved.
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard g === pan else { return super.gestureRecognizerShouldBegin(g) }
+        let t = pan.translation(in: window)
+        return t.x > 1.2 * abs(t.y)
+    }
+
+    @objc private func pulled() {
+        switch pan.state {
+        case .began, .changed: label.transform = CGAffineTransform(translationX: max(pan.translation(in: window).x, 0), y: 0)
+        case .ended, .cancelled, .failed:
+            let isFar = pan.state == .ended && window.map { pan.location(in: $0).x >= $0.bounds.width * Self.far } == true
+            UIView.animate(springDuration: 0.3, bounce: 0) { self.label.transform = .identity }
+            if isFar { onPull?() }
+        default: break
+        }
+    }
 }
 
 private final class HeadView: UICollectionReusableView {

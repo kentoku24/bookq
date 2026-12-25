@@ -272,21 +272,62 @@ final class ReadingUITests: XCTestCase {
 
     // MARK: The shelf
 
-    func testAWorkCanBeHiddenAndBroughtBack() throws {
-        UITestSupport.launch(app)
-        let work = app.descendants(matching: .any)["work:Other"].firstMatch
-        XCTAssertTrue(work.waitForExistence(timeout: 20))
+    /// The app's name, pulled to the right edge of the screen.
+    private func pullName(line: UInt = #line) {
+        let name = app.descendants(matching: .any)["name"].firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 10), line: line)
+        let middle = CGVector(dx: 0.5, dy: 0.5)
+        let y = name.coordinate(withNormalizedOffset: middle).screenPoint.y - app.frame.minY
+        name.coordinate(withNormalizedOffset: middle)
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: y / app.frame.height)))
+    }
+
+    private func openMenu(of work: XCUIElement) {
         work.press(forDuration: 0.8)
-        press("この作品の操作")
+        let more = app.buttons["この作品の操作"].firstMatch
+        if more.waitForExistence(timeout: 5) { more.tap() }
+    }
+
+    func testHiddenWorksAreThereOnlyWhileTheyAreRevealed() throws {
+        UITestSupport.launch(app)
+        let work = app.descendants(matching: .any)["work:Other"].firstMatch, hidden = NSPredicate(format: "label CONTAINS '非表示'")
+        XCTAssertTrue(work.waitForExistence(timeout: 20))
+        // Nothing tells of it.
+        openMenu(of: work)
+        XCTAssertFalse(app.buttons["棚から隠す"].waitForExistence(timeout: 2))
+        app.terminate()
+
+        UITestSupport.launch(app)
+        XCTAssertTrue(work.waitForExistence(timeout: 20))
+        pullName()
+        openMenu(of: work)
         press("棚から隠す")
         press("隠す")
+        XCTAssertTrue(app.buttons["この作品の操作"].firstMatch.waitForNonExistence(timeout: 10))
+        let dimmed = app.descendants(matching: .any).matching(identifier: "work:Other").matching(hidden).firstMatch
+        XCTAssertTrue(dimmed.waitForExistence(timeout: 10))
+        pullName()
         XCTAssertTrue(work.waitForNonExistence(timeout: 10))
         press("設定")
-        let back = app.buttons["棚に戻す"].firstMatch
-        XCTAssertTrue(back.waitForExistence(timeout: 10))
-        back.tap()
-        XCTAssertTrue(back.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["サインアウト"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '隠'")).firstMatch.exists)
         press("完了")
+
+        // The app starts without it.
+        pullName()
+        XCTAssertTrue(dimmed.waitForExistence(timeout: 10))
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        XCTAssertTrue(app.descendants(matching: .any)["search"].firstMatch.waitForExistence(timeout: 20))
+        XCTAssertFalse(work.waitForExistence(timeout: 3))
+
+        pullName()
+        XCTAssertTrue(dimmed.waitForExistence(timeout: 10))
+        openMenu(of: dimmed)
+        press("棚に戻す")
+        press("戻す")
+        XCTAssertTrue(dimmed.waitForNonExistence(timeout: 10))
+        pullName()
         XCTAssertTrue(work.waitForExistence(timeout: 10))
     }
 }

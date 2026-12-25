@@ -45,6 +45,12 @@ public struct LibraryPath: Hashable, Comparable, Sendable, Codable, CustomString
         }
     }
 
+    /// The folder of the library that it lies in, or is. Folders are hidden by
+    /// these.
+    public var root: LibraryPath {
+        raw.utf8.firstIndex(of: UInt8(ascii: "/")).map { LibraryPath(String(raw[..<$0])) } ?? self
+    }
+
     /// Percent-encoded per segment, byte for byte what `encodeURIComponent`
     /// gives the web client: the server and every cache match on the URL.
     public var urlPath: String {

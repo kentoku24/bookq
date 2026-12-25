@@ -5,7 +5,8 @@ import Foundation
 @MainActor
 final class Library {
     /// As far as the reader goes: with what is known already of volumes that
-    /// the server cannot read just now.
+    /// the server cannot read just now, and with the hidden ones while they
+    /// are revealed.
     private(set) var works: [Work] = []
     /// What the server says.
     private var listed: [Work] = []
@@ -17,6 +18,14 @@ final class Library {
     /// The last attempt to reach the server failed.
     private(set) var isStale = false
     private(set) var readings: [LibraryPath: Reading]
+    /// Hidden works are on the shelf too, and can be put back. Whoever has not
+    /// asked for that never learns that there are any. Not kept: the app
+    /// starts without it.
+    private(set) var isRevealed = false
+    private var hidden: [Work] = []
+    private var hiddenRoots: Set<LibraryPath>
+    /// The list has changed since the server said which folders are hidden.
+    private var isUnsure = true
     let changed = Signal()
     /// Positions arrived that another device wrote, newer than those here or
     /// not.
@@ -46,6 +55,7 @@ final class Library {
         self.client = client
         readings = store.readings()
         seen = store.seen()
+        hiddenRoots = Set(store.value("hiddenRoots") ?? [LibraryPath]())
         restoring = Task {
             let (saved, tag, files, here) = await Task.detached {
                 (store.value("works", as: [Work].self), store.value("worksTag", as: String.self),
@@ -69,7 +79,7 @@ final class Library {
     private func fill() {
         works = closedFiles.fill(listed) { b in
             here.contains(b.path) || b.parts.contains { readings[$0.path] != nil }
-        }
+        } + hidden
         places = [:]
         for (i, w) in works.enumerated() { for b in w.books { places[b.path] = i } }
         cached = nil
@@ -93,10 +103,14 @@ final class Library {
                     here = await Task.detached { Set(store.knownBooks()) }.value
                     guard !closed else { return }
                     closedFiles.learn(from: listed, to: fresh)
+                    isUnsure = true
                     adopt(fresh, tag)
                     let files = closedFiles
                     Task.detached { store.keepWorks(fresh, tag: tag, closed: files) }
                 }
+                await learnRoots()
+                if isRevealed { try await learnHidden() }
+                guard !closed else { return }
                 failures = 0
                 if isStale { isStale = false; changed.send(); onReturn?() }
                 askAboutClosed()
@@ -108,6 +122,42 @@ final class Library {
         }
         refreshing = task
         await task.value
+    }
+
+    // MARK: Hidden works
+
+    func reveal(_ on: Bool) {
+        guard on != isRevealed else { return }
+        isRevealed = on
+        hidden = on ? store.value("hiddenWorks") ?? [] : []
+        fill()
+        changed.send()
+        if on { Task { await refreshAfterChange() } }
+    }
+
+    private func learnHidden() async throws {
+        let new = try await client.hiddenWorks().map(\.asHidden)
+        // It may be over in the meantime.
+        guard !closed, isRevealed, new != hidden else { return }
+        hidden = new
+        store.set("hiddenWorks", new)
+        fill()
+        changed.send()
+    }
+
+    private func learnRoots() async {
+        guard isUnsure, let new = try? await client.hiddenRoots(), !closed else { return }
+        isUnsure = false
+        guard Set(new) != hiddenRoots else { return }
+        hiddenRoots = Set(new)
+        store.set("hiddenRoots", new)
+        changed.send()
+    }
+
+    /// This volume is hidden, and nothing may show that it exists. One that is
+    /// only gone from the library is not.
+    func isConcealed(_ book: LibraryPath) -> Bool {
+        !isRevealed && places[book] == nil && hiddenRoots.contains(book.root)
     }
 
     /// On the list a file that is damaged for good looks the same as one that
@@ -285,5 +335,19 @@ final class Library {
             store.write(key("pin", file), nil)
         }
         notesChanged.send()
+    }
+}
+
+extension Work {
+    private static let hiddenMark = "hidden\0"
+
+    /// Taken off the shelf for everyone. When only some volumes of a work are,
+    /// there are two works of that name, and the server has one id for both.
+    var isHidden: Bool { id.hasPrefix(Self.hiddenMark) }
+
+    fileprivate var asHidden: Work {
+        var w = self
+        w.id = Self.hiddenMark + id
+        return w
     }
 }

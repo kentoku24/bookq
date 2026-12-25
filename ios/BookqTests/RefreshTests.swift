@@ -18,6 +18,7 @@ private actor Shelves {
     func release() { holds = false; held?.resume(); held = nil }
 
     func answer(_ q: Parrot.Question) async -> Data {
+        guard q.line.contains("/api/v1/works") else { return Parrot.http(500) }
         asked += 1
         // What it says was true when it was asked.
         let now = works, tag = "\"\(now.map(\.id).joined(separator: ","))\""
@@ -40,7 +41,7 @@ private actor Shelves {
     @Test func whatWasJustHiddenLeavesTheShelf() async throws {
         let shelves = Shelves([one, other], holds: true), (l, _, server) = try library(shelves)
         let early = Task { await l.refresh() }
-        #expect(await until(within: 10) { server.heard.count == 1 })
+        #expect(await until(within: 10) { server.heard.count { $0.contains("/api/v1/works") } == 1 })
         // Hidden after the list was made that is on its way.
         await shelves.set([one])
         let changers = (0..<3).map { _ in Task { await l.refreshAfterChange() } }
@@ -80,6 +81,65 @@ private actor Shelves {
         await l.refreshAfterChange()
         #expect(l.works.map(\.id) == ["a", "b"])
         l.close()
+    }
+
+    // MARK: Hidden works
+
+    @Test func hiddenWorksAreThereOnlyWhileTheyAreRevealed() async throws {
+        let host = Host(), (l, store, server) = try library(host)
+        let sea = LibraryPath("潮風/1.zip"), night = LibraryPath("夜汽車/1.zip"), more = LibraryPath("増刊/2.zip")
+        func book(_ p: LibraryPath) -> BookSummary { BookSummary(path: p, label: "", pages: 9, cover: p.child("1.jpg")) }
+        host.set([Work(id: "潮風", title: "潮風", roots: [sea.root, more.root], books: [book(sea), book(more)]),
+                  Work(id: "夜汽車", title: "夜汽車", roots: [night.root], books: [book(night)])], [])
+        for p in [sea, night] { store.write(Reading(part: p, page: 3, total: 9, ts: 5)) }
+        host.hide(night.root, more.root)
+        func launch() -> Library { Library(store: store, client: Client(server: server.url, bearer: Bearer()) { nil }) }
+        l.close()
+
+        let one = launch()
+        await one.refresh()
+        #expect(one.works.map(\.title) == ["潮風"] && one.works[0].books.map(\.path) == [sea])
+        #expect(one.shelf.reading.map(\.work.title) == ["潮風"])
+        // It does not even ask for them.
+        #expect(!server.heard.contains { $0.contains("hidden=only") })
+        #expect(one.isConcealed(night) && one.isConcealed(more) && !one.isConcealed(sea))
+        // One that is only gone is no secret.
+        #expect(!one.isConcealed(LibraryPath("灯台/1.zip")))
+
+        one.reveal(true)
+        #expect(await until(within: 10) { one.works.count == 3 })
+        #expect(one.works.map(\.isHidden) == [false, true, true])
+        #expect(Set(one.works.map(\.id)).count == 3)
+        #expect(one.work(with: more)?.books.map(\.path) == [more] && one.work(with: sea)?.books.map(\.path) == [sea])
+        #expect(one.shelf.reading.count == 2)
+        #expect(!one.isConcealed(night))
+        // Another device puts one back.
+        host.hide(more.root)
+        await one.refresh()
+        #expect(one.works.map(\.title) == ["潮風", "夜汽車", "潮風"] && one.works.map(\.isHidden) == [false, false, true])
+        host.hide(night.root, more.root)
+        await one.refresh()
+
+        one.reveal(false)
+        #expect(one.works.map(\.title) == ["潮風"] && one.shelf.reading.count == 1)
+        #expect(one.isConcealed(night))
+        one.reveal(true)
+        one.close()
+
+        // Nobody asked the app that starts now, and the server is away.
+        host.fail(true)
+        let two = launch()
+        #expect(!two.isRevealed && two.isConcealed(night))
+        await two.restored()
+        #expect(two.works.map(\.title) == ["潮風"])
+        two.reveal(true)
+        #expect(two.works.count == 3)
+        #expect(await until(within: 10) { two.isStale })
+        // The server is back.
+        host.fail(false)
+        host.hide()
+        #expect(await until(within: 10) { two.works.count == 2 && !two.works.contains(where: \.isHidden) })
+        two.close()
     }
 
     // MARK: Files that cannot be read just now

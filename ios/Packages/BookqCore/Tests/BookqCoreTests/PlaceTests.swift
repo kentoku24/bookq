@@ -276,6 +276,14 @@ import Testing
         #expect(one.urlPath != two.urlPath)
     }
 
+    /// Whole folders are hidden, not whatever begins with the same letters.
+    @Test func aBookLiesInOneFolderOfTheLibrary() {
+        #expect(LibraryPath("潮風/上/1.zip").root == LibraryPath("潮風"))
+        #expect(LibraryPath("潮風の町/1.zip").root != LibraryPath("潮風"))
+        #expect(LibraryPath("1.zip").root == LibraryPath("1.zip"))
+        #expect(LibraryPath("\u{304C}/1").root != LibraryPath("\u{304B}\u{3099}"))
+    }
+
     /// The same table web, server and Android are held to.
     @Test func urlsMatchTheOtherClients() throws {
         struct Table: Decodable {

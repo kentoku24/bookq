@@ -37,6 +37,8 @@ final class ReadingSession {
     var onRegroup: ((Bool) -> Void)?
     /// The session moved by itself; show `leaf`.
     var onMove: (() -> Void)?
+    /// The volume was hidden.
+    var onConceal: (() -> Void)?
 
     private var books: [LibraryPath: LoadedBook] = [:]
     private var loading: [LibraryPath: Task<Void, Never>] = [:]
@@ -393,7 +395,11 @@ final class ReadingSession {
     }
 
     private func refreshWork() {
-        guard let w = account.library.work(with: leaf.book) else { return }
+        guard let w = account.library.work(with: leaf.book) else {
+            // One that is only gone from the library is read to the end.
+            if account.library.isConcealed(leaf.book) { onConceal?() }
+            return
+        }
         guard w != work else {
             if !missed.isEmpty, !account.library.isStale { lookAgain() }
             return

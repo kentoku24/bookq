@@ -1,7 +1,8 @@
 import BookqCore
 import UIKit
 
-/// The volumes of one work: open one, keep one on the device, hide the work.
+/// The volumes of one work: open one, keep one on the device. While hidden
+/// works are revealed, also hide this one or put it back.
 @MainActor
 final class VolumesController: UIViewController, UITableViewDataSource, UITableViewDelegate {
     var onOpen: ((Spot) -> Void)?
@@ -181,27 +182,41 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
                 dismiss(animated: true)
             })
         }
-        actions.append(UIAction(title: "棚から隠す", image: UIImage(systemName: "eye.slash")) { [weak self] _ in self?.askToHide() })
+        if account.library.isRevealed {
+            actions.append(work.isHidden
+                ? UIAction(title: "棚に戻す", image: UIImage(systemName: "eye")) { [weak self] _ in self?.askToShow() }
+                : UIAction(title: "棚から隠す", image: UIImage(systemName: "eye.slash")) { [weak self] _ in self?.askToHide() })
+        }
         return UIMenu(children: actions)
     }
 
+    private func askToShow() {
+        let others = work.returning(with: account.library.works.filter(\.isHidden))
+        ask("「\(work.title)」を棚に戻しますか？", (others.isEmpty ? "" : "同じフォルダにある\(others.names)も一緒に戻ります。")
+            + "このサーバーを使う全員の棚に出ます。", "戻す", hides: false)
+    }
+
     private func askToHide() {
-        let works = account.library.works, others = work.leaving(with: works), parts = work.thinning(with: works)
+        let works = account.library.works.filter { !$0.isHidden }, others = work.leaving(with: works), parts = work.thinning(with: works)
         let along = (others.isEmpty ? "" : "同じフォルダにある\(others.names)も一緒に隠れます。")
             + (parts.isEmpty ? "" : "\(parts.names)は一部の巻が隠れます。")
-        let a = UIAlertController(title: "「\(work.title)」を棚から隠しますか？",
-                                  message: "\(along)このサーバーを使う全員の棚から消えます。設定からいつでも戻せます。", preferredStyle: .alert)
+        ask("「\(work.title)」を棚から隠しますか？", "\(along)このサーバーを使う全員の棚から消えます。全表示モードでいつでも戻せます。",
+            "隠す", hides: true)
+    }
+
+    private func ask(_ title: String, _ message: String, _ go: String, hides: Bool) {
+        let a = UIAlertController(title: title, message: message, preferredStyle: .alert)
         a.addAction(UIAlertAction(title: "やめる", style: .cancel))
-        a.addAction(UIAlertAction(title: "隠す", style: .default) { [weak self] _ in
+        a.addAction(UIAlertAction(title: go, style: .default) { [weak self] _ in
             guard let self else { return }
             Task {
                 do {
-                    try await self.account.client.setHidden(self.work.roots, true)
+                    try await self.account.client.setHidden(self.work.roots, hides)
                     await self.account.library.refreshAfterChange()
                     self.dismiss(animated: true)
                 } catch {
-                    let f = UIAlertController(title: "隠せませんでした", message: "サーバーにつながっているときに、もう一度お試しください。",
-                                              preferredStyle: .alert)
+                    let f = UIAlertController(title: hides ? "隠せませんでした" : "棚に戻せませんでした",
+                                              message: "サーバーにつながっているときに、もう一度お試しください。", preferredStyle: .alert)
                     f.addAction(UIAlertAction(title: "OK", style: .default))
                     self.present(f, animated: true)
                 }

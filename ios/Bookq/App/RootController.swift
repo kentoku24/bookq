@@ -77,7 +77,7 @@ final class RootController: UIViewController, ReaderHost {
 
         // The book that was open is open again, before anything is asked of
         // the network.
-        if let o = a.open, o.reading, let work = a.openWork, work.index(of: o.spot.book) != nil {
+        if let (o, work) = a.unfinished {
             show(ReadingSession(account: a, work: work, spot: o.spot, back: o.back, stamp: o.stamp), animated: false)
             reader?.reminds = o.stamp > 0 && Clock.stamp() - o.stamp > Self.while_ * 1000
         }

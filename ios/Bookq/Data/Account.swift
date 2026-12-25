@@ -288,6 +288,14 @@ final class Account {
         set { store.set("open", newValue) }
     }
 
+    /// The book that was in front when the app ended. Not one that was hidden:
+    /// the app starts as if there were none.
+    var unfinished: (open: Open, work: Work)? {
+        guard let o = open, o.reading, let work = openWork, work.index(of: o.spot.book) != nil,
+              !library.isConcealed(o.spot.book) else { return nil }
+        return (o, work)
+    }
+
     /// The work being read, kept apart from the library so that the book can
     /// be on screen before the library has been read from disk.
     var openWork: Work? {

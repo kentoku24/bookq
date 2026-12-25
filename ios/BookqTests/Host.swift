@@ -13,6 +13,7 @@ final class Host: @unchecked Sendable {
     private var isDown = false
     private var hasPages = false
     private var closed: Set<LibraryPath> = []
+    private var hidden: Set<LibraryPath> = []
 
     func set(_ new: [Work], _ b: [Book]) {
         lock.withLock { works = new; books = Dictionary(b.map { ($0.path, $0) }) { $1 } }
@@ -25,10 +26,26 @@ final class Host: @unchecked Sendable {
     func hold(_ on: Bool) { lock.withLock { isSlow = on } }
     /// The server cannot read these files just now.
     func close(_ files: LibraryPath...) { lock.withLock { closed = Set(files) } }
+    /// Someone takes these folders off everybody's shelf.
+    func hide(_ roots: LibraryPath...) { lock.withLock { hidden = Set(roots) } }
+    var hiddenRoots: Set<LibraryPath> { lock.withLock { hidden } }
     /// Every page can be had. Otherwise there is only an error.
     func bringPages() { lock.withLock { hasPages = true } }
 
     private struct Works: Encodable { var works: [Work] }
+    private struct Visibility: Encodable { var owner = "o", revision = 1, hiddenRoots: [LibraryPath] }
+    private struct Change: Decodable { var root: LibraryPath, hidden: Bool }
+
+    /// Works with those of their volumes that are hidden, or that are not.
+    private func works(hidden isWanted: Bool) -> [Work] {
+        works.compactMap { w in
+            var w = w
+            let isBare = w.books.isEmpty && !isWanted
+            w.books.removeAll { hidden.contains($0.path.root) != isWanted }
+            w.roots.removeAll { hidden.contains($0) != isWanted }
+            return w.books.isEmpty && !isBare ? nil : w
+        }
+    }
 
     private static func data(_ body: some Encodable) -> Data {
         let coder = JSONEncoder()
@@ -45,7 +62,15 @@ final class Host: @unchecked Sendable {
         }
         if url.path.hasSuffix("/api/v1/works") {
             if lock.withLock({ isDown }) { return Parrot.http(500) }
-            return tagged(Works(works: lock.withLock { works }))
+            let onlyHidden = url.queryItems?.contains { $0.name == "hidden" && $0.value == "only" } == true
+            return tagged(Works(works: lock.withLock { works(hidden: onlyHidden) }))
+        }
+        if url.path.hasSuffix("/api/v1/folder-visibility") {
+            if q.line.hasPrefix("PUT") {
+                guard q.headers["x-bookq-visibility-owner"] == "o", let c = try? JSONDecoder().decode(Change.self, from: q.body) else { return Parrot.http(409) }
+                lock.withLock { if c.hidden { hidden.insert(c.root) } else { hidden.remove(c.root) } }
+            }
+            return Parrot.http(200, Self.data(Visibility(hiddenRoots: lock.withLock { hidden.sorted() })))
         }
         if q.line.hasPrefix("POST"), url.path.hasSuffix("/api/v1/index/refresh") {
             return lock.withLock {
