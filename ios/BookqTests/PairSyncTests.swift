@@ -460,12 +460,20 @@ final class PairStoreTests: XCTestCase {
             (susp["payload"] as? [String: Any])?["state"] as? String,
             "suspended")
         await fake.drop()
+        for _ in 0..<50 where store.status != .connecting {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(store.status, .connecting)
+        // While backgrounded no reconnect is attempted (C6).
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let whileAway = await fake.connectCount
+        XCTAssertEqual(whileAway, 1)
+        // Foreground starts the reconnect; the flag must clear before the
+        // RESUME binds, so no suspended is reasserted.
+        store.scenePhase(.active)
         for _ in 0..<200 where await fake.connectCount < 2 {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        // Foreground while the reconnect is in flight — bound==false here
-        // (status==.connecting) but the flag must still clear.
-        store.scenePhase(.active)
         await hello()
         let sent2 = await waitForSent(4)
         let resume = try XCTUnwrap(sent2.last)
@@ -676,8 +684,9 @@ final class PairStoreTests: XCTestCase {
         XCTAssertEqual(connects, 1)   // no reconnect attempt
     }
 
-    /// leave() while the link is dead ends immediately — no reconnect,
-    /// creds cleared (web _leaveBound final-offline parity).
+    /// C19: leaving while disconnected ends this device at once and says
+    /// goodbye on a fresh line — RESUME with the saved seat, then LEAVE
+    /// after its ACK. No other request rides that line.
     func testLeaveWhileDisconnectedEndsLocally() async throws {
         try await enterReading()
         await fake.drop()
@@ -685,18 +694,37 @@ final class PairStoreTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
         store.leave()
-        for _ in 0..<50 {
-            if case .ended = store.status { break }
+        guard case .ended(let reason) = store.status else {
+            XCTFail("expected ended immediately"); return
+        }
+        XCTAssertEqual(reason, "left")
+        XCTAssertNil(UserDefaults.standard.data(forKey: key))
+        // The separate connection opens and receives HELLO.
+        for _ in 0..<200 where await fake.connectCount < 2 {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        guard case .ended = store.status else {
-            XCTFail("expected ended"); return
-        }
-        XCTAssertNil(UserDefaults.standard.data(forKey: key))
-        // Retry machine torn down — no reconnect fires afterwards.
-        try? await Task.sleep(nanoseconds: 700_000_000)
-        let connects = await fake.connectCount
-        XCTAssertEqual(connects, 1)
+        await hello()
+        let sent1 = await waitForSent(3)
+        let resume = try XCTUnwrap(sent1.last)
+        XCTAssertEqual(resume["type"] as? String, "RESUME")
+        XCTAssertEqual(resume["sessionId"] as? String, "s1")
+        let resumePayload = resume["payload"] as? [String: Any]
+        XCTAssertEqual(resumePayload?["memberId"] as? String, "m1")
+        XCTAssertEqual(resumePayload?["resumeToken"] as? String, "rt1")
+        await ack(resume["requestId"] as! String, request: "RESUME",
+                  data: bindData)
+        let sent2 = await waitForSent(4)
+        let leave = try XCTUnwrap(sent2.last)
+        XCTAssertEqual(leave["type"] as? String, "LEAVE")
+        XCTAssertEqual(leave["sessionId"] as? String, "s1")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let all = decoded(await fake.sent())
+        let resumeIndex = all.firstIndex { $0["type"] as? String == "RESUME" }
+        let afterResume = resumeIndex.map {
+            Array(all[all.index(after: $0)...])
+        } ?? []
+        XCTAssertTrue(afterResume.allSatisfy { $0["type"] as? String == "LEAVE" },
+                      "only LEAVE follows RESUME on the resignation line")
     }
 
     /// A new entry op supersedes an in-flight one — the superseded

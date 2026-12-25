@@ -38,14 +38,20 @@ struct LibraryView: View {
                     switch route {
                     case .level(let path):
                         if let library = model.library {
-                            FolderLevelView(path: path, library: library)
-                                .navigationTitle(title(for: path))
-                                .navigationBarTitleDisplayMode(.inline)
-                                // web parity: the browse chrome (pair /
-                                // settings / ⋯menu) stays on every level —
-                                // only the root-specific "bookq" title
-                                // (showAll gesture) is root-only.
-                                .toolbar { trailingItems }
+                            VStack(spacing: 0) {
+                                // The pair row stays reachable on every
+                                // level: closing the reader returns to the
+                                // level the work was picked from (C28).
+                                pairBanner
+                                FolderLevelView(path: path, library: library)
+                            }
+                            .navigationTitle(title(for: path))
+                            .navigationBarTitleDisplayMode(.inline)
+                            // web parity: the browse chrome (pair /
+                            // settings / ⋯menu) stays on every level —
+                            // only the root-specific "bookq" title
+                            // (showAll gesture) is root-only.
+                            .toolbar { trailingItems }
                         }
                     }
                 }
@@ -59,6 +65,9 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showPair) {
             PairSheet()
+        }
+        .onChange(of: showPair) { _, on in
+            model.setPairSheetPresented(on)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
             swipeWidth = $0
@@ -202,8 +211,9 @@ struct LibraryView: View {
                       ? "person.2.fill" : "person.2")
             }
             .accessibilityLabel("ペアリング")
-            // spec §6: pairing initiation is disabled offline/connecting.
-            .disabled(!online.isOnline)
+            // A pair in hand stays reachable while reconnecting; starting
+            // one still needs the server (C18).
+            .disabled(!model.canOpenPairing)
             .accessibilityIdentifier("pairBtn")
         }
     }
@@ -247,17 +257,18 @@ struct LibraryView: View {
         return BrowseModel.splitDisplayName(name).leaf
     }
 
-    /// "同期中" banner — re-entry into the shared reader while it is
-    /// suppressed or while waiting for the leader's pick.
+    /// The shelf's pair row — text comes from AppModel so reconnect,
+    /// hidden-work and closed-reader states are testable values (C9,
+    /// C23, C26, C28, C29).
     @ViewBuilder
     private var pairBanner: some View {
-        if pair.paired, let ph = pair.phase {
+        if let note = model.pairShelfNote {
             Button {
                 model.reenterPairedReader()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "person.2.fill")
-                    Text(bannerText(ph)).lineLimit(1)
+                    Text(note).lineLimit(1)
                     Spacer()
                     Image(systemName: "chevron.right")
                 }
@@ -269,19 +280,8 @@ struct LibraryView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.plain)
-        }
-    }
-
-    private func bannerText(_ ph: PairPhase) -> String {
-        switch ph {
-        case .reading:
-            let p = pair.projection
-            return p.map { "同期中: \($0.spreadIndex + 1)/\($0.spreadTotal)" } ?? "同期中"
-        case .selecting:
-            return pair.role == .leader ? "ペア中: 作品を選んでください" : "ペア中: 開始者が選択中"
-        case .loading: return "ペア中: 読み込み中…"
-        case .paused: return "ペア中: 相手が離席中"
-        case .waiting: return "ペア中: 参加者待ち"
+            .accessibilityLabel(note)
+            .accessibilityIdentifier("pairBanner")
         }
     }
 }

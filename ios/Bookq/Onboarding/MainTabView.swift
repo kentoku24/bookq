@@ -119,12 +119,10 @@ struct MainTabView: View {
 
     // MARK: - Presentation
 
-    /// Paired reader gate (#216): auto-presents on reading / selecting /
-    /// loading / paused once per workEpoch; a manual close is remembered
-    /// until the next shared work commit.
+    /// Paired reader gate (#216, #777): role-aware phases, manual close
+    /// remembered across the same book's one-spread shifts.
     private var pairedGateOpen: Bool {
-        PairReaderGate.presents(pair.phase)
-            && model.pairSuppressedEpoch != pair.lastState?.workEpoch
+        model.showsPairedReader
     }
 
     private var readerOnScreen: Bool {

@@ -22,6 +22,9 @@ struct RootView: View {
         // surfaces as sessionExpired → .login at resume, not dead pages,
         // and then pulls the reading position (single-flight).
         .onChange(of: scenePhase) { _, ph in
+            // Pair presence / reconnect is driven here for both roles and
+            // every screen (C6, C7, C8), not from PairedReaderView.
+            model.scenePhaseChanged(ph)
             if ph == .active {
                 model.online.foregrounded()
                 model.foregrounded()

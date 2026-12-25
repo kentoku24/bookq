@@ -124,6 +124,16 @@ public enum PairModel {
             : (leaderSide == .right ? .left : .right)
         return (side, side == .right ? spread.right : spread.left)
     }
+
+    /// Whether a newer committed state still describes the same open book
+    /// as the one a reader was closed on. A change of spread offset bumps
+    /// `workEpoch` by exactly one and flips `offset`; anything else is
+    /// another book (or a jump far enough that the reader must come back).
+    public static func sameBook(closedEpoch: Int, closedOffset: Int,
+                                workEpoch: Int, offset: Int) -> Bool {
+        if workEpoch == closedEpoch && offset == closedOffset { return true }
+        return workEpoch == closedEpoch + 1 && offset != closedOffset
+    }
 }
 
 /// Paired-reader cover rules shared by LibraryView.pairReaderBinding and
@@ -136,6 +146,20 @@ public enum PairReaderGate {
     public static func presents(_ phase: PairPhase?) -> Bool {
         phase == .reading || phase == .loading ||
             phase == .paused || phase == .selecting
+    }
+
+    /// Role-aware cover gate (#777): the leader needs the shelf to pick
+    /// another book while `selecting`, and `paused` before any book is
+    /// open only belongs to the follower. `present(_:)` above keeps its
+    /// original shape for existing callers.
+    public static func presents(_ phase: PairPhase?, role: PairRole?,
+                                hasBook: Bool) -> Bool {
+        switch phase {
+        case .reading, .loading: return true
+        case .paused: return hasBook || role == .follower
+        case .selecting: return role == .follower
+        case .waiting, nil: return false
+        }
     }
 
     /// Whether dismissing the cover in this phase is the leader's intent to

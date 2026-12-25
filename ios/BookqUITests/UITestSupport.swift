@@ -36,19 +36,74 @@ enum UITestSupport {
         return "\(header).\(payload).sig"
     }()
 
+    /// Alias used by the second-device helper (#777).
+    static var token: String { testToken }
+
     /// Launch the app pre-configured for the TEST_MODE fixture server.
-    /// `extraArguments` follow the standard ones (`-perfMonitor`).
+    /// `reset` is true by default — every test method starts from clean
+    /// persisted state; a relaunch test passes `reset: false` to keep the
+    /// device's pair seat and reading positions. `extraArguments` follow
+    /// the standard ones (`-perfMonitor`).
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
+    static func launch(_ app: XCUIApplication, reset: Bool = true,
+                       extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
-            // Every test method starts from clean persisted state —
-            // positions/pair-sync/layout prefs would otherwise leak
-            // between tests sharing one app install.
-            "-uitestReset",
-        ] + extraArguments
+        ] + (reset ? ["-uitestReset"] : []) + extraArguments
         app.launch()
+    }
+}
+
+/// The TEST_MODE server as seen from a test — only ever loopback.
+enum Server {
+    private static func ask(_ method: String, _ path: String,
+                            _ query: [URLQueryItem] = [],
+                            _ body: Data? = nil,
+                            headers: [String: String] = [:],
+                            at server: String? = nil) async throws -> Data {
+        var c = URLComponents(string: server ?? UITestSupport.serverURL)!
+        // Nothing here may ever write to a real library.
+        precondition(c.host == "127.0.0.1" || c.host == "localhost")
+        c.path = path
+        c.queryItems = query.isEmpty ? nil : query
+        var r = URLRequest(url: c.url!)
+        r.httpMethod = method
+        r.timeoutInterval = 15
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.setValue("Bearer \(UITestSupport.token)",
+                   forHTTPHeaderField: "Authorization")
+        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
+        r.httpBody = body
+        // A dedicated ephemeral session: the other device in the test
+        // process holds a WebSocket on URLSession.shared to the same host.
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (d, answer) = try await session.data(for: r)
+        guard (answer as? HTTPURLResponse)?.statusCode ?? 0 < 300 else {
+            throw URLError(.badServerResponse)
+        }
+        return d
+    }
+
+    /// As if nobody had read anything yet.
+    static func forget(at server: String? = nil) async throws {
+        _ = try await ask("DELETE", "/api/v1/test-positions-reset",
+                          at: server)
+    }
+
+    /// Hide / show a top-level root through the real visibility API.
+    static func setHidden(_ root: String, hidden: Bool,
+                          at server: String? = nil) async throws {
+        let d = try await ask("GET", "/api/v1/folder-visibility",
+                              at: server)
+        let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any]
+        let owner = obj?["owner"] as? String ?? ""
+        let body = try JSONSerialization.data(
+            withJSONObject: ["root": root, "hidden": hidden])
+        _ = try await ask("PUT", "/api/v1/folder-visibility", [],
+                          body, headers: ["X-Bookq-Visibility-Owner": owner],
+                          at: server)
     }
 }
 

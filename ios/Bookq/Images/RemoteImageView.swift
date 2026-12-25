@@ -22,16 +22,22 @@ struct RemoteImageView: View {
     /// nil = the measured size.
     var decodeSize: CGSize?
     var onImageLoaded: ((UIImage) -> Void)?
+    /// Called when a fetch finally fails, with its HTTP status when the
+    /// server answered (nil for a decode / transport failure). The paired
+    /// reader uses a 404 to tell that this device cannot open the work.
+    var onLoadFailed: ((URL, Int?) -> Void)?
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
          resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
-         onImageLoaded: ((UIImage) -> Void)? = nil) {
+         onImageLoaded: ((UIImage) -> Void)? = nil,
+         onLoadFailed: ((URL, Int?) -> Void)? = nil) {
         self.url = url
         self.contentMode = contentMode
         self.retryable = retryable
         self.resolutionScale = resolutionScale
         self.decodeSize = decodeSize
         self.onImageLoaded = onImageLoaded
+        self.onLoadFailed = onLoadFailed
     }
 
     @Environment(\.displayScale) private var displayScale
@@ -241,9 +247,26 @@ struct RemoteImageView: View {
             } catch {
                 if Task.isCancelled { return }
                 failedURL = url
+                onLoadFailed?(url, Self.failureStatus(error))
                 return
             }
         }
+    }
+
+    private static func failureStatus(_ error: Error) -> Int? {
+        if let e = error as? ImagePipelineError {
+            switch e {
+            case .unavailable(let status): return status
+            default: return nil
+            }
+        }
+        if let e = error as? APIError {
+            switch e {
+            case .status(let status), .unauthorized(let status): return status
+            default: return nil
+            }
+        }
+        return nil
     }
 
     private func present(_ image: DecodedImage, for url: URL, fadeIn: Bool) {

@@ -22,7 +22,18 @@ struct PairSheet: View {
                 case .idle:
                     idleSection
                 case .connecting:
-                    Section { ProgressView("接続中…") }
+                    if pair.member != nil {
+                        Section {
+                            ProgressView("つなぎ直しています…")
+                            if model.pairSheetItems.contains("ペアを解除") {
+                                Button(role: .destructive) { pair.leave(); dismiss() } label: {
+                                    Label("ペアを解除", systemImage: "link.badge.plus")
+                                }
+                            }
+                        }
+                    } else {
+                        Section { ProgressView("接続中…") }
+                    }
                 case .waiting:
                     waitingSection
                 case .pending:
@@ -42,6 +53,13 @@ struct PairSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .onChange(of: pair.status) { _, st in
+            // The pair is established (a book was chosen or is being
+            // chosen): the sheet gets out of the way of the reader/shelf.
+            if st == .paired, let ph = pair.phase, ph != .waiting {
+                dismiss()
+            }
+        }
         .sheet(isPresented: $showScanner) {
             QRScannerSheet { payload in
                 showScanner = false
@@ -121,6 +139,7 @@ struct PairSheet: View {
                 .font(.system(size: 44, weight: .bold, design: .monospaced))
                 .frame(maxWidth: .infinity)
                 .listRowBackground(Color.clear)
+                .accessibilityIdentifier("pairCode")
             if let code = pair.code,
                let host = model.config.baseURL?.absoluteString,
                let img = QRImage.image(PairInviteLink.payload(
@@ -181,12 +200,16 @@ struct PairSheet: View {
                     }
                     .accessibilityIdentifier("pairKick")
                 }
-                Button { pair.swapSides() } label: {
-                    Label("左右を入れ替える", systemImage: "arrow.left.arrow.right")
+                if model.pairSheetItems.contains("左右を入れ替える") {
+                    Button { pair.swapSides() } label: {
+                        Label("左右を入れ替える", systemImage: "arrow.left.arrow.right")
+                    }
+                    .disabled(pair.phase != .reading)
                 }
-                .disabled(pair.phase != .reading)
-                Button(role: .destructive) { pair.leave(); dismiss() } label: {
-                    Label("ペアを解除", systemImage: "link.badge.plus")
+                if model.pairSheetItems.contains("ペアを解除") {
+                    Button(role: .destructive) { pair.leave(); dismiss() } label: {
+                        Label("ペアを解除", systemImage: "link.badge.plus")
+                    }
                 }
             }
         }

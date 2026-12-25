@@ -19,13 +19,18 @@ final class AppModel: ObservableObject {
     /// paired reader derives from PairStore in the presentation host.
     /// Kept across session expiry: re-login returns to `.ready` and the
     /// host re-presents the reader at its saved page.
-    @Published var openReader: ReaderPresentation?
+    @Published var openReader: ReaderPresentation? {
+        didSet { syncPairedReaderOpen() }
+    }
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
     /// workEpoch whose paired reader the user closed by hand: it is not
     /// auto-presented again until the next shared work commit (#216).
     @Published private(set) var pairSuppressedEpoch: Int?
+    /// `offset` at the close, so a one-spread shift of the same book keeps
+    /// the closed reader closed and another book brings it back (#777).
+    @Published private(set) var pairSuppressedOffset: Int?
     /// Transient one-line feedback (offline-unreadable, showAll toggle).
     @Published private(set) var notice: String?
     /// The notice is a refusal (shown as an error, for longer).
@@ -99,12 +104,20 @@ final class AppModel: ObservableObject {
     /// `updateOnlineStatus` — health-probe driven connectivity pill.
     private(set) lazy var online = OnlineStatusStore(
         apiProvider: { [weak self] in self?.api })
-    /// Dual-reader sync (reader_sync server-ws equivalent).
+    /// Dual-reader sync (reader_sync server-ws equivalent). The saved seat
+    /// is keyed by server+account: another account never inherits the
+    /// previous one's pair (C16).
     private(set) lazy var pair = PairStore(
         url: { [weak self] in self?.api?.readerSyncURL },
         token: { [weak self] in self?.auth.tokenBox.token },
+        transportFactory: { [weak self] in
+            self?.pairTransportFactory() ?? PairSocket()
+        },
         persistKey: { [weak self] in
-            "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
+            let scope = Self.imageScope(baseURL: self?.config.baseURL,
+                                        email: self?.auth.user?.email)
+            return "bookq.pairSync.v2.\(scope)" },
+        clock: pairClock)
     private(set) var api: BookqAPI?
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
@@ -129,7 +142,29 @@ final class AppModel: ObservableObject {
     let readerPresentedChanges = PassthroughSubject<Bool, Never>()
     private var noticeTask: Task<Void, Never>?
 
-    init() {
+    /// Injected pair transport factory / clock / API session configuration
+    /// (#777): lets tests drive reconnection and visibility/images without
+    /// sleeping or reaching a real server.
+    private let pairTransportFactory: () -> PairTransporting
+    private let pairClock: PairClock
+    private let sessionConfiguration: URLSessionConfiguration?
+    private var cancellables = Set<AnyCancellable>()
+    private var observed = false
+    private var lastPairStatus: PairStore.Status?
+    private var pairedVisibilityWatchTask: Task<Void, Never>?
+    private var pairedVisibilityWatchToken = 0
+    @Published private var missingPairedPageKey: String?
+    /// While the pairing sheet is up the paired cover must wait for it
+    /// to leave (SwiftUI cannot present both from one host cleanly).
+    @Published private(set) var isPairSheetPresented = false
+
+    init(pairTransportFactory: @escaping () -> PairTransporting = { PairSocket() },
+         clock: PairClock? = nil,
+         sessionConfiguration: URLSessionConfiguration? = nil) {
+        self.pairTransportFactory = pairTransportFactory
+        self.pairClock = clock ?? SystemPairClock()
+        self.sessionConfiguration = sessionConfiguration
+        Self.removeLegacyPairKeys()
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -183,6 +218,45 @@ final class AppModel: ObservableObject {
         // spec §6 gate: a download may only START while online — deletion
         // stays a local operation in every state.
         offline.onlineProvider = { [weak self] in self?.online.isOnline ?? false }
+        ensureObserved()
+    }
+
+    /// The previous version stored the host alone under
+    /// `bookq.pairSync.v1.<host>` — which account it belonged to cannot be
+    /// known, so it is never read and is deleted at launch (C16).
+    static func removeLegacyPairKeys(in defaults: UserDefaults = .standard) {
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix("bookq.pairSync.v1.") {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    private func ensureObserved() {
+        guard !observed else { return }
+        observed = true
+        let pair = pair
+        lastPairStatus = pair.status
+        pair.$lastState
+            .sink { [weak self] state in self?.pairStateObserved(state) }
+            .store(in: &cancellables)
+        pair.$status
+            .sink { [weak self] status in self?.pairStatusObserved(status) }
+            .store(in: &cancellables)
+        pair.$projection
+            .sink { [weak self] _ in self?.updatePairedVisibilityWatch() }
+            .store(in: &cancellables)
+        visibility.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+                self?.updatePairedVisibilityWatch()
+            }
+            .store(in: &cancellables)
+        online.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+                self?.updatePairedVisibilityWatch()
+            }
+            .store(in: &cancellables)
     }
 
     /// `BOOKQ_SERVER_URL` env var or `-serverURL <url>` argv pair, or nil.
@@ -323,7 +397,8 @@ final class AppModel: ObservableObject {
         // replayed to later boots, and authed bodies stay off disk. Cookies
         // stay off too: native auth is Bearer-only, and a stray Set-Cookie
         // session would win over the Bearer header server-side.
-        let cfg = URLSessionConfiguration.default
+        let cfg = (sessionConfiguration?.copy() as? URLSessionConfiguration)
+            ?? URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
@@ -407,6 +482,327 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    // MARK: - Paired reader presentation / values (#777)
+
+    enum PairedReaderDisplay: Equatable {
+        case blackout
+        case page
+        case reconnecting
+        case unreadable
+        case loading
+    }
+
+    private func hasBook(for state: PairSnapshot?) -> Bool {
+        (state?.manifestVersion ?? 0) > 0 || pair.projection != nil
+    }
+
+    private func pairedGateOpen(_ state: PairSnapshot?) -> Bool {
+        guard PairReaderGate.presents(state?.phase, role: pair.role,
+                                      hasBook: hasBook(for: state)) else {
+            return false
+        }
+        if let e = pairSuppressedEpoch, e >= 0, let s = state,
+           s.workEpoch == e {
+            return false
+        }
+        return true
+    }
+
+    /// Whether the paired cover should be presented right now.
+    var showsPairedReader: Bool {
+        pairedGateOpen(pair.lastState) && !isPairSheetPresented
+    }
+
+    func setPairSheetPresented(_ on: Bool) {
+        guard isPairSheetPresented != on else { return }
+        isPairSheetPresented = on
+        syncPairedReaderOpen(pair.lastState)
+    }
+
+    private func pairStateObserved(_ state: PairSnapshot?) {
+        if let e = pairSuppressedEpoch, e >= 0, let state {
+            let closedOffset = pairSuppressedOffset ?? state.offset
+            if PairModel.sameBook(closedEpoch: e, closedOffset: closedOffset,
+                                  workEpoch: state.workEpoch, offset: state.offset) {
+                // Still the same book (a one-spread shift): keep closed
+                // and move the baseline along with it (C30).
+                pairSuppressedEpoch = state.workEpoch
+                pairSuppressedOffset = state.offset
+            } else {
+                pairSuppressedEpoch = -1
+                pairSuppressedOffset = nil
+            }
+        }
+        syncPairedReaderOpen(state)
+        updatePairedVisibilityWatch()
+    }
+
+    private func pairStatusObserved(_ status: PairStore.Status) {
+        let previous = lastPairStatus
+        lastPairStatus = status
+        if case .ended(let reason) = status, previous != status {
+            if reason == "resume_expired" {
+                showNotice("再接続の期限が切れました", isError: true)
+            }
+            pairSuppressedEpoch = nil
+            pairSuppressedOffset = nil
+            missingPairedPageKey = nil
+        }
+        syncPairedReaderOpen(pair.lastState)
+        updatePairedVisibilityWatch()
+    }
+
+    private func syncPairedReaderOpen(_ state: PairSnapshot?) {
+        let open = pairedGateOpen(state) && !isPairSheetPresented &&
+            openReader == nil
+        if pair.pairedReaderOpen != open { pair.pairedReaderOpen = open }
+    }
+
+    private func syncPairedReaderOpen() {
+        syncPairedReaderOpen(pair.lastState)
+    }
+
+    /// PairedReaderView reports its own appearance; the presentation host
+    /// also drives this through the state observer.
+    func setPairedReaderPresented(_ on: Bool) {
+        let open = on && pairedGateOpen(pair.lastState) &&
+            !isPairSheetPresented && openReader == nil
+        if pair.pairedReaderOpen != open { pair.pairedReaderOpen = open }
+    }
+
+    /// The shared work's folder (chapter folder, or the current page's).
+    var sharedBookFolder: String? {
+        if let p = pair.projection {
+            if !p.chapterFolder.isEmpty { return p.chapterFolder }
+            if let f = p.ref?.folder { return f }
+        }
+        if let s = pair.lastState, let m = pair.manifest,
+           let id = s.spreadId, let i = m.spreadIndex(byId: id) {
+            return m.spreadTable[i].chapterFolder
+        }
+        return nil
+    }
+
+    private var hasSharedBook: Bool {
+        sharedBookFolder != nil &&
+            (pair.projection != nil || pair.manifest != nil)
+    }
+
+    private enum PairedBookGate { case allow, hidden, pending }
+
+    private func pairedBookGate(_ folder: String) -> PairedBookGate {
+        if visibility.showAll { return .allow }
+        if visibility.failOpen(isOnline: online.isOnline) { return .allow }
+        switch visibility.guardPath(folder) {
+        case .allow: return .allow
+        case .hidden: return .hidden
+        case .pending: return .pending
+        }
+    }
+
+    private var currentPageKey: String? {
+        guard let ref = pair.projection?.ref else { return nil }
+        return "\(ServerPath.key(ref.folder))|\(ref.name)"
+    }
+
+    var pairedPageMissing: Bool {
+        guard let key = currentPageKey, let missing = missingPairedPageKey else {
+            return false
+        }
+        return key == missing
+    }
+
+    /// The page image answered 404 — this device cannot open the work
+    /// (C23). Other failures leave the page and its retry badge alone.
+    func reportPairedPageLoadFailed(url: URL, status: Int?) {
+        guard status == 404, let ref = pair.projection?.ref, let api else { return }
+        let expected = api.pageURL(folder: ref.folder, name: ref.name,
+                                   original: config.originalImages)
+        guard expected.absoluteString == url.absoluteString,
+              let key = currentPageKey else { return }
+        missingPairedPageKey = key
+    }
+
+    var pairedReaderDisplay: PairedReaderDisplay {
+        if pair.isBlackedOut { return .blackout }
+        if pair.role == .leader && pair.isReconnecting { return .reconnecting }
+        if hasSharedBook, let folder = sharedBookFolder,
+           pair.phase == .reading || pair.phase == .loading || pair.phase == .paused {
+            switch pairedBookGate(folder) {
+            case .hidden: return .unreadable
+            case .pending: return .loading
+            case .allow:
+                if pairedPageMissing { return .unreadable }
+                return .page
+            }
+        }
+        if pairedPageMissing { return .unreadable }
+        return .page
+    }
+
+    /// The line the paired screen shows (C9, C23, C26); nil when the page
+    /// and chrome are enough. The black screen has visible text empty.
+    var pairedReaderMessage: String? {
+        switch pairedReaderDisplay {
+        case .reconnecting: return "つなぎ直しています…"
+        case .unreadable: return "この端末では開けない作品です"
+        case .loading: return "読込中…"
+        default: return nil
+        }
+    }
+
+    /// C23/C26 replace the page with the text and a close button only.
+    var pairedReaderShowsOnlyMessage: Bool {
+        switch pairedReaderDisplay {
+        case .unreadable, .loading: return true
+        default: return false
+        }
+    }
+
+    var pairedReaderShowsPage: Bool {
+        switch pairedReaderDisplay {
+        case .blackout, .unreadable, .loading: return false
+        case .reconnecting, .page: return true
+        }
+    }
+
+    /// The shelf row's line. Both shelves say reconnect (C9), a hidden
+    /// shared book says why without its name or page count (C23), and the
+    /// leader who closed the reader can return to the same book (C28/C29).
+    var pairShelfNote: String? {
+        guard pair.member != nil else { return nil }
+        if pair.isReconnecting { return "ペア中: つなぎ直しています…" }
+        if pair.role == .leader, pair.phase == .selecting {
+            if let folder = sharedBookFolder,
+               pairedBookGate(folder) != .hidden {
+                return "ペア中: 次の作品を選ぶか、ここから戻る"
+            }
+            return "ペア中: 作品を選んでください"
+        }
+        if hasSharedBook, pair.phase == .reading || pair.phase == .loading ||
+            pair.phase == .paused, let folder = sharedBookFolder {
+            switch pairedBookGate(folder) {
+            case .hidden:
+                return "ペア中: この端末では開けない作品です"
+            case .pending:
+                return "ペア中: 読み込み中…"
+            case .allow:
+                if pairedPageMissing {
+                    return "ペア中: この端末では開けない作品です"
+                }
+            }
+        }
+        switch pair.phase {
+        case .reading:
+            let p = pair.projection
+            return p.map { "同期中: \($0.spreadIndex + 1)/\($0.spreadTotal)" }
+                ?? "同期中"
+        case .selecting:
+            return pair.role == .leader ? "ペア中: 作品を選んでください"
+                : "ペア中: 開始者が選択中"
+        case .loading: return "ペア中: 読み込み中…"
+        case .paused: return "ペア中: 相手が離席中"
+        case .waiting: return "ペア中: 参加者待ち"
+        case nil: return nil
+        }
+    }
+
+    /// C18: with a pair in hand the sheet stays reachable while offline
+    /// or reconnecting; starting a new pair still requires the server.
+    var canOpenPairing: Bool {
+        pair.member != nil || online.isOnline
+    }
+
+    /// C18: the sheet's item list as a value.
+    var pairSheetItems: [String] {
+        if pair.member != nil {
+            var items: [String] = []
+            if pair.role == .leader, pair.paired, pair.peer != nil {
+                items.append("相手を切断")
+            }
+            if pair.paired { items.append("左右を入れ替える") }
+            items.append("ペアを解除")
+            return items
+        }
+        if online.isOnline {
+            return ["コードを発行する", "自動で接続", "参加する", "QRコードで参加"]
+        }
+        return []
+    }
+
+    private func pairVisibilityBlocksSync(_ folder: String) -> Bool {
+        if visibility.showAll { return false }
+        if visibility.failOpen(isOnline: online.isOnline) { return false }
+        // Only a confirmed hidden verdict vetoes synchronously; an
+        // unknown verdict is fetched by the async gate first (C22).
+        return visibility.guardPath(folder) == .hidden
+    }
+
+    private func pairVisibilityBlocked(_ folder: String) async -> Bool {
+        if visibility.showAll { return false }
+        if visibility.failOpen(isOnline: online.isOnline) { return false }
+        switch visibility.guardPath(folder) {
+        case .allow:
+            return false
+        case .hidden:
+            return true
+        case .pending:
+            await visibility.refresh()
+            if visibility.showAll || visibility.failOpen(isOnline: online.isOnline) {
+                return false
+            }
+            return visibility.guardPath(folder) != .allow
+        }
+    }
+
+    private var pairedBookNeedsVisibilityFetch: Bool {
+        guard online.isOnline, !visibility.showAll, hasSharedBook,
+              let folder = sharedBookFolder,
+              pair.phase == .reading || pair.phase == .loading ||
+              pair.phase == .paused else { return false }
+        return pairedBookGate(folder) == .pending
+    }
+
+    private func updatePairedVisibilityWatch() {
+        guard observed else { return }
+        if pairedBookNeedsVisibilityFetch {
+            guard pairedVisibilityWatchTask == nil else { return }
+            pairedVisibilityWatchToken += 1
+            let token = pairedVisibilityWatchToken
+            Task { [weak self] in await self?.visibility.refresh() }
+            pairedVisibilityWatchTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                while !Task.isCancelled {
+                    try? await self.pairClock.sleep(seconds: 3)
+                    guard !Task.isCancelled else { return }
+                    guard self.pairedBookNeedsVisibilityFetch else { break }
+                    await self.visibility.refresh()
+                }
+                if self.pairedVisibilityWatchToken == token {
+                    self.pairedVisibilityWatchTask = nil
+                }
+            }
+        } else {
+            pairedVisibilityWatchTask?.cancel()
+            pairedVisibilityWatchTask = nil
+        }
+    }
+
+    /// RootView forwards scene changes here for both roles, on every
+    /// screen (C6, C7, C8). `.inactive` is not a departure.
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .background: pair.scenePhase(.background)
+        case .active: pair.scenePhase(.active)
+        case .inactive: break
+        @unknown default: break
+        }
+    }
+
+    func scenePhase(_ phase: ScenePhase) {
+        scenePhaseChanged(phase)
+    }
+
     // MARK: - Reader presentation
 
     /// Every "open this work" tap (tiles, continue shelf, series button,
@@ -417,10 +813,11 @@ final class AppModel: ObservableObject {
     func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil) {
         // Opt-in measurement: the open is timed from the tap, gates included.
         let tappedAt = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
-        // Paired + leader: a work pick is a shared OPEN_WORK intent, never
-        // a local solo open (pairController navHandler equivalent). The
-        // follower's tap stays local — the pair survives its own browse.
-        if pair.role == .leader && pair.paired {
+        // Paired + leader, online: a work pick is a shared OPEN_WORK
+        // intent, never a local solo open. While the server is out of
+        // reach the leader reads alone instead (C14). The follower's tap
+        // stays local — the pair survives its own browse (C27).
+        if pair.role == .leader && pair.paired && online.isOnline {
             Task { _ = await pair.pickWork(folder: path, fromStart: fromStart) }
             return
         }
@@ -466,15 +863,49 @@ final class AppModel: ObservableObject {
         openReader = nil
     }
 
-    /// The paired cover was dismissed by hand — remember its epoch.
+    /// The paired cover was dismissed by hand — remember its epoch+offset
+    /// so a one-spread shift of the same book does not reopen it (C30),
+    /// and the leader tells the server it is selecting another work (C28).
+    /// A blacked-out follower has no close operation (C2).
     func suppressPairedReader() {
-        pairSuppressedEpoch = pair.lastState?.workEpoch
+        if pair.isBlackedOut { return }
+        guard let state = pair.lastState else {
+            pairSuppressedEpoch = pairSuppressedEpoch ?? -1
+            syncPairedReaderOpen()
+            return
+        }
+        if pairSuppressedEpoch == state.workEpoch,
+           pairSuppressedOffset == state.offset {
+            return   // idempotent: view close + host binding both call this
+        }
+        pairSuppressedEpoch = state.workEpoch
+        pairSuppressedOffset = state.offset
+        if pair.role == .leader && pair.bound &&
+            PairReaderGate.closeSignalsSelecting(pair.phase) {
+            pair.setActivity("selecting")
+        }
+        syncPairedReaderOpen()
+    }
+
+    /// Close action for the paired cover; blocked while blacked out.
+    func closePairedReader() {
+        suppressPairedReader()
     }
 
     /// The 同期中 banner: -1 never equals a real workEpoch, so the host's
-    /// gate sees a mismatch and presents the paired reader again.
+    /// gate sees a mismatch and presents the paired reader again. The
+    /// leader sends `active` once and does not return to a book that is
+    /// hidden here now (C29).
     func reenterPairedReader() {
+        if pair.member != nil, pair.role == .leader, pair.phase == .selecting {
+            if let folder = sharedBookFolder, pairVisibilityBlocksSync(folder) {
+                return
+            }
+            pair.setActivity("active")
+        }
         pairSuppressedEpoch = -1
+        pairSuppressedOffset = nil
+        syncPairedReaderOpen()
     }
 
     /// The presentation host reports cover on/off — the tree poll pauses
@@ -525,13 +956,29 @@ final class AppModel: ObservableObject {
             await self?.resolveInitialPageRef(folder, fromStart: fromStart)
         }
         pair.visibilityBlocks = { [weak self] path in
-            self?.visibility.guardPath(path) == .hidden
+            self?.pairVisibilityBlocksSync(path) ?? true
+        }
+        pair.visibilityGate = { [weak self] path in
+            await self?.pairVisibilityBlocked(path) ?? true
         }
         pair.bootstrapWork = { [weak self] in
-            guard let self, let last = self.progress.lastRead,
-                  let ref = await self.resolveInitialPageRef(last.path)
-            else { return nil }
+            guard let self, let last = self.progress.lastRead else { return nil }
+            if await self.pairVisibilityBlocked(last.path) { return nil }
+            guard let ref = await self.resolveInitialPageRef(last.path) else {
+                return nil
+            }
             return (last.path, ref)
+        }
+        pair.currentWorkBlocked = { [weak self] in
+            guard let self else { return true }
+            switch self.pairedReaderDisplay {
+            case .unreadable, .loading, .blackout: return true
+            default: return false
+            }
+        }
+        pair.onPendingPickExpired = { [weak self] in
+            self?.showNotice("ペアをつなぎ直しています。つながってから選んでください",
+                             isError: true)
         }
     }
 
@@ -663,7 +1110,15 @@ final class AppModel: ObservableObject {
     /// slow first response cannot serve another server's downloads or
     /// hidden-root set.
     func serverURLChanged() {
+        // Say goodbye to the old pair before the credentials disappear
+        // (C17), then drop all old-scope state.
+        pair.leave()
         auth.logout()
+        pair.accountChanged()
+        pairSuppressedEpoch = nil
+        pairSuppressedOffset = nil
+        missingPairedPageKey = nil
+        syncPairedReaderOpen()
         browseScroll.clear()
         visibility.accountChanged()
         configureAPI()
@@ -684,6 +1139,13 @@ final class AppModel: ObservableObject {
         if case .solo(let path, true) = openReader {
             openReader = .solo(path: path, fromStart: false)
         }
+        // No LEAVE — the save stays so the same person signing in again
+        // returns to their seat; another account's key never sees it (C16).
+        pair.accountChanged()
+        pairSuppressedEpoch = nil
+        pairSuppressedOffset = nil
+        missingPairedPageKey = nil
+        syncPairedReaderOpen()
         phase = .login
     }
 
@@ -711,15 +1173,30 @@ final class AppModel: ObservableObject {
     func didLogin() {
         configureAPI()
         // A different account signing in must not inherit the previous
-        // owner's hidden roots or offline records.
+        // owner's hidden roots, offline records or pair seat. The save for
+        // this scope, if any (same person back after expiry), is resumed.
         visibility.signedIn(to: browseScope)
         offline.scopeChanged()
         progress.scopeChanged()
+        pair.accountChanged()
+        pairSuppressedEpoch = nil
+        pairSuppressedOffset = nil
+        missingPairedPageKey = nil
+        syncPairedReaderOpen()
         phase = .ready
+        pair.bootResume()
     }
 
     func logout() {
+        // Leave the pair while the old scope's key/token are still here
+        // (C17).
+        pair.leave()
         auth.logout()
+        pair.accountChanged()
+        pairSuppressedEpoch = nil
+        pairSuppressedOffset = nil
+        missingPairedPageKey = nil
+        syncPairedReaderOpen()
         browseScroll.clear()
         // Drop decoded images and abort in-flight fetches — nothing
         // fetched with the signed-out account's token may land in a cache.

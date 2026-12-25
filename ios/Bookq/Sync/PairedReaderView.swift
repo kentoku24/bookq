@@ -1,5 +1,6 @@
 import BookqCore
 import SwiftUI
+import UIKit
 
 /// Paired-reader surface — the dual-reader equivalent of ReaderView.
 /// Each device renders ONLY its own side of the committed spread
@@ -8,7 +9,6 @@ struct PairedReaderView: View {
     @EnvironmentObject private var pair: PairStore
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showChrome = true
     /// Zoom of the page on screen, tagged with that page so a new page
@@ -16,35 +16,56 @@ struct PairedReaderView: View {
     @State private var zoom = PairedPageZoom()
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black
-                content(in: geo.size)
+        Group {
+            if pair.isBlackedOut {
+                // C1/C2: a single black, input-absorbing surface; no page,
+                // text, chrome or close button remains.
+                PairBlackoutSurface()
+                    .ignoresSafeArea()
+            } else {
+                ZStack {
+                    GeometryReader { geo in
+                        ZStack {
+                            Color.black
+                            content(in: geo.size)
+                        }
+                    }
+                    // Full-screen geometry (ReaderView parity): pages use every
+                    // point of the display; the chrome above is a sibling that
+                    // keeps its own safe-area insets (ReaderScreen layout).
+                    .ignoresSafeArea()
+                    if showChrome && !model.pairedReaderShowsOnlyMessage {
+                        chrome
+                            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                   alignment: .top)
+                    }
+                }
+                .statusBarHidden(!showChrome)
             }
-            .statusBarHidden(!showChrome)
-            .overlay(alignment: .top) { if showChrome { chrome } }
         }
-        // Full-screen geometry (ReaderView parity): pages use every point
-        // of the display; the chrome overlay keeps its own safe-area
-        // insets automatically.
-        .ignoresSafeArea()
-        .onChange(of: scenePhase) { _, ph in pair.scenePhase(ph) }
-        .onDisappear {
-            // Leader closing the paired view = browsing the work list —
-            // SET_ACTIVITY selecting (web sidebar-open equivalent). The
-            // follower's close is a local look only; the pair stays.
-            // Only a close while `reading` is user intent — phase-driven
-            // dismissals (transient loading on SET_OFFSET/OPEN_WORK, paused,
-            // ended) must not flip the session to selecting (#216).
-            if pair.role == .leader && pair.bound &&
-                PairReaderGate.closeSignalsSelecting(pair.phase) {
-                pair.setActivity("selecting")
-            }
-        }
+        .interactiveDismissDisabled(pair.isBlackedOut)
+        .onAppear { model.setPairedReaderPresented(true) }
+        .onDisappear { model.setPairedReaderPresented(false) }
     }
 
     @ViewBuilder
     private func content(in size: CGSize) -> some View {
+        switch model.pairedReaderDisplay {
+        case .blackout:
+            EmptyView()
+        case .unreadable:
+            messageOnly("この端末では開けない作品です")
+        case .loading:
+            messageOnly("読込中…")
+        case .reconnecting:
+            reconnecting(in: size)
+        case .page:
+            pagePhase(in: size)
+        }
+    }
+
+    @ViewBuilder
+    private func pagePhase(in size: CGSize) -> some View {
         switch pair.phase {
         case .reading, .paused, .loading:
             if let p = pair.projection {
@@ -64,6 +85,36 @@ struct PairedReaderView: View {
         }
     }
 
+    @ViewBuilder
+    private func reconnecting(in size: CGSize) -> some View {
+        let text = model.pairedReaderMessage ?? "つなぎ直しています…"
+        if let p = pair.projection,
+           pair.phase == .reading || pair.phase == .paused ||
+           pair.phase == .loading || pair.phase == .selecting {
+            // The leader keeps the last page while the line comes back
+            // (C5) and says so on it (C9).
+            page(p, in: size)
+                .overlay(alignment: .bottom) {
+                    Text(text)
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.bottom, 80)
+                }
+        } else {
+            VStack(spacing: 12) {
+                ProgressView().tint(.white)
+                Text(text).foregroundStyle(.white).font(.subheadline)
+            }
+        }
+    }
+
+    private func messageOnly(_ text: String) -> some View {
+        PairNoticeView(text: text, onClose: closeTapped)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     // MARK: - Page
 
     /// One side of the committed spread. `ref == nil` renders the blank
@@ -77,8 +128,13 @@ struct PairedReaderView: View {
                 ZoomableScrollView(
                     onZoomChange: { z in zoom.zoomChanged(z, on: key) },
                     onZoomSettled: { scale in zoom.settled(at: scale, on: key) }) {
-                    RemoteImageView(url: url, contentMode: .fit, retryable: true,
-                                    resolutionScale: zoom.resolutionScale(for: key))
+                    RemoteImageView(
+                        url: url, contentMode: .fit, retryable: true,
+                        resolutionScale: zoom.resolutionScale(for: key),
+                        onLoadFailed: { failedURL, status in
+                            model.reportPairedPageLoadFailed(
+                                url: failedURL, status: status)
+                        })
                         .background(Color.black)
                 }
                 .id(key)   // fresh zoom state per page
@@ -92,6 +148,15 @@ struct PairedReaderView: View {
                 Color(white: 0.12)
                     .overlay { Text("空白").foregroundStyle(.secondary) }
             }
+            // The numbered identity of the spread as an accessibility
+            // value ("n / N") — the chrome text is not the only reader.
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement()
+                .accessibilityIdentifier("pairPage")
+                .accessibilityLabel("ペアのページ")
+                .accessibilityValue("\(p.spreadIndex + 1) / \(p.spreadTotal)")
+                .allowsHitTesting(false)
         }
         .gesture(SpatialTapGesture().onEnded { ev in
             let frac = ev.location.x / max(size.width, 1)
@@ -123,6 +188,11 @@ struct PairedReaderView: View {
                   fromChapter: pair.projection?.chapterFolder)
     }
 
+    private func closeTapped() {
+        model.closePairedReader()
+        dismiss()
+    }
+
     // MARK: - Overlays
 
     private var pauseOverlay: some View {
@@ -144,8 +214,9 @@ struct PairedReaderView: View {
                  ? "ブラウズから共有する作品を選んでください"
                  : "開始者が作品を選ぶのを待っています")
                 .foregroundStyle(.white).font(.subheadline)
-            Button("閉じる") { dismiss() }
+            Button("閉じる") { closeTapped() }
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("pairClose")
         }
         .padding()
     }
@@ -155,11 +226,12 @@ struct PairedReaderView: View {
     private var chrome: some View {
         VStack {
             HStack {
-                Button { dismiss() } label: {
+                Button { closeTapped() } label: {
                     Image(systemName: "xmark")
                         .padding(10)
                         .background(.black.opacity(0.5), in: Circle())
                 }
+                .accessibilityIdentifier("pairClose")
                 Spacer()
                 if let p = pair.projection {
                     VStack(spacing: 2) {
@@ -234,6 +306,106 @@ struct PairedReaderView: View {
         .padding(.horizontal, 20)
         .padding(.bottom, 30)
         .tint(.white)
+    }
+}
+
+/// The text-and-close-only surface for an unreadable or still-loading
+/// shared book (C23, C26). A UIKit label/button keeps the screen text
+/// hittable and readable by VoiceOver (and testable).
+private struct PairNoticeView: UIViewRepresentable {
+    let text: String
+    let onClose: () -> Void
+
+    final class Container: UIView {
+        let label = UILabel()
+        let button = UIButton(type: .system)
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.textColor = .white
+            label.numberOfLines = 0
+            label.textAlignment = .center
+            label.font = .preferredFont(forTextStyle: .body)
+            label.adjustsFontForContentSizeCategory = true
+            label.accessibilityIdentifier = "pairNotice"
+            button.translatesAutoresizingMaskIntoConstraints = false
+            var config = UIButton.Configuration.borderedProminent()
+            config.title = "閉じる"
+            button.configuration = config
+            button.accessibilityIdentifier = "pairClose"
+            button.accessibilityLabel = "閉じる"
+            addSubview(label)
+            addSubview(button)
+            NSLayoutConstraint.activate([
+                label.centerXAnchor.constraint(equalTo: centerXAnchor),
+                label.centerYAnchor.constraint(equalTo: centerYAnchor,
+                                               constant: -24),
+                label.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor,
+                                               constant: 24),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor,
+                                                constant: -24),
+                button.centerXAnchor.constraint(equalTo: centerXAnchor),
+                button.topAnchor.constraint(equalTo: label.bottomAnchor,
+                                            constant: 16),
+            ])
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+    }
+
+    final class Coordinator: NSObject {
+        var onClose: () -> Void
+        init(onClose: @escaping () -> Void) { self.onClose = onClose }
+        @objc func close() { onClose() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onClose: onClose) }
+
+    func makeUIView(context: Context) -> Container {
+        let view = Container()
+        view.label.text = text
+        view.label.accessibilityLabel = text
+        view.button.addTarget(context.coordinator, action: #selector(Coordinator.close),
+                              for: .touchUpInside)
+        return view
+    }
+
+    func updateUIView(_ uiView: Container, context: Context) {
+        context.coordinator.onClose = onClose
+        uiView.label.text = text
+        uiView.label.accessibilityLabel = text
+    }
+}
+
+/// C1/C2 blackout surface: a plain UIKit view so hit testing anywhere in
+/// the window lands on this one element and VoiceOver reads only it.
+struct PairBlackoutSurface: UIViewRepresentable {
+    final class SurfaceView: UIView {
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+            isUserInteractionEnabled = true
+            isAccessibilityElement = true
+            accessibilityIdentifier = "pairBlackout"
+            accessibilityLabel = "ペアの接続が切れています"
+            accessibilityTraits = .staticText
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            guard isUserInteractionEnabled, !isHidden, alpha > 0.01,
+                  bounds.contains(point) else { return nil }
+            return self
+        }
+    }
+
+    func makeUIView(context: Context) -> SurfaceView { SurfaceView() }
+
+    func updateUIView(_ uiView: SurfaceView, context: Context) {
+        uiView.backgroundColor = .black
     }
 }
 
