@@ -146,15 +146,18 @@ def prune(apply):
         for role, (name, _, version) in DEVICES.items():
             if runtime_id(version) in available:
                 print("  %s = %s (%s) / iOS %s" % (role, name, device_udid(role), version))
-    for image in extras:
-        devices = query("list", "devices")["devices"].get(image["runtimeIdentifier"], [])
-        print("%s: %s" % ("削除" if apply else "削除対象", describe(image)))
+    for identifier in sorted({i["runtimeIdentifier"] for i in extras}):
+        images = [i for i in extras if i["runtimeIdentifier"] == identifier]
+        devices = query("list", "devices")["devices"].get(identifier, [])
+        for image in images:
+            print("%s: %s" % ("削除" if apply else "削除対象", describe(image)))
         for device in devices:
             print("  端末 %s (%s)" % (device["name"], device["udid"]))
         if apply:
-            refuse_if_running()
-            # 端末は後で消す。先に消すと、ここで止まったときに端末のデータだけが失われる。
-            simctl("runtime", "delete", image["identifier"])
+            for image in images:
+                refuse_if_running()
+                simctl("runtime", "delete", image["identifier"])
+            # 端末は最後に消す。先に消すと、途中で止まったときに端末のデータだけが失われる。
             for device in devices:
                 simctl("delete", device["udid"])
     if not apply:

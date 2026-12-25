@@ -304,6 +304,23 @@ def test_prune_keeps_the_devices_when_the_runtime_cannot_be_deleted(simctl, monk
     assert [c for c in simctl.changes if c[0] == "delete"] == []
 
 
+def test_prune_keeps_the_devices_until_every_build_of_their_version_is_deleted(simctl, monkeypatch):
+    """同じ版の別ビルドは端末を共有する。1 つでも残るなら端末も残す。"""
+    simctl.add_runtime("IMG-270A", "iOS-27-0", "27.0", "24A434")
+    simctl.add_runtime("IMG-270B", "iOS-27-0", "27.0", "24A400")
+    simctl.add_device("iOS-27-0", "OLD", "iPhone 18 Pro", IPHONE)
+
+    def refuse_second_delete(*args):
+        if args == ("runtime", "delete", "IMG-270B"):
+            raise subprocess.CalledProcessError(1, ["xcrun", "simctl", *args])
+        return simctl(*args)
+
+    monkeypatch.setattr(ios_sim, "simctl", refuse_second_delete)
+    assert ios_sim.main(["prune", "--apply"]) == 3
+    assert "IMG-270A" not in simctl.images
+    assert [d["udid"] for d in simctl.devices[RT + "iOS-27-0"]] == ["OLD"]
+
+
 def test_prune_with_nothing_extra(simctl, capsys):
     assert ios_sim.main(["prune", "--apply"]) == 0
     assert "標準外の iOS ランタイムはありません" in capsys.readouterr().out
