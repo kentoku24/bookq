@@ -71,7 +71,7 @@ struct ReaderTransientLayer: View {
     /// Clears the portrait top bar when the chrome is up (a chapter jump
     /// from the chrome's own buttons keeps it visible).
     private var bannerTopInset: CGFloat {
-        session.chromeVisible && !session.isLandscape ? 60 : 10
+        session.presentedChromeVisible && !session.isLandscape ? 60 : 10
     }
 
     @ViewBuilder

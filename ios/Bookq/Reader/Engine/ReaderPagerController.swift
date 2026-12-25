@@ -123,6 +123,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private let tapStream = TapStreamRecognizer()
     private var tapTracker = TapTracker()
+    /// Touches that landed while the chrome was showing and hid it; their
+    /// centre tap must not toggle it straight back on at touch-up.
+    private var chromeHiddenByTouch: Set<ObjectIdentifier> = []
     /// Swipe release told the session its destination before the strip
     /// gets there; once it lands the normal settle clears it.
     private var swipeTargetSpread: Int?
@@ -972,6 +975,9 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
                 self.touchPannedContent = false
             }
             self.touchCount += 1
+            if self.chromeHiddenByTouch.isEmpty, self.session.hideChromeForPageTouch() {
+                self.chromeHiddenByTouch.insert(id)
+            }
             self.tapTracker.touchBegan(AnyHashable(id), at: point, time: time)
         }
         tapStream.onMoved = { [weak self] id, point in
@@ -983,14 +989,16 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
             guard let self else { return }
             self.touchCount = max(0, self.touchCount - 1)
             if self.touchCount == 0 { self.touchHasMoved = false }
+            let hidChrome = self.chromeHiddenByTouch.remove(id) != nil
             guard let tap = self.tapTracker.touchEnded(AnyHashable(id), time: time)
             else { return }
-            self.handleTap(at: tap.location)
+            self.handleTap(at: tap.location, hidChrome: hidChrome)
         }
         tapStream.onCancelled = { [weak self] id in
             guard let self else { return }
             self.touchCount = max(0, self.touchCount - 1)
             if self.touchCount == 0 { self.touchHasMoved = false }
+            self.chromeHiddenByTouch.remove(id)
             self.tapTracker.touchCancelled(AnyHashable(id))
         }
         rootView.addGestureRecognizer(tapStream)
@@ -1005,7 +1013,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     /// Every zone acts on touch-up with no wait (there is no double tap to
     /// wait for). Zoomed, the edges do nothing and the centre goes back to
     /// 1× (`tapIntent`). `point` is where the finger landed, in rootView.
-    private func handleTap(at point: CGPoint) {
+    private func handleTap(at point: CGPoint, hidChrome: Bool = false) {
         guard session.loadState == .ready else { return }
         // A short flick can stay inside the tap's movement tolerance while
         // the pager already pages: the swipe is the gesture, not a tap.
@@ -1038,7 +1046,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         case .previous:
             session.turn(.previous)
         case .toggleChrome:
-            session.toggleChrome()
+            if !hidChrome { session.toggleChrome() }
         case .resetZoom:
             resetZoom(animated: true)
         case .none:

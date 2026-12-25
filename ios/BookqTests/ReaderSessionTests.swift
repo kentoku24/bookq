@@ -586,6 +586,33 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertFalse(s.chromeVisible)
     }
 
+    /// The turn hides the chrome state at once, but the chrome (and the
+    /// system bars with it) is torn down only when the strip lands;
+    /// showing the chrome brings it back at once.
+    func testChromeHidesWhenTheTurnLands() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        XCTAssertTrue(s.presentedChromeVisible)
+        s.turn(.next)
+        XCTAssertFalse(s.chromeVisible)
+        XCTAssertTrue(s.presentedChromeVisible, "the chrome waits for the landing")
+        s.engineDidSettle(on: 1)
+        XCTAssertFalse(s.presentedChromeVisible)
+        s.toggleChrome()
+        XCTAssertTrue(s.chromeVisible)
+        XCTAssertTrue(s.presentedChromeVisible)
+    }
+
+    /// A page touch hides the chrome at touch-down, before the tap turns.
+    func testPageTouchHidesChromeAtOnce() async {
+        let s = await loaded("Other", engine: RecordingEngine())
+        XCTAssertTrue(s.presentedChromeVisible)
+        XCTAssertTrue(s.hideChromeForPageTouch())
+        XCTAssertFalse(s.chromeVisible)
+        XCTAssertFalse(s.presentedChromeVisible)
+        XCTAssertFalse(s.hideChromeForPageTouch(), "hidden chrome needs no second hide")
+    }
+
     func testRapidTurnsAdvanceFromTargetSpread() async {
         let engine = RecordingEngine()
         let s = await loaded("Other", engine: engine)
@@ -684,8 +711,10 @@ final class ReaderSessionTests: XCTestCase {
         s.engineDidChangeSpread(2, userInitiated: true)
         XCTAssertEqual(s.currentIdx, 2)
         XCTAssertFalse(s.chromeVisible)
+        XCTAssertTrue(s.presentedChromeVisible, "the chrome waits for the swipe to settle")
         XCTAssertNil(progress.entries["Other"], "nothing is saved mid-swipe")
         s.engineDidSettle(on: 2)
+        XCTAssertFalse(s.presentedChromeVisible)
         await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 2 }
     }
 

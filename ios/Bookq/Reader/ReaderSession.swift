@@ -107,6 +107,12 @@ final class ReaderSession {
     @ObservationIgnored private(set) var prefetchHeading: PrefetchPlan.Heading = .forward
     /// Shown on open (UI tests rely on it), hidden by the first page turn.
     var chromeVisible = true
+    /// What the chrome and system bars actually show. Touches on the page
+    /// hide it at touch-down; a keyboard/VoiceOver/jump turn sets
+    /// `chromeVisible` at once but tears the glass chrome down and toggles
+    /// the status bar/home indicator only once the strip lands: doing that
+    /// mid-slide dropped frames on iPad.
+    private(set) var presentedChromeVisible = true
     var overviewPresented = false
     var settingsPresented = false
     @ObservationIgnored weak var engine: (any ReaderEngine)?
@@ -813,6 +819,17 @@ final class ReaderSession {
         setChromeVisible(!chromeVisible)
     }
 
+    /// A touch landed on the page while the chrome was showing: hide it
+    /// right away, before the tap or swipe is recognised, so its SwiftUI
+    /// teardown cannot drop a frame inside the turn that follows. Returns
+    /// true when this call hid the chrome.
+    @discardableResult
+    func hideChromeForPageTouch() -> Bool {
+        guard loadState == .ready, chromeVisible else { return false }
+        setChromeVisible(false)
+        return true
+    }
+
     func dismissEndCard() {
         guard endReached else { return }
         withAnimation(.easeOut(duration: 0.2)) { endReached = false }
@@ -870,7 +887,7 @@ final class ReaderSession {
         if endReached {
             withAnimation(.easeOut(duration: 0.2)) { endReached = false }
         }
-        if hidesChrome { setChromeVisible(false) }
+        if hidesChrome { setChromeVisible(false, presentAtLanding: true) }
         let chapter = work.chapterInfo(at: idx).chapterIdx
         if work.isCrossChapter, chapter != previousChapter,
            let name = work.chapters[safe: chapter]?.name {
@@ -904,9 +921,14 @@ final class ReaderSession {
     /// About one frame at 60 Hz (`scheduleTurnStartEffects`).
     nonisolated static let turnStartDelay: Duration = .milliseconds(16)
 
-    private func setChromeVisible(_ visible: Bool) {
+    private func setChromeVisible(_ visible: Bool, presentAtLanding: Bool = false) {
         guard chromeVisible != visible else { return }
-        withAnimation(.easeInOut(duration: 0.2)) { chromeVisible = visible }
+        chromeVisible = visible
+        if visible {
+            presentedChromeVisible = true
+        } else if !presentAtLanding {
+            presentedChromeVisible = false
+        }
     }
 
     private func announceChapter(_ name: String) {
@@ -984,6 +1006,9 @@ final class ReaderSession {
     /// warm the neighbourhood, update the external display.
     private func landed() {
         guard !closed else { return }
+        if !chromeVisible, presentedChromeVisible {
+            presentedChromeVisible = false
+        }
         landings &+= 1
         scheduleSave()
         prefetchAround()
