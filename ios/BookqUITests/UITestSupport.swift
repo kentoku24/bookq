@@ -38,17 +38,72 @@ enum UITestSupport {
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
     /// `extraArguments` follow the standard ones (`-perfMonitor`).
+    ///
+    /// Every test method starts from clean persisted state — positions,
+    /// pair-sync and layout prefs would otherwise leak between tests
+    /// sharing one app install. `reset: false` launches the app once more
+    /// inside a test with what the launch before left on the device.
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
+    static func launch(_ app: XCUIApplication, reset: Bool = true,
+                       extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
-            // Every test method starts from clean persisted state —
-            // positions/pair-sync/layout prefs would otherwise leak
-            // between tests sharing one app install.
-            "-uitestReset",
-        ] + extraArguments
+        ] + (reset ? ["-uitestReset"] : []) + extraArguments
         app.launch()
+    }
+}
+
+/// The TEST_MODE server, seen from another device of the same reader.
+enum Server {
+    private static func ask(_ method: String, _ path: String, _ query: [URLQueryItem] = [],
+                            _ body: [String: Int]? = nil) async throws -> Data {
+        var comps = URLComponents(string: UITestSupport.serverURL)!
+        // Nothing here may ever write to a real library.
+        precondition(comps.host == "127.0.0.1" || comps.host == "localhost")
+        comps.path = path
+        comps.queryItems = query.isEmpty ? nil : query
+        var request = URLRequest(url: comps.url!)
+        request.httpMethod = method
+        request.setValue("Bearer \(UITestSupport.testToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try body.map { try JSONEncoder().encode($0) }
+        let (data, answer) = try await URLSession.shared.data(for: request)
+        guard (200..<300).contains((answer as? HTTPURLResponse)?.statusCode ?? 0) else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+
+    /// As if nobody had read anything yet. Unlike a DELETE of the
+    /// positions it leaves no tombstones, which would turn down a
+    /// position written with an earlier time.
+    static func forget() async throws {
+        _ = try await ask("DELETE", "/api/v1/test-positions-reset")
+    }
+
+    /// Another device read `folder` up to `page` (counted from 0) just now.
+    static func put(_ folder: String, page: Int, of total: Int) async throws {
+        _ = try await ask("PUT", "/api/v1/reading-positions",
+                          [URLQueryItem(name: "folder", value: folder)],
+                          ["page": page, "total": total,
+                           "ts": Int(Date().timeIntervalSince1970 * 1000)])
+    }
+
+    /// True once the server has this page of `folder` (counted from 0).
+    static func waits(_ folder: String, for page: Int, seconds: Double = 40) async throws -> Bool {
+        struct Positions: Decodable {
+            struct Position: Decodable { var folder: String?; var page: Int }
+            var positions: [Position]
+        }
+        let until = Date().addingTimeInterval(seconds)
+        while Date() < until {
+            let all = try JSONDecoder().decode(
+                Positions.self, from: await ask("GET", "/api/v1/reading-positions"))
+            if all.positions.contains(where: { $0.folder == folder && $0.page == page }) { return true }
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return false
     }
 }
 

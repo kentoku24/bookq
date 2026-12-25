@@ -1,5 +1,6 @@
 import BookqCore
 import Foundation
+import os
 
 /// HTTP client for the bookq API. Attaches `Authorization: Bearer` when a
 /// token is present and handles the `/api/v1/tree` 202 rebuild handshake.
@@ -29,6 +30,15 @@ final class BookqAPI: Sendable {
     private let lease: CredentialScope.Lease?
     /// The only origin this client sends a Bearer to.
     private let origin: CredentialOrigin?
+    /// The last `/api/v1/works` answers, by `hiddenOnly` — what a 304
+    /// stands for. They live as long as the client: a server or account
+    /// switch builds a new one.
+    private let worksAnswers = OSAllocatedUnfairLock<[Bool: WorksAnswer]>(initialState: [:])
+
+    private struct WorksAnswer: Sendable {
+        var etag: String
+        var listing: WorksListing
+    }
 
     init(baseURL: URL, session: URLSession = .shared,
          tokenProvider: @escaping @Sendable () -> String?,
@@ -111,10 +121,15 @@ final class BookqAPI: Sendable {
     /// Every request goes out through here; the Bearer is attached at send
     /// time (`authorize`), never when the request is built, so a request
     /// built before a rebuild can't leave with a token read afterwards.
-    private func send(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    ///
+    /// `unavailableIsAnswer`: a 503 is this endpoint's own word about one
+    /// book or list, not a sign that the server is gone — it must not turn
+    /// the whole app offline.
+    private func send(_ req: URLRequest,
+                      unavailableIsAnswer: Bool = false) async throws -> (Data, HTTPURLResponse) {
         var first = req
         try authorize(&first)
-        var (data, resp) = try await sendOnce(first)
+        var (data, resp) = try await sendOnce(first, unavailableIsAnswer: unavailableIsAnswer)
         guard var http = resp as? HTTPURLResponse else {
             throw APIError.protocolError
         }
@@ -133,7 +148,7 @@ final class BookqAPI: Sendable {
             if let fresh {
                 var retry = req
                 try authorize(&retry, token: fresh)
-                (data, resp) = try await sendOnce(retry)
+                (data, resp) = try await sendOnce(retry, unavailableIsAnswer: unavailableIsAnswer)
                 guard let h2 = resp as? HTTPURLResponse else {
                     throw APIError.protocolError
                 }
@@ -174,13 +189,15 @@ final class BookqAPI: Sendable {
     /// per *outcome*: an unreachable URLError or a proxy-band 5xx means
     /// the server did not answer; any other status is a real response
     /// (neutral), and 2xx proves reachability.
-    private func sendOnce(_ req: URLRequest) async throws -> (Data, URLResponse) {
+    private func sendOnce(_ req: URLRequest,
+                          unavailableIsAnswer: Bool) async throws -> (Data, URLResponse) {
         do {
             let (data, resp) = try await session.data(for: req)
             if let http = resp as? HTTPURLResponse {
                 if (200..<300).contains(http.statusCode) {
                     reporter?.success()
-                } else if [502, 503, 504].contains(http.statusCode) {
+                } else if [502, 503, 504].contains(http.statusCode),
+                          !(unavailableIsAnswer && http.statusCode == 503) {
                     reporter?.unreachable()
                 }
             }
@@ -303,6 +320,50 @@ final class BookqAPI: Sendable {
         let q = [URLQueryItem(name: "folder", value: folder)]
         let (data, resp) = try await send(makeRequest(path: "api/v1/images", query: q))
         return try decode(ImagesResponse.self, data, resp)
+    }
+
+    // MARK: - Works / book
+
+    /// GET /api/v1/works — works and their volumes, without the hidden
+    /// ones; `hiddenOnly` asks for exactly those instead. Conditional: an
+    /// unchanged list answers 304 and the previous one is returned.
+    func works(hiddenOnly: Bool = false) async throws -> WorksListing {
+        let kept = worksAnswers.withLock { $0[hiddenOnly] }
+        var headers: [String: String] = [:]
+        if let kept { headers["If-None-Match"] = kept.etag }
+        let (data, resp) = try await send(makeRequest(
+            path: "api/v1/works",
+            query: hiddenOnly ? [URLQueryItem(name: "hidden", value: "only")] : [],
+            headers: headers), unavailableIsAnswer: true)
+        if let kept, resp.statusCode == 304 { return kept.listing }
+        let listing = try decode(WorksListing.self, data, resp)
+        let etag = resp.value(forHTTPHeaderField: "ETag")
+        worksAnswers.withLock {
+            $0[hiddenOnly] = etag.map { WorksAnswer(etag: $0, listing: listing) }
+        }
+        return listing
+    }
+
+    /// The ETag of the last `works` answer; tells whether it changed.
+    func worksETag(hiddenOnly: Bool = false) -> String? {
+        worksAnswers.withLock { $0[hiddenOnly]?.etag }
+    }
+
+    /// GET /api/v1/book — one volume with the server's facts about its
+    /// pages. `path` is the volume's own (`WorksListing.place(ofLeaf:)`); a
+    /// chapter's answers 404. `wait` lets the server hold the answer, up to
+    /// that many milliseconds, until every page is measured.
+    func bookFacts(path: String, etag: String? = nil,
+                   wait: Int? = nil) async throws -> BookFactsResult {
+        var query = [URLQueryItem(name: "path", value: path)]
+        if let wait { query.append(URLQueryItem(name: "wait", value: String(wait))) }
+        var headers: [String: String] = [:]
+        if let etag { headers["If-None-Match"] = etag }
+        let (data, resp) = try await send(makeRequest(
+            path: "api/v1/book", query: query, headers: headers), unavailableIsAnswer: true)
+        if etag != nil, resp.statusCode == 304 { return .notModified }
+        return .facts(try decode(BookFacts.self, data, resp),
+                      etag: resp.value(forHTTPHeaderField: "ETag"))
     }
 
     // MARK: - Image URLs
@@ -526,6 +587,13 @@ enum TreeResult {
     /// `kind` is "tree" (full) or "children" (shallow); generation always
     /// present in v1 envelopes.
     case nodes(kind: String, nodes: [TreeNode], generation: Int, etag: String?)
+    case notModified
+}
+
+/// One `BookqAPI.bookFacts` answer.
+enum BookFactsResult: Sendable {
+    case facts(BookFacts, etag: String?)
+    /// 304 to a conditional request: the kept facts are still current.
     case notModified
 }
 

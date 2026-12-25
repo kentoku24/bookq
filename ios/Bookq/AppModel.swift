@@ -81,6 +81,12 @@ final class AppModel: ObservableObject {
             let host = self?.config.baseURL?.host ?? "anon"
             return "\(host)|\(self?.auth.user?.email ?? "anon")"
         })
+    /// What the server measured on the pages of a volume, kept per
+    /// host+account like the downloads.
+    private(set) lazy var bookFacts = BookFactsStore(
+        apiProvider: { [weak self] in self?.api },
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
+        showAll: { [weak self] in self?.visibility.showAll ?? false })
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -173,6 +179,7 @@ final class AppModel: ObservableObject {
             Self.wipeUITestOfflineDownloads()
             Self.wipeUITestImageCaches()
             Self.wipeUITestTreeSnapshots()
+            Self.wipeUITestBookFacts()
             print("[bookq] uitest reset: local state wiped")
         }
         #endif
@@ -285,6 +292,12 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Kept page facts and works lists (`Application Support/book-facts`).
+    static func wipeUITestBookFacts(root: URL = BookFactsStore.defaultRoot,
+                                    fm: FileManager = .default) {
+        try? fm.removeItem(at: root)
+    }
+
     /// `BOOKQ_TEST_REFRESH_TOKEN` env var or `-testRefreshToken <rt>` argv
     /// pair, or nil. Pair with `-testToken` to drive the refresh path —
     /// a TEST_MODE server only honours refresh tokens it issued, so a
@@ -390,6 +403,7 @@ final class AppModel: ObservableObject {
         // store along (a no-op when it already moved — boot, login and
         // server changes do it themselves; a token refresh does not).
         offline.scopeChanged()
+        bookFacts.scopeChanged()
         let handle = imageAPI
         let offlineFiles = offline.fileIndex
         ImagePipeline.shared.configure(ImagePipeline.Configuration(
@@ -604,6 +618,7 @@ final class AppModel: ObservableObject {
             // same-account reboot keeps its cached snapshot.
             visibility.accountChanged(to: browseScope)
             offline.scopeChanged()
+            bookFacts.scopeChanged()
             progress.scopeChanged()
             // A 401 during the probe refreshes the token, which can swap
             // the account the image cache is scoped to.
@@ -668,6 +683,7 @@ final class AppModel: ObservableObject {
         visibility.accountChanged()
         configureAPI()
         offline.scopeChanged()
+        bookFacts.scopeChanged()
         progress.scopeChanged()
         Task { await boot() }
     }
@@ -714,6 +730,7 @@ final class AppModel: ObservableObject {
         // owner's hidden roots or offline records.
         visibility.signedIn(to: browseScope)
         offline.scopeChanged()
+        bookFacts.scopeChanged()
         progress.scopeChanged()
         phase = .ready
     }

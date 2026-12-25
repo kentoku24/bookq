@@ -263,6 +263,17 @@ final class AppModelTests: XCTestCase {
             atPath: dir.path), [])
     }
 
+    /// `-uitestReset`: no page facts of the previous test either.
+    func testUITestResetWipesBookFacts() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("facts-\(UUID().uuidString)", isDirectory: true)
+        let scope = root.appendingPathComponent("scope", isDirectory: true)
+        try FileManager.default.createDirectory(at: scope, withIntermediateDirectories: true)
+        try Data("[]".utf8).write(to: scope.appendingPathComponent("leaves.json"))
+        AppModel.wipeUITestBookFacts(root: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
     /// `-uitestReset` removes the library's tree snapshots — the files
     /// `LibraryStore` writes, for any host — and nothing else in
     /// Application Support.
