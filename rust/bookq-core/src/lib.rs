@@ -20,9 +20,9 @@ mod pdf;
 mod scans;
 
 pub use archive::{
-    epub_raw, invalidate_open_archive, invalidate_open_rar_archives_in_dir, open_archive,
-    rar_names, rar_needs_external_7z, rar_read_entry, zip_names, zip_read_entry, OpenArchive,
-    ZipEntry,
+    epub_raw, invalidate_open_archive, invalidate_open_rar_archives_in_dir, may_be_old_name,
+    open_archive, rar_names, rar_needs_external_7z, rar_read_entry, zip_names, zip_read_entry,
+    OpenArchive, ZipEntry,
 };
 pub use meta::{meta_walk, parse_metadata_batch, ComicRec};
 pub use pdf::{

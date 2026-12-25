@@ -108,6 +108,34 @@ def test_what_cannot_be_opened_says_so(works, shelf):
     assert found == {f"{shelf.name}/{b}" for b in shelf.broken}
 
 
+@pytest.mark.parametrize(("path", "parts"), [
+    ("おまけのある巻/雨の庭/第1巻", ["第1話", "第2話", "おまけ"]),
+    ("おまけのある巻/雨の庭/第2巻", ["前編", "中編", "後編"]),
+    ("書庫の中のフォルダ/鏡の川.zip", ["第1話", "第2話", "第3話"]),
+    ("Windows の書庫/港の灯.zip", ["港の灯/第１話", "港の灯/第２話", "港の灯/第１０話"]),
+    ("欧文の書庫/Reise.zip", ["Köln Pokémon"]),
+])
+def test_a_book_is_made_of_the_folders_of_the_tree(server, works, path, parts):
+    """In the order they are read, the cover from the first."""
+    book = next(b for w in works for b in w["books"] if b["path"] == path)
+    assert [p["path"] for p in book["parts"]] == [f"{path}/{p}" for p in parts]
+    assert book["cover"].startswith(f"{path}/{parts[0]}/")
+    assert server.file("thumb", book["cover"], w=480, v=book["v"])[0] == 200
+
+
+def test_a_folder_in_a_zip_still_answers_to_its_old_name(server):
+    """Names that are not marked as UTF-8 were all taken for IBM437."""
+    shelf = "Windows の書庫/港の灯.zip"
+    old = "港の灯/第１話".encode("cp932").decode("cp437")
+    status, body = server.get("/api/v1/images", folder=f"{shelf}/{old}")
+    assert (status, len(json.loads(body)["images"])) == (200, 2)
+    now, before = (server.file("image", f"{shelf}/{folder}/{name}")
+                   for folder, name in (("港の灯/第１話", "１.jpg"),
+                                        (old, "１.jpg".encode("cp932").decode("cp437"))))
+    assert now[0] == 200
+    assert now == before
+
+
 @pytest.mark.parametrize("path", [
     "形式の違う巻/森の時計/第2巻.zip",
     "形式の違う巻/森の時計/第3巻.epub",
@@ -138,7 +166,9 @@ def test_every_kind_of_picture_is_measured(server, book):
 
 
 def test_long_strips_are_measured(server):
-    found = {p["n"]: p.get("h") for p in pages(server, "縦長/空の階段")}
+    # `縦長` holds this one folder and nothing else, so the tree lists its pages.
+    found = {p["n"].removeprefix("空の階段/"): p.get("h")
+             for p in pages(server, "縦長/空の階段")}
     assert found == {"001.jpg": 6_000, "002.jpg": 32_768, "003.jpg": 36_000, "004.jpg": 65_000}
 
 

@@ -357,7 +357,8 @@ paths:
       operationId: getBook
       summary: 1 冊の全ページと、見開き・余白・段の手がかり
       description: |
-        ページ一覧は常に全部返る。寸法などの手がかりは初回に全ページを
+        ページ一覧は常に全部返る（消えた章があれば、残りの章のぶん）。
+        寸法などの手がかりは初回に全ページを
         復号して測るため、測り終えるまで `complete: false` で、
         分かったページにだけ付く。`wait` で測定完了を待てる。
         結果はサーバーに残り、ファイルが変わるまで再計算しない。
@@ -1144,8 +1145,9 @@ paths:
                     expires_in: 3600
                     refresh_token: "refresh-abc123"
         "400": {$ref: "#/components/responses/BadRequest"}
-        "401": {description: コード / verifier / refresh token 不正}
+        "401": {description: コード / verifier / refresh token 不正、または member ではない}
         "429": {$ref: "#/components/responses/TooManyRequests"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
 
   /api/v1/guest/redeem:
     post:
@@ -1709,7 +1711,7 @@ components:
       required: [path, title, pages]
       description: 1 冊を成すフォルダ（章）。`path` は読書位置の `folder` と同じ
       properties:
-        path: {type: string}
+        path: {type: string, description: "`/api/v1/tree` でそのページを並べているフォルダ。書庫の中のフォルダのこともある"}
         title: {type: string}
         pages: {type: integer, minimum: 0}
 
@@ -1724,7 +1726,7 @@ components:
       type: object
       required: [id, title, author, folder, roots, books]
       properties:
-        id: {type: string, description: 不透明な識別子}
+        id: {type: string, description: 不透明な識別子。一覧の中で重ならない}
         title: {type: string}
         author: {type: [string, "null"]}
         folder: {type: string, description: "作品をまとめているフォルダ。最上位なら空"}
@@ -1749,7 +1751,7 @@ components:
               parts:
                 type: array
                 items: {$ref: "#/components/schemas/BookPart"}
-                description: 巻が 1 フォルダそのものなら省略
+                description: "`path` がそのままページを並べているフォルダなら省略"
 
     Book:
       type: object
@@ -1773,7 +1775,7 @@ components:
       required: [n, v]
       description: 省略された手がかりは「無い」か「まだ測っていない」
       properties:
-        n: {type: string, description: 章フォルダ内のファイル名}
+        n: {type: string, description: "`parts[].path` から見たファイルのパス。`/` でつなぐと `/image/` に渡すパスになる"}
         v: {type: string, description: "ファイルの版。画像 URL に `?v=` で付けると差し替えを見分けられる"}
         w: {type: integer}
         h: {type: integer}

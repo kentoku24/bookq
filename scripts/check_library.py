@@ -123,6 +123,10 @@ def same(name: str) -> str:
 VOLUME = re.compile(r".(第\d+[巻話集]|\(\d+\)|(?<![a-z])v(ol)?\.?\d+|(?<!\d)0\d+)$")
 
 
+#: The last folder of a path when it is one volume.
+OF_ONE_VOLUME = re.compile(r"/[^/]*?(第?\d+[巻話集章]?|v(ol)?\.?\d+)$", re.IGNORECASE)
+
+
 def out_of_order(names: list[str]) -> list[str]:
     """Names that differ from the one before in nothing but numbers, and count
     backwards."""
@@ -161,8 +165,9 @@ def picture(data: bytes) -> tuple[str, int, int] | None:
 
 
 def leaves(nodes: list, empty: set[str], parent: str = "") -> set[str]:
-    """Every folder that holds pictures itself, those in archives included.
-    Adds to `empty` the archives in which there are none."""
+    """Every folder that lists pictures itself, those in archives included. (The
+    name of a picture may have folders in it, too.) Adds to `empty` the archives in
+    which there are none."""
     out: set[str] = set()
     for n in nodes:
         path = f"{parent}/{n['name']}".lstrip("/")
@@ -172,7 +177,7 @@ def leaves(nodes: list, empty: set[str], parent: str = "") -> set[str]:
                 empty.add(path)
             out |= leaves(children, empty, path)
         else:
-            out.add(path.rpartition("/")[0])
+            out.add(parent)
     return out - {""}
 
 
@@ -190,7 +195,9 @@ def check_shelf(server: Server, report: Report) -> list[dict]:
             if n > 1:
                 report.problem(what, shape(path))
 
-    titles = Counter((w["folder"], same(w["title"]), same(w["author"] or "")) for w in works)
+    # `潮風/第1巻/潮風 第1巻.zip`: the folder of one volume is part of its name.
+    titles = Counter((OF_ONE_VOLUME.sub("", w["folder"]), same(w["title"]),
+                      same(w["author"] or "")) for w in works)
     for (folder, title, _), n in titles.items():
         if n > 1:
             report.problem("one title stands there as several works", shape(f"{folder}/{title}"))
@@ -209,7 +216,7 @@ def check_shelf(server: Server, report: Report) -> list[dict]:
             report.problem("a work has no title", where)
         if same(w["title"]) in FORMATS:
             report.problem("a work is called what its files are", where)
-        if VOLUME.search(same(w["title"])):
+        if VOLUME.search(same(w["title"])) or VOLUME.fullmatch("-" + same(w["title"])):
             report.problem("a volume number is left in a title", where)
         if not w["books"]:
             report.problem("a work has no books", where)
@@ -229,12 +236,16 @@ def check_shelf(server: Server, report: Report) -> list[dict]:
     for path, n in read.items():
         if n > 1:
             report.problem("the same pages are in two books", shape(path))
-    # An archive with folders in it is one book: its pages are found under it.
+    # The place in a book is kept under the folder that lists its pages. Only an
+    # archive with pages of its own among its folders may be one part as a whole.
     empty: set[str] = set()
-    for path in leaves(server.json("/api/v1/tree")["nodes"], empty):
-        whole = [path, *(path[: m.start()] for m in re.finditer("/", path))]
-        if not any(p in read for p in whole):
+    listed = leaves(server.json("/api/v1/tree")["nodes"], empty)
+    for path in listed - set(read):
+        whole = {path[: m.start()] for m in re.finditer("/", path)} & set(read)
+        if not whole:
             report.problem("not on the shelf", shape(path))
+        elif not whole & listed:
+            report.problem("the shelf knows its pages by another path", shape(path))
     for path in empty - set(read):
         report.damaged("an archive without pictures, not on the shelf", shape(path))
     return [b for w in works for b in w["books"]]
@@ -261,6 +272,9 @@ def check_book(server: Server, report: Report, b: dict) -> dict | None:
         report.problem("the shelf counts other pages than the book has", where)
     if sum(p["pages"] for p in book["parts"]) != len(book["pages"]):
         report.problem("the parts do not add up to the book", where)
+    parts = [{k: p[k] for k in ("path", "pages")} for p in book["parts"]]
+    if parts != [{"path": p["path"], "pages": p["pages"]} for p in b.get("parts", [b])]:
+        report.problem("the shelf has other parts than the book", where)
 
     status, body = server.get("/api/v1/book-previews", path=b["path"], wait=25_000)
     sizes: list[int] = []
@@ -271,14 +285,14 @@ def check_book(server: Server, report: Report, b: dict) -> dict | None:
         report.problem("the previews do not fit the pages", where)
         sizes = [1] * len(book["pages"])
 
+    folders = [p["path"] for p in book["parts"] for _ in range(p["pages"])]
+    paths = [f"{folder}/{page['n']}" for folder, page in zip(folders, book["pages"])]
     # An EPUB says itself in which order it is read.
     if ".epub" not in b["path"].lower():
-        for name in out_of_order([p["n"] for p in book["pages"]]):
-            report.problem("a page comes after a later one", f"{where}: {shape(name)}")
+        for path in out_of_order(paths):
+            report.problem("a page comes after a later one", shape(path))
 
-    parts = [p["path"] for p in book["parts"] for _ in range(p["pages"])]
-    for part, page, size in zip(parts, book["pages"], sizes):
-        path = f"{part}/{page['n']}"
+    for path, page, size in zip(paths, book["pages"], sizes):
         if "w" in page:
             if not size:
                 report.problem("a page that can be read has no preview", shape(path))

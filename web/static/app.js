@@ -1761,6 +1761,8 @@
       const map = await setFullPathsAndIndexAsync(data);
       if (!map || !genOk()) return false;
       tree = data;
+      const oc = window.OfflineCore;
+      if (oc && oc.renameProgress) oc.renameProgress((path) => !!getNodeAt(path));
     }
     _shallowMode = shallow;
     try { window.__cc_singleCoverFirst = shallow; } catch(e) { console.warn(e); }

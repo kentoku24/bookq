@@ -272,7 +272,7 @@
             "type": "number"
           },
           "n": {
-            "description": "章フォルダ内のファイル名",
+            "description": "`parts[].path` から見たファイルのパス。`/` でつなぐと `/image/` に渡すパスになる",
             "type": "string"
           },
           "trim": {
@@ -306,6 +306,7 @@
             "type": "integer"
           },
           "path": {
+            "description": "`/api/v1/tree` でそのページを並べているフォルダ。書庫の中のフォルダのこともある",
             "type": "string"
           },
           "title": {
@@ -744,7 +745,7 @@
                   "type": "integer"
                 },
                 "parts": {
-                  "description": "巻が 1 フォルダそのものなら省略",
+                  "description": "`path` がそのままページを並べているフォルダなら省略",
                   "items": {
                     "$ref": "#/components/schemas/BookPart"
                   },
@@ -776,7 +777,7 @@
             "type": "string"
           },
           "id": {
-            "description": "不透明な識別子",
+            "description": "不透明な識別子。一覧の中で重ならない",
             "type": "string"
           },
           "roots": {
@@ -943,10 +944,13 @@
             "$ref": "#/components/responses/BadRequest"
           },
           "401": {
-            "description": "コード / verifier / refresh token 不正"
+            "description": "コード / verifier / refresh token 不正、または member ではない"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         },
         "security": [],
@@ -958,7 +962,7 @@
     },
     "/api/v1/book": {
       "get": {
-        "description": "ページ一覧は常に全部返る。寸法などの手がかりは初回に全ページを\n復号して測るため、測り終えるまで `complete: false` で、\n分かったページにだけ付く。`wait` で測定完了を待てる。\n結果はサーバーに残り、ファイルが変わるまで再計算しない。\n",
+        "description": "ページ一覧は常に全部返る（消えた章があれば、残りの章のぶん）。\n寸法などの手がかりは初回に全ページを\n復号して測るため、測り終えるまで `complete: false` で、\n分かったページにだけ付く。`wait` で測定完了を待てる。\n結果はサーバーに残り、ファイルが変わるまで再計算しない。\n",
         "operationId": "getBook",
         "parameters": [
           {

@@ -299,6 +299,8 @@ iOS はまだ legacy `bookq://auth` custom scheme を使うため、server は
 - **fresh DB の `users` は空**。サーバー起動後、ログイン前に最初の admin を CLI で登録する。通常ユーザーは同じコマンドの既定 role=member で追加する。
 - 変更はサーバー再起動不要。membership は最大 1 秒（in-memory directory の refresh）、`/admin` の admin 判定は次のリクエストから即時。無効化は `disabled_at`（soft delete）で行い、行は履歴として残る。
 - `users remove` は **そのユーザーのログイン自体を止める**。`users add` で再活性化できる。
+- `/admin` での無効化と `users remove` は、その人の iOS・Android アプリのサインイン（refresh token）も全端末について消す。再び有効にした後も、アプリでは再ログインが要る。`users remove` が refresh token を消せなかったときは exit 3 で終わる（ユーザーは無効化済みなので、refresh は拒否される）。もう一度実行すれば消える。
+- `SECRET_KEY` を変えると、web の session に加えて、全員のアプリのサインインも失効する。
 - `users list` は `email<TAB>role<TAB>status<TAB>created_at<TAB>created_by<TAB>note`。`status` は `active` / `disabled`。
 - `users check` は `admin` / `member` / `disabled` / `not found` を stdout に出す。active は exit 0、disabled/not found は exit 1。
 - `--note` / `--by` は DB と `users list` に出る。secret は書かず、チケット番号や目的だけにする。
