@@ -56,6 +56,17 @@ iOS Simulator の Safari（WebKit）でも同じ `app/perf/thumbnail-probe.js` �
 - `environment` に実 Safari の UA・実 viewport・DPR・`browser_cache`（`existing_browser_session_not_reset`）・Service Worker controller 有無が記録され、CLI の Chromium fresh-context 結果と区別できる。
 - キャッシュ・SW・データを勝手に消去しない。ハードウェア・キャッシュ条件が違うため Chromium CLI の値や実機 iPhone の発光時刻と同一ではなく、比較は揃えた条件内でのみ意味を持つ。
 
+
+## iOS native tile UX 計測
+
+iOS ネイブ app の tile view（scroll/flick、drilldown、cover load、reader open）には measurement-only の専用基盤があります。詳細な手順・HUD・JSONL/HTML report・privacy redaction は `docs/ios-performance.md` を参照してください。要点:
+
+- 通常起動では計測機構は無効（frame sampler・signpost・file I/O・HUD なし）
+- 大型合成 fixture `ios-perf-v1`（72 series × 4 volumes × 3 pages）を使い、live data とは別母集団で評価する
+- `IOS_PERF_ONLY=1 .github/scripts/ios-ui-test.sh <test-server-url>` が Release simulator perf suite、artifact extraction、HTML/Markdown/JSON report 生成まで行う
+- scroll/hitch metric は simulator では warning-only。drilldown/cover/reader-open を hard gate 候補として扱う
+- live library では `-perfRedactPaths` を必須とし、folder/work/path/URL は hash 化する
+
 ## 手動計測の手順
 
 1. ブランチを push し、example-host 側で `git pull` → `./dev.sh up --lan-allow --local`（人間が実行）。

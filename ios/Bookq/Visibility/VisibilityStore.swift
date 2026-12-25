@@ -186,6 +186,13 @@ final class VisibilityStore: ObservableObject {
     /// `refresh()` — one in-flight GET; queued refresh coalesces (400ms).
     func refresh() async {
         guard let api = apiProvider() else { status = .error; lastError = .fetch; return }
+        let perfToken = PerfMonitor.shared.begin("bookq.ux.visibilityRefresh")
+        defer {
+            PerfMonitor.shared.end(perfToken, meta: [
+                "outcome": status.rawValue,
+                "hiddenRoots": String(hiddenRoots.count),
+            ])
+        }
         let cached = owner.flatMap { readCache(owner: $0) }
         let prevStatus = status
         let epoch = accountEpoch
