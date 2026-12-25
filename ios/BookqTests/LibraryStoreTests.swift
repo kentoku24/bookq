@@ -1017,6 +1017,9 @@ final class LibraryStoreTests: XCTestCase {
         await s.loadAndCheck()
         XCTAssertTrue(s.isBroken("S/第2巻.zip"))
         XCTAssertEqual(s.levelFolders(path: "S").map(\.path), volumes)
+        let tiles = s.levelItems(path: "S", sort: .title)
+        XCTAssertEqual(tiles.map(\.path), volumes)
+        XCTAssertEqual(tiles.map(\.isBroken), [false, true, false])
         let counted = LibraryStore.volumes(in: s.levelFolders(path: "S")).map(\.path)
         XCTAssertEqual(counted, ["S/第1巻.zip", "S/第3巻.zip"])
         let finished = ReadingProgressStore.Entry(page: 1, total: 2, ts: 1, title: nil,
