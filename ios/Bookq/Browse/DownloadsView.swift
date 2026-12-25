@@ -172,9 +172,8 @@ private struct DownloadsList: View {
             // Not role .destructive in the swipe: that animates the row
             // away before the confirmation is answered.
             Button(role: tinted ? nil : .destructive) {
-                pendingDelete = OfflineDeleteRequest(
-                    path: group.key, leaves: group.leaves,
-                    title: WorkTitle.of(group.key, in: library).title, bytes: group.bytes)
+                pendingDelete = .make(path: group.key, leaves: group.leaves,
+                                      offline: offline, library: library)
             } label: {
                 Label("削除", systemImage: "trash")
             }

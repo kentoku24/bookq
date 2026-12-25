@@ -933,6 +933,20 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(groups[0].leaves.isEmpty)
     }
 
+    /// The question names the volume, not only the series it belongs to:
+    /// one volume's delete read like the whole series'.
+    func testDeleteQuestionNamesTheVolume() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        let store = offlineStore()
+        s.offline = store
+        let volume = s.leafPaths(under: "Series")[0]
+        let request = OfflineDeleteRequest.make(path: volume, leaves: [volume],
+                                                offline: store, library: s)
+        XCTAssertEqual(request.title, "Series " + volume.dropFirst("Series/".count))
+        XCTAssertEqual(OfflineDeleteRequest.make(path: "Series", leaves: [volume],
+                                                 offline: store, library: s).title, "Series")
+    }
+
     /// A download started on a series tile below an author folder lands
     /// its records under the series (the leaves' work key). Its in-flight
     /// row must join that group instead of adding an empty row named
