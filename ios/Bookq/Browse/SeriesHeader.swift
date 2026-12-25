@@ -52,7 +52,7 @@ struct SeriesHeader: View {
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("読了 \(read) / \(works.count)")
-                primaryButton
+                SeriesPrimaryButton(path: path, works: works, library: library)
                     .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -100,9 +100,10 @@ struct SeriesHeader: View {
 
     /// "全 N 話" for episode folders (話 / ch / ep / episode / chapter
     /// names), "N 冊" for volumes.
-    private var countLabel: String {
-        Self.isEpisodic(works.map { $0.node.name })
-            ? "全 \(works.count) 話" : "\(works.count) 冊"
+    private var countLabel: String { Self.countLabel(works.map { $0.node.name }) }
+
+    static func countLabel(_ names: [String]) -> String {
+        isEpisodic(names) ? "全 \(names.count) 話" : "\(names.count) 冊"
     }
 
     static func isEpisodic(_ names: [String]) -> Bool {
@@ -162,17 +163,34 @@ struct SeriesHeader: View {
         if let i = finished.firstIndex(of: false) { return .next(path: works[i]) }
         return .reread(path: first)
     }
+}
 
-    private var primary: Primary? {
-        Self.primary(works: works.map(\.path), leaves: library.leafPaths(under: path),
-                     entry: { progress.entries[$0] })
+/// The series' one prominent action (`SeriesHeader.Primary`): in the
+/// header of the grid, over the floor of the walkable shelf.
+struct SeriesPrimaryButton: View {
+    let path: String
+    let works: [(path: String, node: TreeNode)]
+    @ObservedObject var library: LibraryStore
+    /// The shelf's way to open a book it shows; nil = the plain cover.
+    var stage: (String) -> ShelfStage? = { _ in nil }
+
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var progress: ReadingProgressStore
+
+    private var primary: SeriesHeader.Primary? {
+        SeriesHeader.primary(works: works.map(\.path), leaves: library.leafPaths(under: path),
+                             entry: { progress.entries[$0] })
     }
 
     private func leafName(_ p: String) -> String {
         BrowseModel.splitDisplayName(library.node(at: p)?.name ?? WorkTitle.lastComponent(p)).leaf
     }
 
-    private var primaryButton: some View {
+    private func open(_ p: String, fromStart: Bool) {
+        model.openWork(p, fromStart: fromStart, sourceID: "series:\(path)", stage: stage(p))
+    }
+
+    var body: some View {
         let action = primary
         let label: String
         switch action {
@@ -183,12 +201,9 @@ struct SeriesHeader: View {
         }
         return Button {
             switch action {
-            case .resume(let p, _)?:
-                model.openWork(p, sourceID: "series:\(path)")
-            case .start(let p)?, .next(let p)?, .reread(let p)?:
-                model.openWork(p, fromStart: true, sourceID: "series:\(path)")
-            case nil:
-                break
+            case .resume(let p, _)?: open(p, fromStart: false)
+            case .start(let p)?, .next(let p)?, .reread(let p)?: open(p, fromStart: true)
+            case nil: break
             }
         } label: {
             Label(label, systemImage: { if case .resume? = action { return "book.fill" }; return "book" }())

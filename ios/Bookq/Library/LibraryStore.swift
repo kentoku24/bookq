@@ -289,6 +289,39 @@ final class LibraryStore: ObservableObject {
         var index: BrowseIndex
         /// `leafPaths(under:)` answers, per path.
         var leafPaths: ServerPathMap<[String]> = [:]
+        var shelfFacts: ServerPathMap<ShelfFacts> = [:]
+    }
+
+    /// What the walkable shelf shows a folder as. Finding out reads every
+    /// page name below it, so the answer is kept with the browse surface.
+    struct ShelfFacts {
+        var form: BrowseModel.ShelfForm
+        /// Subfolders, and their label ("5 冊", "全 12 話", "3 件").
+        var folders: Int
+        var countLabel: String
+        /// Of the folder itself, or of its first volume.
+        var pages: Int
+        /// The books in it are the numbered parts of one work.
+        var holdsVolumes: Bool
+
+        init(_ node: TreeNode) {
+            form = BrowseModel.shelfForm(node)
+            let inside = (node.children ?? []).filter(\.isFolder)
+            folders = inside.count
+            let volumes = inside.filter(BrowseModel.hasOnlyImages)
+            countLabel = !inside.isEmpty && volumes.count == inside.count
+                ? SeriesHeader.countLabel(volumes.map(\.name)) : "\(inside.count) 件"
+            holdsVolumes = BrowseModel.areVolumes(volumes.map(\.name))
+            pages = (form == .book ? node : volumes.first)?.children?.count ?? 0
+        }
+    }
+
+    func shelfFacts(_ path: String, _ node: TreeNode) -> ShelfFacts {
+        _ = browse
+        if let hit = browseCache?.shelfFacts[path] { return hit }
+        let facts = ShelfFacts(node)
+        browseCache?.shelfFacts[path] = facts
+        return facts
     }
     private var browseCache: BrowseCache?
     /// How many times the browse surface was built (tests).

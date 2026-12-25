@@ -23,6 +23,8 @@ struct BookqApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
                 .onOpenURL { model.handleDeepLink($0) }
+                // The shelf's shaders compile while the tree loads.
+                .task { if model.config.shelfEnabled { ShelfGPU.shared.prepare() } }
         }
     }
 }

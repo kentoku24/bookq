@@ -172,7 +172,11 @@ struct LibraryView: View {
         ToolbarItem(placement: .primaryAction) {
             Menu {
                 Picker("表示", selection: layoutBinding) {
-                    Label("タイル", systemImage: "square.grid.2x2").tag(AppConfig.LayoutMode.tile)
+                    if model.config.shelfEnabled {
+                        Label("本棚", systemImage: "books.vertical").tag(AppConfig.LayoutMode.tile)
+                    } else {
+                        Label("タイル", systemImage: "square.grid.2x2").tag(AppConfig.LayoutMode.tile)
+                    }
                     Label("リスト", systemImage: "list.bullet").tag(AppConfig.LayoutMode.list)
                     Label("カード", systemImage: "rectangle.stack").tag(AppConfig.LayoutMode.card)
                 }

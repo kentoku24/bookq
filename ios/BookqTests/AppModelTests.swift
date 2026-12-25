@@ -59,12 +59,13 @@ final class AppModelTests: XCTestCase {
         defaults.set("x", forKey: "bookq.pairSync.v1.example.com")
         defaults.set(true, forKey: "originalImages")
         defaults.set("list", forKey: "browseLayout")
+        defaults.set(false, forKey: AppConfig.shelfKey)
         defaults.set("http://localhost:8080", forKey: "serverURL")
         AppModel.wipeUITestState(in: defaults)
         for key in ["bookq_progress_v1", "bookq_progress_v1:host|a@b.c",
                     "bookq_progress_v2:host|a@b.c",
                     "bookq.pairSync.v1.example.com", "originalImages",
-                    "browseLayout"] {
+                    "browseLayout", AppConfig.shelfKey] {
             XCTAssertNil(defaults.object(forKey: key), key)
         }
         XCTAssertEqual(defaults.string(forKey: "serverURL"),

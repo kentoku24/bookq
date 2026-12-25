@@ -308,6 +308,12 @@ final class ReaderSession {
     /// Viewport × display scale, each side rounded up to 128 px: small
     /// layout jitter keeps the key, rotation changes it.
     private var pageDecodeTarget: ImageRequest.Target? {
+        Self.decodeTarget(viewport: viewport, scale: displayScale)
+    }
+
+    /// Also asked by the walkable shelf, which has the first page decoded
+    /// while the book is still opening.
+    static func decodeTarget(viewport: CGSize, scale displayScale: CGFloat) -> ImageRequest.Target? {
         guard viewport.width > 0, viewport.height > 0,
               viewport.width.isFinite, viewport.height.isFinite else { return nil }
         let quantum = CGFloat(Self.decodeQuantum)

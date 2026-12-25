@@ -38,8 +38,11 @@ enum UITestSupport {
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
     /// `extraArguments` follow the standard ones (`-perfMonitor`).
+    /// `shelf`: the walkable shelf (what people get by default) or the
+    /// plain grid, which stands in for it with VoiceOver, Reduce Motion
+    /// and very large text and is what the older tests are about.
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
+    static func launch(_ app: XCUIApplication, shelf: Bool = false, extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
@@ -47,6 +50,7 @@ enum UITestSupport {
             // positions/pair-sync/layout prefs would otherwise leak
             // between tests sharing one app install.
             "-uitestReset",
+            "-browseShelf", shelf ? "YES" : "NO",
         ] + extraArguments
         app.launch()
     }

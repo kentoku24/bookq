@@ -33,8 +33,10 @@ final class AppModel: ObservableObject {
     /// When `notice` was last set (see `OfflineStore.toastAt`).
     @Published private(set) var noticeAt: Date = .distantPast
 
-    func pushLevel(_ path: String) {
-        navPath.append(.level(path))
+    /// `still`: the walkable shelf walks through the door itself.
+    func pushLevel(_ path: String, still: Bool = false) {
+        guard still else { return navPath.append(.level(path)) }
+        withTransaction(Self.still) { navPath.append(.level(path)) }
     }
 
     /// Replaces the browse stack with `chain` (ancestors, root first) and
@@ -49,7 +51,7 @@ final class AppModel: ObservableObject {
     private var browseScroll = BrowseScrollMemory()
 
     /// Same "host|email" string the image, offline and progress stores use.
-    private var browseScope: String {
+    var browseScope: String {
         Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
     }
 
@@ -231,7 +233,8 @@ final class AppModel: ObservableObject {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
-                || key == "originalImages" || key == "browseLayout" {
+                || key == "originalImages" || key == "browseLayout"
+                || key == AppConfig.shelfKey {
                 defaults.removeObject(forKey: key)
             }
         }
@@ -413,7 +416,12 @@ final class AppModel: ObservableObject {
     /// a paired leader's pick is a shared OPEN_WORK intent, an unreadable
     /// work never opens offline (spec §6), and the visibility guard
     /// queues pending verdicts behind a refresh.
-    func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil) {
+    ///
+    /// `stage` (the walkable shelf) plays the opening itself: once the
+    /// gates let the work through it takes the book out and then calls
+    /// back, and the reader appears without a transition of its own.
+    func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil,
+                  stage: ShelfStage? = nil) {
         // Opt-in measurement: the open is timed from the tap, gates included.
         let tappedAt = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
@@ -432,6 +440,7 @@ final class AppModel: ObservableObject {
             showNotice(text, isError: true)
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             UIAccessibility.post(notification: .announcement, argument: text)
+            stage?.refused()
             return
         }
         // spec §9 fail-open: offline with no snapshot, pending can never
@@ -443,26 +452,84 @@ final class AppModel: ObservableObject {
         case .pending:
             Task {
                 await visibility.refresh()
-                guard visibility.guardPath(path) != .hidden else { return }
-                presentSolo(path, fromStart: fromStart, sourceID: sourceID, tappedAt: tappedAt)
+                guard visibility.guardPath(path) != .hidden else {
+                    stage?.refused()
+                    return
+                }
+                presentSolo(path, fromStart: fromStart, sourceID: sourceID, stage: stage,
+                            tappedAt: tappedAt)
             }
         case .hidden:
-            return
+            stage?.refused()
         case .allow:
-            presentSolo(path, fromStart: fromStart, sourceID: sourceID, tappedAt: tappedAt)
+            presentSolo(path, fromStart: fromStart, sourceID: sourceID, stage: stage,
+                        tappedAt: tappedAt)
         }
     }
 
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
-                             tappedAt: CFTimeInterval? = nil) {
-        readerZoomSource = sourceID
-        openReader = .solo(path: path, fromStart: fromStart)
-        if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
+                             stage: ShelfStage? = nil, tappedAt: CFTimeInterval? = nil) {
+        guard let stage else {
+            readerStage = nil
+            readerZoomSource = sourceID
+            openReader = .solo(path: path, fromStart: fromStart)
+            if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
+            return
+        }
+        stage.opening(shelfPage(path, at: fromStart ? 0 : progress.entries[path]?.page ?? 0)) { [weak self] in
+            guard let self else { return }
+            readerStage = (stage, path, Int(Date().timeIntervalSince1970 * 1000))
+            withTransaction(Self.still) {
+                self.readerZoomSource = nil
+                self.openReader = .solo(path: path, fromStart: fromStart)
+            }
+            if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
+        }
+    }
+
+    /// The reader came out of the walkable shelf, which plays both ways
+    /// itself: the cover must not animate on top of it.
+    private var readerStage: (stage: ShelfStage, path: String, openedAt: Int)?
+
+    /// Image `index` of a work, as the shelf shows it inside the book.
+    private func shelfPage(_ path: String, at index: Int) -> ShelfPage? {
+        let images = library?.node(at: path)?.children?.filter(\.isImage) ?? []
+        guard let api, let last = images.indices.last else { return nil }
+        let name = images[min(max(index, 0), last)].name
+        return ShelfPage(
+            path: path, name: name,
+            thumbs: Dictionary(uniqueKeysWithValues: ThumbWidth.buckets.map {
+                ($0, api.thumbURL(folder: path, name: name, w: $0))
+            }),
+            full: api.pageURL(folder: path, name: name, original: config.originalImages))
+    }
+
+    static var still: Transaction {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        return transaction
     }
 
     /// The solo cover was dismissed (close button or system gesture).
     func closeSoloReader() {
-        openReader = nil
+        guard let (stage, opened, openedAt) = readerStage else { return openReader = nil }
+        readerStage = nil
+        let last = Self.lastRead(
+            opened: opened, at: openedAt, newest: progress.recentEntries.first.map { ($0.path, $0.entry.ts) },
+            parent: { library?.parentPath(of: $0) ?? ServerPath.parent(of: $0) })
+        stage.returning(shelfPage(last, at: progress.entries[last]?.page ?? 0))
+        withTransaction(Self.still) { openReader = nil }
+    }
+
+    /// The volume a reader opened at `opened` was left in: that one, or
+    /// another of the same work it was read on into. A position that did
+    /// not move keeps its old time, so the newest entry alone may well be
+    /// a work read before this one was opened.
+    static func lastRead(opened: String, at openedAt: Int, newest: (path: String, ts: Int)?,
+                         parent: (String) -> String) -> String {
+        guard let newest, newest.ts >= openedAt,
+              ServerPath.same(parent(newest.path), parent(opened)) else { return opened }
+        return newest.path
     }
 
     /// The paired cover was dismissed by hand — remember its epoch.

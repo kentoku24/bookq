@@ -14,7 +14,7 @@ struct BrowseTileCell: View {
     let width: CGFloat
     @ObservedObject var library: LibraryStore
     let onTap: () -> Void
-    var onSaveError: (String) -> Void = { _ in }
+    var onSaveError: @MainActor (String) -> Void = { _ in }
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var progress: ReadingProgressStore
@@ -61,7 +61,7 @@ struct BrowseTileCell: View {
             .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
             .accessibilityIdentifier("tile:\(path)")
             .accessibilityAddTraits(.isButton)
-            .contextMenu { menu(leaves: leaves, pres: pres) }
+            .contextMenu { menu(leaves: leaves) }
 
             if pres?.toggle == true {
                 // Tile: bottom-trailing corner of the cover; rows: left of
@@ -94,86 +94,18 @@ struct BrowseTileCell: View {
         }
     }
 
-    // MARK: - Long-press menu (spec 7.2)
-
-    @ViewBuilder
-    private func menu(leaves: [String], pres: VisibilityStore.Presentation?) -> some View {
-        let isWork = !BrowseModel.drillsDown(node)
-        Button {
-            if isWork {
-                model.openWork(path, sourceID: "tile:\(path)")
-            } else if let target = resumeTarget(leaves: leaves) {
-                model.openWork(target)
-            }
-        } label: {
-            Label("読む", systemImage: "book")
-        }
-        Button {
-            if isWork {
-                model.openWork(path, fromStart: true, sourceID: "tile:\(path)")
-            } else if let first = leaves.first {
-                model.openWork(first, fromStart: true)
-            }
-        } label: {
-            Label("最初から読む", systemImage: "arrow.counterclockwise")
-        }
-        if !leaves.isEmpty {
-            downloadItems(leaves: leaves)
-        }
-        if let pres, pres.toggle {
-            Button {
-                Task {
-                    do {
-                        try await VisibilityEyeButton.toggle(
-                            path, hidden: pres.hidden, in: visibility)
-                    } catch {
-                        onSaveError("保存失敗")
-                    }
-                }
-            } label: {
-                pres.hidden
-                    ? Label("表示", systemImage: "eye")
-                    : Label("非表示", systemImage: "eye.slash")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func downloadItems(leaves: [String]) -> some View {
-        switch offline.buttonState(path, leaves: leaves) {
-        case .idle:
-            Button { offline.download(path: path, leaves: leaves) } label: {
-                Label("ダウンロード", systemImage: "arrow.down.circle")
-            }
-        case .partial:
-            Button { offline.download(path: path, leaves: leaves) } label: {
-                Label("ダウンロード", systemImage: "arrow.down.circle")
-            }
-            Button(role: .destructive) { requestDelete(leaves: leaves) } label: {
-                Label("削除", systemImage: "trash")
-            }
-        case .complete, .confirmDelete:
-            Button(role: .destructive) { requestDelete(leaves: leaves) } label: {
-                Label("削除", systemImage: "trash")
-            }
-        case .downloading, .listing:
-            Button { offline.stop(path: path) } label: {
-                Label("ダウンロードを停止", systemImage: "stop.circle")
-            }
-        case .stopping, .deleting:
-            EmptyView()
-        }
-    }
-
-    /// A shelf has no pages of its own — "読む" continues the newest
-    /// unfinished leaf under it, else starts at its first leaf.
-    private func resumeTarget(leaves: [String]) -> String? {
-        let inProgress = leaves.compactMap { leaf in
-            progress.entries[leaf].map { (leaf, $0) }
-        }
-        .filter { $0.1.total > 0 && !$0.1.isFinished }
-        .max { $0.1.ts < $1.1.ts }
-        return inProgress?.0 ?? leaves.first
+    /// Long-press menu (spec 7.2) — see `BrowseMenu`.
+    private func menu(leaves: [String]) -> some View {
+        // A leaf under a shelf has no tile here to zoom from.
+        BrowseMenuButtons(items: BrowseMenu.items(
+            path: path, node: node, leaves: leaves,
+            progress: progress, offline: offline, visibility: visibility,
+            open: { target, fromStart in
+                model.openWork(target, fromStart: fromStart,
+                               sourceID: ServerPath.same(target, path) ? "tile:\(path)" : nil)
+            },
+            requestDelete: { requestDelete(leaves: leaves) },
+            onSaveError: onSaveError))
     }
 }
 
@@ -217,12 +149,9 @@ struct SelfTileCell: View {
             .accessibilityIdentifier("selfTile:\(path)")
             .accessibilityAddTraits(.isButton)
             .contextMenu {
-                Button { model.openWork(path, sourceID: "self:\(path)") } label: {
-                    Label("読む", systemImage: "book")
-                }
-                Button { model.openWork(path, fromStart: true, sourceID: "self:\(path)") } label: {
-                    Label("最初から読む", systemImage: "arrow.counterclockwise")
-                }
+                BrowseMenuButtons(items: BrowseMenu.selfItems(path: path) { target, fromStart in
+                    model.openWork(target, fromStart: fromStart, sourceID: "self:\(path)")
+                })
             }
             // the self-tile is itself the download target
             OfflineButton(path: path, leaves: [path], store: offline)

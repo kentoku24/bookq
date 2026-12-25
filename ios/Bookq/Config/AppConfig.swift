@@ -18,6 +18,17 @@ final class AppConfig: ObservableObject {
         case tile, list, card
     }
 
+    static let shelfKey = "browseShelf"
+
+    /// The tile layout is the walkable shelf (`Browse/Shelf/`) wherever it
+    /// can be used; `-browseShelf NO` keeps the plain grid (the grid's own
+    /// UI tests). Read through `bool(forKey:)`, which understands a launch
+    /// argument's "NO"; `@AppStorage` sees a string there.
+    var shelfEnabled: Bool {
+        UserDefaults.standard.object(forKey: Self.shelfKey) == nil
+            || UserDefaults.standard.bool(forKey: Self.shelfKey)
+    }
+
     var layoutMode: LayoutMode {
         get { LayoutMode(rawValue: browseLayout) ?? .tile }
         set { browseLayout = newValue.rawValue }

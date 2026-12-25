@@ -232,7 +232,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
 | `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗・フォルダ名検索 |
-| `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
+| `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる。タイル表示は `Browse/Shelf/` の歩ける本棚（Metal。下の「歩ける本棚」） |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
@@ -441,7 +441,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
   画像スコープ確認 → `progress.syncWithServer()`（single-flight）。
 - ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
-  新しい順に最大 12 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
+  新しい順に最大 12 件、本棚では 6 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
   作品は親フォルダが同じでも別カード。非表示ルートとツリーに無いものは除外）→
   「すべての作品」`N 件` → グリッド。
 - 読了の判定は棚・シリーズヘッダ・タイル・ダウンロードで 1 つ
@@ -570,6 +570,65 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   灰色のタイル）が当たっていた。そのときの取り直し（`onlineRecovered`）は `.task` の分岐が、
   オフラインから上がるときは `onChange(of: online.state)` が行い、二重には走らない
   （ai/ios-reading-ux-rewrite 1c92a733 から）。
+
+## 歩ける本棚（`Browse/Shelf/`）
+
+タイル表示は、壁に並んだ本棚の前を歩く画面になる（設計は
+`docs/superpowers/specs/2026-12-25-ios-walkable-shelf-design.md`）。横に歩くと隣の棚、縦で
+上下の段、ピンチで寄る・引く。リスト・カード・検索結果は従来の `BrowseGrid` のまま。
+
+次のときはタイル表示でも従来のグリッドを出す（`FolderLevelView.shelfIsUsed`）: VoiceOver、
+「視差効果を減らす」、アクセシビリティ用の文字サイズ、Metal が使えない・シェーダを
+作れないとき、起動引数 `-browseShelf NO`（`AppConfig.shelfEnabled`。設定画面には出していない）。
+
+### 1 つの要素が 1 つのフォルダを代表する
+
+階層の深さによらず、棚に立つ 1 つがその下のフォルダ 1 つを代表する
+（`BookqCore.BrowseModel.shelfForm`）。
+
+| フォルダの中身 | 棚での姿 | タップ |
+|---|---|---|
+| 画像だけ | 本（厚み = ページ数、しおり = 進み具合） | 棚から抜けて開き、リーダーになる |
+| 番号の付いた巻だけ（`第01巻`、`vol.2`、`作品名 03` など） | 1 巻の表紙と、2 巻からの背表紙 | 巻が棚から抜けて表紙を向け、次の部屋の自分の場所に並ぶ |
+| それ以外（サブ作品名、`グループ名/作品名`、さらに深い階層） | 小さな本棚。中には次の部屋に並ぶものが同じ規則で立つ | 近づくと、そのまま次の部屋の棚になる |
+
+- 巻かどうかは `BrowseModel.areVolumes`（兄弟の名前の半分以上に巻の番号がある）で決める。
+  「続きを読む」も本棚ではこれを使い、`グループ名/作品名` の作品は自分の名前で 1 冊ずつ出す
+  （グリッドの棚とダウンロード画面の単位は従来どおり `LibraryStore.workKey`）。
+- 小さな本棚は、子の階層の `ShelfLayout` の 1 本目を縮めたもの（`BookqCore.ShelfMiniature`）。
+  部屋と同じ配置から作るので、近づききった絵と次の部屋の最初の絵は同じになる。中の一覧は
+  子の階層と同じ `LibraryStore.levelFolders` / `selfTiles` から作るので、非表示とオフラインの
+  規則もそのまま効く。
+- 棚の列数は件数で決まる（1 件は 1 列、4 件までは 2 列、それより多ければ 3 列）。ルートは
+  常に 3 列。絞り込みの入力中は変えない。
+- 中の表紙は `/api/v1/thumb-sprite`（`rows=3,3,3`）1 枚で取る。501（PDF のページなど）のときは
+  1 冊ずつ取る。小さすぎて見分けられない間と、その 1 枚が届くまでは、フォルダの代表の表紙を
+  1 枚だけ大きく見せる。
+
+### 描画
+
+- スクロール・慣性・ピンチは透明な `UIScrollView`（`ShelfHostView`）が受け持ち、その表示範囲を
+  カメラの「窓」にする。表紙の面はスクロールの座標と常に一致するので、当たり判定に 3D の計算は
+  要らない。端末の傾きと歩く速さは視点だけを動かす。
+- 描画は Metal（影 → 部屋を HDR・4x MSAA → にじみ → 画面）。シェーダは `ShelfShaders.swift` の
+  文字列で、起動後に 1 回、端末でコンパイルする（Metal Toolchain を別に入れなくてもビルドできる）。
+- 表紙は `ImagePipeline` から取り、GPU 用の写しだけを `ShelfTextures` が上限つきで持つ。
+- 動くものが無くなると数秒でディスプレイリンクを止める。ストアの通知（木のポーリングは 3 秒
+  ごと）では、描いてあるものの見た目が変わるときだけ起こす（`drawnLooksDiffer`）。
+  リーダーや下の階層の裏にいる間は並べ直さず、戻ったときに 1 回だけ当てる。
+- フォルダの姿・件数・ページ数は木ごとに 1 回だけ数え、`LibraryStore.shelfFacts` が持つ
+  （ページ名をすべて見るため。`body` のたびに数えると大きなライブラリで重い）。
+- 低電力モードと発熱時は粒子とにじみを止める。実機で描画が間に合わないときは影の質と解像度を段階的に下げる（`govern`）。
+- 可否の判定（オフライン・非表示・ペアリング）は従来どおり `AppModel.openWork` と
+  `FolderLevelView.onFolderTap` が行い、通ったあとにだけ `ShelfStage` で本が動く。断られた本は
+  棚で首を振る。
+- 開いている途中は周りのバーを触れなくする。途中で画面から外れたら（タブの切り替え・戻る・
+  ログアウト）、その操作は取り消しになる。
+- グリッドのセルにあるボタンは、本棚では長押しメニューにある（ダウンロード・削除・停止、全表示
+  モードの非表示・表示）。「このフォルダを読む」も、自分のページだけをそこからダウンロードできる。
+  状態は表紙の印と色で見せる。
+- リーダーの出入りの継ぎ目は `ShelfCurtain`、部屋から部屋への継ぎ目は `ShelfPassage`
+  （最後の絵の窓・表紙・題字を次の部屋へ渡す）が受け持つ。
 
 ## 画像パイプライン（`Images/`）
 
@@ -1053,6 +1112,11 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   接続が切れたら表示中のタイルがその場で灰色になり戻れば元に戻ること）と
   UI テスト（項目を絞って戻したあとのタップが正しいタイルに届くこと＝
   #390 の回帰防止、長押しメニュー、引き下ろして更新）で確かめる。
+- 歩ける本棚は、配置・巻の判定・小さな本棚の寸法を BookqCore の `ShelfLayoutTests` /
+  `ShelfMiniatureTests` で、シェーダのコンパイルと画面外への描画・場所の保持・本と部屋の
+  出入りを `ShelfTests` で、開閉・部屋・長押し・絞り込みを `ShelfUITests` で確かめる。
+  ほかの UI テストはグリッドで流す（`UITestSupport.launch(_:shelf:)` の既定が
+  `-browseShelf NO`）。
 - 画像は `ImagePipelineTests`（取得とデコードのまとめ、エポック、ETag の再検証、
   壊れたバイトからの回復、ヘッダだけの JPEG（最初の SOS の手前で切って EOI を
   付けたもの。`looksLikeImage` は通るがデコードできない）をサーバーが返すときに

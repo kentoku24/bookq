@@ -22,6 +22,10 @@ struct FolderLevelView: View {
     @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?
     @State private var deleteRequest: OfflineDeleteRequest?
+    @ObservedObject private var gpu = ShelfGPU.shared
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private static let sideInset = BrowseGridCoordinator.sideInset
 
@@ -67,7 +71,47 @@ struct FolderLevelView: View {
         }
     }
 
+    /// The tile layout as shelves to walk along. The grid stays for whom
+    /// it serves better: VoiceOver (one long list to swipe through),
+    /// Reduce Motion, text sizes no shelf edge can carry — and for
+    /// devices whose GPU refuses the shaders.
+    private var shelfIsUsed: Bool {
+        model.config.layoutMode == .tile && model.config.shelfEnabled
+            && !voiceOver && !reduceMotion && !typeSize.isAccessibilitySize
+            && gpu.state != .unavailable
+    }
+
+    @ViewBuilder
     private var levelScroll: some View {
+        if !shelfIsUsed {
+            grid
+        } else if gpu.state == .ready {
+            shelf
+        } else {
+            // Well under a second, once per launch.
+            Theme.canvas.onAppear { gpu.prepare() }
+        }
+    }
+
+    private var shelf: some View {
+        let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
+        let works = path.isEmpty || !query.isEmpty
+            ? [] : folders.filter { library.shelfFacts($0.path, $0.node).form == .book }
+        return ShelfLevel(
+            path: path, folders: folders,
+            selfTiles: query.isEmpty ? library.selfTiles(path: path) : [],
+            works: works, heading: heading(hasWorks: !works.isEmpty), query: query,
+            emptyText: emptyText, library: library,
+            memoryLevel: path.isEmpty && searchExternal ? "" : nil,
+            onFolderTap: { onFolderTap(path: $0, node: $1, stage: $2) },
+            onSaveError: { saveError = $0 },
+            onDelete: { deleteRequest = $0 })
+            .offlineDeleteConfirmation($deleteRequest) { request in
+                offline.delete(path: request.path, leaves: request.leaves)
+            }
+    }
+
+    private var grid: some View {
         let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
         let selfTiles = query.isEmpty ? library.selfTiles(path: path) : []
         let items = folders.map {
@@ -130,16 +174,21 @@ struct FolderLevelView: View {
         }
     }
 
-    private func heading(hasWorks: Bool) -> String {
+    private func heading(hasWorks: Bool) -> String { Self.heading(path: path, hasWorks: hasWorks) }
+
+    static func heading(path: String, hasWorks: Bool) -> String {
         if path.isEmpty { return "すべての作品" }
         return hasWorks ? "収録作品" : "フォルダ"
     }
 
-    @ViewBuilder
-    private var emptyState: some View {
+    private var emptyText: String {
         let offlineEmpty = !online.isOnline && !library.hasAnyDownload()
-        Text(offlineEmpty ? "ダウンロード済みの作品がありません"
-                          : (query.isEmpty ? "作品がありません" : "一致する作品がありません"))
+        return offlineEmpty ? "ダウンロード済みの作品がありません"
+            : (query.isEmpty ? "作品がありません" : "一致する作品がありません")
+    }
+
+    private var emptyState: some View {
+        Text(emptyText)
             .font(.callout)
             .foregroundStyle(Theme.secondaryText)
             .frame(maxWidth: .infinity)
@@ -181,10 +230,17 @@ struct FolderLevelView: View {
     /// mode, and spec §9 fail-open applies offline with no snapshot.
     /// Work taps go straight to `AppModel.openWork`, which runs the same
     /// gate (one guard per action, not two).
-    private func onFolderTap(path: String, node: TreeNode) {
+    ///
+    /// `stage`: the shelf walks through the opened book into the next room
+    /// and pushes the level at the end of it.
+    private func onFolderTap(path: String, node: TreeNode, stage: ShelfStage? = nil) {
         guard BrowseModel.drillsDown(node) else {
-            model.openWork(path, sourceID: "tile:\(path)")
+            model.openWork(path, sourceID: "tile:\(path)", stage: stage)
             return
+        }
+        let push = { [model] in
+            guard let stage else { return model.pushLevel(path) }
+            stage.opening(nil) { model.pushLevel(path, still: true) }
         }
         let verdict: VisibilityStore.GuardResult =
             visibility.failOpen(isOnline: online.isOnline)
@@ -193,13 +249,16 @@ struct FolderLevelView: View {
         case .pending:
             Task {
                 await visibility.refresh()
-                guard visibility.guardPath(path) != .hidden else { return }
-                model.pushLevel(path)
+                guard visibility.guardPath(path) != .hidden else {
+                    stage?.refused()
+                    return
+                }
+                push()
             }
         case .hidden:
-            return
+            stage?.refused()
         case .allow:
-            model.pushLevel(path)
+            push()
         }
     }
 }
