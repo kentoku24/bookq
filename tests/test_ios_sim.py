@@ -26,10 +26,10 @@ class FakeSimctl:
     """simctl の JSON 応答と、端末・ランタイムへの変更を真似る。"""
 
     def __init__(self):
-        self.sdks = {"iphoneos27.3": ("27.3", "24C64"), "watchos27.3": ("27.3", "24S306")}
         self.images = {}
         self.devices = {}
         self.calls = []
+        self.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
         self.add_runtime("IMG-273", "iOS-27-3", "27.3", "24C64")
 
     def add_runtime(self, image, name, version, build, *, available=True, platform="iphonesimulator"):
@@ -47,10 +47,6 @@ class FakeSimctl:
 
     def __call__(self, *args):
         self.calls.append(args)
-        if args == ("runtime", "match", "list", "-j"):
-            return json.dumps({k: {"platform": "com.apple.platform." + k.rstrip("0123456789."),
-                                   "sdkVersion": v, "chosenRuntimeBuild": b}
-                               for k, (v, b) in self.sdks.items()})
         if args == ("runtime", "list", "-j"):
             return json.dumps(self.images)
         if args == ("list", "runtimes", "-j"):
@@ -83,57 +79,43 @@ def simctl(monkeypatch):
     fake = FakeSimctl()
     monkeypatch.setattr(ios_sim, "simctl", fake)
     monkeypatch.setattr(ios_sim, "simulator_processes", lambda: [])
-    monkeypatch.delenv("IOS_SIM_USE_INSTALLED", raising=False)
     return fake
 
 
 # ── 標準ランタイム ─────────────────────────────────────────────────────
 
-def test_runtime_is_the_one_xcode_chooses_not_the_newest(simctl, capsys):
+def test_runtime_is_pinned_even_when_newer_ones_are_installed(simctl, capsys):
     simctl.add_runtime("IMG-280", "iOS-28-0", "28.0", "25A100")
+    simctl.add_runtime("IMG-DUO", "iOS-27-2-iPhone19-4", "27.2", "24B91016s")
     assert ios_sim.main(["runtime"]) == 0
-    assert capsys.readouterr().out == RT + "iOS-27-3\n"
-
-
-def test_newest_sdk_wins_when_match_list_has_several(simctl, capsys):
-    simctl.sdks["iphoneos27.10"] = ("27.10", "24K1")
-    simctl.add_runtime("IMG-2710", "iOS-27-10", "27.10", "24K1")
-    assert ios_sim.main(["runtime"]) == 0
-    assert capsys.readouterr().out == RT + "iOS-27-10\n"
+    assert capsys.readouterr().out == RT + "iOS-27-2\n"
 
 
 @pytest.mark.parametrize("command", [["runtime"], ["check"], ["udid", "iphone"], ["prune", "--apply"]])
 def test_missing_standard_runtime_stops_without_changing_anything(simctl, capsys, command):
-    simctl.images.clear()
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
+    del simctl.images["IMG-272"]
+    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
     assert ios_sim.main(command) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "xcodebuild -downloadPlatform iOS" in captured.err
+    assert "xcodebuild -downloadPlatform iOS -buildVersion 27.2" in captured.err
     assert simctl.changes == []
 
 
 def test_unavailable_standard_runtime_is_not_reported_as_missing(simctl, capsys):
-    simctl.images["IMG-273"]["available"] = False
+    simctl.images["IMG-272"]["available"] = False
     assert ios_sim.main(["udid", "iphone"]) == 2
     err = capsys.readouterr().err
-    assert "iOS 27.3" in err and "使用できない状態" in err
+    assert "iOS 27.2" in err and "使用できない状態" in err
     assert "-downloadPlatform" not in err
 
 
-def test_ci_uses_the_newest_installed_runtime_instead_of_downloading(simctl, capsys, monkeypatch):
-    """CI のイメージに対応ランタイムが無いとき。機種専用のランタイムは選ばない。"""
-    monkeypatch.setenv("IOS_SIM_USE_INSTALLED", "1")
-    assert ios_sim.main(["runtime"]) == 0
-    assert capsys.readouterr().out == RT + "iOS-27-3\n"  # 対応版があればそれを使う
-    simctl.images.clear()
-    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
-    simctl.add_runtime("IMG-DUO", "iOS-27-2-iPhone19-4", "27.2", "24B91016s")
-    assert ios_sim.main(["udid", "iphone"]) == 0
-    assert simctl.changes == [("create", "iPhone 18 Pro", IPHONE, RT + "iOS-27-2")]
-    assert ios_sim.main(["prune", "--apply"]) == 2  # 代用の版を基準に削除はしない
-    assert len(simctl.changes) == 1
+def test_devin_blueprint_installs_the_pinned_version(simctl, capsys):
+    """blueprint はリポジトリを取得する前に動くので、版を直接書いている。"""
+    assert ios_sim.main(["version"]) == 0
+    version = capsys.readouterr().out.strip()
+    text = (Path(__file__).resolve().parent.parent / ".devin" / "blueprint.yaml").read_text()
+    assert "xcodebuild -downloadPlatform iOS -buildVersion %s\n" % version in text
 
 
 def test_simctl_failure_is_not_reported_as_running_simulators(simctl, capsys, monkeypatch):
@@ -147,10 +129,9 @@ def test_simctl_failure_is_not_reported_as_running_simulators(simctl, capsys, mo
 # ── 標準端末 ───────────────────────────────────────────────────────────
 
 def test_udid_finds_the_device_on_the_standard_runtime(simctl, capsys):
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
-    simctl.add_device("iOS-27-2", "OLD", "iPhone 18 Pro", IPHONE, state="Booted")
-    simctl.add_device("iOS-27-3", "MAX", "iPhone 18 Pro Max", IPHONE + "-Max")
-    simctl.add_device("iOS-27-3", "STD", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-3", "NEWER", "iPhone 18 Pro", IPHONE, state="Booted")
+    simctl.add_device("iOS-27-2", "MAX", "iPhone 18 Pro Max", IPHONE + "-Max")
+    simctl.add_device("iOS-27-2", "STD", "iPhone 18 Pro", IPHONE)
     assert ios_sim.main(["udid", "iphone"]) == 0
     assert capsys.readouterr().out == "STD\n"
     assert simctl.changes == []
@@ -159,18 +140,33 @@ def test_udid_finds_the_device_on_the_standard_runtime(simctl, capsys):
 def test_udid_creates_the_device_when_absent(simctl, capsys):
     assert ios_sim.main(["udid", "ipad"]) == 0
     assert capsys.readouterr().out == "NEW-UDID\n"
-    assert simctl.changes == [("create", "iPad Pro 13-inch (M5)", IPAD, RT + "iOS-27-3")]
+    assert simctl.changes == [("create", "iPad Pro 13-inch (M5)", IPAD, RT + "iOS-27-2")]
+
+
+def test_duo_uses_the_first_regular_runtime_that_supports_it(simctl, capsys):
+    """iOS 27.2 の通常版は iPhone Duo に対応していない。"""
+    assert ios_sim.main(["udid", "duo"]) == 0
+    assert simctl.changes == [("create", "iPhone Duo", DT + "iPhone-Duo", RT + "iOS-27-3")]
+
+
+def test_duo_runtime_is_optional(simctl, capsys):
+    del simctl.images["IMG-273"]
+    assert ios_sim.main(["check"]) == 0
+    assert "未導入" in capsys.readouterr().out
+    assert ios_sim.main(["udid", "duo"]) == 2
+    assert "-buildVersion 27.3" in capsys.readouterr().err
 
 
 def test_named_device_is_separate_from_the_default_one(simctl, capsys):
-    simctl.add_device("iOS-27-3", "STD", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-2", "STD", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-3", "NEWER", "bookq-ci-tests", IPHONE)
     assert ios_sim.main(["udid", "iphone", "--name", "bookq-ci-tests"]) == 0
     assert capsys.readouterr().out == "NEW-UDID\n"
-    assert simctl.changes == [("create", "bookq-ci-tests", IPHONE, RT + "iOS-27-3")]
+    assert simctl.changes == [("create", "bookq-ci-tests", IPHONE, RT + "iOS-27-2")]
 
 
 def test_same_name_with_another_model_is_not_reused(simctl, capsys):
-    simctl.add_device("iOS-27-3", "WRONG", "bookq-ci-tests", IPHONE + "-Max")
+    simctl.add_device("iOS-27-2", "WRONG", "bookq-ci-tests", IPHONE + "-Max")
     assert ios_sim.main(["udid", "iphone", "--name", "bookq-ci-tests"]) == 0
     assert capsys.readouterr().out == "NEW-UDID\n"
 
@@ -178,46 +174,54 @@ def test_same_name_with_another_model_is_not_reused(simctl, capsys):
 # ── 標準外の検出と削除 ─────────────────────────────────────────────────
 
 def test_check_passes_and_names_the_extra_runtimes(simctl, capsys):
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
+    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
     simctl.add_runtime("IMG-W", "watchOS-27-2", "27.2", "24S118", platform="watchsimulator")
     assert ios_sim.main(["check"]) == 0
     out = capsys.readouterr().out
-    assert "標準外: iOS 27.2 (24B8117) 8.0GB" in out
-    assert "24S118" not in out
+    assert "標準外: iOS 27.0 (24A434) 8.0GB" in out
+    assert out.count("標準外: ") == 1  # Duo 用の 27.3 と watchOS は標準外ではない
     assert "ios_sim.py prune" in out
 
 
 def test_prune_without_apply_only_lists(simctl, capsys):
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
-    simctl.add_device("iOS-27-2", "OLD", "my-old-phone", IPHONE)
+    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
+    simctl.add_device("iOS-27-0", "OLD", "my-old-phone", IPHONE)
     assert ios_sim.main(["prune"]) == 0
     out = capsys.readouterr().out
-    assert "iOS 27.2 (24B8117)" in out and "my-old-phone" in out and "--apply" in out
+    assert "iOS 27.0 (24A434)" in out and "my-old-phone" in out and "--apply" in out
     assert simctl.changes == []
 
 
 def test_prune_apply_removes_extra_runtimes_and_their_devices_only(simctl):
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
+    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
     simctl.add_runtime("IMG-DUO", "iOS-27-2-iPhone19-4", "27.2", "24B91016s")
     simctl.add_runtime("IMG-W", "watchOS-27-2", "27.2", "24S118", platform="watchsimulator")
-    simctl.add_device("iOS-27-2", "OLD", "iPhone 18 Pro", IPHONE)
-    simctl.add_device("iOS-27-3", "STD", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-0", "OLD", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-2", "STD", "iPhone 18 Pro", IPHONE)
     assert ios_sim.main(["prune", "--apply"]) == 0
-    assert sorted(simctl.images) == ["IMG-273", "IMG-W"]
+    assert sorted(simctl.images) == ["IMG-272", "IMG-273", "IMG-W"]
     left = [d["udid"] for devs in simctl.devices.values() for d in devs]
     assert "STD" in left and "OLD" not in left
 
 
 def test_prune_apply_prepares_the_standard_devices_before_deleting(simctl, capsys):
     """消された端末の持ち主が、すぐ標準端末に移れるようにする。"""
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
-    simctl.add_device("iOS-27-2", "OLD", "my-old-phone", IPHONE)
-    simctl.add_device("iOS-27-3", "STD", "iPhone 18 Pro", IPHONE)
+    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
+    simctl.add_device("iOS-27-0", "OLD", "my-old-phone", IPHONE)
+    simctl.add_device("iOS-27-2", "STD", "iPhone 18 Pro", IPHONE)
     assert ios_sim.main(["prune", "--apply"]) == 0
     assert [c[:2] for c in simctl.changes] == [
         ("create", "iPad Pro 13-inch (M5)"), ("create", "iPhone Duo"),
         ("delete", "OLD"), ("runtime", "delete")]
     assert "iPhone 18 Pro (STD)" in capsys.readouterr().out
+
+
+def test_prune_apply_works_without_the_optional_duo_runtime(simctl):
+    del simctl.images["IMG-273"]
+    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
+    assert ios_sim.main(["prune", "--apply"]) == 0
+    assert sorted(simctl.images) == ["IMG-272"]
+    assert ("create", "iPhone Duo") not in [c[:2] for c in simctl.changes]
 
 
 @pytest.mark.parametrize("state", ["Booted", "Booting", "Shutting Down"])
@@ -231,57 +235,40 @@ def test_prune_apply_refuses_while_any_simulator_runs(simctl, capsys, state):
     assert simctl.changes == []
 
 
-def test_prune_apply_keeps_standard_devices_when_an_older_build_shares_the_version(simctl):
-    """27.3 の旧ビルドは、標準の 27.3 と同じ runtimeIdentifier を持つ。"""
-    simctl.add_runtime("IMG-273-OLD", "iOS-27-3", "27.3", "24C60")
-    simctl.add_device("iOS-27-3", "STD", "iPhone 18 Pro", IPHONE)
+def test_prune_never_touches_another_build_of_a_standard_version(simctl):
+    """同じ版の別ビルドは、標準端末と同じ runtimeIdentifier を持つ。"""
+    simctl.add_runtime("IMG-272-OLD", "iOS-27-2", "27.2", "24B8100")
+    simctl.add_device("iOS-27-2", "STD", "iPhone 18 Pro", IPHONE)
     assert ios_sim.main(["prune", "--apply"]) == 0
-    assert sorted(simctl.images) == ["IMG-273"]
-    assert [c for c in simctl.changes if c[0] == "delete"] == []
+    assert simctl.changes == []
 
 
 def test_prune_apply_refuses_while_parallel_test_clones_run(simctl, capsys, monkeypatch):
     """xcodebuild の並列テストの端末は別の端末セットにあり、list devices に出ない。"""
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
+    simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
     monkeypatch.setattr(ios_sim, "simulator_processes", lambda: ["123 launchd_sim XCTestDevices/CLONE"])
     assert ios_sim.main(["prune", "--apply"]) == 1
     assert "XCTestDevices/CLONE" in capsys.readouterr().err
     assert simctl.changes == []
 
 
-def test_prune_checks_again_right_before_deleting_the_runtime(simctl):
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
-    simctl.add_device("iOS-27-2", "OLD", "iPhone 18 Pro", IPHONE)
-    simctl.add_device("iOS-27-3", "STD", "iPhone 18 Pro", IPHONE)
-    real = ios_sim.simctl
-
-    def boot_after_device_delete(*args):
-        out = real(*args)
-        if args[0] == "delete":
-            simctl.devices[RT + "iOS-27-3"][0]["state"] = "Booted"
-        return out
-
-    ios_sim.simctl = boot_after_device_delete
-    assert ios_sim.main(["prune", "--apply"]) == 1
-    assert "IMG-272" in simctl.images
-
-
-def test_prune_stops_when_a_simulator_boots_midway(simctl, capsys):
+@pytest.mark.parametrize("boots_after, left", [("delete", 2), ("runtime", 1)])
+def test_prune_stops_when_a_simulator_boots_midway(simctl, monkeypatch, boots_after, left):
+    """端末を消した後と、ランタイムを 1 つ消した後のどちらで起動されても、次を消さない。"""
     simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
-    simctl.add_runtime("IMG-272", "iOS-27-2", "27.2", "24B8117")
-    simctl.add_device("iOS-27-3", "STD", "iPhone 18 Pro", IPHONE)
+    simctl.add_runtime("IMG-271", "iOS-27-1", "27.1", "24A900")
+    simctl.add_device("iOS-27-0", "OLD", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-2", "STD", "iPhone 18 Pro", IPHONE)
 
-    real = ios_sim.simctl
-
-    def boot_after_first_delete(*args):
-        out = real(*args)
-        if args[:2] == ("runtime", "delete"):
-            simctl.devices[RT + "iOS-27-3"][0]["state"] = "Booted"
+    def boot_midway(*args):
+        out = simctl(*args)
+        if args[0] == boots_after and "list" not in args:
+            simctl.devices[RT + "iOS-27-2"][0]["state"] = "Booted"
         return out
 
-    ios_sim.simctl = boot_after_first_delete
+    monkeypatch.setattr(ios_sim, "simctl", boot_midway)
     assert ios_sim.main(["prune", "--apply"]) == 1
-    assert len([c for c in simctl.changes if c[:2] == ("runtime", "delete")]) == 1
+    assert len({"IMG-270", "IMG-271"} & set(simctl.images)) == left
 
 
 def test_prune_with_nothing_extra(simctl, capsys):

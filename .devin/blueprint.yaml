@@ -31,9 +31,9 @@ initialize: |
   echo "PATH=$HOME/.local/bin:$PATH" >> $ENVRC
   $HOME/.local/bin/uv python install 3.12
   $HOME/.local/bin/uv run --python 3.12 --with playwright playwright install chromium
-  # 使用中の Xcode の SDK に対応するランタイムだけを入れる (標準: scripts/ios_sim.py)
-  if ! xcrun simctl list runtimes | grep -q "iOS $(xcrun --sdk iphonesimulator --show-sdk-version) "; then
-    xcodebuild -downloadPlatform iOS
+  # 標準の iOS だけを入れる (版は scripts/ios_sim.py の IOS と揃える)
+  if ! xcrun simctl list runtimes | grep -q "iOS 27.2 "; then
+    xcodebuild -downloadPlatform iOS -buildVersion 27.2
   fi
   brew install pipx sevenzip
   brew tap facebook/fb && brew install idb-companion

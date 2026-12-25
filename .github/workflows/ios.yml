@@ -63,9 +63,6 @@ jobs:
       # Workspace-local DerivedData so actions/cache can persist it —
       # the default ~/Library path is outside the checkout.
       DERIVED_DATA_PATH: ${{ github.workspace }}/.dd/ios
-      # The image can ship an Xcode whose matching iOS runtime is absent.
-      # Test on the newest bundled one rather than fetch ~8GB every run.
-      IOS_SIM_USE_INSTALLED: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -93,8 +90,10 @@ jobs:
 
       - name: Ensure iOS simulator runtime
         run: |
-          # Downloads only when the image has no usable iOS runtime at all.
-          python3 scripts/ios_sim.py runtime || xcodebuild -downloadPlatform iOS
+          # The iOS version is pinned in ios_sim.py to one the image ships,
+          # so this downloads (~8GB) only after the image drops it.
+          python3 scripts/ios_sim.py runtime ||
+            xcodebuild -downloadPlatform iOS -buildVersion "$(python3 scripts/ios_sim.py version)"
           python3 scripts/ios_sim.py check
 
       # The app compiles against iOS 27 SDK symbols

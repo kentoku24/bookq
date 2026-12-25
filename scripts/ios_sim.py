@@ -2,15 +2,15 @@
 """iOS テスト端末の標準 — 端末とランタイムをここだけで決める。
 
 Usage:
+  ./scripts/ios_sim.py version                       標準の iOS の版
   ./scripts/ios_sim.py runtime                       標準ランタイムの識別子
   ./scripts/ios_sim.py udid iphone|ipad|duo [--name N]
                                                      標準端末の UDID (無ければ端末を作る)
   ./scripts/ios_sim.py check                         標準の状態と、標準外の iOS ランタイム
   ./scripts/ios_sim.py prune [--apply]               標準外の iOS ランタイムとその端末を消す
 
-ランタイムは「使用中の Xcode の SDK に対応する 1 つだけ」。版は書かず simctl に聞く。
-1 つ約 8GB あるので、無くても自動でダウンロードはしない。
-例外は CI だけ: IOS_SIM_USE_INSTALLED=1 なら、対応する版が無いときに入っている最新を使う。
+iOS の版は、CI とローカルを揃えるために固定する。Xcode を更新しても変えない。
+ランタイムは 1 つ約 8GB あるので、無くても自動でダウンロードはしない。
 終了コード: 0 = OK / 1 = 起動中の Simulator があり削除を中止 / 2 = 標準ランタイムが無い /
             3 = simctl などの失敗
 背景: docs/superpowers/specs/2026-12-25-ios-test-device-standard-design.md
@@ -19,15 +19,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import subprocess
 import sys
 
-DEVICES = {  # 役割: (端末名, simctl の端末種別)
-    "iphone": ("iPhone 18 Pro", "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"),
-    "ipad": ("iPad Pro 13-inch (M5)", "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB"),
-    "duo": ("iPhone Duo", "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo"),
+IOS = "27.2"  # CI のイメージに入っている最新の版。上げ方は ios-simulator スキルの devices.md
+DUO_IOS = "27.3"  # iOS 27.2 の通常版ランタイムは iPhone Duo に対応していない
+
+DEVICES = {  # 役割: (端末名, simctl の端末種別, iOS の版)
+    "iphone": ("iPhone 18 Pro", "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", IOS),
+    "ipad": ("iPad Pro 13-inch (M5)",
+             "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB", IOS),
+    "duo": ("iPhone Duo", "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo", DUO_IOS),
 }
 
 
@@ -55,41 +57,29 @@ def simulator_processes():
     return result.stdout.splitlines()
 
 
-def version_key(version):
-    return [int(n) for n in version.split(".")]
+def runtime_id(version):
+    return "com.apple.CoreSimulator.SimRuntime.iOS-" + version.replace(".", "-")
 
 
-def standard_runtime(exact=False):
-    sdks = [s for s in query("runtime", "match", "list").values()
-            if s["platform"] == "com.apple.platform.iphoneos"]
-    if not sdks:
-        raise Stop(2, "使用中の Xcode に iOS SDK がありません。xcode-select -p を確認してください。")
-    sdk = max(sdks, key=lambda s: version_key(s["sdkVersion"]))
-    runtimes = query("list", "runtimes")["runtimes"]
-    for runtime in runtimes:
-        if runtime["buildversion"] == sdk["chosenRuntimeBuild"]:
-            if runtime["isAvailable"]:
-                return runtime
-            raise Stop(2, "標準ランタイム %s はありますが、使用できない状態です: %s\n"
-                          "  ほかのランタイムを消した直後なら、少し待ってからやり直してください。"
-                       % (runtime["name"], runtime.get("availabilityError", "理由不明")))
-    if os.environ.get("IOS_SIM_USE_INSTALLED") and not exact:
-        # iOS-27-2-iPhone19-4 のような機種専用のランタイムは除く。
-        usable = [r for r in runtimes
-                  if r["isAvailable"] and re.search(r"\.iOS-\d+-\d+$", r["identifier"])]
-        if usable:
-            newest = max(usable, key=lambda r: version_key(r["version"]))
-            print("iOS %s が無いので、入っている最新の %s を使います"
-                  % (sdk["sdkVersion"], newest["name"]), file=sys.stderr)
-            return newest
-    raise Stop(2, "標準ランタイム iOS %s がありません（使用中の Xcode の SDK に対応する版）。\n"
-                  "  約 8GB あるので自動では取得しません。取得するとき: xcodebuild -downloadPlatform iOS"
-               % sdk["sdkVersion"])
+def available_runtimes():
+    return {r["identifier"] for r in query("list", "runtimes")["runtimes"] if r["isAvailable"]}
+
+
+def standard_runtime(version=IOS):
+    found = [r for r in query("list", "runtimes")["runtimes"] if r["identifier"] == runtime_id(version)]
+    if any(r["isAvailable"] for r in found):
+        return runtime_id(version)
+    if found:
+        raise Stop(2, "標準ランタイム iOS %s はありますが、使用できない状態です: %s\n"
+                      "  ほかのランタイムを消した直後なら、少し待ってからやり直してください。"
+                   % (version, found[0].get("availabilityError", "理由不明")))
+    raise Stop(2, "標準ランタイム iOS %s がありません。\n  約 8GB あるので自動では取得しません。"
+                  "取得するとき: xcodebuild -downloadPlatform iOS -buildVersion %s" % (version, version))
 
 
 def device_udid(role, name=None):
-    runtime = standard_runtime()["identifier"]
-    default_name, device_type = DEVICES[role]
+    default_name, device_type, version = DEVICES[role]
+    runtime = standard_runtime(version)
     name = name or default_name
     for device in query("list", "devices")["devices"].get(runtime, []):
         if device["name"] == name and device["deviceTypeIdentifier"] == device_type:
@@ -97,10 +87,11 @@ def device_udid(role, name=None):
     return simctl("create", name, device_type, runtime).strip()
 
 
-def extra_images(runtime):
+def extra_images():
+    standard = {runtime_id(version) for _, _, version in DEVICES.values()}
     return [i for i in query("runtime", "list").values()
             if i["platformIdentifier"] == "com.apple.platform.iphonesimulator"
-            and i["build"] != runtime["buildversion"]]
+            and i["runtimeIdentifier"] not in standard]
 
 
 def describe(image):
@@ -108,10 +99,13 @@ def describe(image):
 
 
 def check():
-    runtime = standard_runtime()
-    print("標準ランタイム: %s (%s)" % (runtime["name"], runtime["buildversion"]))
-    print("標準端末: " + " / ".join("%s = %s" % (role, name) for role, (name, _) in DEVICES.items()))
-    extras = extra_images(runtime)
+    standard_runtime()
+    available = available_runtimes()
+    print("標準端末:")
+    for role, (name, _, version) in DEVICES.items():
+        missing = "" if runtime_id(version) in available else "（ランタイム未導入。使うときだけ取得する）"
+        print("  %s = %s / iOS %s%s" % (role, name, version, missing))
+    extras = extra_images()
     for image in extras:
         print("標準外: " + describe(image))
     if extras:
@@ -132,22 +126,21 @@ def refuse_if_running():
 
 
 def prune(apply):
-    runtime = standard_runtime(exact=True)
-    extras = extra_images(runtime)
+    standard_runtime()
+    extras = extra_images()
     if not extras:
         print("標準外の iOS ランタイムはありません")
         return
     if apply:
         refuse_if_running()
         # 消した端末を使っていた人がすぐ移れるよう、代わりを先に用意する。
-        print("代わりに使う標準端末 (%s):" % runtime["name"])
-        for role, (name, _) in DEVICES.items():
-            print("  %s = %s (%s)" % (role, name, device_udid(role)))
+        print("代わりに使う標準端末:")
+        available = available_runtimes()
+        for role, (name, _, version) in DEVICES.items():
+            if runtime_id(version) in available:
+                print("  %s = %s (%s) / iOS %s" % (role, name, device_udid(role), version))
     for image in extras:
-        devices = []
-        # 同じ版の別ビルドは識別子が同じ。その端末は標準ランタイムで動くので残す。
-        if image["runtimeIdentifier"] != runtime["identifier"]:
-            devices = query("list", "devices")["devices"].get(image["runtimeIdentifier"], [])
+        devices = query("list", "devices")["devices"].get(image["runtimeIdentifier"], [])
         print("%s: %s" % ("削除" if apply else "削除対象", describe(image)))
         for device in devices:
             print("  端末 %s (%s)" % (device["name"], device["udid"]))
@@ -164,6 +157,7 @@ def prune(apply):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="iOS テスト端末の標準")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="標準の iOS の版を出す")
     commands.add_parser("runtime", help="標準ランタイムの識別子を出す")
     commands.add_parser("check", help="標準の状態と、標準外の iOS ランタイムを出す")
     udid = commands.add_parser("udid", help="標準端末の UDID を出す (無ければ端末を作る)")
@@ -173,8 +167,10 @@ def main(argv=None):
     prune_parser.add_argument("--apply", action="store_true", help="実際に消す (無ければ一覧だけ)")
     args = parser.parse_args(argv)
     try:
-        if args.command == "runtime":
-            print(standard_runtime()["identifier"])
+        if args.command == "version":
+            print(IOS)
+        elif args.command == "runtime":
+            print(standard_runtime())
         elif args.command == "udid":
             print(device_udid(args.role, args.name))
         elif args.command == "check":
