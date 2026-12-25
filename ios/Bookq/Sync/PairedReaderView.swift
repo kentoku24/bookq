@@ -23,22 +23,24 @@ struct PairedReaderView: View {
                 PairBlackoutSurface()
                     .ignoresSafeArea()
             } else {
-                GeometryReader { geo in
-                    ZStack {
-                        Color.black
-                        content(in: geo.size)
-                    }
-                    .statusBarHidden(!showChrome)
-                    .overlay(alignment: .top) {
-                        if showChrome && !model.pairedReaderShowsOnlyMessage {
-                            chrome
+                ZStack {
+                    GeometryReader { geo in
+                        ZStack {
+                            Color.black
+                            content(in: geo.size)
                         }
                     }
+                    // Full-screen geometry (ReaderView parity): pages use every
+                    // point of the display; the chrome above is a sibling that
+                    // keeps its own safe-area insets (ReaderScreen layout).
+                    .ignoresSafeArea()
+                    if showChrome && !model.pairedReaderShowsOnlyMessage {
+                        chrome
+                            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                   alignment: .top)
+                    }
                 }
-                // Full-screen geometry (ReaderView parity): pages use every
-                // point of the display; the chrome overlay keeps its own
-                // safe-area insets automatically.
-                .ignoresSafeArea()
+                .statusBarHidden(!showChrome)
             }
         }
         .interactiveDismissDisabled(pair.isBlackedOut)
