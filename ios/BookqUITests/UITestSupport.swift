@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 
 /// Shared launch configuration for the Bookq UI tests.
@@ -37,18 +38,39 @@ enum UITestSupport {
     }()
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
+    /// `reset` starts from clean persisted state (`-uitestReset`); pass
+    /// `false` to relaunch on the data the previous launch left behind.
     /// `extraArguments` follow the standard ones (`-perfMonitor`).
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
+    static func launch(_ app: XCUIApplication, reset: Bool = true,
+                       extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
             // Every test method starts from clean persisted state —
             // positions/pair-sync/layout prefs would otherwise leak
             // between tests sharing one app install.
-            "-uitestReset",
-        ] + extraArguments
+        ] + (reset ? ["-uitestReset"] : []) + extraArguments
         app.launch()
+    }
+}
+
+/// The TEST_MODE server, seen from another device.
+enum Server {
+    /// Wipe the test server's reading positions (TEST_MODE-only hook) so a
+    /// relaunch or a new test never inherits another run's position.
+    static func forget(at server: String? = nil) async throws {
+        var c = URLComponents(string: server ?? UITestSupport.serverURL)!
+        // Nothing here may ever write to a real server.
+        precondition(c.host == "127.0.0.1" || c.host == "localhost")
+        c.path = "/api/v1/test-positions-reset"
+        var r = URLRequest(url: c.url!)
+        r.httpMethod = "DELETE"
+        let (_, answer) = try await URLSession.shared.data(for: r)
+        guard let http = answer as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
     }
 }
 
