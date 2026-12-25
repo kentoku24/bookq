@@ -56,6 +56,12 @@ struct MainTabView: View {
         tabs
         .environment(\.readerZoomNamespace, reduceMotion ? nil : zoomNamespace)
         .fullScreenCover(item: presentation) { cover($0) }
+        // Launch resume opens the book before the shelf can be seen: no
+        // slide-up for that presentation. `readerDidAppear` clears the flag
+        // so every later presentation and dismissal animates as before.
+        .transaction { transaction in
+            if model.readerOpenedAtLaunch { transaction.disablesAnimations = true }
+        }
         .onChange(of: readerOnScreen, initial: true) { _, on in
             model.setReaderPresented(on)
         }
@@ -150,15 +156,18 @@ struct MainTabView: View {
 
     @ViewBuilder
     private func cover(_ p: ReaderPresentation) -> some View {
-        switch p {
-        case .solo(let path, let fromStart):
-            ReaderScreen(path: path, startFromBeginning: fromStart)
-                .modifier(ReaderZoomTransition(
-                    sourceID: model.readerZoomSource,
-                    namespace: reduceMotion ? nil : zoomNamespace))
-        case .paired:
-            PairedReaderView()
+        Group {
+            switch p {
+            case .solo(let path, let fromStart):
+                ReaderScreen(path: path, startFromBeginning: fromStart)
+                    .modifier(ReaderZoomTransition(
+                        sourceID: model.readerZoomSource,
+                        namespace: reduceMotion ? nil : zoomNamespace))
+            case .paired:
+                PairedReaderView()
+            }
         }
+        .onAppear { model.readerDidAppear() }
     }
 }
 

@@ -77,6 +77,15 @@ final class PairStore: ObservableObject {
     var phase: PairPhase? { lastState?.phase }
     var bound: Bool { member != nil && status != .idle && status != .connecting }
 
+    /// Resume credentials are saved for the current persist key — a paired
+    /// session may reconnect at launch, so the launch resume stays on the
+    /// shelf and lets the pair flow present itself.
+    var hasSavedMember: Bool { credStore != nil }
+
+    /// The UserDefaults key the resume credentials are stored under
+    /// (read-only; tests seed a saved pair through it).
+    var memberPersistKey: String { persistKey() }
+
     /// Peer display info (the other member in presence).
     var peer: PairPresenceEntry? {
         guard let m = member, lastState != nil else { return nil }

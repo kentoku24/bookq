@@ -319,6 +319,73 @@ final class LibraryUITests: XCTestCase {
                          "grid did not drill down after a refresh")
     }
 
+    /// C7/C8 (#762): relaunching without reset opens the book being read at
+    /// the saved page without a tap, and closing it reveals the shelf.
+    func testRelaunchOpensTheBookBeingRead() async throws {
+        try await Server.forget()
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+
+        // Left 30% zone = forward → page 2.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+        let close = app.buttons["readerClose"]
+        _ = close.waitForNonExistence(timeout: 3)
+        if !close.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        expectCounter("2 / 3")
+        // The turn is saved 0.5 s after it lands.
+        try await Task.sleep(for: .seconds(1))
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // No taps: the reader opens on the saved page.
+        expectCounter("2 / 3")
+        app.assertExists(close, within: 15, "readerClose missing on the resumed reader")
+        close.tap()
+        app.assertGone(close, within: 10, "reader cover did not dismiss")
+        app.assertExists(tile("Series"), within: 30,
+                         "closing the resumed reader did not reveal the shelf")
+    }
+
+    /// C9 (#762): a book read to its last page is finished — relaunching
+    /// shows the shelf and never presents the reader.
+    func testRelaunchAfterTheLastPageShowsTheShelf() async throws {
+        try await Server.forget()
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+
+        let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+        left.tap()
+        try await Task.sleep(for: .seconds(1))
+        left.tap()
+        try await Task.sleep(for: .seconds(1))
+        let close = app.buttons["readerClose"]
+        _ = close.waitForNonExistence(timeout: 3)
+        if !close.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        expectCounter("3 / 3")
+        closeReader()
+        try await Task.sleep(for: .seconds(1))
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        app.assertExists(tile("Series"), within: 60,
+                         "shelf did not appear after relaunching a finished book")
+        try await Task.sleep(for: .seconds(2))
+        app.assertGone(app.buttons["readerClose"], within: 5,
+                       "readerClose exists after relaunching a finished book")
+        app.assertGone(counter, within: 5,
+                       "readerCounter exists after relaunching a finished book")
+    }
+
     /// spec 7.2: reading a volume puts it on the continue shelf at the
     /// top of the library root.
     func testContinueShelfAppearsAfterReading() throws {

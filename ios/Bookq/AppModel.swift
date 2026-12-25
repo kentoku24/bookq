@@ -19,7 +19,30 @@ final class AppModel: ObservableObject {
     /// paired reader derives from PairStore in the presentation host.
     /// Kept across session expiry: re-login returns to `.ready` and the
     /// host re-presents the reader at its saved page.
-    @Published var openReader: ReaderPresentation?
+    @Published var openReader: ReaderPresentation? {
+        didSet {
+            guard openReader != oldValue else { return }
+            if openReader == nil {
+                readerIdentity = nil
+                readerOpenedAtLaunch = false
+            } else if readerIdentity == nil {
+                readerIdentity = currentReaderIdentity()
+            }
+        }
+    }
+    /// Server + account the current solo reader belongs to. `didLogin()`
+    /// and `serverURLChanged()` drop a reader opened under another pair.
+    private struct ReaderIdentity: Equatable {
+        var server: String
+        var account: String?
+    }
+    private var readerIdentity: ReaderIdentity?
+    /// True until the reader opened by launch resume has appeared: the
+    /// presentation host skips the slide-up so the shelf never shows.
+    private(set) var readerOpenedAtLaunch = false
+    /// Only the first `boot()` of a process attempts the launch resume;
+    /// a later boot, or a sign-in, stays on the shelf.
+    private var launchResumeAttempted = false
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
@@ -457,13 +480,36 @@ final class AppModel: ObservableObject {
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
                              tappedAt: CFTimeInterval? = nil) {
         readerZoomSource = sourceID
+        readerOpenedAtLaunch = false
+        readerIdentity = currentReaderIdentity()
         openReader = .solo(path: path, fromStart: fromStart)
         if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
     }
 
     /// The solo cover was dismissed (close button or system gesture).
     func closeSoloReader() {
+        readerOpenedAtLaunch = false
         openReader = nil
+    }
+
+    /// The reader cover appeared — its launch presentation is over.
+    func readerDidAppear() {
+        if readerOpenedAtLaunch { readerOpenedAtLaunch = false }
+    }
+
+    private func currentReaderIdentity() -> ReaderIdentity {
+        ReaderIdentity(server: config.baseURL?.absoluteString ?? config.serverURLString,
+                       account: auth.user?.email)
+    }
+
+    /// A login or server switch invalidates a reader opened for another
+    /// server/account pair. Session expiry (logout before `didLogin`) is
+    /// not one: only these two entry points compare.
+    private func clearReaderIfIdentityChanged() {
+        guard openReader != nil else { return }
+        if readerIdentity != currentReaderIdentity() {
+            openReader = nil
+        }
     }
 
     /// The paired cover was dismissed by hand — remember its epoch.
@@ -579,6 +625,8 @@ final class AppModel: ObservableObject {
     /// stays time-boxed at 15 s (dead hosts blackhole TCP inside the
     /// default ~75 s connection timeout).
     func boot() async {
+        let isLaunchBoot = !launchResumeAttempted
+        launchResumeAttempted = true
         guard let api else { phase = .onboarding; return }
         bootError = nil
         #if DEBUG
@@ -592,6 +640,13 @@ final class AppModel: ObservableObject {
             }
         }
         #endif
+        // Launch resume: the tree snapshot, reading positions and hidden
+        // roots are already on the device, so decide and open before the
+        // probe and before `.ready` is published — no await in between.
+        if isLaunchBoot, openReader == nil,
+           let path = launchResumeTarget() {
+            presentLaunchResume(path)
+        }
         phase = .ready
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
         do {
@@ -621,6 +676,32 @@ final class AppModel: ObservableObject {
             bootError = error.localizedDescription
             print("[bookq] boot: probe failed → stays ready (offline): \(error)")
         }
+    }
+
+    /// The book to open at launch, from local state only — nil when the
+    /// judgement cannot be trusted (no server/account, no hidden-root
+    /// snapshot), a pair may reconnect at launch, or nothing qualifies.
+    private func launchResumeTarget() -> String? {
+        guard config.baseURL != nil, api != nil else { return nil }
+        guard auth.token != nil, let user = auth.user, !user.email.isEmpty else { return nil }
+        guard visibility.hasSnapshot else { return nil }
+        guard !pair.hasSavedMember else { return nil }
+        let records = progress.entries.map { path, entry in
+            ResumeOpenTarget.Record(path: path, page: entry.page,
+                                    total: entry.total, ts: entry.ts,
+                                    lastVisible: entry.lastVisible)
+        }
+        let tree = library?.tree ?? []
+        return ResumeOpenTarget.resolve(records: records, tree: tree) { [weak self] path in
+            self?.visibility.isHidden(path) ?? true
+        }
+    }
+
+    private func presentLaunchResume(_ path: String) {
+        readerZoomSource = nil
+        readerIdentity = currentReaderIdentity()
+        readerOpenedAtLaunch = true
+        openReader = .solo(path: path, fromStart: false)
     }
 
     /// Timeout marker for the boot probe.
@@ -669,6 +750,7 @@ final class AppModel: ObservableObject {
         configureAPI()
         offline.scopeChanged()
         progress.scopeChanged()
+        clearReaderIfIdentityChanged()
         Task { await boot() }
     }
 
@@ -715,6 +797,7 @@ final class AppModel: ObservableObject {
         visibility.signedIn(to: browseScope)
         offline.scopeChanged()
         progress.scopeChanged()
+        clearReaderIfIdentityChanged()
         phase = .ready
     }
 
