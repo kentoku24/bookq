@@ -106,6 +106,55 @@ final class PerfUITests: XCTestCase {
         XCTAssertGreaterThan(measured, 0, "no turn completed: \(summary)")
     }
 
+    /// Frames dropped while pages turn. `scripts/ios-perf-turns.sh` says what
+    /// to open and how far to go, and judges the one line printed per run;
+    /// without it (CI) there is nothing to measure.
+    ///
+    /// Every run starts over: nobody has read anything, the work opens on its
+    /// first page, `FORWARD` taps on the left edge and `BACK` on the right
+    /// follow half a second apart.
+    func testFrameDropsWhileTurning() throws {
+        guard let runs = Self.setting("BOOKQ_PERF_TURN_RUNS").flatMap(Int.init) else {
+            throw XCTSkip("only scripts/ios-perf-turns.sh runs this")
+        }
+        let work = try XCTUnwrap(Self.setting("BOOKQ_PERF_WORK"))
+        let forward = try XCTUnwrap(Self.setting("BOOKQ_PERF_FORWARD").flatMap(Int.init))
+        let back = try XCTUnwrap(Self.setting("BOOKQ_PERF_BACK").flatMap(Int.init))
+        XCUIDevice.shared.orientation = .portrait
+        for _ in 0..<runs {
+            app.terminate()
+            try fromServer("the server forgets") { try await Server.forget() }
+            UITestSupport.launch(app, extraArguments: ["-perfMonitor"])
+            // The tiles on the way down: 長編, then 長編/第1巻.
+            let levels = work.split(separator: "/")
+            for depth in 1...levels.count {
+                reveal(app.buttons["tile:" + levels.prefix(depth).joined(separator: "/")]).tap()
+            }
+            let counter = app.staticTexts["readerCounter"]
+            app.assertExists(counter, within: 60, "reader never opened")
+            XCTAssertTrue(counter.label.hasPrefix("1 / "), "opened on \(counter.label)")
+            pause(2)
+
+            let frame = app.frame
+            try Fingers(touches: (0..<(forward + back)).map {
+                let time = Double($0) * 0.5
+                return .init(from: CGPoint(x: frame.width * ($0 < forward ? 0.1 : 0.9),
+                                           y: frame.height / 2),
+                             to: nil, down: time, up: time + 0.04)
+            }).perform()
+
+            // The HUD follows the last landing within half a second.
+            pause(2)
+            let groups = Self.parse((app.staticTexts["perfHUD"].value as? String) ?? "")
+            func field(_ metric: String, _ key: String) -> String { groups[metric]?[key] ?? "-" }
+            tap(atX: 0.5)
+            let page = counter.waitForExistence(timeout: 10) ? counter.label : "-"
+            print("PERF_TURNS n=\(field("turn", "n")) drop=\(field("turn", "drop"))"
+                  + " turning=\(field("hitch", "turning"))"
+                  + " turnFrames=\(field("hitch", "turnFrames")) page=\(page)")
+        }
+    }
+
     /// The grid only holds the cells near the screen: scroll down until
     /// the tile exists and can be tapped.
     private func reveal(_ tile: XCUIElement) -> XCUIElement {

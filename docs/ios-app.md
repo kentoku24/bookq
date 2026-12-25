@@ -725,7 +725,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
 | めくり（`turn`）— 入力への応答 | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム。着地は含まない（タップ・キー・VoiceOver ではばねの着地、約 0.25 秒。上の「めくり」の節。スワイプではページングの減速の着地） |
 | 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
 | 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
-| hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |
+| hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す。件数は起動からの累計で、棚の表示や本を開く間も含む。めくりの間だけの件数は `turning`、その間に数えたフレームの数は `turnFrames`（めくる入力から帯の着地まで、指で帯を動かしてから着地まで） |
 
 - 「最初のフレーム」の時刻は、変化を置いたあとの最初の表示リンクのコールバックが
   準備するフレームの提示時刻（`targetTimestamp`）。めくりのばねの中で行き先が画面に
@@ -766,7 +766,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   p50、p95（ms）、warm / cold、捨てた数と、環境（リフレッシュレート・発熱・
   低電力モード）。0.5 秒ごとに、変わったときだけ書き換える。アクセシビリティ
   識別子は `perfHUD`、value は機械可読の要約
-  （`turn:n=…,p50=…,p95=…,warm=…,warmP95=…,cold=…,coldP95=…,drop=…,drop.<理由>=…;open:…;cover:…;hitch:…,msPerS=…;env:hz=…,thermal=…,lowPower=…`）。
+  （`turn:n=…,p50=…,p95=…,warm=…,warmP95=…,cold=…,coldP95=…,drop=…,drop.<理由>=…;open:…;cover:…;hitch:…,msPerS=…,turning=…,turnFrames=…;env:hz=…,thermal=…,lowPower=…`）。
 - ログ: 5 秒ごと（変わったとき）と前面を離れるときに、同じ要約を
   subsystem `dev.bookq.reader`・category `perf` の notice で出す。
   ```bash
@@ -802,6 +802,14 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
       -destination 'platform=iOS Simulator,name=iPhone 17' \
       -only-testing:BookqUITests/PerfUITests
   ```
+- めくりのコマ落ち: `scripts/ios-perf-turns.sh <蔵書> <シミュレータの UDID>`。
+  蔵書は下の fixture。Release の最適化のままビルドし、`長編/第1巻` を 1 ページ目から
+  開いて左端を 14 回・右端を 7 回、0.5 秒間隔で叩く計測を 3 回行う
+  （`PerfUITests/testFrameDropsWhileTurning`）。3 回とも 21 回のめくりを数え、
+  `8 / 24` で終わり、`turning` が 0、`turnFrames` が 210 以上なら終了コード 0。
+  蔵書が違えば 2、Mac の 1 分平均の負荷が 5 分待ってもコア数以下に下がらなければ
+  測らずに 3、それ以外は 1。サーバーは自分で起動して止め、シミュレータは作りも
+  消しもしない。
 - 決定的な fixture: `scripts/ios-perf-fixture.py`（依存は `uv` のスクリプト
   メタデータで Python 3.12・Pillow 13.0.0 に固定）。1200×1700 のグレースケール JPEG
   で、コマ枠・スクリーントーン・集中線・吹き出しを、パスの sha256 から作った種で
