@@ -320,6 +320,84 @@ final class VigilTests: XCTestCase {
         XCTAssertNil(shade.hitTest(middle, with: nil))
     }
 
+    /// An alert has a window of its own above the reader. The dark lies over
+    /// it like over everything, whichever of the two came first, and what
+    /// ends the dark does not answer it.
+    func testAnAlertWaitsUnderTheShade() async throws {
+        let scene = try appScene()
+        let theApps = scene.keyWindow
+        defer { theApps?.makeKey() }
+        let home = UIWindow(windowScene: scene)
+        windows.append(home)
+        for darkFirst in [false, true] {
+            let what = darkFirst ? "came in the dark" : "was there before"
+            let vigil = makeVigil()
+            let shade = ShadeWindow(in: scene, vigil: vigil)
+            windows.append(shade)
+            let session = await openBook(vigil)
+            let pager = ReaderPagerController(session: session, onClose: { XCTFail("closed") })
+            defer { pager.teardown() }
+            home.rootViewController = pager
+            home.makeKeyAndVisible()
+            XCTAssertTrue(pager.becomeFirstResponder())
+
+            let visibility = VisibilityStore(apiProvider: { nil })
+            visibility.showAll = true
+            let prompt = VisibilityPrompt(visibility: visibility, apiProvider: { nil })
+            let anchor = VisibilityAlert.Anchor(prompt, vigil: vigil)
+            home.addSubview(anchor)
+            func ask() async throws -> UIWindow {
+                prompt.ask("Book", hides: true)
+                let asked = await eventually { prompt.shown != nil }
+                XCTAssertTrue(asked, what)
+                return try XCTUnwrap(scene.windows.first { $0.windowLevel == .alert && !$0.isHidden })
+            }
+            let alert: UIWindow
+            if darkFirst {
+                await pass(300, until: vigil)
+                alert = try await ask()
+            } else {
+                alert = try await ask()
+                XCTAssertTrue(alert.isKeyWindow)
+                XCTAssertEqual(alert.gestureRecognizers?.contains { $0 is TouchWatcher }, true)
+                await pass(300, until: vigil)
+            }
+            XCTAssertGreaterThan(shade.windowLevel, alert.windowLevel)
+            let middle = CGPoint(x: shade.bounds.midX, y: shade.bounds.midY)
+            let atHome = await eventually { home.isKeyWindow }
+            XCTAssertTrue(atHome, "\(what): the first key would answer the alert")
+
+            // A key first, then a touch: each ends the dark and no more.
+            for byTouch in [false, true] {
+                if byTouch {
+                    await pass(300, until: vigil)
+                    let again = await eventually { home.isKeyWindow }
+                    XCTAssertTrue(again, what)
+                    XCTAssertTrue(shade.hitTest(middle, with: nil) === shade, what)
+                    let finger = UITouch()
+                    shade.touchesBegan([finger], with: nil)
+                    shade.touchesEnded([finger], with: nil)
+                } else {
+                    try press(UIKeyCommand.inputEscape, on: pager)
+                }
+                XCTAssertFalse(vigil.isAsleep, what)
+                XCTAssertNotNil(prompt.shown, "\(what): the alert was answered")
+                XCTAssertNil(shade.hitTest(middle, with: nil), "\(what): the alert cannot be touched")
+                let back = await eventually { alert.isKeyWindow }
+                XCTAssertTrue(back, "\(what): the alert does not get the keys")
+            }
+
+            prompt.close(try XCTUnwrap(prompt.shown))
+            XCTAssertTrue(home.isKeyWindow, what)
+            anchor.end()
+            anchor.removeFromSuperview()
+            let gone = await eventually { alert.isHidden }
+            XCTAssertTrue(gone, what)
+            session.close()
+            shade.isHidden = true
+        }
+    }
+
     // MARK: - Beginning and end
 
     func testClosingAndComingBackToTheFront() async throws {

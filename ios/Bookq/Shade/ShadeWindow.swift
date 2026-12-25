@@ -2,8 +2,8 @@ import BookqCore
 import SwiftUI
 import UIKit
 
-/// Black laid over the whole app — shelf, reader and whatever sheet is on
-/// top of them — for rooms in which the darkest setting of the screen is
+/// Black laid over the whole app — shelf, reader and whatever sheet or alert
+/// is on top of them — for rooms in which the darkest setting of the screen is
 /// still too bright.
 ///
 /// Touches go through it to the app, except while everybody is asleep: then
@@ -19,8 +19,9 @@ final class ShadeWindow: UIWindow {
         root = ShadeRoot(vigil: vigil)
         super.init(windowScene: scene)
         rootViewController = root
-        // Above the status bar, which would otherwise stay as bright as ever.
-        windowLevel = .statusBar + 1
+        // Above the status bar and the alerts, which would otherwise stay as
+        // bright as ever, and take the touch that is only to wake the screen.
+        windowLevel = .alert + 1
         backgroundColor = .clear
         isUserInteractionEnabled = false
         isMultipleTouchEnabled = true
