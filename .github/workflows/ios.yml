@@ -175,13 +175,18 @@ jobs:
       - name: Build synthetic library tree
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other /tmp/bookq-state
+          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other /tmp/bookq-state \
+            /tmp/dl/Series/x-chapters/a /tmp/dl/Series/x-chapters/b
           uv run --with pillow python - <<'PYEOF'
           from PIL import Image
           for i in range(3):
               Image.new("RGB", (80, 120), (i * 60, 0, 0)).save(f"/tmp/dl/Series/vol1/p{i:02d}.jpg")
           for i in range(2):
               Image.new("RGB", (80, 120), (0, i * 60, 0)).save(f"/tmp/dl/Series/vol2/p{i:02d}.jpg")
+          for folder, pages in (("a", 4), ("b", 2)):
+              for i in range(pages):
+                  Image.new("RGB", (80, 120), (0, 0, 60 + i * 30)).save(
+                      f"/tmp/dl/Series/x-chapters/{folder}/p{i:02d}.jpg")
           Image.new("RGB", (80, 120), (0, 0, 120)).save("/tmp/dl/Other/p00.jpg")
           PYEOF
 
