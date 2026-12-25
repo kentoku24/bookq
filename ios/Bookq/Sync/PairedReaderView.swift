@@ -78,6 +78,7 @@ struct PairedReaderView: View {
                     onZoomChange: { z in zoom.zoomChanged(z, on: key) },
                     onZoomSettled: { scale in zoom.settled(at: scale, on: key) }) {
                     RemoteImageView(url: url, contentMode: .fit, retryable: true,
+                                    asksAnew: true,
                                     resolutionScale: zoom.resolutionScale(for: key))
                         .background(Color.black)
                 }

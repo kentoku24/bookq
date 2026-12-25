@@ -82,24 +82,27 @@ final class ReaderUITests: XCTestCase {
         XCTFail("counter never became '\(text)' (was \(shown))", file: file, line: line)
     }
 
-    /// Starts over with no reading position on the device or the server, and
-    /// leaves none behind: these tests turn pages and rotate, and the next
-    /// one expects to open its book upright on page 1.
+    /// Starts over with no reading position and no bookmark on the device or
+    /// the server, and leaves none behind: these tests turn pages and rotate,
+    /// and the next one expects to open its book upright on page 1.
     private func startOver(extraArguments: [String] = []) throws {
         app.terminate()
-        try forgetPositions()
+        try forgetReading()
         addTeardownBlock {
             MainActor.assumeIsolated {
                 XCUIDevice.shared.orientation = .portrait
                 self.app.terminate()
-                try? self.forgetPositions()
+                try? self.forgetReading()
             }
         }
         UITestSupport.launch(app, extraArguments: extraArguments)
     }
 
-    private func forgetPositions() throws {
-        try fromServer("the server forgot every position") { try await Server.forget() }
+    private func forgetReading() throws {
+        try fromServer("the server forgot every position and note") {
+            try await Server.forget()
+            try await Server.forgetNotes()
+        }
     }
 
     /// Turns the device and waits until the reader shows the controls of
@@ -307,7 +310,7 @@ final class ReaderUITests: XCTestCase {
     }
 
     /// The app leaves the screen and comes back: it asks the server what
-    /// other devices have read since.
+    /// other devices have read and noted since.
     private func leaveAndReturn(meanwhile: () throws -> Void = {}) throws {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
@@ -580,6 +583,114 @@ final class ReaderUITests: XCTestCase {
         cell.tap()
         app.assertGone(overview, within: 10, "overview did not close after a jump")
         expectCounter("3 / 3")
+    }
+
+    // MARK: - Bookmarks
+
+    private var bookmark: XCUIElement { app.buttons["readerBookmarkBtn"] }
+
+    private func expectBookmark(_ value: String, _ message: String = "",
+                                file: StaticString = #filePath, line: UInt = #line) {
+        let match = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "readerBookmarkBtn", value)).firstMatch
+        app.assertExists(match, within: 20, "the bookmark button is not '\(value)' \(message)",
+                         file: file, line: line)
+    }
+
+    func testBookmarkedPageIsFoundThroughTheFilter() throws {
+        try startOver()
+        openVol1Reader()
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        expectBookmark("オフ")
+        bookmark.tap()
+        expectBookmark("オン")
+
+        let overview = element("readerOverview"), filter = app.buttons["overviewMarksOnly"]
+        func openOverview() {
+            app.buttons["readerOverviewBtn"].tap()
+            app.assertExists(overview, within: 10, "page overview did not open")
+        }
+        func closeOverview() {
+            app.buttons["overviewClose"].tap()
+            app.assertGone(overview, within: 10, "overview did not close")
+        }
+        func page(_ index: Int) -> XCUIElement { app.buttons["overviewCell:\(index)"] }
+        func expectFilter(_ name: String, line: UInt = #line) {
+            app.assertLabel("overviewMarksOnly", in: app.buttons, equals: name, within: 10, line: line)
+        }
+
+        openOverview()
+        app.assertLabel("overviewCell:1", in: app.buttons, equals: "2 ページ、しおり", within: 10)
+        XCTAssertEqual(page(0).label, "1 ページ")
+        expectFilter("しおりだけ")
+        filter.tap()
+        expectFilter("すべて")
+        app.assertGone(page(0), within: 10)
+        XCTAssertTrue(page(1).exists)
+        XCTAssertFalse(page(2).exists)
+        filter.tap()
+        expectFilter("しおりだけ")
+        app.assertExists(page(0), within: 10)
+
+        filter.tap()
+        app.assertGone(page(0), within: 10)
+        closeOverview()
+        openOverview()
+        app.assertExists(page(0), within: 10, "the overview opened filtered")
+        expectFilter("しおりだけ")
+        closeOverview()
+
+        bookmark.tap()
+        expectBookmark("オフ")
+        // A bookmark in another book counts for nothing here. It is on this
+        // device once the one that came with it shows.
+        try fromServer("another device bookmarked two books") {
+            try await Server.setBookmark(true, "Other/p00.jpg", "Series/vol1/p01.jpg")
+        }
+        try leaveAndReturn()
+        expectBookmark("オン", "with the bookmark of the other book")
+        bookmark.tap()
+        expectBookmark("オフ")
+        openOverview()
+        filter.tap()
+        app.assertExists(app.staticTexts["この巻にはまだしおりがありません"], within: 10)
+        for index in 0..<3 { XCTAssertFalse(page(index).exists, "page \(index)") }
+    }
+
+    func testBookmarkSurvivesARestart() throws {
+        try startOver()
+        openVol1Reader()
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        bookmark.tap()
+        expectBookmark("オン")
+        let arrived = try fromServer("the bookmark is on the server", within: 60) {
+            try await Server.waitsForBookmark("Series/vol1/p01.jpg")
+        }
+        XCTAssertTrue(arrived)
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app comes up in the book that was being read.
+        if !counter.waitForExistence(timeout: 20) { openVol1Reader() }
+        expectCounter("2 / 3")
+        expectBookmark("オン")
+    }
+
+    func testBookmarkFromAnotherDeviceArrives() throws {
+        try startOver()
+        openVol1Reader()
+        expectCounter("1 / 3")
+        expectBookmark("オフ")
+        for on in [true, false] {
+            try fromServer("another device changed the bookmark") {
+                try await Server.setBookmark(on, "Series/vol1/p00.jpg")
+            }
+            try leaveAndReturn()
+            expectBookmark(on ? "オン" : "オフ", "after the return to the front")
+        }
+        expectCounter("1 / 3")
     }
 
     /// Landscape single page shows the neighbours in the margins; a tap on

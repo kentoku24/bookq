@@ -54,6 +54,8 @@ final class ReaderSession {
         var fullTitle: @MainActor (String) -> String = { WorkTitle.lastComponent($0) }
         /// Opens another book in this reader's place; false when it did not.
         var openBook: @MainActor (ReaderHop) -> Bool = { _ in false }
+        /// nil = nothing is noted (tests).
+        var notes: ReaderNotesStore? = nil
     }
 
     // MARK: Tuning
@@ -224,6 +226,7 @@ final class ReaderSession {
     @ObservationIgnored private var sizeTasks: [Task<Void, Never>] = []
     /// Whose positions this reader reads and saves (`saveNow`).
     @ObservationIgnored private let progressScope: String
+    @ObservationIgnored private let notesScope: String?
     @ObservationIgnored private let selectionFeedback: UISelectionFeedbackGenerator
     @ObservationIgnored private let edgeFeedback: UIImpactFeedbackGenerator
 
@@ -235,6 +238,7 @@ final class ReaderSession {
         self.startFromBeginning = startFromBeginning
         startPage = hop?.page
         progressScope = deps.progress.lastScope
+        notesScope = deps.notes?.scope
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
         if let back = hop?.back, deps.canOffer(back.path) {
@@ -254,6 +258,12 @@ final class ReaderSession {
     var isLandscape: Bool { viewport.width > 0 && viewport.width >= viewport.height }
 
     var pipeline: ImagePipeline { deps.pipeline }
+
+    /// nil once they are another account's: a reader still on its way off the
+    /// screen must not write into them.
+    var notes: ReaderNotesStore? {
+        deps.notes.flatMap { $0.scope == notesScope ? $0 : nil }
+    }
 
     /// `N / M` — chapter-local when the work spans chapters, else over the
     /// whole work. Computed exactly as the previous reader did; UI tests

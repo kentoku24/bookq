@@ -59,7 +59,8 @@ extension ReaderSession.Dependencies {
                 return visibility.showAll || visibility.isCurrent
             },
             fullTitle: { [weak model] in WorkTitle.full($0, in: model?.library) },
-            openBook: { [weak model] in model?.openBook($0) == true })
+            openBook: { [weak model] in model?.openBook($0) == true },
+            notes: model.notes)
     }
 }
 
