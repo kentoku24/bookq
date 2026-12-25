@@ -97,12 +97,24 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var isCovered = false
 
     private struct Chase {
-        var motion: PagerChase
-        var lastTimestamp: CFTimeInterval?
-        var target: Int { motion.target }
+        var target: Int
     }
     private var chase: Chase?
-    private var displayLink: CADisplayLink?
+    /// Additive render-server springs carrying programmatic turns (taps,
+    /// keys, VoiceOver): each turn adds one from the model target back to
+    /// the old offset; they sum to one critically damped spring.
+    private static let springOmega: Double = 28
+    /// At 10.5 / omega less than a pixel is left to go.
+    private static let springFlightFactor: Double = 10.5
+    private var springSerial = 0
+    private var springKeys: Set<String> = []
+    private var springDelegates: [String: AnimationEnd] = [:]
+    private var springGeneration = 0
+    /// While the first spring of a turn has not committed yet, the
+    /// presentation layer still has no animation state; report where the
+    /// strip was before the turn instead of the jumped model offset.
+    private var springFallbackOffset: CGFloat = 0
+    private var springPresentationSeen = false
 
     private var zoomed = false
     private var resolutionFactor: CGFloat = 1
@@ -600,12 +612,18 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     private var visibleContentOffsetX: CGFloat {
-        let layer = pagerScrollView.layer
-        if layer.animationKeys()?.isEmpty == false, let presentation = layer.presentation() {
-            let shift = presentation.position.x - layer.position.x
-            return pagerScrollView.contentOffset.x - shift
+        guard !springKeys.isEmpty else {
+            return pagerScrollView.contentOffset.x
         }
-        return pagerScrollView.contentOffset.x
+        guard let presentation = pagerScrollView.layer.presentation() else {
+            return springFallbackOffset
+        }
+        let shift = presentation.position.x - pagerScrollView.layer.position.x
+        if shift == 0, !springPresentationSeen {
+            return springFallbackOffset
+        }
+        springPresentationSeen = true
+        return presentation.bounds.origin.x - shift
     }
 
     /// The focused spread's pages load first; off-screen neighbours wait
@@ -664,50 +682,80 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         #endif
         PerfMonitor.shared?.turningBegan()
         stopDeceleration()
-        var state = chase ?? Chase(motion: PagerChase(target: spread), lastTimestamp: nil)
-        state.motion.retarget(spread)
-        let position = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
-        let start = CGFloat(PagerChase.startPosition(from: Double(position), to: spread))
-        if abs(start - position) > 1e-6 {
-            setPagerOffset(offsetX(atPosition: start))
-            state.motion.restart()
+        let oldModelOffset = pagerScrollView.contentOffset.x
+        let visible = visibleSpreadPosition
+        let startSpread = CGFloat(PagerChase.startPosition(from: Double(visible), to: spread))
+        var fromModelOffset = oldModelOffset
+        if abs(startSpread - visible) > 1e-6 {
+            stopSpringAnimations()
+            let jumpOffset = offsetX(atPosition: startSpread)
+            setPagerOffset(jumpOffset)
+            fromModelOffset = jumpOffset
         }
-        chase = state
+        let targetOffset = strip.offsetX(of: spread)
+        let delta = targetOffset - fromModelOffset
+        chase = Chase(target: spread)
+        setPagerOffset(targetOffset)
         updatePriorities()
-        startDisplayLink()
+        if abs(delta) > 1e-6 {
+            if springKeys.isEmpty {
+                springFallbackOffset = fromModelOffset
+                springPresentationSeen = false
+            }
+            addSpring(from: delta)
+        } else {
+            finishChase(at: spread)
+        }
     }
 
-    fileprivate func chaseStep(_ link: CADisplayLink) {
-        guard var state = chase, strip.pitch > 0 else {
-            stopChase()
-            return
+    private var effectiveSpringOmega: Double {
+        #if DEBUG
+        slowTurn ? Self.springOmega * 0.3 : Self.springOmega
+        #else
+        Self.springOmega
+        #endif
+    }
+
+    private func addSpring(from delta: CGFloat) {
+        let omega = effectiveSpringOmega
+        let a = CASpringAnimation(keyPath: "position.x")
+        a.isAdditive = true
+        a.mass = 1
+        a.stiffness = CGFloat(omega * omega)
+        a.damping = CGFloat(2 * omega)
+        a.fromValue = delta
+        a.toValue = 0
+        a.duration = CFTimeInterval(Self.springFlightFactor / omega)
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120,
+                                                      preferred: 120)
+        springSerial += 1
+        let key = "turn-\(springSerial)"
+        let generation = springGeneration
+        let end = AnimationEnd { [weak self] in
+            self?.springDidEnd(key: key, generation: generation)
         }
-        // A tap on the pager mid-slide starts UIKit's own paging snap toward
-        // the page nearest then (often the one being left). Left running,
-        // it fought the slide and, outlasting it, dragged the strip back —
-        // the session followed (`reportNearestSpread`) and the tap's turn
-        // was undone. The slide owns the strip while it runs.
-        stopDeceleration()
-        let now = link.timestamp
-        let previous = state.lastTimestamp ?? (now - link.duration)
-        state.lastTimestamp = now
-        let target = Double(strip.offsetX(of: state.target))
-        // Exact step of a critically damped spring (BookqCore, tested):
-        // stable at any frame rate, a hitch is clamped to one 1/30 s step,
-        // and it settles without oscillating around the target spread. The
-        // state is the spring's own, never the pixel-rounded offset read
-        // back (`PagerChase`).
-        guard let offset = state.motion.step(offset: Double(pagerScrollView.contentOffset.x),
-                                             targetOffset: target,
-                                             dt: (now - previous) * chaseTimeScale) else {
-            finishChase(at: state.target)
-            PerfMonitor.shared?.checkReader(during: link)
-            return
+        springDelegates[key] = end
+        springKeys.insert(key)
+        a.delegate = end
+        pagerScrollView.layer.add(a, forKey: key)
+    }
+
+    private func springDidEnd(key: String, generation: Int) {
+        guard generation == springGeneration else { return }
+        springKeys.remove(key)
+        springDelegates[key] = nil
+        guard springKeys.isEmpty, let target = chase?.target else { return }
+        finishChase(at: target)
+    }
+
+    private func stopSpringAnimations() {
+        springGeneration &+= 1
+        for key in springKeys {
+            pagerScrollView.layer.removeAnimation(forKey: key)
         }
-        chase = state
-        setPagerOffset(CGFloat(offset))
-        // This frame's move is shown with the frame this callback prepares.
-        PerfMonitor.shared?.checkReader(during: link)
+        springKeys.removeAll()
+        springDelegates.removeAll()
+        springPresentationSeen = false
     }
 
     private func finishChase(at spread: Int) {
@@ -726,18 +774,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func stopChase() {
         chase = nil
-        displayLink?.invalidate()
-        displayLink = nil
-    }
-
-    private func startDisplayLink() {
-        guard displayLink == nil else { return }
-        let link = CADisplayLink(target: DisplayLinkProxy(owner: self),
-                                 selector: #selector(DisplayLinkProxy.tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120,
-                                                        preferred: 120)
-        link.add(to: .main, forMode: .common)
-        displayLink = link
+        stopSpringAnimations()
     }
 
     // MARK: - Zoom
@@ -821,9 +858,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// test's next gesture comes ~0.4 s after the last — about a whole
     /// turn — so this puts it mid-slide, with what it starts at real speed.
     private var slowTurn = ProcessInfo.processInfo.arguments.contains("-uitestSlowFirstTurn")
-    private var chaseTimeScale: Double { slowTurn ? 0.3 : 1 }
-    #else
-    private var chaseTimeScale: Double { 1 }
     #endif
 
     private func accessibilityTurn(_ intent: TapIntent) {
@@ -1091,7 +1125,11 @@ extension ReaderPagerController: UIScrollViewDelegate {
         // already points at the chase target, so measure the hand-over
         // against it and pull the session back if the strip is short of it.
         if let target = chase?.target {
+            let visual = visibleContentOffsetX
             stopChase()
+            stopDeceleration()
+            setPagerOffset(visual)
+            dragStartOffset = CGPoint(x: visual, y: 0)
             reportedSpread = target
             reportNearestSpread()
         }
@@ -1305,20 +1343,16 @@ final class PagerScrollView: UIScrollView {
     }
 }
 
-/// Breaks the CADisplayLink → target retain cycle.
-@MainActor
-private final class DisplayLinkProxy: NSObject {
-    weak var owner: ReaderPagerController?
 
-    init(owner: ReaderPagerController) {
-        self.owner = owner
+/// Runs a closure when a Core Animation spring finishes.
+private final class AnimationEnd: NSObject, CAAnimationDelegate {
+    let done: () -> Void
+
+    init(_ done: @escaping () -> Void) {
+        self.done = done
     }
 
-    @objc func tick(_ link: CADisplayLink) {
-        guard let owner else {
-            link.invalidate()
-            return
-        }
-        owner.chaseStep(link)
+    func animationDidStop(_ anim: CAAnimation, finished flag: Bool) {
+        done()
     }
 }

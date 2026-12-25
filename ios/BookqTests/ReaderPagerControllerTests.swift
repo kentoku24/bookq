@@ -146,7 +146,7 @@ final class ReaderPagerControllerTests: XCTestCase {
     }
 
     /// Hosts `controller` in a real window so animated turns run their
-    /// display link / additive spring instead of settling instantly.
+    /// additive render-server spring instead of settling instantly.
     @discardableResult
     private func host(_ controller: ReaderPagerController, size: CGSize) -> UIWindow {
         let scene = UIApplication.shared.connectedScenes

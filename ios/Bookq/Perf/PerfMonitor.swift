@@ -246,6 +246,11 @@ final class PerfMonitor {
     /// `targetTimestamp`, or the next refresh after now when the callback
     /// is late), and refresh the HUD and the log now and then.
     func tick(timestamp: CFTimeInterval, targetTimestamp: CFTimeInterval) {
+        let presentedAt = Self.presentation(timestamp: timestamp,
+                                            targetTimestamp: targetTimestamp)
+        // Turns slide in the render server; this link is the only per-frame
+        // callback that can notice the destination's pages arriving.
+        checkReader(presentedAt: presentedAt)
         if let frame = detector.observe(timestamp: timestamp, targetTimestamp: targetTimestamp) {
             frameInterval = frame.expected
             recorder.record(frame, turning: isTurning)
@@ -253,9 +258,7 @@ final class PerfMonitor {
                 signposter.emitEvent("Hitch", "\(frame.duration * 1000, format: .fixed(precision: 1)) ms")
             }
         }
-        finish(recorder.frame(start: timestamp,
-                              presentedAt: Self.presentation(timestamp: timestamp,
-                                                             targetTimestamp: targetTimestamp)))
+        finish(recorder.frame(start: timestamp, presentedAt: presentedAt))
         if let hud, timestamp - lastHUD >= Self.hudInterval {
             lastHUD = timestamp
             if recorder.revision != hudRevision || !hud.isShowing {
