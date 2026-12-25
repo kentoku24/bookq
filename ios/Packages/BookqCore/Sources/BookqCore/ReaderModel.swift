@@ -50,76 +50,18 @@ public func zoneAction(frac: Double, tapForwardLeft: Bool) -> ZoneAction {
     return .toggleChrome
 }
 
-/// Pure drag/commit math for the pager — unit-tested, no UIKit deps.
-///
-/// The pager is driven by a continuous spread position `pos` (CGFloat):
-/// integers are settled spreads, fractions are mid-turn. `floor(pos)` is
-/// always the top layer sliding right; `ceil(pos)` sits static beneath —
-/// forward (pos rising) slides the current spread off right revealing the
-/// next, backward (pos falling) slides the previous in from the right on
-/// top. One formula yields both directions, so finger reversals mid-drag
-/// need no direction lock: pos just follows the finger back through the
-/// origin.
+/// Where a released drag goes: the commit rule and the coast it is judged
+/// with — unit-tested, no UIKit deps. The drag itself, its rubber band and
+/// the slide belong to the pager's UIScrollView (`ReaderPagerController`).
 public enum PageTurnMath {
-    /// Horizontal travel (pt) before a drag locks its direction.
-    public static let decideDistance: CGFloat = 12
-    /// Damping applied to drags that point past the first/last spread.
-    public static let edgeRubber: CGFloat = 0.35
     /// Commit when the predicted end (flick) covers this fraction of the
     /// viewport width, or deliberate travel covers the web touchend
     /// threshold `min(10% width, 70pt)` (app.js — points ≈ CSS px).
     public static let commitPredictedFrac: CGFloat = 0.5
     public static let commitDistanceCap: CGFloat = 70
-    /// Soft resistance past a full-width travel while dragging.
-    public static let overshootDamping: CGFloat = 0.3
-    /// Base flip-through rate (spreads/sec) when `pos` chases
-    /// `posTarget` — must exceed a ~10 taps/s input burst or `pos`
-    /// falls behind permanently; the per-target ease (`dist/0.12`)
-    /// still lands single turns gently. Long jumps scale up ×(dist/3),
-    /// capped ×10.
-    public static let chaseSpreadsPerSecond: CGFloat = 12
-    /// `/view/?w=` width for in-flight pages — ~1.3× an iPhone's 3×
-    /// viewport, so fast-tier bitmaps decode ~4× cheaper than the
-    /// 2560px default while flip-through stays sharp enough to read
-    /// motion. Settled spreads upgrade to the full rendition.
-    public static let fastPageWidth = 1600
 
-    /// Direction verdict: nil until the drag is clearly horizontal
-    /// (|dx| > decideDistance and |dx| > |dy|). +1 = forward (drag right),
-    /// -1 = backward (drag left) — the manga/RTL convention shared with
-    /// the web touch handler (`dragPx > 0 → next`).
-    public static func dragDirection(dx: CGFloat, dy: CGFloat) -> Int? {
-        let ax = abs(dx), ay = abs(dy)
-        guard ax > decideDistance, ax > ay else { return nil }
-        return dx > 0 ? 1 : -1
-    }
-
-    /// Live drag → signed spread delta for `pos`. Odd-symmetric: positive
-    /// dx advances pos (forward), negative retreats it (backward); travel
-    /// past one viewport keeps moving at `overshootDamping` rate.
-    public static func dragDelta(dx: CGFloat, viewWidth: CGFloat) -> CGFloat {
-        guard viewWidth > 0 else { return 0 }
-        let p = dx / viewWidth
-        let a = abs(p)
-        let mag = a <= 1 ? a : 1 + (a - 1) * overshootDamping
-        return p < 0 ? -mag : mag
-    }
-
-    /// Rubber-band for `pos` against [lo, hi] spread bounds — inside
-    /// passthrough, overshoot damped at edgeRubber. Callers pass the
-    /// current chapter's spread range (`chapterSpreadRange`), which for
-    /// a single-chapter work IS the book edge [0, count-1] — web damps
-    /// `dragPx *= 0.35` past the chapter edge the same way.
-    public static func rangeClamp(_ p: CGFloat, lo: Int, hi: Int) -> CGFloat {
-        let l = CGFloat(lo), h = CGFloat(max(hi, lo))
-        if p < l { return l + (p - l) * edgeRubber }
-        if p > h { return h + (p - h) * edgeRubber }
-        return p
-    }
-
-    /// Release decision for a drag in continuous-pos space. Returns the
-    /// commit direction (+1 = forward/right, -1 = backward/left) or nil
-    /// to spring back. A flick (predicted end ≥ half the viewport) wins
+    /// Release decision for a drag: the commit direction (+1 =
+    /// forward/right, -1 = backward/left) or nil to spring back. A flick (predicted end ≥ half the viewport) wins
     /// over deliberate travel (web touchend `min(10% width, 70px)`);
     /// direction comes from the firing signal so a reversed flick
     /// commits the way it points.
@@ -365,24 +307,6 @@ public struct ReaderWork: Equatable {
         return CGSize(width: w, height: h)
     }
 
-    /// Landscape 1-page mode side previews (#496) — which spreads sit in
-    /// the margins for a continuous pager position `pos`. The pager's
-    /// active pair is {floor(pos), ceil(pos)}; the margins always show
-    /// the spreads just OUTSIDE that pair, so a mid-turn never exposes
-    /// the same page twice (sliding cell + margin preview). At rest
-    /// pos == i this yields prev=i-1 (right side, RTL) and next=i+1
-    /// (left side); a rubber-banded pos clamps to the edge spread's real
-    /// neighbours. nil = no neighbour on that side (book edge).
-    public static func neighborSpreads(pos: CGFloat, count: Int)
-        -> (prev: Int?, next: Int?) {
-        guard count > 0 else { return (nil, nil) }
-        let f = min(max(Int(floor(pos)), 0), count - 1)
-        let c = min(max(Int(ceil(pos)), 0), count - 1)
-        let prev = f - 1, next = c + 1
-        return (prev >= 0 ? prev : nil,
-                next < count ? next : nil)
-    }
-
     /// Landscape 1-page mode neighbour frames (#496) — each neighbour
     /// keeps its own single-page `spreadFit` size and sits `gap` pt
     /// outside the centred current page toward the screen edge (the
@@ -479,16 +403,5 @@ public struct ReaderWork: Equatable {
         let s = min(max(r.lo + val, r.lo), r.hi)
         guard spreads.indices.contains(s) else { return nil }
         return spreads[s].first
-    }
-
-    /// Next/prev spread navigation — `goNext`/`goPrev`.
-    public func nextSpreadFirstPage(after globalIdx: Int) -> Int? {
-        let s = spreadOf(globalIdx)
-        return s + 1 < spreads.count ? spreads[s + 1][0] : nil
-    }
-
-    public func prevSpreadFirstPage(before globalIdx: Int) -> Int? {
-        let s = spreadOf(globalIdx)
-        return s > 0 ? spreads[s - 1][0] : nil
     }
 }
