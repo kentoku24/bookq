@@ -106,6 +106,9 @@ final class CurlRenderer {
         let leaves = Array(scene.leaves.prefix(Self.maxLeaves))
         var frame = Frame(scene, leafCount: leaves.count, bendCount: pipelines.bendCount)
         let shapes = leaves.map { LeafShape($0, in: scene) }
+        let meshes = leaves.map { leaf in
+            leaf.pose.fold.strip(of: leaf.pose.sheet).map { SIMD2<Float>($0) }
+        }
         encoder.setVertexBytes(&frame, length: MemoryLayout<Frame>.stride, index: 1)
         encoder.setVertexBuffer(pipelines.bend, offset: 0, index: 3)
         encoder.setFragmentBytes(&frame, length: MemoryLayout<Frame>.stride, index: 1)
@@ -128,11 +131,11 @@ final class CurlRenderer {
         encoder.setFrontFacing(scene.direction == .rightToLeft ? .clockwise : .counterClockwise)
         encoder.setCullMode(.back)
         for i in leaves.indices.reversed() {
-            draw(leaves[i], shapes[i], index: i, isBack: false, with: encoder)
+            draw(leaves[i], shapes[i], meshes[i], index: i, isBack: false, with: encoder)
         }
         encoder.setCullMode(.front)
         for i in leaves.indices {
-            draw(leaves[i], shapes[i], index: i, isBack: true, with: encoder)
+            draw(leaves[i], shapes[i], meshes[i], index: i, isBack: true, with: encoder)
         }
     }
 
@@ -144,9 +147,8 @@ final class CurlRenderer {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
-    private func draw(_ leaf: CurlScene.Leaf, _ shape: LeafShape, index: Int, isBack: Bool,
-                      with encoder: any MTLRenderCommandEncoder) {
-        let points = leaf.pose.fold.strip(of: leaf.pose.sheet).map { SIMD2<Float>($0) }
+    private func draw(_ leaf: CurlScene.Leaf, _ shape: LeafShape, _ points: [SIMD2<Float>],
+                      index: Int, isBack: Bool, with encoder: any MTLRenderCommandEncoder) {
         guard points.count >= 4 else { return }
         var shape = shape
         var face = Face(leaf, index: index, isBack: isBack)

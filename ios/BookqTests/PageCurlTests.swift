@@ -88,6 +88,8 @@ final class PageCurlTests: XCTestCase {
         opened.append((session, controller))
         window.rootViewController = controller
         window.isHidden = false
+        controller.loadViewIfNeeded()
+        await wait("shaders") { controller.curl != nil }
         await session.load(viewport: size)
         XCTAssertEqual(session.loadState, .ready)
         layOut(controller, size)
@@ -329,6 +331,22 @@ final class PageCurlTests: XCTestCase {
         assertAtRest(session, controller, on: 6)
         curl.dragMoved(to: CGPoint(x: 200, y: 400))
         XCTAssertFalse(curl.isActive, "that touch is over")
+    }
+
+    /// Not the finger's drag but its tap, after a wobble: the page it has
+    /// just lifted goes over, and only that one.
+    func testTapThatWobbledStillTurnsAsPaper() async throws {
+        let (session, controller, curl) = try await openReader()
+        curl.dragBegan(at: CGPoint(x: 60, y: 400))
+        curl.dragMoved(to: CGPoint(x: 65, y: 401))
+        XCTAssertTrue(curl.isDragging)
+        session.turn(.next)
+        XCTAssertTrue(curl.isActive, "no cut")
+        XCTAssertEqual(curl.scene()?.leaves.count, 1)
+        curl.dragMoved(to: CGPoint(x: 66, y: 401))
+        curl.dragEnded(at: CGPoint(x: 66, y: 401), velocity: .zero)
+        await wait("turn") { !curl.isActive }
+        assertAtRest(session, controller, on: 4)
     }
 
     func testCommandWhileAPageIsHeldCutsToItsTarget() async throws {

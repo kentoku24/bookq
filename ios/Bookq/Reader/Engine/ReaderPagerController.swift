@@ -112,8 +112,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var chase: Chase?
     private var displayLink: CADisplayLink?
 
-    /// The turning pages. Made with the first layout; nil where the GPU
-    /// cannot draw them.
+    /// The turning pages; nil until the GPU is ready to draw them, or where
+    /// it cannot.
     private(set) var curl: PageCurl?
     /// Where on screen the tap was that is asking for a turn.
     private var tapHeight: CGFloat?
@@ -301,13 +301,17 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             return
         }
         if zoomed { resetZoom(animated: false) }
+        // A tap whose finger moved a page by a hair is a tap: that page goes
+        // on by itself. One held for longer keeps the finger, and the
+        // command cuts to its target.
+        let holdsPage = curl?.isDragging == true && touchPannedContent
         // `isDragging`, not `isTracking`: a tap-zone turn runs from the tap
         // recognizer while its own finger is still down on the pager
         // (`isTracking` is true until the scroll view sees the touch end),
         // so gating on tracking made every tap turn an instant cut.
         let animate = animated && view.window != nil
             && !UIAccessibility.isReduceMotionEnabled
-            && !pagerScrollView.isDragging && curl?.isDragging != true
+            && !pagerScrollView.isDragging && !holdsPage
         guard animate else {
             jump(to: spread)
             if animated { session.engineDidSettle(on: spread) }
@@ -576,10 +580,16 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     private func configureCurl() {
-        // Compiling the shaders for the GPU takes a moment the first time;
-        // the first layout, after the book's page list has loaded, finds
-        // them done.
-        Task.detached(priority: .userInitiated) { _ = CurlPipelines.shared }
+        // The first time, the GPU's driver compiles the shaders, which can
+        // take longer than a frame: never on the main thread. Pages slide
+        // until it is done — in practice, while the book still loads.
+        Task { [weak self] in
+            let pipelines = await Task.detached(priority: .userInitiated) {
+                CurlPipelines.shared
+            }.value
+            guard let self, let pipelines else { return }
+            self.installCurl(PageCurl(renderer: CurlRenderer(pipelines: pipelines), host: self))
+        }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(appWillResignActive),
                            name: UIApplication.willResignActiveNotification, object: nil)
@@ -606,15 +616,20 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                          background: CurlColour(background.uiColor), frame: CurlColour(frameColor))
     }
 
+    private func installCurl(_ made: PageCurl) {
+        made.pan.delegate = self
+        rootView.addSubview(made.view)
+        rootView.addGestureRecognizer(made.pan)
+        curl = made
+        guard layoutSize != .zero else { return }
+        // A strip that is sliding just now arrives first.
+        finishTurn()
+        layoutCurl()
+        updateTurnStyle()
+    }
+
     /// Part of every layout pass: the book as it lies open on the new strip.
     private func layoutCurl() {
-        if curl == nil, let pipelines = CurlPipelines.shared {
-            let made = PageCurl(renderer: CurlRenderer(pipelines: pipelines), host: self)
-            made.pan.delegate = self
-            rootView.addSubview(made.view)
-            rootView.addGestureRecognizer(made.pan)
-            curl = made
-        }
         guard let curl else { return }
         curl.view.frame = CGRect(origin: .zero, size: layoutSize)
         curl.setting = curlSetting
@@ -646,6 +661,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         setPagerOffset(strip.offsetX(of: spread))
         reportedSpread = spread
         updatePriorities()
+        // The first frame is out already, not in a display link's callback.
+        PerfMonitor.shared?.checkReader()
         if !turns { curlRested(on: spread) }
     }
 

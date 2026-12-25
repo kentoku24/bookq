@@ -158,6 +158,7 @@ final class PageCurl: NSObject {
             layout(of: spread < book.target ? book.target - 1 : book.target)
                 .map { (Double(y) - $0.front.minY) / $0.front.height }
         }
+        drag = nil   // its touch has become a command
         pull = .init(displacement: 0, velocity: 0)
         book.turn(to: spread, hold: min(max(hold ?? Self.defaultHold, 0), 1))
         faced = spread
