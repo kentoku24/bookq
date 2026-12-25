@@ -337,7 +337,7 @@ xcodebuild build-for-testing \
   -resultBundlePath "$RESULTS/build.xcresult" || exit 1
 
 # The boot usually finished during the build; wait (bounded) for the
-# cases where it did not — the test clones need a Booted device.
+# cases where it did not — the tests need a Booted device.
 for _ in $(seq 1 48); do
   kill -0 "$BSPID" 2>/dev/null || break
   sleep 5
@@ -358,10 +358,9 @@ if ! out="$(xcrun simctl keychain "$UDID" reset 2>&1)"; then
   echo "WARN: simctl keychain reset failed: $out"
 fi
 
-# Drop the app + test-bundle containers so clones inherit clean state —
+# Drop the app + test-bundle containers so the run starts clean —
 # replaces the old full-device erase (a no-op when IOS_SIM_ERASE=1 ran).
-# The .xctrunner id covers the auto-generated UI-test runner for the
-# non-parallel edge case. On a Booted device uninstall is a silent no-op
+# The .xctrunner id covers the auto-generated UI-test runner. On a Booted device uninstall is a silent no-op
 # when the bundle is absent; the only realistic failure is the device
 # not being Booted — surface that instead of swallowing it silently.
 for bid in dev.bookq.reader dev.bookq.reader.tests dev.bookq.reader.uitests \
@@ -410,13 +409,10 @@ if [ "$INJECTED" != 1 ]; then
 fi
 
 # One test-without-building invocation runs BOTH bundles from the
-# xctestrun (BookqTests + BookqUITests) in a single clone session —
-# halves the clone-creation surface where the "device remained in
-# Creating state" flake lives, and skips a second device setup.
-# Parallel testing stays ON (the default): the per-run device clone is
-# the test-isolation boundary — running directly on the booted device
-# lets app/UserDefaults state leak between suites (ProgressSyncTests
-# fail on leftovers from UI-test runs).
+# xctestrun (BookqTests + BookqUITests), directly on the device. Parallel
+# testing, the default, boots two clones beside it: three simulators on
+# the 3 cores of the CI runner. In one job of six the app then failed to
+# launch or to answer (#688), and the tests took no less time.
 #
 # Retry ONCE, and only when the failure looks infrastructural — real
 # assertion failures must never get a second chance to pass. Console
@@ -424,19 +420,21 @@ fi
 # "does not have a process ID" / "Failed to terminate" are recorded
 # only inside the xcresult, so failure messages there are inspected as
 # a second signal: retry only when EVERY recorded failure is
-# launch/transport-class.
+# launch/transport-class. The bare word "CoreSimulator" is no signature:
+# it is in the path of every simulator runtime, which any run may print.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  grep -qE "Failed to clone device|com\.apple\.CoreSimulator|CoreSimulatorService|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
 INFRA = re.compile(
     r"does not have a process ID|[Ff]ailed to launch|[Uu]nable to launch|"
     r"[Ff]ailed to terminate|[Ll]ost connection|[Ff]ailed to install|"
-    r"testmanagerd|process exited", re.I)
+    r"testmanagerd|process exited|"
+    r"[Ff]ailed to get (background assertion|launch progress)", re.I)
 try:
     root = json.load(sys.stdin)
 except Exception:
@@ -458,6 +456,7 @@ for attempt in 1 2; do
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
+      -parallel-testing-enabled NO \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
     exit 0
   fi
@@ -465,7 +464,7 @@ for attempt in 1 2; do
     echo "== test failures (not infra) — no retry"
     exit 1
   fi
-  [ "$attempt" -eq 1 ] || break
+  [ "$attempt" -eq 1 ] || { echo "== infra error on attempt $attempt too — giving up"; break; }
   echo "== infra error on attempt $attempt — retrying once"
   # xcodebuild refuses to reuse an existing -resultBundlePath; the
   # attempt-1 bundle holds only the infra failure, so drop it.
