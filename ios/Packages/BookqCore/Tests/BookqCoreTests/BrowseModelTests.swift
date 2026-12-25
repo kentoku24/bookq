@@ -53,6 +53,86 @@ final class BrowseModelTests: XCTestCase {
         XCTAssertEqual(hit?.name, "wrap/x")
     }
 
+    // MARK: browse parent chain — tree-aware, never splits flattened names
+
+    func testBrowsePathToParentDeepNest() {
+        let tree = [folder("group", children: [
+            folder("deep_series", children: [
+                folder("vol1", children: [image("p1")]),
+            ]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "group/deep_series/vol1", in: tree),
+            ["group", "group/deep_series"]
+        )
+    }
+
+    func testBrowsePathToParentFlattenedChild() {
+        let tree = [folder("wrap", children: [
+            folder("inner/vol1", children: [image("p1")]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "wrap/inner/vol1", in: tree),
+            ["wrap"]
+        )
+    }
+
+    func testBrowsePathToParentRootFlattenedLeafIsRoot() {
+        let tree = [folder("Series/vol1", children: [image("p1")])]
+        XCTAssertEqual(BrowseModel.browsePathToParent(of: "Series/vol1", in: tree), [])
+    }
+
+    func testBrowsePathToParentMissingPathFallsBackToLiveAncestor() {
+        let tree = [folder("wrap", children: [
+            folder("inner/vol1", children: [image("p1")]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "wrap/inner/vol2", in: tree),
+            ["wrap"]
+        )
+    }
+
+    func testBrowsePathToParentEmptyPathIsRoot() {
+        let tree = [folder("Series", children: [folder("vol1", children: [image("p1")])])]
+        XCTAssertEqual(BrowseModel.browsePathToParent(of: "", in: tree), [])
+    }
+
+    /// A deleted volume's nearest live ancestor can be an image-only leaf —
+    /// a work that no longer drills down. Landing there would render an
+    /// empty level (images are never folder tiles), so the chain must drop
+    /// to that leaf's own parent instead.
+    func testBrowsePathToParentMissingPathSkipsImageOnlyAncestor() {
+        let tree = [folder("Series", children: [image("p1")])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "Series/vol1", in: tree),
+            []
+        )
+    }
+
+    func testBrowsePathToParentMissingPathSkipsNestedImageOnlyAncestor() {
+        let tree = [folder("group", children: [
+            folder("Series", children: [image("p1")]),
+            folder("Other", children: [image("p2")]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "group/Series/vol1", in: tree),
+            ["group"]
+        )
+    }
+
+    /// A mixed fallback ancestor (own images + subfolders) still drills
+    /// down, so it remains a valid landing level.
+    func testBrowsePathToParentMissingPathKeepsMixedAncestor() {
+        let tree = [folder("Series", children: [
+            image("cover"),
+            folder("vol2", children: [image("p1")]),
+        ])]
+        XCTAssertEqual(
+            BrowseModel.browsePathToParent(of: "Series/vol1", in: tree),
+            ["Series"]
+        )
+    }
+
     // MARK: level entries & self tiles
 
     func testSelfTilesMixedOnly() {

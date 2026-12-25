@@ -72,4 +72,34 @@ final class ReaderUITests: XCTestCase {
         app.assertExists(tile("Series/vol1"), within: 30,
                          "browse level did not restore after reader close")
     }
+
+    /// Regression for the resume entry point: opening from the root pill
+    /// leaves an empty nav stack underneath the cover, but close must still
+    /// land on the work's containing folder rather than the root.
+    func testResumeReaderCloseLandsInContainingFolder() throws {
+        _ = openVol1Reader()
+        app.buttons["readerClose"].tap()
+        app.assertGone(app.buttons["readerClose"], within: 10,
+                       "initial reader cover did not dismiss")
+        app.assertExists(tile("Series/vol1"), within: 30,
+                         "initial close did not return to Series")
+
+        let back = app.navigationBars.buttons.element(boundBy: 0)
+        app.assertExists(back, within: 10, "Series back button missing")
+        back.tap()
+        let resume = app.buttons["resumePill"]
+        app.assertExists(resume, within: 30,
+                         "resume pill never appeared on the root level")
+        resume.tap()
+        app.assertExists(app.staticTexts["readerCounter"], within: 60,
+                         "resume pill did not reopen the reader")
+
+        app.buttons["readerClose"].tap()
+        app.assertGone(app.buttons["readerClose"], within: 10,
+                       "resume reader cover did not dismiss")
+        app.assertExists(tile("Series/vol1"), within: 30,
+                         "resume close did not land in the containing folder")
+        app.assertExists(tile("Series/vol2"), within: 15,
+                         "containing folder did not render both volumes")
+    }
 }

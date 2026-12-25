@@ -214,6 +214,7 @@ struct LibraryView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("resumePill")
         }
     }
 

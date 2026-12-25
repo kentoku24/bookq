@@ -141,6 +141,15 @@ public enum PairReaderGate {
     public static func closeSignalsSelecting(_ phase: PairPhase?) -> Bool {
         phase == .reading
     }
+
+    /// Whether a close in this phase may reveal the shared work's parent
+    /// folder. `selecting` carries no current work — its projection is nil
+    /// but the stale manifest survives, so an unguarded close would navigate
+    /// to the PREVIOUS work's folder. `waiting` holds no committed work
+    /// either; ended/idle never present the cover in the first place.
+    public static func closeRevealsWork(_ phase: PairPhase?) -> Bool {
+        phase == .reading || phase == .loading || phase == .paused
+    }
 }
 
 /// STATE.presence entry.

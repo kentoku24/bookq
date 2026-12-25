@@ -128,13 +128,18 @@ struct ReaderView: View {
         }
     }
 
+    private func closeReader() {
+        model.showContainingFolder(forWork: path)
+        dismiss()
+    }
+
     private func errorView(_ msg: String) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.largeTitle).foregroundStyle(.white)
             Text(msg).foregroundStyle(.white).font(.footnote)
                 .multilineTextAlignment(.center)
-            Button("閉じる") { dismiss() }.buttonStyle(.borderedProminent)
+            Button("閉じる") { closeReader() }.buttonStyle(.borderedProminent)
         }
         .padding()
     }
@@ -462,7 +467,7 @@ struct ReaderView: View {
     private var portraitChrome: some View {
         VStack {
             HStack {
-                Button { dismiss() } label: {
+                Button { closeReader() } label: {
                     Image(systemName: "xmark")
                         .padding(10)
                         .background(.black.opacity(0.5), in: Circle())
@@ -632,7 +637,7 @@ struct ReaderView: View {
     /// turn pages.
     private var leftRailColumn: some View {
         VStack(spacing: 12) {
-            Button { dismiss() } label: {
+            Button { closeReader() } label: {
                 Image(systemName: "xmark")
                     .padding(10)
                     .background(.black.opacity(0.5), in: Circle())
