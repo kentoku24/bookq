@@ -155,7 +155,6 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertNil(PagerStrip(count: 0, pitch: 273, direction: .rightToLeft)
             .materializedSpreads(around: 0))
         XCTAssertNil(strip.materializedSpreads(around: .nan))
-        XCTAssertEqual(strip.peekWindowHalfWidth, 409.5, accuracy: 1e-9)
     }
 
     /// A tap on a peeking neighbour turns one step toward its side of the

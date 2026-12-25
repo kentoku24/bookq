@@ -61,6 +61,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private var strip = PagerStrip(count: 0, pitch: 0, direction: .rightToLeft)
     private var pageInset: CGFloat = 0
+    /// Peek strip: slot width of each spread (its page's fitted width plus
+    /// the gutter), measured when first needed. Kept while the strip moves,
+    /// so a page that loads under the finger does not shift the others.
+    private var peekWidths: [Int: CGFloat] = [:]
     #if DEBUG
     /// Programmatic turns that slid to rest (read via `-uitestTurnProbe`).
     private var slidTurns = 0
@@ -303,6 +307,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         for (s, view) in spreadViews where work.spreads[safe: s] == view.pages {
             configure(view, spread: s, in: work)
         }
+        // A finger that merely rests on the screen (`isTracking`) does not
+        // hold this up: nothing would come after it to catch up.
+        if peekActive, chase == nil, !pagerScrollView.isDragging,
+           !pagerScrollView.isDecelerating {
+            remeasurePeekStrip()
+        }
         // The peek pitch follows the current page's width; re-fit once the
         // strip is at rest (never under a moving finger). Only for the
         // page's own shape: the guess that stands in for a page that has
@@ -331,8 +341,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     /// Slot geometry for `size`. Normal: one slot per screen plus the
     /// gutter. Landscape single-page peek: the slot is the focused page's
-    /// fitted width + 10 pt and the pager sits centred with that width, so
-    /// the neighbours show in the side margins and move with the strip.
+    /// fitted width + the gutter and the pager sits centred with that
+    /// width, so the neighbours show in the side margins and move with the
+    /// strip (`placePeekSpreads`).
     private func geometry(for size: CGSize, focus spread: Int) -> Geometry {
         let work = session.work
         let count = work?.spreads.count ?? 0
@@ -379,6 +390,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         strip = g.strip
         pageInset = g.inset
         peekActive = g.peek
+        peekWidths = [:]
         rootView.routesMarginTouchesToPager = g.peek
         pagerScrollView.frame = g.pagerFrame
         pagerScrollView.contentSize = CGSize(width: strip.contentWidth, height: size.height)
@@ -417,21 +429,95 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
     }
 
-    /// Covers the screen beyond `PagerStrip.peekWindowHalfWidth` while the
+    // MARK: Peek strip
+
+    /// The scroll view pages by one width (`strip.pitch`, the focused
+    /// page's), but pages differ in width: each gets a slot of its own
+    /// size, side by side, and the strip's position (2.4 = 40% of the way
+    /// from spread 2 to 3) says how far they have moved. With pages of one
+    /// width these are exactly the uniform slots (`slotFrame`).
+    private func placePeekSpreads(at position: CGFloat) {
+        let base = position.rounded(.down)
+        let moved = (position - base) * peekStep(after: Int(base))
+        let centre = pagerScrollView.bounds.midX
+        // Higher spreads lie to the left in a right-to-left book.
+        let ahead: CGFloat = strip.direction == .rightToLeft ? -1 : 1
+        for (s, view) in spreadViews {
+            var distance = -moved
+            if s > Int(base) {
+                for i in Int(base)..<s { distance += peekStep(after: i) }
+            } else {
+                for i in s..<Int(base) { distance -= peekStep(after: i) }
+            }
+            let width = peekWidth(s)
+            view.frame = CGRect(x: centre + ahead * distance - width / 2, y: 0,
+                                width: width, height: layoutSize.height)
+        }
+    }
+
+    private func peekWidth(_ s: Int) -> CGFloat {
+        if let width = peekWidths[s] { return width }
+        guard s >= 0, let page = session.work?.spreads[safe: s]?.first else { return strip.pitch }
+        let fit = ReaderWork.spreadFit(ars: [session.aspectRatio(ofPage: page)],
+                                       gap: 2 * pageInset, in: layoutSize)
+        let width = fit.width + 2 * pageInset
+        peekWidths[s] = width
+        return width
+    }
+
+    /// Distance between the centres of spreads `s` and `s + 1`; past either
+    /// end of the book, where the strip only bounces, the uniform one.
+    private func peekStep(after s: Int) -> CGFloat {
+        guard s >= 0, s + 1 < strip.count else { return strip.pitch }
+        return (peekWidth(s) + peekWidth(s + 1)) / 2
+    }
+
+    /// The pages near a resting strip may have a known shape by now. Only
+    /// moves the views there are: this also runs from inside
+    /// `updateVisibleSpreads`, when a page it configures is in memory.
+    private func remeasurePeekStrip() {
+        let position = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
+        guard strip.count > 0, strip.pitch > 0, position.isFinite else { return }
+        peekWidths = [:]
+        placePeekSpreads(at: position)
+        updateCurtains()
+    }
+
+    /// From the centre of the screen to the outer edge of the neighbour on
+    /// one side, resting on `s` — at an end of the book as if there were one.
+    private func peekReach(from s: Int, towardNext: Bool) -> CGFloat {
+        let own = peekWidth(min(max(s, 0), strip.count - 1))
+        let neighbour = towardNext ? s + 1 : s - 1
+        return own / 2 + ((0..<strip.count).contains(neighbour) ? peekWidth(neighbour) : own)
+    }
+
+    /// Covers the screen beyond the current page's two neighbours while the
     /// peek strip shows at 1× — not while zoomed in (the content is scaled
     /// and the bands would hide it), nor under a pinch below 1× on its way
     /// to the overview (the shrinking strip pulls the pages two away in,
-    /// and fixed bands would cut them straight down).
+    /// and fixed bands would cut them straight down). Between two spreads
+    /// each band is on its way from one resting place to the other.
     private func updateCurtains() {
-        let width = layoutSize.width
         let atOneX = abs(zoomScrollView.zoomScale - 1) <= 0.01
-        let side = peekActive && atOneX
-            ? max(0, width / 2 - strip.peekWindowHalfWidth) : 0
-        leftCurtain.isHidden = side <= 0
-        rightCurtain.isHidden = side <= 0
-        guard side > 0 else { return }
-        leftCurtain.frame = CGRect(x: 0, y: 0, width: side, height: layoutSize.height)
-        rightCurtain.frame = CGRect(x: width - side, y: 0, width: side,
+        let position = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
+        guard peekActive, atOneX, strip.count > 0, position.isFinite else {
+            leftCurtain.isHidden = true
+            rightCurtain.isHidden = true
+            return
+        }
+        let base = position.rounded(.down)
+        func side(towardNext: Bool) -> CGFloat {
+            let here = peekReach(from: Int(base), towardNext: towardNext)
+            let next = peekReach(from: Int(base) + 1, towardNext: towardNext)
+            return max(0, layoutSize.width / 2 - (here + (next - here) * (position - base)))
+        }
+        let nextIsLeft = strip.direction == .rightToLeft
+        let left = side(towardNext: nextIsLeft)
+        let right = side(towardNext: !nextIsLeft)
+        leftCurtain.isHidden = left <= 0
+        rightCurtain.isHidden = right <= 0
+        leftCurtain.frame = CGRect(x: 0, y: 0, width: left, height: layoutSize.height)
+        rightCurtain.frame = CGRect(x: layoutSize.width - right, y: 0, width: right,
                                     height: layoutSize.height)
     }
 
@@ -456,6 +542,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             configure(view, spread: s, in: work)
             pagerScrollView.addSubview(view)
             spreadViews[s] = view
+        }
+        if peekActive {
+            placePeekSpreads(at: raw)
+            updateCurtains()
         }
     }
 
@@ -524,6 +614,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         if peekActive,
            abs(geometry(for: layoutSize, focus: reportedSpread).strip.pitch - strip.pitch) > 0.5 {
             layoutStrip(size: layoutSize, target: reportedSpread)
+        } else if peekActive {
+            remeasurePeekStrip()
         }
     }
 
@@ -828,7 +920,8 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
             let point = recognizer.location(in: pagerScrollView)
             let slot = pagerScrollView.bounds
             if point.x < slot.minX || point.x > slot.maxX,
-               strip.spread(atContentX: point.x) != nil {
+               strip.spread(atContentX: point.x) != nil
+                || spreadViews.values.contains(where: { $0.frame.contains(point) }) {
                 session.turn(strip.turn(towardMarginOnLeft: point.x < slot.minX))
                 return
             }

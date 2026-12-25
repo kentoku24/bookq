@@ -98,9 +98,9 @@ public struct PagerStrip: Equatable, Sendable {
 
     /// Spreads to keep built around continuous position `position`: ±2,
     /// so the next swipe finds its pages ready. A peek strip shows its
-    /// slots in the margins and covers the screen beyond its neighbours
-    /// (`peekWindowHalfWidth`): building only ±1 there made the page two
-    /// away pop in at the edge when a turn began. nil for an empty strip.
+    /// slots in the margins and covers the screen beyond its neighbours:
+    /// building only ±1 there made the page two away pop in at the edge
+    /// when a turn began. nil for an empty strip.
     public func materializedSpreads(around position: CGFloat) -> ClosedRange<Int>? {
         guard count > 0, position.isFinite else { return nil }
         let p = min(max(position, -3), CGFloat(count + 2))
@@ -108,10 +108,6 @@ public struct PagerStrip: Equatable, Sendable {
         let hi = min(Int(p.rounded(.up)) + 2, count - 1)
         return lo <= hi ? lo...hi : nil
     }
-
-    /// Half the width a peek strip shows: the current slot and one
-    /// neighbour on each side. Beyond it the engine covers the screen.
-    public var peekWindowHalfWidth: CGFloat { pitch * 1.5 }
 
     /// Spread nearest to `x`, clamped to `0...count-1` (0 for an empty
     /// strip). The engine reports a spread change as soon as this flips,

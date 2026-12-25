@@ -960,12 +960,20 @@ final class ReaderSession {
         let laidOut = laidOutAs ?? aspectRatio(ofPage: idx)
         let lastChanged = lastAR != ar
         if lastChanged { lastAR = ar }
+        let firstMeasured = pageAR[idx] == nil
         if pageAR[idx] != ar { pageAR[idx] = ar }
         // A page whose shape was already known lands exactly where it was
         // laid out: no relayout for it. A new `lastAR` still re-fits the
         // pages that are still guessed.
         let pageMoved = abs(laidOut - ar) > ar * Self.ratioTolerance
-        guard pageMoved || lastChanged else { return }
+        guard pageMoved || lastChanged else {
+            // The peek strip is fitted to the current page only once the
+            // page's own shape is known, also when the guess was right.
+            if firstMeasured, work?.spreads[safe: currentSpread]?.contains(idx) == true {
+                engine?.pageGeometryChanged()
+            }
+            return
+        }
         engine?.pageGeometryChanged()
         publishExternal()
     }

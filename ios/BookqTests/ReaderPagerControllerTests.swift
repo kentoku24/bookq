@@ -313,6 +313,74 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(session.currentIdx, 4)
     }
 
+    /// The strip is fitted to the current page once that page loads, also
+    /// when the guess it was drawn with (a neighbour's shape) was right:
+    /// the slot stayed as narrow as the first guess, so the page moved
+    /// faster than the finger and its outer parts took margin taps.
+    func testPeekStripFitsTheCurrentPageOnceItLoads() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        try usePages([5: CGSize(width: 300, height: 200)])
+        let (session, controller) = try await openReader(page: 4, size: Self.landscape)
+        await waitUntil { session.pageAR[5] != nil }
+        controller.view.layoutIfNeeded()
+        XCTAssertNil(session.pageAR[4])
+
+        try usePages([4: CGSize(width: 300, height: 200), 5: CGSize(width: 300, height: 200)])
+        ImageRetry.shared.networkReturned()
+        await waitUntil { session.pageAR[4] != nil }
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(controller.pagerScrollView.bounds.width, 585, accuracy: 2)
+    }
+
+    /// Every page of the peek strip has its own fitted size, beside the
+    /// current page as when it is the current one. With one width for all,
+    /// a double page beside a portrait page showed at half its size and
+    /// jumped to full size once the turn had settled.
+    func testPeekNeighboursKeepTheirOwnSizeThroughATurn() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        try usePages([3: CGSize(width: 100, height: 200), 4: CGSize(width: 100, height: 200),
+                      5: CGSize(width: 300, height: 200)])
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        await waitUntil { [3, 4, 5].allSatisfy { session.pageAR[$0] != nil } }
+        session.viewportChanged(Self.landscape)
+        layOut(controller, Self.landscape)
+
+        func frame(_ page: Int, line: UInt = #line) throws -> CGRect {
+            let spread = try XCTUnwrap(controller.pagerScrollView.subviews
+                .compactMap { $0 as? SpreadView }.first { $0.pages == [page] }, line: line)
+            spread.layoutIfNeeded()
+            let view = try XCTUnwrap(spread.subviews.compactMap { $0 as? PageImageView }.first,
+                                     line: line)
+            return view.convert(view.bounds, to: controller.view)
+        }
+        let gutter = ReaderPagerController.gutter(
+            scale: controller.view.traitCollection.displayScale)
+        // Right to left: the next page (5) is on the left.
+        func assertStrip(_ label: String, line: UInt = #line) throws {
+            XCTAssertEqual(try frame(5).width, 585, accuracy: 1, label, line: line)
+            XCTAssertEqual(try frame(5).height, 390, accuracy: 1, label, line: line)
+            XCTAssertEqual(try frame(4).width, 195, accuracy: 1, label, line: line)
+            XCTAssertEqual(try frame(4).minX - frame(5).maxX, gutter, accuracy: 1, label, line: line)
+            XCTAssertEqual(try frame(3).minX - frame(4).maxX, gutter, accuracy: 1, label, line: line)
+        }
+        try assertStrip("at rest")
+        XCTAssertEqual(try frame(4).midX, Self.landscape.width / 2, accuracy: 1)
+        XCTAssertEqual(controller.leftCurtain.isHidden, true, "the wide page reaches the edge")
+
+        let pager = controller.pagerScrollView
+        pager.contentOffset.x -= pager.bounds.width * 0.4
+        try assertStrip("mid-turn")
+        XCTAssertGreaterThan(try frame(4).midX, Self.landscape.width / 2 + 100)
+
+        session.goTo(page: 5, animated: false)
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(try frame(5).midX, Self.landscape.width / 2, accuracy: 1)
+        XCTAssertEqual(try frame(5).width, 585, accuracy: 1, "no jump on landing")
+        XCTAssertEqual(try frame(4).minX - frame(5).maxX, gutter, accuracy: 1)
+    }
+
     /// The background set before the view loads (the host's make calls
     /// `apply(background:)` first) colours the bands; loading painted them
     /// black over it.
