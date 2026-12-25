@@ -28,5 +28,7 @@ public struct CGRect: Equatable {
     }
     public var minX: CGFloat { x }
     public var maxX: CGFloat { x + width }
+    public var minY: CGFloat { y }
+    public var maxY: CGFloat { y + height }
 }
 #endif

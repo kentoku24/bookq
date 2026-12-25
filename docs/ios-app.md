@@ -255,7 +255,9 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 ```
 ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
  ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
- ├ ReaderChrome     SwiftUI クローム (縦: 上バー+下スクラバー / 横: 左右レール)
+ ├ ReaderChrome     SwiftUI クローム。画面下端の 1 枚のパネル (ReaderPanel) に全部の操作を置く
+ │                  (上から 題名 / 前後の章とページ数 / スクラバー / ボタン。
+ │                  画面高 500pt 未満はボタンの段とその上の 1 段にまとめる)
  ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
  └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
 ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主。
@@ -266,7 +268,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 純粋ロジック（`PagerStrip` の RTL/LTR スロット計算と指を離したときの行き先、
 `PagerSpring` のめくりのばね、`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、
 `PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift` にあり、`swift test` で
-検証する。
+検証する。パネルに出す操作の一覧と条件は `BookqCore/ReaderControl.swift`、置き場所の計算は
+`BookqCore/ReaderPanelLayout.swift` にある。操作を足すときは `ReaderControl` に項目と出る条件を
+足し、`ReaderPanel` にその描き方を足す（手が届く高さ・重なり・はみ出しは、足した項目も
+`ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。
 
 ### ページ送り
 
@@ -464,11 +469,24 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ルートは `TabView`（ライブラリ / ダウンロード、iPad ではサイドバーに切替可）。
   設定は従来どおりツールバーの `settingsBtn` からシート。
 - リーダーの表示は `MainTabView` の `fullScreenCover(item:)` 1 か所に統一
-  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。作品を開く経路は全て
+  （`ReaderPresentation.solo(path:fromStart:)` / `.paired`）。利用者が作品を開く経路は全て
   `AppModel.openWork` を通る（ペア leader の OPEN_WORK、オフライン可読判定、
   非表示ルートの判定）。「最初から読む」（`fromStart`）はペアの OPEN_WORK にも渡り、
   共有の作品を最初のページで開く（`PairStore.pickWork(folder:fromStart:)`）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
   で拡大遷移する（iOS 18 以降。Reduce Motion と iOS 17 では通常の遷移）。
+- 起動すると、読みかけの本の前回のページを、棚を経由せずに開く。
+  - 選ぶ規則は `BookqCore.ResumeOpenTarget.resolve`: 端末の記録のうち未読了で `ts` が最大の本。
+    非表示の本、控えた木に無い本、画像の無い章が混じる本は飛ばして次を見る。同じ `ts` は
+    パスのバイト列が小さい方。隣の巻と続けて表示する本は、その巻のどれかが非表示なら飛ばす。
+  - 開くかどうかは `AppModel.bookToResume` が決める。サインインの情報が無い、このアカウントの
+    非表示の一覧の控えが無い（圏外でも `failOpen` は使わない）、ペア読書の続きの控えがある、の
+    どれかなら棚のまま。
+  - 開くのはプロセスの最初の `boot()` だけ。`openReader` を `.ready` と同時に入れ、サーバーの
+    応答は待たず、下からせり上がる動きも付けない。棚に戻して終えたことは覚えない。
+- `openReader` は、ログインが切れても残り、同じアカウントで戻れば同じ本に戻る。開いたときの
+  サーバー（origin）とアカウントの組（`ReaderOwner`）を覚え、`didLogin()` と
+  `serverURLChanged()` で別の組になっていれば閉じる。切り替えの後に閉じるリーダーは、
+  次のアカウントの記録に位置を書かない（`ReaderSession.saveNow`）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
   画像スコープ確認 → `progress.syncWithServer()`（single-flight）。サーバーの位置は最新の
   1 件だけでなく、フォルダごとに端末より新しいものを全部取り込む。ただし、残り 1 ページの
@@ -476,7 +494,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （見開きで読み終えた巻もこの位置になり、サーバーの位置からは区別できない。取り込むと、
   読み終えた巻が 1 冊ずつ「続きを読む」に戻る）。開いたままのリーダーは、自分がめくって
   いなければ保存しない（`ReaderSession.isUnmoved`。回転で見開きの先頭ページに移っただけの
-  ときも同じ）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
+  ときも、記録した後にページ数が変わった本を開いただけのときも同じ。「最初から読む」で
+  開いたときは保存する）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
 - ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
   新しい順に最大 12 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
   作品は親フォルダが同じでも別カード。非表示ルートとツリーに無いものは除外）→
@@ -1051,8 +1070,9 @@ cold のめくりを測るには先読みより速くめくる必要があり、
 - `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/spreadOffset/
   landscapeSpread/landscapePeek/direction/urlFor）を `ExternalDisplayStore.shared` に公開。
   リーダー本体（`ReaderSessionView`）は `ExternalDisplayStore` を observe しない。observe するのは
-  tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier`（`userEnabled` を読み、
-  接続の可否は `onAvailabilityChange` でストアに報告する）で、modifier が公開のたびに描き直しても、
+  tv ボタンを出すパネル（`ReaderPanel`。操作の表示中だけある）と、accessory シーンを
+  宣言する `ExternalAccessoryModifier`（`userEnabled` を読み、接続の可否は
+  `onAvailabilityChange` でストアに報告する）で、modifier が公開のたびに描き直しても、
   渡された中身のリーダーは描き直さない。
   paired（dual-reader）中は投影しない（solo リーダーのみ）。
 - iOS <27 では accessory API が無いため外部投影は無効（tv ボタン非表示）。
@@ -1098,10 +1118,12 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   （Application Support の `tree-<host>.json`。前のテストの木が最初の描画に出ないよう、
   `LibraryStore` を作る前に消す。`ai/ios-reading-ux-rewrite` 9e322b88 の 935600a8）
   とサーバー側の reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
-  テスト間の状態持ち越しによるフレーク防止（#551）。タップ対象は
+  テスト間の状態持ち越しによるフレーク防止（#551）。`launch(app, reset: false)` で起動し
+  直すと、読みかけの本があれば棚ではなくリーダーから始まる。タップ対象は
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
-  `readerOverviewBtn` / `overviewCell:<idx>` / `layoutMenuBtn` /
+  `readerOverviewBtn` / `readerPanel` / `readerTitle` /
+  `overviewCell:<idx>` / `layoutMenuBtn` /
   `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
   リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に
   中央をタップして表示させる。
