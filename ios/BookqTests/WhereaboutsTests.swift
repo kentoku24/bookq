@@ -484,6 +484,32 @@ import Testing
         #expect(await until(within: 10) { s.leaf.face.first == 7 })
     }
 
+    /// Neither the way back nor another device's place leads into a book that
+    /// someone hides meanwhile.
+    @Test func noWayLeadsToWhatIsHidden() async throws {
+        let extra = LibraryPath("増刊/第2巻"), night = LibraryPath("夜汽車/1.zip")
+        let a = volume([(Self.path, 10)]), b = volume([(extra, 10)], at: extra), c = volume([(night, 10)], at: night)
+        var other = work(c)
+        other.id = "夜汽車"
+        host.set([work(a, b), other], [a, b, c])
+        await account.library.refresh()
+        let s = open(try #require(account.library.work(with: extra)), at: 4, in: extra)
+        defer { s.close(); account.close() }
+        s.jump(to: Spot(book: Self.path, page: 2))
+        #expect(s.way.back?.book == extra && account.open?.back?.book == extra)
+        host.hide(extra.root)
+        await account.library.refresh()
+        #expect(await until(within: 10) { s.way.back == nil })
+        #expect(s.leaf.book == Self.path && s.leaf.face.first == 2)
+        #expect(account.open?.spot == Spot(book: Self.path, page: 2) && account.open?.back == nil)
+
+        account.library.adopt([reading(night, 7, of: 10, after: 1000)])
+        #expect(await until(within: 10) { s.elsewhere?.spot.book == night })
+        host.hide(extra.root, night.root)
+        await account.library.refresh()
+        #expect(await until(within: 10) { s.elsewhere == nil })
+    }
+
     /// The reader has turned a page in the meantime.
     @Test func aPlaceThatCouldNotBeCheckedIsOfferedLater() async throws {
         let b = volume([(Self.path, 10)])

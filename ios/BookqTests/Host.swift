@@ -41,7 +41,7 @@ final class Host: @unchecked Sendable {
         works.compactMap { w in
             var w = w
             let isBare = w.books.isEmpty && !isWanted
-            w.books.removeAll { hidden.contains($0.path.root) != isWanted }
+            w.books.removeAll { $0.path.lies(in: hidden) != isWanted }
             w.roots.removeAll { hidden.contains($0) != isWanted }
             return w.books.isEmpty && !isBare ? nil : w
         }
@@ -87,4 +87,9 @@ final class Host: @unchecked Sendable {
         guard let b = book else { return Parrot.http(404) }
         return tagged(b)
     }
+}
+
+extension LibraryPath {
+    /// The folder at the top.
+    var root: LibraryPath { LibraryPath(String(raw.prefix { $0 != "/" })) }
 }

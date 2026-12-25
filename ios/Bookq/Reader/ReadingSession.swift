@@ -395,10 +395,21 @@ final class ReadingSession {
     }
 
     private func refreshWork() {
-        guard let w = account.library.work(with: leaf.book) else {
+        let library = account.library
+        guard let w = library.work(with: leaf.book) else {
             // One that is only gone from the library is read to the end.
-            if account.library.isConcealed(leaf.book) { onConceal?() }
+            if library.isConcealed(leaf.book) { onConceal?() }
             return
+        }
+        // No way leads to what has been hidden meanwhile.
+        if let e = elsewhere, library.isConcealed(e.spot.book) {
+            elsewhere = nil
+            changed.send()
+        }
+        if let b = way.back, library.isConcealed(b.book) {
+            way.follow(way.here)
+            remember()
+            changed.send()
         }
         guard w != work else {
             if !missed.isEmpty, !account.library.isStale { lookAgain() }

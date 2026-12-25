@@ -327,7 +327,8 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         let store = account.store
         Task {
             let usage = await Task.detached { store.usage() }.value
-            let have = usage.mapValues(\.files)
+            // Those that are hidden are not here, as far as anybody can tell.
+            let have = usage.filter { account.library.work(with: $0.key) != nil }.mapValues(\.files)
             guard have != onDevice, isCutOff else { return }
             onDevice = have
             var s = source.snapshot()
@@ -526,6 +527,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             // The line may have gone only just now.
             if await Task.detached(operation: { store.usage()[spot.book] != nil }).value { onOpen?(w, spot); return }
             await account.library.refresh()
+            guard !account.library.isConcealed(spot.book) else { return }
             if !isCutOff { onOpen?(w, spot); return }
             say("「\(w.title)」はまだ端末にありません。サーバーにつながると読めます")
         }

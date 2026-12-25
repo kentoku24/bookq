@@ -41,7 +41,12 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         shelf = account.library.shelf
         super.init(nibName: nil, bundle: nil)
         account.originals.progress.listen(self) { [weak self] in self?.count() }
-        account.library.changed.listen(self) { [weak self] in self?.count() }
+        account.library.changed.listen(self) { [weak self] in
+            guard let self else { return }
+            // Someone has hidden one of them.
+            if self.work.books.contains(where: { account.library.isConcealed($0.path) }) { return dismiss(animated: true) }
+            count()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }

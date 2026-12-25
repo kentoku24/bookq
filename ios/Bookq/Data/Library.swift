@@ -157,7 +157,7 @@ final class Library {
     /// This volume is hidden, and nothing may show that it exists. One that is
     /// only gone from the library is not.
     func isConcealed(_ book: LibraryPath) -> Bool {
-        !isRevealed && places[book] == nil && hiddenRoots.contains(book.root)
+        !isRevealed && places[book] == nil && book.lies(in: hiddenRoots)
     }
 
     /// On the list a file that is damaged for good looks the same as one that

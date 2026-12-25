@@ -129,6 +129,42 @@ import UIKit
         #expect(!words().contains { $0.contains("夜汽車") || $0.contains("非表示") })
     }
 
+    /// The list of its volumes is open while someone hides the work.
+    @Test func theVolumesOfAHiddenWorkLeaveTheScreen() async throws {
+        await hideOne()
+        host.hide()
+        await account.library.refresh()
+        let shelf = ShelfController(account: account), w = try put(shelf)
+        defer { w.isHidden = true; account.close() }
+        let volumes = VolumesController(work: try #require(account.library.work(with: night)), account: account)
+        shelf.present(volumes, animated: false)
+        try #require(await until(within: 5) { volumes.viewIfLoaded?.window != nil && !volumes.isBeingPresented })
+        host.hide(one.root)
+        await account.library.refresh()
+        #expect(shelf.presentedViewController == volumes)
+        host.hide(night.root)
+        await account.library.refresh()
+        #expect(await until(within: 10) { shelf.presentedViewController == nil })
+    }
+
+    /// Out of reach of the server, the shelf says that there is something to
+    /// read when that is hidden.
+    @Test func whatIsHiddenIsNotPromised() async throws {
+        await hideOne()
+        account.store.addFile("1.jpg", book: night, bytes: 1)
+        let shelf = ShelfController(account: account), w = try put(shelf)
+        defer { w.isHidden = true; account.close() }
+        func says(_ text: String) -> Bool { find(UILabel.self, in: shelf.view).contains { $0.text?.contains(text) == true } }
+        host.fail(true)
+        await account.library.refresh()
+        #expect(await until(within: 10) { says("サーバーにつながりません") })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!says("このまま読めます"))
+        account.store.addFile("1.jpg", book: one, bytes: 1)
+        shelf.reload()
+        #expect(await until(within: 10) { says("このまま読めます") })
+    }
+
     /// Someone hides the book that is being read here.
     @Test func aBookThatIsHiddenLeavesTheScreen() async throws {
         final class Room: ReaderHost {

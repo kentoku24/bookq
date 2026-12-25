@@ -207,6 +207,8 @@ final class ReaderController: UIViewController, PagerDelegate {
         if session.elsewhere != offered {
             offered = session.elsewhere
             offer()
+        } else if offered == nil, session.way.back == nil, notice.hasAction {
+            notice.hide()
         }
         overview?.refresh()
     }

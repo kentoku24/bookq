@@ -277,11 +277,10 @@ import Testing
     }
 
     /// Whole folders are hidden, not whatever begins with the same letters.
-    @Test func aBookLiesInOneFolderOfTheLibrary() {
-        #expect(LibraryPath("潮風/上/1.zip").root == LibraryPath("潮風"))
-        #expect(LibraryPath("潮風の町/1.zip").root != LibraryPath("潮風"))
-        #expect(LibraryPath("1.zip").root == LibraryPath("1.zip"))
-        #expect(LibraryPath("\u{304C}/1").root != LibraryPath("\u{304B}\u{3099}"))
+    @Test func aBookLiesInTheFoldersAboveIt() {
+        let folders: Set = [LibraryPath("潮風"), LibraryPath("棚/夜汽車"), LibraryPath("1.zip"), LibraryPath("\u{304B}\u{3099}")]
+        #expect(["潮風/上/1.zip", "棚/夜汽車/1.zip", "棚/夜汽車", "1.zip"].allSatisfy { LibraryPath($0).lies(in: folders) })
+        #expect(!["潮風の町/1.zip", "棚/灯台/1.zip", "棚", "夜汽車/1.zip", "\u{304C}/1"].contains { LibraryPath($0).lies(in: folders) })
     }
 
     /// The same table web, server and Android are held to.

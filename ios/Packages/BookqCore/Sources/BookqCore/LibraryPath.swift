@@ -45,10 +45,9 @@ public struct LibraryPath: Hashable, Comparable, Sendable, Codable, CustomString
         }
     }
 
-    /// The folder of the library that it lies in, or is. Folders are hidden by
-    /// these.
-    public var root: LibraryPath {
-        raw.utf8.firstIndex(of: UInt8(ascii: "/")).map { LibraryPath(String(raw[..<$0])) } ?? self
+    /// It is one of these folders, or lies in one of them.
+    public func lies(in folders: Set<LibraryPath>) -> Bool {
+        folders.contains(self) || ancestors.contains(where: folders.contains)
     }
 
     /// Percent-encoded per segment, byte for byte what `encodeURIComponent`

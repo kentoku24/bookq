@@ -85,6 +85,24 @@ private actor Shelves {
 
     // MARK: Hidden works
 
+    /// The server leaves out a folder that is the only one there is: the names
+    /// at the top of its library have two parts then.
+    @Test func whatLiesDeeperIsHiddenAsWell() async throws {
+        let host = Host(), (l, _, server) = try library(host)
+        let sea = LibraryPath("漫画/潮風/1.zip"), night = LibraryPath("漫画/夜汽車/1.zip")
+        func work(_ p: LibraryPath) -> Work {
+            Work(id: p.raw, title: p.raw, roots: [LibraryPath(String(p.raw.dropLast(6)))],
+                 books: [BookSummary(path: p, label: "", pages: 9, cover: p.child("1.jpg"))])
+        }
+        host.set([work(sea), work(night)], [])
+        host.hide(LibraryPath("漫画/夜汽車"))
+        await l.refresh()
+        #expect(l.works.flatMap(\.books).map(\.path) == [sea])
+        #expect(l.isConcealed(night) && !l.isConcealed(sea))
+        #expect(!server.heard.isEmpty)
+        l.close()
+    }
+
     @Test func hiddenWorksAreThereOnlyWhileTheyAreRevealed() async throws {
         let host = Host(), (l, store, server) = try library(host)
         let sea = LibraryPath("潮風/1.zip"), night = LibraryPath("夜汽車/1.zip"), more = LibraryPath("増刊/2.zip")
