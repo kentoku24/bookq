@@ -281,7 +281,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   以上なら、その向きで離した位置の次の spread へ進む（スロットの半分まで引かなくても
   短いドラッグでめくれる）。`isPagingEnabled` のまま `scrollViewWillEndDragging` で
   `targetContentOffset` だけを差し替え、規則が確定しないときは UIKit のページングに
-  任せる。
+  任せる。行き先は指を離した時点で `ReaderSession` に伝える（`landing`）。帯が
+  止まる前に叩いた 1 回は、画面の中央にまだ残っている面からではなく、行き先から数える。
+  動いている帯を指で止めただけのとき（引かずに離したとき）は、同じ行き先へ進む。
 - タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
   （`PagerSpring`、ω = 24。1 見開きが約 0.25 秒で見た目上着地し、約 0.35〜0.45 秒で
   止まる）で動かす。1 ステップは厳密解で、表示リンクが詰まっても 1 回に進めるのは
@@ -302,6 +304,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   横速度が 200pt/s を超えるタッチはスワイプとみなし、タップとしては数えない
   （短いフリックでスワイプとタップが二重に、時に逆方向へめくれるのを防ぐ）。
   減速中の帯を止めるだけのタップは数える。
+  タップは指ごとに数える（`TapTracker`。触れをそのまま渡す認識器は
+  `FingerTapRecognizer`）。2 本の親指で交互に叩くと、1 本目が離れる前に 2 本目が
+  触れる。`UITapGestureRecognizer` はこれを 2 本指の触れとみなしてどちらも数えない。
+  触れてから 0.6 秒以上たって離れた指、20pt（拡大中は 12pt）を超えて動いた指、
+  取り消された触れ、ピンチが始まった時に触れていた指は数えない。
 - 最後の spread での「次へ」で読了カード（`readerEndCard`、閉じる / 最初から読む）、
   最初の spread での「前へ」はハプティクスのみ。カードはめくっている親指の下に出るので、
   0.5 秒の間が空くまでは続きのタップとみなして受け付けない（`TapBurstGuard`）。章をまたぐと章名バナーを 1.5 秒出す。

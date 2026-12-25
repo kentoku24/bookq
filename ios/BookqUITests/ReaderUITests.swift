@@ -167,6 +167,70 @@ final class ReaderUITests: XCTestCase {
                          "the second pair's slides did not come to rest (\(String(describing: element("readerPager").value)))")
     }
 
+    /// Series/x-rapid/a (8 pages) on its first page, whatever a test before
+    /// left on the server. Launched again after the server forgot: the app
+    /// may have fetched its positions already.
+    private func openRapidReader(extraArguments: [String] = []) throws {
+        try fromServer("the server forgets") { try await Server.forget() }
+        app.terminate()
+        UITestSupport.launch(app, extraArguments: extraArguments)
+        for path in ["Series", "Series/x-rapid", "Series/x-rapid/a"] {
+            app.assertExists(tile(path), within: 60)
+            tile(path).tap()
+        }
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 8")
+    }
+
+    private func point(_ x: CGFloat, _ y: CGFloat = 0.5) -> CGPoint {
+        let frame = app.frame
+        return CGPoint(x: frame.width * x, y: frame.height * y)
+    }
+
+    /// Five taps 0.12 s apart — far faster than XCUITest's own — turn five
+    /// pages, and five on the other side turn them back.
+    func testFiveRapidTapsAdvanceFivePages() throws {
+        try openRapidReader()
+        try Fingers.drum([point(0.1)], count: 5, every: 0.12).perform()
+        expectCounter("6 / 8")
+        try Fingers.drum([point(0.9)], count: 5, every: 0.12).perform()
+        expectCounter("1 / 8")
+    }
+
+    /// Two thumbs on the glass at once: each counts when it lifts, five in
+    /// all. (`UITapGestureRecognizer` takes two for one two-finger touch and
+    /// drops both.) The first finger lifting first, as thumbs do in turn,
+    /// is beyond XCTest (`Fingers`):
+    /// `ReaderPagerControllerTests/testDrummingThumbsTurnAPageAtEveryLift`.
+    func testOverlappingFingersCountEachTap() throws {
+        try openRapidReader()
+        let upper = point(0.1, 0.4), lower = point(0.1, 0.6)
+        try Fingers(touches: [
+            .init(from: upper, to: nil, down: 0, up: 0.16),
+            .init(from: lower, to: nil, down: 0, up: 0.08),
+            .init(from: upper, to: nil, down: 0.24, up: 0.40),
+            .init(from: lower, to: nil, down: 0.24, up: 0.32),
+            .init(from: upper, to: nil, down: 0.48, up: 0.56),
+        ]).perform()
+        expectCounter("6 / 8")
+    }
+
+    /// A tap on the strip that a swipe has sent on its way turns one page
+    /// further than the swipe, and slides there.
+    func testTapDuringASwipeTurnsOneMore() throws {
+        try openRapidReader(extraArguments: ["-uitestTurnProbe"])
+        try Fingers(touches: [
+            .init(from: point(0.3), to: point(0.8), down: 0, up: 0.15),
+            .init(from: point(0.1), to: nil, down: 0.23, up: 0.27),
+        ]).perform()
+        expectCounter("3 / 8")
+        // The swipe's own landing is not counted there.
+        let slid = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND value CONTAINS %@", "readerPager", "slid:1")).firstMatch
+        app.assertExists(slid, within: 30,
+                         "the tap's turn did not slide (\(String(describing: element("readerPager").value)))")
+    }
+
     /// A turn past the last page brings up the end card, and its 閉じる
     /// closes the book. The pause is the card's own: it takes no tap that
     /// may still belong to the page turns (`TapBurstGuard`). ("Other" has
