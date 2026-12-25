@@ -4,7 +4,7 @@ import Foundation
 
 /// A stubbed server with a library of archives, for the volumes that cannot
 /// be opened: what its tree, its list of works and `/api/v1/book` say.
-struct StubLibrary {
+struct StubLibrary: Sendable {
     /// The archives in the tree and their page counts, "folder/name.zip",
     /// in tree order.
     var tree: [(path: String, pages: Int)] = []
@@ -25,7 +25,16 @@ struct StubLibrary {
     }
 
     func serve() {
+        StubURLProtocol.asyncHandler = nil
         StubURLProtocol.handler = { answer($0) }
+    }
+
+    /// Like `serve`, but `/api/v1/book` answers only once `gate` opens.
+    func serve(holdingBookUntil gate: AsyncGate) {
+        StubURLProtocol.asyncHandler = { request in
+            if request.url?.path == "/api/v1/book" { await gate.wait() }
+            return answer(request)
+        }
     }
 
     private func answer(_ request: URLRequest) -> StubURLProtocol.Response {

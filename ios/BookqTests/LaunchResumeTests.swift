@@ -171,20 +171,21 @@ final class LaunchResumeTests: XCTestCase {
         XCTAssertNil(model.openReader)
     }
 
-    /// Nobody asked for it, so nothing is said either; the book read before
-    /// it comes up instead.
-    func testADamagedBookIsPassedOver() async throws {
-        let shelf = try app(damaged: true)
-        await shelf.boot()
-        XCTAssertEqual(shelf.phase, .ready)
-        XCTAssertNil(shelf.openReader)
-        XCTAssertNil(shelf.notice)
+    /// Nobody asked for it, so nothing is said either.
+    func testADamagedBookIsNotOpened() async throws {
+        let model = try app(damaged: true)
+        await model.boot()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertNil(model.openReader)
+        XCTAssertNil(model.notice)
+    }
 
-        let next = try app(damaged: true)
-        next.progress.mergeRemote(path: "Series/vol2", page: 1, total: 3, ts: 500)
-        await next.boot()
-        XCTAssertEqual(next.openReader, .solo(path: "Series/vol2", fromStart: false))
-        XCTAssertNil(next.notice)
+    func testTheBookReadBeforeADamagedOneIsOpened() async throws {
+        let model = try app(damaged: true)
+        model.progress.mergeRemote(path: "Series/vol2", page: 1, total: 3, ts: 500)
+        await model.boot()
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol2", fromStart: false))
+        XCTAssertNil(model.notice)
     }
 
     /// Its last two pages were on screen together: the saved page alone

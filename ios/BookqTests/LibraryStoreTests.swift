@@ -906,6 +906,82 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 0)
     }
 
+    /// The list of works comes, the volume's own answer does not.
+    func testAnUnansweredVolumeStaysAsItWas() async {
+        var stub = StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: ["S/A.zip", "S/B.zip"])
+        stub.serve()
+        let s = LibraryStore(api: api())
+        StubURLProtocol.isUnanswered = { $0.url?.path == "/api/v1/book" }
+        await s.loadAndCheck()
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 1)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/book"), 1)
+        XCTAssertEqual(broken(s), [])
+
+        StubURLProtocol.isUnanswered = nil
+        stub.book = ["S/B.zip": 503]
+        stub.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        let asked = StubURLProtocol.hits(path: "api/v1/book")
+        StubURLProtocol.isUnanswered = { $0.url?.path == "/api/v1/book" }
+        await s.loadAndCheck()
+        XCTAssertGreaterThan(StubURLProtocol.hits(path: "api/v1/book"), asked)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+    }
+
+    /// 全表示, and only the list of hidden works does not come: nothing is
+    /// learnt about a hidden volume, one way or the other.
+    func testAnUnansweredHiddenListLeavesHiddenVolumesAsTheyWere() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        vis.testApply(owner: "o", revision: 1, roots: ["H"])
+        vis.showAll = true
+        StubLibrary(tree: [("S/A.zip", 0), ("H/E.zip", 0)], works: ["S/A.zip": 0],
+                    hidden: ["H/E.zip": 0]).serve()
+        let s = LibraryStore(api: api())
+        s.visibility = vis
+        let unanswered: (URLRequest) -> Bool = { $0.url?.query == "hidden=only" }
+        StubURLProtocol.isUnanswered = unanswered
+        await s.loadAndCheck()
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 1)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        StubURLProtocol.isUnanswered = nil
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip", "H/E.zip"])
+
+        StubURLProtocol.isUnanswered = unanswered
+        await s.loadAndCheck()
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 3)
+        XCTAssertEqual(broken(s), ["S/A.zip", "H/E.zip"])
+    }
+
+    /// The level is on screen when the verdict comes: it is told to draw
+    /// again.
+    func testALateVerdictIsAnnounced() async {
+        let gate = AsyncGate()
+        StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: ["S/A.zip"])
+            .serve(holdingBookUntil: gate)
+        let s = LibraryStore(api: api())
+        await s.load()
+        let isAsked = await eventually { StubURLProtocol.hits(path: "api/v1/book") == 1 }
+        XCTAssertTrue(isAsked)
+        XCTAssertEqual(broken(s), [])
+        var changes = 0
+        let watch = s.objectWillChange.sink { changes += 1 }
+        defer { watch.cancel() }
+        await settle()
+        XCTAssertEqual(changes, 0)
+
+        gate.resume()
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+    }
+
     func testABrokenVolumeRecoversWithTheTree() async {
         let volumes = ["S/A.zip", "S/B.zip"]
         let damaged = StubLibrary.shelf(volumes, broken: ["S/A.zip"])
@@ -915,15 +991,11 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(broken(s), ["S/A.zip"])
 
         // Its pages are in the tree: no longer broken, without asking.
-        var changes = 0
-        let watch = s.objectWillChange.sink { changes += 1 }
-        defer { watch.cancel() }
         var mended = damaged
         mended.tree = [("S/A.zip", 3), ("S/B.zip", 2)]
         mended.serve()
         await s.load()
         XCTAssertFalse(s.isBroken("S/A.zip"))
-        XCTAssertGreaterThan(changes, 0)
         await s.brokenCheck.running?.value
 
         damaged.serve()
