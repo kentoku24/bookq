@@ -1,6 +1,8 @@
 import BookqCore
+import ImageIO
 import Metal
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import Bookq
 
@@ -292,6 +294,87 @@ final class CurlRendererTests: XCTestCase {
     }
 
     // MARK: - Textures
+
+    /// Bars of these levels as a JPEG in `space`, through the app's decoder.
+    private func bars(_ levels: [CGFloat], space: CGColorSpace) throws -> UIImage {
+        let isGrey = space.model == .monochrome
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 40 * levels.count, height: 60, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: isGrey ? CGImageAlphaInfo.none.rawValue
+                : CGImageAlphaInfo.noneSkipLast.rawValue))
+        for (i, level) in levels.enumerated() {
+            // Colours any screen can show: a snapshot of the strip is cut to
+            // the sRGB ones.
+            let parts = isGrey ? [level, 1] : [level * 0.9, level * 0.85, level * 0.8, 1]
+            context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: parts)))
+            context.fill(CGRect(x: 40 * i, y: 0, width: 40, height: 60))
+        }
+        let data = NSMutableData()
+        let file = try XCTUnwrap(CGImageDestinationCreateWithData(
+            data, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(file, try XCTUnwrap(context.makeImage()),
+                                   [kCGImageDestinationLossyCompressionQuality: 1] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(file))
+        return try ImageDecoder.decode(data as Data, target: .original, onSourceSize: { _ in }).image
+    }
+
+    /// The strip shows a page through Core Animation, the overlay through
+    /// its own textures. Were a grey scan — most manga is — a shade lighter
+    /// in one of them, every page would flash as a turn begins and ends.
+    func testScansHaveTheToneTheStripShows() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let levels: [CGFloat] = [0, 0.1, 0.25, 0.4, 0.5, 0.65, 0.8, 0.92, 1]
+        let spaces = [CGColorSpace.genericGrayGamma2_2, CGColorSpace.linearGray, CGColorSpace.sRGB,
+                      CGColorSpace.displayP3].compactMap { CGColorSpace(name: $0) }
+            + [CGColorSpaceCreateDeviceGray(), CGColorSpaceCreateDeviceRGB()]
+        for space in spaces {
+            let image = try bars(levels, space: space)
+            let size = CGSize(width: image.size.width / 2, height: image.size.height / 2)
+            let frame = CGRect(origin: .zero, size: size)
+
+            let view = UIImageView(image: image)
+            view.frame = frame
+            window.addSubview(view)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 2
+            format.preferredRange = .extended
+            let strip = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                XCTAssertTrue(view.drawHierarchy(in: frame, afterScreenUpdates: true))
+            }
+            view.removeFromSuperview()
+            let context = try XCTUnwrap(CGContext(
+                data: nil, width: Int(image.size.width), height: Int(image.size.height),
+                bitsPerComponent: 8, bytesPerRow: Int(image.size.width) * 4,
+                space: CurlTexture.colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                    | CGBitmapInfo.byteOrder32Little.rawValue))
+            context.draw(try XCTUnwrap(strip.cgImage),
+                         in: CGRect(origin: .zero, size: image.size))
+            let bytes = try XCTUnwrap(context.data)
+                .bindMemory(to: UInt8.self, capacity: context.bytesPerRow * context.height)
+            let shown = Pixels(width: context.width, height: context.height,
+                               bytes: Array(UnsafeBufferPointer(
+                                start: bytes, count: context.bytesPerRow * context.height)))
+
+            let page = try texture(try XCTUnwrap(image.cgImage))
+            let drawn = try render(CurlScene(
+                resting: [.init(frame: frame, shown: frame, print: .picture(page))],
+                size: size, direction: .rightToLeft, background: .black))
+            for i in levels.indices {
+                let x = CGFloat(i) * 20 + 10
+                let a = shown.colour(x, 15), b = drawn.colour(x, 15)
+                for c in 0..<3 {
+                    XCTAssertEqual(a[c], b[c], accuracy: 2,
+                                   "level \(levels[i]) in \(space.name as String? ?? "device"): "
+                                       + "strip \(a), overlay \(b)")
+                }
+            }
+        }
+    }
 
     func testTexturesKeepTheirColours() throws {
         // sRGB pages are in Display P3 on the overlay, as Core Animation

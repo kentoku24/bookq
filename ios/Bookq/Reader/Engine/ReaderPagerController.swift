@@ -115,6 +115,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// The turning pages; nil until the GPU is ready to draw them, or where
     /// it cannot.
     private(set) var curl: PageCurl?
+    /// Ready, but the strip was moving: takes over when it is at rest.
+    private var nextCurl: PageCurl?
     /// Where on screen the tap was that is asking for a turn.
     private var tapHeight: CGFloat?
     #if DEBUG
@@ -553,6 +555,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func didSettleLocally() {
         updatePriorities()
         updateAccessibility()
+        adoptCurl()
         if curlsPages { curl?.rest(at: reportedSpread) }
         if peekActive,
            abs(geometry(for: layoutSize, focus: reportedSpread).strip.pitch - strip.pitch) > 0.5 {
@@ -588,7 +591,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                 CurlPipelines.shared
             }.value
             guard let self, let pipelines else { return }
-            self.installCurl(PageCurl(renderer: CurlRenderer(pipelines: pipelines), host: self))
+            self.nextCurl = PageCurl(renderer: CurlRenderer(pipelines: pipelines), host: self)
+            self.adoptCurl()
         }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(appWillResignActive),
@@ -624,14 +628,17 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                          background: CurlColour(background.uiColor), frame: CurlColour(frameColor))
     }
 
-    private func installCurl(_ made: PageCurl) {
+    /// Never under a finger or a slide: the strip would stop where it is,
+    /// between two pages.
+    private func adoptCurl() {
+        guard let made = nextCurl, chase == nil, !pagerScrollView.isTracking,
+              !pagerScrollView.isDragging, !pagerScrollView.isDecelerating else { return }
+        nextCurl = nil
         made.pan.delegate = self
         rootView.addSubview(made.view)
         rootView.addGestureRecognizer(made.pan)
         curl = made
         guard layoutSize != .zero else { return }
-        // A strip that is sliding just now arrives first.
-        finishTurn()
         layoutCurl()
         updateTurnStyle()
     }
