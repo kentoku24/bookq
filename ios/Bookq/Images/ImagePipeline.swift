@@ -566,6 +566,23 @@ actor ImagePipeline {
         }
     }
 
+    /// The bytes of `url` as this device has them — a downloaded page, else
+    /// this scope's byte cache — or nil. Never sends a request: bytes that
+    /// are due to be re-checked with the server are returned all the same.
+    func localBytes(for url: URL) async -> Data? {
+        let (epoch, configuration) = sync.withLock { ($0.epoch, $0.configuration) }
+        guard let configuration else { return nil }
+        var bytes: Data?
+        if let file = await configuration.offlineFile(url) {
+            bytes = await Self.readFileDetached(file)
+        }
+        if bytes == nil {
+            let disk = ImageDiskCache(root: diskRoot, scope: configuration.scope)
+            bytes = await Task.detached(priority: .userInitiated) { disk.read(url)?.data }.value
+        }
+        return currentEpoch == epoch ? bytes : nil
+    }
+
     // MARK: - Disk cache maintenance
 
     /// Bytes on disk for every scope.

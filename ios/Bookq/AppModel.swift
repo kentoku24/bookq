@@ -92,6 +92,11 @@ final class AppModel: ObservableObject {
         apiProvider: { [weak self] in self?.api },
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
         showAll: { [weak self] in self?.visibility.showAll ?? false })
+    /// The pictures on the 続きを読む cards.
+    private(set) lazy var scenes = SceneStore(
+        apiProvider: { [weak self] in self?.api },
+        facts: { [weak self] in self?.bookFacts.facts(for: $0) },
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },

@@ -2,10 +2,11 @@ import BookqCore
 import SwiftUI
 
 /// 続きを読む — the first thing on the library root (spec 7.2): the
-/// newest reading positions as large-cover cards, one tap from the page
-/// the reader left. Finished chapters collapse into a newer card of the
-/// same work; unfinished works always get their own card. At most 12,
-/// never a hidden root and never a path the tree no longer has.
+/// newest reading positions as cards showing the scene the reader stopped
+/// at (`SceneStore`), one tap from that page. Finished chapters collapse
+/// into a newer card of the same work; unfinished works always get their
+/// own card. At most 12, never a hidden root and never a path the tree no
+/// longer has.
 struct ContinueShelf: View {
     @ObservedObject var library: LibraryStore
     /// The level's horizontal inset. The shelf is laid out edge to edge
@@ -30,7 +31,8 @@ struct ContinueShelf: View {
     }
 
     var body: some View {
-        let items = shelfItems
+        let items = Self.items(progress: progress, library: library,
+                               visibility: visibility, isOnline: online.isOnline)
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "続きを読む")
@@ -50,22 +52,27 @@ struct ContinueShelf: View {
         }
     }
 
-    private var cardWidth: CGFloat { hSize == .regular ? 168 : 136 }
+    /// The picture of a card, 16:9. On a phone one card and the edge of the
+    /// next fit the screen.
+    static func cardSize(_ widthClass: UserInterfaceSizeClass?) -> CGSize {
+        widthClass == .regular ? CGSize(width: 320, height: 180)
+                               : CGSize(width: 260, height: 146.25)
+    }
 
     /// Newest first. Only *finished* entries collapse into a newer card of
     /// the same work key — a series read volume after volume does not fill
     /// the shelf with its finished volumes, while unfinished works that
     /// merely share a parent folder (短編集/A, 短編集/B) all stay.
-    private var shelfItems: [Item] {
-        let gate = (!visibility.showAll && !visibility.failOpen(isOnline: online.isOnline))
+    static func items(progress: ReadingProgressStore, library: LibraryStore,
+                      visibility: VisibilityStore, isOnline: Bool) -> [Item] {
+        let gate = (!visibility.showAll && !visibility.failOpen(isOnline: isOnline))
             ? visibility : nil
-        let library = library
-        return Self.select(progress.recentEntries,
-                           include: { path in
-                               library.node(at: path) != nil
-                                   && (gate?.isVisible(path) ?? true)
-                           },
-                           workKey: { library.workKey(for: $0) })
+        return select(progress.recentEntries,
+                      include: { path in
+                          library.node(at: path) != nil
+                              && (gate?.isVisible(path) ?? true)
+                      },
+                      workKey: { library.workKey(for: $0) })
             .map { Item(path: $0.path, entry: $0.entry) }
     }
 
@@ -93,6 +100,8 @@ struct ContinueShelf: View {
 
     private func card(_ item: Item) -> some View {
         let names = WorkTitle.of(item.path, in: library)
+        let node = library.node(at: item.path)
+        let size = Self.cardSize(hSize)
         // The label names the page to resume on; the bar shows how far the
         // book was read. They differ on a final two-page spread (p.9 / 10,
         // full bar) — by design.
@@ -105,8 +114,15 @@ struct ContinueShelf: View {
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Color.clear
-                    .frame(width: cardWidth, height: cardWidth / Theme.coverAspect)
-                    .overlay { RemoteImageView(url: coverURL(item.path), contentMode: .fill) }
+                    .frame(width: size.width, height: size.height)
+                    .overlay {
+                        SceneView(scenes: model.scenes,
+                                  request: model.scenes.request(
+                                      leaf: item.path, page: item.entry.page, node: node,
+                                      size: size, scale: displayScale),
+                                  coverURL: Self.coverURL(item.path, node: node, api: model.api,
+                                                          widthClass: hSize, scale: displayScale))
+                    }
                     .overlay(alignment: .bottom) { CoverProgressBar(fraction: fraction, height: 4) }
                     .clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner))
                     .overlay {
@@ -129,7 +145,7 @@ struct ContinueShelf: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Theme.tertiaryText)
             }
-            .frame(width: cardWidth, alignment: .leading)
+            .frame(width: size.width, alignment: .leading)
             .saturation(unavailable ? 0 : 1)
             .opacity(unavailable ? 0.55 : 1)
             .contentShape(Rectangle())
@@ -141,13 +157,17 @@ struct ContinueShelf: View {
         .accessibilityIdentifier(sourceID)
     }
 
-    private func coverURL(_ path: String) -> URL? {
-        guard let api = model.api,
-              let node = library.node(at: path) else { return nil }
+    /// The cover a card without a scene shows. The widths are part of the URL,
+    /// and so of the copy kept on the device: another one would not be found
+    /// offline.
+    static func coverURL(_ path: String, node: TreeNode?, api: BookqAPI?,
+                         widthClass: UserInterfaceSizeClass?, scale: CGFloat) -> URL? {
+        guard let api, let node else { return nil }
         let thumb = node.thumb.flatMap { $0.isEmpty ? nil : $0 }
             ?? node.children?.first(where: \.isImage)?.name
         guard let thumb else { return nil }
         return api.thumbURL(folder: path, name: thumb,
-                            w: ThumbWidth.bucket(points: cardWidth, scale: displayScale))
+                            w: ThumbWidth.bucket(points: widthClass == .regular ? 168 : 136,
+                                                 scale: scale))
     }
 }
