@@ -54,7 +54,8 @@ fi
 live_xcodebuild=$(pgrep -f "xcodebuild.*test" | head -1 || true)
 
 # /tmp/bookq-sim-owners/u<uid>/<udid>.{lock,json} — verify.py の
-# SimulatorDriver が run 中に取得する所有権 (#596)。排他の真実は .lock の
+# SimulatorDriver と .github/scripts/ios-ui-test.sh が run 中に取得する
+# 所有権 (#596)。排他の真実は .lock の
 # flock(2) で、プロセス死亡時に kernel が自動解放する。json は {pid,label}
 # の表示用情報ファイル。このスクリプトも破壊操作の前に同じ flock を
 # ノンブロッキングで取得する — 取得できなければ生存 run が所有している

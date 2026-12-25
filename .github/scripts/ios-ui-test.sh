@@ -253,6 +253,34 @@ release_keyboard_pref() {
 # same release function. The early trap covers the narrow boot/erase path.
 trap release_keyboard_pref EXIT
 
+# The tests run on this device itself, so claim it the way
+# scripts/reader-sync/verify_drivers.py does (#596): sim-teardown.sh in
+# another session then skips it, and a second run on it ends here instead of
+# rebooting it under the first. The flock on fd 9 is the claim: it goes when
+# the last process with that fd does. A stuck bootstatus or an Xcode daemon
+# would keep it for good, hence their 9>&-. The `tee` of the tests may have it:
+# should this script be killed, the device stays claimed until they end. The
+# .json only names the owner.
+SIM_OWNER="/tmp/bookq-sim-owners/u$(id -u)/$UDID"
+mkdir -p "${SIM_OWNER%/*}" && : >> "$SIM_OWNER.lock" \
+  || { echo "ERROR: cannot write $SIM_OWNER.lock"; exit 1; }
+exec 9>> "$SIM_OWNER.lock"
+python3 - "$SIM_OWNER.json" "$$" "ios-ui-test.sh $PWD" <<'PY' || exit 1
+import fcntl, json, sys
+path, pid, label = sys.argv[1:]
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    try:
+        owner = open(path).read()
+    except OSError:
+        owner = "unknown"
+    sys.exit(f"ERROR: the simulator is in use by {owner}\n"
+             "  wait for that run, or set IOS_DEVICE_NAME to test on another device")
+with open(path, "w") as f:
+    json.dump({"pid": int(pid), "label": label}, f)
+PY
+
 xcrun simctl shutdown "$UDID" 2>/dev/null || true
 # Isolation without a full erase: `simctl erase` pays a cold first boot
 # (~3min) every run. Uninstalling the app + test bundles below removes
@@ -268,7 +296,7 @@ xcrun simctl boot "$UDID" 2>/dev/null || true
 # locally on CoreSimulator after repeated erase/boot cycles) — bound it.
 # The wait overlaps build-for-testing: a build only needs the
 # destination device to exist, not to be Booted.
-xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 &
+xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 9>&- &
 BSPID=$!
 
 [ -z "$DEVNAME" ] && DEVNAME="$DEVICE_NAME"
@@ -310,6 +338,9 @@ for devs in json.load(sys.stdin).get("devices", {}).values():
     echo "ERROR: simulator keyboard preference restore could not be coordinated"
     rc=1
   fi
+  # We are done with the device, and sim-teardown.sh claims it itself.
+  rm -f "$SIM_OWNER.json"
+  exec 9>&-
   if [ -z "${CI:-}" ] && [ -x scripts/sim-teardown.sh ]; then
     if pgrep -f "xcodebuild|idb_companion|simctl diagnose" >/dev/null 2>&1; then
       scripts/sim-teardown.sh --udid "$UDID" --audit-only \
@@ -333,7 +364,7 @@ xcodebuild build-for-testing \
   -project "$PROJECT" -scheme "$SCHEME" \
   -destination "$DEST" \
   -derivedDataPath "$DD" \
-  -resultBundlePath "$RESULTS/build.xcresult" || exit 1
+  -resultBundlePath "$RESULTS/build.xcresult" 9>&- || exit 1
 
 # The boot usually finished during the build; wait (bounded) for the
 # cases where it did not — the tests need a Booted device.
@@ -458,7 +489,7 @@ for attempt in 1 2; do
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
       -parallel-testing-enabled NO \
-      -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
+      -resultBundlePath "$BUNDLE" 2>&1 9>&- | tee "$log"; then
     exit 0
   fi
   if ! infra_failure "$log"; then
