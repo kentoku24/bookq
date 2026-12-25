@@ -446,26 +446,30 @@ fi
 # launch or to answer (#688), and the tests took no less time.
 #
 # Retry ONCE, and only when the failure looks infrastructural — real
-# assertion failures must never get a second chance to pass. Console
-# signatures cover transport/clone errors; app.launch() flakes such as
-# "does not have a process ID" / "Failed to terminate" are recorded
-# only inside the xcresult, so failure messages there are inspected as
-# a second signal: retry only when EVERY recorded failure is
-# launch/transport-class. Neither "CoreSimulator" nor
-# "com.apple.CoreSimulator" is a signature by itself: they are in the
-# paths and identifiers of runtimes and devices, which any run may print.
+# assertion failures must never get a second chance to pass. Two signals:
+# - What xcodebuild says about the session as a whole. The console also has
+#   the failure message and the steps of each test, and the app's own log;
+#   those lines are left out, one test must not speak for the others.
+# - The failures in the xcresult, when EVERY one is an app that did not
+#   launch or stopped answering. One that hangs again fails attempt 2.
+# Neither "CoreSimulator" nor "com.apple.CoreSimulator" is a signature by
+# itself: they are in the paths and identifiers of runtimes and devices,
+# which any run may print.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|com\.apple\.CoreSimulator\.SimError|CoreSimulatorService|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  # Not a pipe: grep -q stops at the first match, and pipefail would turn the
+  # SIGPIPE of the other grep into "no match".
+  grep -qE "Failed to clone device|com\.apple\.CoreSimulator\.SimError|CoreSimulatorService|remained in Creating|Failed to install|Lost connection to (testmanagerd|the test runner|test process)|timed out waiting|test runner crashed|encountered an error|died unexpectedly" \
+    <(grep -vE ": error: -\[|^✘ |^ +t = +[0-9.nan]+s |^[0-9-]+ [0-9:.+-]+ Bookq[^ ]*\[[0-9]+:" "$log") && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
 INFRA = re.compile(
     r"does not have a process ID|[Ff]ailed to launch|[Uu]nable to launch|"
     r"[Ff]ailed to terminate|[Ll]ost connection|[Ff]ailed to install|"
-    r"testmanagerd|process exited|"
+    r"testmanagerd|process exited|Timed out while evaluating UI query|"
     r"[Ff]ailed to get (background assertion|launch progress)", re.I)
 try:
     root = json.load(sys.stdin)
