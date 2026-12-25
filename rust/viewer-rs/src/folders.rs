@@ -123,7 +123,7 @@ impl IndexState {
     }
 
     /// Current cache whatever its freshness (None = cold).
-    async fn current(&self) -> Option<Arc<CacheData>> {
+    pub(crate) async fn current(&self) -> Option<Arc<CacheData>> {
         self.cache.lock().await.clone()
     }
 
@@ -178,6 +178,13 @@ impl IndexState {
     }
 }
 
+/// The signature that vouches for a tree, from those taken before its scan and
+/// beside it. There is none when the scan had a gap (`beside` is `None` then), or
+/// when they differ: a share may have been away for a moment.
+fn vouching(before: Option<String>, beside: Option<String>) -> Option<String> {
+    beside.filter(|beside| before.as_ref() == Some(beside))
+}
+
 /// `_background_index_refresh` — signature gate outside the lock; an
 /// unchanged tree re-stamps in place, a verified change swaps with prev+1.
 async fn background_index_refresh(st: &IndexState, library: &Path) {
@@ -230,7 +237,7 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
             !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets)
         });
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
-        data.signature = sig;
+        data.signature = vouching(sig, data.signature);
         snapshot_save(&data);
         *c = Some(Arc::new(data));
     }
@@ -256,7 +263,12 @@ fn snapshot_path() -> PathBuf {
 // library-boundary check. The FS signature hashes names+stat only, so a
 // v1 snapshot would keep serving the old (listable-but-unservable)
 // classification until the library itself changed.
-const SNAPSHOT_VERSION: i64 = 3;
+// v4: names inside a ZIP are read differently (`archive::zip_names`), and the
+// signature does not see that either.
+const SNAPSHOT_VERSION: i64 = 4;
+/// Still understood, but not up to date: shown until the rebuild it causes is
+/// done. Its generation goes on, or `since=` of an open page could match by chance.
+const SNAPSHOT_VERSION_OUTDATED: i64 = 3;
 
 fn snapshot_save(c: &CacheData) {
     // #322: borrowed serialization — `json!` here used to deep-clone the
@@ -296,6 +308,10 @@ fn snapshot_save(c: &CacheData) {
 }
 
 fn snapshot_load() -> Option<CacheData> {
+    snapshot_parse(&std::fs::read(snapshot_path()).ok()?)
+}
+
+fn snapshot_parse(bytes: &[u8]) -> Option<CacheData> {
     #[derive(serde::Deserialize)]
     struct Snap {
         version: i64,
@@ -305,13 +321,14 @@ fn snapshot_load() -> Option<CacheData> {
         comics: Vec<ComicRec>,
         fs: FsDir,
     }
-    let bytes = std::fs::read(snapshot_path()).ok()?;
     // #322: one-shot parse into typed nodes (was envelope-Value + per-field
     // from_value — a second full-tree clone at boot).
-    let v: Snap = serde_json::from_slice(&bytes).ok()?;
-    if v.version != SNAPSHOT_VERSION {
-        return None;
-    }
+    let v: Snap = serde_json::from_slice(bytes).ok()?;
+    let signature = match v.version {
+        SNAPSHOT_VERSION => v.signature,
+        SNAPSHOT_VERSION_OUTDATED => None,
+        _ => return None,
+    };
     let mut interner = tree::Interner::default();
     let tree: Vec<tree::Node> = v
         .tree
@@ -328,7 +345,7 @@ fn snapshot_load() -> Option<CacheData> {
         // which re-walks the signature and rebuilds only on a real change.
         timestamp_micros: AtomicU64::new(0),
         generation: v.generation,
-        signature: v.signature,
+        signature,
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
     })
@@ -492,7 +509,8 @@ fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheD
         std::thread::spawn(move || bookq_core::tree_signature(&d))
     };
     let mut interner = tree::Interner::default();
-    let fs = bookq_core::scan_fs(library)?;
+    let scan = bookq_core::scan_fs_report(library)?;
+    let (fs, has_gap) = (scan.tree, scan.has_gap);
     if authoritative_media {
         // Explicit full refreshes are authoritative. The scan already knows
         // every media path, so drop their memos before assembly without any
@@ -502,7 +520,9 @@ fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheD
         tree::invalidate_metadata_prefix("");
     }
     let t = tree::assemble_tree(&fs, library, &mut interner);
-    let signature = signature_walk.join().ok().flatten();
+    // The signature describes the disk, not the scan. Beside a tree with a gap it
+    // would vouch for the gap, also after a restart, once the folder is back.
+    let signature = signature_walk.join().ok().flatten().filter(|_| !has_gap);
     Some(finish_cache(library, fs, t, &mut interner, signature))
 }
 
@@ -530,7 +550,11 @@ pub async fn ensure_tree_and_index(st: &Arc<IndexState>, library: &PathBuf) -> E
         if c.fresh() {
             return Ensure::Fresh(c);
         }
-        st.schedule_refresh(library);
+        // The refresh that runs will do. Another pass, as after a write, would be
+        // followed by the next for as long as anyone reads.
+        if !*st.refreshing.lock().await {
+            st.schedule_refresh(library);
+        }
         return Ensure::Stale(c);
     }
     enum Role {
@@ -1151,6 +1175,93 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn an_index_that_read_names_differently_is_only_shown_until_the_next() {
+        let of = |version: i64| {
+            let snapshot = serde_json::json!({
+                "version": version, "generation": 7, "signature": "abc", "tree": [],
+                "comics": [], "fs": {"files": [], "archives": [], "pdfs": [], "subdirs": []},
+            });
+            let data = snapshot_parse(&serde_json::to_vec(&snapshot).unwrap())?;
+            Some((data.generation, data.signature))
+        };
+        assert_eq!(of(SNAPSHOT_VERSION), Some((7, Some("abc".into()))));
+        // Without a signature nothing vouches for it: it is made again.
+        assert_eq!(of(SNAPSHOT_VERSION_OUTDATED), Some((7, None)));
+        assert_eq!(of(2), None);
+        assert_eq!(of(SNAPSHOT_VERSION + 1), None);
+    }
+
+    #[test]
+    fn nothing_vouches_for_an_index_with_a_gap() {
+        use std::os::unix::fs::PermissionsExt;
+        let library = tmp_library("gap");
+        for series in ["open", "closed"] {
+            std::fs::create_dir(library.join(series)).unwrap();
+            std::fs::write(library.join(series).join("p1.png"), b"x").unwrap();
+        }
+        let closed = library.join("closed");
+        let mode = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
+        mode(0o000).unwrap();
+        // Root reads everything.
+        let is_closed = std::fs::read_dir(&closed).is_err();
+        let with_gap = build_cache(&library);
+        mode(0o755).unwrap();
+        let whole = build_cache(&library).unwrap();
+        let _ = std::fs::remove_dir_all(&library);
+
+        let with_gap = with_gap.expect("the rest can be read");
+        assert_eq!(with_gap.tree.len(), if is_closed { 1 } else { 2 });
+        assert_eq!(with_gap.signature.is_none(), is_closed);
+        assert_eq!(whole.tree.len(), 2);
+        assert!(whole.signature.is_some());
+    }
+
+    #[test]
+    fn only_a_library_that_stood_still_vouches_for_its_tree() {
+        let of = |s: &str| Some(s.to_string());
+        assert_eq!(vouching(of("a"), of("a")), of("a"));
+        assert_eq!(vouching(of("a"), of("b")), None);
+        assert_eq!(vouching(of("a"), None), None);
+        assert_eq!(vouching(None, of("a")), None);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_was_closed_for_a_while_comes_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let library = tmp_library("reopened");
+        for series in ["open", "closed"] {
+            std::fs::create_dir(library.join(series)).unwrap();
+            std::fs::write(library.join(series).join("p1.png"), b"x").unwrap();
+        }
+        let closed = library.join("closed");
+        let mode = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
+        let st = Arc::new(IndexState::new());
+        *st.cache.lock().await = Some(Arc::new(build_cache(&library).unwrap()));
+        let refreshed = || async {
+            st.current().await.unwrap().mark_stale();
+            background_index_refresh(&st, &library).await;
+            st.current().await.unwrap()
+        };
+        mode(0o000).unwrap();
+        if std::fs::read_dir(&closed).is_err() {
+            let with_gap = refreshed().await;
+            assert_eq!((with_gap.tree.len(), &with_gap.signature), (1, &None));
+            // Whoever only reads meanwhile asks for no further pass.
+            with_gap.mark_stale();
+            *st.refreshing.lock().await = true;
+            ensure_tree_and_index(&st, &library).await;
+            tokio::task::yield_now().await;
+            assert!(!st.refresh_pending.load(Ordering::SeqCst));
+            *st.refreshing.lock().await = false;
+        }
+        mode(0o755).unwrap();
+        let whole = refreshed().await;
+        assert_eq!(whole.tree.len(), 2);
+        assert!(whole.signature.is_some());
+        let _ = std::fs::remove_dir_all(&library);
     }
 
     #[tokio::test]

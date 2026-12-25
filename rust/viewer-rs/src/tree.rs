@@ -345,7 +345,7 @@ fn archive_entries_cost(entries: &[Arc<str>]) -> usize {
     entries.iter().map(|e| e.len() + 16).sum()
 }
 
-fn cached_archive_entries(path: &Path) -> ArchiveEntries {
+pub(crate) fn cached_archive_entries(path: &Path) -> ArchiveEntries {
     let Some(key) = archive_list_key(path) else {
         return Arc::new(
             list_archive_entries(path)

@@ -93,11 +93,11 @@ pub fn is_unlisted(name: &std::ffi::OsStr) -> bool {
     name.as_bytes().first() == Some(&b'.') || LITTER.iter().any(|l| name == *l)
 }
 
-/// A folder that must not be read, or is gone by now, is a gap in the library.
-/// Any other failure may pass, and is no reason to forget what was there.
+/// A folder that must not be read is a gap in the library. Any other failure may
+/// pass, and is no reason to forget what was there: one that is gone may have been
+/// renamed under the scan, or its share is away for a moment.
 fn is_closed(path: &Path) -> bool {
-    use std::io::ErrorKind::{NotFound, PermissionDenied};
-    fs::read_dir(path).is_err_and(|e| matches!(e.kind(), PermissionDenied | NotFound))
+    fs::read_dir(path).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 fn utf8_name(e: &fs::DirEntry) -> Option<String> {
@@ -272,14 +272,19 @@ pub fn scan_dir_entries(base: &Path) -> Option<FsDirEntries> {
     scan_dir_level(base, &mut visited)
 }
 
-fn scan_dir_report(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<(FsDir, bool)> {
+fn scan_dir_report(
+    base: &Path,
+    visited: &mut HashSet<(u64, u64)>,
+    has_gap: &mut bool,
+) -> Option<(FsDir, bool)> {
     let level = scan_dir_level(base, visited)?;
     let mut has_symlinked_dirs = !level.symlinked_dirs.is_empty();
     let mut subdirs = Vec::with_capacity(level.dirs.len());
     for d in &level.dirs {
         let path = base.join(d);
-        let Some((child, child_has_symlink)) = scan_dir_report(&path, visited) else {
+        let Some((child, child_has_symlink)) = scan_dir_report(&path, visited, has_gap) else {
             if is_closed(&path) {
+                *has_gap = true;
                 continue;
             }
             return None;
@@ -299,12 +304,14 @@ fn scan_dir_report(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<(Fs
 }
 
 fn scan_dir(base: &Path, visited: &mut HashSet<(u64, u64)>) -> Option<FsDir> {
-    scan_dir_report(base, visited).map(|(dir, _)| dir)
+    scan_dir_report(base, visited, &mut false).map(|(dir, _)| dir)
 }
 
 pub struct FsScan {
     pub tree: FsDir,
     pub has_symlinked_dirs: bool,
+    /// A folder is missing here because it could not be read.
+    pub has_gap: bool,
 }
 
 /// `scan_fs` plus the metadata a partial refresh needs to decide whether a
@@ -320,15 +327,18 @@ pub fn scan_fs_report(base: &Path) -> Option<FsScan> {
                 subdirs: vec![],
             },
             has_symlinked_dirs: false,
+            has_gap: false,
         });
     }
     let mut visited = HashSet::new();
     if let Ok(st) = fs::metadata(base) {
         visited.insert((st.dev(), st.ino()));
     }
-    scan_dir_report(base, &mut visited).map(|(tree, has_symlinked_dirs)| FsScan {
+    let mut has_gap = false;
+    scan_dir_report(base, &mut visited, &mut has_gap).map(|(tree, has_symlinked_dirs)| FsScan {
         tree,
         has_symlinked_dirs,
+        has_gap,
     })
 }
 
@@ -658,12 +668,15 @@ mod tests {
         // Root reads everything.
         let is_closed = fs::read_dir(&closed).is_err();
 
-        let tree = scan_fs(&d);
+        let scan = scan_fs_report(&d);
         let signature = tree_signature(&d);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!scan_fs_report(&d).unwrap().has_gap);
         let _ = fs::remove_dir_all(&d);
 
-        let tree = tree.expect("the rest can be read");
+        let scan = scan.expect("the rest can be read");
+        assert_eq!(scan.has_gap, is_closed, "or it would pass for complete");
+        let tree = scan.tree;
         let names: Vec<&str> = tree.subdirs.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["open", "work"]);
         assert_eq!(tree.subdirs[1].1.files, ["1.jpg"]);
