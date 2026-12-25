@@ -60,7 +60,8 @@ final class ReadingProgressStore: ObservableObject {
 
     private let legacyKey = ReadingProgressStore.v1Prefix
     private let scopeProvider: () -> String
-    private var lastScope: String?
+    /// The scope `entries` belongs to.
+    private(set) var lastScope: String?
     private var scopedKey: String { Self.storageKey(scope: scopeProvider()) }
     private var scopedV1Key: String { Self.v1StorageKey(scope: scopeProvider()) }
     private(set) var sync: ProgressSync?
