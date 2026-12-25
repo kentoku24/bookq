@@ -20,7 +20,10 @@ final class AppModel: ObservableObject {
     /// Kept across session expiry: the same account's re-login returns to
     /// `.ready` and the host re-presents the reader at its saved page.
     @Published var openReader: ReaderPresentation? {
-        didSet { if oldValue == nil { readerOwner = currentOwner } }
+        didSet {
+            if oldValue == nil { readerOwner = currentOwner }
+            if openReader == nil { readerHop = nil }
+        }
     }
     /// Who `openReader` was opened under. Kept while it is only replaced:
     /// an expired session rewrites it after the user is gone.
@@ -28,6 +31,9 @@ final class AppModel: ObservableObject {
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
+    /// How the reader being opened starts when another reader opened it
+    /// (`openBook`), until its session takes it (`takeReaderHop`).
+    private var readerHop: ReaderHop?
     /// workEpoch whose paired reader the user closed by hand: it is not
     /// auto-presented again until the next shared work commit (#216).
     @Published private(set) var pairSuppressedEpoch: Int?
@@ -112,6 +118,9 @@ final class AppModel: ObservableObject {
         isWanted: { [weak self] in self?.config.sort == .added },
         isListed: { [weak self] in self?.library?.isListed($0) ?? false },
         showAll: visibility.$showAll)
+    /// Bookmarks and whatever else the reader notes about pages.
+    private(set) lazy var notes = ReaderNotesStore(
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -139,7 +148,7 @@ final class AppModel: ObservableObject {
     private(set) var api: BookqAPI?
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
-    @Published private(set) var library: LibraryStore?
+    @Published var library: LibraryStore?
 
     /// The API the image pipeline's fetch closure reads per request. The
     /// pipeline is reconfigured only when the cache scope changes (that
@@ -269,6 +278,7 @@ final class AppModel: ObservableObject {
     static func wipeUITestState(in defaults: UserDefaults = .standard) {
         for key in defaults.dictionaryRepresentation().keys {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
+                || key.hasPrefix(ReaderNotesStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
                 || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
@@ -401,6 +411,7 @@ final class AppModel: ObservableObject {
         self.library = library
         syncImageScope()
         progress.attach(ProgressSync(api: api))
+        notes.attach(ReaderStateSync(api: api))
         configurePair()
     }
 
@@ -440,6 +451,7 @@ final class AppModel: ObservableObject {
         // server changes do it themselves; a token refresh does not).
         offline.scopeChanged()
         bookFacts.scopeChanged()
+        notes.scopeChanged()
         let handle = imageAPI
         let offlineFiles = offline.fileIndex
         ImagePipeline.shared.configure(ImagePipeline.Configuration(
@@ -467,6 +479,9 @@ final class AppModel: ObservableObject {
     func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil) {
         // Opt-in measurement: the open is timed from the tap, gates included.
         let tappedAt = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
+        // Before anything else: neither the partner nor a connection can
+        // open a damaged file.
+        if refusesBroken(path) { return }
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse.
@@ -479,10 +494,7 @@ final class AppModel: ObservableObject {
         if !online.isOnline, library?.workReadable(path) != true {
             // The web's wording and its error toast; felt and spoken too,
             // so a glance away from the screen does not miss it.
-            let text = "オフラインのため読めません"
-            showNotice(text, isError: true)
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            UIAccessibility.post(notification: .announcement, argument: text)
+            refuse("オフラインのため読めません")
             return
         }
         // spec §9 fail-open: offline with no snapshot, pending can never
@@ -504,11 +516,56 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// A volume whose file is damaged says so instead of opening — unless it
+    /// is hidden, in which case nothing may tell that it is there.
+    private func refusesBroken(_ path: String) -> Bool {
+        guard library?.isBroken(path) == true else { return false }
+        let mayTell = {
+            self.visibility.failOpen(isOnline: self.online.isOnline)
+                || self.visibility.guardPath(path) == .allow
+        }
+        if mayTell() {
+            refuse(BrokenVolumes.notice)
+        } else if visibility.guardPath(path) == .pending {
+            Task {
+                await visibility.refresh()
+                if mayTell() { refuse(BrokenVolumes.notice) }
+            }
+        }
+        return true
+    }
+
+    private func refuse(_ text: String) {
+        showNotice(text, isError: true)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        UIAccessibility.post(notification: .announcement, argument: text)
+    }
+
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
                              tappedAt: CFTimeInterval? = nil) {
         readerZoomSource = sourceID
         openReader = .solo(path: path, fromStart: fromStart)
         if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
+    }
+
+    /// The open reader leads to another book: what another device reads now,
+    /// or the way back from it. Local also for a paired leader — the reader
+    /// that asks is a solo one, which a pair leaves alone. `canOffer` has
+    /// the gates of `openWork`; false when they say no. Only in place of a
+    /// reader, whose `readerOwner` stays: one already closed (an account
+    /// switch) must not come back as the next account's.
+    func openBook(_ hop: ReaderHop) -> Bool {
+        guard openReader != nil, library?.canOffer(hop.path) == true else { return false }
+        readerHop = hop
+        presentSolo(hop.path, fromStart: false, sourceID: readerZoomSource)
+        return true
+    }
+
+    /// The hop that opened `path`. Once only: a reader presented again
+    /// later (a sign-in) goes on from the saved position.
+    func takeReaderHop(to path: String) -> ReaderHop? {
+        defer { readerHop = nil }
+        return readerHop.flatMap { ServerPath.same($0.path, path) ? $0 : nil }
     }
 
     /// The solo cover was dismissed (close button or system gesture).
@@ -555,10 +612,10 @@ final class AppModel: ObservableObject {
     /// spec §7 online reconciliation — everything the web's
     /// `connectivity → online` handler re-runs after a recovery: tree
     /// reload + fill poll, visibility/facets re-fetch, a re-search when
-    /// a query is live, and reading-position sync.
+    /// a query is live, and the sync of reading positions and notes.
     func onlineRecovered() {
         Task {
-            await library?.load()
+            await library?.loadAfterRecovery()
             library?.startPolling()
             ImageRetry.shared.networkReturned()
             await visibility.refresh()
@@ -566,6 +623,7 @@ final class AppModel: ObservableObject {
             if search.active { await search.search() }
             await progress.syncWithServer()
         }
+        Task { await notes.syncWithServer() }
     }
 
     /// PairStore providers — injected per API rebuild so a server switch
@@ -666,11 +724,12 @@ final class AppModel: ObservableObject {
             visibility.accountChanged(to: browseScope)
             offline.scopeChanged()
             bookFacts.scopeChanged()
+            notes.scopeChanged()
             progress.scopeChanged()
             // A 401 during the probe refreshes the token, which can swap
             // the account the image cache is scoped to.
             syncImageScope()
-            Task { await progress.syncWithServer() }
+            Task { await syncPositions() }
             pair.bootResume()
             print("[bookq] boot: probe ok")
         } catch APIError.unauthorized {
@@ -732,6 +791,7 @@ final class AppModel: ObservableObject {
         configureAPI()
         offline.scopeChanged()
         bookFacts.scopeChanged()
+        notes.scopeChanged()
         progress.scopeChanged()
         Task { await boot() }
     }
@@ -758,7 +818,8 @@ final class AppModel: ObservableObject {
     /// transient refresh failures are ignored (nil → nothing happens).
     /// Then pulls the reading position (spec 7.1): a book read on another
     /// device shows up on the continue shelf without a relaunch. The
-    /// store coalesces this with boot/online-recovery syncs.
+    /// store coalesces this with boot/online-recovery syncs. Bookmarks set
+    /// on another device come along.
     func foregrounded() {
         guard phase == .ready else { return }
         Task {
@@ -768,8 +829,20 @@ final class AppModel: ObservableObject {
             // pages a same-account re-login re-presents.
             guard phase == .ready else { return }
             syncImageScope()
-            await progress.syncWithServer()
+            Task { await notes.syncWithServer() }
+            await syncPositions()
         }
+    }
+
+    /// Takes over what other devices read — once it is known what they hid:
+    /// the open reader names a book that is read elsewhere, and while it is
+    /// up nothing else asks for the hidden list.
+    private func syncPositions() async {
+        await visibility.refresh(afterChange: true)
+        // The session may have ended over that request. The reader going
+        // off the screen still saves, to the account it was opened under.
+        guard phase == .ready else { return }
+        await progress.syncWithServer()
     }
 
     func didLogin() {
@@ -779,6 +852,7 @@ final class AppModel: ObservableObject {
         visibility.signedIn(to: browseScope)
         offline.scopeChanged()
         bookFacts.scopeChanged()
+        notes.scopeChanged()
         progress.scopeChanged()
         closeReaderOfAnotherOwner()
         phase = .ready
