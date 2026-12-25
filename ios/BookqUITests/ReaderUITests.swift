@@ -224,7 +224,13 @@ final class ReaderUITests: XCTestCase {
                          within: 10, "the cover did not go on its own")
     }
 
+    /// The panel's text grows with the setting only up to a point, and the
+    /// chapter buttons drop their words: their size is the one that would
+    /// follow the text.
     func testControlsFitAtTheLargestTextSize() throws {
+        let title = element("readerTitle")
+        openVol1Reader()
+        let usualHeight = title.frame.height
         try startOver(extraArguments: [
             "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
         ])
@@ -236,9 +242,32 @@ final class ReaderUITests: XCTestCase {
         open.tap()
         app.assertExists(counter, within: 60, "reader never opened (counter missing)")
         expectCounter("1 / 3")
+        XCTAssertGreaterThan(title.frame.height, usualHeight * 1.2, "the text did not grow")
         checkPanel(landscape: false, shows: Self.portraitButtons)
         rotate(to: .landscapeLeft)
         checkPanel(landscape: true, shows: Self.landscapeButtons)
+
+        rotate(to: .portrait)
+        app.buttons["readerClose"].tap()
+        app.assertGone(counter, within: 10, "reader cover did not dismiss")
+        let chapters = tile("Series/x-chapters")
+        for _ in 0..<15 where !(chapters.exists && chapters.isHittable) { app.swipeUp() }
+        app.assertExists(chapters, within: 10)
+        chapters.tap()
+        app.assertGone(chapters, within: 15, "the level of the chapters did not open")
+        app.assertExists(open, within: 30)
+        open.tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 4")
+        let jumps = ["readerPrevChapterBtn", "readerNextChapterBtn"]
+        func checkArrows() {
+            for id in jumps { XCTAssertEqual(app.buttons[id].frame.width, 44, accuracy: 0.5, id) }
+        }
+        checkPanel(landscape: false, shows: Self.portraitButtons + jumps)
+        checkArrows()
+        rotate(to: .landscapeLeft)
+        checkPanel(landscape: true, shows: Self.landscapeButtons + jumps)
+        checkArrows()
     }
 
     func testReaderOpensAndTurnsPages() throws {

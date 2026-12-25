@@ -47,6 +47,19 @@ final class ReaderPanelLayoutTests: XCTestCase {
                           chapterButtonWidth: chapterButtonWidth)
     }
 
+    private func checkApart(_ layout: ReaderPanelLayout, _ what: String) {
+        let placed = Array(layout.frames)
+        for (i, a) in placed.enumerated() {
+            XCTAssertTrue(layout.panel.contains(a.value), "\(a.key) sticks out: \(what)")
+            for b in placed[(i + 1)...] {
+                // Neighbours touch; more than that is an overlap.
+                let shared = a.value.intersection(b.value)
+                XCTAssertTrue(shared.isNull || min(shared.width, shared.height) < 0.001,
+                              "\(a.key) and \(b.key) overlap: \(what)")
+            }
+        }
+    }
+
     func testButtonsSitWithinReach() throws {
         for screen in screens {
             for titleHeight in [44, 72] as [CGFloat] {
@@ -79,22 +92,12 @@ final class ReaderPanelLayoutTests: XCTestCase {
                                             chapterButtonWidth: screen.height < 500 ? 44 : 92)
                         let what = "\(screen), title \(titleHeight), counter \(counterWidth), \(direction)"
                         XCTAssertTrue(screen.safeArea.contains(layout.panel), what)
+                        checkApart(layout, what)
 
                         let missing = given.filter { layout.frames[$0] == nil }
                         XCTAssertTrue(missing.isEmpty || (missing == [.title] && screen.height < 500),
                                       "\(missing) missing: \(what)")
                         XCTAssertEqual(layout.frames.count, given.count - missing.count, what)
-
-                        let placed = Array(layout.frames)
-                        for (i, a) in placed.enumerated() {
-                            XCTAssertTrue(layout.panel.contains(a.value), "\(a.key) sticks out: \(what)")
-                            for b in placed[(i + 1)...] {
-                                // Neighbours touch; more than that is an overlap.
-                                let shared = a.value.intersection(b.value)
-                                XCTAssertTrue(shared.isNull || min(shared.width, shared.height) < 0.001,
-                                              "\(a.key) and \(b.key) overlap: \(what)")
-                            }
-                        }
                     }
                 }
             }
@@ -141,6 +144,18 @@ final class ReaderPanelLayoutTests: XCTestCase {
         XCTAssertEqual(ReaderPanelLayout.rows(of: 6, in: 276), [6])
         XCTAssertEqual(ReaderPanelLayout.rows(of: 7, in: 276), [6, 1])
         XCTAssertEqual(ReaderPanelLayout.rows(of: 0, in: 331), [])
+    }
+
+    /// No screen of the table is narrow enough for a second row yet.
+    func testWrappedButtonsGetARowOfTheirOwn() {
+        let buttons: [ReaderControl] = [.close, .overview, .spread, .coverAlone, .externalDisplay, .settings]
+        let layout = layout(Screen(width: 280, height: 800), buttons)
+        XCTAssertEqual(Set(layout.frames.keys), Set(buttons))
+        checkApart(layout, "six buttons in 280 pt")
+        let rows = Dictionary(grouping: buttons) { layout.frames[$0]?.minY ?? 0 }
+            .sorted { $0.key < $1.key }.map(\.value)
+        XCTAssertEqual(rows.map(\.count), [5, 1])
+        XCTAssertEqual(rows.last, [.settings])
     }
 
     func testChapterButtonsFollowTheReadingDirection() throws {
