@@ -376,6 +376,33 @@ final class LibraryUITests: XCTestCase {
                          "resume card for Series/vol1 missing")
     }
 
+    /// Two volumes read on another device are on the shelf once the app is
+    /// back in front, and open where that device left them.
+    func testPositionsFromAnotherDeviceReachTheShelf() throws {
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+        UITestSupport.launch(app)
+        app.assertExists(tile("Series"), within: 60)
+        XCTAssertFalse(app.buttons["resume:Series/vol1"].exists)
+        // vol1 last: an older volume that stopped one page short of its end
+        // counts as finished and is not taken.
+        try fromServer("put both volumes") {
+            try await Server.put("Series/vol2", page: 0, of: 2)
+            try await Server.put("Series/vol1", page: 1, of: 3)
+        }
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended)
+        app.activate()
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 30, "vol1 never arrived")
+        app.assertExists(app.buttons["resume:Series/vol2"], within: 10, "vol2 never arrived")
+        app.buttons["resume:Series/vol1"].tap()
+        expectCounter("2 / 3")
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
     // MARK: - Launch
 
     private func openVol1() {

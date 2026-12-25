@@ -309,6 +309,102 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// The app leaves the screen and comes back: it asks the server what
+    /// other devices have read and noted since.
+    private func leaveAndReturn(meanwhile: () throws -> Void = {}) throws {
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended)
+        try meanwhile()
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+    }
+
+    /// Starts over on a server nobody has read on, opens vol1 and turns to
+    /// its second page; returns once the server has it.
+    private func readVol1ToPage2() throws {
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+        UITestSupport.launch(app)
+        openVol1Reader()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        let arrived = try fromServer("vol1 page 2", within: 50) {
+            try await Server.waits("Series/vol1", for: 1)
+        }
+        XCTAssertTrue(arrived, "the page never reached the server")
+    }
+
+    /// Another device read on in the same book: the page on screen stays,
+    /// and a tap on the 札 goes there.
+    func testAnotherDevicesPageIsOfferedNotTaken() throws {
+        try readVol1ToPage2()
+        try fromServer("put vol1") { try await Server.put("Series/vol1", page: 2, of: 3) }
+        try leaveAndReturn()
+        app.assertLabel("readerElsewhere", in: app.buttons,
+                        equals: "別の端末の続き: vol1 3ページへ", within: 30)
+        expectCounter("2 / 3")
+        // The way back comes up where the second tap lands.
+        element("readerElsewhere").doubleTap()
+        expectCounter("3 / 3")
+        app.assertLabel("readerReturn", in: app.buttons, equals: "vol1 2ページへ戻る", within: 10)
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertEqual(counter.label, "3 / 3", "the second tap led back")
+        element("readerReturn").tap()
+        expectCounter("2 / 3")
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
+    /// The 札 keeps to the top and the controls to the bottom, at any text
+    /// size and whichever way the device is held.
+    func testTheOfferStaysClearOfTheControlsAtTheLargestTextSize() throws {
+        try startOver(extraArguments: [
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ])
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        let open = app.buttons["seriesPrimaryBtn"]
+        app.assertExists(open, within: 30)
+        open.tap()
+        expectCounter("1 / 3", timeout: 60)
+        // Not before: leaving records the page just opened, as the newest.
+        try leaveAndReturn {
+            try fromServer("put Other") { try await Server.put("Other", page: 0, of: 1) }
+        }
+        let offer = app.buttons["readerElsewhere"], panel = element("readerPanel")
+        app.assertExists(offer, within: 30)
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            if orientation.isLandscape { rotate(to: orientation) }
+            let what = "offer \(offer.frame), panel \(panel.frame), screen \(app.frame)"
+            XCTAssertTrue(app.frame.contains(offer.frame), what)
+            XCTAssertLessThan(offer.frame.maxY, panel.frame.minY, what)
+            XCTAssertLessThan(offer.frame.maxY, app.frame.midY, "covers the page: \(what)")
+            XCTAssertTrue(offer.isHittable, what)
+        }
+    }
+
+    /// Another device reads another book: the 札 opens it, and from there
+    /// one leads back to the page that was left.
+    func testAnotherDevicesBookOpensAndLeadsBack() throws {
+        try readVol1ToPage2()
+        try fromServer("put Other") { try await Server.put("Other", page: 0, of: 1) }
+        try leaveAndReturn()
+        app.assertLabel("readerElsewhere", in: app.buttons,
+                        equals: "別の端末の続き: Other 1ページへ", within: 30)
+        element("readerElsewhere").tap()
+        expectCounter("1 / 1", timeout: 30)
+        app.assertLabel("readerReturn", in: app.buttons,
+                        equals: "Series vol1 2ページへ戻る", within: 10)
+        element("readerReturn").tap()
+        expectCounter("2 / 3", timeout: 30)
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
     /// Rapid taps on a turn zone turn one page per tap, even while the
     /// previous turn is still sliding, and every slide comes to rest on its
     /// page. The first turn runs at a third of its speed
@@ -501,14 +597,6 @@ final class ReaderUITests: XCTestCase {
                          file: file, line: line)
     }
 
-    /// Coming back to the front asks the server for new notes.
-    private func leaveAndReturn(file: StaticString = #filePath, line: UInt = #line) {
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
-                      || app.state == .runningBackgroundSuspended, file: file, line: line)
-        app.activate()
-    }
-
     func testBookmarkedPageIsFoundThroughTheFilter() throws {
         try startOver()
         openVol1Reader()
@@ -560,7 +648,7 @@ final class ReaderUITests: XCTestCase {
         try fromServer("another device bookmarked two books") {
             try await Server.setBookmark(true, "Other/p00.jpg", "Series/vol1/p01.jpg")
         }
-        leaveAndReturn()
+        try leaveAndReturn()
         expectBookmark("オン", "with the bookmark of the other book")
         bookmark.tap()
         expectBookmark("オフ")
@@ -599,7 +687,7 @@ final class ReaderUITests: XCTestCase {
             try fromServer("another device changed the bookmark") {
                 try await Server.setBookmark(on, "Series/vol1/p00.jpg")
             }
-            leaveAndReturn()
+            try leaveAndReturn()
             expectBookmark(on ? "オン" : "オフ", "after the return to the front")
         }
         expectCounter("1 / 3")

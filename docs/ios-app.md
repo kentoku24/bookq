@@ -435,15 +435,36 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - 保存は従来と同じ意味: 複数章なら leaf パス + 章ローカル page、単章なら開いた
   パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
   非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
-  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。401/403 は再送せず捨てる。
+  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。
+- サーバーが受け取るまで、記録は端末に `unsent: true` で残る。`ProgressSync` は未送信の
+  記録を `ts` の小さい順に 1 件ずつ、記録した時刻のまま送る。圏外で読んだ本は、アプリを
+  終了しても次の同期で全部届く。400・404 などで断られた記録は次の `syncWithServer()` まで
+  送り直さず、ほかの記録の送信は続ける。401/403 の後は、次のログインかアプリの再起動まで
+  何も送らない。`unsent` の無い記録（旧版が保存したもの）は、サーバーの一覧に無いものと
+  一覧より新しいものだけを未送信とみなす。
+- 新しい記録の `ts` は、端末の時計が戻っても同じフォルダの前の記録より大きくする
+  （`ReadingProgressMath.nextTimestamp`。前の `ts` が 5 分以上先のときだけは時計の値）。
 - 端末内の記録は `bookq_progress_v2:<host>|<email>`（UserDefaults）。
-  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible}}}`
+  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible,unsent}}}`
   で、NFC と NFD の綴りのフォルダは別の記録になる。v2 が無いスコープは最初の読み込みで
   v1（`bookq_progress_v1:<scope>`、生のパスをキーにした JSON）を読んで v2 に書く。
   v1 は書き換えないので、古いビルドに戻しても v1 の時点の記録を読める。v1 の中で
   すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。スコープ以前の
   `bookq_progress_v1` は従来どおりアカウントの v1 キーへ移してから v2 にする。
   UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
+  新しい順に 50 件まで残すが、未送信のものは 50 件を超えても捨てない。
+- 開いている本の続きが別の端末から届くと（`ReadingProgressStore.adopted`）、まだ 1 度も
+  めくっていなければそのページへ移り、めくった後や「最初から読む」で開いた本では
+  札（`readerElsewhere`）で知らせる。別の作品は、端末のどの記録よりも新しいときだけ札を
+  出す。移った後は「戻る」（`readerReturn`）で元のページへ戻れる。別の作品へ移ったときの
+  戻り先は `AppModel` が次のセッションへ渡す（`ReaderHop`）。「戻る」で戻ったページは、
+  端末に同じページの記録が残っていても、いちばん新しい記録として保存して送る
+  （`ReadingProgressStore.makeNewest`）。判断は `ReaderOffers`、札に出してよい本かは
+  `LibraryStore.canOffer` が決める。別の作品の札は、非表示の一覧をサーバーから取れている間
+  （`VisibilityStore.isCurrent`）だけ出す。別の端末で隠した本の名前を出さないため。
+  めくりは、タップ・キー・ジャンプは始めた時点で、指で引いたものは着地した面が元と違うとき
+  だけ数える。札と「戻る」は画面の上端に置き（操作は下端のパネル）、出た直後のタップは
+  `TapBurstGuard` で無視する（札の 2 度目のタップが、同じ場所に出た「戻る」に当たるため）。
 - 外部ディスプレイへは、アニメーションするめくりを始めた時点（カウンタとほぼ同時。入力を
   受け付けたフレームのコミットの後に回すため 1 フレーム後。`scheduleTurnStartEffects`。
   外部ディスプレイが接続されているときだけ）・着地・アスペクト比判明・再構成のたびに
@@ -513,14 +534,15 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `serverURLChanged()` で別の組になっていれば閉じる。切り替えの後に閉じるリーダーは、
   次のアカウントの記録に位置を書かない（`ReaderSession.saveNow`）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
-  画像スコープ確認 → `progress.syncWithServer()`（single-flight）。サーバーの位置は最新の
+  画像スコープ確認 → 非表示の一覧の取得 → `progress.syncWithServer()`（single-flight。起動時も
+  一覧の取得が先。`AppModel.syncPositions`）。サーバーの位置は最新の
   1 件だけでなく、フォルダごとに端末より新しいものを全部取り込む。ただし、残り 1 ページの
   位置で、隣の巻にもっと新しい位置があり、この端末に記録の無いものは取り込まない
   （見開きで読み終えた巻もこの位置になり、サーバーの位置からは区別できない。取り込むと、
   読み終えた巻が 1 冊ずつ「続きを読む」に戻る）。開いたままのリーダーは、自分がめくって
   いなければ保存しない（`ReaderSession.isUnmoved`。回転で見開きの先頭ページに移っただけの
-  ときも、記録した後にページ数が変わった本を開いただけのときも同じ。「最初から読む」で
-  開いたときは保存する）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
+  ときも、記録した後にページ数が変わった本を開いただけのときも同じ。「最初から読む」や
+  「戻る」で開いたときは保存する）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
 - ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
   新しい順に最大 12 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
   作品は親フォルダが同じでも別カード。非表示ルートとツリーに無いものは除外）→
