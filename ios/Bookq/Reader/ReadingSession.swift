@@ -40,6 +40,15 @@ final class ReadingSession {
 
     private var books: [LibraryPath: LoadedBook] = [:]
     private var loading: [LibraryPath: Task<Void, Never>] = [:]
+    /// These have changed since the server was asked. Its answer decides
+    /// nothing, and they are loaded once more.
+    private var again: Set<LibraryPath> = []
+    /// Volumes whose list of pages is the one the server has. Others may have
+    /// changed since they were last read here.
+    private var verified: Set<LibraryPath> = []
+    /// Places that the list here does not have; the one on its way may. Until
+    /// then they bear a number beyond its end.
+    private var awaited: [Spot: (part: LibraryPath, index: Int)] = [:]
     /// Read from the files here, for pages the server has not looked at yet.
     private var sizes: [String: CGSize] = [:]
     private var resizing: Task<Void, Never>?
@@ -52,12 +61,14 @@ final class ReadingSession {
         self.account = account
         self.work = work
         depths = account.store.value("depths") ?? []
-        way = Wayfinder(at: back ?? spot)
+        way = Wayfinder(at: spot)
         leaf = Leaf(book: spot.book, face: Face(first: spot.page, count: 1))
-        if back != nil { way.jump(to: spot) }
         ensure(spot.book, now: true)
-        leaf = leaf(at: spot)
-        way.regroup(to: leaf.face.pages.contains(spot.page) ? spot.page : leaf.face.first)
+        let here = stamp == nil ? place(spot) : reopened(spot)
+        way = Wayfinder(at: back.map(reopened) ?? here)
+        if back != nil { way.jump(to: here) }
+        leaf = leaf(at: here)
+        if !isStandIn { way.regroup(to: leaf.face.pages.contains(here.page) ? here.page : leaf.face.first) }
         refreshMarks()
         account.openWork = work
         account.store.touch(spot.book)
@@ -72,7 +83,7 @@ final class ReadingSession {
         Preferences.shared.changed.listen(self) { [weak self] in self?.preferencesChanged() }
 
         // Another device went on, and that had not been answered yet.
-        if stamp != nil, let r = newestReading(), r.ts > lastStamp { lookElsewhere([r]) }
+        if stamp != nil { lookAgain() }
     }
 
     /// The reader comes back after a while: what was read elsewhere in the
@@ -106,7 +117,7 @@ final class ReadingSession {
         var tag: String?
         if let kept = account.store.book(path) {
             install(LoadedBook(kept.book, trims: trims), at: path)
-            tag = kept.book.complete ? kept.etag : nil
+            tag = Self.tag(kept)
             if !kept.book.complete { measure(path) }
         } else if let s = work.books.first(where: { $0.path == path }) {
             install(LoadedBook(guessing: s, work: work.title), at: path)
@@ -117,6 +128,101 @@ final class ReadingSession {
         account.previews.load(books[path]!, soon: now)
         load(path, etag: tag)
     }
+
+    private static func tag(_ kept: (book: Book, etag: String?)) -> String? { kept.book.complete ? kept.etag : nil }
+
+    /// The server may have another list now. One that is on its way may be
+    /// from before that.
+    private func reload(_ path: LibraryPath) {
+        verified.remove(path)
+        guard loading[path] == nil else { again.insert(path); return }
+        // Another list may have been put on the device in the meantime.
+        load(path, etag: account.store.book(path).flatMap { $0.book == books[path]?.book ? Self.tag($0) : nil })
+    }
+
+    // MARK: Places and lists
+
+    /// What is on screen only stands in for the page they want.
+    private var isStandIn: Bool { awaited[way.here] != nil }
+
+    /// Where `spot` is in the list here. The shelf counts the pages as the
+    /// server does now.
+    private func place(_ spot: Spot) -> Spot {
+        ensure(spot.book)
+        guard let b = books[spot.book],
+              let at = work.books.first(where: { $0.path == spot.book })?.locate(spot.page) else { return spot }
+        if verified.contains(spot.book) || has(b.book, at.part.path, at.index) {
+            return Spot(book: spot.book, page: b.book.page(of: at.part.path, at.index) ?? min(spot.page, b.count - 1))
+        }
+        return wait(for: at.part.path, at.index, in: spot.book, near: spot.page)
+    }
+
+    /// The list here and the shelf may count the pages of `part` differently.
+    /// Then the record says which of them `index` goes by.
+    private func has(_ book: Book, _ part: LibraryPath, _ index: Int) -> Bool {
+        guard let here = book.parts.first(where: { $0.path == part }), index < here.pages else { return false }
+        guard let there = work.books.first(where: { $0.path == book.path })?.parts.first(where: { $0.path == part }),
+              there.pages != here.pages, let r = account.library.readings[part] else { return true }
+        return r.page != index || r.total != there.pages
+    }
+
+    private func wait(for part: LibraryPath, _ index: Int, in book: LibraryPath, near page: Int) -> Spot {
+        if let known = awaited.first(where: { $0.key.book == book && $0.value == (part, index) }) { return known.key }
+        var there = Spot(book: book, page: max(page, books[book]!.count))
+        while awaited[there] != nil { there.page += 1 }
+        awaited[there] = (part, index)
+        return there
+    }
+
+    /// The same for a place from the last time, which the list had already,
+    /// or did not have yet.
+    private func reopened(_ spot: Spot) -> Spot {
+        guard let b = books[spot.book], spot.page >= b.count else { return spot }
+        let p = Shelf(works: [work], readings: account.library.readings).progress(in: work, orLast: true)
+        return place(p?.book == spot.book ? p! : spot)
+    }
+
+    /// The page to show for `spot`: itself, or the nearest one there is.
+    private func shown(_ spot: Spot) -> Int {
+        awaited[spot].flatMap { books[spot.book]?.book.page(of: $0.part, $0.index) } ?? spot.page
+    }
+
+    /// The number of that page on the shelf.
+    private func counted(_ spot: Spot) -> Int {
+        guard let at = awaited[spot] ?? books[spot.book]?.book.locate(spot.page).map({ ($0.part.path, $0.index) }) else { return spot.page }
+        return work.books.first { $0.path == spot.book }?.page(of: at.part, at.index) ?? spot.page
+    }
+
+    /// Another list took the place of `old`, or `old` is all there is.
+    private func recount(_ path: LibraryPath, from old: LoadedBook?) {
+        let book = books[path]!.book, before = awaited
+        awaited = awaited.filter { $0.key.book != path }
+        way.recount(path) { page in
+            if let a = before[Spot(book: path, page: page)] {
+                guard verified.contains(path) || has(book, a.part, a.index) else {
+                    return wait(for: a.part, a.index, in: path, near: page).page
+                }
+                return book.page(of: a.part, a.index) ?? min(page, book.pages.count - 1)
+            }
+            guard let old, !old.isGuess else {
+                return old?.book.locate(page).flatMap { book.page(of: $0.part.path, $0.index) } ?? min(page, book.pages.count - 1)
+            }
+            return book.page(page, of: old.book)
+        }
+    }
+
+    /// The server has no other list. What this one does not have is not there.
+    private func confirm(_ path: LibraryPath) {
+        guard !closed, !again.contains(path) else { return }
+        verified.insert(path)
+        guard awaited.keys.contains(where: { $0.book == path }) else { return }
+        let page = shown(way.here)
+        recount(path, from: books[path])
+        if path == leaf.book { regroup(moved: shown(way.here) != page) }
+        remember()
+    }
+
+    // MARK: Sizes
 
     // The server looks at a volume when it is opened for the first time, and
     // pages come faster than it says how large they are. A page drawn in the
@@ -163,7 +269,7 @@ final class ReadingSession {
     private func reshape(_ path: LibraryPath) {
         guard let b = books[path], !b.book.complete else { return }
         install(b, at: path)
-        path == leaf.book ? regroup(around: way.here.page) : onRegroup?(false)
+        path == leaf.book ? regroup() : onRegroup?(false)
     }
 
     private func landed(_ ref: PageRef) {
@@ -194,19 +300,25 @@ final class ReadingSession {
     private func load(_ path: LibraryPath, etag: String?) {
         guard loading[path] == nil else { return }
         loading[path] = Task {
-            defer { loading[path] = nil }
+            defer {
+                loading[path] = nil
+                if again.remove(path) != nil, !closed { reload(path) }
+            }
             var tag = etag, isWhole = etag != nil, isListed = false, pause = 1.0
             while !Task.isCancelled, !closed {
+                again.remove(path)
                 // The server looks first at what was waited for last. That is
                 // the volume on screen, not the ones around it.
                 let wait = isListed && path == leaf.book ? 25000 : 0
                 do {
                     switch try await account.client.book(path, etag: tag, wait: wait) {
                     case .same:
+                        confirm(path)
                         if isWhole { return }
                         // The server has not got to it yet.
                         try? await Task.sleep(for: .seconds(1))
                     case .new(let book, let fresh):
+                        // It may have some again later. Nothing is decided.
                         guard !book.pages.isEmpty else { return }
                         account.store.keep(book, etag: fresh)
                         let had = books[path]?.stamp
@@ -231,10 +343,15 @@ final class ReadingSession {
 
     /// The server told more about a volume.
     func arrived(_ book: Book) {
-        let old = books[book.path]
+        let old = books[book.path], page = shown(way.here)
         let fresh = LoadedBook(book, trims: Preferences.shared.trims)
         peek(fresh)
+        // They go by the number of the page.
+        pins[book.path] = nil
         install(fresh, at: book.path)
+        if !again.contains(book.path) { verified.insert(book.path) }
+        recount(book.path, from: old)
+        remember()
         measure(book.path)
         account.previews.load(books[book.path]!, soon: book.path == leaf.book)
         guard book.path == leaf.book else {
@@ -242,51 +359,63 @@ final class ReadingSession {
             changed.send()
             return
         }
-        // Pages may have been added in front of this one.
-        var page = way.here.page
-        if let old, !old.isGuess, old.book.pages.indices.contains(page) {
-            let name = LibraryPath(old.book.pages[page].name)
-            if !book.pages.indices.contains(page) || LibraryPath(book.pages[page].name) != name {
-                page = book.pages.firstIndex { LibraryPath($0.name) == name } ?? min(page, book.pages.count - 1)
-            }
-        }
         refreshMarks()
-        regroup(around: page)
+        // Pages may have been added in front of this one.
+        regroup(moved: shown(way.here) != page)
     }
 
     /// The pages pair differently now. What is on screen stays as it is if
-    /// it still makes sense; the next turn goes by the new pairs.
-    private func regroup(around page: Int) {
-        let b = current
-        guard !leaf.isEnd else {
+    /// it still makes sense; the next turn goes by the new pairs. `moved`: it
+    /// has another number, or another page belongs there.
+    private func regroup(moved: Bool = false) {
+        let b = current, page = shown(way.here), face = b.face(with: page)
+        if leaf.isEnd, face.last >= b.count - 1 {
             // Past the last page, whichever that is now.
             leaf = Leaf(book: leaf.book, face: b.face(with: b.count - 1), isEnd: true)
-            if way.here.book == leaf.book, way.here.page >= b.count { way.regroup(to: b.count - 1) }
             onRegroup?(false)
             changed.send()
             return
         }
-        let stays = way.moved && Spreads.allows(leaf.face, in: b.book.pages) && leaf.face.pages.contains(page)
-            && (leaf.face.count == 1 || paired)
-        if !stays { leaf = Leaf(book: leaf.book, face: b.face(with: page)) }
-        way.regroup(to: leaf.face.pages.contains(page) ? page : leaf.face.first)
-        onRegroup?(false)
+        // Someone at the end goes back to the page they had read last when
+        // there is more after it.
+        let stays = way.moved && !moved && !leaf.isEnd && Spreads.allows(leaf.face, in: b.book.pages)
+            && leaf.face.pages.contains(page) && (leaf.face.count == 1 || paired)
+        if !stays { leaf = Leaf(book: leaf.book, face: face) }
+        if !isStandIn { way.regroup(to: leaf.face.pages.contains(page) ? page : leaf.face.first) }
+        moved ? onMove?() : onRegroup?(false)
         changed.send()
     }
 
     private func refreshWork() {
-        guard let w = account.library.work(with: leaf.book), w != work else { return }
+        guard let w = account.library.work(with: leaf.book) else { return }
+        guard w != work else {
+            if !missed.isEmpty, !account.library.isStale { lookAgain() }
+            return
+        }
+        let old = work
         work = w
+        if let e = elsewhere, e.work.id == old.id {
+            // The same page, wherever it is now.
+            let at = old.books.first { $0.path == e.spot.book }?.locate(e.spot.page)
+            let page = at.flatMap { a in w.books.first { $0.path == e.spot.book }?.page(of: a.part.path, a.index) }
+            elsewhere = Elsewhere(work: w, spot: Spot(book: e.spot.book, page: page ?? e.spot.page))
+        }
         account.openWork = w
+        // Only when the shelf says so: it and the list may disagree for a
+        // while, and asking again would not help.
+        for path in Array(books.keys) where w.index(of: path).map({ w.books[$0] }) != old.index(of: path).map({ old.books[$0] }) {
+            reload(path)
+        }
         onRegroup?(false)
         changed.send()
+        lookAgain()
     }
 
     private func notesChanged() {
         pins = [:]
         for path in Array(books.keys) { install(books[path]!, at: path) }
         refreshMarks()
-        regroup(around: way.here.page)
+        regroup()
     }
 
     private func preferencesChanged() {
@@ -305,14 +434,14 @@ final class ReadingSession {
         paired = on
         for path in Array(books.keys) { install(books[path]!, at: path) }
         guard !leaf.isEnd else { return }
-        leaf = Leaf(book: leaf.book, face: current.face(with: way.here.page))
+        leaf = Leaf(book: leaf.book, face: current.face(with: shown(way.here)))
     }
 
     // MARK: Neighbours
 
     private func leaf(at spot: Spot) -> Leaf {
         ensure(spot.book)
-        return Leaf(book: spot.book, face: books[spot.book]!.face(with: spot.page))
+        return Leaf(book: spot.book, face: books[spot.book]!.face(with: shown(spot)))
     }
 
     func leaf(after l: Leaf) -> Leaf? {
@@ -342,8 +471,17 @@ final class ReadingSession {
             if unanswered > 8 { elsewhere = nil }
         }
         if new.isEnd {
+            // The last pages are read once they are turned.
+            if !isStandIn, way.turn(to: spot(of: new), forward: forward) { save() }
+            remember()
             changed.send()
             return
+        }
+        if isStandIn {
+            leaveStandIn()
+            way.jump(to: spot(of: new))
+        } else if forward, way.back == nil, new.book != old.book {
+            save(spot(of: old))
         }
         depths.removeAll { $0.book == new.book && $0.page != new.face.first && !isAwaited($0) }
         if new.book != old.book {
@@ -356,6 +494,9 @@ final class ReadingSession {
         changed.send()
     }
 
+    /// The page they wanted is the one to come back to.
+    private func leaveStandIn() { if isStandIn { way.follow(way.here) } }
+
     /// What is remembered of a face: the page read first, or the very last
     /// page of the volume, which is what "finished" means everywhere.
     private func spot(of l: Leaf) -> Spot {
@@ -366,6 +507,7 @@ final class ReadingSession {
     func jump(to spot: Spot) {
         ensure(spot.book)
         let l = leaf(at: spot)
+        leaveStandIn()
         way.jump(to: Spot(book: l.book, page: l.face.pages.contains(spot.page) ? spot.page : l.face.first))
         show(l)
     }
@@ -380,8 +522,12 @@ final class ReadingSession {
         guard let e = elsewhere, e.work.id == work.id else { return }
         elsewhere = nil
         way.follow(way.kept)
-        way.jump(to: e.spot, sure: true)
-        show(leaf(at: e.spot))
+        follow(place(e.spot))
+    }
+
+    private func follow(_ there: Spot) {
+        way.jump(to: there, sure: true)
+        show(leaf(at: there))
     }
 
     /// Continue here, not at the place the reader came from.
@@ -405,8 +551,16 @@ final class ReadingSession {
         changed.send()
     }
 
-    private func save() {
-        guard let b = books[way.kept.book]?.book, let at = b.locate(way.kept.page) else { return }
+    private func save() { save(way.kept) }
+
+    private func save(_ spot: Spot) {
+        guard awaited[spot] == nil, let at = books[spot.book]?.book.locate(spot.page) else { return }
+        if let r = newestReading(), r.part == at.part.path, r.page == at.index {
+            // Known already. Written anew, it would win over what another
+            // device has read since.
+            lastStamp = max(lastStamp, r.ts)
+            return
+        }
         account.library.record(at.part, page: at.index)
         lastStamp = account.library.readings[at.part.path]?.ts ?? lastStamp
         account.sync.push()
@@ -436,6 +590,7 @@ final class ReadingSession {
     private func isAwaited(_ d: Depth) -> Bool { way.back.map { $0.book == d.book && $0.page == d.page } ?? false }
 
     private func remember() {
+        guard !closed else { return }
         account.open = Account.Open(spot: way.here, back: way.back, reading: true, stamp: lastStamp)
     }
 
@@ -446,8 +601,42 @@ final class ReadingSession {
     }
 
     private var unanswered = 0
+    /// Read elsewhere, and the shelf could not be had to tell where that is.
+    private var missed: [Reading] = []
 
     private func lookElsewhere(_ news: [Reading]) {
+        guard !unheard(news).isEmpty else { return decide(news) }
+        // At launch the places arrive before the shelf does.
+        Task { [weak self, library = account.library] in
+            await library.refresh()
+            guard let self, !closed else { return }
+            let lost = library.isStale ? Set(unheard(news)) : []
+            missed += lost
+            decide(news.filter { !lost.contains($0) })
+        }
+    }
+
+    /// The shelf knows more now, perhaps where another device went on.
+    private func lookAgain() {
+        var news = missed
+        missed = []
+        if let r = newestReading(), r.ts > lastStamp { news.append(r) }
+        if !news.isEmpty { lookElsewhere(news) }
+    }
+
+    /// What is about pages that the shelf here does not know.
+    private func unheard(_ news: [Reading]) -> [Reading] {
+        var open = Dictionary(news.filter { $0.ts > lastStamp }.map { ($0.part, $0) }) { $0.ts > $1.ts ? $0 : $1 }
+        for w in [work] + account.library.works where !open.isEmpty {
+            for p in w.books.lazy.flatMap(\.parts) {
+                // How many pages another work has makes no difference here.
+                if let r = open[p.path], r.total == p.pages || w.id != work.id { open[p.path] = nil }
+            }
+        }
+        return Array(open.values)
+    }
+
+    private func decide(_ news: [Reading]) {
         let found = news.compactMap { r -> (index: Int, spot: Spot, ts: Int)? in
             for (i, b) in work.books.enumerated() {
                 if let p = b.page(of: r.part, r.page) { return (i, Spot(book: b.path, page: p), r.ts) }
@@ -455,26 +644,25 @@ final class ReadingSession {
             return nil
         }
         guard let r = found.max(by: { $0.ts < $1.ts }) else { return lookFurther(news) }
+        // Followed or offered already.
+        guard r.ts != lastStamp else { return }
         let isNewer = r.ts > lastStamp
-        let place: Spot?
+        // As the shelf counts.
+        var spot = r.spot
         if isNewer {
             lastStamp = r.ts
-            place = Shelf(works: [work], readings: account.library.readings).progress(in: work, orLast: true)
+            guard let p = Shelf(works: [work], readings: account.library.readings).progress(in: work, orLast: true) else { return }
+            spot = p
         } else {
             // Written before the last turn here, but only known now. Worth a
             // word if it is further on. The pages of a copy say nothing about
             // that.
-            guard !work.books[r.index].isCopy else { return }
-            let here = (work.index(of: way.kept.book) ?? 0, way.kept.page)
-            place = (r.index, r.spot.page) > here ? r.spot : nil
+            let i = work.index(of: way.kept.book) ?? 0
+            guard !work.books[r.index].isCopy, r.index >= i, r.index > i || spot.page > counted(way.kept) else { return }
         }
-        guard let place, place != way.kept, !leaf.face.pages.contains(place.page) || place.book != leaf.book else { return }
-        if isNewer, !way.moved, way.back == nil {
-            way.jump(to: place, sure: true)
-            show(leaf(at: place))
-        } else {
-            offer(Elsewhere(work: work, spot: place))
-        }
+        let there = place(spot)
+        guard there != way.kept, there != way.here, !leaf.face.pages.contains(there.page) || there.book != leaf.book else { return }
+        if isNewer, !way.moved, way.back == nil { follow(there) } else { offer(Elsewhere(work: work, spot: spot)) }
     }
 
     /// Someone who has just picked this device up may want to go on with the
@@ -519,7 +707,7 @@ final class ReadingSession {
         let c = Spreads.correction(face, pageCount: b.count)
         account.library.setPins(c.set, clear: c.clear, in: b.book)
         leaf = Leaf(book: leaf.book, face: current.face(with: face.first))
-        way.regroup(to: leaf.face.first)
+        if !isStandIn { way.regroup(to: leaf.face.first) }
         onMove?()
         changed.send()
     }
@@ -528,7 +716,7 @@ final class ReadingSession {
 
     func clearCorrections() {
         account.library.setPins([:], clear: Array((pins[leaf.book] ?? [:]).keys), in: current.book)
-        leaf = Leaf(book: leaf.book, face: current.face(with: way.here.page))
+        leaf = Leaf(book: leaf.book, face: current.face(with: shown(way.here)))
         onMove?()
         changed.send()
     }
@@ -610,14 +798,19 @@ final class ReadingSession {
 
     /// "48ページ", with the volume when it is not the one on screen.
     func name(_ e: Elsewhere) -> String {
-        guard e.work.id != work.id else { return name(e.spot) }
+        guard e.work.id != work.id else { return name(e.spot.book, e.spot.page) }
         let book = e.work.books.count > 1 ? e.work.books.first { $0.path == e.spot.book }?.label ?? "" : ""
         return "「\(e.work.title)」\(book) \(e.spot.page + 1)ページ"
     }
 
-    func name(_ spot: Spot) -> String {
-        let volume = spot.book == leaf.book || work.books.count < 2 ? "" : label(spot.book) + " "
-        return "\(volume)\(spot.page + 1)ページ"
+    /// Where the way back leads in the volume on screen.
+    var origin: Int? { way.back.flatMap { $0.book == leaf.book ? min(shown($0), current.count - 1) : nil } }
+
+    func name(_ spot: Spot) -> String { name(spot.book, awaited[spot] == nil ? spot.page : counted(spot)) }
+
+    private func name(_ book: LibraryPath, _ page: Int) -> String {
+        let volume = book == leaf.book || work.books.count < 2 ? "" : label(book) + " "
+        return "\(volume)\(page + 1)ページ"
     }
 
     var chapter: String? {

@@ -110,7 +110,7 @@ final class ControlsView: UIView {
             scrubber.count = b.count
             scrubber.chapters = b.book.chapters.map(\.page)
             scrubber.marks = session.marks
-            scrubber.origin = session.way.back.flatMap { $0.book == session.leaf.book ? $0.page : nil }
+            scrubber.origin = session.origin
             scrubber.page = face.first
             scrubber.accessibilityValue = "\(face.first + 1) / \(b.count)"
         }
