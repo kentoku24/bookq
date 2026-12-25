@@ -79,7 +79,6 @@ public enum PrefetchPlan {
 }
 
 extension ReaderWork {
-    public func chapterIndex(ofSpread s: Int) -> Int
     /// 次の章の先頭ページ (global)。最後の章なら nil
     public func nextChapterFirstPage(after globalIdx: Int) -> Int?
     /// 前の章の先頭ページ。最初の章なら nil
@@ -88,7 +87,7 @@ extension ReaderWork {
 }
 ```
 
-既存の `PageTurnMath`・`neighborSpreads`・`neighborFrames` はアプリから使わなくなっても削除しない (テストで固定されているため)。
+既存の `PageTurnMath` と `neighborFrames` のうち、新しいリーダーと外部ディスプレイが使う規則（`commitDirection`・`projectedDistance`・`neighborFrames`）だけを残す。旧ページャのドラッグ計算（`dragDirection`・`dragDelta`・`rangeClamp`・`neighborSpreads`）は、使っているのがテストだけになったので、統合後にテストごと削除した。
 
 ## 5. 画像パイプライン (`ios/Bookq/Images/`)
 
