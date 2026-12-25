@@ -304,9 +304,15 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             configure(view, spread: s, in: work)
         }
         // The peek pitch follows the current page's width; re-fit once the
-        // strip is at rest (never under a moving finger).
+        // strip is at rest (never under a moving finger). Only for the
+        // page's own shape: the guess that stands in for a page that has
+        // not loaded is the last ratio measured, and a rebuild draws both
+        // neighbours again — with two widths beside it the guess flipped on
+        // every pass and the layout never ended.
         if peekActive, chase == nil, !pagerScrollView.isTracking,
            !pagerScrollView.isDecelerating,
+           let page = work.spreads[safe: reportedSpread]?.first,
+           session.knownAspectRatio(ofPage: page) != nil,
            abs(geometry(for: layoutSize, focus: reportedSpread).strip.pitch - strip.pitch) > 0.5 {
             needsRebuild = true
             rebuildTarget = reportedSpread

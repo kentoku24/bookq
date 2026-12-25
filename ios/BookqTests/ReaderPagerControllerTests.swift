@@ -95,6 +95,36 @@ final class ReaderPagerControllerTests: XCTestCase {
         controller.view.layoutIfNeeded()
     }
 
+    /// Pages with bytes: solid PNGs of these pixel sizes, served as
+    /// downloaded files. Every other page fails to load.
+    private func usePages(_ sizes: [Int: CGSize]) throws {
+        let dir = root.appendingPathComponent("pages", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for (page, size) in sizes {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            try UIGraphicsImageRenderer(size: size, format: format).pngData { ctx in
+                UIColor.systemTeal.setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+            }.write(to: dir.appendingPathComponent(String(format: "p%02d.jpg", page)))
+        }
+        pipeline.configure(ImagePipeline.Configuration(
+            scope: Self.scope,
+            fetch: { _, _ in throw URLError(.notConnectedToInternet) },
+            offlineFile: { dir.appendingPathComponent($0.lastPathComponent) }))
+    }
+
+    private func waitUntil(timeout: TimeInterval = 20, _ condition: () -> Bool,
+                           file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("condition not met within \(timeout)s", file: file, line: line)
+    }
+
     /// One frame of a rotation: the engine's new bounds and ReaderScreen's
     /// geometry report (which ignores a zero size), in either order.
     private func resize(_ session: ReaderSession, _ controller: ReaderPagerController,
@@ -247,6 +277,40 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(controller.leftCurtain.frame.maxX, side, accuracy: 1e-6)
         XCTAssertEqual(controller.rightCurtain.frame.minX, Self.landscape.width - side,
                        accuracy: 1e-6)
+    }
+
+    /// A page that has not loaded — or cannot — has no shape of its own and
+    /// is laid out with the last ratio measured. Between two neighbours of
+    /// different widths that guess changes each time one of them is drawn,
+    /// and the strip was rebuilt for it, which draws both again: an endless
+    /// layout loop (the app froze at 100% CPU).
+    func testPeekStripRestsWhileTheCurrentPagesShapeIsUnknown() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        try usePages([3: CGSize(width: 100, height: 200), 5: CGSize(width: 200, height: 200)])
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        await waitUntil { session.pageAR[3] != nil && session.pageAR[5] != nil }
+        XCTAssertNil(session.pageAR[4])
+
+        // Every rebuild sets the pager's content size. A loop is broken by
+        // leaving the peek layout, so it fails here instead of hanging.
+        var rebuilds = 0
+        let limit = 40
+        let observation = controller.pagerScrollView.observe(\.contentSize) { [prefs] _, _ in
+            MainActor.assumeIsolated {
+                rebuilds += 1
+                if rebuilds == limit { prefs?.landscapePeek = false }
+            }
+        }
+        defer { observation.invalidate() }
+        session.viewportChanged(Self.landscape)
+        layOut(controller, Self.landscape)
+        for _ in 0..<100 where rebuilds < limit {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            controller.view.layoutIfNeeded()
+        }
+        XCTAssertLessThan(rebuilds, limit, "the strip never came to rest")
+        XCTAssertEqual(session.currentIdx, 4)
     }
 
     /// The background set before the view loads (the host's make calls

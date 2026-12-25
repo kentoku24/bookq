@@ -282,12 +282,18 @@ final class ReaderSession {
     /// Measured → recorded by any earlier decode (AspectRatioStore) →
     /// `lastAR`.
     func aspectRatio(ofPage idx: Int) -> CGFloat {
+        knownAspectRatio(ofPage: idx) ?? lastAR
+    }
+
+    /// The page's own ratio, or nil while only the `lastAR` guess stands
+    /// in for it.
+    func knownAspectRatio(ofPage idx: Int) -> CGFloat? {
         if let ar = pageAR[idx] { return ar }
         if let url = pageURL(idx), let ar = deps.pipeline.aspectRatio(for: url),
            ar.isFinite, ar > 0 {
             return ar
         }
-        return lastAR
+        return nil
     }
 
     func pageURL(_ idx: Int) -> URL? {
