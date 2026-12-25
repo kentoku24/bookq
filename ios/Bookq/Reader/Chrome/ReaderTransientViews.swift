@@ -137,24 +137,35 @@ struct ReaderChapterBanner: View {
     }
 }
 
-/// End of the book: 読了, then restart or close. Tapping the dimmed
+/// End of the book: 読了, then close or restart. Tapping the dimmed
 /// surroundings (or the VoiceOver escape gesture) dismisses the card and
 /// leaves the reader on the last page.
+///
+/// The card appears under the thumb that is turning pages, so the rest of
+/// that burst of taps does nothing (`TapBurstGuard`): 最初から読む took one
+/// and threw the reading position away.
 struct ReaderEndCard: View {
     let workTitle: String
     let onRestart: () -> Void
     let onClose: () -> Void
     let onDismiss: () -> Void
 
+    @State private var taps = TapBurstGuard()
+
+    private func tapped(_ action: () -> Void) {
+        if taps.accepts(at: .now) { action() }
+    }
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.35)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
-                .onTapGesture(perform: onDismiss)
+                .onTapGesture { tapped(onDismiss) }
                 .accessibilityHidden(true)
             card
         }
+        .onAppear { taps.began(at: .now) }
     }
 
     private var card: some View {
@@ -175,22 +186,22 @@ struct ReaderEndCard: View {
                 }
             }
             VStack(spacing: 8) {
-                Button(action: onRestart) {
-                    Label("最初から読む", systemImage: "arrow.counterclockwise")
+                Button { tapped(onClose) } label: {
+                    Text("閉じる")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Color.black)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("readerRestartBtn")
-                Button(action: onClose) {
-                    Text("閉じる")
+                .accessibilityIdentifier("readerEndCloseBtn")
+                Button { tapped(onRestart) } label: {
+                    Label("最初から読む", systemImage: "arrow.counterclockwise")
                         .font(.body.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.primary)
-                .accessibilityIdentifier("readerEndCloseBtn")
+                .accessibilityIdentifier("readerRestartBtn")
             }
         }
         .padding(24)

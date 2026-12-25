@@ -167,6 +167,22 @@ final class ReaderUITests: XCTestCase {
                          "the second pair's slides did not come to rest (\(String(describing: element("readerPager").value)))")
     }
 
+    /// A turn past the last page brings up the end card, and its 閉じる
+    /// closes the book. The pause is the card's own: it takes no tap that
+    /// may still belong to the page turns (`TapBurstGuard`). ("Other" has
+    /// one page, so its synced position is page 1 whatever happens here.)
+    func testEndCardClosesTheBook() throws {
+        app.assertExists(tile("Other"), within: 60)
+        tile("Other").tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        tap(atX: 0.05)
+        let close = app.buttons["readerEndCloseBtn"]
+        app.assertExists(close, within: 10, "no end card after the last page")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        close.tap()
+        app.assertExists(tile("Other"), within: 15, "閉じる did not close the reader")
+    }
+
     /// Web commit rule (`PagerStrip.releaseSpread`): a slow drag of about a
     /// fifth of the width — well short of the half page UIKit's own paging
     /// needs — turns the page, in manga order (finger to the right =
