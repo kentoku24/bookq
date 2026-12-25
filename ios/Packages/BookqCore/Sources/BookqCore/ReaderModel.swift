@@ -166,6 +166,8 @@ public struct ReaderWork: Equatable {
     public var idxToSpread: [Int]            // global idx → spread index (-1 spacer)
     public var pageMode: ReaderPageMode
     public var isCrossChapter: Bool { chapters.count > 1 }
+    /// Global indices of the pages known to be long strips (`LongStrip`).
+    public var longStrips: Set<Int> = []
 
     /// Sibling leaf folders of `path` — `getSiblingLeafFolders` (app.js).
     /// Returns the parent node's children that are leaf folders
@@ -316,13 +318,41 @@ public struct ReaderWork: Equatable {
         return groups
     }
 
+    /// Pairing for a work with long strips: a strip stands alone and the
+    /// pages after it are paired afresh. Chapter by chapter, because a strip
+    /// shifts the parity the spacers were put in for.
+    private func groupsAroundLongStrips(offset: Int) -> [[Int]] {
+        var groups: [[Int]] = []
+        for (c, start) in boundaries.enumerated() {
+            let end = c + 1 < boundaries.count ? boundaries[c + 1] : images.count
+            var run: [Int] = []
+            var alone = offset
+            func pairRun() {
+                groups += Self.spreadGroups(n: run.count, offset: alone)
+                    .map { $0.map { run[$0] } }
+                run = []
+                alone = 0
+            }
+            for page in start..<max(start, end) where !images[page].isSpacer {
+                if longStrips.contains(page) {
+                    pairRun()
+                    groups.append([page])
+                } else {
+                    run.append(page)
+                }
+            }
+            pairRun()
+        }
+        return groups
+    }
+
     /// `rebuildSpreads` (spread.js) — groups pages into spreads, filters
     /// spacers, marks chapter-start spreads.
     public func rebuildSpreads(offset: Int) -> ReaderWork {
         let n = images.count
-        let groups = pageMode == .spread
-            ? Self.spreadGroups(n: n, offset: offset)
-            : (0..<n).map { [$0] }
+        let groups = pageMode != .spread ? (0..<n).map { [$0] }
+            : longStrips.isEmpty ? Self.spreadGroups(n: n, offset: offset)
+            : groupsAroundLongStrips(offset: offset)
         var spreads: [[Int]] = []
         var i2s = [Int](repeating: -1, count: n)
         for g in groups {
@@ -343,6 +373,20 @@ public struct ReaderWork: Equatable {
         var w = self
         w.pageMode = mode
         return w.rebuildSpreads(offset: offset)
+    }
+
+    /// New work after pages turned out to be long strips (or not to be).
+    public func withLongStrips(_ strips: Set<Int>, offset: Int) -> ReaderWork {
+        var w = self
+        w.longStrips = strips
+        return w.rebuildSpreads(offset: offset)
+    }
+
+    /// The long strip that spread `s` consists of; nil for any other spread.
+    public func longStrip(inSpread s: Int) -> Int? {
+        guard spreads.indices.contains(s), let page = spreads[s].first,
+              longStrips.contains(page) else { return nil }
+        return page
     }
 
     /// Page-mode rule shared by the device reader and the external-display
