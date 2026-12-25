@@ -119,11 +119,13 @@ enum Server {
         if !notes.isEmpty { try await put(notes: notes) }
     }
 
-    /// Another device bookmarked `page` ("Series/vol1/p00.jpg") just now, or
-    /// removed its bookmark.
-    static func setBookmark(_ on: Bool, _ page: String) async throws {
-        try await put(notes: [["key": "mark/" + page, "value": on ? [String: Any]() : NSNull(),
-                               "ts": nowMs]])
+    /// Another device bookmarked `pages` ("Series/vol1/p00.jpg") just now, or
+    /// removed their bookmarks. In one request: whoever hears of one of them
+    /// has heard of all.
+    static func setBookmark(_ on: Bool, _ pages: String...) async throws {
+        try await put(notes: pages.map {
+            ["key": "mark/" + $0, "value": on ? [String: Any]() : NSNull(), "ts": nowMs]
+        })
     }
 
     /// True once the server has a bookmark on `page`.

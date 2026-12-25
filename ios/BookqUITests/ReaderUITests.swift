@@ -477,6 +477,14 @@ final class ReaderUITests: XCTestCase {
                          file: file, line: line)
     }
 
+    /// Coming back to the front asks the server for new notes.
+    private func leaveAndReturn(file: StaticString = #filePath, line: UInt = #line) {
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended, file: file, line: line)
+        app.activate()
+    }
+
     func testBookmarkedPageIsFoundThroughTheFilter() throws {
         try startOver()
         openVol1Reader()
@@ -523,10 +531,19 @@ final class ReaderUITests: XCTestCase {
 
         bookmark.tap()
         expectBookmark("オフ")
+        // A bookmark in another book counts for nothing here. It is on this
+        // device once the one that came with it shows.
+        try fromServer("another device bookmarked two books") {
+            try await Server.setBookmark(true, "Other/p00.jpg", "Series/vol1/p01.jpg")
+        }
+        leaveAndReturn()
+        expectBookmark("オン", "with the bookmark of the other book")
+        bookmark.tap()
+        expectBookmark("オフ")
         openOverview()
         filter.tap()
         app.assertExists(app.staticTexts["この巻にはまだしおりがありません"], within: 10)
-        XCTAssertFalse(page(1).exists)
+        for index in 0..<3 { XCTAssertFalse(page(index).exists, "page \(index)") }
     }
 
     func testBookmarkSurvivesARestart() throws {
@@ -558,10 +575,7 @@ final class ReaderUITests: XCTestCase {
             try fromServer("another device changed the bookmark") {
                 try await Server.setBookmark(on, "Series/vol1/p00.jpg")
             }
-            XCUIDevice.shared.press(.home)
-            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
-                          || app.state == .runningBackgroundSuspended)
-            app.activate()
+            leaveAndReturn()
             expectBookmark(on ? "オン" : "オフ", "after the return to the front")
         }
         expectCounter("1 / 3")

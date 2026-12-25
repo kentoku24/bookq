@@ -1,5 +1,6 @@
 import BookqCore
 import Combine
+import os
 import XCTest
 @testable import Bookq
 
@@ -407,6 +408,25 @@ final class ReaderStateSyncTests: XCTestCase {
         XCTAssertEqual(store.notes.count, 0)
         XCTAssertEqual(store.rev, 0)
         XCTAssertEqual(sent.count, 0)
+    }
+
+    // MARK: - The connection
+
+    /// 503 is the notes store being down, not the server.
+    func testNotesThatCannotBeReadDoNotTurnTheAppOffline() async {
+        let failures = OSAllocatedUnfairLock(initialState: 0)
+        let api = BookqAPI(baseURL: URL(string: "http://unit.test")!,
+                           session: StubURLProtocol.session(), tokenProvider: { nil },
+                           reporter: ConnectivityReporter(
+                               success: {}, unreachable: { failures.withLock { $0 += 1 } }))
+        serve(get: Self.refusal(503), put: { _ in Self.refusal(503) })
+        _ = try? await api.readerState(since: 0)
+        _ = try? await api.putReaderState([ReaderStateItem(key: Self.page, value: .object([:]), ts: 1)])
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertEqual(sentKeys, [[Self.page]])
+        XCTAssertEqual(failures.withLock { $0 }, 0)
+        _ = try? await api.version()
+        XCTAssertEqual(failures.withLock { $0 }, 1)
     }
 
     // MARK: - Other kinds of notes
