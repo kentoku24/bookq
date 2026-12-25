@@ -986,17 +986,8 @@ final class ReaderSessionTests: XCTestCase {
     /// A book opened at its saved page and closed without a turn (every
     /// launch opens one) stays as old as it was, and nothing is sent.
     func testOpeningAtTheSavedPageAndClosingKeepsTheRecord() async {
-        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
-        let host = "resume-\(UUID().uuidString.lowercased())"
-        let sync = ProgressSync(api: StubURLProtocol.api(host: host))
-        sync.sleep = { _ in }
-        progress.attach(sync)
+        let puts = countingPuts()
         defer { progress.attach(nil) }
-        func puts() -> Int {
-            StubURLProtocol.requests.filter {
-                $0.request.url?.host == host && $0.request.httpMethod == "PUT"
-            }.count
-        }
         progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
         let s = await loaded("Long")
         XCTAssertEqual(s.currentIdx, 2)
@@ -1010,6 +1001,69 @@ final class ReaderSessionTests: XCTestCase {
         progress.record(path: "Long", page: 3, total: 10)
         let sent = await eventually { puts() == 1 }
         XCTAssertTrue(sent)
+    }
+
+    /// Sends positions at once to a server of its own; the closure says how
+    /// many it got.
+    private func countingPuts() -> () -> Int {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+        let host = "resume-\(UUID().uuidString.lowercased())"
+        let sync = ProgressSync(api: StubURLProtocol.api(host: host))
+        sync.sleep = { _ in }
+        progress.attach(sync)
+        return {
+            StubURLProtocol.requests.filter {
+                $0.request.url?.host == host && $0.request.httpMethod == "PUT"
+            }.count
+        }
+    }
+
+    /// Opens `path`, whose record counts other pages than the tree, leaves
+    /// the app and closes without a turn: the record is what it was.
+    private func assertKeptUnlessTurned(_ path: String, page: Int, total: Int, opensAt local: Int,
+                                        pages: Int, file: StaticString = #filePath,
+                                        line: UInt = #line) async {
+        let puts = countingPuts()
+        defer { progress.attach(nil) }
+        progress.mergeRemote(path: path, page: page, total: total, ts: 1000)
+        let untouched = await loaded(path)
+        XCTAssertEqual(untouched.counterText, "\(local + 1) / \(pages)", file: file, line: line)
+        untouched.flush()
+        untouched.close()
+        await settle()
+        XCTAssertEqual(progress.entries[path], .init(page: page, total: total, ts: 1000),
+                       file: file, line: line)
+        XCTAssertEqual(puts(), 0, file: file, line: line)
+
+        let turned = await loaded(path)
+        turned.turn(.next)
+        turned.close()
+        XCTAssertEqual(progress.entries[path]?.page, local + 1, file: file, line: line)
+        XCTAssertEqual(progress.entries[path]?.total, pages, file: file, line: line)
+        XCTAssertGreaterThan(progress.entries[path]?.ts ?? 0, 1000, file: file, line: line)
+        let sent = await eventually { puts() == 1 }
+        XCTAssertTrue(sent, file: file, line: line)
+    }
+
+    /// Pages were added to the book since.
+    func testOpeningABookThatGrewKeepsTheRecordUntilATurn() async {
+        await assertKeptUnlessTurned("Long", page: 2, total: 8, opensAt: 2, pages: 10)
+    }
+
+    /// Pages were removed and the saved one is gone: the book opens at its
+    /// first page, which must not replace the position.
+    func testOpeningABookThatShrankKeepsTheRecordUntilATurn() async {
+        await assertKeptUnlessTurned("Long", page: 12, total: 15, opensAt: 0, pages: 10)
+        await assertKeptUnlessTurned("Lib/Series/ch1", page: 4, total: 6, opensAt: 0, pages: 3)
+    }
+
+    /// 最初から読む is a choice: the first page is the position from then on.
+    func testStartingOverIsSavedWithoutATurn() async {
+        progress.mergeRemote(path: "Long", page: 5, total: 10, ts: 1000)
+        let s = await loaded("Long", fromStart: true)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 0)
+        XCTAssertGreaterThan(progress.entries["Long"]?.ts ?? 0, 1000)
     }
 
     /// A server switch closes the reader after the store has moved to the

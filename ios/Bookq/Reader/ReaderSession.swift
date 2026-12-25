@@ -1092,6 +1092,7 @@ final class ReaderSession {
     private struct Position: Equatable {
         var path: String
         var page: Int
+        var total: Int
     }
 
     /// The position the reader opened at or last saved, and the stored
@@ -1101,10 +1102,12 @@ final class ReaderSession {
     private var noted: (position: Position, storedAt: Int?, regrouped: Bool)?
 
     private func position(in work: ReaderWork) -> Position? {
-        guard work.isCrossChapter else { return Position(path: path, page: currentIdx) }
+        guard work.isCrossChapter else {
+            return Position(path: path, page: currentIdx, total: work.realCount)
+        }
         let info = work.chapterInfo(at: currentIdx)
         return work.chapters[safe: info.chapterIdx].map {
-            Position(path: $0.fullPath, page: info.localIdx)
+            Position(path: $0.fullPath, page: info.localIdx, total: $0.images.count)
         }
     }
 
@@ -1114,12 +1117,17 @@ final class ReaderSession {
 
     /// The reader has not moved since `noted`, and saving would still write
     /// a new position: over another device's newer one that the sync brought
-    /// meanwhile, or — after a rotation — over a stored page one further on.
-    /// The page that merely stayed open must not become the newest.
+    /// meanwhile, or — after a rotation — over a stored page one further on,
+    /// or — in a book that gained or lost pages since — over the position it
+    /// was opened from. The page that merely stayed open must not become the
+    /// newest. (A book opened from its start is meant to lose its position.)
     private func isUnmoved(at position: Position) -> Bool {
         guard let noted, noted.position == position else { return false }
-        let storedAt = deps.progress.entries[position.path]?.ts
-        return storedAt != noted.storedAt || (noted.regrouped && storedAt != nil)
+        let stored = deps.progress.entries[position.path]
+        if stored?.ts != noted.storedAt { return true }
+        guard let stored else { return false }
+        return noted.regrouped || (!startFromBeginning
+            && (stored.page != position.page || stored.total != position.total))
     }
 
     // MARK: - Lifecycle

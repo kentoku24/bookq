@@ -169,6 +169,18 @@ final class LaunchResumeTests: XCTestCase {
         XCTAssertNil(model.openReader)
     }
 
+    /// Its last two pages were on screen together: the saved page alone
+    /// looks one short of the end.
+    func testABookFinishedOnASpreadIsNotOpened() async throws {
+        let model = try app()
+        model.progress.record(path: Self.book, page: 1, total: 3, lastVisible: 2)
+        XCTAssertEqual(model.progress.entries[Self.book],
+                       .init(page: 1, total: 3, ts: 1000, lastVisible: 2))
+        await model.boot()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertNil(model.openReader)
+    }
+
     func testSavedPairKeepsTheShelf() async throws {
         let model = try app()
         let key = model.pair.savedMemberKey
@@ -223,6 +235,8 @@ final class LaunchResumeTests: XCTestCase {
 
     func testAnotherServerDoesNotSeeTheBook() async throws {
         let model = try await appReading()
+        // Set by the first boot; the wait below is for the next one's.
+        model.bootError = nil
         model.config.serverURLString = "http://localhost:9"
         model.serverURLChanged()
         XCTAssertNil(model.openReader)
