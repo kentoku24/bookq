@@ -39,6 +39,7 @@ final class ReaderPreferencesTests: XCTestCase {
         p.landscapePeek = false
         p.background = .white
         p.haptics = false
+        p.trimsMargins = false
     }
 
     // MARK: - Defaults
@@ -107,6 +108,17 @@ final class ReaderPreferencesTests: XCTestCase {
         XCTAssertEqual(p.direction, .rightToLeft)
         XCTAssertEqual(p.background, .black)
         XCTAssertTrue(p.haptics)
+    }
+
+    func testTrimsMarginsIsOnUntilTurnedOff() {
+        XCTAssertTrue(ReaderPreferences(defaults: defaults).trimsMargins)
+
+        ReaderPreferences(defaults: defaults).trimsMargins = false
+        XCTAssertEqual(defaults.object(forKey: "bookq.reader.trimsMargins") as? Bool, false)
+        XCTAssertFalse(ReaderPreferences(defaults: defaults).trimsMargins)
+
+        defaults.set("no", forKey: "bookq.reader.trimsMargins")
+        XCTAssertTrue(ReaderPreferences(defaults: defaults).trimsMargins)
     }
 
     // MARK: - Direction

@@ -101,6 +101,8 @@ struct ReaderPreferencesSections: View {
         }
 
         Section {
+            Toggle("余白を詰める", isOn: binding(\.trimsMargins))
+                .accessibilityIdentifier("readerPrefTrimsMargins")
             Picker("背景色", selection: backgroundBinding) {
                 ForEach(ReaderBackground.allCases, id: \.self) { bg in
                     Text(bg.label).tag(bg)

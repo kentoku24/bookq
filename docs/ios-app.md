@@ -506,6 +506,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 | landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
 | background | black | black / gray / white |
 | haptics | true | 章移動・本の端のハプティクス |
+| trimsMargins | true | 余白を詰める（`PageTrim`） |
 
 リーダー内の設定シート（`readerSettingsBtn`）とアプリの設定画面が同じ
 `ReaderPreferencesSections` を使う。
