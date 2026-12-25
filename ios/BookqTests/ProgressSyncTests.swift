@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import Bookq
 
@@ -421,5 +422,472 @@ final class ProgressSyncTests: XCTestCase {
 
         _ = ReadingProgressStore(scopeProvider: { "h|anon" })
         XCTAssertNotNil(UserDefaults.standard.data(forKey: "bookq_progress_v1"))
+    }
+
+    // MARK: - Unsent positions (C2..C11)
+
+    private func puts() -> [StubURLProtocol.Rec] {
+        StubURLProtocol.requests.filter {
+            $0.request.url?.path == "/api/v1/reading-positions"
+                && $0.request.httpMethod == "PUT"
+        }
+    }
+
+    private func gets() -> Int {
+        StubURLProtocol.requests.filter {
+            $0.request.url?.path == "/api/v1/reading-positions"
+                && $0.request.httpMethod == "GET"
+        }.count
+    }
+
+    private func putFolder(_ rec: StubURLProtocol.Rec) -> String? {
+        URLComponents(url: rec.request.url!, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "folder" }?.value
+    }
+
+    private func waitForPuts(_ n: Int, timeout: TimeInterval = 3,
+                             file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if puts().count >= n { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("expected \(n) PUTs, got \(puts().count)", file: file, line: line)
+    }
+
+    private static let stopped: (Double) async -> Void = { _ in
+        try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+    }
+
+    /// C2, C3: every unsent folder is PUT with its original ts, once; a
+    /// second sync does not resend what the server accepted.
+    func testEveryUnsentPositionIsSent() async {
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": []])
+                : StubURLProtocol.json([:])
+        }
+        let store = ReadingProgressStore()
+        var clock = 100
+        store.nowMs = { clock }
+        let s = ProgressSync(api: api)
+        s.sleep = Self.stopped
+        store.attach(s)
+        defer { s.reset() }
+
+        StubURLProtocol.failWith = .notConnectedToInternet
+        store.record(path: "A", page: 1, total: 10)
+        clock = 200
+        store.record(path: "B", page: 2, total: 10)
+        clock = 300
+        store.record(path: "C", page: 3, total: 10)
+        XCTAssertEqual(store.entries["A"]?.unsent, true)
+        XCTAssertEqual(store.entries["B"]?.unsent, true)
+        XCTAssertEqual(store.entries["C"]?.unsent, true)
+        StubURLProtocol.failWith = nil
+        StubURLProtocol.requests = []
+
+        await store.syncWithServer()
+        let first = puts()
+        XCTAssertEqual(first.count, 3)
+        XCTAssertEqual(first.map(putFolder), ["A", "B", "C"])
+        XCTAssertEqual(first.compactMap { getJSON($0)?["ts"] as? Int }, [100, 200, 300])
+        XCTAssertEqual(store.entries["A"]?.unsent, false)
+        XCTAssertEqual(store.entries["B"]?.unsent, false)
+        XCTAssertEqual(store.entries["C"]?.unsent, false)
+
+        await store.syncWithServer()
+        XCTAssertEqual(puts().count, 3, "accepted records are not sent again")
+        XCTAssertEqual(gets(), 2)
+    }
+
+    /// C4: unsent records live in the store and survive a new store +
+    /// transport (an app relaunch).
+    func testUnsentPositionsSurviveARestart() async {
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": []])
+                : StubURLProtocol.json([:])
+        }
+        var clock = 100
+        let first = ReadingProgressStore()
+        first.nowMs = { clock }
+        let s1 = ProgressSync(api: api)
+        s1.sleep = Self.stopped
+        first.attach(s1)
+        StubURLProtocol.failWith = .notConnectedToInternet
+        first.record(path: "A", page: 1, total: 10)
+        clock = 200
+        first.record(path: "B", page: 2, total: 10)
+        StubURLProtocol.failWith = nil
+        s1.reset()
+
+        let second = ReadingProgressStore()
+        XCTAssertEqual(second.entries["A"]?.unsent, true)
+        XCTAssertEqual(second.entries["B"]?.unsent, true)
+        let s2 = ProgressSync(api: api)
+        s2.sleep = Self.stopped
+        second.attach(s2)
+        defer { s2.reset() }
+        StubURLProtocol.requests = []
+        await second.syncWithServer()
+        let sent = puts()
+        XCTAssertEqual(sent.map(putFolder), ["A", "B"])
+        XCTAssertEqual(sent.compactMap { getJSON($0)?["ts"] as? Int }, [100, 200])
+        XCTAssertEqual(second.entries["A"]?.unsent, false)
+        XCTAssertEqual(second.entries["B"]?.unsent, false)
+    }
+
+    /// C5: a page turned while a PUT is in flight stays unsent, is sent
+    /// next, and a 503 on that send leaves it unsent for the next launch.
+    func testATurnDuringASendIsSentToo() async {
+        let gate = AsyncGate()
+        defer { gate.resume() }
+        let putsSeen = OSAllocatedUnfairLock(initialState: 0)
+        let responses = OSAllocatedUnfairLock(initialState: [Int]())
+        StubURLProtocol.asyncHandler = { req in
+            if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+            let n = putsSeen.withLock { v -> Int in v += 1; return v }
+            if n == 1 {
+                await gate.wait()
+                return StubURLProtocol.json([:])
+            }
+            return StubURLProtocol.json([:], status: 503)
+        }
+        let store = ReadingProgressStore()
+        var clock = 100
+        store.nowMs = { clock }
+        let s = ProgressSync(api: api)
+        s.sleep = Self.stopped
+        store.attach(s)
+        defer { s.reset() }
+
+        store.record(path: "Long", page: 3, total: 10)
+        s.flush()
+        await waitForPuts(1)
+        XCTAssertEqual(puts().count, 1)
+        XCTAssertEqual(getJSON(puts().first)?["page"] as? Int, 3)
+
+        clock = 200
+        store.record(path: "Long", page: 4, total: 10)
+        XCTAssertEqual(store.entries["Long"]?.page, 4)
+        XCTAssertEqual(store.entries["Long"]?.unsent, true)
+
+        gate.resume()
+        await waitForPuts(2)
+        let second = puts()
+        XCTAssertEqual(second.count, 2)
+        XCTAssertEqual(getJSON(second[1])?["page"] as? Int, 4)
+        XCTAssertEqual(getJSON(second[1])?["ts"] as? Int, 200)
+        // The 503 leaves page 4 unsent; a restarted store still has it.
+        let deadline = Date().addingTimeInterval(2)
+        while store.entries["Long"]?.page != 4 || store.entries["Long"]?.unsent != true,
+              Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let restarted = ReadingProgressStore()
+        XCTAssertEqual(restarted.entries["Long"]?.page, 4)
+        XCTAssertEqual(restarted.entries["Long"]?.ts, 200)
+        XCTAssertEqual(restarted.entries["Long"]?.unsent, true)
+        _ = responses
+    }
+
+    /// C6: a refused record (4xx other than 401/403/408/429) stays unsent
+    /// and is not retried until the next syncWithServer(); other records
+    /// and a later page in the same folder still go out.
+    func testAPositionFromTheFutureIsKeptAndRetried() async {
+        let store = ReadingProgressStore(scopeProvider: { "h|future-main" })
+        var clock = 3_600_000
+        store.nowMs = { clock }
+        let s = ProgressSync(api: api)
+        s.sleep = Self.stopped
+        store.attach(s)
+        defer { s.reset() }
+        StubURLProtocol.handler = { req in
+            if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+            let folder = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "folder" }?.value
+            return folder == "A"
+                ? StubURLProtocol.json([:], status: 400)
+                : StubURLProtocol.json([:])
+        }
+
+        store.record(path: "A", page: 1, total: 10)   // ts 3_600_000 (in the future)
+        clock = 1_000
+        store.record(path: "B", page: 2, total: 10)
+        await store.syncWithServer()
+        XCTAssertEqual(puts().filter { putFolder($0) == "A" }.count, 1)
+        XCTAssertEqual(puts().filter { putFolder($0) == "B" }.count, 1)
+        XCTAssertEqual(store.entries["A"]?.unsent, true)
+        XCTAssertEqual(store.entries["B"]?.unsent, false)
+
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(puts().filter { putFolder($0) == "A" }.count, 1,
+                       "a refusal is not retried on its own")
+        XCTAssertEqual(puts().filter { putFolder($0) == "B" }.count, 1)
+
+        let futureTs = store.entries["A"]?.ts
+        StubURLProtocol.handler = { req in
+            if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+            return StubURLProtocol.json([:])
+        }
+        await store.syncWithServer()
+        let aPuts = puts().filter { putFolder($0) == "A" }
+        XCTAssertEqual(aPuts.count, 2)
+        XCTAssertEqual(aPuts.last.flatMap { getJSON($0)?["ts"] as? Int }, futureTs)
+        XCTAssertEqual(puts().filter { putFolder($0) == "B" }.count, 1)
+        XCTAssertEqual(store.entries["A"]?.unsent, false)
+
+        // A refused record, then a newer page in the same folder: sent
+        // without waiting for the next syncWithServer().
+        let store2 = ReadingProgressStore(scopeProvider: { "h|future-next" })
+        var clock2 = 2_000
+        store2.nowMs = { clock2 }
+        let s2 = ProgressSync(api: api)
+        s2.sleep = Self.stopped
+        store2.attach(s2)
+        defer { s2.reset() }
+        StubURLProtocol.requests = []
+        StubURLProtocol.handler = { req in
+            if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+            return StubURLProtocol.json([:], status: 400)
+        }
+        store2.record(path: "A", page: 1, total: 10)
+        await store2.syncWithServer()
+        XCTAssertEqual(puts().count, 1)
+        XCTAssertEqual(store2.entries["A"]?.unsent, true)
+
+        StubURLProtocol.handler = { req in
+            if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+            return StubURLProtocol.json([:])
+        }
+        s2.sleep = { _ in }   // timers fire immediately now
+        clock2 = 3_000
+        store2.record(path: "A", page: 2, total: 10)
+        await waitForPuts(2)
+        let next = puts()
+        XCTAssertEqual(next.count, 2)
+        XCTAssertEqual(getJSON(next.last)?["page"] as? Int, 2)
+        XCTAssertEqual(getJSON(next.last)?["ts"] as? Int, 3_000)
+
+        // 404 and 422 are refusals too.
+        for status in [404, 422] {
+            StubURLProtocol.reset()
+            let st = ReadingProgressStore(
+                scopeProvider: { "h|refusal-\(status)" })
+            let sync = ProgressSync(api: api)
+            sync.sleep = Self.stopped
+            st.attach(sync)
+            defer { sync.reset() }
+            StubURLProtocol.handler = { req in
+                if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+                return StubURLProtocol.json([:], status: status)
+            }
+            st.record(path: "A", page: 1, total: 10)
+            await st.syncWithServer()
+            XCTAssertEqual(puts().count, 1)
+            XCTAssertEqual(st.entries["A"]?.unsent, true, "HTTP \(status) keeps it unsent")
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            XCTAssertEqual(puts().count, 1)
+        }
+    }
+
+    /// C7: after 401/403 no PUT leaves the device until a new transport is
+    /// attached; both records stay unsent and go out on the next sign-in.
+    func testUnauthorizedIsKeptUntilTheNextSignIn() async {
+        for status in [401, 403] {
+            StubURLProtocol.reset()
+            let store = ReadingProgressStore(
+                scopeProvider: { "h|unauth-\(status)" })
+            var clock = 100
+            store.nowMs = { clock }
+            let s1 = ProgressSync(api: api)
+            s1.sleep = Self.stopped
+            store.attach(s1)
+            StubURLProtocol.handler = { req in
+                if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+                return StubURLProtocol.json([:], status: status)
+            }
+            store.record(path: "A", page: 1, total: 10)
+            await store.syncWithServer()
+            XCTAssertEqual(puts().count, 1, "HTTP \(status) tried A once")
+            XCTAssertEqual(store.entries["A"]?.unsent, true)
+
+            clock = 200
+            store.record(path: "B", page: 2, total: 10)
+            await store.syncWithServer()
+            XCTAssertEqual(puts().count, 1, "no PUT after HTTP \(status)")
+            XCTAssertEqual(store.entries["A"]?.unsent, true)
+            XCTAssertEqual(store.entries["B"]?.unsent, true)
+
+            StubURLProtocol.handler = { req in
+                if req.httpMethod == "GET" { return StubURLProtocol.json(["positions": []]) }
+                return StubURLProtocol.json([:])
+            }
+            let s2 = ProgressSync(api: api)
+            s2.sleep = Self.stopped
+            store.attach(s2)
+            defer { s2.reset() }
+            await store.syncWithServer()
+            XCTAssertEqual(puts().count, 3)
+            XCTAssertEqual(Set(puts().dropFirst().compactMap(putFolder)), ["A", "B"])
+            XCTAssertEqual(store.entries["A"]?.unsent, false)
+            XCTAssertEqual(store.entries["B"]?.unsent, false)
+        }
+    }
+
+    /// C8: another account's login never sends the previous account's
+    /// unsent records; switching back sends them once.
+    func testAnotherAccountNeverSendsThem() async {
+        var account = "alice@example.com"
+        let store = ReadingProgressStore(scopeProvider: { "h|\(account)" })
+        let s = ProgressSync(api: api)
+        s.sleep = Self.stopped
+        store.attach(s)
+        defer { s.reset() }
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": []])
+                : StubURLProtocol.json([:])
+        }
+        StubURLProtocol.failWith = .notConnectedToInternet
+        store.record(path: "A", page: 1, total: 10)
+        XCTAssertEqual(store.entries["A"]?.unsent, true)
+        StubURLProtocol.failWith = nil
+
+        account = "bob@example.com"
+        store.scopeChanged()
+        StubURLProtocol.requests = []
+        await store.syncWithServer()
+        XCTAssertEqual(puts().count, 0)
+        XCTAssertNil(store.entries["A"])
+
+        account = "alice@example.com"
+        store.scopeChanged()
+        await store.syncWithServer()
+        XCTAssertEqual(puts().count, 1)
+        XCTAssertEqual(putFolder(puts()[0]), "A")
+        XCTAssertEqual(store.entries["A"]?.unsent, false)
+    }
+
+    /// C9: a clock that goes back still yields a newer ts for the same
+    /// folder; a record more than 300,000 ms in the future yields the
+    /// clock value instead.
+    func testTimeNeverGoesBack() {
+        let store = ReadingProgressStore(scopeProvider: { "h|clock" })
+        var clock = 1_000
+        store.nowMs = { clock }
+
+        store.record(path: "A", page: 0, total: 10)
+        XCTAssertEqual(store.entries["A"]?.ts, 1_000)
+
+        clock = 900
+        store.record(path: "A", page: 1, total: 10)
+        XCTAssertEqual(store.entries["A"]?.ts, 1_001)
+
+        store.mergeRemote(path: "A", page: 2, total: 10, ts: 5_000)
+        clock = 4_000
+        store.record(path: "A", page: 3, total: 10)
+        XCTAssertEqual(store.entries["A"]?.ts, 5_001)
+
+        store.mergeRemote(path: "A", page: 4, total: 10, ts: 1_000_000)
+        clock = 500_000   // 500,000 ms behind: >= 300,000 → clock value
+        store.record(path: "A", page: 5, total: 10)
+        XCTAssertEqual(store.entries["A"]?.ts, 500_000)
+    }
+
+    /// C10: v2 records without the `unsent` mark keep their values; only
+    /// those missing on the server or newer here are sent once.
+    func testEntriesWithoutTheMarkAreSentOnce() async throws {
+        let scope = "h|legacy-mark"
+        let raw: [String: Any] = [
+            "version": 2,
+            "entries": [
+                "A": ["page": 1, "total": 10, "ts": 100],
+                "B": ["page": 2, "total": 10, "ts": 300,
+                      "title": "B", "lastVisible": 2],
+                "C": ["page": 3, "total": 10, "ts": 50],
+            ],
+        ]
+        UserDefaults.standard.set(try JSONSerialization.data(withJSONObject: raw),
+                                  forKey: ReadingProgressStore.storageKey(scope: scope))
+        let store = ReadingProgressStore(scopeProvider: { scope })
+        let original: [(String, Int, Int, Int, String?, Int?)] = [
+            ("A", 1, 10, 100, nil, nil),
+            ("B", 2, 10, 300, "B", 2),
+            ("C", 3, 10, 50, nil, nil),
+        ]
+        for (path, page, total, ts, title, lastVisible) in original {
+            let e = try XCTUnwrap(store.entries[path])
+            XCTAssertEqual(e.page, page)
+            XCTAssertEqual(e.total, total)
+            XCTAssertEqual(e.ts, ts)
+            XCTAssertEqual(e.title, title)
+            XCTAssertEqual(e.lastVisible, lastVisible)
+        }
+
+        let s = ProgressSync(api: api)
+        s.sleep = Self.stopped
+        store.attach(s)
+        defer { s.reset() }
+        StubURLProtocol.handler = { req in
+            if req.httpMethod == "GET" {
+                return StubURLProtocol.json(["positions": [
+                    ["folder": "A", "page": 1, "total": 10, "ts": 100],
+                    ["folder": "B", "page": 2, "total": 10, "ts": 200],
+                ]])
+            }
+            return StubURLProtocol.json([:])
+        }
+        await store.syncWithServer()
+        let sent = puts()
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent.map(putFolder), ["C", "B"])
+        XCTAssertEqual(sent.compactMap { getJSON($0)?["ts"] as? Int }, [50, 300])
+        for (path, page, total, ts, title, lastVisible) in original {
+            let e = try XCTUnwrap(store.entries[path])
+            XCTAssertEqual(e.page, page)
+            XCTAssertEqual(e.total, total)
+            XCTAssertEqual(e.ts, ts)
+            XCTAssertEqual(e.title, title)
+            XCTAssertEqual(e.lastVisible, lastVisible)
+            XCTAssertEqual(e.unsent, false)
+        }
+
+        await store.syncWithServer()
+        XCTAssertEqual(puts().count, 2, "a second sync sends nothing")
+        XCTAssertEqual(gets(), 2)
+    }
+
+    /// C11: unsent records are never evicted at the 50-entry cap; once
+    /// sent, only the newest 50 remain.
+    func testUnsentPositionsAreNotEvicted() async {
+        let store = ReadingProgressStore(scopeProvider: { "h|unsent-cap" })
+        var clock = 0
+        store.nowMs = { let t = clock; clock += 1; return t }
+        let s = ProgressSync(api: api)
+        s.sleep = Self.stopped
+        store.attach(s)
+        defer { s.reset() }
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": []])
+                : StubURLProtocol.json([:])
+        }
+        StubURLProtocol.failWith = .notConnectedToInternet
+        for i in 0..<60 {
+            store.record(path: "F\(i)", page: 0, total: 10)
+        }
+        XCTAssertEqual(store.entries.count, 60)
+        StubURLProtocol.failWith = nil
+        StubURLProtocol.requests = []
+
+        await store.syncWithServer()
+        XCTAssertEqual(puts().count, 60)
+        XCTAssertEqual(store.entries.count, 50)
+        XCTAssertNil(store.entries["F0"])
+        XCTAssertNil(store.entries["F9"])
+        XCTAssertNotNil(store.entries["F10"])
+        XCTAssertNotNil(store.entries["F59"])
     }
 }
