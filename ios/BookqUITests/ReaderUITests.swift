@@ -312,4 +312,86 @@ final class ReaderUITests: XCTestCase {
         app.typeKey("g", modifierFlags: .shift)
         app.assertGone(overview, within: 10, "Shift+G did not close the overview")
     }
+
+    /// A long-strip (webtoon) page is read top-to-bottom in stages, the
+    /// depth is remembered across a relaunch on this device, a finger
+    /// scrolls it and a sideways flick still turns the page (C5–C7, C11, C18).
+    func testALongPageIsReadDownwardsAndRememberedHalfway() async throws {
+        app.terminate()
+        try await Server.forget()
+        UITestSupport.launch(app)
+
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/webtoon"), within: 30)
+        tile("Series/webtoon").tap()
+        expectCounter("1 / 3")
+
+        // Page 2 is the 400×6000 strip; at its top the depth is 0%.
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        func percent() -> Int? {
+            let value = (element("readerPager").value as? String) ?? ""
+            guard let range = value.range(of: #"(\d+)パーセント"#,
+                                          options: .regularExpression) else { return nil }
+            return Int(value[range].replacingOccurrences(of: "パーセント", with: ""))
+        }
+        func waitPercent(timeout: TimeInterval = 30, _ isRight: (Int) -> Bool,
+                         file: StaticString = #filePath, line: UInt = #line) async -> Int {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if let p = percent(), isRight(p) { return p }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            app.attachUIState()
+            XCTFail("depth never matched (was \(String(describing: percent())))",
+                    file: file, line: line)
+            return -1
+        }
+        let start = await waitPercent { $0 == 0 }
+        tap(atX: 0.15)
+        let one = await waitPercent { $0 > start }
+        tap(atX: 0.15)
+        let two = await waitPercent { $0 > one }
+        tap(atX: 0.85)
+        let three = await waitPercent { $0 < two }
+        expectCounter("2 / 3")
+        // Let the debounced reading position land before killing the app.
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        app.terminate()
+
+        // Relaunch without reset: the same page and depth come back.
+        UITestSupport.launch(app, reset: false)
+        let until = Date().addingTimeInterval(60)
+        while Date() < until && !tile("Series").exists && !element("readerPager").exists {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        if tile("Series").exists {
+            tile("Series").tap()
+            app.assertExists(tile("Series/webtoon"), within: 30)
+            tile("Series/webtoon").tap()
+        }
+        expectCounter("2 / 3")
+        _ = await waitPercent { $0 == three }
+
+        // A finger moves it upward; the page number stays.
+        let up = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+        let down = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+        up.press(forDuration: 0.05, thenDragTo: down)
+        _ = await waitPercent(timeout: 20) { $0 > three }
+        expectCounter("2 / 3")
+
+        // A sideways flick turns the page from any depth.
+        let sidewaysFrom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+        let sidewaysTo = app.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+        sidewaysFrom.press(forDuration: 0.05, thenDragTo: sidewaysTo,
+                           withVelocity: 300, thenHoldForDuration: 0.05)
+        expectCounter("3 / 3")
+
+        // Back by a right-zone tap: the strip resumes at its last stage.
+        tap(atX: 0.85)
+        expectCounter("2 / 3")
+        _ = await waitPercent { $0 >= 60 }
+        try await Server.forget()
+    }
 }

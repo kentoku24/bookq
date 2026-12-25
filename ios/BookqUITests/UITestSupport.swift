@@ -37,17 +37,22 @@ enum UITestSupport {
     }()
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
-    /// `extraArguments` follow the standard ones (`-perfMonitor`).
+    /// `reset: false` keeps the device's persisted state (a relaunch after
+    /// terminating mid-book); `extraArguments` follow the standard ones.
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
-        app.launchArguments = [
+    static func launch(_ app: XCUIApplication, reset: Bool = true,
+                       extraArguments: [String] = []) {
+        var args = [
             "-serverURL", serverURL,
             "-testToken", testToken,
+        ]
+        if reset {
             // Every test method starts from clean persisted state —
             // positions/pair-sync/layout prefs would otherwise leak
             // between tests sharing one app install.
-            "-uitestReset",
-        ] + extraArguments
+            args.append("-uitestReset")
+        }
+        app.launchArguments = args + extraArguments
         app.launch()
     }
 }
@@ -266,5 +271,26 @@ extension XCUIApplication {
             activity.add(XCTAttachment(screenshot: screenshot()))
             activity.add(XCTAttachment(string: debugDescription))
         }
+    }
+}
+
+/// The TEST_MODE server, seen from a UI test (only loopback is ever touched).
+enum Server {
+    private static func ask(_ method: String, _ path: String,
+                            _ query: [URLQueryItem] = []) async throws {
+        var c = URLComponents(string: UITestSupport.serverURL)!
+        precondition(c.host == "127.0.0.1" || c.host == "localhost")
+        c.path = path
+        c.queryItems = query.isEmpty ? nil : query
+        var req = URLRequest(url: c.url!)
+        req.httpMethod = method
+        let (_, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw URLError(.badServerResponse) }
+    }
+
+    /// As if nobody had read anything yet: delete the server's positions.
+    static func forget() async throws {
+        try await ask("DELETE", "/api/v1/test-positions-reset")
     }
 }
