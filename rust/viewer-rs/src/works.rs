@@ -464,6 +464,10 @@ impl Scan {
         if kind.is_some() && own.is_some() && kind != own {
             return None;
         }
+        // `第1部-v04` is a volume of the part.
+        if closed && "部章".contains(self.chars[i - 1]) && self.chars[start] == 'v' {
+            return None;
+        }
         Some(Run {
             end: if own.is_some() { u + 1 } else { e },
             to,
@@ -2619,6 +2623,17 @@ fn united(works: Vec<Work>) -> Vec<Work> {
     out
 }
 
+/// Which volume of a part it is: the second for `第一部 v02`.
+fn in_part(b: &Book) -> Option<f64> {
+    let rest = b.rest().trim_start_matches(|c: char| !c.is_alphanumeric());
+    let digits: String = rest.chars().map(fold).collect();
+    let digits = digits.strip_prefix('v')?.trim_start_matches([' ', '.']);
+    let end = digits.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let digits = &digits[..end.unwrap_or(digits.len())];
+    let nth = digits.trim_end_matches('.').parse().ok()?;
+    b.place.count.ends_with(['部', '章']).then_some(nth)
+}
+
 /// What the label says besides the number, for telling copies apart.
 fn tail(b: &Book) -> Plain {
     if b.place.count.is_empty() {
@@ -2632,10 +2647,15 @@ fn tail(b: &Book) -> Plain {
         p.key.clear();
         p.rank = -1;
     }
-    // `03v2`
     if p.key.strip_prefix('v').is_some_and(digits) {
-        p.key.clear();
-        p.rank = p.rank.max(1);
+        if let Some(nth) = in_part(b) {
+            // A volume, most often. [`settle`] knows the others.
+            p.key = format!("v{nth}");
+        } else {
+            // `03v2`
+            p.key.clear();
+            p.rank = p.rank.max(1);
+        }
     }
     // `第5巻 特装版`: the fifth in another coat.
     let bare = rest.replace(|c| BRACKETS.contains(c), " ");
@@ -2800,6 +2820,7 @@ pub fn settle(w: &mut Work) {
         let c = counter(b.rest()).filter(|_| !b.place.count.is_empty());
         c.filter(Counter::is_half).map_or(0.0, |c| c.from)
     };
+    let nth = |b: &Book| in_part(b).unwrap_or(0.0);
     let is_piece = |b: &Book| begins_with_part(b.rest());
     // `第1巻`, `第1巻 おまけ`.
     let is_extra = |b: &Book| {
@@ -2813,6 +2834,7 @@ pub fn settle(w: &mut Work) {
             .then_with(|| a.place.is_extra.cmp(&b.place.is_extra))
             .then_with(|| is_extra(a).cmp(&is_extra(b)))
             .then_with(|| half(a).total_cmp(&half(b)))
+            .then_with(|| nth(a).total_cmp(&nth(b)))
             .then_with(|| {
                 let name = |b: &Book| b.place.name.nfkc().collect::<String>();
                 bookq_core::natural_cmp(&name(a), &name(b))
@@ -2833,6 +2855,37 @@ pub fn settle(w: &mut Work) {
         {
             tails[i].key.clear();
             tails[i].rank = -1;
+        }
+    }
+    // `第1部 v2` next to `第1部` is the same again, unless there are more of them or the
+    // other is only a cover.
+    let mut parts: HashMap<(i32, u64, u64), (Vec<usize>, usize)> = HashMap::new();
+    for (i, b) in w.books.iter().enumerate() {
+        let id = (group(b), b.place.from.to_bits(), b.place.to.to_bits());
+        let (volumes, pages) = parts.entry(id).or_default();
+        if in_part(b).is_some() {
+            volumes.push(i);
+        } else if tails[i].key.is_empty() {
+            *pages = b.pages.max(*pages);
+        }
+    }
+    for (volumes, pages) in parts.values() {
+        let Some(&first) = volumes.first() else {
+            continue;
+        };
+        let nth = in_part(&w.books[first]);
+        // There may be copies of that one, too.
+        let is_one = volumes.iter().all(|&i| in_part(&w.books[i]) == nth);
+        let most = volumes.iter().map(|&i| w.books[i].pages).max();
+        if is_one && nth != Some(1.0) && *pages > 0 && Some(pages * 2) >= most {
+            // `第1部 v2 前編` is half of it.
+            let whole = nth.map(|nth| format!("v{nth}")).unwrap_or_default();
+            for &i in volumes {
+                if tails[i].key == whole {
+                    tails[i].key.clear();
+                    tails[i].rank = tails[i].rank.max(1);
+                }
+            }
         }
     }
     let counted = |i: &usize| !w.books[*i].place.count.is_empty();
@@ -2871,6 +2924,7 @@ pub fn settle(w: &mut Work) {
             common = Some(word.clone());
             let by = named.iter().find(|&&i| tails[i].words.is_empty());
             let by = by.filter(|_| all == named.len() || !twins.is_empty());
+            let by = by.filter(|&&i| in_part(&w.books[i]).is_none());
             let by = by.map(|&i| w.books[i].rest().trim());
             if let Some(by) = by.filter(|r| r.starts_with(|c| DASHES.contains(fold(c)))) {
                 w.author.get_or_insert(tidy(by));
@@ -3498,6 +3552,138 @@ mod tests {
                 "{part}"
             );
         }
+    }
+
+    #[test]
+    fn a_v_after_a_part_is_a_volume_of_it() {
+        for (one, two) in [("第一部", "第二部"), ("第1部", "第2部"), ("第1章", "第2章")]
+        {
+            for sep in ["/", " "] {
+                if sep == "/" && one.ends_with('章') {
+                    continue;
+                }
+                for v in ["v0", "v", "V"] {
+                    let name = |part: &str, n: usize| format!("潮風{sep}{part}{sep}{v}{n}");
+                    let names = [
+                        name(one, 1),
+                        name(one, 2),
+                        name(one, 3),
+                        name(two, 1),
+                        name(two, 2),
+                    ];
+                    let all: Vec<_> = names.iter().map(|n| (&**n, 180)).collect();
+                    let label = |part: &str, n: usize| format!("{part} {v}{n}");
+                    let labels = [
+                        label(one, 1),
+                        label(one, 2),
+                        label(one, 3),
+                        label(two, 1),
+                        label(two, 2),
+                    ];
+                    let labels: Vec<_> = labels.iter().map(|l| &**l).collect();
+                    assert_eq!(shape(files(&all)), [work("潮風", &labels)], "{names:?}");
+                }
+            }
+        }
+        // The first is missing: still no two of one.
+        assert_eq!(
+            shape(files(&[("潮風/第一部/v02", 180), ("潮風/第一部/v03", 180)])),
+            [work("潮風", &["第一部 v02", "第一部 v03"])]
+        );
+        // The numbers go on, and the cover of the second part lies next to them.
+        let (first, second) = ([1, 2], [3, 4, 5]);
+        let dirs = |of: &[usize]| {
+            let names: Vec<_> = of.iter().map(|n| format!("v0{n}")).collect();
+            dir(names.iter().map(|n| (&**n, leaf(180))).collect())
+        };
+        let mut with_cover = dirs(&second);
+        with_cover.files = vec!["cover.jpg".into()];
+        let parts = dir(vec![("第一部", dirs(&first)), ("第二部", with_cover)]);
+        let works = resolve(&dir(vec![("潮風", parts)]), &[], |_| false);
+        let read = works[0].books.iter().filter(|b| b.kind != Kind::Alternate);
+        let read: Vec<_> = read.filter(|b| b.pages > 1).map(|b| &*b.label).collect();
+        let all = [
+            "第一部 v01",
+            "第一部 v02",
+            "第二部 v03",
+            "第二部 v04",
+            "第二部 v05",
+        ];
+        assert_eq!(read, all);
+        let works = resolve(
+            &files(&[
+                ("潮風 第1部", 180),
+                ("潮風 第1部 v2", 180),
+                ("潮風 第1部 v2 (fix)", 180),
+                ("潮風 第2部", 180),
+            ]),
+            &[],
+            |_| false,
+        );
+        let read = works[0].books.iter().filter(|b| b.kind == Kind::Volume);
+        assert_eq!(read.count(), 2, "each part is there once");
+        // Its halves are no copies of each other.
+        for (one, other) in [("前編", "後編"), ("上", "下"), ("旅立ち", "帰郷")] {
+            let halves = [one, other].map(|half| format!("潮風 第1部 v2 {half}"));
+            let names = ["潮風 第1部", &halves[0], &halves[1], "潮風 第2部"];
+            let works = resolve(&files(&names.map(|n| (n, 180))), &[], |_| false);
+            let read = works[0].books.iter().filter(|b| b.kind == Kind::Volume);
+            assert_eq!(read.count(), 4, "{one}");
+        }
+        // Only a cover beside the one volume there is.
+        let works = resolve(
+            &files(&[
+                ("潮風 第1部 v01", 180),
+                ("潮風 第2部", 1),
+                ("潮風 第2部 v02", 180),
+            ]),
+            &[],
+            |_| false,
+        );
+        assert!(works[0].books.iter().all(|b| b.kind == Kind::Volume));
+        // However they are written.
+        let names = [
+            "第1部 v01",
+            "第1部_v02",
+            "第1部 v03",
+            "第1部-v04",
+            "第1部v05",
+            "第1部 v5.5",
+            "第1部 v10",
+            "第1部 v55",
+        ];
+        let all: Vec<_> = names.iter().map(|n| format!("潮風 {n}")).collect();
+        let works = resolve(
+            &files(&all.iter().map(|n| (&**n, 180)).collect::<Vec<_>>()),
+            &[],
+            |_| false,
+        );
+        let read: Vec<_> = works[0].books.iter().map(|b| &*b.path).collect();
+        assert_eq!(read, all);
+        let works = resolve(
+            &files(&[
+                ("潮風 第1章-v2", 20),
+                ("潮風 第2章-v2", 20),
+                ("潮風 第3章 v 2", 20),
+                ("潮風 第3章 v 3", 20),
+            ]),
+            &[],
+            |_| false,
+        );
+        assert!(works[0].books.iter().all(|b| b.kind == Kind::Chapter));
+        // Nor is it a name when they all say so.
+        let all = [("潮風 第1章-v2", 20), ("潮風 第2章-v2", 20)];
+        assert_eq!(resolve(&files(&all), &[], |_| false)[0].author, None);
+        // The part itself, scanned again.
+        let again = files(&[
+            ("潮風 第1部", 180),
+            ("潮風 第1部 v2", 180),
+            ("潮風 第2部", 180),
+        ]);
+        let works = resolve(&again, &[], |_| false);
+        let read = works[0].books.iter().filter(|b| b.kind != Kind::Alternate);
+        let read: Vec<_> = read.map(|b| &*b.path).collect();
+        assert_eq!(read, ["潮風 第1部 v2", "潮風 第2部"]);
     }
 
     #[test]
