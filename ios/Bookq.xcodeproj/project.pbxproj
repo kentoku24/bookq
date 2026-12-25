@@ -11,6 +11,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Info.plist,
+				Info-Perf.plist,
 			);
 			target = A00000000000000000000050 /* Bookq */;
 		};

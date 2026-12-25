@@ -32,7 +32,18 @@ final class AppConfig: ObservableObject {
               let host = url.host else { return nil }
         // Bearer tokens go out on every request — plaintext http is only
         // acceptable for loopback dev servers, never a remote host.
-        if scheme == "http", !Self.isLoopback(host) { return nil }
+        if scheme == "http", !Self.isLoopback(host) {
+            #if BOOKQ_PERF
+            // The throwaway perf harness measures over a LAN forwarder that
+            // intentionally does not terminate TLS, and its only credential is
+            // the fixture server's test token. RFC1918/link-local/ULA hosts
+            // are therefore acceptable in this build variant only — production
+            // builds keep the loopback-only rule unchanged.
+            if !Self.isPrivateLAN(host) { return nil }
+            #else
+            return nil
+            #endif
+        }
         return url
     }
 
@@ -41,5 +52,17 @@ final class AppConfig: ObservableObject {
         let h = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         return h == "localhost" || h.hasSuffix(".localhost")
             || h.hasPrefix("127.") || h == "::1"
+    }
+
+    /// RFC1918 v4, v4 link-local, v6 ULA / link-local — private networks where
+    /// plaintext measurement traffic never leaves the LAN.
+    static func isPrivateLAN(_ host: String) -> Bool {
+        let h = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if h.hasPrefix("10.") || h.hasPrefix("192.168.") || h.hasPrefix("169.254.") { return true }
+        if h.hasPrefix("172.") {
+            let parts = h.split(separator: ".")
+            if parts.count > 1, let second = Int(parts[1]), (16...31).contains(second) { return true }
+        }
+        return h.hasPrefix("fc") || h.hasPrefix("fd") || h.hasPrefix("fe80")
     }
 }

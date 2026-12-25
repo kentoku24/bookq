@@ -2,6 +2,23 @@ import BookqCore
 import SwiftUI
 import UIKit
 
+/// Reference box for non-visual prefetch cancellation state. Mutating this
+/// object must not invalidate the reader view during the measured input window.
+private final class OptimizedPrefetchTaskStore {
+    /// Only in-flight work lives here. Completed tasks are removed so a later
+    /// corridor pass re-checks memory residency instead of treating an evicted
+    /// image as prefetched forever. Failed URLs are remembered because the PoC
+    /// contract disables implicit retry storms; cancellation is not failure.
+    /// The generation id prevents an obsolete task's completion from removing
+    /// a newer same-URL request after cancel/re-entry.
+    var tasks: [URL: (id: UUID, task: Task<Void, Never>)] = [:]
+    var failed: Set<URL> = []
+    func cancelAll() {
+        tasks.values.forEach { $0.task.cancel() }
+        tasks.removeAll()
+    }
+}
+
 /// Full reader: single-page portrait / two-page spread landscape, chapter
 /// concatenation, zoom, progress sync. Mirrors app.js loadImages +
 /// spread.js semantics.
@@ -19,7 +36,7 @@ struct ReaderView: View {
     @State private var currentIdx = 0            // global image index
     @State private var error: String?
     @State private var loading = true
-    @State private var showChrome = true
+    @State private var showChrome = !PerfHarness.shared.enabled
     @State private var spreadOffset = 0          // 0=default pairs, 1=cover solo
     @State private var landscapeSpread = true    // spread in landscape
     /// Pages currently zoomed, keyed by global page index. Tracked per
@@ -64,6 +81,10 @@ struct ReaderView: View {
     /// deltas are measured from here so a late lock (post-animation)
     /// doesn't jump by the pre-lock travel.
     @State private var dragTransBase: CGFloat = 0
+    /// DEBUG perf-harness deterministic tap burst (physical input latency is
+    /// measured separately; this is the primary repeatability driver).
+    @State private var perfTapTask: Task<Void, Never>?
+    @State private var optimizedPrefetchStore = OptimizedPrefetchTaskStore()
 
     private var pageMode: ReaderPageMode {
         ReaderWork.pageMode(for: viewportSize, landscapeSpread: landscapeSpread)
@@ -75,13 +96,26 @@ struct ReaderView: View {
                 Color.black
                 content(in: geo.size)
             }
-            .onAppear { viewportSize = geo.size }
+            .onAppear {
+                viewportSize = geo.size
+                PerfHarness.shared.setCounter("viewportWidthPoints", amount: Double(geo.size.width))
+                PerfHarness.shared.setCounter("viewportHeightPoints", amount: Double(geo.size.height))
+            }
             .onChange(of: geo.size) { _, size in
+                PerfHarness.shared.setCounter("viewportWidthPoints", amount: Double(size.width))
+                PerfHarness.shared.setCounter("viewportHeightPoints", amount: Double(size.height))
                 let wasLandscape = viewportSize.width >= viewportSize.height
                 let isLandscape = size.width >= size.height
                 viewportSize = size
                 if wasLandscape != isLandscape { onOrientationChange() }
             }
+            .onChange(of: pos) { _, newPos in
+                // Per-frame stall detection samples this at each display tick.
+                // Coalescing inside onChange is fine: the tick only needs the
+                // latest value at frame boundaries.
+                PerfHarness.shared.publishPosition(Double(newPos))
+            }
+            .onDisappear { PerfHarness.shared.publishPosition(nil) }
             .task { await load(viewport: geo.size) }
         }
         // Full-screen geometry: geo.size spans the unsafe regions too, so
@@ -94,6 +128,8 @@ struct ReaderView: View {
         .overlay(alignment: .top) { if showChrome { chrome } }
         .onDisappear {
             chaseTask?.cancel()
+            perfTapTask?.cancel()
+            optimizedPrefetchStore.cancelAll()
             saveCurrentPosition()
             progress.sync?.flush()          // pagehide → flush pending PUT
             ext.endPresentation()           // external display → back to mirroring
@@ -117,7 +153,10 @@ struct ReaderView: View {
     @ViewBuilder
     private func content(in size: CGSize) -> some View {
         if loading {
-            ProgressView().tint(.white)
+            // The controlled comparison surface starts as black on both
+            // renderers. A production spinner would be brief, but reader-open
+            // decomposition is precisely sensitive to startup composition work.
+            if !PerfHarness.shared.enabled { ProgressView().tint(.white) }
         } else if let error {
             errorView(error)
         } else if let work, !work.images.isEmpty {
@@ -170,12 +209,17 @@ struct ReaderView: View {
         .gesture(SpatialTapGesture().onEnded { ev in
             if let s = neighborSpreadAt(ev.location, work: work, size: size),
                let first = work.spreads[safe: s]?.first {
+                PerfHarness.shared.input("tap-neighbor", index: first)
                 snapTo(first, in: work)
                 return
             }
             let frac = ev.location.x / max(size.width, 1)
             switch zoneAction(frac: frac, tapForwardLeft: tapForwardLeft) {
-            case .turn(let d): turn(d, in: work)
+            case .turn(let d):
+                PerfHarness.shared.input(d > 0 ? "tap-forward" : "tap-backward",
+                                         index: currentIdx,
+                                         target: turnLandingIndex(dir: d, in: work))
+                turn(d, in: work)
             case .toggleChrome: withAnimation { showChrome.toggle() }
             }
         })
@@ -292,9 +336,15 @@ struct ReaderView: View {
             let ars = pages.map { pageAR[$0] ?? lastAR }
             let gap: CGFloat = 5
             let fit = ReaderWork.spreadFit(ars: ars, gap: gap, in: size)
+            // Match the Unity ablation's visible-page priority split:
+            // the centre spread wins over adjacent warm-up cells, and
+            // both win over prefetch corridor traffic. Stock ignores the
+            // value; only the optimized queue consumes it.
+            let centerSpread = Int(pos.rounded(.toNearestOrEven))
             HStack(spacing: gap) {
                 ForEach(Array(pages.enumerated()), id: \.offset) { pos, idx in
-                    pageView(work: work, idx: idx, fast: fast)
+                    pageView(work: work, idx: idx, fast: fast,
+                             priority: s == centerSpread ? 100 : 80)
                         .frame(width: ars[pos] * fit.height, height: fit.height)
                 }
             }
@@ -313,36 +363,61 @@ struct ReaderView: View {
     /// only the flip-through preview); settled content loads full quality.
     private func imageURL(work: ReaderWork, idx: Int, fast: Bool) -> URL? {
         let page = work.images[idx]
+        if PerfHarness.shared.optimizedPipeline {
+            // Optimized-arm ablation: one normalized rendition only. This
+            // removes the stock fast→full double fetch/decode so the SwiftUI
+            // comparison isolates pipeline structure rather than tier policy.
+            return model.api?.pageURL(
+                folder: page.folder, name: page.name,
+                original: false,
+                width: PageTurnMath.fastPageWidth)
+        }
         return model.api?.pageURL(
             folder: page.folder, name: page.name,
             original: fast ? false : model.config.originalImages,
             width: fast ? PageTurnMath.fastPageWidth : nil)
     }
 
-    private func pageView(work: ReaderWork, idx: Int, fast: Bool) -> some View {
+    @ViewBuilder
+    private func pageView(work: ReaderWork, idx: Int, fast: Bool, priority: Int = 80) -> some View {
         let url = imageURL(work: work, idx: idx, fast: fast)
-        return ZoomableScrollView(
-            onZoomChange: { z in
-                if z { zoomedPages.insert(idx) } else { zoomedPages.remove(idx) }
-            },
-            onPinchOut: { showOverview = true },
-            onPinchState: { active in pinchActive = active }
-        ) {
-            RemoteImageView(url: url, contentMode: .fit, retryable: true) { img in
+        if PerfHarness.shared.enabled {
+            // Controlled renderer comparison: the Unity PoC renders a bare
+            // page quad and does not implement zoom/retry chrome. Measure the
+            // same image surface here rather than attributing production-only
+            // gesture-wrapper cost to the SwiftUI renderer itself.
+            RemoteImageView(url: url, contentMode: .fit, retryable: false, priority: priority) { img in
+                PerfHarness.shared.imageBound(index: idx)
                 let ar = img.size.width / max(img.size.height, 1)
                 if lastAR != ar { lastAR = ar }
                 if pageAR[idx] != ar { pageAR[idx] = ar }
             }
             .background(Color.black)
+        } else {
+            ZoomableScrollView(
+                onZoomChange: { z in
+                    if z { zoomedPages.insert(idx) } else { zoomedPages.remove(idx) }
+                },
+                onPinchOut: { showOverview = true },
+                onPinchState: { active in pinchActive = active }
+            ) {
+                RemoteImageView(url: url, contentMode: .fit, retryable: true) { img in
+                    PerfHarness.shared.imageBound(index: idx)
+                    let ar = img.size.width / max(img.size.height, 1)
+                    if lastAR != ar { lastAR = ar }
+                    if pageAR[idx] != ar { pageAR[idx] = ar }
+                }
+                .background(Color.black)
+            }
+            // Scroll/zoom suspend only while the pager is mid-turn — taps
+            // and the page-turn drag must stay live so rapid input keeps
+            // counting (gating the whole PagerLayer killed the parent
+            // gestures too, making turns ignore taps until settle).
+            .allowsHitTesting(pagerSettled)
+            // A destroyed cell (placeholder swap / window slide) must not
+            // leave a stale zoom entry — its next mount starts at 1x.
+            .onDisappear { zoomedPages.remove(idx) }
         }
-        // Scroll/zoom suspend only while the pager is mid-turn — taps
-        // and the page-turn drag must stay live so rapid input keeps
-        // counting (gating the whole PagerLayer killed the parent
-        // gestures too, making turns ignore taps until settle).
-        .allowsHitTesting(pagerSettled)
-        // A destroyed cell (placeholder swap / window slide) must not
-        // leave a stale zoom entry — its next mount starts at 1x.
-        .onDisappear { zoomedPages.remove(idx) }
     }
 
     // MARK: - Landscape 1-page neighbour previews (#496)
@@ -836,6 +911,13 @@ struct ReaderView: View {
     /// Every accepted turn lands immediately: `posTarget` steps one
     /// spread and the `pos` chase follows it, so rapid taps each count
     /// as a turn (the pager fast-forwards instead of queueing).
+    private func turnLandingIndex(dir: Int, in work: ReaderWork) -> Int? {
+        let s = work.spreadOf(currentIdx)
+        let t = dir > 0 ? s + 1 : s - 1
+        guard work.spreads.indices.contains(t) else { return nil }
+        return work.spreads[t].first
+    }
+
     private func turn(_ dir: Int, in work: ReaderWork, crossChapter: Bool = true) {
         let s = work.spreadOf(currentIdx)
         var t = dir > 0 ? s + 1 : s - 1
@@ -900,6 +982,7 @@ struct ReaderView: View {
                 last = now
                 if pos == CGFloat(posTarget) {
                     posAnimating = false
+                    PerfHarness.shared.mark("reader-settled", index: currentIdx)
                     return
                 }
             }
@@ -923,15 +1006,29 @@ struct ReaderView: View {
         // (dt up to 0.2s) would otherwise overshoot posTarget and bounce
         // around it for several ticks before the dist<0.02 snap.
         pos += (diff > 0 ? 1 : -1) * min(speed * CGFloat(dt), dist)
+        PerfHarness.shared.publishPosition(Double(pos))
     }
 
     /// Side effects of arriving at `idx` — runs at turn START so the
     /// counter/slider/external display move with the gesture (web parity).
     private func applyLanding(_ idx: Int, in work: ReaderWork) {
         currentIdx = idx
+        markPerfTargetIfAlreadyRenderable(idx, in: work)
         scheduleSave()
         prefetch(around: idx, in: work)
         publishExternal()
+    }
+
+    /// Input→visible latency must account for cache hits. A prefetched target
+    /// often has no new image-bound callback after the input because its image
+    /// is already memory-resident; in that case the first post-input display
+    /// callback is the correct visible mark.
+    private func markPerfTargetIfAlreadyRenderable(_ idx: Int, in work: ReaderWork) {
+        guard PerfHarness.shared.enabled,
+              work.images.indices.contains(idx), !work.images[idx].isSpacer,
+              let url = imageURL(work: work, idx: idx, fast: true),
+              RemoteImageLoader.shared.image(for: url) != nil else { return }
+        PerfHarness.shared.pageRenderable(index: idx)
     }
 
     // MARK: - Page-turn drag
@@ -955,6 +1052,7 @@ struct ReaderView: View {
             // snapped `pos` would jump away from the interpolated visual.
             guard !posAnimating,
                   PageTurnMath.dragDirection(dx: dx, dy: dy) != nil else { return }
+            PerfHarness.shared.input("drag-begin", index: currentIdx)
             dragBase = pos
             dragTransBase = v.translation.width
         }
@@ -1000,6 +1098,9 @@ struct ReaderView: View {
             if CGFloat(t) == pos { t += dir }
             target = min(max(t, 0), n - 1)
         }
+        PerfHarness.shared.input(commit == nil ? "drag-cancel" : "drag-commit",
+                                 index: currentIdx,
+                                 target: work.spreads[safe: target]?.first)
         if target != posTarget, let landing = work.spreads[safe: target]?.first {
             applyLanding(landing, in: work)
         }
@@ -1009,6 +1110,7 @@ struct ReaderView: View {
     /// Publish the current snapshot to the external-display projection.
     /// The store activates the session only while a screen is attached.
     private func publishExternal() {
+        if PerfHarness.shared.enabled { return }
         guard let work else { return }
         ext.updatePresentation(.init(
             work: work, currentIdx: currentIdx, pageAR: pageAR, lastAR: lastAR,
@@ -1020,14 +1122,56 @@ struct ReaderView: View {
     }
 
     private func prefetch(around idx: Int, in work: ReaderWork) {
+        guard !work.images.isEmpty else { return }
         // spread.js: ahead=8, behind=3 (ensureWindow)
         let lo = max(0, idx - 3)
         let hi = min(work.images.count - 1, idx + 8)
+        if PerfHarness.shared.optimizedPipeline {
+            var urls: [(index: Int, url: URL)] = []
+            for i in lo...hi where !work.images[i].isSpacer {
+                if let url = model.api?.pageURL(folder: work.images[i].folder,
+                                                name: work.images[i].name,
+                                                original: false,
+                                                width: PageTurnMath.fastPageWidth) {
+                    urls.append((i, url))
+                }
+            }
+            // The optimized arm owns cancellation as part of the pipeline
+            // ablation. Pages that remain inside the new corridor keep their
+            // in-flight request; only obsolete URLs are cancelled. Cancelling
+            // the whole corridor on every turn would create abort/restart
+            // churn rather than measuring useful cancellation.
+            let wanted = Set(urls.map(\.url))
+            var nextTasks: [URL: (id: UUID, task: Task<Void, Never>)] = [:]
+            for (url, entry) in optimizedPrefetchStore.tasks {
+                if wanted.contains(url) { nextTasks[url] = entry }
+                else { entry.task.cancel() }
+            }
+            for item in urls where nextTasks[item.url] == nil
+                    && !optimizedPrefetchStore.failed.contains(item.url) {
+                let priority = item.index >= idx ? 30 : 20
+                let store = optimizedPrefetchStore
+                let generation = UUID()
+                nextTasks[item.url] = (generation, Task {
+                    let image = await RemoteImageLoader.shared.load(item.url, priority: priority)
+                    if image == nil && !Task.isCancelled {
+                        store.failed.insert(item.url)
+                    }
+                    if store.tasks[item.url]?.id == generation {
+                        store.tasks.removeValue(forKey: item.url)
+                    }
+                })
+            }
+            optimizedPrefetchStore.tasks = nextTasks
+            return
+        }
         for i in lo...hi where !work.images[i].isSpacer {
-            if let url = model.api?.pageURL(folder: work.images[i].folder,
-                                            name: work.images[i].name,
-                                            original: model.config.originalImages) {
-                Task { _ = await RemoteImageLoader.shared.load(url) }
+            let url = model.api?.pageURL(folder: work.images[i].folder,
+                                         name: work.images[i].name,
+                                         original: model.config.originalImages)
+            if let url {
+                let priority = i >= idx ? 30 : 20
+                Task { _ = await RemoteImageLoader.shared.load(url, priority: priority) }
             }
         }
     }
@@ -1061,8 +1205,150 @@ struct ReaderView: View {
 
     // MARK: - Progress
 
+
+    /// DEBUG-only deterministic input driver for the tap/swipe/memory scenarios.
+    /// Events are explicitly named `programmatic-*` so reports never mistake
+    /// them for physical touch-latency measurements.
+    private func startPerfTapDriverIfNeeded(work w: ReaderWork) {
+        guard PerfHarness.shared.enabled, perfTapTask == nil else { return }
+        let scenario = PerfHarness.shared.scenario
+        guard scenario == "reader-tap" || scenario == "memory-soak" || scenario == "reader-swipe",
+              PerfHarness.shared.claimDriver("reader-input:" + scenario) else { return }
+        perfTapTask = Task { @MainActor in
+            let hot = PerfHarness.argValue("perfCacheState") == "hot" && scenario != "memory-soak"
+            if hot {
+                // Same-process memory-revisit seed. These turns intentionally
+                // emit no input events; the measured input window starts only
+                // after returning to the initial page.
+                for _ in 0..<20 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if Task.isCancelled { return }
+                    turn(1, in: w)
+                }
+                // Return through the same corridor instead of snapping home.
+                // A snap leaves the first measured pages oldest in the LRU;
+                // walking back refreshes the exact pages the hot input burst
+                // is about to revisit.
+                for _ in 0..<20 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if Task.isCancelled { return }
+                    turn(-1, in: w)
+                }
+                PerfHarness.shared.mark("reader-hot-priming-complete")
+                while posAnimating {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    if Task.isCancelled { return }
+                }
+                // Close the priming phase before the measured burst. Otherwise
+                // prefetch completions left over from the silent pass cross the
+                // counter baseline and are misattributed to measured input.
+                var imageWaitMs = 0
+                var imageQuiescentMs = 0
+                while true {
+                    if RemoteImageLoader.shared.pendingImageRequests + RemoteImageLoader.shared.pendingDiskWrites > 0 {
+                        imageQuiescentMs = 0
+                    } else {
+                        imageQuiescentMs += 100
+                        if imageQuiescentMs >= 300 { break }
+                    }
+                    guard imageWaitMs < 10_000 else {
+                        PerfHarness.shared.mark("reader-image-quiescence-timeout")
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    imageWaitMs += 100
+                    if Task.isCancelled { return }
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+            }
+            if scenario == "reader-swipe" {
+                PerfHarness.shared.input("programmatic-swipe-burst")
+                // The timestamps attached to discrete input events are the
+                // scheduled user-input times, not the later moment at which a
+                // suspended driver task happened to resume. Otherwise an idle
+                // engine could claim a sub-millisecond response merely because
+                // its input processing is phase-locked to the next display
+                // callback; main-thread backlog belongs inside the measurement.
+                var nextBeginAt = CACurrentMediaTime()
+                for _ in 0..<10 {
+                    if Task.isCancelled { return }
+                    while posAnimating {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        if Task.isCancelled { return }
+                    }
+                    let beginWait = nextBeginAt - CACurrentMediaTime()
+                    if beginWait > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(beginWait * 1_000_000_000))
+                        if Task.isCancelled { return }
+                    }
+                    let startSpread = w.spreadOf(currentIdx)
+                    let target = min(startSpread + 1, max(w.spreads.count - 1, 0))
+                    if target == startSpread { return }
+                    let scheduledBeginAt = nextBeginAt
+                    PerfHarness.shared.input("programmatic-drag-forward-begin", index: currentIdx, at: scheduledBeginAt)
+                    let startPos = pos
+                    let distance = CGFloat(target) - startPos
+                    // 293/517/337ms are deliberately non-harmonic with the
+                    // 8.33/16.67ms frame grid; exact 280/500/350ms cadences
+                    // phase-lock programmatic inputs to display callbacks.
+                    // Keep the virtual finger on the absolute schedule even
+                    // when this driver resumes late: compressing/skipping the
+                    // visual drag is the measurable backlog, whereas rebasing
+                    // the schedule would postdate user input and hide it.
+                    let duration = 0.293
+                    let commitAt = scheduledBeginAt + duration
+                    while true {
+                        let now = CACurrentMediaTime()
+                        let elapsed = now - scheduledBeginAt
+                        if elapsed >= duration { break }
+                        pos = startPos + distance * min(CGFloat(elapsed / duration), 1)
+                        let remaining = commitAt - now
+                        try? await Task.sleep(nanoseconds: UInt64(min(0.008, max(0.001, remaining)) * 1_000_000_000))
+                        if Task.isCancelled { return }
+                    }
+                    pos = CGFloat(target)
+                    // Match physical drag-commit semantics (and the Unity
+                    // driver): the input event carries the pre-turn index;
+                    // applyLanding advances currentIdx afterwards.
+                    PerfHarness.shared.input("programmatic-drag-forward-commit",
+                                             index: currentIdx,
+                                             target: w.spreads[safe: target]?.first,
+                                             at: commitAt)
+                    if let landing = w.spreads[safe: target]?.first {
+                        applyLanding(landing, in: w)
+                    }
+                    animatePos(to: target)
+                    nextBeginAt = commitAt + 0.517
+                }
+                return
+            }
+
+            PerfHarness.shared.input("programmatic-tap-burst")
+            let turns = scenario == "memory-soak" ? 100 : 20
+            var nextTapAt = CACurrentMediaTime() + 0.337
+            for _ in 0..<turns {
+                let wait = nextTapAt - CACurrentMediaTime()
+                if wait > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                }
+                if Task.isCancelled { return }
+                let scheduledTapAt = nextTapAt
+                nextTapAt += 0.337
+                PerfHarness.shared.input("tap-forward", index: currentIdx,
+                                         target: turnLandingIndex(dir: 1, in: w),
+                                         at: scheduledTapAt)
+                turn(1, in: w)
+            }
+        }
+    }
+
     /// 500ms local debounce → record() → store + ProgressSync.push.
     private func scheduleSave() {
+        // Position writes are outside the renderer/pipeline comparison surface
+        // (the Unity PoC has no equivalent writer) and would make later runs
+        // resume at nondeterministic pages.
+        if PerfHarness.shared.enabled { return }
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1072,6 +1358,7 @@ struct ReaderView: View {
     }
 
     private func saveCurrentPosition() {
+        guard !PerfHarness.shared.enabled else { return }
         guard let work, !work.images.isEmpty else { return }
         let title = BrowseModel.splitDisplayName(path).leaf
         if work.isCrossChapter {
@@ -1124,8 +1411,12 @@ struct ReaderView: View {
                 let names = try await namesForLeaf(ch.fullPath)
                 chapters[i].images = names.map { PageRef(name: $0, folder: ch.fullPath) }
             }
-            // Leaf reads update LRU timestamps (web lastReadAt).
-            for ch in chapters { offline.touchRead(leaf: ch.fullPath) }
+            // Leaf reads update LRU timestamps (web lastReadAt). Perf runs
+            // have no downloads in the synthetic fixture and must not persist
+            // production state across cache-state seed/measured launches.
+            if !PerfHarness.shared.enabled {
+                for ch in chapters { offline.touchRead(leaf: ch.fullPath) }
+            }
 
             let w = ReaderWork.assemble(clickedPath: path, chapters: chapters,
                                       pageMode: openMode, spreadOffset: spreadOffset)
@@ -1134,7 +1425,10 @@ struct ReaderView: View {
             let clickedChapterIdx = chapters.firstIndex(where: { $0.fullPath == path }) ?? 0
             let resumePath = chapters.indices.contains(clickedChapterIdx)
                 ? chapters[clickedChapterIdx].fullPath : path
-            let saved = progress.entries[resumePath] ?? progress.entries[path]
+            // Perf runs must always open the same first page. Production
+            // resume state is user/server-dependent and would otherwise leak
+            // across seed/measured launches even after a local reinstall.
+            let saved = PerfHarness.shared.enabled ? nil : (progress.entries[resumePath] ?? progress.entries[path])
             let local = saved?.page ?? 0
             let start = w.resumeGlobalIndex(chapterIdx: clickedChapterIdx, localIdx: local)
             currentIdx = start
@@ -1146,6 +1440,8 @@ struct ReaderView: View {
             chaseTask?.cancel()
             prefetch(around: start, in: w)
             publishExternal()
+            PerfHarness.shared.mark("reader-opened", index: start)
+            startPerfTapDriverIfNeeded(work: w)
         } catch APIError.status(let s) where [404, 401, 403].contains(s) {
             error = "フォルダが見つかりません (HTTP \(s))"
         } catch {
