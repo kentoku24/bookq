@@ -30,6 +30,8 @@ struct ReaderScreen: View {
             // not. `model.external`, not an environment subscription, keeps
             // ReaderScreen itself out of it.
             .modifier(ExternalAccessoryModifier(ext: model.external))
+            .modifier(ReaderOfferChecks(session: holder.session(make: makeSession),
+                                        library: model.library))
     }
 
     private func makeSession() -> ReaderSession {
@@ -40,9 +42,13 @@ struct ReaderScreen: View {
                         progress: progress,
                         offline: offline,
                         originalImages: model.config.originalImages,
-                        external: model.external),
+                        external: model.external,
+                        canOffer: { [weak model] in model?.library?.canOffer($0) == true },
+                        fullTitle: { [weak model] in WorkTitle.full($0, in: model?.library) },
+                        openBook: { [weak model] in model?.openBook($0) == true }),
             prefs: .shared,
-            startFromBeginning: startFromBeginning)
+            startFromBeginning: startFromBeginning,
+            hop: model.takeReaderHop(to: path))
     }
 }
 
@@ -87,6 +93,7 @@ private struct ReaderSessionView: View {
                     session.viewportChanged(size)
                 }
             ReaderChrome(session: session, onClose: close)
+            ReaderOfferLayer(session: session)
             ReaderTransientLayer(session: session, onClose: close)
             if session.overviewPresented {
                 OverviewView(session: session)

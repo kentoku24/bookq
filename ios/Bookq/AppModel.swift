@@ -23,6 +23,9 @@ final class AppModel: ObservableObject {
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
+    /// How the reader being opened starts when another reader opened it
+    /// (`openBook`), until its session takes it (`takeReaderHop`).
+    private var readerHop: ReaderHop?
     /// workEpoch whose paired reader the user closed by hand: it is not
     /// auto-presented again until the next shared work commit (#216).
     @Published private(set) var pairSuppressedEpoch: Int?
@@ -473,6 +476,24 @@ final class AppModel: ObservableObject {
         readerZoomSource = sourceID
         openReader = .solo(path: path, fromStart: fromStart)
         if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
+    }
+
+    /// The open reader leads to another book: what another device reads now,
+    /// or the way back from it. Local also for a paired leader — the reader
+    /// that asks is a solo one, which a pair leaves alone. `canOffer` has
+    /// the gates of `openWork`; false when they say no.
+    func openBook(_ hop: ReaderHop) -> Bool {
+        guard library?.canOffer(hop.path) == true else { return false }
+        readerHop = hop
+        presentSolo(hop.path, fromStart: false, sourceID: readerZoomSource)
+        return true
+    }
+
+    /// The hop that opened `path`. Once only: a reader presented again
+    /// later (a sign-in) goes on from the saved position.
+    func takeReaderHop(to path: String) -> ReaderHop? {
+        defer { readerHop = nil }
+        return readerHop.flatMap { ServerPath.same($0.path, path) ? $0 : nil }
     }
 
     /// The solo cover was dismissed (close button or system gesture).

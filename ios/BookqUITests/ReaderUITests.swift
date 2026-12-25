@@ -118,6 +118,68 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// The app leaves the screen and comes back: it asks the server what
+    /// other devices have read since.
+    private func leaveAndReturn() {
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+    }
+
+    /// Starts over on a server nobody has read on, opens vol1 and turns to
+    /// its second page; returns once the server has it.
+    private func readVol1ToPage2() throws {
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+        UITestSupport.launch(app)
+        openVol1Reader()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        let arrived = try fromServer("vol1 page 2", within: 50) {
+            try await Server.waits("Series/vol1", for: 1)
+        }
+        XCTAssertTrue(arrived, "the page never reached the server")
+    }
+
+    /// Another device read on in the same book: the page on screen stays,
+    /// and a tap on the 札 goes there.
+    func testAnotherDevicesPageIsOfferedNotTaken() throws {
+        try readVol1ToPage2()
+        try fromServer("put vol1") { try await Server.put("Series/vol1", page: 2, of: 3) }
+        leaveAndReturn()
+        app.assertLabel("readerElsewhere", in: app.buttons,
+                        equals: "別の端末の続き: vol1 3ページへ", within: 30)
+        expectCounter("2 / 3")
+        element("readerElsewhere").tap()
+        expectCounter("3 / 3")
+        app.assertLabel("readerReturn", in: app.buttons, equals: "vol1 2ページへ戻る", within: 10)
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
+    /// Another device reads another book: the 札 opens it, and from there
+    /// one leads back to the page that was left.
+    func testAnotherDevicesBookOpensAndLeadsBack() throws {
+        try readVol1ToPage2()
+        try fromServer("put Other") { try await Server.put("Other", page: 0, of: 1) }
+        leaveAndReturn()
+        app.assertLabel("readerElsewhere", in: app.buttons,
+                        equals: "別の端末の続き: Other 1ページへ", within: 30)
+        element("readerElsewhere").tap()
+        expectCounter("1 / 1", timeout: 30)
+        app.assertLabel("readerReturn", in: app.buttons,
+                        equals: "Series vol1 2ページへ戻る", within: 10)
+        element("readerReturn").tap()
+        expectCounter("2 / 3", timeout: 30)
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
     /// Rapid taps on a turn zone turn one page per tap, even while the
     /// previous turn is still sliding, and every slide comes to rest on its
     /// page. The first turn runs at a third of its speed

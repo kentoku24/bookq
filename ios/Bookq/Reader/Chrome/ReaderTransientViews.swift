@@ -29,7 +29,7 @@ struct ReaderTransientLayer: View {
         ZStack {
             if let banner = session.chapterBanner {
                 ReaderChapterBanner(title: banner)
-                    .padding(.top, bannerTopInset)
+                    .padding(.top, Self.bannerTopInset(in: session))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .transition(reduceMotion
                                 ? .opacity
@@ -70,7 +70,7 @@ struct ReaderTransientLayer: View {
 
     /// Clears the portrait top bar when the chrome is up (a chapter jump
     /// from the chrome's own buttons keeps it visible).
-    private var bannerTopInset: CGFloat {
+    static func bannerTopInset(in session: ReaderSession) -> CGFloat {
         session.chromeVisible && !session.isLandscape ? 60 : 10
     }
 

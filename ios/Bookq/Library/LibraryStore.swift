@@ -688,6 +688,13 @@ final class LibraryStore: ObservableObject {
         visibilityGate?.isVisible(path) ?? true
     }
 
+    /// Whether the reader may offer `path`, a leaf another device was reading
+    /// or the one to go back to: it is listed, still in the tree, and its
+    /// pages can be had.
+    func canOffer(_ path: String) -> Bool {
+        isListed(path) && node(at: path) != nil && (!offlineMode || workReadable(path))
+    }
+
     /// Downloads that write into `key`'s records: the path itself, an
     /// ancestor whose download spans it, one of its leaves, or one that
     /// lands its records under it. The Downloads tab offers 停止 for them

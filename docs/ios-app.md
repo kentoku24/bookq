@@ -413,15 +413,30 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - 保存は従来と同じ意味: 複数章なら leaf パス + 章ローカル page、単章なら開いた
   パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
   非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
-  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。401/403 は再送せず捨てる。
+  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。
+- サーバーが受け取るまで、記録は端末に `unsent: true` で残る。`ProgressSync` は未送信の
+  記録を `ts` の小さい順に 1 件ずつ、記録した時刻のまま送る。圏外で読んだ本は、アプリを
+  終了しても次の同期で全部届く。400・404 などで断られた記録は次の `syncWithServer()` まで
+  送り直さず、ほかの記録の送信は続ける。401/403 の後は、次のログインかアプリの再起動まで
+  何も送らない。`unsent` の無い記録（旧版が保存したもの）は、サーバーの一覧に無いものと
+  一覧より新しいものだけを未送信とみなす。
+- 新しい記録の `ts` は、端末の時計が戻っても同じフォルダの前の記録より大きくする
+  （`ReadingProgressMath.nextTimestamp`。前の `ts` が 5 分以上先のときだけは時計の値）。
 - 端末内の記録は `bookq_progress_v2:<host>|<email>`（UserDefaults）。
-  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible}}}`
+  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible,unsent}}}`
   で、NFC と NFD の綴りのフォルダは別の記録になる。v2 が無いスコープは最初の読み込みで
   v1（`bookq_progress_v1:<scope>`、生のパスをキーにした JSON）を読んで v2 に書く。
   v1 は書き換えないので、古いビルドに戻しても v1 の時点の記録を読める。v1 の中で
   すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。スコープ以前の
   `bookq_progress_v1` は従来どおりアカウントの v1 キーへ移してから v2 にする。
   UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
+  新しい順に 50 件まで残すが、未送信のものは 50 件を超えても捨てない。
+- 開いている本の続きが別の端末から届くと（`ReadingProgressStore.adopted`）、まだ 1 度も
+  めくっていなければそのページへ移り、めくった後や「最初から読む」で開いた本では
+  札（`readerElsewhere`）で知らせる。別の作品は、端末のどの記録よりも新しいときだけ札を
+  出す。移った後は「戻る」（`readerReturn`）で元のページへ戻れる。別の作品へ移ったときの
+  戻り先は `AppModel` が次のセッションへ渡す（`ReaderHop`）。判断は `ReaderOffers`、
+  札に出してよい本かは `LibraryStore.canOffer` が決める。
 - 外部ディスプレイへは、アニメーションするめくりを始めた時点（カウンタとほぼ同時。入力を
   受け付けたフレームのコミットの後に回すため 1 フレーム後。`scheduleTurnStartEffects`。
   外部ディスプレイが接続されているときだけ）・着地・アスペクト比判明・再構成のたびに
