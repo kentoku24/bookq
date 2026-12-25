@@ -779,52 +779,10 @@ final class PairStoreTests: XCTestCase {
 
     // MARK: - Unreadable pages
 
-    /// The manifest of load number `load`, whole.
-    private func deliver(_ manifest: [String: Any], load: Int) async throws {
-        var manifest = manifest
-        manifest["digest"] = CanonicalJSON.manifestDigest(manifest)
-        let text = String(decoding: try JSONSerialization.data(withJSONObject: manifest), as: UTF8.self)
-        await fake.emit(wire([
-            "v": 1, "type": "MANIFEST", "kind": "manifest-chunk",
-            "sessionId": "s1", "workEpoch": load, "manifestVersion": load,
-            "digest": manifest["digest"] as Any, "index": 0, "count": 1, "data": text]))
-    }
-
-    /// Waits for the `n`-th READY: the manifest before it was taken up.
-    private func waitForReady(_ n: Int, file: StaticString = #filePath,
-                              line: UInt = #line) async {
-        for _ in 0..<200 {
-            let ready = decoded(await fake.sent()).filter { $0["type"] as? String == "READY" }
-            if ready.count >= n { return }
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-        XCTFail("no READY number \(n)", file: file, line: line)
-    }
-
-    /// A shift is the load right after, of the same session. Whatever was
-    /// loaded in between while this device was away counts as an opening.
-    func testWhichLoadsOpenABook() {
-        func page(_ name: String) -> PairPageRef { PairPageRef(folder: "A", name: name) }
-        let book = PairManifest(spreadTable: [
-            PairSpread(id: "s0", chapterFolder: "A", right: page("1"), left: page("2")),
-            PairSpread(id: "s1", chapterFolder: "A", right: page("3"))])
-        let shifted = PairManifest(spreadTable: [
-            PairSpread(id: "s0", chapterFolder: "A", right: page("1")),
-            PairSpread(id: "s1", chapterFolder: "A", right: page("2"), left: page("3"))])
-        let last = PairLoad(session: "s1", epoch: 4, book: book)
-        XCTAssertTrue(last.isOpening(after: nil))
-        XCTAssertFalse(last.isOpening(after: last), "the link came back")
-        XCTAssertFalse(PairLoad(session: "s1", epoch: 5, book: shifted).isOpening(after: last))
-        XCTAssertTrue(PairLoad(session: "s1", epoch: 5, book: book).isOpening(after: last))
-        XCTAssertTrue(PairLoad(session: "s1", epoch: 6, book: shifted).isOpening(after: last))
-        XCTAssertTrue(PairLoad(session: "s2", epoch: 5, book: shifted).isOpening(after: last))
-        XCTAssertTrue(PairLoad(session: "s2", epoch: 4, book: book).isOpening(after: last))
-    }
-
-    /// A page that cannot be opened is asked for twice each time the pair
-    /// opens the book, as when it is opened alone. The link coming back and
-    /// a shifted pairing open nothing.
-    func testOpeningABookInThePairAsksForItsUnreadablePagesAgain() async throws {
+    /// The page of the shared book that cannot be opened is asked for each
+    /// time it comes on screen, also when the solo reader has given it up,
+    /// and shows once its file is mended.
+    func testAnUnreadablePageIsAskedForEachTimeItIsShown() async throws {
         UserDefaults.standard.removeObject(forKey: "serverURL")
         let model = AppModel()
         model.config.serverURLString = "http://127.0.0.1:9"
@@ -832,56 +790,73 @@ final class PairStoreTests: XCTestCase {
             UserDefaults.standard.removeObject(forKey: "serverURL")
             ImagePipeline.shared.reset()
         }
-        model.pair = store
         model.configureAPI()
-        let asked = OSAllocatedUnfairLock(initialState: 0)
+        let server = OSAllocatedUnfairLock(initialState: (asked: 0, picture: Data?.none))
         ImagePipeline.shared.configure(ImagePipeline.Configuration(
-            scope: "pair-pages.test|anon", fetch: { _, _ in
-                asked.withLock { $0 += 1 }
-                throw APIError.status(404)
+            scope: "pair-\(UUID().uuidString)", fetch: { _, _ in
+                let picture = server.withLock { $0.asked += 1; return $0.picture }
+                guard let picture else { throw APIError.status(404) }
+                return .data(picture, etag: nil)
             }))
+        func asked() -> Int { server.withLock { $0.asked } }
         let page = ImageRequest(url: try XCTUnwrap(model.api).pageURL(
             folder: "作品A/第1話", name: "p1.png", original: model.config.originalImages),
                                 target: .original)
-        func requestsAfterThreeLooks() async -> Int {
-            for _ in 1...3 { _ = try? await ImagePipeline.shared.image(page) }
-            return asked.withLock { $0 }
-        }
+        for _ in 1...3 { _ = try? await ImagePipeline.shared.image(page) }
+        XCTAssertEqual(asked(), 2, "read alone, it is given up")
 
         try await enterReading()
-        var requests = await requestsAfterThreeLooks()
-        XCTAssertEqual(requests, 2)
-
-        await fake.drop()
-        for _ in 0..<200 where await fake.connectCount < 2 {
-            try? await Task.sleep(nanoseconds: 20_000_000)
+        for time in 1...3 {
+            let before = asked()
+            let window = try show(PairedReaderView(), model: model)
+            let isAsked = await eventually { asked() > before }
+            XCTAssertTrue(isAsked, "shown \(time) times")
+            await settle()
+            window.isHidden = true
+            window.rootViewController = nil
         }
-        await hello()
-        let sent = await waitForSent(3)
-        let resume = try XCTUnwrap(sent.last)
-        XCTAssertEqual(resume["type"] as? String, "RESUME")
-        await ack(try XCTUnwrap(resume["requestId"] as? String), request: "RESUME", data: bindData)
-        let book = PairTestFixture.manifest()
-        try await deliver(book, load: 1)
-        await waitForReady(2)
-        requests = await requestsAfterThreeLooks()
-        XCTAssertEqual(requests, 2, "the link came back")
 
-        func ref(_ name: String) -> [String: Any] { ["folder": "作品A/第1話", "name": name] }
-        var shifted = book
-        shifted["offset"] = 0
-        shifted["spreadTable"] = [
-            ["id": "s0", "chapterFolder": "作品A/第1話", "right": ref("p1.png"), "left": NSNull()],
-            ["id": "s1", "chapterFolder": "作品A/第1話", "right": ref("p2.png"), "left": ref("p3.png")],
-        ] as [[String: Any]]
-        try await deliver(shifted, load: 2)
-        await waitForReady(3)
-        requests = await requestsAfterThreeLooks()
-        XCTAssertEqual(requests, 2, "shifted by a page")
+        let blue = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 60)).pngData {
+            UIColor(red: 0, green: 0, blue: 1, alpha: 1).setFill()
+            $0.fill(CGRect(x: 0, y: 0, width: 40, height: 60))
+        }
+        server.withLock { $0.picture = blue }
+        let window = try show(PairedReaderView(), model: model)
+        defer { window.isHidden = true }
+        let isShown = await eventually {
+            let colour = middle(of: window)
+            return colour[2] > 200 && colour[0] < 60
+        }
+        XCTAssertTrue(isShown, "the middle of the screen is \(middle(of: window))")
+        await ImagePipeline.shared.clearDiskCache()
+    }
 
-        try await deliver(shifted, load: 3)
-        await waitForReady(4)
-        requests = await requestsAfterThreeLooks()
-        XCTAssertEqual(requests, 4, "the same book, opened again")
+    private func show(_ view: PairedReaderView, model: AppModel) throws -> UIWindow {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(
+            rootView: view.environmentObject(model).environmentObject(store))
+        window.makeKeyAndVisible()
+        return window
+    }
+
+    /// The colour in the middle of `window`: red, green, blue, alpha.
+    private func middle(of window: UIWindow) -> [UInt8] {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let bounds = window.bounds
+        let look = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1), format: format).image { _ in
+            _ = window.drawHierarchy(in: bounds.offsetBy(dx: -bounds.midX, dy: -bounds.midY),
+                                     afterScreenUpdates: true)
+        }
+        guard let context = CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let image = look.cgImage, let data = context.data else { return [0, 0, 0, 0] }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return Array(UnsafeRawBufferPointer(start: data, count: 4))
     }
 }

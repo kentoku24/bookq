@@ -136,12 +136,11 @@ final class AppModel: ObservableObject {
     private(set) lazy var online = OnlineStatusStore(
         apiProvider: { [weak self] in self?.api })
     /// Dual-reader sync (reader_sync server-ws equivalent).
-    lazy var pair = PairStore(
+    private(set) lazy var pair = PairStore(
         url: { [weak self] in self?.api?.readerSyncURL },
         token: { [weak self] in self?.auth.tokenBox.token },
         persistKey: { [weak self] in
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
-    private var pairOpenings: AnyCancellable?
     private(set) var api: BookqAPI?
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
@@ -614,13 +613,6 @@ final class AppModel: ObservableObject {
                   let ref = await self.resolveInitialPageRef(last.path)
             else { return nil }
             return (last.path, ref)
-        }
-        // As when a book is opened alone (`ReaderSession.load`).
-        pairOpenings = pair.openings.sink { [weak self] book in
-            guard let self, let api = self.api else { return }
-            ImagePipeline.shared.reopenPages(under: book.folders.map {
-                api.pageURL(folder: $0, name: "", original: self.config.originalImages)
-            })
         }
     }
 
