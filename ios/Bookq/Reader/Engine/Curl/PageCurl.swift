@@ -50,6 +50,8 @@ final class PageCurl: NSObject {
     static let restDelay = Duration.milliseconds(120)
     /// Pull (rad/s) that brings the book back at its first and last page.
     static let pullOmega: Double = 18
+    /// How much of a finger's speed the book keeps when it lets go there.
+    static let pullRubber: Double = 0.35
 
     // MARK: State
 
@@ -314,7 +316,7 @@ final class PageCurl: NSObject {
             self.drag = drag
             if isDragging, !isActive { begin() }
         }
-        if drag.pull != nil { pull.velocity = speed * PageTurnMath.edgeRubber }
+        if drag.pull != nil { pull.velocity = speed * Self.pullRubber }
         endDrag(speed: drag.held?.grab.speed(finger: x, speed: speed) ?? 0) { _ in commit }
         if book.target != drag.from {
             PerfMonitor.shared?.turnBegan(toSpread: book.target, at: CACurrentMediaTime(),

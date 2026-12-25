@@ -105,13 +105,13 @@ docker exec bookq-prd-viewer-rs /usr/local/bin/viewer-rs users check you@example
 | エンドポイント | 認証 | 説明 |
 |---|---|---|
 | `GET /` | 要 | 画像ビューア |
-| `GET /api/health` | 不要 | ヘルスチェック |
-| `GET /api/version` | 不要 | ビルド情報 {version, sha, build_date} |
-| `GET /api/folders` | 要 | フォルダツリー一覧 |
-| `GET /api/images?folder=...` | 要 | フォルダ内の画像一覧 |
+| `GET /api/v1/health` | 不要 | ヘルスチェック |
+| `GET /api/v1/version` | 要 | ビルド情報 {version, sha, build_date} |
+| `GET /api/v1/tree` | 要 | フォルダツリー一覧 |
+| `GET /api/v1/images?folder=...` | 要 | フォルダ内の画像一覧 |
 | `GET /image/<path>` | 要 | 画像ファイルの配信 |
-| `GET /api/search` | 要 | メタデータ検索（q / artist / tag / sort=relevance） |
-| `GET /api/metadata/facets` | 要 | フィルタの選択肢（アーティスト・タグ）。?path= でサブツリー限定（省略時は全体） |
+| `GET /api/v1/search` | 要 | メタデータ検索（q / artist / tag / sort=relevance） |
+| `GET /api/v1/facets` | 要 | フィルタの選択肢（アーティスト・タグ）。?path= でサブツリー限定（省略時は全体） |
 | `GET /auth/login` | 不要 | Google OAuth ログイン |
 | `GET /auth/callback` | 不要 | OAuth コールバック |
 | `GET /auth/logout` | 不要 | ログアウト |
@@ -139,16 +139,16 @@ docker exec bookq-prd-viewer-rs /usr/local/bin/viewer-rs users check you@example
 - **list**: 行内の右上 `.offline-btn` ボタンで同じ単タップ開始 → リング → `✓` の遷移（tile と同一）
 - **card**: 同じ右上 `.offline-btn` ボタンで同じ遷移（tile と同一）
 - **DL中に単タップで即停止**します。取得済みのページは保持され部分保存（`state-partial`）になり、1件も保存できていなければ未保存に戻ります。停止確定までの一瞬は `state-stopping`（■表示＋ロック）になります
-- 作品一覧の取得中（各 leaf の `/api/images` 応答待ち）は `is-listing` クラスで回転弧スピナを表示します（`prefers-reduced-motion` では静止弧）
+- 作品一覧の取得中（各 leaf の `/api/v1/images` 応答待ち）は `is-listing` クラスで回転弧スピナを表示します（`prefers-reduced-motion` では静止弧）
 - 検索結果（tile / list / card）でも同じ右上 `.offline-btn` ボタンが表示されます。部分保存のボタンをタップするとボタン直下にラベル付き popover（`.ux-pop`）が開き、`続きをダウンロード`（残りページ数）と `削除`（保存済みページ数）の2択を選べます。popover は1つだけ開き、再タップで閉じ、画面最下部では上側へ反転し、`Esc` / 外側タップでも閉じられます（`Esc` で閉げてもサイドバーは開いたまま）。ボタンと popover は実 `<button>` なのでキーボードの Enter / Space でも操作できます
 - 削除は従来どおり2タップ確認です（完了 `✓` をタップ → 赤🗑 表示 → 再タップで確定、外側タップ / `Esc` で戻る）。削除実行中はロックされ、Undo はありません
-- オフライン保存は `GET /api/images?folder=` で一覧を取得し、各画像を `fetch` して Cache Storage に保存します。削除は `caches.delete` と IndexedDB のメタ削除で解放されます
+- オフライン保存は `GET /api/v1/images?folder=` で一覧を取得し、各画像を `fetch` して Cache Storage に保存します。削除は `caches.delete` と IndexedDB のメタ削除で解放されます
 
 ### 容量バーとオンライン表示
 
 サイドバーのヘッダ直下に状態を表示します。
 
-- **オンライン表示**: `●オンライン` / `○オフライン`（オフライン時は琥珀色 `#c9a24f`）。`navigator.onLine` ではなく `GET /api/health?online_check=1`（Service Worker がキャッシュを介さず素通しする専用経路）の到達確認で判定するので、tailnet だけが切れた状態でも正しくオフラインになります
+- **オンライン表示**: `●オンライン` / `○オフライン`（オフライン時は琥珀色 `#c9a24f`）。`navigator.onLine` ではなく `GET /api/v1/health?online_check=1`（Service Worker がキャッシュを介さず素通しする専用経路）の到達確認で判定するので、tailnet だけが切れた状態でも正しくオフラインになります
 - **容量バー**: `使用中 X / Y GB` と使用率バー。`navigator.storage.estimate()` で取得し、保存完了やオンライン状態の変化で更新されます。80%で黄、90%で赤に変わります
 - 容量不足で明示的なオフライン保存が失敗したときはアプリ内モーダル（`保存容量が不足しています`）が出て、`削除して続行` / `キャンセル` を選べます（`window.confirm` は廃止）。続行すると最も古い作品を削除して1回だけ再試行し、キャンセル時は中断を通知します。自動キャッシュの容量不足はダイアログを出しません
 
@@ -222,9 +222,9 @@ https://dev-*.ts.net/static/offline-harness.html?harness=1  # 後方互換で有
 - IndexedDB `bookq-offline` の `works` 全件 (folder, cacheName, pages, bytes, thumb, addedAt) と `raw sum` と `dedup sum` の比較
 - `navigator.storage.estimate()` の raw JSON と `usage` と `dedup` の差分
 - leaf 列挙 (`getLeafPathsFor`) の対象選択と件数表示
-- 10回の `/api/health?online_check=1` 監視によるオンライン判定シグナル
+- 10回の `/api/v1/health?online_check=1` 監視によるオンライン判定シグナル
 - `health abortでオフライン` (AbortController で health fetch を中断) と `全断(setOffline)` (`window.dispatchEvent(new Event('offline'))`) のハイブリッド操作
-- バージョン (⑤): /api/version から version/sha/build_date を表示
+- バージョン (⑤): /api/v1/version から version/sha/build_date を表示
 - 全消去 (⑥): 保存作品とAPI/FALLBACKキャッシュ + 読書進捗を全消去 (確認モーダル, SHELL保持)
 
 **10の失敗モードと再現手順**
@@ -232,14 +232,14 @@ https://dev-*.ts.net/static/offline-harness.html?harness=1  # 後方互換で有
 | # | 失敗モード | 再現手順 |
 |---|---|---|
 | 1 | navigate の ignoreSearch 未ヒット | `caches.match("/?offline=1", {ignoreSearch:true})` が miss する。SW の `ignoreSearch` 指定が無いと `?offline=1` 付きナビゲーションがオフラインで 404 になる |
-| 2 | `/api/folders` の NetworkFirst フォールバック失敗 | オンラインで一覧を取得後 `page.context.set_offline(True)` にして再取得。キャッシュが無いとオフラインで空になる |
+| 2 | `/api/v1/tree` の NetworkFirst フォールバック失敗 | オンラインで一覧を取得後 `page.context.set_offline(True)` にして再取得。キャッシュが無いとオフラインで空になる |
 | 3 | 親フォルダのみのオフライン保存が 0 件 | `group/episodes` のような親フォルダに対して `getLeafPathsFor` が空配列を返すと保存対象が 0 件になる |
 | 4 | `group/episodes` の flatten 越え leaf 潰れ | `scan_tree` の単一子 flatten で `group/episodes` が消え、leaf 列挙が 1 件に潰れる。ハーネスの `getLeafPathsFor('group/episodes').length` が 4 であることを確認 |
 | 5 | 二重計上と削除リーク | 親と子を同時に保存すると `raw sum` が二重になる。`folderSet` と `startsWith(parent+"/")` の dedup で親をスキップし、削除後は `caches.delete` と IDB delete で 0 に戻ることを確認 |
 | 6 | storage 表示の await 競合 | `navigator.storage.estimate` が遅延したときに badge が先に 0/0 で固まる。ハーネスでは 800ms 以内に `storage-text` が更新されることを確認 |
 | 7 | iOS の estimate 0/0 と Content-Length 欠損 | `estimate()` が `{usage:0, quota:0}` を返しつつ `content-length` ヘッダが無いと bytes が 0 になる。`sizeClone.blob()` フォールバックで bytes が 0 にならないことを確認 |
 | 8 | MB/GB の丸め不一致 | `fmt(50_000_000)` が `50.0 MB`、`fmt(1_500_000_000)` が `1.5 GB` にならないと容量バーとハーネスの表示がずれる。境界 `1e9` で `1.0 GB` になることも確認 |
-| 9 | VPN 分断時の health abort 検出漏れ | `page.route('/api/health*', abort)` だけでは SW 経由で検出できない環境がある。`fetch` を reject するモックで `○オフライン` に遷移することを確認。ハーネスの `health abortでオフライン` ボタンでも同じ遷移を再現 |
+| 9 | VPN 分断時の health abort 検出漏れ | `page.route('/api/v1/health*', abort)` だけでは SW 経由で検出できない環境がある。`fetch` を reject するモックで `○オフライン` に遷移することを確認。ハーネスの `health abortでオフライン` ボタンでも同じ遷移を再現 |
 | 10 | Response clone 消費順と quota 超過ハンドリング | `cacheClone` より先に `sizeClone.blob()` を消費すると put が失敗する。`cacheClone` `sizeClone` の順で clone し、`QuotaExceededError` 時に `confirm` で最古作品の削除か `容量不足` toast が出ることを確認 |
 
 **curl での配信確認 (動的ポート注意)**

@@ -204,7 +204,7 @@ viewer は**ホストにポートを公開していない**。既定では `tail
 - `BASE_URL` が ts.net 以外になると、`prd deploy` の tailnet 登録名整合チェック (`heal_fqdn_collision`) は自動でスキップされる（無関係なため）。
 - `*.ts.net` 側は引き続きコンテンツを返すが、OAuth ログインは `BASE_URL`（独自ドメイン）へ遷移する — cookie はドメイン別のため、実質独自ドメインが canonical になる。tailscale sidecar はそのまま残してよい。
 - ユーザー管理は `users` テーブルで行う。admin は `users` CLI のみ、member は CLI または `/admin` UI（env allowlist は廃止済み）。「公開到達・限定利用」であり、per-user 分離がない設計のため一般公開はスコープ外。
-- **認証付きメディア endpoint (`/image/`, `/thumb/`, `/view/`, `/api/thumb-sprite`) は `Cache-Control: private` で応答する** — `public` だと Cloudflare edge が応答をキャッシュし、未認証リクエストにも画像バイトが返る認証バイパスになる。保険として Cloudflare 側で当該 hostname に Cache Rule「Bypass cache」を張ってもよい。
+- **認証付きメディア endpoint (`/image/`, `/thumb/`, `/view/`, `/api/v1/thumb-sprite`) は `Cache-Control: private` で応答する** — `public` だと Cloudflare edge が応答をキャッシュし、未認証リクエストにも画像バイトが返る認証バイパスになる。保険として Cloudflare 側で当該 hostname に Cache Rule「Bypass cache」を張ってもよい。
 - Security → Bots の **Bot Fight Mode は OFF 推奨** — API クライアントや native アプリ (`Authorization: Bearer`) を bot 判定で弾きうる。
 - Cloudflare 無料プランの TOS §2.8 は画像主体コンテンツの proxy 配信を制限する条項がある。個人利用なら実害はほぼない想定だが、転送量で問題化した場合の fallback は VPS リレー等の別方式。
 - token を消したい場合は `.env` から `CLOUDFLARE_TUNNEL_TOKEN` を削除して `./prd.sh up` — profile が外れて cloudflared は作られない（既存コンテナは `up` で `--remove-orphans` していないと残ることがあるので `docker rm -f bookq-prd-cloudflared` で掃除）。
@@ -299,6 +299,8 @@ iOS はまだ legacy `bookq://auth` custom scheme を使うため、server は
 - **fresh DB の `users` は空**。サーバー起動後、ログイン前に最初の admin を CLI で登録する。通常ユーザーは同じコマンドの既定 role=member で追加する。
 - 変更はサーバー再起動不要。membership は最大 1 秒（in-memory directory の refresh）、`/admin` の admin 判定は次のリクエストから即時。無効化は `disabled_at`（soft delete）で行い、行は履歴として残る。
 - `users remove` は **そのユーザーのログイン自体を止める**。`users add` で再活性化できる。
+- `/admin` での無効化と `users remove` は、その人の iOS・Android アプリのサインイン（refresh token）も全端末について消す。再び有効にした後も、アプリでは再ログインが要る。`users remove` が refresh token を消せなかったときは exit 3 で終わる（ユーザーは無効化済みなので、refresh は拒否される）。もう一度実行すれば消える。
+- `SECRET_KEY` を変えると、web の session に加えて、全員のアプリのサインインも失効する。
 - `users list` は `email<TAB>role<TAB>status<TAB>created_at<TAB>created_by<TAB>note`。`status` は `active` / `disabled`。
 - `users check` は `admin` / `member` / `disabled` / `not found` を stdout に出す。active は exit 0、disabled/not found は exit 1。
 - `--note` / `--by` は DB と `users list` に出る。secret は書かず、チケット番号や目的だけにする。
@@ -374,7 +376,7 @@ docker rm -f <迷子のコンテナ名>
 
 `.github/workflows/prod-monitor.yml` が **10 分毎**（cron `*/10 * * * *`、手動は `gh workflow run prod-monitor.yml`）に公開ドメイン（repo variable `BOOKQ_MONITOR_BASE_URL` で設定）の無認証エンドポイントをプローブする。デプロイ時の `verify_url` は「デプロイの瞬間」しか見ないのに対し、こちらは継続監視。コストは public repo の Actions 無料枠のみで、解析用 opencode は障害時だけ走る。
 
-プローブ本体は `scripts/prod_monitor.py`（stdlib + `gh` CLI のみ）。8 つの check（#407 で v1 のみに整理 — v0 は viewer 停止と同時廃止のため監視対象外）:
+プローブ本体は `scripts/prod_monitor.py`（stdlib + `gh` CLI のみ）。8 つの check（#407 で v1 のみに整理 — v0 は #212 で退役済みのため監視対象外）:
 
 | check | path | 意味 |
 |---|---|---|
@@ -408,7 +410,7 @@ docker rm -f <迷子のコンテナ名>
 
 #### auth gate の cutover 注意
 
-`auth` が native 化された時点で、Python 側発行済みの **refresh token は全て 401** になる（code/refresh はプロセス内メモリ）。native クライアントは一度再ログインが必要（session cookie と access JWT は `SECRET_KEY` 共用のため影響しない）。切替は再ログイン許容タイミングで。
+`auth` が native 化された時点で、Python 側発行済みの **refresh token は全て 401** になる（当時の code/refresh はプロセス内メモリ。いまの refresh token は `refresh-tokens.sqlite3` に残り、再起動では失効しない #690）。native クライアントは一度再ログインが必要（session cookie と access JWT は `SECRET_KEY` 共用のため影響しない）。切替は再ログイン許容タイミングで。
 
 #### rollback (#503 以降)
 

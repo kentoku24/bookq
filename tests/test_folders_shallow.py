@@ -4,9 +4,8 @@
 metadata/subtree_facets keys only when the index actually carries them);
 omitting `depth` returns the full `{"kind": "tree"}` envelope.
 
-The v0-compat shape (the folders endpoint's bare list) is pinned in
-`test_api_v0.py` and index-cache internals in `test_index_gate.py` — both
-retire with `app/` in Phase 3.
+The v0-compat shapes are retired (#212); index-cache internals are pinned in
+`test_index_gate.py`.
 
 Run:
     uv run --with pytest --with playwright --with-requirements requirements-dev.txt pytest tests/test_folders_shallow.py -q

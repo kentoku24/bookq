@@ -322,16 +322,16 @@ local_verify() {
     local base="http://127.0.0.1:$port"
     printf '\n⏳ ローカル URL を確認しています: %s\n' "$base"
     for _ in $(seq 1 30); do
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$base/api/health" || true)"
+        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$base/api/v1/health" || true)"
         [ "$code" = "200" ] && break
         sleep 2
     done
     [ "${code:-}" = "200" ] || die "$base が 200 を返しません (HTTP ${code:-なし})"
     printf '✅ %s は正常に応答しています\n' "$base"
-    body="$(curl -s --max-time 10 "$base/api/version" || true)"
+    body="$(curl -s --max-time 10 "$base/api/v1/version" || true)"
     case "$body" in
-        *version*) printf '✅ %s/api/version は version JSON を返しました\n' "$base" ;;
-        *) die "$base/api/version が version JSON を返しません" ;;
+        *version*) printf '✅ %s/api/v1/version は version JSON を返しました\n' "$base" ;;
+        *) die "$base/api/v1/version が version JSON を返しません" ;;
     esac
 }
 

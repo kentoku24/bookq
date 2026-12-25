@@ -74,6 +74,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/works": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 蔵書を作品と巻に解決した一覧（棚のデータ源）
+         * @description フォルダ名の規約を読み解いた結果を返す。1 作品の中身は話数・巻数順。
+         *     巻は 1 冊として開ける単位で、複数フォルダ（章）に分かれていれば
+         *     `parts` に読む順で入る。非表示の巻は既定で除く。
+         */
+        get: operations["listWorks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/book": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 1 冊の全ページと、見開き・余白・段の手がかり
+         * @description ページ一覧は常に全部返る（消えた章があれば、残りの章のぶん）。
+         *     寸法などの手がかりは初回に全ページを
+         *     復号して測るため、測り終えるまで `complete: false` で、
+         *     分かったページにだけ付く。`wait` で測定完了を待てる。
+         *     結果はサーバーに残り、ファイルが変わるまで再計算しない。
+         *     章かページのファイルがいまだけ読めないときの扱いは
+         *     `api/v1-semantics.md` §10（章なら 503）。
+         */
+        get: operations["getBook"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/book-previews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 1 冊の全ページの小さな絵を 1 回で受け取る
+         * @description 通信が遅くてもどのページにいるか分かるように、また一覧をすぐ出せる
+         *     ように、幅 240px の JPEG を全ページぶんまとめて返す。形式は
+         *     リトルエンディアンの `u32` でページ数、続けて各ページのバイト数
+         *     （`u32` ×ページ数）、その後に JPEG をページ順に連結したもの。
+         *     読めないページの長さは 0。`book` の測定と同時に作られ、サーバーから
+         *     消えていれば要求されたときに作り直す。
+         */
+        get: operations["getBookPreviews"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reader-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** しおりと見開きの手直し（ユーザーごと） */
+        get: operations["getReaderState"];
+        /** しおりと見開きの手直しを送る（項目ごとに newest ts wins） */
+        put: operations["putReaderState"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/images": {
         parameters: {
             query?: never;
@@ -246,7 +337,7 @@ export interface paths {
         };
         /** ライブラリ共有の隠しルート一覧（全ユーザー共通） */
         get: operations["getFolderVisibility"];
-        /** 隠しルートの単項目トグル（v0 と同一契約） */
+        /** 隠しルートの単項目トグル */
         put: operations["putFolderVisibility"];
         post?: never;
         delete?: never;
@@ -432,239 +523,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/folders": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] GET /api/v1/tree を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyGetFolders"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/images": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] 素配列を返す旧版。GET /api/v1/images を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyListImages"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/search": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] GET /api/v1/search を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacySearch"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/metadata/facets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] GET /api/v1/facets を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyFacets"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/refresh": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * [v0] POST /api/v1/index/refresh を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        post: operations["legacyRefresh"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/health": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] GET /api/v1/health を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyHealth"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/version": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] GET /api/v1/version を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyVersion"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/thumb-sprite": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] GET /api/v1/thumb-sprite を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyThumbSprite"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/reading-position": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] ユーザー最新1件のみ。/api/v1/reading-positions を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyGetReadingPosition"];
-        /**
-         * [v0] newest-ts-wins 単一レコード
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        put: operations["legacyPutReadingPosition"];
-        post?: never;
-        /**
-         * [v0] 最新レコードの消去
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        delete: operations["legacyDeleteReadingPosition"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/folder-visibility": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * [v0] GET /api/v1/folder-visibility を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        get: operations["legacyGetFolderVisibility"];
-        /**
-         * [v0] PUT /api/v1/folder-visibility を使う
-         * @deprecated
-         * @description v0 互換面。Sunset = viewer (Python) 停止と同時 (#407)。応答に Deprecation: true を付与（Sunset ヘッダは日付未定のため送出しない #212）。方針は info.description「v0 退役方針」。
-         */
-        put: operations["legacyPutFolderVisibility"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         Error: {
             detail: string;
-            /** @description 機械可読コード（新規 endpoint で任意付与。v0 互換では省略可） */
+            /** @description 機械可読コード（endpoint で任意付与） */
             code?: string;
+        };
+        /** @description 1 冊を成すフォルダ（章）。`path` は読書位置の `folder` と同じ */
+        BookPart: {
+            /** @description `/api/v1/tree` でそのページを並べているフォルダ。書庫の中のフォルダのこともある */
+            path: string;
+            title: string;
+            pages: number;
+        };
+        /**
+         * @description `volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし、
+         *     `alternate`=同じ巻の別のファイル（読む順には入らず、一覧の末尾に並ぶ）
+         * @enum {string}
+         */
+        BookKind: "volume" | "chapter" | "number" | "extra" | "alternate";
+        Work: {
+            /** @description 不透明な識別子。一覧の中で重ならない */
+            id: string;
+            title: string;
+            author: string | null;
+            /** @description 作品をまとめているフォルダ。最上位なら空 */
+            folder: string;
+            /** @description 隠すとき（`hidden=only` では戻すとき）に `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ */
+            roots: string[];
+            books: {
+                path: string;
+                label: string;
+                kind: components["schemas"]["BookKind"];
+                /** @description `alternate` のとき、代わりに読む本の `path`。分からなければ省略 */
+                of?: string;
+                /** @description 0 は壊れていて開けない本 */
+                pages: number;
+                /** @description `/thumb/` `/image/` に渡すパス。開けない本では空 */
+                cover: string;
+                /** @description 表紙ファイルの版 */
+                v: string;
+                /** @description 蔵書に入った時刻（秒） */
+                added: number;
+                /** @description `path` がそのままページを並べているフォルダなら省略 */
+                parts?: components["schemas"]["BookPart"][];
+            }[];
+        };
+        Book: {
+            path: string;
+            work: string;
+            label: string;
+            kind: components["schemas"]["BookKind"];
+            /** @description 全ページの手がかりが揃ったか */
+            complete: boolean;
+            parts: components["schemas"]["BookPart"][];
+            /** @description 読む順。`parts` の順に、それぞれ `pages` 枚ずつ並ぶ */
+            pages: components["schemas"]["BookPage"][];
+        };
+        /** @description 省略された手がかりは「無い」か「まだ測っていない」 */
+        BookPage: {
+            /** @description `parts[].path` から見たファイルのパス。`/` でつなぐと `/image/` に渡すパスになる */
+            n: string;
+            /** @description ファイルの版。画像 URL に `?v=` で付けると差し替えを見分けられる */
+            v: string;
+            w?: number;
+            h?: number;
+            /** @description 余白の割合 `[左, 上, 右, 下]` */
+            trim?: number[];
+            /** @description 正なら右ページ、負なら左ページらしい */
+            lean?: number;
+            /** @description 次のページと左右につながっていそうな度合い */
+            join?: number;
+            /** @description 段の切れ目の高さの割合 */
+            cuts?: number[];
+        };
+        ReaderStateItem: {
+            key: string;
+            /** @description 任意の JSON（4096 バイトまで）。`null` は削除 */
+            value: unknown;
+            /** @description 端末で書いた時刻（ms epoch）。5 分より先の未来は 400 */
+            ts: number;
+        };
+        ReaderState: {
+            /**
+             * Format: int64
+             * @description 書き込みの番号。サーバーの時刻（ミリ秒）に合わせて進む
+             */
+            rev: number;
+            items: components["schemas"]["ReaderStateItem"][];
         };
         /**
          * @description `name` は flatten 規約により `/` を含み得る（"parent/child"）。
@@ -983,6 +932,195 @@ export interface operations {
             404: components["responses"]["NotFound"];
             422: components["responses"]["ValidationError"];
             503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listWorks: {
+        parameters: {
+            query?: {
+                /** @description `only` なら非表示の巻だけを、作品ごとに返す（戻すための画面用） */
+                hidden?: "only";
+            };
+            header?: {
+                "If-None-Match"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 作品一覧 */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        works: components["schemas"]["Work"][];
+                    };
+                };
+            };
+            /** @description 変化なし */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            422: components["responses"]["ValidationError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getBook: {
+        parameters: {
+            query: {
+                /** @description `/api/v1/works` の `books[].path` */
+                path: string;
+                /** @description 測定完了を待つ上限（ミリ秒）。既定 0。0 より大きければ先に測る */
+                wait?: number;
+            };
+            header?: {
+                "If-None-Match"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 1 冊のページ */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Book"];
+                };
+            };
+            /** @description 変化なし */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["ValidationError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getBookPreviews: {
+        parameters: {
+            query: {
+                /** @description `/api/v1/works` の `books[].path` */
+                path: string;
+                /** @description できあがりを待つ上限（ミリ秒）。既定 0 */
+                wait?: number;
+            };
+            header?: {
+                "If-None-Match"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 全ページの小さな絵 */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description 作っている途中 */
+            202: {
+                headers: {
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description 変化なし */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["ValidationError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getReaderState: {
+        parameters: {
+            query?: {
+                /** @description 前回受け取った `rev`。それより後に書かれたものだけ返す。いまの `rev` より大きければ全部返す */
+                since?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 書かれた順の項目 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReaderState"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    putReaderState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    items: components["schemas"]["ReaderStateItem"][];
+                };
+            };
+        };
+        responses: {
+            /** @description `items` は、より新しい値に負けた項目の現在の値 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReaderState"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["ServiceUnavailable"];
+            /** @description 1 ユーザーの項目数が上限を超える */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     listImages: {
@@ -1531,7 +1669,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
-            /** @description コード / verifier / refresh token 不正 */
+            /** @description コード / verifier / refresh token 不正、または member ではない */
             401: {
                 headers: {
                     [name: string]: unknown;
@@ -1539,6 +1677,7 @@ export interface operations {
                 content?: never;
             };
             429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["ServiceUnavailable"];
         };
     };
     redeemGuestToken: {
@@ -1948,368 +2087,6 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-        };
-    };
-    legacyGetFolders: {
-        parameters: {
-            query?: {
-                path?: string;
-                depth?: number;
-                since?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /**
-             * @description v0 は 3 shape を返す: `since` 指定時 `{tree, generation}`、
-             *     それ以外はノード配列（素配列）。
-             */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["TreeNode"][] | {
-                        tree: components["schemas"]["TreeNode"][];
-                        generation: number;
-                    };
-                };
-            };
-            202: components["responses"]["IndexBuilding"];
-            /** @description since 一致 */
-            304: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            400: components["responses"]["BadRequest"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            422: components["responses"]["ValidationError"];
-        };
-    };
-    legacyListImages: {
-        parameters: {
-            query: {
-                folder: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 画像名の素配列 */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": string[];
-                };
-            };
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            422: components["responses"]["ValidationError"];
-        };
-    };
-    legacySearch: {
-        parameters: {
-            query?: {
-                q?: string;
-                artist?: string;
-                tag?: string;
-                include_hidden?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 検索結果（relevance 降順） */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        query?: string;
-                        total?: number;
-                        results?: components["schemas"]["ComicMetadata"][];
-                    };
-                };
-            };
-            202: components["responses"]["IndexBuilding"];
-            422: components["responses"]["ValidationError"];
-        };
-    };
-    legacyFacets: {
-        parameters: {
-            query?: {
-                path?: string;
-                include_hidden?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 利用可能なファセット値 */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Facets"];
-                };
-            };
-            202: components["responses"]["IndexBuilding"];
-            422: components["responses"]["ValidationError"];
-        };
-    };
-    legacyRefresh: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 再構築完了 */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        status?: string;
-                        folders?: number;
-                    };
-                };
-            };
-        };
-    };
-    legacyHealth: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        status?: string;
-                    };
-                };
-            };
-        };
-    };
-    legacyVersion: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description バージョン情報。`Cache-Control: no-store` */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        version?: string;
-                        sha?: string;
-                        build_date?: string;
-                    };
-                };
-            };
-        };
-    };
-    legacyThumbSprite: {
-        parameters: {
-            query: {
-                /** @example Series/vol1 */
-                folder: string;
-                /** @example p00.jpg,p01.jpg,p02.jpg */
-                names: string;
-                /** @description 200/400/800 のいずれか。それ以外（非数値含む）は 400 に正規化 */
-                w?: string;
-                rows?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 合成 JPEG */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "image/jpeg": string;
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            404: components["responses"]["NotFound"];
-            422: components["responses"]["ValidationError"];
-        };
-    };
-    legacyGetReadingPosition: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description `{position: レコードまたは null}` — 常にオブジェクト envelope */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        position: components["schemas"]["ReadingPosition"] | null;
-                    };
-                };
-            };
-            403: components["responses"]["Forbidden"];
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    legacyPutReadingPosition: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    folder: string;
-                    page: number;
-                    total: number;
-                    /** @description クライアント ms epoch。省略/null = サーバ受信時刻 */
-                    ts?: number | null;
-                };
-            };
-        };
-        responses: {
-            /** @description 適用結果（ok = 採用、stale = 古い ts で棄却） */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        status?: "ok" | "stale";
-                    };
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            403: components["responses"]["Forbidden"];
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    legacyDeleteReadingPosition: {
-        parameters: {
-            query?: {
-                folder?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 消去完了 */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        status?: string;
-                    };
-                };
-            };
-            403: components["responses"]["Forbidden"];
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    legacyGetFolderVisibility: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 可視性スナップショット。`Cache-Control: private, no-store` */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["FolderVisibility"];
-                };
-            };
-        };
-    };
-    legacyPutFolderVisibility: {
-        parameters: {
-            query?: never;
-            header: {
-                "x-bookq-visibility-owner": string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    root: string;
-                    hidden: boolean;
-                };
-            };
-        };
-        responses: {
-            /** @description 更新後の可視性スナップショット */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["FolderVisibility"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            403: components["responses"]["Forbidden"];
-            409: components["responses"]["Conflict"];
-            422: components["responses"]["ValidationError"];
         };
     };
 }

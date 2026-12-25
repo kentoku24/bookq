@@ -1,8 +1,9 @@
-# iOS native client — unit tests (incl. SpecConformanceTests contract
-# suite) + XCUITest UX suite on an iOS simulator, against the same
-# TEST_MODE synthetic tree android.yml uses. macOS runner minutes cost
-# ~10x ubuntu, so path gating keeps this off unrelated PRs and the
-# script pays the Xcode build cost once for both test bundles.
+# iOS native client — the BookqCore package tests on the host, then unit
+# tests (incl. SpecConformanceTests contract suite) + XCUITest UX suite on
+# an iOS simulator, against the same TEST_MODE synthetic tree android.yml
+# uses. macOS runner minutes cost ~10x ubuntu, so path gating keeps this
+# off unrelated PRs and the script pays the Xcode build cost once for both
+# app test bundles.
 name: ios
 
 on:
@@ -120,6 +121,17 @@ jobs:
               echo "- expected on the \`xcode-27\` image; investigate the runner image if this fires"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # The pure rules (paging, spring, server paths, pair sync vectors)
+      # live in a package whose tests the Bookq scheme does not include.
+      # They need no simulator and no server, so they run first and fail
+      # before the expensive steps. The scratch path keeps `.build` out of
+      # ios/, which hashFiles() below turns into the DerivedData key.
+      - name: Run BookqCore tests
+        if: steps.sdk.outputs.ok == 'true'
+        run: |
+          swift test --package-path ios/Packages/BookqCore \
+            --scratch-path "$RUNNER_TEMP/bookqcore-build"
 
       # The reader's page curl (ios/Bookq/Reader/Engine/Curl/PageCurl.metal)
       # needs the shader compiler, which Xcode no longer contains: it is a

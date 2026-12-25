@@ -1,7 +1,8 @@
 import BookqCore
 import Foundation
 
-/// Server transport for the single latest reading position — Swift port of
+/// Server transport for the reading positions — sends the latest one,
+/// pulls the server's list (one per folder). Swift port of
 /// `web/static/progress/sync.js`. Same wire ({folder,page,total,ts}), same
 /// policy: 2s trailing debounce, one in-flight PUT, dedup by
 /// "folder|page|total", backoff 4s→8s→…→60s on network/5xx/408/429, drop
@@ -108,17 +109,16 @@ final class ProgressSync {
         }
     }
 
-    /// GET the stored position. v1 returns `{positions[]}` newest-first —
-    /// web's `latestPositionOf` picks `positions[0]`; same here. nil =
-    /// server empty or fetch failed (pull-fail ≠ empty, callers use `ok`).
-    func pull() async -> (ok: Bool, position: Record?) {
+    /// GET the stored positions, one per folder (v1 `{positions[]}`).
+    /// None = server empty or fetch failed (pull-fail ≠ empty, callers use
+    /// `ok`).
+    func pull() async -> (ok: Bool, positions: [Record]) {
         do {
-            let pos = try await api.readingPositions().first
-            guard let pos else { return (true, nil) }
-            return (true, Record(folder: pos.folder, page: pos.page,
-                                 total: pos.total, ts: pos.ts))
+            return (true, try await api.readingPositions().map {
+                Record(folder: $0.folder, page: $0.page, total: $0.total, ts: $0.ts)
+            })
         } catch {
-            return (false, nil)
+            return (false, [])
         }
     }
 

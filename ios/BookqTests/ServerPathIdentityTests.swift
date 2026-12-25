@@ -274,6 +274,32 @@ final class ServerPathIdentityTests: XCTestCase {
         XCTAssertNotNil(again.records[nfd])
     }
 
+    /// v1 is never written, so it still lists a download this build
+    /// deleted as complete. Downloading that work again and losing the app
+    /// part-way leaves a directory without a v2 record — the v1 record then
+    /// came back as 完了. What is taken from v1 counts the pages on disk.
+    func testOfflineV1RecordsCountThePagesOnDisk() throws {
+        let store = offlineStore()
+        try putWithFiles(store, "A", pages: ["a.jpg"])
+        let scoped = store.dirURL(for: "x").deletingLastPathComponent()
+        let fm = FileManager.default
+        for leaf in ["Part", "None"] {
+            try fm.createDirectory(at: store.dirURL(for: leaf), withIntermediateDirectories: true)
+        }
+        try Data([1, 2, 3]).write(to: store.fileURL(folder: "Part", name: "1.jpg"))
+        let pages = ["1.jpg", "2.jpg", "3.jpg"]
+        try JSONEncoder().encode(["Part": record("Part", pages: pages),
+                                  "None": record("None", pages: pages)])
+            .write(to: scoped.appendingPathComponent(OfflineStore.v1RecordsFile))
+
+        let reloaded = offlineStore()
+        XCTAssertEqual(reloaded.records["Part"]?.cachedCount, 1)
+        XCTAssertEqual(reloaded.records["Part"]?.pageCount, 3)
+        XCTAssertEqual(reloaded.records["Part"]?.bytes, 3)
+        XCTAssertEqual(reloaded.buttonState("Part", leaves: ["Part"]), .partial)
+        XCTAssertNil(reloaded.records["None"], "no page of it is here")
+    }
+
     /// Listing and page bytes depend on which spelling was asked for. Built
     /// outside the main actor: the stub calls it on a URL loading thread.
     nonisolated private static func downloadHandler(nfcFolder: [UInt8])

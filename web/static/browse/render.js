@@ -465,9 +465,9 @@
     else setTimeout(fn, 0);
   }
   // Shallow-warmup idle fill poll: after the first full
-  // /api/folders load, app.js hands the response ETag to noteFullLoad and
+  // /api/v1/tree load, app.js hands the response ETag to noteFullLoad and
   // the poll loop takes over. Each idle tick fetches
-  // GET /api/folders?since=<gen> (bare /api/folders while the generation is
+  // GET /api/v1/tree?since=<gen> (bare /api/v1/tree while the generation is
   // still unknown) with 5s→30s backoff on unchanged, and feeds a changed
   // tree to onTree — the existing restoreTree path in app.js, never a new
   // render function. thumb=None nodes keep rendering the existing

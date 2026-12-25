@@ -131,6 +131,38 @@ final class PageImageViewTests: XCTestCase {
         XCTAssertTrue(view.isShowingFailure)
     }
 
+    /// A page that failed while it was off screen (the network dropped
+    /// under the prefetch) is asked for again when it becomes the page
+    /// being read — it kept its ⚠ although the network was back.
+    func testAFailedPageLoadsAgainWhenItBecomesCurrent() async throws {
+        let file = root.appendingPathComponent("p01.png")
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX),
+                        pipeline: offlinePipeline(file: file), priority: .normal)
+        await waitUntil { view.failed }
+        try Self.makePNG(width: 600, height: 800).write(to: file)
+        view.setPriority(.high)
+        await waitUntil(timeout: 5) { view.displayedImage != nil }
+        XCTAssertFalse(view.isShowingFailure)
+    }
+
+    /// The page on screen when the network returns has no turn to wait for:
+    /// it loads again by itself. One that is showing is left alone.
+    func testAFailedPageLoadsAgainWhenTheNetworkReturns() async throws {
+        let file = root.appendingPathComponent("p01.png")
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX),
+                        pipeline: offlinePipeline(file: file), priority: .high)
+        await waitUntil { view.failed }
+        try Self.makePNG(width: 600, height: 800).write(to: file)
+        ImageRetry.shared.networkReturned()
+        await waitUntil(timeout: 5) { view.displayedImage != nil }
+        let shown = view.displayedImage
+        XCTAssertFalse(view.isShowingFailure)
+        ImageRetry.shared.networkReturned()
+        XCTAssertTrue(view.displayedImage === shown)
+    }
+
     /// A page whose bytes from the server do not decode: loading it again
     /// (the reader's prefetch on the next landing) fails on the cached
     /// copy without downloading it again, but 再読み込み asks the server

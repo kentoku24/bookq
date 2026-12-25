@@ -1,7 +1,7 @@
 """Harness version/link/wipe — tests-after.
 
 Three tests:
-  - test_api_version            — /api/version keys + Cache-Control + health unchanged
+  - test_api_version            — /api/v1/version keys + Cache-Control + health unchanged
   - test_harness_link_visible   — #harness-link visible without display:none (always-visible)
   - test_harness_wipe_logic     — wipe via doWipeAll clears IDB+work caches, keeps SHELL, removes progress keys
 
@@ -39,7 +39,7 @@ def _get(server, path, headers=None):
         return e.code, e.read(), {k.lower(): v for k, v in (e.headers or {}).items()}
 
 
-# ── 1. /api/version ──────────────────────────────────────────────────────────
+# ── 1. /api/v1/version ──────────────────────────────────────────────────────────
 
 def test_api_version(server):
     """version/sha/build_date exist, Cache-Control no-store, health unchanged."""

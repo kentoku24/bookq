@@ -155,7 +155,6 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertNil(PagerStrip(count: 0, pitch: 273, direction: .rightToLeft)
             .materializedSpreads(around: 0))
         XCTAssertNil(strip.materializedSpreads(around: .nan))
-        XCTAssertEqual(strip.peekWindowHalfWidth, 409.5, accuracy: 1e-9)
     }
 
     /// A tap on a peeking neighbour turns one step toward its side of the
@@ -440,22 +439,11 @@ final class ReaderLayoutTests: XCTestCase {
 
     // MARK: - chapter helpers
 
-    func testChapterIndexOfSpreadCrossChapter() {
-        // boundaries [0,4,8]; spreads [[0,1],[2],[4,5],[6],[8,9]]
-        let w = threeChapters(mode: .spread, offset: 0)
-        XCTAssertEqual(w.boundaries, [0, 4, 8])
-        XCTAssertEqual((0..<5).map { w.chapterIndex(ofSpread: $0) }, [0, 0, 1, 1, 2])
-        XCTAssertEqual(w.chapterIndex(ofSpread: -1), 0)
-        XCTAssertEqual(w.chapterIndex(ofSpread: 5), 0)
-    }
-
-    func testChapterIndexOfSpreadSingleModeSkipsSpacers() {
+    func testSingleModeSpreadsSkipSpacers() {
         // Single mode still pads (assemble pads with offset 0), but the
         // spacers drop out of spreads: [[0],[1],[2],[4],[5],[6],[8],[9]].
         let w = threeChapters(mode: .single, offset: 0)
         XCTAssertEqual(w.spreads, [[0], [1], [2], [4], [5], [6], [8], [9]])
-        XCTAssertEqual((0..<8).map { w.chapterIndex(ofSpread: $0) },
-                       [0, 0, 0, 1, 1, 1, 2, 2])
     }
 
     func testNextChapterFirstPageLandsOnRealPage() {
@@ -496,7 +484,6 @@ final class ReaderLayoutTests: XCTestCase {
         // Chapter 0's first REAL page is 1, never the leading spacer 0.
         XCTAssertEqual(w.previousChapterFirstPage(before: 5), 1)
         XCTAssertNil(w.previousChapterFirstPage(before: 1))
-        XCTAssertEqual((0..<5).map { w.chapterIndex(ofSpread: $0) }, [0, 0, 1, 1, 2])
     }
 
     func testChapterJumpsSkipPagelessChapter() {
@@ -517,8 +504,6 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertNil(w.nextChapterFirstPage(after: 0))
         XCTAssertNil(w.nextChapterFirstPage(after: 4))
         XCTAssertNil(w.previousChapterFirstPage(before: 4))
-        XCTAssertEqual(w.chapterIndex(ofSpread: 0), 0)
-        XCTAssertEqual(w.chapterIndex(ofSpread: 2), 0)
     }
 
     func testIsLastSpread() {

@@ -193,8 +193,8 @@ def run_once(browser, profile_name, cpu_throttle=None):
         a["count"] += 1
         a["transfer"] += r["transfer"] or 0
         a["decoded"] += r["decoded"] or 0
-    folders = [r for r in responses if "/api/folders" in r["url"]]
-    folders_perf = [r for r in nav["resources"] if "/api/folders" in r["name"]]
+    folders = [r for r in responses if "/api/v1/tree" in r["url"]]
+    folders_perf = [r for r in nav["resources"] if "/api/v1/tree" in r["name"]]
     result["top"] = {
         "ttfb_ms": nav["ttfb"], "dcl_ms": nav["dcl"], "load_ms": nav["load"],
         "first_tile_ms": nav["firstTile"], "tiles_settled": tiles_settled,
@@ -280,7 +280,7 @@ def run_once(browser, profile_name, cpu_throttle=None):
     for f, e in zip(result["top"]["api_folders"], result["top"]["api_folders_perf"]):
         if f.get("total_ms") is None:
             f["total_ms"] = round(e["dur"], 1)
-    api_images = [r for r in chain_resps if "/api/images" in r["url"]]
+    api_images = [r for r in chain_resps if "/api/v1/images" in r["url"]]
     img_resps = [r for r in chain_resps if path_of(r["url"]).startswith("/image/")]
     first_img_resp = None
     if open_stats["imgs"]:
@@ -396,9 +396,9 @@ MD_ROWS = [
     ("Top: resource count", "top_resources_count", fmt_ms),
     ("Top: total transfer", "top_resources_transfer", fmt_kb),
     ("Top: long tasks (count)", "top_longtasks", fmt_ms),
-    ("/api/folders size", "api_folders_bytes", fmt_kb),
-    ("/api/folders TTFB (ms)", "api_folders_ttfb_ms", fmt_ms),
-    ("/api/folders total (ms)", "api_folders_total_ms", fmt_ms),
+    ("/api/v1/tree size", "api_folders_bytes", fmt_kb),
+    ("/api/v1/tree TTFB (ms)", "api_folders_ttfb_ms", fmt_ms),
+    ("/api/v1/tree total (ms)", "api_folders_total_ms", fmt_ms),
     ("Open leaf: click -> first img (ms)", "click_to_first_img_ms", fmt_ms),
     ("Open leaf: image requests", "open_image_requests", fmt_ms),
     ("Open leaf: image bytes", "open_image_bytes", fmt_kb),

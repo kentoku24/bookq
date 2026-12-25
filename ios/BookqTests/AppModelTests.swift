@@ -36,6 +36,17 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.phase, .login)
     }
 
+    /// The images that failed without a network are told when it is back.
+    func testRecoveryRetriesFailedImages() async throws {
+        let model = AppModel()
+        let before = ImageRetry.shared.epoch
+        model.onlineRecovered()
+        for _ in 0..<200 where ImageRetry.shared.epoch == before {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertGreaterThan(ImageRetry.shared.epoch, before)
+    }
+
     /// The wiring init installs — `auth.onSessionExpired` must actually
     /// reach `sessionDidExpire` (calling the method directly can't catch
     /// a missing/broken closure).

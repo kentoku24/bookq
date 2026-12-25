@@ -135,7 +135,7 @@
   // coverWidth() — the same device-dpr rule the DOM applies — so idle
   // prefetch's exact-URL caches.match lines up with the real requests.
   // Multi-thumb nodes enumerate their per-cell /thumb/?w=200 URLs, NOT the
-  // sprite-sheet URL the DOM actually requests (one /api/thumb-sprite at a
+  // sprite-sheet URL the DOM actually requests (one /api/v1/thumb-sprite at a
   // dpr-dependent w plus v=2) — enumerate-vs-DOM is not byte-identical there,
   // which is fine because prefetch eligibility is DOM-scan driven and the
   // harness hit-rate was never exact on multi tiles anyway.
@@ -554,6 +554,52 @@
       localStorage.removeItem(LEGACY_PROGRESS_KEY);
     } catch (e) { console.warn(e); }
   }
+  // ── Folders in a ZIP that go by another name now ──────────────────────
+  // The server used to take every name a ZIP does not mark as UTF-8 for
+  // IBM437, so Japanese folders had names like `Æ¬òù`. Progress and links kept
+  // since then carry those. Undo the reading and see whether the tree has it.
+  const CP437 =
+    "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐" +
+    "└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0";
+
+  function nameNow(path, isThere) {
+    const m = /^(.*?\.(?:zip|cbz)\/)(.*)$/i.exec(path || "");
+    if (!m || !/[^\x00-\x7f]/.test(m[2]) || isThere(path)) return null;
+    // The server's own table has `║` in the place of `╫`, too.
+    const bytesOf = (c) => c <= "\x7f" ? [c.charCodeAt(0)] : c === "║" ? [0xba, 0xd7]
+      : CP437.includes(c) ? [0x80 + CP437.indexOf(c)] : [];
+    let readings = [[]];
+    for (const c of m[2]) {
+      const next = bytesOf(c);
+      readings = readings.flatMap((r) => next.map((b) => [...r, b]));
+      if (readings.length > 256) return null;
+    }
+    for (const bytes of readings) {
+      for (const encoding of ["utf-8", "shift_jis"]) {
+        try {
+          const text = new TextDecoder(encoding, {fatal: true}).decode(new Uint8Array(bytes));
+          if (isThere(m[1] + text)) return m[1] + text;
+        } catch (e) {}  // not in this encoding
+      }
+    }
+    return null;
+  }
+
+  // Runs whenever the whole tree is known; does nothing once all are renamed.
+  function renameProgress(isThere) {
+    try {
+      const all = JSON.parse(localStorage.getItem(progressKey())) || {};
+      let changed = false;
+      for (const old of Object.keys(all)) {
+        const now = nameNow(old, isThere);
+        if (!now) continue;
+        if (!all[now] || (all[now].ts || 0) < (all[old].ts || 0)) all[now] = all[old];
+        delete all[old];
+        changed = true;
+      }
+      if (changed) localStorage.setItem(progressKey(), JSON.stringify(all));
+    } catch (e) { console.warn(e); }
+  }
   // Kept on purpose (QA/registration flags, not reading data):
   // bookq_harness / bookq_enable_sw / bookq_touch / bookq_perf.
 
@@ -619,7 +665,7 @@
   globalThis.OfflineStore = OfflineStore;
   globalThis.OfflineTree = OfflineTree;
   globalThis.OfflineThumb = OfflineThumb;
-  var api = { encodePath, imageUrl, thumbUrl, viewUrl, coverWidth, cacheNameFor, escapeHtml, folderHasOnlyImages, folderHasImages, fmt, dedupedBytes, rawBytes, OfflineStore, OfflineThumb, OfflineTree, collectThumbUrls: OfflineThumb.collectThumbUrls, wipeTargets, wipeClientData, isDataCacheName, SHELL_CACHE_PREFIX, DATA_CACHE_PREFIXES, WIPE_STORAGE_KEYS, WIPE_SESSION_KEYS, progressKey, progressStorageKeys, migrateProgress };
+  var api = { encodePath, imageUrl, thumbUrl, viewUrl, coverWidth, cacheNameFor, escapeHtml, folderHasOnlyImages, folderHasImages, fmt, dedupedBytes, rawBytes, OfflineStore, OfflineThumb, OfflineTree, collectThumbUrls: OfflineThumb.collectThumbUrls, wipeTargets, wipeClientData, isDataCacheName, SHELL_CACHE_PREFIX, DATA_CACHE_PREFIXES, WIPE_STORAGE_KEYS, WIPE_SESSION_KEYS, progressKey, progressStorageKeys, migrateProgress, nameNow, renameProgress };
   // Single reader-page URL source for the viewer AND downloadWork — the flag
   // (?view=jpeg / localStorage bookq_view=jpeg, set by app.js) must resolve
   // identically in both or offline caches would key pages the viewer never

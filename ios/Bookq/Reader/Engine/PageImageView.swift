@@ -116,6 +116,15 @@ final class PageImageView: UIView {
         addSubview(failureStack)
 
         applyFrameColor()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(networkReturned),
+            name: ImageRetry.networkReturnedNotification, object: nil)
+    }
+
+    /// The app found the server again (`AppModel.onlineRecovered`: a
+    /// request got through, or the app came back to the foreground).
+    @objc private func networkReturned() {
+        if failed { load() }
     }
 
     override func layoutSubviews() {
@@ -148,12 +157,13 @@ final class PageImageView: UIView {
 
     /// Visible pages load ahead of their off-screen neighbours; a page
     /// that becomes current mid-load is re-requested at the higher
-    /// priority (the pipeline joins the same job and raises it).
+    /// priority (the pipeline joins the same job and raises it). One that
+    /// failed off screen is asked for again: the network may be back.
     func setPriority(_ priority: ImagePriority) {
         guard priority != self.priority else { return }
         let raised = priority > self.priority
         self.priority = priority
-        if raised, loadTask != nil { load() }
+        if raised, loadTask != nil || failed { load() }
     }
 
     /// Zoom ≥ 1.5× re-decodes the page at a larger box so detail holds up;

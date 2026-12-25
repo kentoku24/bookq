@@ -20,18 +20,18 @@ mod pdf;
 mod scans;
 
 pub use archive::{
-    epub_raw, invalidate_open_archive, invalidate_open_rar_archives_in_dir, open_archive,
-    rar_names, rar_needs_external_7z, rar_read_entry, zip_names, zip_read_entry, OpenArchive,
-    ZipEntry,
+    epub_raw, invalidate_open_archive, invalidate_open_rar_archives_in_dir, may_be_old_name,
+    open_archive, rar_names, rar_needs_external_7z, rar_read_entry, zip_names, zip_read_entry,
+    OpenArchive, ZipEntry,
 };
 pub use meta::{meta_walk, parse_metadata_batch, ComicRec};
 pub use pdf::{
     clear_pdf_page_count_memo, invalidate_pdf_page_count, parse_pdf_page_name, pdf_memo_stats,
-    pdf_page_count, pdf_page_name, render_pdf_page,
+    pdf_page_count, pdf_page_name, pdf_pages, render_pdf_page,
 };
 pub use scans::{
-    classified_suffix, list_images, natural_cmp, scan_dir_entries, scan_fs, scan_fs_report,
-    sort_file_cmp, tree_signature, FsDir, FsDirEntries, FsScan,
+    classified_suffix, is_unlisted, list_images, natural_cmp, scan_dir_entries, scan_fs,
+    scan_fs_report, sort_file_cmp, tree_signature, FsDir, FsDirEntries, FsScan,
 };
 
 // ── Kanji numeral tables (mirrors app/scanner.py) ────────────────────────────
@@ -158,13 +158,17 @@ pub(crate) enum Part {
     Num(String),
 }
 
-/// Faithful `re.split(r"([0-9]+)", s)`: alternating text/num segments,
-/// always beginning and ending with a text segment (possibly empty).
+/// `re.split(r"([0-9]+)", s)`: alternating text/num segments, always beginning
+/// and ending with a text segment (possibly empty). `１０` counts like `10`.
 pub(crate) fn split_numeric(s: &str) -> Vec<Part> {
     let mut parts = Vec::new();
     let mut text = String::new();
     let mut run: Option<String> = None;
     for c in s.chars() {
+        let c = match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            _ => c,
+        };
         if c.is_ascii_digit() {
             match run.as_mut() {
                 Some(r) => r.push(c),
@@ -191,6 +195,14 @@ pub(crate) fn split_numeric(s: &str) -> Vec<Part> {
 mod tests {
     use super::*;
     use std::cmp::Ordering;
+
+    #[test]
+    fn full_width_digits_are_numbers() {
+        let mut names = ["第１０話", "第２話", "第1話", "第９話"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, ["第1話", "第２話", "第９話", "第１０話"]);
+        assert_eq!(sort_file_cmp("ｐ２.jpg", "ｐ１０.jpg"), Ordering::Less);
+    }
 
     #[test]
     fn kanji_run_to_int() {

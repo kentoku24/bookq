@@ -21,12 +21,9 @@
 //!   same browser binding, same tamper evidence, and it survives
 //!   restarts exactly like the session cookie. A bare server-side state
 //!   map would drop the browser binding (login CSRF).
-//! * Code/refresh stores are in-process `Mutex<HashMap>`s — verbatim
-//!   port of `app.state.auth_codes`/`refresh_tokens` (single worker,
-//!   restart invalidates everything). Cutover consequence: enabling
-//!   the `auth` gate invalidates every Python-issued refresh token —
-//!   native clients must log in once more (session cookies and access
-//!   JWTs survive via the shared `SECRET_KEY`).
+//! * One-time codes live in process memory (they last two minutes);
+//!   refresh tokens are kept in [`RefreshTokens`] so a restart does not
+//!   sign the native apps out (#690).
 //! * The tx cookie is deliberately tighter than authlib's: one
 //!   `bookq_oauth` slot per browser (a second login supersedes the
 //!   first) and a 600 s TTL (authlib's `_state_*` rides the 7-day
@@ -71,6 +68,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{self, SessionKey, SessionLookup};
+use crate::refresh_tokens::RefreshTokens;
 use crate::state;
 use crate::users::{UserDirectory, UserStore};
 
@@ -100,11 +98,6 @@ struct Principal {
 struct CodeEntry {
     principal: Principal,
     challenge: String,
-    exp: f64,
-}
-
-struct RefreshEntry {
-    principal: Principal,
     exp: f64,
 }
 
@@ -240,11 +233,6 @@ impl HasExp for CodeEntry {
         self.exp
     }
 }
-impl HasExp for RefreshEntry {
-    fn exp(&self) -> f64 {
-        self.exp
-    }
-}
 
 /// `_evict_expired`: drop `exp <= now` first, then bound the store by
 /// evicting the earliest-expiry entry.
@@ -297,9 +285,8 @@ pub struct AuthFlow {
     directory: Arc<UserDirectory>,
     /// `app.state.auth_codes` — one-time PKCE codes (`token_urlsafe(32)`).
     codes: Mutex<HashMap<String, CodeEntry>>,
-    /// `app.state.refresh_tokens` — rotating refresh tokens
-    /// (`token_urlsafe(48)`).
-    refresh: Mutex<HashMap<String, RefreshEntry>>,
+    /// Rotating refresh tokens (`token_urlsafe(48)`).
+    refresh: RefreshTokens,
     /// #559: per-IP auth throttling (token failures + login hits).
     rate: AuthRateLimit,
 }
@@ -328,7 +315,11 @@ fn native_redirect_uri(base_url: &str) -> String {
 }
 
 impl AuthFlow {
-    pub fn from_env(users: Arc<UserStore>, directory: Arc<UserDirectory>) -> Configured {
+    pub fn from_env(
+        users: Arc<UserStore>,
+        directory: Arc<UserDirectory>,
+        state_dir: &std::path::Path,
+    ) -> Configured {
         let mut missing = Vec::new();
         let mut get = |name: &'static str| match std::env::var(name) {
             Ok(v) if !v.is_empty() => Some(v),
@@ -362,13 +353,32 @@ impl AuthFlow {
             redirect_uri: format!("{}/auth/callback", base_url.trim_end_matches('/')),
             native_redirect_uri: native_redirect_uri(&base_url),
             session_key,
+            refresh: RefreshTokens::new(state_dir, &secret_key),
             secret_key,
             users,
             directory,
             codes: Mutex::new(HashMap::new()),
-            refresh: Mutex::new(HashMap::new()),
             rate: AuthRateLimit::new(),
         })
+    }
+
+    /// End every sign-in of a member's native apps.
+    pub(crate) fn revoke(&self, email: &str) -> rusqlite::Result<usize> {
+        self.refresh.revoke(email)
+    }
+
+    /// Nobody gets back in with what they were given while a member. The store
+    /// decides, not the directory: one that could not be read yet has no members,
+    /// and a 401 is final to the apps.
+    fn refusal(&self, email: &str) -> Option<(StatusCode, Value)> {
+        match self.users.is_active(email) {
+            Ok(true) => None,
+            Ok(false) => {
+                let _ = self.refresh.revoke(email);
+                Some((StatusCode::UNAUTHORIZED, json!({"detail": "not a member"})))
+            }
+            Err(_) => Some(store_unavailable()),
+        }
     }
 
     /// `issue_auth_code` — mint a one-time code bound to the PKCE
@@ -389,24 +399,10 @@ impl AuthFlow {
     }
 
     /// `_issue_pair` — refresh token + HS256 access JWT, py's literal
-    /// response dict order.
-    fn issue_pair(&self, principal: Principal) -> Value {
-        let mut tokens = self.refresh.lock().unwrap();
-        evict_expired(&mut tokens);
-        let refresh = token_urlsafe(48);
-        tokens.insert(
-            refresh.clone(),
-            RefreshEntry {
-                principal: Principal {
-                    email: principal.email.clone(),
-                    name: principal.name.clone(),
-                    picture: principal.picture.clone(),
-                },
-                exp: now_secs_f64() + REFRESH_TTL_S,
-            },
-        );
+    /// response dict order. The refresh token has been stored already.
+    fn pair(&self, principal: &Principal, refresh: &str) -> Value {
         json!({
-            "access_token": mint_access(&self.secret_key, &principal),
+            "access_token": mint_access(&self.secret_key, principal),
             "token_type": "Bearer",
             "expires_in": ACCESS_TTL_S,
             "refresh_token": refresh,
@@ -422,6 +418,8 @@ impl AuthFlow {
                 json!({"detail": "expected JSON object"}),
             );
         }
+        let refresh = token_urlsafe(48);
+        let now = now_secs_f64();
         let principal = match body.get("grant_type").and_then(Value::as_str) {
             Some("authorization_code") => {
                 let code = body.get("code").and_then(Value::as_str).unwrap_or("");
@@ -450,7 +448,16 @@ impl AuthFlow {
                         json!({"detail": "PKCE verification failed"}),
                     );
                 }
-                entry.principal
+                let p = entry.principal;
+                if let Some(refused) = self.refusal(&p.email) {
+                    return refused;
+                }
+                let who = json!([p.email, p.name, p.picture]).to_string();
+                let stored = self.refresh.put(&refresh, &who, now + REFRESH_TTL_S, now);
+                if stored.is_err() {
+                    return store_unavailable();
+                }
+                p
             }
             Some("refresh_token") => {
                 let token = body
@@ -463,16 +470,33 @@ impl AuthFlow {
                         json!({"detail": "refresh_token required"}),
                     );
                 }
+                let principal = |who: String| serde_json::from_str::<[Value; 3]>(&who).ok();
+                let Ok(owner) = self.refresh.owner(token, now) else {
+                    return store_unavailable();
+                };
+                if let Some([Value::String(email), ..]) = owner.and_then(principal) {
+                    if let Some(refused) = self.refusal(&email) {
+                        return refused;
+                    }
+                }
                 // Rotation: the presented token is consumed whether or
-                // not it was still valid — a replayed old token dies.
-                let entry = self.refresh.lock().unwrap().remove(token);
-                let Some(entry) = entry.filter(|e| e.exp > now_secs_f64()) else {
+                // not it was still valid — a replayed old token dies. If its
+                // successor cannot be stored it stays, for the next try.
+                let exp = now + REFRESH_TTL_S;
+                let Ok(who) = self.refresh.rotate(token, &refresh, exp, now) else {
+                    return store_unavailable();
+                };
+                let Some([Value::String(email), name, picture]) = who.and_then(principal) else {
                     return (
                         StatusCode::UNAUTHORIZED,
                         json!({"detail": "invalid or expired refresh_token"}),
                     );
                 };
-                entry.principal
+                Principal {
+                    email,
+                    name,
+                    picture,
+                }
             }
             _ => {
                 return (
@@ -481,8 +505,16 @@ impl AuthFlow {
                 )
             }
         };
-        (StatusCode::OK, self.issue_pair(principal))
+        (StatusCode::OK, self.pair(&principal, &refresh))
     }
+}
+
+/// Not a 401: the app must try again rather than sign the reader out.
+fn store_unavailable() -> (StatusCode, Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": "token store unavailable"}),
+    )
 }
 
 fn now_secs_f64() -> f64 {
@@ -1179,6 +1211,7 @@ fn no_store(mut res: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::users::Role;
 
     fn flow() -> AuthFlow {
         let key = auth::session_key("test-secret").unwrap();
@@ -1192,6 +1225,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let users = Arc::new(UserStore::new(&dir));
+        users.add("a@example.com", Role::Member, "t", "").unwrap();
         let directory = Arc::new(UserDirectory::new(users.clone()));
         AuthFlow {
             http: reqwest::Client::new(),
@@ -1204,7 +1238,7 @@ mod tests {
             users,
             directory,
             codes: Mutex::new(HashMap::new()),
-            refresh: Mutex::new(HashMap::new()),
+            refresh: RefreshTokens::new(&dir, "test-secret"),
             rate: AuthRateLimit::new(),
         }
     }
@@ -1307,6 +1341,52 @@ mod tests {
         assert_ne!(pair2["refresh_token"].as_str().unwrap(), rt);
         // replayed old token dies
         assert_eq!(f.exchange(&second).0, StatusCode::UNAUTHORIZED);
+
+        // One that could not be replaced does not.
+        let third = json!({"grant_type": "refresh_token", "refresh_token": pair2["refresh_token"]});
+        f.refresh.refuse_new(true);
+        assert_eq!(f.exchange(&third).0, StatusCode::SERVICE_UNAVAILABLE);
+        f.refresh.refuse_new(false);
+        assert_eq!(f.exchange(&third).0, StatusCode::OK);
+        assert_eq!(f.exchange(&third).0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn a_member_put_out_is_signed_out_for_good() {
+        let f = flow();
+        let code = || {
+            let principal = Principal {
+                email: "a@example.com".into(),
+                name: json!("A"),
+                picture: json!(""),
+            };
+            let code = f.issue_code(principal, &s256(&v64()));
+            json!({"grant_type": "authorization_code", "code": code, "code_verifier": v64()})
+        };
+        let refresh = |pair: &Value| json!({"grant_type": "refresh_token", "refresh_token": pair["refresh_token"]});
+        let (_, phone) = f.exchange(&code());
+        let (_, tablet) = f.exchange(&code());
+        let unused = code();
+
+        // Not to know is no reason to sign anyone out.
+        f.users.unreadable_for_test(true);
+        assert_eq!(
+            f.exchange(&refresh(&phone)).0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        f.users.unreadable_for_test(false);
+        let (status, phone) = f.exchange(&refresh(&phone));
+        assert_eq!(status, StatusCode::OK);
+
+        f.users.disable("a@example.com").unwrap();
+        assert_eq!(f.exchange(&refresh(&phone)).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(f.exchange(&unused).0, StatusCode::UNAUTHORIZED);
+        // Not even after being let in again, on no device.
+        f.users.add("a@example.com", Role::Member, "t", "").unwrap();
+        for pair in [&phone, &tablet] {
+            assert_eq!(f.exchange(&refresh(pair)).0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(f.exchange(&code()).0, StatusCode::OK);
     }
 
     #[test]

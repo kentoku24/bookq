@@ -1,7 +1,7 @@
 """/thumb waterfall + cold breakdown collector.
 
 Extracts `performance.getEntriesByType('resource')` entries whose name
-contains `/thumb/`, plus the `/api/folders` split
+contains `/thumb/`, plus the `/api/v1/tree` split
 (TTFB / body bytes+gzip / parse+restore window / first-tile /
 lightweight display-complete / multi follow-up), and writes JSON.
 
@@ -138,8 +138,8 @@ def run_once(browser):
       };
     }""")
 
-    # Direct /api/folders fetch for body bytes + gzip header (same session).
-    api_probe = page.request.get(BASE + "/api/folders")
+    # Direct /api/v1/tree fetch for body bytes + gzip header (same session).
+    api_probe = page.request.get(BASE + "/api/v1/tree")
     try:
         body = api_probe.body()
         api_direct = {"status": api_probe.status,
@@ -151,7 +151,7 @@ def run_once(browser):
 
     thumbs = [r for r in data["resources"] if "/thumb/" in r["name"]]
     thumbs_sorted = sorted(thumbs, key=lambda r: r["start"])
-    folders = [r for r in data["resources"] if "/api/folders" in r["name"]]
+    folders = [r for r in data["resources"] if "/api/v1/tree" in r["name"]]
     f0 = folders[0] if folders else None
 
     first_tile = data["firstTile"]

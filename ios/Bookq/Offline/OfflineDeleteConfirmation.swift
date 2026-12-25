@@ -13,15 +13,16 @@ struct OfflineDeleteRequest: Identifiable, Equatable {
     /// By bytes: NFC and NFD spellings are two works.
     var id: String { ServerPath.key(path) }
 
-    /// The request for `path` and its leaves: the work's title and the
-    /// bytes its records hold.
+    /// The request for `path` and its leaves: the work's title with the
+    /// volume (the series name alone read like the whole series would go)
+    /// and the bytes its records hold.
     @MainActor
     static func make(path: String, leaves: [String], offline: OfflineStore,
                      library: LibraryStore?) -> OfflineDeleteRequest {
         let targets = ServerPathSet(leaves + [path])
         let bytes = targets.reduce(Int64(0)) { $0 + (offline.records[$1]?.bytes ?? 0) }
         return OfflineDeleteRequest(path: path, leaves: leaves,
-                                    title: WorkTitle.of(path, in: library).title, bytes: bytes)
+                                    title: WorkTitle.full(path, in: library), bytes: bytes)
     }
 }
 

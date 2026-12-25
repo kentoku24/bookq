@@ -223,12 +223,17 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Pull-to-refresh on a browse level: fetch the whole tree again
-    /// (not a `since` delta) and the visibility snapshot. A pull during a
-    /// running load (the 3 s poll, an online recovery) waits for it and
-    /// then fetches once more — that load may have been sent before the
-    /// change the user is pulling for, so it cannot stand in for this one.
+    /// Pull-to-refresh on a browse level: ask the server to scan the
+    /// library again — the tree it already has does not hold a work added
+    /// a moment ago — then fetch the whole tree (not a `since` delta) and
+    /// the visibility snapshot, also when the scan was refused. Offline
+    /// the scan is not asked for: the tree request alone finds out whether
+    /// the server is back. A pull during a running load (the 3 s poll, an
+    /// online recovery) waits for it and then fetches once more — that load
+    /// may have been sent before the change the user is pulling for, so it
+    /// cannot stand in for this one.
     func reload() async {
+        if !offlineMode { try? await api.refresh() }
         await waitForRunningLoad()
         await load(force: true, refreshVisibility: false)
         // Same for visibility: a GET the poll sent before the pull cannot
@@ -472,6 +477,17 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// The volumes a series screen's header counts and starts: the
+    /// image-only folders directly under the level (spec 7.3).
+    static func volumes(in folders: [(path: String, node: TreeNode)])
+        -> [(path: String, node: TreeNode)] {
+        folders.filter { BrowseModel.hasOnlyImages($0.node) }
+    }
+
+    func volumes(of path: String) -> [String] {
+        Self.volumes(in: levelFolders(path: path)).map(\.path)
+    }
+
     /// Self/read tiles for a level (mixed children, or root loose images).
     /// Offline they follow the same node rule as their folder entry
     /// (subtree download); a `""` record can surface the root self tile
@@ -619,7 +635,8 @@ final class LibraryStore: ObservableObject {
         guard let offline else { return [] }
         var records = offline.records
         var inFlight = offline.downloading
-        if filtered, let gate = visibilityGate {
+        let gate = filtered ? visibilityGate : nil
+        if let gate {
             var visible: ServerPathMap<OfflineStore.LeafRecord> = [:]
             for (leaf, rec) in records where gate.isVisible(leaf) { visible[leaf] = rec }
             records = visible
@@ -629,7 +646,14 @@ final class LibraryStore: ObservableObject {
             records: records,
             inFlight: inFlight,
             workKey: workKey(for:),
-            inFlightKey: inFlightWorkKey(for:))
+            inFlightKey: inFlightWorkKey(for:),
+            // The volumes of this group only — a folder of extras below it
+            // is a group of its own — and no hidden ones.
+            leaves: { key in
+                self.leafPaths(under: key).filter {
+                    ServerPath.same(self.workKey(for: $0), key) && (gate?.isVisible($0) ?? true)
+                }
+            })
     }
 
     /// The count every screen shows for the downloads — the ⋯ menu,
@@ -656,6 +680,12 @@ final class LibraryStore: ObservableObject {
         guard let vis = visibility, !vis.showAll,
               !vis.failOpen(isOnline: !offlineMode) else { return nil }
         return vis
+    }
+
+    /// Whether a list made earlier (search matches) may still show `path`:
+    /// the gate the browse levels apply, judged now.
+    func isListed(_ path: String) -> Bool {
+        visibilityGate?.isVisible(path) ?? true
     }
 
     /// Downloads that write into `key`'s records: the path itself, an
@@ -701,10 +731,26 @@ struct DownloadGroup: Identifiable, Equatable {
     var coverLeaf: String?
     var coverName: String?
     var addedAt: Int64
+    /// Leaves whose every page is saved.
+    var completeLeaves = 0
+    /// Leaves of the work, as the tree lists them, with no saved page.
+    var missingLeaves = 0
     /// By bytes: NFC and NFD spellings are two works.
     var id: String { ServerPath.key(key) }
 
-    var isComplete: Bool { pageCount > 0 && cachedCount >= pageCount }
+    /// Every page of every volume is here — not only of the volumes that
+    /// were asked for: a series with 2 of its 10 volumes read 完了.
+    var isComplete: Bool {
+        pageCount > 0 && cachedCount >= pageCount && missingLeaves == 0
+    }
+
+    /// The row's state while nothing downloads: 完了, how many volumes are
+    /// here when some are not, else how much of the pages.
+    var stateText: String {
+        if isComplete { return "完了" }
+        if missingLeaves > 0 { return "\(completeLeaves)/\(leaves.count + missingLeaves) 冊" }
+        return "一部 \(Int((fraction * 100).rounded()))%"
+    }
 
     struct Summary: Equatable {
         var works: Int
@@ -725,10 +771,12 @@ struct DownloadGroup: Identifiable, Equatable {
     /// Pure grouping — kept static so the rule is testable without a
     /// store: one group per `workKey`, leaves in Finder order, newest
     /// first; in-flight paths with no record yet get an empty group.
+    /// `leaves` lists a work's leaves in the tree.
     static func build(records: ServerPathMap<OfflineStore.LeafRecord>,
                       inFlight: ServerPathSet,
                       workKey: (String) -> String,
-                      inFlightKey: ((String) -> String)? = nil) -> [DownloadGroup] {
+                      inFlightKey: ((String) -> String)? = nil,
+                      leaves: ((String) -> [String])? = nil) -> [DownloadGroup] {
         var groups: ServerPathMap<DownloadGroup> = [:]
         for (leaf, rec) in records where rec.cachedCount > 0 {
             let key = workKey(leaf)
@@ -740,9 +788,14 @@ struct DownloadGroup: Identifiable, Equatable {
             g.cachedCount += rec.cachedCount
             g.bytes += rec.bytes
             g.addedAt = max(g.addedAt, rec.addedAt)
+            if rec.cachedCount >= rec.pageCount { g.completeLeaves += 1 }
             groups[key] = g
         }
         for key in groups.keys {
+            if let leaves {
+                let saved = ServerPathSet(groups[key]?.leaves ?? [])
+                groups[key]?.missingLeaves = leaves(key).filter { !saved.contains($0) }.count
+            }
             groups[key]?.leaves.sort { $0.localizedStandardCompare($1) == .orderedAscending }
             if let first = groups[key]?.leaves.first(where: { records[$0]?.thumb != nil }) {
                 groups[key]?.coverLeaf = first

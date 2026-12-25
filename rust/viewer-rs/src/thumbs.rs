@@ -68,7 +68,7 @@ fn detail(status: StatusCode, msg: &str) -> Response {
     res
 }
 
-fn sha1hex(s: &str) -> String {
+pub(crate) fn sha1hex(s: &str) -> String {
     format!("{:x}", Sha1::digest(s.as_bytes()))
 }
 
@@ -190,7 +190,7 @@ fn stat_source(library: &Path, path: &str) -> Result<(f64, f64, String), Respons
 /// Single-volume RAR/CBR members read natively via `archive_read_entry`;
 /// PDF pages render natively via `pdfium-render` (same PDFium engine as
 /// pypdfium2) when the library is present.
-fn load_source_bytes(
+pub(crate) fn load_source_bytes(
     library: &Path,
     path: &str,
 ) -> Result<Option<(Vec<u8>, f64, f64, String)>, Response> {
@@ -340,7 +340,7 @@ const DECODE_PYTHON_ONLY: &[&str] = &[".tif", ".tiff"];
 #[cfg(test)]
 const DECODE_UNSUPPORTED_EXAMPLES: &[&str] = &[".heic", ".heif", ".jxl"];
 
-fn native_decodable(path: &str) -> bool {
+pub(crate) fn native_decodable(path: &str) -> bool {
     NATIVE_DECODE.contains(&suffix_lower(Path::new(path)).as_str())
 }
 
@@ -356,10 +356,13 @@ static GEN_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::Laz
     )
 });
 
+/// 1 GiB of raw pixels.
+const MAX_RAW_BYTES: u64 = 1 << 30;
+
 /// `Image.open` + `ImageOps.exif_transpose`: format-sniffed decode with
 /// the EXIF orientation applied. Animated formats decode to their first
 /// frame, like Pillow's thumbnail path.
-fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
+pub(crate) fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
     let mut rd = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -368,11 +371,18 @@ fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
     // would allocate before decode failed. Manga pages sit far below
     // these bounds; violations surface as decode errors → 501, not OOM.
     let mut limits = image::Limits::no_limits();
-    limits.max_image_width = Some(32_768);
-    limits.max_image_height = Some(32_768);
-    limits.max_alloc = Some(1 << 30); // 1 GiB raw-pixel ceiling
+    // Strips made for scrolling are tens of thousands of pixels high; 65,535
+    // is as far as a JPEG goes.
+    limits.max_image_width = Some(65_535);
+    limits.max_image_height = Some(65_535);
+    limits.max_alloc = Some(MAX_RAW_BYTES);
     rd.limits(limits);
     let mut dec = rd.into_decoder().ok()?;
+    // The limit above covers what the decoder takes for itself, not the
+    // picture it hands over.
+    if dec.total_bytes() > MAX_RAW_BYTES {
+        return None;
+    }
     let orientation = dec
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -388,7 +398,7 @@ fn load_oriented(data: &[u8]) -> Option<image::DynamicImage> {
 /// NOTE: the `image` JpegEncoder emits 4:4:4 (no chroma subsampling —
 /// its Component h/v are fixed 1,1), so output runs somewhat larger than
 /// Pillow's libjpeg-turbo 4:2:0 at equal quality.
-fn jpeg_encode(im: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+pub(crate) fn jpeg_encode(im: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
     use image::{DynamicImage as D, ExtendedColorType as C};
     let mut out = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
@@ -404,7 +414,7 @@ fn jpeg_encode(im: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
 }
 
 /// Alpha composite onto white — `make_view_bytes`'s paste(rgba, mask).
-fn flatten_on_white(im: &image::DynamicImage) -> image::RgbImage {
+pub(crate) fn flatten_on_white(im: &image::DynamicImage) -> image::RgbImage {
     fn flat(rgba: &image::RgbaImage) -> image::RgbImage {
         let mut out = image::RgbImage::new(rgba.width(), rgba.height());
         for (o, p) in out.pixels_mut().zip(rgba.pixels()) {
@@ -435,13 +445,23 @@ fn thumbnail_box(im: image::DynamicImage, bw: u32, bh: u32) -> image::DynamicIma
     }
 }
 
+/// Inside (w, w*4). Of a strip longer than that the top is shown at full
+/// width: shrunk whole it would be a hairline that tells nothing.
+fn thumb_of(im: image::DynamicImage, w: u32) -> image::DynamicImage {
+    let most = im.width().saturating_mul(4);
+    let im = if im.height() > most {
+        im.crop_imm(0, 0, im.width(), most)
+    } else {
+        im
+    };
+    thumbnail_box(im, w, w.saturating_mul(4))
+}
+
 /// `make_thumbnail`: shrink inside (w, w*4) keeping aspect, never upscale,
 /// JPEG q70.
 fn make_thumb(data: &[u8], width: i64) -> Option<Vec<u8>> {
     let w = (width as u32).max(1);
-    let im = load_oriented(data)?;
-    let im = thumbnail_box(im, w, w.saturating_mul(4));
-    jpeg_encode(&im, JPEG_QUALITY)
+    jpeg_encode(&thumb_of(load_oriented(data)?, w), JPEG_QUALITY)
 }
 
 /// `make_view_bytes`: ≤`max_width`-wide JPEG q85; alpha flatten onto
@@ -465,7 +485,7 @@ fn make_view(data: &[u8], max_width: u32) -> Option<Vec<u8>> {
 /// `_store_thumb`: uniquely-named tmp sibling + atomic rename, then the
 /// bounded namespace prune. Fail-open — a store error just means the next
 /// request regenerates.
-fn store_cached(dest: &Path, bytes: &[u8]) {
+pub(crate) fn store_cached(dest: &Path, bytes: &[u8]) {
     let Some(dir) = dest.parent() else { return };
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -502,7 +522,7 @@ fn prune_dir(dir: &Path) {
     prune_dir_cap(dir, THUMB_CACHE_MAX_FILES);
 }
 
-fn prune_dir_cap(dir: &Path, cap: usize) {
+pub(crate) fn prune_dir_cap(dir: &Path, cap: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -893,8 +913,7 @@ const SPRITE_GRAY: [u8; 3] = [128, 128, 128];
 /// `make_thumbnail` without the JPEG round-trip: shrink inside (w, w*4).
 fn thumb_resized(data: &[u8], width: i64) -> Option<image::DynamicImage> {
     let w = (width as u32).max(1);
-    let im = load_oriented(data)?;
-    Some(thumbnail_box(im, w, w.saturating_mul(4)))
+    Some(thumb_of(load_oriented(data)?, w))
 }
 
 /// `compose_sprite` — horizontal 9-cell strip (`sprites/<cell>/`).
@@ -1287,7 +1306,7 @@ pub fn thumb_sprite(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
@@ -1315,6 +1334,35 @@ mod tests {
         let jpg = make_thumb(&src, 200).unwrap();
         assert_eq!(&jpg[..2], b"\xff\xd8");
         assert_eq!(jpeg_dims(&jpg), (200, 150));
+    }
+
+    /// A page made for scrolling, longer than 32,768 pixels.
+    #[test]
+    fn a_long_strip_can_be_shown() {
+        let mut im = image::GrayImage::new(418, 45_144);
+        im.put_pixel(0, 45_143, image::Luma([255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(im)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        assert_eq!(load_oriented(&png).unwrap().height(), 45_144);
+        assert_eq!(jpeg_dims(&make_thumb(&png, 200).unwrap()), (200, 800));
+        // All of it, for whoever reads it in one piece.
+        let (w, h) = jpeg_dims(&make_view(&png, VIEW_MAX_WIDTH).unwrap());
+        assert!(h == 10_240 && w == 95, "{w}x{h}");
+    }
+
+    /// A small file that claims a gigantic picture is refused before any of
+    /// it is allocated.
+    #[test]
+    fn a_decode_bomb_is_refused() {
+        let mut png = png_rgb(1, 1, [0; 3]);
+        png[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&60_000u32.to_be_bytes());
+        let crc = crc32fast::hash(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(load_oriented(&png).is_none());
     }
 
     /// Small sources never upscale (Pillow `thumbnail` semantics).
@@ -1915,7 +1963,7 @@ mod tests {
         bytes
     }
 
-    fn write_zip(path: &Path, entries: &[(&str, Vec<u8>)]) {
+    pub(crate) fn write_zip<N: AsRef<[u8]>>(path: &Path, entries: &[(N, Vec<u8>)]) {
         // Minimal stored (no compression) ZIP — enough for the ported
         // central-directory reader; avoids a `zip` dev-dependency.
         use std::io::Write;
@@ -1925,6 +1973,7 @@ mod tests {
         for (name, data) in entries {
             offsets.push(out.len() as u64);
             let crc = crc32fast::hash(data);
+            let name = name.as_ref();
             let nlen = name.len() as u16;
             out.extend_from_slice(b"PK\x03\x04");
             out.extend_from_slice(&20u16.to_le_bytes()); // version needed
@@ -1937,13 +1986,14 @@ mod tests {
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&nlen.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(name);
             out.extend_from_slice(data);
         }
         let cd_start = out.len() as u64;
         let mut cd_len = 0u64;
         for ((name, data), off) in entries.iter().zip(offsets.iter()) {
             let crc = crc32fast::hash(&data);
+            let name = name.as_ref();
             let nlen = name.len() as u16;
             let before = central.len();
             central.extend_from_slice(b"PK\x01\x02");
@@ -1963,7 +2013,7 @@ mod tests {
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
             central.extend_from_slice(&(*off as u32).to_le_bytes());
-            central.extend_from_slice(name.as_bytes());
+            central.extend_from_slice(name);
             cd_len += (central.len() - before) as u64;
         }
         out.extend_from_slice(&central);

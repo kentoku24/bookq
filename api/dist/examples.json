@@ -306,6 +306,573 @@
       }
     },
     {
+      "operationId": "listWorks",
+      "method": "get",
+      "path": "/api/v1/works",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
+      "name": "default",
+      "summary": "単行本と、章フォルダに分かれた 1 冊",
+      "value": {
+        "works": [
+          {
+            "id": "潮風の町",
+            "title": "潮風の町",
+            "author": null,
+            "folder": "",
+            "roots": [
+              "潮風の町 第1巻",
+              "潮風の町 第2巻"
+            ],
+            "books": [
+              {
+                "path": "潮風の町 第1巻",
+                "label": "第1巻",
+                "kind": "volume",
+                "pages": 190,
+                "cover": "潮風の町 第1巻/001.jpg",
+                "v": "1a29e3cf7e1-9a6a",
+                "added": 1716000000
+              },
+              {
+                "path": "潮風の町 第2巻",
+                "label": "第2巻",
+                "kind": "volume",
+                "pages": 188,
+                "cover": "潮風の町 第2巻/第8話/001.jpg",
+                "v": "1a29e3cf7e2-9a6b",
+                "added": 1716000100,
+                "parts": [
+                  {
+                    "path": "潮風の町 第2巻/第8話",
+                    "title": "第8話",
+                    "pages": 94
+                  },
+                  {
+                    "path": "潮風の町 第2巻/第9話",
+                    "title": "第9話",
+                    "pages": 94
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "operationId": "listWorks",
+      "method": "get",
+      "path": "/api/v1/works",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
+      "name": "empty",
+      "summary": "蔵書なし",
+      "value": {
+        "works": []
+      }
+    },
+    {
+      "operationId": "listWorks",
+      "method": "get",
+      "path": "/api/v1/works",
+      "status": "422",
+      "section": "response",
+      "sharedResponse": "ValidationError",
+      "media": "application/json",
+      "name": "default",
+      "summary": "バリデーション失敗",
+      "value": {
+        "detail": [
+          {
+            "loc": [
+              "query",
+              "folder"
+            ],
+            "msg": "field required",
+            "type": "missing"
+          }
+        ]
+      }
+    },
+    {
+      "operationId": "listWorks",
+      "method": "get",
+      "path": "/api/v1/works",
+      "status": "503",
+      "section": "response",
+      "sharedResponse": "ServiceUnavailable",
+      "media": "application/json",
+      "name": "default",
+      "summary": "ストア障害（fail-closed）",
+      "value": {
+        "detail": "user-state store unavailable"
+      }
+    },
+    {
+      "operationId": "getBook",
+      "method": "get",
+      "path": "/api/v1/book",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
+      "name": "default",
+      "summary": "測定済み",
+      "value": {
+        "path": "潮風の町 第1巻",
+        "work": "潮風の町",
+        "label": "第1巻",
+        "kind": "volume",
+        "complete": true,
+        "parts": [
+          {
+            "path": "潮風の町 第1巻",
+            "title": "第1巻",
+            "pages": 3
+          }
+        ],
+        "pages": [
+          {
+            "n": "001.jpg",
+            "v": "1a29e3cf7e1-9a6a",
+            "w": 1125,
+            "h": 1600
+          },
+          {
+            "n": "002.jpg",
+            "v": "1a29e3cf7e2-9a6b",
+            "w": 1125,
+            "h": 1600,
+            "trim": [
+              0.05,
+              0.04,
+              0.0,
+              0.04
+            ],
+            "lean": 1.5,
+            "join": 0.8,
+            "cuts": [
+              0.33,
+              0.66
+            ]
+          },
+          {
+            "n": "003.jpg",
+            "v": "1a29e3cf7e3-9a6c",
+            "w": 1125,
+            "h": 1600,
+            "trim": [
+              0.0,
+              0.04,
+              0.05,
+              0.04
+            ],
+            "lean": -1.5
+          }
+        ]
+      }
+    },
+    {
+      "operationId": "getBook",
+      "method": "get",
+      "path": "/api/v1/book",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
+      "name": "measuring",
+      "summary": "測定中",
+      "value": {
+        "path": "潮風の町 第1巻",
+        "work": "潮風の町",
+        "label": "第1巻",
+        "kind": "volume",
+        "complete": false,
+        "parts": [
+          {
+            "path": "潮風の町 第1巻",
+            "title": "第1巻",
+            "pages": 1
+          }
+        ],
+        "pages": [
+          {
+            "n": "001.jpg",
+            "v": "1a29e3cf7e1-9a6a"
+          }
+        ]
+      }
+    },
+    {
+      "operationId": "getBook",
+      "method": "get",
+      "path": "/api/v1/book",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "default",
+      "summary": "経路外アクセス",
+      "value": {
+        "detail": "path escapes library root"
+      }
+    },
+    {
+      "operationId": "getBook",
+      "method": "get",
+      "path": "/api/v1/book",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "hidden",
+      "summary": "hidden 配下（サーバ側除外）",
+      "value": {
+        "detail": "path is hidden"
+      }
+    },
+    {
+      "operationId": "getBook",
+      "method": "get",
+      "path": "/api/v1/book",
+      "status": "404",
+      "section": "response",
+      "sharedResponse": "NotFound",
+      "media": "application/json",
+      "name": "default",
+      "summary": "対象なし",
+      "value": {
+        "detail": "not found: Series/vol1"
+      }
+    },
+    {
+      "operationId": "getBook",
+      "method": "get",
+      "path": "/api/v1/book",
+      "status": "422",
+      "section": "response",
+      "sharedResponse": "ValidationError",
+      "media": "application/json",
+      "name": "default",
+      "summary": "バリデーション失敗",
+      "value": {
+        "detail": [
+          {
+            "loc": [
+              "query",
+              "folder"
+            ],
+            "msg": "field required",
+            "type": "missing"
+          }
+        ]
+      }
+    },
+    {
+      "operationId": "getBook",
+      "method": "get",
+      "path": "/api/v1/book",
+      "status": "503",
+      "section": "response",
+      "sharedResponse": "ServiceUnavailable",
+      "media": "application/json",
+      "name": "default",
+      "summary": "ストア障害（fail-closed）",
+      "value": {
+        "detail": "user-state store unavailable"
+      }
+    },
+    {
+      "operationId": "getBookPreviews",
+      "method": "get",
+      "path": "/api/v1/book-previews",
+      "status": "202",
+      "section": "response",
+      "media": "application/json",
+      "name": "default",
+      "summary": "作成中",
+      "value": {
+        "detail": "previews are being made"
+      }
+    },
+    {
+      "operationId": "getBookPreviews",
+      "method": "get",
+      "path": "/api/v1/book-previews",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "default",
+      "summary": "経路外アクセス",
+      "value": {
+        "detail": "path escapes library root"
+      }
+    },
+    {
+      "operationId": "getBookPreviews",
+      "method": "get",
+      "path": "/api/v1/book-previews",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "hidden",
+      "summary": "hidden 配下（サーバ側除外）",
+      "value": {
+        "detail": "path is hidden"
+      }
+    },
+    {
+      "operationId": "getBookPreviews",
+      "method": "get",
+      "path": "/api/v1/book-previews",
+      "status": "404",
+      "section": "response",
+      "sharedResponse": "NotFound",
+      "media": "application/json",
+      "name": "default",
+      "summary": "対象なし",
+      "value": {
+        "detail": "not found: Series/vol1"
+      }
+    },
+    {
+      "operationId": "getBookPreviews",
+      "method": "get",
+      "path": "/api/v1/book-previews",
+      "status": "422",
+      "section": "response",
+      "sharedResponse": "ValidationError",
+      "media": "application/json",
+      "name": "default",
+      "summary": "バリデーション失敗",
+      "value": {
+        "detail": [
+          {
+            "loc": [
+              "query",
+              "folder"
+            ],
+            "msg": "field required",
+            "type": "missing"
+          }
+        ]
+      }
+    },
+    {
+      "operationId": "getBookPreviews",
+      "method": "get",
+      "path": "/api/v1/book-previews",
+      "status": "503",
+      "section": "response",
+      "sharedResponse": "ServiceUnavailable",
+      "media": "application/json",
+      "name": "default",
+      "summary": "ストア障害（fail-closed）",
+      "value": {
+        "detail": "user-state store unavailable"
+      }
+    },
+    {
+      "operationId": "getReaderState",
+      "method": "get",
+      "path": "/api/v1/reader-state",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
+      "name": "default",
+      "summary": "しおり 1 件と、消されたしおり 1 件",
+      "value": {
+        "rev": 1716000100250,
+        "items": [
+          {
+            "key": "mark/潮風の町 第1巻/012.jpg",
+            "value": {},
+            "ts": 1716000000000
+          },
+          {
+            "key": "mark/潮風の町 第1巻/030.jpg",
+            "value": null,
+            "ts": 1716000100000
+          }
+        ]
+      }
+    },
+    {
+      "operationId": "getReaderState",
+      "method": "get",
+      "path": "/api/v1/reader-state",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
+      "name": "empty",
+      "summary": "新しいものなし",
+      "value": {
+        "rev": 1716000100250,
+        "items": []
+      }
+    },
+    {
+      "operationId": "getReaderState",
+      "method": "get",
+      "path": "/api/v1/reader-state",
+      "status": "400",
+      "section": "response",
+      "sharedResponse": "BadRequest",
+      "media": "application/json",
+      "name": "default",
+      "summary": "パラメータ不正",
+      "value": {
+        "detail": "invalid folder parameter"
+      }
+    },
+    {
+      "operationId": "getReaderState",
+      "method": "get",
+      "path": "/api/v1/reader-state",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "default",
+      "summary": "経路外アクセス",
+      "value": {
+        "detail": "path escapes library root"
+      }
+    },
+    {
+      "operationId": "getReaderState",
+      "method": "get",
+      "path": "/api/v1/reader-state",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "hidden",
+      "summary": "hidden 配下（サーバ側除外）",
+      "value": {
+        "detail": "path is hidden"
+      }
+    },
+    {
+      "operationId": "getReaderState",
+      "method": "get",
+      "path": "/api/v1/reader-state",
+      "status": "503",
+      "section": "response",
+      "sharedResponse": "ServiceUnavailable",
+      "media": "application/json",
+      "name": "default",
+      "summary": "ストア障害（fail-closed）",
+      "value": {
+        "detail": "user-state store unavailable"
+      }
+    },
+    {
+      "operationId": "putReaderState",
+      "method": "put",
+      "path": "/api/v1/reader-state",
+      "status": "200",
+      "section": "response",
+      "media": "application/json",
+      "name": "default",
+      "summary": "すべて受理",
+      "value": {
+        "rev": 1716000200500,
+        "items": []
+      }
+    },
+    {
+      "operationId": "putReaderState",
+      "method": "put",
+      "path": "/api/v1/reader-state",
+      "status": "400",
+      "section": "response",
+      "sharedResponse": "BadRequest",
+      "media": "application/json",
+      "name": "default",
+      "summary": "パラメータ不正",
+      "value": {
+        "detail": "invalid folder parameter"
+      }
+    },
+    {
+      "operationId": "putReaderState",
+      "method": "put",
+      "path": "/api/v1/reader-state",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "default",
+      "summary": "経路外アクセス",
+      "value": {
+        "detail": "path escapes library root"
+      }
+    },
+    {
+      "operationId": "putReaderState",
+      "method": "put",
+      "path": "/api/v1/reader-state",
+      "status": "403",
+      "section": "response",
+      "sharedResponse": "Forbidden",
+      "media": "application/json",
+      "name": "hidden",
+      "summary": "hidden 配下（サーバ側除外）",
+      "value": {
+        "detail": "path is hidden"
+      }
+    },
+    {
+      "operationId": "putReaderState",
+      "method": "put",
+      "path": "/api/v1/reader-state",
+      "status": "503",
+      "section": "response",
+      "sharedResponse": "ServiceUnavailable",
+      "media": "application/json",
+      "name": "default",
+      "summary": "ストア障害（fail-closed）",
+      "value": {
+        "detail": "user-state store unavailable"
+      }
+    },
+    {
+      "operationId": "putReaderState",
+      "method": "put",
+      "path": "/api/v1/reader-state",
+      "status": "507",
+      "section": "response",
+      "media": "application/json",
+      "name": "default",
+      "summary": "上限超過",
+      "value": {
+        "detail": "too many items"
+      }
+    },
+    {
+      "operationId": "putReaderState",
+      "method": "put",
+      "path": "/api/v1/reader-state",
+      "status": "request",
+      "section": "request",
+      "media": "application/json",
+      "name": "default",
+      "summary": "しおりを 1 件つける",
+      "value": {
+        "items": [
+          {
+            "key": "mark/潮風の町 第1巻/012.jpg",
+            "value": {},
+            "ts": 1716000000000
+          }
+        ]
+      }
+    },
+    {
       "operationId": "listImages",
       "method": "get",
       "path": "/api/v1/images",
@@ -1342,6 +1909,20 @@
       "operationId": "exchangeToken",
       "method": "post",
       "path": "/api/v1/auth/token",
+      "status": "503",
+      "section": "response",
+      "sharedResponse": "ServiceUnavailable",
+      "media": "application/json",
+      "name": "default",
+      "summary": "ストア障害（fail-closed）",
+      "value": {
+        "detail": "user-state store unavailable"
+      }
+    },
+    {
+      "operationId": "exchangeToken",
+      "method": "post",
+      "path": "/api/v1/auth/token",
       "status": "request",
       "section": "request",
       "media": "application/json",
@@ -1940,509 +2521,6 @@
       "summary": "dedupe 枯渇",
       "value": {
         "detail": "no free filename slot"
-      }
-    },
-    {
-      "operationId": "legacyGetFolders",
-      "method": "get",
-      "path": "/api/folders",
-      "status": "202",
-      "section": "response",
-      "sharedResponse": "IndexBuilding",
-      "media": "application/json",
-      "name": "index_building",
-      "summary": "構築中（Retry-After で再送）",
-      "value": {
-        "detail": "metadata index building"
-      }
-    },
-    {
-      "operationId": "legacyGetFolders",
-      "method": "get",
-      "path": "/api/folders",
-      "status": "400",
-      "section": "response",
-      "sharedResponse": "BadRequest",
-      "media": "application/json",
-      "name": "default",
-      "summary": "パラメータ不正",
-      "value": {
-        "detail": "invalid folder parameter"
-      }
-    },
-    {
-      "operationId": "legacyGetFolders",
-      "method": "get",
-      "path": "/api/folders",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "default",
-      "summary": "経路外アクセス",
-      "value": {
-        "detail": "path escapes library root"
-      }
-    },
-    {
-      "operationId": "legacyGetFolders",
-      "method": "get",
-      "path": "/api/folders",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "hidden",
-      "summary": "hidden 配下（サーバ側除外）",
-      "value": {
-        "detail": "path is hidden"
-      }
-    },
-    {
-      "operationId": "legacyGetFolders",
-      "method": "get",
-      "path": "/api/folders",
-      "status": "404",
-      "section": "response",
-      "sharedResponse": "NotFound",
-      "media": "application/json",
-      "name": "default",
-      "summary": "対象なし",
-      "value": {
-        "detail": "not found: Series/vol1"
-      }
-    },
-    {
-      "operationId": "legacyGetFolders",
-      "method": "get",
-      "path": "/api/folders",
-      "status": "422",
-      "section": "response",
-      "sharedResponse": "ValidationError",
-      "media": "application/json",
-      "name": "default",
-      "summary": "バリデーション失敗",
-      "value": {
-        "detail": [
-          {
-            "loc": [
-              "query",
-              "folder"
-            ],
-            "msg": "field required",
-            "type": "missing"
-          }
-        ]
-      }
-    },
-    {
-      "operationId": "legacyListImages",
-      "method": "get",
-      "path": "/api/images",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "default",
-      "summary": "経路外アクセス",
-      "value": {
-        "detail": "path escapes library root"
-      }
-    },
-    {
-      "operationId": "legacyListImages",
-      "method": "get",
-      "path": "/api/images",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "hidden",
-      "summary": "hidden 配下（サーバ側除外）",
-      "value": {
-        "detail": "path is hidden"
-      }
-    },
-    {
-      "operationId": "legacyListImages",
-      "method": "get",
-      "path": "/api/images",
-      "status": "404",
-      "section": "response",
-      "sharedResponse": "NotFound",
-      "media": "application/json",
-      "name": "default",
-      "summary": "対象なし",
-      "value": {
-        "detail": "not found: Series/vol1"
-      }
-    },
-    {
-      "operationId": "legacyListImages",
-      "method": "get",
-      "path": "/api/images",
-      "status": "422",
-      "section": "response",
-      "sharedResponse": "ValidationError",
-      "media": "application/json",
-      "name": "default",
-      "summary": "バリデーション失敗",
-      "value": {
-        "detail": [
-          {
-            "loc": [
-              "query",
-              "folder"
-            ],
-            "msg": "field required",
-            "type": "missing"
-          }
-        ]
-      }
-    },
-    {
-      "operationId": "legacySearch",
-      "method": "get",
-      "path": "/api/search",
-      "status": "202",
-      "section": "response",
-      "sharedResponse": "IndexBuilding",
-      "media": "application/json",
-      "name": "index_building",
-      "summary": "構築中（Retry-After で再送）",
-      "value": {
-        "detail": "metadata index building"
-      }
-    },
-    {
-      "operationId": "legacySearch",
-      "method": "get",
-      "path": "/api/search",
-      "status": "422",
-      "section": "response",
-      "sharedResponse": "ValidationError",
-      "media": "application/json",
-      "name": "default",
-      "summary": "バリデーション失敗",
-      "value": {
-        "detail": [
-          {
-            "loc": [
-              "query",
-              "folder"
-            ],
-            "msg": "field required",
-            "type": "missing"
-          }
-        ]
-      }
-    },
-    {
-      "operationId": "legacyFacets",
-      "method": "get",
-      "path": "/api/metadata/facets",
-      "status": "202",
-      "section": "response",
-      "sharedResponse": "IndexBuilding",
-      "media": "application/json",
-      "name": "index_building",
-      "summary": "構築中（Retry-After で再送）",
-      "value": {
-        "detail": "metadata index building"
-      }
-    },
-    {
-      "operationId": "legacyFacets",
-      "method": "get",
-      "path": "/api/metadata/facets",
-      "status": "422",
-      "section": "response",
-      "sharedResponse": "ValidationError",
-      "media": "application/json",
-      "name": "default",
-      "summary": "バリデーション失敗",
-      "value": {
-        "detail": [
-          {
-            "loc": [
-              "query",
-              "folder"
-            ],
-            "msg": "field required",
-            "type": "missing"
-          }
-        ]
-      }
-    },
-    {
-      "operationId": "legacyThumbSprite",
-      "method": "get",
-      "path": "/api/thumb-sprite",
-      "status": "400",
-      "section": "response",
-      "sharedResponse": "BadRequest",
-      "media": "application/json",
-      "name": "default",
-      "summary": "パラメータ不正",
-      "value": {
-        "detail": "invalid folder parameter"
-      }
-    },
-    {
-      "operationId": "legacyThumbSprite",
-      "method": "get",
-      "path": "/api/thumb-sprite",
-      "status": "404",
-      "section": "response",
-      "sharedResponse": "NotFound",
-      "media": "application/json",
-      "name": "default",
-      "summary": "対象なし",
-      "value": {
-        "detail": "not found: Series/vol1"
-      }
-    },
-    {
-      "operationId": "legacyThumbSprite",
-      "method": "get",
-      "path": "/api/thumb-sprite",
-      "status": "422",
-      "section": "response",
-      "sharedResponse": "ValidationError",
-      "media": "application/json",
-      "name": "default",
-      "summary": "バリデーション失敗",
-      "value": {
-        "detail": [
-          {
-            "loc": [
-              "query",
-              "folder"
-            ],
-            "msg": "field required",
-            "type": "missing"
-          }
-        ]
-      }
-    },
-    {
-      "operationId": "legacyGetReadingPosition",
-      "method": "get",
-      "path": "/api/reading-position",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "default",
-      "summary": "経路外アクセス",
-      "value": {
-        "detail": "path escapes library root"
-      }
-    },
-    {
-      "operationId": "legacyGetReadingPosition",
-      "method": "get",
-      "path": "/api/reading-position",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "hidden",
-      "summary": "hidden 配下（サーバ側除外）",
-      "value": {
-        "detail": "path is hidden"
-      }
-    },
-    {
-      "operationId": "legacyGetReadingPosition",
-      "method": "get",
-      "path": "/api/reading-position",
-      "status": "503",
-      "section": "response",
-      "sharedResponse": "ServiceUnavailable",
-      "media": "application/json",
-      "name": "default",
-      "summary": "ストア障害（fail-closed）",
-      "value": {
-        "detail": "user-state store unavailable"
-      }
-    },
-    {
-      "operationId": "legacyPutReadingPosition",
-      "method": "put",
-      "path": "/api/reading-position",
-      "status": "400",
-      "section": "response",
-      "sharedResponse": "BadRequest",
-      "media": "application/json",
-      "name": "default",
-      "summary": "パラメータ不正",
-      "value": {
-        "detail": "invalid folder parameter"
-      }
-    },
-    {
-      "operationId": "legacyPutReadingPosition",
-      "method": "put",
-      "path": "/api/reading-position",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "default",
-      "summary": "経路外アクセス",
-      "value": {
-        "detail": "path escapes library root"
-      }
-    },
-    {
-      "operationId": "legacyPutReadingPosition",
-      "method": "put",
-      "path": "/api/reading-position",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "hidden",
-      "summary": "hidden 配下（サーバ側除外）",
-      "value": {
-        "detail": "path is hidden"
-      }
-    },
-    {
-      "operationId": "legacyPutReadingPosition",
-      "method": "put",
-      "path": "/api/reading-position",
-      "status": "503",
-      "section": "response",
-      "sharedResponse": "ServiceUnavailable",
-      "media": "application/json",
-      "name": "default",
-      "summary": "ストア障害（fail-closed）",
-      "value": {
-        "detail": "user-state store unavailable"
-      }
-    },
-    {
-      "operationId": "legacyDeleteReadingPosition",
-      "method": "delete",
-      "path": "/api/reading-position",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "default",
-      "summary": "経路外アクセス",
-      "value": {
-        "detail": "path escapes library root"
-      }
-    },
-    {
-      "operationId": "legacyDeleteReadingPosition",
-      "method": "delete",
-      "path": "/api/reading-position",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "hidden",
-      "summary": "hidden 配下（サーバ側除外）",
-      "value": {
-        "detail": "path is hidden"
-      }
-    },
-    {
-      "operationId": "legacyDeleteReadingPosition",
-      "method": "delete",
-      "path": "/api/reading-position",
-      "status": "503",
-      "section": "response",
-      "sharedResponse": "ServiceUnavailable",
-      "media": "application/json",
-      "name": "default",
-      "summary": "ストア障害（fail-closed）",
-      "value": {
-        "detail": "user-state store unavailable"
-      }
-    },
-    {
-      "operationId": "legacyPutFolderVisibility",
-      "method": "put",
-      "path": "/api/folder-visibility",
-      "status": "400",
-      "section": "response",
-      "sharedResponse": "BadRequest",
-      "media": "application/json",
-      "name": "default",
-      "summary": "パラメータ不正",
-      "value": {
-        "detail": "invalid folder parameter"
-      }
-    },
-    {
-      "operationId": "legacyPutFolderVisibility",
-      "method": "put",
-      "path": "/api/folder-visibility",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "default",
-      "summary": "経路外アクセス",
-      "value": {
-        "detail": "path escapes library root"
-      }
-    },
-    {
-      "operationId": "legacyPutFolderVisibility",
-      "method": "put",
-      "path": "/api/folder-visibility",
-      "status": "403",
-      "section": "response",
-      "sharedResponse": "Forbidden",
-      "media": "application/json",
-      "name": "hidden",
-      "summary": "hidden 配下（サーバ側除外）",
-      "value": {
-        "detail": "path is hidden"
-      }
-    },
-    {
-      "operationId": "legacyPutFolderVisibility",
-      "method": "put",
-      "path": "/api/folder-visibility",
-      "status": "409",
-      "section": "response",
-      "sharedResponse": "Conflict",
-      "media": "application/json",
-      "name": "owner_mismatch",
-      "summary": "visibility owner 不一致（stale タブ）",
-      "value": {
-        "detail": "visibility owner mismatch",
-        "code": "owner_mismatch"
-      }
-    },
-    {
-      "operationId": "legacyPutFolderVisibility",
-      "method": "put",
-      "path": "/api/folder-visibility",
-      "status": "422",
-      "section": "response",
-      "sharedResponse": "ValidationError",
-      "media": "application/json",
-      "name": "default",
-      "summary": "バリデーション失敗",
-      "value": {
-        "detail": [
-          {
-            "loc": [
-              "query",
-              "folder"
-            ],
-            "msg": "field required",
-            "type": "missing"
-          }
-        ]
       }
     }
   ]

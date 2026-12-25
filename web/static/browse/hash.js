@@ -587,6 +587,22 @@
     var bs = parseBrowseHash();
     var cur = currentViewerState();
     if (!window.treeLoaded) return;
+    // A link from before the server read the names in this ZIP rightly.
+    var OC = window.OfflineCore;
+    var linked = st ? st.folder : (bs ? bs.path : null);
+    var now = linked && OC && OC.nameNow
+      ? OC.nameNow(linked, function (p) { return !!_getNodeAt(p); }) : null;
+    if (now) {
+      var at = location.hash.indexOf("?");
+      var url = location.pathname + location.search +
+        (st ? VIEWER_HASH_PREFIX : BROWSE_HASH_PREFIX) +
+        now.split("/").map(encodeURIComponent).join("/") +
+        (at === -1 ? "" : location.hash.slice(at));
+      try { history.replaceState(null, "", url); } catch (e) { console.warn(e); }
+      urlStackReplace(url);
+      st = parseViewerHash();
+      bs = parseBrowseHash();
+    }
     // 設定GETの判断が着くまでは URL 復元を進めない — intent をキューへ
     // 退避し、hash は保留のまま（error・snapshot 無しも同じ扱い）。
     // positive hidden だけトップへ戻す — ペア早期 return より前。

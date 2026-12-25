@@ -896,6 +896,93 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertNil(external.presentation)
     }
 
+    /// Another device read on while this reader stayed open where it was:
+    /// coming back to the app adopts that position, and closing (or the
+    /// flush on the way to the background) must not write the untouched
+    /// page over it as the newest.
+    func testAReaderThatStayedPutKeepsAnotherDevicesNewerPosition() async throws {
+        progress.record(path: "Long", page: 2, total: 10)
+        let ts = try XCTUnwrap(progress.entries["Long"]?.ts)
+        let s = await loaded("Long")
+        XCTAssertEqual(s.currentIdx, 2)
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1)
+        s.flush()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7)
+        XCTAssertEqual(progress.entries["Long"]?.ts, ts + 1)
+    }
+
+    /// The same for a book this device had no position for, and after a
+    /// save of the reader's own.
+    func testAnUnmovedReaderNeverOverwritesAPositionThatArrivedLater() async throws {
+        let first = await loaded("Long")
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 5)
+        first.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7, "opened without a position")
+
+        let s = await loaded("Other")
+        s.turn(.next)
+        s.flush()
+        let ts = try XCTUnwrap(progress.entries["Other"]?.ts)
+        progress.mergeRemote(path: "Other", page: 3, total: 4, ts: ts + 1)
+        s.close()
+        XCTAssertEqual(progress.entries["Other"]?.page, 3, "saved, then overtaken")
+    }
+
+    /// Turning the device is not reading on: entering spread mode moves to
+    /// the first page of the pair, and saving that as a new position put it
+    /// over the other device's — whether that one had arrived yet or not.
+    func testARotationAloneIsNotSavedAsANewPosition() async throws {
+        progress.record(path: "Long", page: 3, total: 10)
+        let ts = try XCTUnwrap(progress.entries["Long"]?.ts)
+        let s = await loaded("Long")
+        s.viewportChanged(Self.landscape)
+        XCTAssertEqual(s.currentIdx, 2, "first page of the pair")
+        s.flush()
+        XCTAssertEqual(progress.entries["Long"]?.page, 3)
+        XCTAssertEqual(progress.entries["Long"]?.ts, ts, "not a newer position")
+
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1)
+        s.viewportChanged(Self.portrait)
+        s.viewportChanged(Self.landscape)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7)
+    }
+
+    /// A turn still waiting to be saved is not lost to a rotation, and one
+    /// made after it is saved as always.
+    func testATurnBesideARotationIsSaved() async {
+        progress.record(path: "Long", page: 2, total: 10)
+        let s = await loaded("Long")
+        s.turn(.next)
+        s.viewportChanged(Self.landscape)
+        s.flush()
+        XCTAssertEqual(progress.entries["Long"]?.lastVisible, 3, "turned, then rotated")
+        s.turn(.next)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 4)
+    }
+
+    /// A page turned after that is this reader's own news and is saved.
+    func testATurnAfterAnotherDevicesPositionIsSaved() async throws {
+        progress.record(path: "Long", page: 2, total: 10)
+        let ts = try XCTUnwrap(progress.entries["Long"]?.ts)
+        let s = await loaded("Long")
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1)
+        s.turn(.next)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 3)
+    }
+
+    /// Opening a book and closing it again still puts it on the shelf.
+    func testOpeningABookRecordsItsFirstPage() async {
+        let s = await loaded("Long")
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 0)
+        XCTAssertEqual(progress.entries["Long"]?.total, 10)
+    }
+
     /// The external display moves with the counter — at the start of an
     /// animated turn, not when the strip settles (~0.4 s later per tap,
     /// and never through a burst of taps, whose spring never settles in

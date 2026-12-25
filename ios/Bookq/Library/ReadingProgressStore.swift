@@ -4,7 +4,7 @@ import Foundation
 
 /// Local reading positions — `bookq_progress` equivalent (user-defaults
 /// JSON, cap 50 newest). Wire-format mirrors the web: {page,total,ts} per
-/// path. `ProgressSync` handles the single remote slot.
+/// path. `ProgressSync` carries them to and from the server.
 ///
 /// Storage is namespaced per server+account (#375, absorbs #265): the
 /// UserDefaults key is `bookq_progress_v2:<host>|<email>` via
@@ -190,20 +190,40 @@ final class ReadingProgressStore: ObservableObject {
     /// never re-pushes (no echo loop). The wire has no `lastVisible`; a
     /// remote that names the page already stored here keeps the local one.
     func mergeRemote(path: String, page: Int, total: Int, ts: Int) {
-        let cur = entries[path]
-        let kept = (cur?.page == page && cur?.total == total) ? cur?.lastVisible : nil
-        store(path, page: page, total: total, ts: ts, title: nil, lastVisible: kept)
+        mergeRemote([.init(folder: path, page: page, total: total, ts: ts)])
+    }
+
+    /// Several at once: one trim and one write for all of them.
+    private func mergeRemote(_ positions: [ProgressSync.Record]) {
+        var merged = entries
+        for pos in positions {
+            let cur = merged[pos.folder]
+            let kept = (cur?.page == pos.page && cur?.total == pos.total) ? cur?.lastVisible : nil
+            merged[pos.folder] = Entry(page: pos.page, total: pos.total, ts: pos.ts,
+                                       title: nil, lastVisible: kept)
+        }
+        adopt(merged)
     }
 
     private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?,
                        lastVisible: Int? = nil) {
-        entries[path] = Entry(page: page, total: total, ts: ts, title: title,
-                              lastVisible: lastVisible)
+        var next = entries
+        next[path] = Entry(page: page, total: total, ts: ts, title: title,
+                           lastVisible: lastVisible)
+        adopt(next)
+    }
+
+    private func adopt(_ next: ServerPathMap<Entry>) {
+        var next = next
         // cap 50 newest by ts (web behavior)
-        if entries.count > 50 {
-            let sorted = entries.sorted { $0.value.ts > $1.value.ts }
-            for (k, _) in sorted.dropFirst(50) { entries.removeValue(forKey: k) }
+        if next.count > 50 {
+            let sorted = next.sorted { $0.value.ts > $1.value.ts }
+            for (k, _) in sorted.dropFirst(50) { next.removeValue(forKey: k) }
         }
+        // Positions older than the ones kept change nothing: each sync
+        // would publish and write for them again.
+        guard next != entries else { return }
+        entries = next
         save()
     }
 
@@ -242,8 +262,9 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     /// Boot-time remote merge (`_syncRemoteProgressRun` in app.js):
-    /// pull → adopt remote if newer for its folder → push local newest if
-    /// it beats remote. Pull-fail does nothing (never clobber remote).
+    /// pull → adopt every remote position newer than this device's own for
+    /// its folder → push local newest if it beats remote. Pull-fail does
+    /// nothing (never clobber remote).
     /// Single-flight: a call made while a merge runs awaits that merge —
     /// only while the transport and scope it started with are current;
     /// a switch in between cancels it (`cancelSync`), so the next call
@@ -259,24 +280,47 @@ final class ReadingProgressStore: ObservableObject {
         if syncTask == task { syncTask = nil }
     }
 
+    /// Positions one page short of the end in a volume the reader has gone
+    /// on from (a sibling folder has a newer one). A last spread read to the
+    /// end is saved like that, and the wire has no `lastVisible` to tell it
+    /// from a page left over: taken up, every volume finished in spread mode
+    /// on another device came back as a card and a 続きから読む of its own.
+    private func leftBehind(among positions: [ProgressSync.Record]) -> ServerPathSet {
+        // Books at the top of the library are not volumes of one work.
+        func parent(_ path: String) -> String? {
+            let parent = ServerPath.parent(of: path)
+            return parent.isEmpty ? nil : parent
+        }
+        var newest: ServerPathMap<Int> = [:]
+        for (path, ts) in positions.map({ ($0.folder, $0.ts) })
+            + entries.map({ ($0.key, $0.value.ts) }) {
+            guard let parent = parent(path) else { continue }
+            newest[parent] = max(newest[parent] ?? .min, ts)
+        }
+        return ServerPathSet(positions.filter { pos in
+            guard pos.total > 2, pos.page == pos.total - 2,
+                  let parent = parent(pos.folder), let latest = newest[parent] else { return false }
+            return latest > pos.ts
+        }.map(\.folder))
+    }
+
     private func runSync() async {
         guard let sync else { return }
         let scope = lastScope
-        let (ok, pos) = await sync.pull()
+        let (ok, positions) = await sync.pull()
         // The transport or scope changed while pulling: this result
         // belongs to the previous server/account and must not be merged
         // into (or pushed from) the current one.
         guard ok, !Task.isCancelled, self.sync === sync,
               lastScope == scope else { return }
-        if let pos {
-            let local = entries[pos.folder]
-            if local == nil || local!.ts < pos.ts {
-                mergeRemote(path: pos.folder, page: pos.page,
-                            total: pos.total, ts: pos.ts)
-            }
-        }
+        // All of them, not only the newest: volumes finished on another
+        // device are what 次を読む and the read counts go by.
+        let left = leftBehind(among: positions)
+        mergeRemote(positions.filter { pos in
+            entries[pos.folder].map { $0.ts < pos.ts } ?? !left.contains(pos.folder)
+        })
         if let newest = entries.max(by: { $0.value.ts < $1.value.ts }),
-           newest.value.ts > (pos?.ts ?? 0) {
+           newest.value.ts > (positions.map(\.ts).max() ?? 0) {
             sync.push(.init(folder: newest.key, page: newest.value.page,
                             total: newest.value.total, ts: newest.value.ts))
         }

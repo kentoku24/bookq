@@ -32,6 +32,14 @@ enum WorkTitle {
         return (leaf.leaf, nil)
     }
 
+    /// Title and chapter in one line, for a sentence that must say which
+    /// volume it is about.
+    @MainActor
+    static func full(_ path: String, in library: LibraryStore?) -> String {
+        let names = of(path, in: library)
+        return [names.title, names.chapter].compactMap { $0 }.joined(separator: " ")
+    }
+
     static func lastComponent(_ path: String) -> String {
         path.split(separator: "/").last.map(String.init) ?? path
     }

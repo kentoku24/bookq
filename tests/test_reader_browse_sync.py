@@ -1214,17 +1214,66 @@ def test_follower_explicit_close_survives_stale_reject_snapshot(browser, server)
         ctx_l.close(); ctx_f.close()
 
 
+def _hold_inbound(pg):
+    """Queue the pair socket's inbound frames until _release_inbound()."""
+    pg.evaluate("""() => {
+      const ws = window.__wsConns.find(w => w.readyState === WebSocket.OPEN);
+      const deliver = ws.onmessage;
+      const held = window.__heldInbound = [];
+      ws.onmessage = (ev) => { held.push(ev); };
+      window.__releaseInbound = () => {
+        ws.onmessage = deliver;
+        held.splice(0).forEach((ev) => deliver.call(ws, ev));
+      };
+    }""")
+
+
+def _release_inbound(pg):
+    pg.evaluate("() => window.__releaseInbound()")
+
+
 def test_simultaneous_member_opens_use_server_serialized_opener(browser, server):
     """A5 contract: both members may open on different local paths at once;
     the first SET_ACTIVITY serialized by the server owns the browse generation
-    and its path seeds the shared mirror."""
+    and its path seeds the shared mirror.
+
+    "At once" means neither member has seen the other's open yet. Two
+    back-to-back evaluates do not guarantee that: the first open's mirror
+    can land on the second page before its evaluate runs, which then
+    overwrites the mirrored path without rendering or sending anything — a
+    state no user gesture produces, and one that lasts until that page next
+    scrolls or re-renders. Holding inbound frames across both opens makes
+    the overlap certain.
+    """
     ctx_l, pl, ctx_f, pf = _devs_diff_heights(browser, server)
     try:
         _open(pl, "long", "p005.png")
         _pair_now(pl, pf)
 
-        pl.evaluate("() => { window.currentBrowsePath = 'group'; window.openSidebar({explicit: true, source: 'user'}); }")
-        pf.evaluate("() => { window.currentBrowsePath = 'series'; window.openSidebar({explicit: true, source: 'user'}); }")
+        for p in (pl, pf):
+            _hold_inbound(p)
+        # Follower first, so a winner picked by role (the legacy leader-seeds
+        # rule) cannot pass for one picked by server order. The leader opens
+        # once the server has answered the follower — an answer both pages
+        # still hold unread.
+        open_at = (
+            "(path) => { window.currentBrowsePath = path;"
+            " window.openSidebar({explicit: true, source: 'user'}); }")
+        pf.evaluate(open_at, "series")
+        pf.wait_for_function(
+            "() => window.__heldInbound.some((ev) => {"
+            " const f = JSON.parse(ev.data);"
+            " return f.type === 'STATE' && f.browse === true; })",
+            timeout=15000)
+        pl.evaluate(open_at, "group")
+        for p in (pl, pf):
+            opens = [f for f in _sent(p, {"SET_ACTIVITY"})
+                     if f["payload"].get("state") == "selecting"]
+            assert len(opens) == 1, "both members must request the open"
+            assert p.evaluate("() => window.PairController.state.browse") is False
+        for p in (pl, pf):
+            _release_inbound(p)
+
         for p in (pl, pf):
             p.wait_for_function(
                 "() => window.PairController.state.phase === 'selecting'"
@@ -1234,20 +1283,14 @@ def test_simultaneous_member_opens_use_server_serialized_opener(browser, server)
 
         sl = pl.evaluate("() => window.PairController.state")
         sf = pf.evaluate("() => window.PairController.state")
-        assert sl["browseOpener"] == sf["browseOpener"]
+        assert sl["browseOpener"] == sf["browseOpener"] == sf["memberId"], \
+            "the first serialized open must own the generation"
         assert sl["browseGeneration"] == sf["browseGeneration"] >= 1
-        opener_page, winner_path = (
-            (pl, "group") if sl["browseOpener"] == sl["memberId"] else (pf, "series")
-        )
-        loser_page = pf if opener_page is pl else pl
-        assert _ui_syncs(opener_page), "server-elected opener must seed the mirror"
 
-        expected = winner_path
         for p in (pl, pf):
             p.wait_for_function(
-                "(path) => window.currentBrowsePath === path",
-                arg=expected, timeout=15000)
-        assert _browse_path(loser_page) == expected
+                "() => window.currentBrowsePath === 'series'", timeout=15000)
+        assert _ui_syncs(pf), "server-elected opener must seed the mirror"
     finally:
         ctx_l.close(); ctx_f.close()
 

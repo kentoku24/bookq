@@ -287,7 +287,7 @@ fn walk_dir(
     let mut ents = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?; // iterdir OSError → Python raises → fallback
-        if entry.file_name().as_bytes().first() == Some(&b'.') {
+        if crate::is_unlisted(&entry.file_name()) {
             continue;
         }
         let name = match std::str::from_utf8(entry.file_name().as_bytes()) {

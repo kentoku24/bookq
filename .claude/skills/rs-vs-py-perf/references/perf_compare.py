@@ -108,7 +108,7 @@ q = urllib.parse.quote
 out = {}
 print("== warm API ==")
 out["tree"] = run("v1/tree", "/api/v1/tree")
-out["folders_d1"] = run("v0/folders?depth=1", "/api/folders?depth=1")
+out["tree_d1"] = run("v1/tree?depth=1", "/api/v1/tree?depth=1")
 out["since"] = run("v1/tree?since=<gen>", f"/api/v1/tree?since={gen}", n=5)
 out["imglist_dir"] = run("v1/images?folder=<bigdir>", "/api/v1/images?folder=" + q(img_folder))
 if archive:

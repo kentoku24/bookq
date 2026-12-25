@@ -256,6 +256,52 @@ describe('progress keys (#375)', () => {
   });
 });
 
+describe('folders in a ZIP that go by another name now', () => {
+  // `潮風/第1話` in Shift JIS and `潮風` in UTF-8, as read before.
+  const SJIS = 'Æ¬òù/æµ1ÿb';
+  const UTF8 = 'µ╜«Θó¿';
+  const has = (...paths) => (path) => paths.includes(path);
+
+  beforeEach(() => { localStorage.clear(); delete globalThis.__BOOKQ_PROGRESS_USER__; });
+
+  it('nameNow undoes the old reading where the tree has the name', () => {
+    expect(OC.nameNow(`A/b.zip/${SJIS}`, has('A/b.zip/潮風/第1話'))).toBe('A/b.zip/潮風/第1話');
+    expect(OC.nameNow(`b.CBZ/${UTF8}`, has('b.CBZ/潮風'))).toBe('b.CBZ/潮風');
+    // `ﾗ` is 0xd7, for which the server wrote `║`, as for 0xba (`ｺ`).
+    expect(OC.nameNow('b.zip/║║', has('b.zip/ﾗｺ'))).toBe('b.zip/ﾗｺ');
+    // A Japanese name outside the archive was never misread.
+    expect(OC.nameNow(`棚/b.zip/${UTF8}`, has('棚/b.zip/潮風'))).toBe('棚/b.zip/潮風');
+  });
+
+  it('nameNow leaves everything else alone', () => {
+    const never = has();
+    for (const path of ['', null, 'A/b', 'b.zip', 'b.zip/ch 1', `A/${SJIS}`, `b.rar/${SJIS}`,
+      'b.zip/潮風', `b.zip/${SJIS}`]) {
+      expect(OC.nameNow(path, never)).toBeNull();
+    }
+    expect(OC.nameNow('b.zip/café', has('b.zip/café'))).toBeNull();
+  });
+
+  it('renameProgress keeps the newer of two positions', () => {
+    const at = (page, ts) => ({page, total: 9, ts});
+    const isThere = has('a.zip/潮風', 'b.zip/潮風', 'c.zip/潮風', 'd');
+    localStorage.setItem('bookq_progress', JSON.stringify({
+      [`a.zip/${UTF8}`]: at(1, 10),
+      [`b.zip/${UTF8}`]: at(2, 10), 'b.zip/潮風': at(3, 20),
+      [`c.zip/${UTF8}`]: at(4, 20), 'c.zip/潮風': at(5, 10),
+      d: at(6, 10), [`gone.zip/${UTF8}`]: at(7, 10),
+    }));
+    OC.renameProgress(isThere);
+    expect(JSON.parse(localStorage.getItem('bookq_progress'))).toEqual({
+      'a.zip/潮風': at(1, 10), 'b.zip/潮風': at(3, 20), 'c.zip/潮風': at(4, 20),
+      d: at(6, 10), [`gone.zip/${UTF8}`]: at(7, 10),
+    });
+    localStorage.setItem('bookq_progress', '{broken');
+    OC.renameProgress(isThere);
+    expect(localStorage.getItem('bookq_progress')).toBe('{broken');
+  });
+});
+
 describe('wipeTargets / wipeClientData (account data hygiene)', () => {
   // Minimal CacheStorage stub — happy-dom does not provide `caches`.
   // name -> array of entry keys; delete() removes the whole cache.

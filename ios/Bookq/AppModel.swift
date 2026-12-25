@@ -83,7 +83,8 @@ final class AppModel: ObservableObject {
         })
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
-        apiProvider: { [weak self] in self?.api })
+        apiProvider: { [weak self] in self?.api },
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
     /// Global search (search/facets.js equivalent) + local folder names.
     private(set) lazy var search = SearchModel(
         apiProvider: { [weak self] in self?.api },
@@ -509,6 +510,7 @@ final class AppModel: ObservableObject {
         Task {
             await library?.load()
             library?.startPolling()
+            ImageRetry.shared.networkReturned()
             await visibility.refresh()
             await search.loadFacets()
             if search.active { await search.search() }
@@ -598,11 +600,9 @@ final class AppModel: ObservableObject {
             // probe was out: the boot() that came with it owns the phase.
             guard api === self.api else { return }
             // Account switch — the previous user's per-account state
-            // (visibility, offline records) must not bleed through. The
-            // store itself knows the previous owner (auth.user is nil
-            // until now): a same-account reboot must keep its cached
-            // snapshot.
-            visibility.accountChanged(knownOwner: auth.user?.email)
+            // (visibility, offline records) must not bleed through; a
+            // same-account reboot keeps its cached snapshot.
+            visibility.accountChanged(to: browseScope)
             offline.scopeChanged()
             progress.scopeChanged()
             // A 401 during the probe refreshes the token, which can swap
@@ -712,7 +712,7 @@ final class AppModel: ObservableObject {
         configureAPI()
         // A different account signing in must not inherit the previous
         // owner's hidden roots or offline records.
-        visibility.accountChanged(knownOwner: auth.user?.email)
+        visibility.signedIn(to: browseScope)
         offline.scopeChanged()
         progress.scopeChanged()
         phase = .ready

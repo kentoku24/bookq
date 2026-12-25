@@ -172,9 +172,8 @@ private struct DownloadsList: View {
             // Not role .destructive in the swipe: that animates the row
             // away before the confirmation is answered.
             Button(role: tinted ? nil : .destructive) {
-                pendingDelete = OfflineDeleteRequest(
-                    path: group.key, leaves: group.leaves,
-                    title: WorkTitle.of(group.key, in: library).title, bytes: group.bytes)
+                pendingDelete = .make(path: group.key, leaves: group.leaves,
+                                      offline: offline, library: library)
             } label: {
                 Label("削除", systemImage: "trash")
             }
@@ -204,15 +203,11 @@ private struct DownloadsList: View {
         let active = activeDownloads(key: group.key)
         if !active.isEmpty {
             DownloadRowProgress(paths: active)
-        } else if group.isComplete {
-            Label("完了", systemImage: "checkmark.circle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.green)
         } else {
-            Label("一部 \(Int((group.fraction * 100).rounded()))%",
-                  systemImage: "circle.lefthalf.filled")
+            Label(group.stateText, systemImage: group.isComplete
+                  ? "checkmark.circle.fill" : "circle.lefthalf.filled")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.accent)
+                .foregroundStyle(group.isComplete ? Color.green : Theme.accent)
         }
     }
 
@@ -231,16 +226,12 @@ private struct DownloadsList: View {
                                                  scale: displayScale))
     }
 
-    /// Opens the newest unfinished leaf of the work, else its first leaf —
-    /// a series folder has no pages of its own to open.
+    /// Opens the volume the series screen's button would, among the ones
+    /// downloaded — a series folder has no pages of its own to open.
     private func open(_ group: DownloadGroup, sourceID: String) {
-        let target = group.leaves
-            .compactMap { leaf in progress.entries[leaf].map { (leaf, $0) } }
-            .filter { $0.1.total > 0 && !$0.1.isFinished }
-            .max { $0.1.ts < $1.1.ts }?.0
-            ?? group.leaves.first
-        guard let target else { return }
-        model.openWork(target, sourceID: sourceID)
+        guard let target = SeriesHeader.opening(leaves: group.leaves,
+                                                entry: { progress.entries[$0] }) else { return }
+        model.openWork(target.path, fromStart: target.fromStart, sourceID: sourceID)
     }
 }
 
