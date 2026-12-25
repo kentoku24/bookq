@@ -67,16 +67,23 @@ final class VisibilityStore: ObservableObject {
     /// epoch went stale are discarded so the old owner's snapshot can
     /// never re-apply after the reset.
     private var accountEpoch = 0
+    /// The "host|email" scope the snapshot in hand belongs to; nil without
+    /// one, or when its file does not say.
+    private var snapshotScope: String?
     private var topLevel: Set<String> = []
 
     private let apiProvider: () -> BookqAPI?
+    private let scopeProvider: () -> String
     private let fm = FileManager.default
     private let cacheDir: URL
 
     /// `apiProvider` resolved per call (survives API-client rebuilds).
     /// `cacheDir` injectable for tests.
-    init(apiProvider: @escaping () -> BookqAPI?, cacheDir: URL? = nil) {
+    init(apiProvider: @escaping () -> BookqAPI?,
+         scopeProvider: @escaping () -> String = { "anon|anon" },
+         cacheDir: URL? = nil) {
         self.apiProvider = apiProvider
+        self.scopeProvider = scopeProvider
         self.cacheDir = cacheDir ?? fm.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask)[0]
             .appendingPathComponent("visibility", isDirectory: true)
@@ -88,6 +95,9 @@ final class VisibilityStore: ObservableObject {
     private struct CacheEnv: Codable {
         var v: Int
         var owner: String
+        /// The app's "host|email" scope it was saved for. Absent in files
+        /// written before it was kept.
+        var scope: String?
         var revision: Int
         var hiddenRoots: [String]
     }
@@ -110,7 +120,7 @@ final class VisibilityStore: ObservableObject {
     private func writeCache() {
         guard let owner else { return }
         try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        let env = CacheEnv(v: 1, owner: owner, revision: revision,
+        let env = CacheEnv(v: 1, owner: owner, scope: snapshotScope, revision: revision,
                            hiddenRoots: Array(hiddenRoots))
         if let d = try? JSONEncoder().encode(env) {
             try? d.write(to: cacheURL(for: owner), options: .atomic)
@@ -122,13 +132,15 @@ final class VisibilityStore: ObservableObject {
     /// not stay applied (they'd leak or wrongly hide roots) while the
     /// new account's snapshot is pending. Reset to fail-closed loading;
     /// the next refresh()/cache-restore repopulates for the new owner.
-    /// `knownOwner` skips the reset when the resolved account matches
-    /// the restored owner — at cold boot auth.user is nil until /me
-    /// resolves, and wiping there would discard the same account's
-    /// cached snapshot it exists to serve.
-    func accountChanged(knownOwner: String? = nil) {
-        guard owner != knownOwner else { return }
+    /// `scope` ("host|email") skips the reset when the snapshot in hand
+    /// belongs to it: the boot probe and a re-login announce the same
+    /// account, and wiping there would discard the cached snapshot just
+    /// when a dropped link leaves nothing else to judge by. Not compared
+    /// with `owner`: that is an id only the server can compute.
+    func accountChanged(to scope: String? = nil) {
+        guard scope == nil || snapshotScope != scope else { return }
         owner = nil
+        snapshotScope = nil
         revision = 0
         hasSnapshot = false
         appliedSig = ""
@@ -150,6 +162,13 @@ final class VisibilityStore: ObservableObject {
         objectWillChange.send()
     }
 
+    /// A sign-in: 全表示 does not outlive the session it was turned on in,
+    /// also when the same account comes back and keeps its snapshot.
+    func signedIn(to scope: String) {
+        showAll = false
+        accountChanged(to: scope)
+    }
+
     /// Same-owner cached snapshot applies immediately (read-only intent
     /// until the GET resolves) — visibility.js init() equivalent.
     private func restoreCached() {
@@ -157,8 +176,12 @@ final class VisibilityStore: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let cached = readCache(owner: raw) else { return }
+        // Saved for another account or server (one it was switched away
+        // from before the new one's snapshot landed).
+        if let scope = cached.scope, scope != scopeProvider() { return }
         applySnapshot(owner: cached.owner, revision: cached.revision,
                       roots: cached.hiddenRoots, cache: false)
+        snapshotScope = cached.scope
         status = .readonly
         readOnly = true
     }
@@ -196,7 +219,10 @@ final class VisibilityStore: ObservableObject {
         }
         hasSnapshot = true
         appliedSig = newSig
-        if cache { writeCache() }
+        if cache {
+            snapshotScope = scopeProvider()
+            writeCache()
+        }
         if changed || force { objectWillChange.send() }
         return changed
     }

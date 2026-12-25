@@ -151,18 +151,56 @@ final class VisibilityStoreTests: XCTestCase {
         XCTAssertFalse(store.isVisible("work"))
     }
 
-    /// Review fix — cold boot resolves /me AFTER the cached snapshot is
-    /// restored, so auth.user is nil; accountChanged(knownOwner:) must
-    /// keep the snapshot when the account matches, reset only on a real
-    /// owner change.
-    func testAccountChangedKeepsSameOwnerSnapshot() {
-        apply(owner: "o1", rev: 3, roots: ["secret"])
-        store.accountChanged(knownOwner: "o1")
+    /// The boot probe and a login announce the account by the app's own
+    /// "host|email" scope; the snapshot's `owner` is an opaque id only the
+    /// server can compute (an HMAC of the address). The same account keeps
+    /// its hidden folders — dropped, they showed on the shelf, in Downloads
+    /// and in the search once the link was gone before the next GET — and
+    /// another account starts from nothing.
+    func testAccountChangedKeepsTheSameAccountsSnapshot() {
+        var scope = "x.example|a@x.example"
+        let store = VisibilityStore(apiProvider: { nil }, scopeProvider: { scope }, cacheDir: dir)
+        store.testApply(owner: "u-5f2c9e", revision: 3, roots: ["secret"])
+        store.accountChanged(to: scope)
         XCTAssertTrue(store.hasSnapshot)
         XCTAssertEqual(store.guardPath("secret"), .hidden)
-        store.accountChanged(knownOwner: "o2")
+        XCTAssertFalse(store.failOpen(isOnline: false), "still known without a link")
+
+        scope = "x.example|b@x.example"
+        store.accountChanged(to: scope)
         XCTAssertFalse(store.hasSnapshot)
         XCTAssertEqual(store.guardPath("secret"), .pending)
+    }
+
+    /// Signing in starts with the hidden works hidden, also for the account
+    /// whose list of them is kept.
+    func testSigningInAgainEndsShowAll() {
+        let mine = "x.example|a@x.example"
+        let store = VisibilityStore(apiProvider: { nil }, scopeProvider: { mine }, cacheDir: dir)
+        store.testApply(owner: "u-5f2c9e", revision: 3, roots: ["secret"])
+        store.showAll = true
+        store.accountChanged(to: mine)      // the boot probe
+        XCTAssertTrue(store.showAll)
+        store.signedIn(to: mine)
+        XCTAssertFalse(store.showAll)
+        XCTAssertTrue(store.isHidden("secret"), "the list is kept")
+    }
+
+    /// The same across a launch: the saved snapshot comes back for the
+    /// account it was saved for, and only for that one.
+    func testSavedSnapshotBelongsToTheAccountItWasSavedFor() {
+        let mine = "x.example|a@x.example"
+        VisibilityStore(apiProvider: { nil }, scopeProvider: { mine }, cacheDir: dir)
+            .testApply(owner: "u-5f2c9e", revision: 3, roots: ["secret"])
+
+        let relaunched = VisibilityStore(apiProvider: { nil }, scopeProvider: { mine }, cacheDir: dir)
+        relaunched.accountChanged(to: mine)      // the boot probe answered
+        XCTAssertTrue(relaunched.isHidden("secret"))
+        XCTAssertTrue(relaunched.hasSnapshot)
+
+        let other = VisibilityStore(apiProvider: { nil },
+                                    scopeProvider: { "y.example|a@x.example" }, cacheDir: dir)
+        XCTAssertFalse(other.hasSnapshot, "another server's list")
     }
 
     // MARK: cached restore
