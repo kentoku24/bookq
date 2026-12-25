@@ -206,6 +206,93 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// Wait until the turn probe (`-uitestTurnProbe`) shows `probe`.
+    private func expectTurns(_ probe: String, within timeout: TimeInterval = 10,
+                             file: StaticString = #filePath, line: UInt = #line) {
+        let pager = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND value CONTAINS %@", "readerPager", probe)).firstMatch
+        app.assertExists(pager, within: timeout,
+                         "\(String(describing: element("readerPager").value)) is not \(probe)",
+                         file: file, line: line)
+    }
+
+    /// The switch in the reader's settings changes how the open book turns:
+    /// sliding, paper, and sliding again. The probe tells one from the other.
+    func testPaperSwitchChangesTheOpenBook() throws {
+        app.terminate()
+        UITestSupport.launch(app, extraArguments: ["-uitestTurnProbe"], paper: false)
+        openVol1Reader()
+        expectCounter("1 / 3")
+        func switchPaper(to value: String, line: UInt = #line) {
+            app.buttons["readerSettingsBtn"].tap()
+            let row = app.switches["readerPrefPaperPageTurn"]
+            app.assertExists(element("readerSettings"), within: 10, line: line)
+            // Below the fold: the first swipe opens the sheet fully.
+            for _ in 0..<5 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .slow) }
+            app.assertExists(row, within: 5, "no switch for the paper", line: line)
+            row.switches.firstMatch.tap()
+            let switched = app.switches.matching(NSPredicate(
+                format: "identifier == %@ AND value == %@", "readerPrefPaperPageTurn", value)).firstMatch
+            app.assertExists(switched, within: 5, "the switch did not move", line: line)
+            app.buttons["readerSettingsDone"].tap()
+            app.assertGone(element("readerSettings"), within: 10, line: line)
+        }
+
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        expectTurns("paper:0、slid:1")
+        switchPaper(to: "1")
+        // Until the shaders are compiled the pages go on sliding.
+        expectTurns("style:paper", within: 60)
+        expectCounter("2 / 3")
+        tap(atX: 0.15)
+        expectCounter("3 / 3")
+        expectTurns("paper:1、slid:2")
+        // The finger has the paper too: a slow drag to the left turns back.
+        let pager = element("readerPager")
+        pager.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.5))
+            .press(forDuration: 0.05,
+                   thenDragTo: pager.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)),
+                   withVelocity: 150, thenHoldForDuration: 0.4)
+        expectCounter("2 / 3")
+        switchPaper(to: "0")
+        expectTurns("style:strip")
+        // Back on page 1, where the next test resumes.
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
+        expectTurns("paper:1、slid:3")
+    }
+
+    /// Landscape: two pages side by side, and the sheet of paper between two
+    /// spreads has a page on either face. Tap, tap back, and a finger all
+    /// turn it.
+    func testSpreadTurnsAsPaperInLandscape() throws {
+        app.terminate()
+        UITestSupport.launch(app, extraArguments: ["-uitestTurnProbe"], paper: true)
+        openVol1Reader()
+        expectTurns("style:paper", within: 60)
+        expectCounter("1 / 3")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        let spread = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "readerSpreadToggle", "オン")).firstMatch
+        app.assertExists(spread, within: 10, "landscape did not open the spread view")
+        tap(atX: 0.15)
+        expectCounter("3 / 3")
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
+        let pager = element("readerPager")
+        pager.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.6))
+            .press(forDuration: 0.05,
+                   thenDragTo: pager.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.55)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        expectCounter("3 / 3")
+        // Back on page 1, where the next test resumes.
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
+        expectTurns("paper:3、slid:3")
+    }
+
     func testReaderCloseReturnsToBrowse() throws {
         openVol1Reader()
         app.buttons["readerClose"].tap()

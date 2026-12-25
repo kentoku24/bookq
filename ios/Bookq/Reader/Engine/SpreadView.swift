@@ -1,10 +1,8 @@
 import BookqCore
 import UIKit
 
-/// One slot of the paging strip: 1–2 pages fitted into the slot with
-/// `ReaderWork.spreadFit` (shared height, width = ar × h, 5 pt gap) and
-/// centred. In right-to-left books the spread's first page sits on the
-/// right, as on paper.
+/// One slot of the paging strip: 1–2 pages placed in the slot by
+/// `SpreadPlacement`, as the page curl places them too.
 ///
 /// The slot is wider than the visible page area by `horizontalInset` on
 /// each side — the gutter between neighbouring spreads while swiping, or
@@ -24,6 +22,9 @@ final class SpreadView: UIView {
         var horizontalInset: CGFloat
         var frameColor: UIColor
     }
+
+    /// A page has another bitmap on screen.
+    var onDisplay: ((_ page: Int) -> Void)?
 
     private(set) var spreadIndex = -1
     private(set) var pages: [Int] = []
@@ -76,6 +77,7 @@ final class SpreadView: UIView {
             view.onAspectRatio = { [weak self] ratio in
                 onAspectRatio(page, ratio, self?.aspectRatios[safe: i])
             }
+            view.onDisplay = { [weak self] in self?.onDisplay?(page) }
             view.setRequest(content.requests[safe: i] ?? nil, pipeline: pipeline,
                             priority: priority)
         }
@@ -108,6 +110,15 @@ final class SpreadView: UIView {
         !pageViews.isEmpty && pageViews.allSatisfy { $0.showsOwnImage }
     }
 
+    /// The bitmap on screen for `page`, if this spread has it.
+    func displayedImage(ofPage page: Int) -> UIImage? {
+        pages.firstIndex(of: page).flatMap { pageViews[safe: $0]?.displayedImage }
+    }
+
+    func finishFades() {
+        for view in pageViews { view.finishFade() }
+    }
+
     /// Some page lies at least partly inside `rect` of `view` — on screen
     /// when `rect` is the viewport (the perf monitor's "visible").
     func hasPage(inside rect: CGRect, of view: UIView) -> Bool {
@@ -129,6 +140,7 @@ final class SpreadView: UIView {
 
     func prepareForReuse() {
         for view in pageViews { view.prepareForReuse() }
+        onDisplay = nil
         spreadIndex = -1
         pages = []
         aspectRatios = []
@@ -137,24 +149,11 @@ final class SpreadView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let box = bounds.insetBy(dx: style.horizontalInset, dy: 0)
-        guard box.width > 0, box.height > 0, !pageViews.isEmpty,
-              aspectRatios.count == pageViews.count else { return }
+        guard aspectRatios.count == pageViews.count else { return }
         let scale = max(traitCollection.displayScale, 1)
-        let gap = ReaderSession.pageGap(scale: scale)
-        let fit = ReaderWork.spreadFit(ars: aspectRatios, gap: gap, in: box.size)
-        func align(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
-        var x = box.minX + (box.width - fit.width) / 2
-        let y = align(box.minY + (box.height - fit.height) / 2)
-        let height = align(fit.height)
-        // Left-to-right placement order: manga puts the first page right.
-        let order = style.direction == .rightToLeft
-            ? Array(pageViews.indices.reversed()) : Array(pageViews.indices)
-        for i in order {
-            let width = aspectRatios[i] * fit.height
-            let minX = align(x)
-            pageViews[i].frame = CGRect(x: minX, y: y, width: align(x + width) - minX,
-                                        height: height)
-            x += width + gap
-        }
+        let frames = SpreadPlacement.frames(aspectRatios: aspectRatios, direction: style.direction,
+                                            in: box, gap: ReaderSession.pageGap(scale: scale),
+                                            scale: scale)
+        for (view, frame) in zip(pageViews, frames) { view.frame = frame }
     }
 }

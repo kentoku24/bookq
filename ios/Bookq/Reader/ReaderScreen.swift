@@ -76,6 +76,7 @@ private struct ReaderSessionView: View {
             background.color
                 .ignoresSafeArea()
             ReaderEngineView(session: session, background: background,
+                             paperPageTurn: session.prefs.paperPageTurn,
                              isCovered: session.overviewPresented || session.settingsPresented,
                              onClose: close)
                 .ignoresSafeArea()

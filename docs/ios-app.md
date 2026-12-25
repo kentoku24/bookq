@@ -38,6 +38,10 @@ xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
 プロジェクトは PBXFileSystemSynchronizedRootGroup（フォルダ自動同期）なので
 `Bookq/` 配下にファイルを置くだけでビルド対象になる。
 
+紙のめくりのシェーダ（`PageCurl.metal`）のビルドには Metal のコンパイラが要る。Xcode には
+入っていないので、`missing Metal Toolchain` で止まったら 1 回だけ
+`xcodebuild -downloadComponent MetalToolchain` を実行する（CI は無ければ自分で取得する）。
+
 実機へは `scripts/ios-device-deploy.sh`（既定は開発版 `dev.bookq.reader.dev`、
 `--prd` で通常版）。ビルドした .app の `CFBundleIdentifier` を読み、狙った
 variant と違えば install・launch をせずに止める — override の取り違えで開発版の
@@ -242,7 +246,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗・フォルダ名検索 |
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
-| `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
+| `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ。`Engine/Curl/` が紙のめくり）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 | `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
 
@@ -253,6 +257,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 ```
 ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
  ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
+ │                  帯 (UIScrollView)。紙のめくりがオンなら、めくっている間だけ PageCurl (Metal) を重ねる
  ├ ReaderChrome     SwiftUI クローム (縦: 上バー+下スクラバー / 横: 左右レール)
  ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
  └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
@@ -264,9 +269,60 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 純粋ロジック（`PagerStrip` の RTL/LTR スロット計算と指を離したときの行き先、
 `PagerSpring` のめくりのばね、`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、
 `PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift` にあり、`swift test` で
-検証する。
+検証する。紙のめくりの形と動き（`PaperFold`・`CurlBook`・`LeafLayout`）も BookqCore に
+ある。
 
-### ページ送り
+### 紙のページめくり（`Reader/Engine/Curl/`）
+
+設計: `docs/superpowers/specs/2026-12-25-ios-page-curl-design.md`
+
+- **feature flag `ReaderPreferences.paperPageTurn`（既定オフ）で切り替える。** オフなら下の
+  「ページ送り（帯）」だけが動き、紙のビューもジェスチャも作らず、シェーダもコンパイルしない。
+  - 切り替え: 読書設定・アプリの設定の「操作 → 紙のようにめくる」。開いている本にもその場で効く
+    （`ReaderPagerController.apply(paperPageTurn:)` → 帯の組み直し → `layoutCurl` が紙を用意するか外す）。
+  - 起動引数でも切り替えられる: `-bookq.reader.paperPageTurn '<true/>'`（保存した値より優先。
+    `YES` や `1` は文字列として届くので効かない）。
+  - UI テスト全体を紙で流す: `TEST_RUNNER_BOOKQ_UI_TEST_PAPER=1 xcodebuild test …`。CI は既定の
+    オフで流し、紙は `testPaperSwitchChangesTheOpenBook`・`testSpreadTurnsAsPaperInLandscape` が見る。
+  - 既定をオンにするときは `paperPageTurn` の初期値を変える。
+- オンのとき、ページは紙としてめくれる。指でつまんだ紙が付いてきて、途中で戻せる。飛んでいる紙と
+  逆向きに引けばその紙をつかみ直し、同じ向きなら次の紙をつまむ。タップ・キー・
+  VoiceOver では紙が 1 枚めくれ、連打では着地を待たずに次の紙が続く（同時に 6 枚まで）。
+- **止まっている間は下の「ページ送り」の帯がそのまま画面に出ていて、紙の描画は無い。**
+  めくり始めに、画面全体を覆う `CurlOverlayView`（`CAMetalLayer`）を重ね、帯はその下で
+  すぐに行き先へ動かしておく。最後の紙が着地したら重ねたビューを隠す。ズーム・再デコード・
+  スピナー・再読み込み・VoiceOver は帯の側だけが持つ。
+- 重ねる最初のコマは `presentsWithTransaction` で出し、ビューの表示と帯の移動を同じ画面更新に
+  そろえる。分けると、行き先のページや前回のめくりの絵が 1 コマだけ見える。着地したときの絵は
+  帯と同じ（ページの位置は両方とも `SpreadPlacement` で決める。`CurlRendererTests`・
+  `PageCurlTests` で固定）。
+- オンでも、次のときは紙にせず、下の「ページ送り」の帯がめくる（`ReaderPagerController.curlsPages`）:
+  Reduce Motion（タップは即時、指では滑る）、横向き単ページの隣ページ表示（`landscapePeek`）、シェーダを使えない端末、
+  シェーダのコンパイルが終わるまで（初回だけ。メインスレッドでは待たない）。
+- 紙の形（`PaperFold`）: 平らな部分・曲がり・裏返った部分の 3 つ。曲がりは、紙を 2 枚の板で
+  挟んだときの弾性曲線（曲率 ∝ √sin φ）。円筒にすると、平らな部分との境目に筋が出る。綴じ目は
+  どう引いても浮かない（着地に近づくほど折り目は綴じ目と平行になり、曲がりは小さくなる）。
+- 紙の順番と動き（`CurlBook`）: 臨界減衰ばね（ω = 12.5）。タップから約 0.12 秒で真ん中を越え、
+  約 0.4 秒で平らになる。紙どうしは追い越さない。1 ページだけの見開き（表紙・章末）は、着く紙の
+  裏と次に出る紙の表の両方に載るので、着地してから次の紙を出す。3 見開き以上の移動は 1 枚の紙で
+  めくる。
+- 表と裏（`LeafLayout`）: 見開きでは裏に次の見開きの 1 ページ目が載る。単ページでは裏は白紙で、
+  表が薄く透ける。綴じ目は画面の端。大きさの違うページの間では、紙の大きさをめくりながら変える。
+- 指を離したときに進むか戻るかは、下の帯と同じ規則（`PageTurnMath.commitDirection`）。規則で決まらない
+  弱いフリックは、離したときの横速度が 200pt/s を超えればその向きへめくる（帯では UIKit のページングが
+  めくっている操作。`PageCurl.commit`）。本の両端ではページ全体が抵抗つきで少しずれて戻る。
+- 描画（`PageCurl.metal`・`CurlRenderer`）: 1 回の描画パス、4× MSAA、奥行きバッファなし（奥から
+  順に描く。重なった紙は同じ高さになるので、奥行きで比べるとちらつく）。頂点シェーダが紙を曲げ、
+  フラグメントシェーダが陰影と、飛んでいる全部の紙の影を式で計算する。色は符号化された値のまま
+  扱う（線形にして縮小すると、帯と入れ替わる瞬間にスクリーントーンの濃さが変わる）。
+- テクスチャ（`CurlTextureStore`）: 帯が表示しているデコード済みの画像から、前後 1 見開きぶんを
+  止まって 0.12 秒後に別スレッドで作っておく。メモリ警告で捨て、次のめくりで作り直す。
+- 画面を離れる・アプリが非アクティブになる・ピンチを始める・一覧や設定を開く・画面の大きさが
+  変わるときは、飛んでいる紙をその場で着地させる。
+
+### ページ送り（帯）
+
+止まっているときの表示と、紙のめくりがオフのとき（既定）や紙にしないときのめくり。
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
   OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 1px`
@@ -282,7 +338,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   短いドラッグでめくれる）。`isPagingEnabled` のまま `scrollViewWillEndDragging` で
   `targetContentOffset` だけを差し替え、規則が確定しないときは UIKit のページングに
   任せる。
-- タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
+- 紙にしないときのタップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
   （`PagerSpring`、ω = 24。1 見開きが約 0.25 秒で見た目上着地し、約 0.35〜0.45 秒で
   止まる）で動かす。1 ステップは厳密解で、表示リンクが詰まっても 1 回に進めるのは
   1/30 秒ぶんまで（跳ばない）。連打は 1 回ごとに目標 spread を 1 つ進め、走っている
@@ -436,7 +492,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 | direction | rtl | 読む方向。切り替えると tapForwardLeft も追従 |
 | landscapeSpread | true | 横向きで見開き |
 | tapForwardLeft | true | 左タップで次へ |
-| pageTurnAnimation | true | タップ・キーのめくりをアニメーションする |
+| pageTurnAnimation | true | タップ・キーのめくりをアニメーションする（紙のめくりがオンなら、これがオフでも指で引いた紙は付いてくる） |
+| paperPageTurn | false | 紙のページめくり（feature flag、試験中）。オフなら帯が横に滑る |
 | keepScreenOn | true | 読書中は消灯しない |
 | landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
 | background | black | black / gray / white |
@@ -722,7 +779,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
 
 | 区間（HUD の名前） | 始まり | 終わり |
 |---|---|---|
-| めくり（`turn`）— 入力への応答 | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム。着地は含まない（タップ・キー・VoiceOver ではばねの着地、約 0.25 秒。上の「めくり」の節。スワイプではページングの減速の着地） |
+| めくり（`turn`）— 入力への応答 | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`PageCurl.dragEnded`、帯では `scrollViewWillEndDragging`。着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム。着地は含まない（紙が平らになるまで約 0.4 秒。帯では、タップ・キー・VoiceOver はばねの着地、約 0.25 秒、スワイプはページングの減速の着地） |
 | 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
 | 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
 | hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |
@@ -736,6 +793,9 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   フェードイン（0.15 秒）は始まったフレームで数える。横向きの隣ページ表示
   （`landscapePeek`）では行き先が最初から余白に見えているので、warm のめくりは
   次のフレームで終わる。
+- 紙がめくれている間は、行き先のページが重ねた絵の中に 1pt 以上見え、そのテクスチャが
+  あることを「画面内」とする（`PageCurl.shows`）。下の帯は最初から行き先にいるので、
+  それで判定すると必ず入力の次のフレームになってしまう。
 - 帯を組んだ直後（`layoutStrip` の最後）にも開くの終わりを判定する。その前に帯の
   中の spread のページの frame を決める（`pagerScrollView.layoutIfNeeded()`。計測が
   有効なときだけ。決めなくても同じレイアウトパスの中で決まるので、出るフレームは
@@ -847,9 +907,22 @@ p95 749 ms だった（その回は入力が巻の終わりを越え、読了カ
 | 表紙 | 29（warm 16、cold 13） | 31.8 ms | 1387 ms | warm p95 33 ms、cold p50 432 ms・p95 1388 ms |
 | hitch | 104 | 34.4 ms | 139.4 ms | 58.6 ms/s |
 
-1 秒に 1 回ほどのめくりでは先読みが間に合い、どの回も入力の次のフレームで行き先が映り始めた（ばねの着地はその約 0.25 秒後）。
+1 秒に 1 回ほどのめくりでは先読みが間に合い、どの回も入力の次のフレームで行き先が映り始めた（ばねの着地はその約 0.25 秒後。紙のめくりを入れる前の、帯が滑るめくりでの計測）。
 cold のめくりを測るには先読みより速くめくる必要があり、XCUITest の入力の間隔
 （約 1 秒）ではほぼ起きない。実機で指で速くめくるときに測る。
+
+紙のめくり（`paperPageTurn` オン）では（2026-12-25）、同じ木と同じ操作を iPhone 18 Pro シミュレータ（iOS 27.2、60Hz、
+Debug ビルド、load average は直近 1 分で 10、5 分で 46）で測った値。応答は帯のときと変わらない。
+
+| 区間 | 件数 | p50 | p95 | 備考 |
+|---|---|---|---|---|
+| めくり | 40（warm 40、cold 0、捨てた 0） | 15.8 ms | 15.9 ms | 最大 32.4 ms |
+| 開く | 1 | 105 ms | — | |
+| hitch | 119 | 36.2 ms | 105.7 ms | 60.6 ms/s |
+
+めくっている間の 1 コマの描画は、同じ描画コードを Apple Silicon の Mac で動かして測ると、CPU が 0.06 ms、
+GPU が iPhone の画面で中央値 0.7 ms、iPad 13 インチの見開きで 1.5 ms（紙が 4 枚重なって最大 4.5 ms）。
+実機では測っていない。
 
 ## オフラインDL（web parity: `offline-core.js` + `storeAdapter.js`）
 
