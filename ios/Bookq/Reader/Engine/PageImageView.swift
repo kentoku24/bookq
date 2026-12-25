@@ -29,6 +29,9 @@ final class PageImageView: UIView {
 
     /// Real aspect ratio (w/h) of the page once a bitmap is known.
     var onAspectRatio: ((CGFloat) -> Void)?
+    /// The source page's pixel dimensions once a bitmap is known (a slice
+    /// reports the whole page's dimensions, so long-strip detection uses it).
+    var onPixelSize: ((CGSize) -> Void)?
 
     private let imageView = UIImageView()
     private let spinner = UIActivityIndicatorView(style: .medium)
@@ -180,6 +183,7 @@ final class PageImageView: UIView {
         activeRequest = nil
         resolutionFactor = 1
         onAspectRatio = nil
+        onPixelSize = nil
         clearImage()
     }
 
@@ -314,6 +318,9 @@ final class PageImageView: UIView {
             imageView.layer.removeAllAnimations()
             imageView.alpha = 1
         }
+        // Report the dimensions first: the ratio callback must already see
+        // that a long-strip page is a long strip (and not pollute lastAR).
+        onPixelSize?(image.sourcePixelSize)
         onAspectRatio?(image.aspectRatio)
     }
 

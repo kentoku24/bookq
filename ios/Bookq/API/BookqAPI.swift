@@ -305,6 +305,61 @@ final class BookqAPI: Sendable {
         return try decode(ImagesResponse.self, data, resp)
     }
 
+    // MARK: - Works and book facts
+
+    /// GET /api/v1/works — works, volumes and parts. `hiddenOnly` adds
+    /// `?hidden=only`; `etag` sends If-None-Match and 304 answers
+    /// `.notModified` (the caller reuses the listing it kept).
+    func works(hiddenOnly: Bool = false, etag: String? = nil) async throws -> WorksResult {
+        var query: [URLQueryItem] = []
+        if hiddenOnly { query.append(URLQueryItem(name: "hidden", value: "only")) }
+        var headers: [String: String] = [:]
+        if let etag { headers["If-None-Match"] = etag }
+        let (data, resp) = try await send(makeRequest(
+            path: "api/v1/works", query: query, headers: headers))
+        switch resp.statusCode {
+        case 304:
+            return .notModified
+        case 401, 403:
+            throw APIError.unauthorized(status: resp.statusCode)
+        case 200..<300:
+            do {
+                let listing = try JSONDecoder().decode(WorksListing.self, from: data)
+                return .listing(listing, etag: resp.value(forHTTPHeaderField: "ETag"))
+            } catch {
+                throw APIError.decode(error)
+            }
+        default:
+            throw APIError.status(resp.statusCode)
+        }
+    }
+
+    /// GET /api/v1/book?path=… — the volume's full page list and facts.
+    func bookFacts(path: String, etag: String? = nil,
+                   wait: Int? = nil) async throws -> BookFactsResult {
+        var query = [URLQueryItem(name: "path", value: path)]
+        if let wait { query.append(URLQueryItem(name: "wait", value: String(wait))) }
+        var headers: [String: String] = [:]
+        if let etag { headers["If-None-Match"] = etag }
+        let (data, resp) = try await send(makeRequest(
+            path: "api/v1/book", query: query, headers: headers))
+        switch resp.statusCode {
+        case 304:
+            return .notModified
+        case 401, 403:
+            throw APIError.unauthorized(status: resp.statusCode)
+        case 200..<300:
+            do {
+                let facts = try JSONDecoder().decode(BookFacts.self, from: data)
+                return .facts(facts, etag: resp.value(forHTTPHeaderField: "ETag"))
+            } catch {
+                throw APIError.decode(error)
+            }
+        default:
+            throw APIError.status(resp.statusCode)
+        }
+    }
+
     // MARK: - Image URLs
 
     /// Build a URL from an *already-encoded* path (via ImageURL.encodePath).
@@ -520,6 +575,16 @@ final class BookqAPI: Sendable {
             throw APIError.status(resp.statusCode)
         }
     }
+}
+
+enum WorksResult {
+    case listing(WorksListing, etag: String?)
+    case notModified
+}
+
+enum BookFactsResult {
+    case facts(BookFacts, etag: String?)
+    case notModified
 }
 
 enum TreeResult {

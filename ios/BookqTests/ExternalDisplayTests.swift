@@ -134,4 +134,67 @@ final class ExternalDisplayTests: XCTestCase {
         XCTAssertEqual(fit.width, 1920, accuracy: 0.001)
         XCTAssertEqual(fit.height, (1920 - 5) / 3.0, accuracy: 0.001)
     }
+
+    // MARK: - Long strip depth (C16)
+
+    /// The external screen shows the same strip at the same depth, and the
+    /// device's stages are counted with the device window (446.7 here).
+    func testTheExternalScreenFollowsTheDepth() async {
+        let screen = CGSize(width: 1920, height: 1080)
+        // 1920×1080: width 972, full height 972 × 15 = 14580.
+        let layout = ExternalReaderView.stripLayout(aspect: 400.0 / 6000.0,
+                                                    depth: 0.5, in: screen)
+        XCTAssertEqual(layout.width, 972, accuracy: 0.001)
+        XCTAssertEqual(layout.height, 14580, accuracy: 0.01)
+        XCTAssertEqual(layout.offset, 7290, accuracy: 0.01)
+        let low = ExternalReaderView.stripLayout(aspect: 400.0 / 6000.0,
+                                                 depth: 0.99, in: screen)
+        XCTAssertEqual(low.offset, 13500, accuracy: 0.01, "clamped to height − screen")
+
+        let external = ExternalDisplayStore()
+        external.markAccessoryPresented()
+        let deviceSize = CGSize(width: 402, height: 446.7)
+        let tree = [TreeNode(name: "book", type: "folder", children: (0..<3).map {
+            TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
+        })]
+        let suite = "ExternalDisplayTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = ReaderPreferences(defaults: defaults)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ExternalDisplayTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let progress = ReadingProgressStore(scopeProvider: { "ext.test|anon" })
+        let offline = OfflineStore(apiProvider: { nil }, root: root.appendingPathComponent("o"))
+        let pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("i"),
+                                     memoryLimitBytes: 8 * 1024 * 1024, aspectRatioFile: nil)
+        StubURLProtocol.reset()
+        defer { StubURLProtocol.reset() }
+        let session = ReaderSession(
+            path: "book",
+            deps: .init(api: StubURLProtocol.api(), tree: tree, progress: progress,
+                        offline: offline, originalImages: false, external: external,
+                        pipeline: pipeline),
+            prefs: prefs)
+        await session.load(viewport: deviceSize)
+        session.setDisplayScale(3)
+        session.pageDidLoad(1, aspectRatio: 400.0 / 6000.0,
+                            pixelSize: CGSize(width: 400, height: 6000))
+        session.goTo(page: 1, animated: false)
+
+        // Device stages: window 446.7, full 6030 -> 0, 380, 759.
+        XCTAssertEqual(Array(session.stripStops.prefix(3)), [0, 380, 759])
+        XCTAssertEqual(external.presentation?.stripDepth ?? -1, 0, accuracy: 1e-9)
+        session.turn(.next)
+        XCTAssertEqual(session.stripPosition, 380, accuracy: 0.01)
+        // The presentation's depth moves immediately on the stage step,
+        // before any motion finishes.
+        let height = session.currentStripGeometry?.displayHeight ?? 0
+        XCTAssertGreaterThan(height, 0)
+        XCTAssertEqual(external.presentation?.stripDepth ?? -1,
+                       Double(session.stripPosition) / Double(height), accuracy: 1e-6)
+        session.turn(.next)
+        XCTAssertEqual(session.stripPosition, 759, accuracy: 0.01)
+        session.close()
+    }
 }

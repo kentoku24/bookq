@@ -58,6 +58,20 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     let zoomScrollView = UIScrollView()
     private let stripContainer = UIView()
     let pagerScrollView = PagerScrollView()
+    /// Vertical view for a long-strip page: overlaid on the pager while a
+    /// strip is current. Internal so layout tests can inspect its content.
+    let stripScrollView = UIScrollView()
+    private(set) var stripSliceViews: [Int: PageImageView] = [:]
+    private var stripPageIndex = -1
+    private var isProgrammaticStrip = false
+    private var stripProgrammaticGeneration = 0
+    /// Set when a touch lands while the strip was coasting: stopping the
+    /// deceleration must not turn the tap into a stage step (C9).
+    private var stripWasMovingAtTouch = false
+    /// Tests set this to simulate the strip still coasting under a tap (C9).
+    var stripMovingOverride: Bool?
+    /// Whether the strip is decelerating (or a test says so).
+    var isStripMoving: Bool { stripMovingOverride ?? stripScrollView.isDecelerating }
 
     private var strip = PagerStrip(count: 0, pitch: 0, direction: .rightToLeft)
     private var pageInset: CGFloat = 0
@@ -123,6 +137,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// loads (the host's make), and loading must not paint over it.
     private var background: ReaderBackground = .black
     private let overviewPinchRecognizer = UIPinchGestureRecognizer()
+    /// Horizontal page swipe over a long-strip page (the vertical scroll view
+    /// owns vertical gestures; a sideways flick still turns the page).
+    private let stripPagePan = UIPanGestureRecognizer()
     private let edgeFeedback = UIImpactFeedbackGenerator(style: .medium)
 
     init(session: ReaderSession, onClose: @escaping () -> Void) {
@@ -187,6 +204,19 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.panGestureRecognizer.maximumNumberOfTouches = 1
         stripContainer.addSubview(pagerScrollView)
 
+        stripScrollView.delegate = self
+        stripScrollView.contentInsetAdjustmentBehavior = .never
+        stripScrollView.showsVerticalScrollIndicator = false
+        stripScrollView.showsHorizontalScrollIndicator = false
+        stripScrollView.alwaysBounceVertical = true
+        stripScrollView.alwaysBounceHorizontal = false
+        stripScrollView.isDirectionalLockEnabled = true
+        stripScrollView.scrollsToTop = false
+        stripScrollView.backgroundColor = .clear
+        stripScrollView.isHidden = true
+        stripScrollView.isAccessibilityElement = false
+        rootView.addSubview(stripScrollView)
+
         rootView.pager = pagerScrollView
         rootView.marginViews = [zoomScrollView, stripContainer]
 
@@ -225,6 +255,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// every page load.
     func teardown() {
         stopChase()
+        clearStripOverlay()
         for view in spreadViews.values { view.prepareForReuse() }
         for view in spreadPool { view.prepareForReuse() }
     }
@@ -240,6 +271,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         frameColor = color
         for view in spreadViews.values { view.setFrameColor(color) }
         for view in spreadPool { view.setFrameColor(color) }
+        for view in stripSliceViews.values { view.frameColor = color }
     }
 
     /// The overview or the settings sheet covers the pager: hide it from
@@ -274,6 +306,21 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     func scroll(to spread: Int, animated: Bool) {
         PerfMonitor.shared?.readerMoved(to: spread)
+        // Entering or leaving a long strip rebuilds the layout (the vertical
+        // view replaces the horizontal pager for that page).
+        if isViewLoaded, session.loadState == .ready,
+           (session.isLongStripCurrentPage || !stripScrollView.isHidden),
+           let work = session.work, work.spreads.indices.contains(spread) {
+            let size = rootView.bounds.size.width > 0 && rootView.bounds.size.height > 0
+                ? rootView.bounds.size : layoutSize
+            if size.width > 0, size.height > 0 {
+                needsRebuild = true
+                rebuildTarget = spread
+                layoutStrip(size: size, target: spread)
+                if animated { session.engineDidSettle(on: spread) }
+                return
+            }
+        }
         guard isViewLoaded, !needsRebuild, strip.count > 0, strip.pitch > 0,
               (0..<strip.count).contains(spread) else {
             if needsRebuild { rebuildTarget = spread }
@@ -293,6 +340,41 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             return
         }
         startChase(to: spread)
+    }
+
+    /// Programmatic vertical movement of the current long strip: animate
+    /// 0.32 s, or jump when page-turn animation is off / Reduce Motion (C8).
+    func scrollStrip(to position: CGFloat, animated: Bool) {
+        guard isViewLoaded, !stripScrollView.isHidden, let g = session.currentStripGeometry
+        else { return }
+        let size = stripScrollView.bounds.height > 0 ? stripScrollView.bounds.size : rootView.bounds.size
+        let maxScroll = max(0, g.displayHeight - size.height)
+        let target = min(max(position, 0), maxScroll)
+        let animate = animated && view.window != nil
+            && !UIAccessibility.isReduceMotionEnabled
+            && abs(target - stripScrollView.contentOffset.y) > 0.5
+        stripProgrammaticGeneration += 1
+        let generation = stripProgrammaticGeneration
+        if animate {
+            isProgrammaticStrip = true
+            updateStripSlices(at: target, geometry: g)
+            UIView.animate(withDuration: 0.32, delay: 0,
+                           options: [.allowUserInteraction, .beginFromCurrentState]) {
+                self.stripScrollView.contentOffset = CGPoint(x: 0, y: target)
+            } completion: { _ in
+                guard generation == self.stripProgrammaticGeneration else { return }
+                self.isProgrammaticStrip = false
+                self.updateStripSlices(at: target, geometry: self.session.currentStripGeometry)
+                self.updateAccessibility()
+            }
+        } else {
+            isProgrammaticStrip = true
+            stripScrollView.contentOffset = CGPoint(x: 0, y: target)
+            isProgrammaticStrip = false
+            updateStripSlices(at: target, geometry: g)
+        }
+        updateAccessibility()
+        PerfMonitor.shared?.checkReader()
     }
 
     func resetZoom(animated: Bool) {
@@ -319,6 +401,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         // not loaded is the last ratio measured, and a rebuild draws both
         // neighbours again — with two widths beside it the guess flipped on
         // every pass and the layout never ended.
+        if session.isLongStripCurrentPage {
+            configureStripOverlay(resetOffset: false)
+            return
+        }
         if peekActive, chase == nil, !pagerScrollView.isTracking,
            !pagerScrollView.isDecelerating,
            let page = work.spreads[safe: reportedSpread]?.first,
@@ -328,6 +414,126 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             rebuildTarget = reportedSpread
             rootView.setNeedsLayout()
         }
+    }
+
+    // MARK: - Long-strip overlay
+
+    /// Mirrors the pager's frame and shows the current long-strip page as a
+    /// vertical scroll view: displayed at `LongStrip.displayWidth`, centred
+    /// (C2), decoded in screen-high slices (C3/C4).
+    private func configureStripOverlay(resetOffset: Bool) {
+        guard let g = session.currentStripGeometry else {
+            clearStripOverlay()
+            return
+        }
+        let size = rootView.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        stripScrollView.isHidden = false
+        pagerScrollView.isHidden = false
+        // Keep the pager (and its accessibility element `readerPager`) in
+        // the tree while the strip covers it visually; only its spread views
+        // are hidden.
+        for view in spreadViews.values { view.isHidden = true }
+        zoomScrollView.maximumZoomScale = 1
+        zoomScrollView.bouncesZoom = false
+        stripPagePan.isEnabled = true
+        stripScrollView.frame = rootView.bounds
+        stripScrollView.contentInset = .zero
+        stripScrollView.contentSize = CGSize(width: size.width,
+                                             height: max(g.displayHeight, size.height))
+        let maxScroll = max(0, g.displayHeight - size.height)
+        let target = min(max(session.stripPosition, 0), maxScroll)
+        if stripPageIndex != session.currentIdx {
+            clearStripSliceViews()
+            stripPageIndex = session.currentIdx
+        }
+        if resetOffset || abs(stripScrollView.contentOffset.y - target) > 0.5 {
+            isProgrammaticStrip = true
+            stripScrollView.contentOffset = CGPoint(x: 0, y: target)
+            isProgrammaticStrip = false
+        }
+        updateStripSlices(at: target, geometry: g)
+        updateAccessibility()
+    }
+
+    private func clearStripOverlay() {
+        stripProgrammaticGeneration += 1
+        isProgrammaticStrip = false
+        stripWasMovingAtTouch = false
+        stripScrollView.isHidden = true
+        stripScrollView.contentSize = .zero
+        stripScrollView.contentOffset = .zero
+        pagerScrollView.isHidden = false
+        for view in spreadViews.values { view.isHidden = false }
+        for view in spreadPool { view.isHidden = false }
+        stripPagePan.isEnabled = false
+        zoomScrollView.maximumZoomScale = Self.maxZoom
+        zoomScrollView.bouncesZoom = true
+        clearStripSliceViews()
+        stripPageIndex = -1
+    }
+
+    private func clearStripSliceViews() {
+        for (_, view) in stripSliceViews {
+            if let req = view.request { session.pipeline.evict(req) }
+            view.prepareForReuse()
+            view.removeFromSuperview()
+        }
+        stripSliceViews.removeAll()
+    }
+
+    private func updateStripSlices(at position: CGFloat,
+                                   geometry provided: ReaderSession.StripGeometry? = nil) {
+        guard let g = provided ?? session.currentStripGeometry else { return }
+        if stripPageIndex != g.pageIndex { return }
+        let wanted = session.heldStripSlices(forPage: g.pageIndex, position: position,
+                                             geometry: g)
+        let wantedIndices = Set(wanted.map(\.index))
+        for (idx, view) in stripSliceViews where !wantedIndices.contains(idx) {
+            if let req = view.request { session.pipeline.evict(req) }
+            view.prepareForReuse()
+            view.removeFromSuperview()
+            stripSliceViews[idx] = nil
+        }
+        let size = rootView.bounds.size
+        let x = (size.width - g.displayWidth) / 2
+        for slice in wanted {
+            let view: PageImageView
+            if let existing = stripSliceViews[slice.index] {
+                view = existing
+            } else {
+                view = PageImageView(frame: CGRect(x: x, y: slice.top,
+                                                   width: g.displayWidth,
+                                                   height: slice.height))
+                view.frameColor = frameColor
+                stripScrollView.addSubview(view)
+                stripSliceViews[slice.index] = view
+            }
+            view.frame = CGRect(x: x, y: slice.top, width: g.displayWidth,
+                                height: slice.height)
+            if let request = session.stripRequest(for: slice) {
+                view.setRequest(request, pipeline: session.pipeline, priority: .high)
+            }
+        }
+    }
+
+    /// The root view, for tests converting child coordinates.
+    var rootViewForTesting: UIView { rootView }
+
+    /// Pixel count of the bitmaps the strip currently materializes (tests
+    /// prove C4's five-screen ceiling).
+    var heldStripPixelCount: Int {
+        stripSliceViews.values.reduce(0) { total, view in
+            guard let image = view.displayedImage else { return total }
+            let px = CGSize(width: image.size.width * image.scale,
+                            height: image.size.height * image.scale)
+            return total + Int(px.width * px.height)
+        }
+    }
+
+    /// True once every currently wanted slice has its own decode on screen.
+    var stripSlicesLoaded: Bool {
+        !stripSliceViews.isEmpty && stripSliceViews.values.allSatisfy { $0.showsOwnImage }
     }
 
     // MARK: - Layout
@@ -349,8 +555,16 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let count = work?.spreads.count ?? 0
         let direction = session.prefs.direction
         let gutter = Self.gutter(scale: view.traitCollection.displayScale)
+        // A long strip never shows neighbours beside it, and is never shown
+        // as a neighbour itself (C15).
+        let stripNearby: Bool = {
+            guard let work else { return false }
+            return [spread - 1, spread, spread + 1].contains { s in
+                work.spreads[safe: s]?.contains { session.isLongStripPage($0) } ?? false
+            }
+        }()
         if session.prefs.landscapePeek, size.width >= size.height,
-           work?.pageMode == .single, count > 1,
+           work?.pageMode == .single, count > 1, !stripNearby,
            let page = work?.spreads[safe: spread]?.first {
             let fit = ReaderWork.spreadFit(ars: [session.aspectRatio(ofPage: page)],
                                            gap: gutter, in: size)
@@ -402,6 +616,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         reportedSpread = target
         updateVisibleSpreads()
         updateCurtains()
+        if session.isLongStripCurrentPage {
+            configureStripOverlay(resetOffset: true)
+        } else {
+            clearStripOverlay()
+        }
         updateAccessibility()
         if settlingChase { session.engineDidSettle(on: target) }
         if let monitor = PerfMonitor.shared {
@@ -540,6 +759,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             let view = spreadPool.popLast() ?? SpreadView()
             view.frame = slotFrame(s)
             configure(view, spread: s, in: work)
+            if !stripScrollView.isHidden { view.isHidden = true }
             pagerScrollView.addSubview(view)
             spreadViews[s] = view
         }
@@ -558,10 +778,15 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let style = SpreadView.Style(direction: strip.direction,
                                      horizontalInset: pageInset, frameColor: frameColor)
         view.configure(content, style: style, pipeline: session.pipeline,
-                       priority: priority(for: s)) { [weak self] page, ratio, laidOut in
+                       priority: priority(for: s), onAspectRatio: { [weak self] page, ratio, laidOut in
             self?.session.pageDidLoad(page, aspectRatio: ratio, laidOutAs: laidOut)
             PerfMonitor.shared?.checkReader()
-        }
+        }, onPixelSize: { [weak self] page, size in
+            guard size.width > 0, size.height > 0 else { return }
+            self?.session.pageDidLoad(page, aspectRatio: size.width / size.height,
+                                      laidOutAs: nil, pixelSize: size)
+            PerfMonitor.shared?.checkReader()
+        })
         if s == focusSpread, resolutionFactor > 1 { view.setResolutionFactor(resolutionFactor) }
     }
 
@@ -762,7 +987,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.accessibilityLabel = counter.isEmpty ? "ページ" : "ページ \(counter)"
         // Zoom is announced too: a swipe pans instead of turning while it
         // lasts. The UI tests read this to see that a pinch zoomed.
-        var parts = [session.chapterTitle, zoomed ? "拡大中" : nil]
+        var parts = [session.chapterTitle,
+                     session.currentStripGeometry != nil
+                         ? "\(session.stripPercent ?? 0)パーセント" : nil,
+                     zoomed ? "拡大中" : nil]
         #if DEBUG
         // `-uitestTurnProbe` (Debug only): how many programmatic turns
         // slid to rest, for the UI test that pins tap turns to a slide.
@@ -898,6 +1126,14 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         overviewPinchRecognizer.delaysTouchesEnded = false
         overviewPinchRecognizer.delegate = self
         rootView.addGestureRecognizer(overviewPinchRecognizer)
+
+        stripPagePan.addTarget(self, action: #selector(handleStripPagePan(_:)))
+        stripPagePan.cancelsTouchesInView = false
+        stripPagePan.delaysTouchesEnded = false
+        stripPagePan.maximumNumberOfTouches = 1
+        stripPagePan.delegate = self
+        stripPagePan.isEnabled = false
+        rootView.addGestureRecognizer(stripPagePan)
     }
 
     /// Every zone acts on touch-up with no wait (there is no double tap to
@@ -908,6 +1144,11 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         // A short flick can stay inside the tap's movement tolerance while
         // the pager already pages: the swipe is the gesture, not a tap.
         guard !touchPannedContent, !isFlicking else { return }
+        if session.isLongStripCurrentPage && (isStripMoving || stripWasMovingAtTouch) {
+            stopStripDeceleration()
+            stripWasMovingAtTouch = false
+            return
+        }
         // Landscape single page: a tap on a neighbour showing in a margin
         // goes to that neighbour, whatever the zones say there (main's
         // "tap the page you see"). Part of each margin lies in the centre
@@ -928,6 +1169,10 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         }
         let width = max(rootView.bounds.width, 1)
         let frac = Double(recognizer.location(in: rootView).x / width)
+        applyTap(frac: frac)
+    }
+
+    private func applyTap(frac: Double) {
         switch tapIntent(frac: frac, tapForwardLeft: session.prefs.tapForwardLeft,
                          zoomed: zoomed) {
         case .next:
@@ -943,6 +1188,48 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         }
     }
 
+    /// A tap at a normalized x, for unit tests (the same path a real tap
+    /// takes, including the coasting stop).
+    func performTapForTesting(normalizedX x: CGFloat) {
+        guard session.loadState == .ready else { return }
+        guard !touchPannedContent, !isFlicking else { return }
+        if session.isLongStripCurrentPage && (isStripMoving || stripWasMovingAtTouch) {
+            stopStripDeceleration()
+            stripWasMovingAtTouch = false
+            return
+        }
+        applyTap(frac: Double(x))
+    }
+
+    private func stopStripDeceleration() {
+        guard stripScrollView.isDecelerating else { return }
+        let offset = stripScrollView.contentOffset
+        isApplyingLayout = true
+        stripScrollView.setContentOffset(offset, animated: false)
+        isApplyingLayout = false
+    }
+
+    @objc private func handleStripPagePan(_ recognizer: UIPanGestureRecognizer) {
+        guard session.isLongStripCurrentPage, !zoomed else { return }
+        switch recognizer.state {
+        case .changed:
+            let t = recognizer.translation(in: rootView)
+            if abs(t.x) > Self.tapSlop || abs(t.y) > Self.tapSlop {
+                touchPannedContent = true
+            }
+        case .ended, .cancelled:
+            let t = recognizer.translation(in: rootView)
+            let v = recognizer.velocity(in: rootView)
+            guard abs(t.x) > abs(t.y) else { return }
+            guard abs(t.x) >= 40 || abs(v.x) >= Self.flickVelocity else { return }
+            let rtl = session.prefs.direction == .rightToLeft
+            let forward = t.x > 0 ? rtl : !rtl
+            session.turn(forward ? .next : .previous, pageOnly: true)
+        default:
+            break
+        }
+    }
+
     /// Pinch-in to the overview, judged on the absolute scale from where
     /// the pinch started — un-zooming a page (start > 1×) never opens it.
     @objc private func handleOverviewPinch(_ recognizer: UIPinchGestureRecognizer) {
@@ -951,14 +1238,31 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
             pinchStartZoom = zoomScrollView.zoomScale
             overviewOpenedByPinch = false
         case .changed:
-            guard !overviewOpenedByPinch, session.loadState == .ready,
-                  pinchStartZoom <= 1.01,
-                  pinchStartZoom * recognizer.scale <= Self.overviewPinchScale else { return }
-            overviewOpenedByPinch = true
-            withAnimation(.easeInOut(duration: 0.2)) { session.overviewPresented = true }
+            pinchChanged(startZoom: pinchStartZoom, scale: recognizer.scale)
         default:
             break
         }
+    }
+
+    /// Pinch-in from 1× to ≤ 0.6 opens the overview. Also a test hook for
+    /// the long-strip page, which cannot zoom out (C10).
+    func pinchChanged(startZoom: CGFloat, scale: CGFloat) {
+        guard !overviewOpenedByPinch, session.loadState == .ready,
+              startZoom <= 1.01,
+              startZoom * scale <= Self.overviewPinchScale else { return }
+        overviewOpenedByPinch = true
+        withAnimation(.easeInOut(duration: 0.2)) { session.overviewPresented = true }
+    }
+
+    func pinchForTesting(relativeScale: CGFloat) {
+        pinchChanged(startZoom: 1, scale: relativeScale)
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === stripPagePan {
+            return session.isLongStripCurrentPage && !zoomed && session.loadState == .ready
+        }
+        return true
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -966,6 +1270,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         // A new touch starts with no content movement (see handleTap).
         if gestureRecognizer === tapRecognizer {
             touchPannedContent = false
+            stripWasMovingAtTouch = session.isLongStripCurrentPage && isStripMoving
         }
         // Controls (a page's 再読み込み) handle their own taps.
         var view = touch.view
@@ -995,6 +1300,14 @@ extension ReaderPagerController: UIScrollViewDelegate {
             || abs(scrollView.contentOffset.y - dragStartOffset.y) > Self.tapSlop {
             touchPannedContent = true
         }
+        if scrollView === stripScrollView {
+            guard !isApplyingLayout, !isProgrammaticStrip else { return }
+            let y = scrollView.contentOffset.y
+            session.stripDidScroll(to: y)
+            updateStripSlices(at: y)
+            updateAccessibility()
+            return
+        }
         guard scrollView === pagerScrollView, !isApplyingLayout else { return }
         updateVisibleSpreads()
         PerfMonitor.shared?.checkReader()
@@ -1004,6 +1317,12 @@ extension ReaderPagerController: UIScrollViewDelegate {
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragStartOffset = scrollView.contentOffset
+        if scrollView === stripScrollView {
+            // A finger takes over a programmatic strip slide.
+            isProgrammaticStrip = false
+            stripProgrammaticGeneration += 1
+            return
+        }
         guard scrollView === pagerScrollView else { return }
         // The finger takes over a programmatic turn mid-flight: the session
         // already points at the chase target, so measure the hand-over
@@ -1072,11 +1391,27 @@ extension ReaderPagerController: UIScrollViewDelegate {
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if scrollView === stripScrollView {
+            if !decelerate {
+                let y = scrollView.contentOffset.y
+                session.stripDidScroll(to: y)
+                updateStripSlices(at: y)
+                updateAccessibility()
+            }
+            return
+        }
         guard scrollView === pagerScrollView, !decelerate else { return }
         userScrollDidSettle()
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if scrollView === stripScrollView {
+            let y = scrollView.contentOffset.y
+            session.stripDidScroll(to: y)
+            updateStripSlices(at: y)
+            updateAccessibility()
+            return
+        }
         guard scrollView === pagerScrollView else { return }
         userScrollDidSettle()
     }

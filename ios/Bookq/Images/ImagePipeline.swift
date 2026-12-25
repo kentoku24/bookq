@@ -13,6 +13,17 @@ struct ImageRequest: Hashable, Sendable {
         case fit(width: Int, height: Int)
         /// Full-resolution decode (zoom).
         case original
+        /// A horizontal band of a very long page, cropped from source rows
+        /// `y ... y + h` (fractions of the height), at most `width` pixels
+        /// wide and `maxHeight` pixels tall. Long-strip pages are decoded
+        /// one screen-high band at a time so their horizontal pixels hold
+        /// up (C3) while only a few screens of bitmaps are held (C4).
+        case strip(width: Int, maxHeight: Int, y: Double, h: Double)
+
+        var isStripSlice: Bool {
+            if case .strip = self { return true }
+            return false
+        }
     }
 
     var url: URL
@@ -62,6 +73,9 @@ struct DecodedImage: @unchecked Sendable {
         case .fit(let width, let height):
             need = DecodeMath.fitPixelSize(
                 source: sourcePixelSize, box: CGSize(width: width, height: height))
+        case .strip(let width, let maxHeight, let y, let h):
+            need = ImageDecoder.stripPixelSize(source: sourcePixelSize, width: width,
+                                               maxHeight: maxHeight, y: y, h: h)
         }
         let have = pixelSize
         return have.width + 1 >= need.width && have.height + 1 >= need.height
@@ -497,6 +511,13 @@ actor ImagePipeline {
 
     nonisolated func clearMemory() {
         memory.removeAll()
+    }
+
+    /// Drop one decoded slice from memory (the long-strip view lets go of
+    /// slices outside its keep window so only a fixed number of screens of
+    /// bitmaps are held — C4).
+    nonisolated func evict(_ request: ImageRequest) {
+        memory.remove(request)
     }
 
     /// The user asked for `url` again (再読み込み): if the server's bytes

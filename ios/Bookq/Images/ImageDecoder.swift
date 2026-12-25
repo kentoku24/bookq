@@ -30,6 +30,12 @@ enum ImageDecoder {
                     source: size, box: CGSize(width: width, height: height))
             case .original:
                 maxPixel = Int(max(size.width, size.height).rounded(.up))
+            case .strip(let width, _, _, _):
+                // Build the full page scaled to the display width, then crop
+                // the band; the longest side is the full scaled height.
+                let outWidth = min(size.width, CGFloat(max(width, 1)))
+                let scale = outWidth / size.width
+                maxPixel = Int(max(size.height * scale, outWidth).rounded(.up))
             }
             let options: [CFString: Any] = [
                 // Always build from the full image — an embedded EXIF
@@ -43,8 +49,18 @@ enum ImageDecoder {
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceThumbnailMaxPixelSize: max(maxPixel, 1),
             ]
-            if let cg = CGImageSourceCreateThumbnailAtIndex(
+            if let full = CGImageSourceCreateThumbnailAtIndex(
                 source, 0, options as CFDictionary) {
+                let cg: CGImage
+                if case .strip(_, let maxHeight, let y, let h) = target {
+                    guard let cropped = cropStrip(full, y: y, h: h,
+                                                  maxHeight: maxHeight) else {
+                        throw ImagePipelineError.decodeFailed
+                    }
+                    cg = cropped
+                } else {
+                    cg = full
+                }
                 let image = UIImage(cgImage: cg, scale: 1, orientation: .up)
                 return DecodedImage(image: image, sourcePixelSize: size)
             }
@@ -52,6 +68,34 @@ enum ImageDecoder {
         // ImageIO could not read it (e.g. SVG passed through by /view) —
         // let UIKit try, still forcing the decode off the main thread.
         return try fallbackDecode(data, target: target, onSourceSize: onSourceSize)
+    }
+
+    /// Pixel size of a strip band decoded from `source`.
+    static func stripPixelSize(source: CGSize, width: Int, maxHeight: Int,
+                               y: Double, h: Double) -> CGSize {
+        guard source.width > 0, source.height > 0 else { return .zero }
+        let outWidth = min(source.width, CGFloat(max(width, 1)))
+        let scale = outWidth / source.width
+        let fullHeight = source.height * scale
+        let clampedY = min(max(y, 0), 1)
+        let clampedH = min(max(h, 0), 1 - clampedY)
+        let rawHeight = max(1, (fullHeight * clampedH).rounded())
+        let outHeight = min(rawHeight, CGFloat(max(maxHeight, 1)))
+        return CGSize(width: max(outWidth.rounded(), 1), height: outHeight)
+    }
+
+    private static func cropStrip(_ image: CGImage, y: Double, h: Double,
+                                  maxHeight: Int) -> CGImage? {
+        let total = CGFloat(image.height)
+        let clampedY = min(max(y, 0), 1)
+        let clampedH = min(max(h, 0), 1 - clampedY)
+        let start = min(max((total * clampedY).rounded(.down), 0), max(total - 1, 0))
+        var rows = max(1, (total * clampedH).rounded())
+        rows = min(rows, CGFloat(max(maxHeight, 1)))
+        rows = min(rows, total - start)
+        guard rows >= 1, image.width > 0 else { return nil }
+        return image.cropping(to: CGRect(x: 0, y: start, width: CGFloat(image.width),
+                                         height: rows))
     }
 
     /// Cheap header sniff used before persisting fetched bytes: a 200
@@ -106,6 +150,13 @@ enum ImageDecoder {
             }
         case .original:
             prepared = image.preparingForDisplay()
+        case .strip(let width, let maxHeight, let y, let h):
+            if let cg = image.cgImage,
+               let cropped = cropStrip(cg, y: y, h: h, maxHeight: maxHeight) {
+                prepared = UIImage(cgImage: cropped, scale: 1, orientation: .up)
+            } else {
+                prepared = image.preparingForDisplay()
+            }
         }
         guard let prepared else { throw ImagePipelineError.decodeFailed }
         return DecodedImage(image: prepared, sourcePixelSize: size)
