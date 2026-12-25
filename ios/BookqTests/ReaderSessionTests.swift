@@ -983,6 +983,27 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(progress.entries["Long"]?.total, 10)
     }
 
+    /// C10 (#762): automatically opening a book at its saved page and
+    /// closing it untouched must leave the record (page and ts) as it was
+    /// and push nothing to the server.
+    func testOpeningAtTheSavedPageAndClosingKeepsTheRecord() async throws {
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let sync = ProgressSync(api: StubURLProtocol.api())
+        sync.sleep = { _ in }
+        progress.attach(sync)
+        let s = await loaded("Long")
+        XCTAssertEqual(s.currentIdx, 2, "opened at the saved page")
+        s.close()
+        let entry = try XCTUnwrap(progress.entries["Long"])
+        XCTAssertEqual(entry.page, 2)
+        XCTAssertEqual(entry.ts, 1000)
+        let puts = StubURLProtocol.requests.filter {
+            $0.request.httpMethod == "PUT"
+                && $0.request.url?.path == "/api/v1/reading-positions"
+        }
+        XCTAssertEqual(puts.count, 0, "an untouched reader must not PUT")
+    }
+
     /// The external display moves with the counter — at the start of an
     /// animated turn, not when the strip settles (~0.4 s later per tap,
     /// and never through a burst of taps, whose spring never settles in
