@@ -381,10 +381,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （`PageFailureLedger`、鍵はページの URL、時刻は見ない）、2 回を超えると `ImagePipeline` が
   通信せずに前回と同じエラーを返す。1 回増えるのは「再読み込み」を押したとき
   （`forgetUndecodable`）、0 に戻るのは読めたときと本を開き直したとき
-  （`ReaderSession.load` → `reopenPages`。ペアでは作品の一覧表が新しく届いたとき、
-  `PairStore.openings`。接続が戻ったときと、ページの組をずらしたときは戻さない）。
-  表紙と縮小画像は数えない。回数を戻すきっかけが無く、2 回失敗した表紙がアプリの
-  終了まで出なくなるため。本は開いたままで、めくりも位置の保存も続く。VoiceOver には
+  （`ReaderSession.load` → `reopenPages`）。表紙と縮小画像は数えない。回数を戻す
+  きっかけが無く、2 回失敗した表紙がアプリの終了まで出なくなるため。ペア読書の
+  ページも同じ理由で対象外で、表示のたびに取りに行く（`RemoteImageView.asksAnew`）。
+  作品を選び直す・入り直す・「同期中」の帯から戻るなど、本を開いたと言える瞬間が
+  1 つに決まらない。本は開いたままで、めくりも位置の保存も続く。VoiceOver には
   `readerPager` の値で「2 ページ目 このページは開けません」と伝える。
 - メモリに無いページは、まずメモリにあるものを出す。同じ URL の別サイズのデコードが
   あればそれ、無ければ同じページの別のレンディション（ページ一覧の `/thumb?w=400`、
