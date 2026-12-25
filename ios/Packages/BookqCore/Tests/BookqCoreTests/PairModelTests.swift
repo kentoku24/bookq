@@ -1,15 +1,13 @@
 import XCTest
 @testable import BookqCore
 
-/// PairModel.turnIndex / project — direct unit coverage of the shared
-/// projection math (test_reader_sync_model parity: chapter clamp vs
-/// crossChapter, boundary clamps, role/side/blank projection).
+/// Which spreads make up a chapter, and which side of one a device shows.
 final class PairModelTests: XCTestCase {
 
     private func spread(_ id: String, _ ch: String) -> PairSpread {
-        PairSpread(id: id, chapterFolder: ch,
-                   right: PairPageRef(folder: ch, name: "\(id)r.png"),
-                   left: PairPageRef(folder: ch, name: "\(id)l.png"))
+        PairSpread(id: id, chapterFolder: LibraryPath(ch),
+                   right: PairPageRef(folder: LibraryPath(ch), name: "\(id)r.png"),
+                   left: PairPageRef(folder: LibraryPath(ch), name: "\(id)l.png"))
     }
 
     private var table: [PairSpread] {
@@ -17,57 +15,10 @@ final class PairModelTests: XCTestCase {
          spread("c1s0", "W/ch2"), spread("c1s1", "W/ch2")]
     }
 
-    // MARK: - turnIndex
-
-    /// crossChapter walks across chapter boundaries.
-    func testCrossChapterWalksBoundaries() {
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 1,
-                                           delta: 1, crossChapter: true), 2)
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 2,
-                                           delta: -1, crossChapter: true), 1)
-    }
-
-    /// !crossChapter clamps to the current chapter run — chapter edges
-    /// hold position instead of bleeding into the sibling chapter.
-    func testChapterClampHoldsAtBoundary() {
-        // ch1 last spread +next → stays at index 1 (clamped, not 2)
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 1,
-                                           delta: 1, crossChapter: false), 1)
-        // ch2 first spread +prev → stays at index 2
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 2,
-                                           delta: -1, crossChapter: false), 2)
-        // in-chapter moves still walk
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 0,
-                                           delta: 1, crossChapter: false), 1)
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 3,
-                                           delta: -1, crossChapter: false), 2)
-    }
-
-    /// Table edges clamp regardless of mode (web boundary turns).
-    func testTableEdgesClamp() {
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 0,
-                                           delta: -1, crossChapter: true), 0)
-        XCTAssertEqual(PairModel.turnIndex(in: table, index: 3,
-                                           delta: 1, crossChapter: true), 3)
-    }
-
-    /// Invalid inputs rejected — empty table, out-of-range index,
-    /// non-±1 delta (mirrors web request_malformed rejection).
-    func testInvalidTurnInputs() {
-        XCTAssertNil(PairModel.turnIndex(in: [], index: 0, delta: 1,
-                                         crossChapter: true))
-        XCTAssertNil(PairModel.turnIndex(in: table, index: 9, delta: 1,
-                                         crossChapter: true))
-        XCTAssertNil(PairModel.turnIndex(in: table, index: 0, delta: 2,
-                                         crossChapter: true))
-        XCTAssertNil(PairModel.turnIndex(in: table, index: 0, delta: 0,
-                                         crossChapter: true))
-    }
-
     // MARK: - chapterRange (chapter-local slider bounds)
 
     /// chapterRange returns the contiguous chapterFolder run around
-    /// index — the same bounds turnIndex clamps to when !crossChapter.
+    /// index.
     func testChapterRangeFindsRuns() {
         // table: c0s0,c0s1 @ "W/ch1" ; c1s0,c1s1 @ "W/ch2"
         for i in [0, 1] {
@@ -137,16 +88,25 @@ final class PairModelTests: XCTestCase {
 
     // MARK: - PairReaderGate (#216)
 
-    /// The cover must survive transient phases — loading (SET_OFFSET /
-    /// OPEN_WORK manifest reload) and paused — so the leader's onDisappear
-    /// cannot mistake a phase-driven dismiss for a browse intent.
+    /// The book stays on screen through phases that pass — loading
+    /// (SET_OFFSET / OPEN_WORK load the manifest anew) and paused.
     func testReaderGatePresentsTransientPhases() {
-        XCTAssertTrue(PairReaderGate.presents(.reading))
-        XCTAssertTrue(PairReaderGate.presents(.loading))
-        XCTAssertTrue(PairReaderGate.presents(.paused))
-        XCTAssertTrue(PairReaderGate.presents(.selecting))
-        XCTAssertFalse(PairReaderGate.presents(.waiting))
-        XCTAssertFalse(PairReaderGate.presents(nil))
+        for role in [PairRole.leader, .follower] {
+            XCTAssertTrue(PairReaderGate.presents(.reading, to: role, hasBook: true))
+            XCTAssertTrue(PairReaderGate.presents(.loading, to: role, hasBook: false))
+            XCTAssertTrue(PairReaderGate.presents(.paused, to: role, hasBook: true))
+            XCTAssertFalse(PairReaderGate.presents(.waiting, to: role, hasBook: true))
+            XCTAssertFalse(PairReaderGate.presents(nil, to: role, hasBook: true))
+        }
+    }
+
+    /// The leader needs the shelf to find another book.
+    func testWhileSelectingOnlyTheFollowerWaitsInTheReader() {
+        XCTAssertTrue(PairReaderGate.presents(.selecting, to: .follower, hasBook: false))
+        XCTAssertFalse(PairReaderGate.presents(.selecting, to: .leader, hasBook: true))
+        // The other one steps away before there is a book.
+        XCTAssertTrue(PairReaderGate.presents(.paused, to: .follower, hasBook: false))
+        XCTAssertFalse(PairReaderGate.presents(.paused, to: .leader, hasBook: false))
     }
 
     /// Only a close while `reading` is the leader's browse intent; closing
@@ -157,5 +117,34 @@ final class PairModelTests: XCTestCase {
             XCTAssertFalse(PairReaderGate.closeSignalsSelecting(ph), "\(ph)")
         }
         XCTAssertFalse(PairReaderGate.closeSignalsSelecting(nil))
+    }
+
+    // MARK: - What the server says
+
+    /// By epoch first, then by revision. The same one again is not newer.
+    func testSnapshotsAreOrdered() throws {
+        func state(_ epoch: Int, _ revision: Int) throws -> PairSnapshot {
+            try XCTUnwrap(PairSnapshot(wire: ["workEpoch": epoch, "revision": revision, "phase": "reading"]))
+        }
+        let now = try state(2, 7)
+        XCTAssertTrue(now.isNewer(than: nil))
+        XCTAssertFalse(now.isNewer(than: now))
+        XCTAssertTrue(try state(2, 8).isNewer(than: now))
+        XCTAssertTrue(try state(3, 1).isNewer(than: now))
+        XCTAssertFalse(try state(1, 9).isNewer(than: now))
+        XCTAssertNil(PairSnapshot(wire: ["phase": "reading"]))
+    }
+
+    /// Only an open invitation carries secrets, and it carries both.
+    func testInvitationsAreAllOrNothing() {
+        func invitation(_ state: String, _ code: Any, _ token: Any) -> PairInvitation? {
+            PairInvitation(wire: ["inviteEpoch": 1, "inviteVersion": 1, "expiresInSec": 300,
+                                  "state": state, "code": code, "guestToken": token])
+        }
+        XCTAssertEqual(invitation("open", "123456", "gt")?.code, "123456")
+        XCTAssertNil(invitation("open", "123456", NSNull()))
+        XCTAssertNotNil(invitation("closed", NSNull(), NSNull()))
+        XCTAssertNil(invitation("closed", "123456", NSNull()))
+        XCTAssertNil(invitation("later", NSNull(), NSNull()))
     }
 }

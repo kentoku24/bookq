@@ -1,12 +1,7 @@
 import Foundation
 
 /// Scanned-QR → join-code extraction. Accepts the web join link
-/// (`<origin>/#/join/<code>` — the payload both pairUI.js and
-/// QRImage render) or a bare 6-digit code.
-///
-/// Moved verbatim from `ios/Bookq/Sync/QRScannerSheet.swift` — the sheet
-/// keeps the camera UI, the pure parsing lives here and is unit-tested
-/// without a simulator.
+/// (`<origin>/#/join/<code>`, which the web and this app both show) or a bare 6-digit code.
 public enum PairJoinCode {
     public static func extract(_ payload: String) -> String? {
         if let m = payload.range(of: #"/join/(\d{6})(?!\d)"#,

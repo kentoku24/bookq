@@ -17,7 +17,7 @@
 | L2 metadata | `test_metadata.py`/`test_filters_e2e.py`/`test_search_e2e.py`/`test_index_gate.py`/`test_index_building_202.py`/`test_ensure_index.py`/`test_stale_serve.py`/`test_refresh_endpoint.py` | pytest 単体〜API | ★★☆ ComicMetadata 形状・スコア・202/stale 意味論を固定 |
 | L3 thumbs/view/sprite | `test_thumbs.py`/`test_thumb_cache_hit_no_open.py`/`test_thumb_sprite.py`/`test_view_endpoint.py`/`test_cover_warmup.py`/`test_thumbnail_measurement.py`/`test_thumbnail_simulator_mode.py` | pytest 単体〜E2E | ★★☆ 幅・キャッシュ・status を固定。**JPEG バイト値は固定していない**（decode/pixel 等価は別検証が要） |
 | L4 HTTP/配信 | `test_image_revalidate.py`/`test_traversal.py`/`test_compression.py`/`test_static_headers.py`/`test_ui*.py`/`test_browse_*.py`/`test_offline*.py`/`test_sw_offline_contract.py`/`test_pwa_icons.py`/`test_reading_position.py`/`test_url_state.py`/`test_wipe_all.py`/`test_harness_prod.py`/`test_test_mode_fail_closed.py`/`test_compose_config.py` | API〜Playwright | ★★☆ ETag/304/Range/403/404/501/gzip 範囲・SW 契約を固定 |
-| L5 reader_sync | `test_reader_*.py` 14 本 + `tests/fixtures/reader_sync_cases.json` + `reader_sync_tree.py`（pairing/state/model/ws/transport/manifest/pairUI/統合） | pytest 単体〜WS | ★★☆ フレーム語彙・状態遷移・manifest digest を固定 |
+| L5 reader_sync | `test_reader_*.py` 14 本 + `api/reader-sync-cases.json` + `reader_sync_tree.py`（pairing/state/model/ws/transport/manifest/pairUI/統合） | pytest 単体〜WS | ★★☆ フレーム語彙・状態遷移・manifest digest を固定 |
 | 横断 perf 予算 | `test_perf_budget.py`（転送量・プリフェッチ数・long task）/`test_frontend_perf_lifecycle.py`/`test_top_display_perf.py`/`test_warmup_*.py`/`test_perf_toggle.py` | CI 決定的 | ★★☆ 性能回帰の早期検知（ms 指標でなく回数/bytes/long-task 系） |
 | 実データ回帰 | `tests/live/test_live_api.py`/`test_live_images.py`/`test_live_viewer.py`（`BOOKQ_LIVE_ROOT` 時のみ収集） | live | ★★★ 実ライブラリで API/画像/ビューアを検証。秘匿ルール（hash アドレッシング・before/after 同一性検査）付き |
 
@@ -26,7 +26,7 @@
 - **決定的ユニット**: scanner/archive/metadata/tree_signature の純粋関数は pytest で直接固定済み — Rust 実装を同じ入力で呼ぶ差分ハーネスにそのまま転用可能
 - **digest ピン**: `test_tree_signature.py` は sha256 値を固定 → W3 で「同一ツリー同一 digest」を機械検証できる
 - **手書き RAR5 フィクスチャ**: `tests/fixtures/rar5.py` で unrar 無しに RAR 生成可能 — Rust 側 RAR リーダの差分テストにそのまま使える
-- **WS プロトコル事例集**: `reader_sync_cases.json` + fake-clock 設計（sessions.py）は言語非依存の状態機械テストに転用可能
+- **WS プロトコル事例集**: `api/reader-sync-cases.json` + fake-clock 設計（sessions.py）は言語非依存の状態機械テストに転用可能
 - **HTTP 契約**: `_is_within`/ETag/Range/202 の各テストは、配信層を移植しても「同じ応答」を黒箱で検証できる
 - **live 回帰**: 実ライブラリに対しフォルダ名を出さずに差分検証できる唯一の層 — Phase 1 以降の新旧比較で主力
 

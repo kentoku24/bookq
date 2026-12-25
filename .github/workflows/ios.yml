@@ -1,6 +1,6 @@
-# iOS native client — unit tests (incl. SpecConformanceTests contract
-# suite) + XCUITest UX suite on an iOS simulator, against the same
-# TEST_MODE synthetic tree android.yml uses. macOS runner minutes cost
+# iOS native client — BookqCore package tests, unit tests and the XCUITest
+# reading suite on an iOS simulator, against a TEST_MODE server with the
+# books ios-ui-library.py draws. macOS runner minutes cost
 # ~10x ubuntu, so path gating keeps this off unrelated PRs and the
 # script pays the Xcode build cost once for both test bundles.
 name: ios
@@ -43,6 +43,10 @@ jobs:
               - "api/**"
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
+              - ".github/scripts/ios-ui-library.py"
+              - "tests/fixtures/messy_library.py"
+              - "tests/fixtures/rar5.py"
+              - "rust/bookq-core/**"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
@@ -62,6 +66,12 @@ jobs:
       # Workspace-local DerivedData so actions/cache can persist it —
       # the default ~/Library path is outside the checkout.
       DERIVED_DATA_PATH: ${{ github.workspace }}/.dd/ios
+      # The server measures every page of a book when it is first opened.
+      # Unoptimised that is 19 times the work (18 s of CPU for the strips of
+      # tests/fixtures/messy_library.py), and with the simulator on the same
+      # three cores it took minutes. For the whole job, so that rust-cache
+      # keeps these builds apart from others.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -157,33 +167,40 @@ jobs:
         if: steps.sdk.outputs.ok == 'true'
         run: cargo build --manifest-path rust/Cargo.toml -p viewer-rs
 
-      # Same synthetic tree as android.yml, plus Series/vol2 so the iOS
-      # drill-down test sees two volumes under Series/.
       - name: Build synthetic library tree
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other /tmp/bookq-state
-          uv run --with pillow python - <<'PYEOF'
-          from PIL import Image
-          for i in range(3):
-              Image.new("RGB", (80, 120), (i * 60, 0, 0)).save(f"/tmp/dl/Series/vol1/p{i:02d}.jpg")
-          for i in range(2):
-              Image.new("RGB", (80, 120), (0, i * 60, 0)).save(f"/tmp/dl/Series/vol2/p{i:02d}.jpg")
-          Image.new("RGB", (80, 120), (0, 0, 120)).save("/tmp/dl/Other/p00.jpg")
-          PYEOF
+          uv run --with pillow python .github/scripts/ios-ui-library.py /tmp/dl
+          uv run --with pillow python -m tests.fixtures.messy_library /tmp/messy
 
+      # :8080 has the books the UI tests turn, :8081 a library as untidy as
+      # real ones are, which BookqTests/LibraryTests reads from end to end.
       - name: Start bookq (test mode)
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          BOOKQ_TEST_MODE=true BOOKQ_STATE_DIR=/tmp/bookq-state LIBRARY_DIR=/tmp/dl \
-            BOOKQ_WEB_DIR="$GITHUB_WORKSPACE/web" BOOKQ_BIND=127.0.0.1:8080 \
-            ./rust/target/debug/viewer-rs > /tmp/bookq-ios-ci-server.log 2>&1 &
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:8080/api/v1/health && exit 0 || sleep 1
+          start() { # <port> <library> <name>
+            BOOKQ_TEST_MODE=true BOOKQ_STATE_DIR="/tmp/bookq-state-$3" LIBRARY_DIR="$2" \
+              BOOKQ_THUMB_CACHE_DIR="/tmp/bookq-thumbs-$3" \
+              BOOKQ_WEB_DIR="$GITHUB_WORKSPACE/web" BOOKQ_BIND="127.0.0.1:$1" \
+              ./rust/target/debug/viewer-rs > "/tmp/bookq-ios-ci-$3.log" 2>&1 &
+          }
+          mkdir -p /tmp/bookq-state-ui /tmp/bookq-state-messy
+          start 8080 /tmp/dl ui
+          start 8081 /tmp/messy messy
+          for port in 8080 8081; do
+            for i in $(seq 1 60); do
+              curl -sf "http://127.0.0.1:$port/api/v1/health" && continue 2 || sleep 1
+            done
+            echo "the server on $port did not become healthy"
+            cat /tmp/bookq-ios-ci-*.log
+            exit 1
           done
-          echo "server did not become healthy"
-          cat /tmp/bookq-ios-ci-server.log
-          exit 1
+
+      # Pairing, margins and the rules of the place to continue: pure Swift,
+      # seconds on the host.
+      - name: Test BookqCore
+        if: steps.sdk.outputs.ok == 'true'
+        run: swift test --package-path ios/Packages/BookqCore
 
       # DerivedData holds the whole build graph; keyed on Xcode version +
       # ios/** contents so app-only or server-only PRs still hit warm.
@@ -202,7 +219,7 @@ jobs:
         run: |
           START=$(date +%s)
           set +e
-          bash .github/scripts/ios-ui-test.sh http://127.0.0.1:8080
+          bash .github/scripts/ios-ui-test.sh http://127.0.0.1:8080 http://127.0.0.1:8081
           RC=$?
           set -e
           ELAPSED=$(( $(date +%s) - START ))
@@ -218,7 +235,7 @@ jobs:
         if: always()
         run: |
           mkdir -p ios/build/ios-test-results
-          cp /tmp/bookq-ios-ci-server.log ios/build/ios-test-results/server.log 2>/dev/null || true
+          cp /tmp/bookq-ios-ci-*.log ios/build/ios-test-results/ 2>/dev/null || true
 
       - name: Upload test results
         uses: actions/upload-artifact@v7

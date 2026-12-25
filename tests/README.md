@@ -34,6 +34,7 @@ uv run --with pytest --with playwright --with-requirements requirements-dev.txt 
 |---|---|
 | `tests/test_messy_library.py` | サーバーを通して、全部の作品・巻・ページが正しい順で読める。開けないものは開けないと分かる |
 | `rust/viewer-rs/src/works.rs` の `whatever_stands_beside_it_…` と `a_second_copy_…` | 乱数で組み立てた蔵書（書き方・並び・別版を混ぜる）でも作品が割れず、混ざらず、何も消えない。`SEEDS=8000` で数を増やせる |
+| `ios/BookqTests/LibraryTests.swift` | iOS アプリの読み込み処理が、全作品を最初から最後までめくり、全ページを描ける。位置としおりが別の端末に戻る |
 
 実際の蔵書で崩れが見つかったら、まず同じ形を作り名で `SHELVES` に足し、テストが落ちるのを見てから直す。
 

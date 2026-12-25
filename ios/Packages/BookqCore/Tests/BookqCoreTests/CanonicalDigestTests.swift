@@ -1,21 +1,18 @@
 import XCTest
 @testable import BookqCore
 
-/// Canonical-JSON + manifest-digest golden tests — the fixture is read from
-/// `tests/fixtures/reader_sync_cases.json` `manifestDigestCases` (#280), the
-/// same file the Python side pins in test_conformance_vectors.py. The digest
-/// is never hand-copied here: any drift between the two languages fails.
-///
-/// Moved from `ios/BookqTests/PairSyncTests.swift` — pure domain rules, no
-/// simulator needed.
+/// Canonical-JSON + manifest-digest golden tests — the fixture is
+/// `manifestDigestCases` in `tests/fixtures/reader_sync_cases.json` (#280),
+/// which the server and the web are held to as well. The digest is never
+/// hand-copied here: any drift between the languages fails.
 final class CanonicalJSONTests: XCTestCase {
 
     /// (manifest content + initial, expected digest) cases from the shared
     /// fixture — every entry, matching the Python side's full iteration.
     static func digestCases() -> [(manifest: [String: Any], digest: String)] {
-        let fixture = TestRepo.fixture(
-            "tests/fixtures/reader_sync_cases.json", from: #filePath)
-            as! [String: Any]
+        let url = URL(filePath: #filePath).deletingLastPathComponent()
+            .appending(path: "../../../../../tests/fixtures/reader_sync_cases.json")
+        let fixture = try! JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
         return (fixture["manifestDigestCases"] as! [[String: Any]]).map {
             ($0["manifest"] as! [String: Any], $0["expectDigest"] as! String)
         }
@@ -82,5 +79,15 @@ final class PairManifestTests: XCTestCase {
         bad = CanonicalJSONTests.manifestFixture
         bad.removeValue(forKey: "chapters")
         XCTAssertNil(PairManifest.parse(bad))
+    }
+
+    /// Only the manifest that was announced, whole, is taken.
+    func testVerified() throws {
+        let m = CanonicalJSONTests.manifestFixture, digest = m["digest"] as! String
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: m), as: UTF8.self)
+        XCTAssertEqual(PairManifest.verified(text, digest: digest), PairManifest.parse(m))
+        XCTAssertNil(PairManifest.verified(text, digest: "sha256:0"))
+        XCTAssertNil(PairManifest.verified(String(text.dropLast()), digest: digest))
+        XCTAssertNil(PairManifest.verified(text.replacingOccurrences(of: "p1.png", with: "p9.png"), digest: digest))
     }
 }

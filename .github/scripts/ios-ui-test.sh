@@ -3,7 +3,7 @@
 #
 # One job, one build: `build-for-testing` runs once into a cached
 # DerivedData dir, then `test-without-building` executes BookqTests
-# (unit + API contract) and BookqUITests (XCUITest UX suite) back to
+# (unit) and BookqUITests (XCUITest reading suite) back to
 # back against the same .xctestrun bundle. macOS runner minutes are
 # ~10x ubuntu, so the build cost is paid once per job rather than once
 # per test bundle.
@@ -14,7 +14,9 @@
 # by the test bundle with -serverURL/-testToken arguments; nothing in
 # this script touches app credentials.
 #
-# Usage: ios-ui-test.sh [server_url]
+# Usage: ios-ui-test.sh [server_url [messy_server_url]]
+#        The second server has the library of tests/fixtures/messy_library.py;
+#        without it, BookqTests/LibraryTests is skipped.
 # Env:   DERIVED_DATA_PATH (default ~/Library/.../Bookq-ci-<worktree>),
 #        IOS_TEST_RESULTS (default ios/build/ios-test-results),
 #        IOS_DEVICE_NAME (dedicated simulator name, default "bookq-ci-tests"),
@@ -24,6 +26,7 @@ set -o pipefail
 cd "$(dirname "$0")/../.."
 
 SERVER_URL="${1:-http://127.0.0.1:8080}"
+MESSY_SERVER_URL="${2:-}"
 PROJECT="ios/Bookq.xcodeproj"
 SCHEME="Bookq"
 # Worktree ごとに DD を分ける (並列セッションの build.db 競合と単一 DD の肥大化を防ぐ)。
@@ -64,28 +67,27 @@ xcodebuild -list -project "$PROJECT" >/dev/null 2>&1 &
 # 127.0.0.1 (not localhost) forces IPv4 — on hosts where another service
 # listens on [::1]:8080 (e.g. AirPlay Receiver), localhost may resolve to ::1
 # and the health gate would hit the wrong service.
-echo "== server gate: $SERVER_URL/api/v1/health"
-for i in $(seq 1 60); do
-  if curl -sf "$SERVER_URL/api/v1/health" >/dev/null; then
-    echo "server healthy after ${i}s"
-    break
-  fi
-  if [ "$i" -eq 60 ]; then
-    echo "ERROR: server did not become healthy"
-    exit 1
-  fi
-  sleep 1
+for url in "$SERVER_URL" $MESSY_SERVER_URL; do
+  echo "== server gate: $url/api/v1/health"
+  for i in $(seq 1 60); do
+    if curl -sf "$url/api/v1/health" >/dev/null; then
+      echo "server healthy after ${i}s"
+      break
+    fi
+    if [ "$i" -eq 60 ]; then
+      echo "ERROR: server did not become healthy"
+      exit 1
+    fi
+    sleep 1
+  done
 done
 
 # --- dedicated test device ---------------------------------------------
 # A script-owned simulator guarantees clean app/Keychain/UserDefaults
 # state: app/test-bundle containers are uninstalled and the device
 # keychain is reset before every run (full `simctl erase` remains
-# available via IOS_SIM_ERASE=1). Reusing a
-# daily-driver sim lets leftovers fail stateful unit tests —
-# ProgressSyncTests read UserDefaults.standard and break on progress
-# entries the UI tests wrote on an earlier run (clones inherit device
-# app data).
+# available via IOS_SIM_ERASE=1). It also keeps the tests, which empty the
+# app, away from a simulator somebody is reading on.
 DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
@@ -154,9 +156,8 @@ fi
 # XCUITest `typeText` can only target a field whose keyboard focus is
 # visible to XCTest. Hardware-keyboard mode suppresses the software
 # keyboard; iOS 27's bottom `.searchable` can then show a caret while
-# XCTest still reports no focused input (#621). Parallel test clones do
-# not inherit per-device DevicePreferences, so the legacy global key is
-# still the only public mechanism that covers them.
+# XCTest still reports no focused input (#621). The legacy global key is
+# the only public mechanism that covers every device.
 #
 # The key is shared by every simulator for this macOS user. Keep a small
 # reference count while cooperating test runs overlap: the first run
@@ -325,8 +326,7 @@ for devs in json.load(sys.stdin).get("devices", {}).values():
 trap cleanup EXIT
 
 # NOTE: no CODE_SIGNING_ALLOWED=NO — an unsigned app cannot write the
-# Keychain, which silently breaks AuthManagerTests' refresh-persist path
-# (SecItemAdd fails → refresh returns nil). Simulator builds ad-hoc sign
+# Keychain, so it would lose the sign-in (SecItemAdd fails). Simulator builds ad-hoc sign
 # ("Sign to Run Locally") without any certificate, so plain signing works
 # on CI runners too.
 echo "== build-for-testing"
@@ -337,7 +337,7 @@ xcodebuild build-for-testing \
   -resultBundlePath "$RESULTS/build.xcresult" || exit 1
 
 # The boot usually finished during the build; wait (bounded) for the
-# cases where it did not — the test clones need a Booted device.
+# cases where it did not — the tests need a Booted device.
 for _ in $(seq 1 48); do
   kill -0 "$BSPID" 2>/dev/null || break
   sleep 5
@@ -349,8 +349,8 @@ fi
 wait "$BSPID" 2>/dev/null || true
 
 # `simctl uninstall` drops app containers but NOT Keychain items — they
-# live in the device keychain db outside the container, and AuthManager's
-# persist() writes there on every refresh. Reset it explicitly so the
+# live in the device keychain db outside the container, and the app writes
+# its sign-in there. Reset it explicitly so the
 # warm-boot path keeps erase's isolation; the verb needs a Booted device,
 # which the bootstatus wait above provides. Redundant after
 # IOS_SIM_ERASE=1 but harmless (~0.3s), so it runs unconditionally.
@@ -358,10 +358,9 @@ if ! out="$(xcrun simctl keychain "$UDID" reset 2>&1)"; then
   echo "WARN: simctl keychain reset failed: $out"
 fi
 
-# Drop the app + test-bundle containers so clones inherit clean state —
+# Drop the app + test-bundle containers so the run starts clean —
 # replaces the old full-device erase (a no-op when IOS_SIM_ERASE=1 ran).
-# The .xctrunner id covers the auto-generated UI-test runner for the
-# non-parallel edge case. On a Booted device uninstall is a silent no-op
+# The .xctrunner id covers the auto-generated UI-test runner. On a Booted device uninstall is a silent no-op
 # when the bundle is absent; the only realistic failure is the device
 # not being Booted — surface that instead of swallowing it silently.
 for bid in dev.bookq.reader dev.bookq.reader.tests dev.bookq.reader.uitests \
@@ -383,24 +382,28 @@ echo "xctestrun: $XCTESTRUN"
 # health-gated so the gate and the UI tests always agree. xctestrun
 # files carry per-target EnvironmentVariables; patch BookqUITests'.
 PB=/usr/libexec/PlistBuddy
-INJECTED=0
-for cfg in 0 1 2 3; do
-  $PB -c "Print :TestConfigurations:$cfg" "$XCTESTRUN" >/dev/null 2>&1 || break
-  for t in 0 1 2 3 4; do
-    bn=$($PB -c "Print :TestConfigurations:$cfg:TestTargets:$t:BlueprintName" "$XCTESTRUN" 2>/dev/null) || break
-    [ "$bn" = "BookqUITests" ] || continue
-    envp=":TestConfigurations:$cfg:TestTargets:$t:EnvironmentVariables"
-    # The dict itself is absent when the scheme defines no env vars —
-    # create it first (the Add errors harmlessly when it exists).
-    $PB -c "Add $envp dict" "$XCTESTRUN" 2>/dev/null || true
-    if $PB -c "Add $envp:BOOKQ_UI_TEST_SERVER_URL string $SERVER_URL" "$XCTESTRUN" 2>/dev/null \
-       || $PB -c "Set $envp:BOOKQ_UI_TEST_SERVER_URL $SERVER_URL" "$XCTESTRUN" 2>/dev/null; then
-      INJECTED=1
-      echo "injected BOOKQ_UI_TEST_SERVER_URL=$SERVER_URL -> $bn"
-    fi
+# inject <test target> <variable> <value>
+inject() {
+  local cfg t bn envp done=1
+  for cfg in 0 1 2 3; do
+    $PB -c "Print :TestConfigurations:$cfg" "$XCTESTRUN" >/dev/null 2>&1 || break
+    for t in 0 1 2 3 4; do
+      bn=$($PB -c "Print :TestConfigurations:$cfg:TestTargets:$t:BlueprintName" "$XCTESTRUN" 2>/dev/null) || break
+      [ "$bn" = "$1" ] || continue
+      envp=":TestConfigurations:$cfg:TestTargets:$t:EnvironmentVariables"
+      # The dict itself is absent when the scheme defines no env vars —
+      # create it first (the Add errors harmlessly when it exists).
+      $PB -c "Add $envp dict" "$XCTESTRUN" 2>/dev/null || true
+      if $PB -c "Add $envp:$2 string $3" "$XCTESTRUN" 2>/dev/null \
+         || $PB -c "Set $envp:$2 $3" "$XCTESTRUN" 2>/dev/null; then
+        done=0
+        echo "injected $2=$3 -> $bn"
+      fi
+    done
   done
-done
-if [ "$INJECTED" != 1 ]; then
+  return "$done"
+}
+if ! inject BookqUITests BOOKQ_UI_TEST_SERVER_URL "$SERVER_URL"; then
   if [ "$SERVER_URL" != "http://127.0.0.1:8080" ]; then
     echo "ERROR: BOOKQ_UI_TEST_SERVER_URL injection failed — UI tests"
     echo "  would hit the default, not $SERVER_URL"
@@ -408,15 +411,19 @@ if [ "$INJECTED" != 1 ]; then
   fi
   echo "WARN: env injection failed; UI tests use default $SERVER_URL"
 fi
+# Without its address LibraryTests is skipped, which would look like a pass.
+if [ -n "$MESSY_SERVER_URL" ]; then
+  for target in BookqTests BookqUITests; do
+    inject "$target" BOOKQ_MESSY_SERVER_URL "$MESSY_SERVER_URL" \
+      || { echo "ERROR: BOOKQ_MESSY_SERVER_URL injection failed ($target)"; exit 1; }
+  done
+fi
 
 # One test-without-building invocation runs BOTH bundles from the
-# xctestrun (BookqTests + BookqUITests) in a single clone session —
-# halves the clone-creation surface where the "device remained in
-# Creating state" flake lives, and skips a second device setup.
-# Parallel testing stays ON (the default): the per-run device clone is
-# the test-isolation boundary — running directly on the booted device
-# lets app/UserDefaults state leak between suites (ProgressSyncTests
-# fail on leftovers from UI-test runs).
+# xctestrun (BookqTests + BookqUITests), directly on the device: every UI
+# test empties the app (-uitestReset) and the unit tests write only to
+# files of their own, so there is nothing a clone per class would keep
+# apart — and the UI tests share one server account anyway.
 #
 # Retry ONCE, and only when the failure looks infrastructural — real
 # assertion failures must never get a second chance to pass. Console
@@ -424,12 +431,13 @@ fi
 # "does not have a process ID" / "Failed to terminate" are recorded
 # only inside the xcresult, so failure messages there are inspected as
 # a second signal: retry only when EVERY recorded failure is
-# launch/transport-class.
+# launch/transport-class. The bare word "CoreSimulator" is no signature:
+# it is in the path of every simulator runtime, which any run may print.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  grep -qE "Failed to clone device|com\.apple\.CoreSimulator|CoreSimulatorService|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
@@ -458,6 +466,7 @@ for attempt in 1 2; do
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
+      -parallel-testing-enabled NO \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
     exit 0
   fi

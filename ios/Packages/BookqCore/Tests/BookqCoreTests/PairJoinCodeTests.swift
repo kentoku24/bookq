@@ -2,7 +2,7 @@ import XCTest
 @testable import BookqCore
 
 /// PairJoinCode.extract — the scanned-QR payload parser. The leader's QR
-/// carries `<origin>/#/join/<code>` (pairUI.js / QRImage parity); bare
+/// carries `<origin>/#/join/<code>` (as on the web); bare
 /// 6-digit codes are accepted for QR generators that skip the URL.
 final class PairJoinCodeTests: XCTestCase {
 

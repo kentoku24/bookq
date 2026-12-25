@@ -47,6 +47,9 @@ Android の `:core` は「純 Kotlin のドメイン規則」を集めたモジ�
 
 ### 1.2 規則ファミリ × 実装マトリクス
 
+> 2026-12-23 追記: iOS は作り直しで作品と本の構成をサーバーの `/api/v1/works`・`/api/v1/book` から受け取り、
+> 見開きは独自の規則で組み、ペア読書を持たない。Swift の列と `reader_sync_cases.json`（削除済み）は当時のもの。
+
 | 規則ファミリ | Rust (サーバ) | JS | Swift | Kotlin | 契約固定 |
 |---|---|---|---|---|---|
 | 作品構成 (兄弟 leaf → 章リスト) | `reader_sync/catalog.rs` `build_manifest_core` / `sibling_leaf_folders` | `app.js` `getSiblingLeafFolders` + `loadImages` | `ReaderModel.swift` `siblingLeaves` / `chapters` | `core/reader/ReaderWork.kt` | `work-chapters.json` (4 言語) |

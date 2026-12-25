@@ -1,38 +1,38 @@
 import Foundation
 
-/// Wire types for /ws/reader-sync protocol v1 — ports of
-/// app/reader_sync/{protocol,model}.py + viewer/pairModel.js.
+/// Wire types for /ws/reader-sync protocol v1 (api/asyncapi.yaml); the web's
+/// counterpart is viewer/pairModel.js.
 /// PageRef {folder,name} is the shared addressing scheme: `folder` is the
-/// downloads-relative path, `name` the entry name inside it.
-@frozen public enum PairRole: String, Codable, Equatable {
+/// library-relative path, `name` the entry name inside it.
+@frozen public enum PairRole: String, Codable, Sendable {
     case leader, follower
 }
 
-@frozen public enum PairSide: String, Codable, Equatable {
+@frozen public enum PairSide: String, Sendable {
     case right, left
 }
 
-@frozen public enum PairPhase: String, Codable, Equatable {
+@frozen public enum PairPhase: String, Sendable {
     case waiting, loading, reading, selecting, paused
 }
 
-public struct PairPageRef: Codable, Equatable, Hashable {
-    public var folder: String
+public struct PairPageRef: Hashable, Sendable {
+    public var folder: LibraryPath
     public var name: String
 
-    public init(folder: String, name: String) {
+    public init(folder: LibraryPath, name: String) {
         self.folder = folder
         self.name = name
     }
 }
 
-public struct PairSpread: Equatable {
+public struct PairSpread: Equatable, Sendable {
     public var id: String            // "c<chapterIdx>:s<spreadIdx>"
-    public var chapterFolder: String
+    public var chapterFolder: LibraryPath
     public var right: PairPageRef
     public var left: PairPageRef?
 
-    public init(id: String, chapterFolder: String,
+    public init(id: String, chapterFolder: LibraryPath,
                 right: PairPageRef, left: PairPageRef? = nil) {
         self.id = id
         self.chapterFolder = chapterFolder
@@ -44,7 +44,7 @@ public struct PairSpread: Equatable {
 /// Committed work manifest (catalog.resolve_work). Only the spread table
 /// is consumed — the remaining digest-covered keys are shape-checked on
 /// parse (see CanonicalJSON.manifestDigest) but not stored.
-public struct PairManifest: Equatable {
+public struct PairManifest: Equatable, Sendable {
     public var spreadTable: [PairSpread]
 
     public init(spreadTable: [PairSpread]) {
@@ -59,7 +59,7 @@ public struct PairManifest: Equatable {
         guard let d = v as? [String: Any],
               let f = d["folder"] as? String,
               let n = d["name"] as? String else { return nil }
-        return PairPageRef(folder: f, name: n)
+        return PairPageRef(folder: LibraryPath(f), name: n)
     }
 
     /// Parse the digest-verified manifest object (JSONSerialization dict).
@@ -77,14 +77,25 @@ public struct PairManifest: Equatable {
             guard let id = s["id"] as? String,
                   let cf = s["chapterFolder"] as? String,
                   let right = ref(s["right"]) else { return nil }
-            table.append(PairSpread(id: id, chapterFolder: cf,
+            table.append(PairSpread(id: id, chapterFolder: LibraryPath(cf),
                                     right: right, left: ref(s["left"])))
         }
         return PairManifest(spreadTable: table)
     }
+
+    /// The manifest as it came over the wire, if it is the one with this
+    /// digest. Takes a while for a long work.
+    public static func verified(_ text: String, digest: String) -> PairManifest? {
+        guard text.utf8.count <= 32 * 1024 * 1024,
+              let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              obj["digest"] as? String == digest,
+              CanonicalJSON.manifestDigest(obj) == digest else { return nil }
+        return parse(obj)
+    }
 }
 
-/// pairModel.turnIndex — chapter clamp when !crossChapter.
+/// What a device works out from the shared table. Where a turn leads is the
+/// server's to say.
 public enum PairModel {
     /// Contiguous `chapterFolder` run containing `index` — the chapter's
     /// spread bounds [lo, hi] inclusive. Chapters never share a spread,
@@ -99,18 +110,6 @@ public enum PairModel {
         return (lo, hi)
     }
 
-    public static func turnIndex(in table: [PairSpread], index: Int,
-                          delta: Int, crossChapter: Bool) -> Int? {
-        guard !table.isEmpty, index >= 0, index < table.count else { return nil }
-        guard delta == 1 || delta == -1 else { return nil }
-        let target = index + delta
-        if crossChapter {
-            return max(0, min(target, table.count - 1))
-        }
-        guard let r = chapterRange(in: table, index: index) else { return nil }
-        return max(r.lo, min(target, r.hi))
-    }
-
     /// Canonical projection (§3.2): leader renders leaderSide, follower the
     /// opposite. ref == nil → blank side.
     public static func project(spread: PairSpread, role: PairRole,
@@ -122,29 +121,31 @@ public enum PairModel {
     }
 }
 
-/// Paired-reader cover rules shared by LibraryView.pairReaderBinding and
-/// PairedReaderView.onDisappear (#216).
+/// When the shared book is on screen, and what closing it means (#216).
 public enum PairReaderGate {
-    /// Phases that keep the shared reader mounted. `loading` and `paused`
-    /// must stay presented: they are transient (manifest reload on
-    /// SET_OFFSET/OPEN_WORK, member away) and the view renders their own
-    /// overlays. `waiting` is excluded — the pair sheet owns that UX.
-    public static func presents(_ phase: PairPhase?) -> Bool {
-        phase == .reading || phase == .loading ||
-            phase == .paused || phase == .selecting
+    /// `loading` and `paused` pass (SET_OFFSET and OPEN_WORK load the
+    /// manifest anew, a member steps away); the book stays and says so.
+    /// `waiting` belongs to the pair sheet. While the leader looks for another
+    /// book, the follower waits here; the leader needs the shelf, also when
+    /// the other one steps away before there is a book at all.
+    public static func presents(_ phase: PairPhase?, to role: PairRole?, hasBook: Bool) -> Bool {
+        switch phase {
+        case .reading, .loading: true
+        case .paused: hasBook || role == .follower
+        case .selecting: role == .follower
+        case .waiting, nil: false
+        }
     }
 
-    /// Whether dismissing the cover in this phase is the leader's intent to
-    /// go browse (SET_ACTIVITY selecting). Phase-driven dismissals —
-    /// transient loading, paused, ended — are not a browse intent, so the
-    /// gate fires only when the close happened while `reading`.
+    /// Whether the leader who closes the book in this phase wants to pick
+    /// another one (SET_ACTIVITY selecting). Only while `reading`.
     public static func closeSignalsSelecting(_ phase: PairPhase?) -> Bool {
         phase == .reading
     }
 }
 
 /// STATE.presence entry.
-public struct PairPresenceEntry: Equatable {
+public struct PairPresenceEntry: Equatable, Sendable {
     public var role: PairRole
     public var status: String        // active | suspended | offline | pending
     public var name: String
@@ -161,12 +162,21 @@ public struct PairPresenceEntry: Equatable {
         self.trust = trust
         self.features = features
     }
+
+    init(wire d: [String: Any]) {
+        self.init(role: PairRole(rawValue: d["role"] as? String ?? "") ?? .follower,
+                  status: d["status"] as? String ?? "",
+                  name: d["name"] as? String ?? "",
+                  ready: d["ready"] as? Bool ?? false,
+                  trust: d["trust"] as? String,
+                  features: d["features"] as? [String] ?? [])
+    }
 }
 
 /// Authoritative invitation object distributed in CREATE/MATCH/RESUME
 /// ACKs and INVITE rotations. `open` is the only state carrying live
 /// code/grant secrets; every other state must carry explicit nulls.
-public struct PairInvitation: Equatable {
+public struct PairInvitation: Equatable, Sendable {
     public var inviteEpoch: Int
     public var inviteVersion: Int
     public var state: String
@@ -182,6 +192,23 @@ public struct PairInvitation: Equatable {
         self.code = code
         self.expiresInSec = expiresInSec
         self.guestToken = guestToken
+    }
+
+    public init?(wire v: [String: Any]) {
+        guard let epoch = v["inviteEpoch"] as? Int, epoch >= 1,
+              let version = v["inviteVersion"] as? Int, version >= 1,
+              let expires = v["expiresInSec"] as? Int,
+              let state = v["state"] as? String else { return nil }
+        let code = v["code"] as? String, token = v["guestToken"] as? String
+        switch state {
+        case "open":
+            guard code?.isEmpty == false, token?.isEmpty == false else { return nil }
+        case "pending", "closed", "none":
+            guard v["code"] is NSNull, v["guestToken"] is NSNull else { return nil }
+        default: return nil
+        }
+        self.init(inviteEpoch: epoch, inviteVersion: version, state: state,
+                  code: code, expiresInSec: expires, guestToken: token)
     }
 }
 
@@ -203,38 +230,50 @@ public enum PairInviteLink {
 
 /// Committed snapshot — STATE frame minus the envelope, also embedded in
 /// REJECT (`reject + latest snapshot`, §3.4).
-public struct PairSnapshot: Equatable {
-    public var sessionId: String?
+public struct PairSnapshot: Equatable, Sendable {
+    public var revision: Int
     public var workEpoch: Int
     public var manifestVersion: Int
     public var phase: PairPhase
     public var spreadId: String?
     public var offset: Int
     public var leaderSide: PairSide
+    /// By member id.
+    public var presence: [String: PairPresenceEntry]
+    public var memberEpoch: Int?
 
-    public init(sessionId: String? = nil, workEpoch: Int, manifestVersion: Int,
-                phase: PairPhase, spreadId: String? = nil, offset: Int,
-                leaderSide: PairSide) {
-        self.sessionId = sessionId
+    public init?(wire f: [String: Any]) {
+        guard let revision = f["revision"] as? Int,
+              let workEpoch = f["workEpoch"] as? Int else { return nil }
+        self.revision = revision
         self.workEpoch = workEpoch
-        self.manifestVersion = manifestVersion
-        self.phase = phase
-        self.spreadId = spreadId
-        self.offset = offset
-        self.leaderSide = leaderSide
+        manifestVersion = f["manifestVersion"] as? Int ?? 0
+        phase = PairPhase(rawValue: f["phase"] as? String ?? "") ?? .waiting
+        spreadId = f["spreadId"] as? String
+        offset = f["offset"] as? Int ?? 0
+        leaderSide = PairSide(rawValue: f["leaderSide"] as? String ?? "") ?? .left
+        presence = (f["presence"] as? [String: Any] ?? [:])
+            .compactMapValues { ($0 as? [String: Any]).map(PairPresenceEntry.init(wire:)) }
+        memberEpoch = f["memberEpoch"] as? Int
+    }
+
+    /// A later one than `other`. Frames may come twice or out of order.
+    public func isNewer(than other: PairSnapshot?) -> Bool {
+        guard let other else { return true }
+        return (workEpoch, revision) > (other.workEpoch, other.revision)
     }
 }
 
 /// This device's current projection into the shared spread table —
 /// pairedView.js apply() equivalent.
-public struct PairProjection: Equatable {
+public struct PairProjection: Equatable, Sendable {
     public var spreadIndex: Int
     public var spreadTotal: Int
     public var ref: PairPageRef?      // nil → blank side
-    public var chapterFolder: String
+    public var chapterFolder: LibraryPath
 
     public init(spreadIndex: Int, spreadTotal: Int, ref: PairPageRef?,
-                chapterFolder: String) {
+                chapterFolder: LibraryPath) {
         self.spreadIndex = spreadIndex
         self.spreadTotal = spreadTotal
         self.ref = ref

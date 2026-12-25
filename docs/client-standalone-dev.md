@@ -59,11 +59,8 @@ install_spec_routes(page, scenario={"getTree": [(202, "index_building"), (200, "
 xcrun simctl launch <udid> dev.bookq.reader -serverURL http://localhost:4010
 ```
 
-単体テストは `ios/BookqTests/SpecExamples.swift` 経由で bundle を読む:
-
-```swift
-StubURLProtocol.handler = { _ in StubURLProtocol.specExample("getTree") }
-```
+単体テストは `ios/Packages/BookqCore/Tests/BookqCoreTests/SpecTests.swift` が bundle を読み、
+作品と巻の例をアプリの型で復号できることを確かめる (`swift test --package-path ios/Packages/BookqCore`)。
 
 ## 4. WS モック (dual-reader, #210 と調整)
 
