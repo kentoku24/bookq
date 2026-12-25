@@ -38,9 +38,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     nonisolated static let overviewPinchScale: CGFloat = 0.6
     /// Over-pull past a zoomed page's edge that turns the page on release.
     nonisolated static let edgeTurnDistance: CGFloat = 60
-    /// Programmatic jumps farther than this hop next to the target first
-    /// instead of streaming every page in between past the reader.
-    nonisolated static let maxAnimatedSpreads: CGFloat = 2
     /// Content moved further than this during one touch makes it a drag:
     /// its touch-up is not also a tap-zone turn.
     nonisolated static let tapSlop: CGFloat = 8
@@ -100,19 +97,49 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var isCovered = false
 
     private struct Chase {
-        var motion: PagerChase
-        var lastTimestamp: CFTimeInterval?
-        var target: Int { motion.target }
+        var target: Int
     }
     private var chase: Chase?
-    private var displayLink: CADisplayLink?
+    /// Additive render-server springs carrying programmatic turns (taps,
+    /// keys, VoiceOver): each turn adds one from the model target back to
+    /// the old offset; they sum to one critically damped spring.
+    private static let springOmega: Double = 28
+    /// At 10.5 / omega less than a pixel is left to go.
+    private static let springFlightFactor: Double = 10.5
+    private var springSerial = 0
+    private var springKeys: Set<String> = []
+    private var springDelegates: [String: AnimationEnd] = [:]
+    private var springGeneration = 0
+    /// While the first spring of a turn has not committed yet, the
+    /// presentation layer still has no animation state; report where the
+    /// strip was before the turn instead of the jumped model offset.
+    private var springFallbackOffset: CGFloat = 0
+    private var springPresentationSeen = false
 
     private var zoomed = false
     private var resolutionFactor: CGFloat = 1
     private var pinchStartZoom: CGFloat = 1
     private var overviewOpenedByPinch = false
 
-    private let tapRecognizer = UITapGestureRecognizer()
+    private let tapStream = TapStreamRecognizer()
+    private var tapTracker = TapTracker()
+    /// Touches that landed while the chrome was showing and hid it; their
+    /// centre tap must not toggle it straight back on at touch-up.
+    private var chromeHiddenByTouch: Set<ObjectIdentifier> = []
+    /// Swipe release told the session its destination before the strip
+    /// gets there; once it lands the normal settle clears it.
+    private var swipeTargetSpread: Int?
+    /// A pan callback with no touch movement (synthesized touch streams can
+    /// start one while the strip moves under a tap): ignore it so it cannot
+    /// cancel a turn.
+    private var isSpuriousDrag = false
+    /// Touches currently tracked by the tap stream, and whether any of them
+    /// moved: a drag callback without movement is a synthesized artefact.
+    private var touchCount = 0
+    private var touchHasMoved = false
+    /// System Reduce Motion setting, replaceable in tests (a test cannot
+    /// change the system setting).
+    var isReduceMotionEnabled: () -> Bool = { UIAccessibility.isReduceMotionEnabled }
     /// Peek strip (#496): bands of the reader background over the screen
     /// beyond the two neighbours, where the pages two away (kept built for
     /// the next swipe) would otherwise show a sliver at each edge. Pages
@@ -203,6 +230,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if let target = chase?.target { finishChase(at: target) }
+        PerfMonitor.shared?.turningEnded()
     }
 
     override func viewDidLayoutSubviews() {
@@ -225,6 +253,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// every page load.
     func teardown() {
         stopChase()
+        PerfMonitor.shared?.turningEnded()
         for view in spreadViews.values { view.prepareForReuse() }
         for view in spreadPool { view.prepareForReuse() }
     }
@@ -278,15 +307,16 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
               (0..<strip.count).contains(spread) else {
             if needsRebuild { rebuildTarget = spread }
             if animated { session.engineDidSettle(on: spread) }
+            PerfMonitor.shared?.turningEnded()
             return
         }
         if zoomed { resetZoom(animated: false) }
-        // `isDragging`, not `isTracking`: a tap-zone turn runs from the tap
+        // `isDragging`, not `isTracking`: a tap-zone turn runs from the touch
         // recognizer while its own finger is still down on the pager
         // (`isTracking` is true until the scroll view sees the touch end),
         // so gating on tracking made every tap turn an instant cut.
         let animate = animated && view.window != nil
-            && !UIAccessibility.isReduceMotionEnabled && !pagerScrollView.isDragging
+            && !isReduceMotionEnabled() && !pagerScrollView.isDragging
         guard animate else {
             jump(to: spread)
             if animated { session.engineDidSettle(on: spread) }
@@ -297,7 +327,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     func resetZoom(animated: Bool) {
         guard isViewLoaded, zoomScrollView.zoomScale != 1 else { return }
-        let animate = animated && !UIAccessibility.isReduceMotionEnabled
+        let animate = animated && !isReduceMotionEnabled()
         zoomScrollView.setZoomScale(1, animated: animate)
         if !animate { syncZoomState() }
     }
@@ -373,6 +403,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func layoutStrip(size: CGSize, target requested: Int) {
         let settlingChase = chase != nil
         stopChase()
+        if settlingChase { PerfMonitor.shared?.turningEnded() }
         layoutSize = size
         needsRebuild = false
         if zoomScrollView.zoomScale != 1 { zoomScrollView.setZoomScale(1, animated: false) }
@@ -574,6 +605,30 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// The spread the reader is on or heading to.
     private var focusSpread: Int { chase?.target ?? reportedSpread }
 
+    /// Where the strip visibly is, as a continuous spread position (2.4 =
+    /// 40% of the way from spread 2 to 3). While an additive animation is
+    /// moving the strip this reads the presentation layer; at rest the
+    /// scroll view's own offset. Tests read it frame by frame.
+    var visibleSpreadPosition: CGFloat {
+        guard strip.pitch > 0 else { return 0 }
+        return strip.spreadPosition(atOffsetX: visibleContentOffsetX)
+    }
+
+    private var visibleContentOffsetX: CGFloat {
+        guard !springKeys.isEmpty else {
+            return pagerScrollView.contentOffset.x
+        }
+        guard let presentation = pagerScrollView.layer.presentation() else {
+            return springFallbackOffset
+        }
+        let shift = presentation.position.x - pagerScrollView.layer.position.x
+        if shift == 0, !springPresentationSeen {
+            return springFallbackOffset
+        }
+        springPresentationSeen = true
+        return presentation.bounds.origin.x - shift
+    }
+
     /// The focused spread's pages load first; off-screen neighbours wait
     /// behind them so they never steal the network from the visible page.
     private func priority(for s: Int) -> ImagePriority {
@@ -601,9 +656,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func jump(to spread: Int) {
         stopChase()
         stopDeceleration()
+        swipeTargetSpread = nil
+        isSpuriousDrag = false
         setPagerOffset(strip.offsetX(of: spread))
         reportedSpread = spread
         didSettleLocally()
+        PerfMonitor.shared?.turningEnded()
         PerfMonitor.shared?.checkReader()
     }
 
@@ -625,56 +683,88 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         #if DEBUG
         if chase != nil { slowTurn = false }   // `-uitestSlowFirstTurn`
         #endif
+        PerfMonitor.shared?.turningBegan()
         stopDeceleration()
-        var state = chase ?? Chase(motion: PagerChase(target: spread), lastTimestamp: nil)
-        state.motion.retarget(spread)
-        let position = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
-        let distance = CGFloat(spread) - position
-        if abs(distance) > Self.maxAnimatedSpreads {
-            setPagerOffset(offsetX(atPosition: CGFloat(spread) - (distance > 0 ? 1 : -1)))
-            state.motion.restart()
+        let oldModelOffset = pagerScrollView.contentOffset.x
+        let visible = visibleSpreadPosition
+        let startSpread = CGFloat(PagerChase.startPosition(from: Double(visible), to: spread))
+        var fromModelOffset = oldModelOffset
+        if abs(startSpread - visible) > 1e-6 {
+            stopSpringAnimations()
+            let jumpOffset = offsetX(atPosition: startSpread)
+            setPagerOffset(jumpOffset)
+            fromModelOffset = jumpOffset
         }
-        chase = state
+        let targetOffset = strip.offsetX(of: spread)
+        let delta = targetOffset - fromModelOffset
+        chase = Chase(target: spread)
+        setPagerOffset(targetOffset)
         updatePriorities()
-        startDisplayLink()
+        if abs(delta) > 1e-6 {
+            if springKeys.isEmpty {
+                springFallbackOffset = fromModelOffset
+                springPresentationSeen = false
+            }
+            addSpring(from: delta)
+        } else {
+            finishChase(at: spread)
+        }
     }
 
-    fileprivate func chaseStep(_ link: CADisplayLink) {
-        guard var state = chase, strip.pitch > 0 else {
-            stopChase()
-            return
+    private var effectiveSpringOmega: Double {
+        #if DEBUG
+        slowTurn ? Self.springOmega * 0.3 : Self.springOmega
+        #else
+        Self.springOmega
+        #endif
+    }
+
+    private func addSpring(from delta: CGFloat) {
+        let omega = effectiveSpringOmega
+        let a = CASpringAnimation(keyPath: "position.x")
+        a.isAdditive = true
+        a.mass = 1
+        a.stiffness = CGFloat(omega * omega)
+        a.damping = CGFloat(2 * omega)
+        a.fromValue = delta
+        a.toValue = 0
+        a.duration = CFTimeInterval(Self.springFlightFactor / omega)
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120,
+                                                      preferred: 120)
+        springSerial += 1
+        let key = "turn-\(springSerial)"
+        let generation = springGeneration
+        let end = AnimationEnd { [weak self] in
+            self?.springDidEnd(key: key, generation: generation)
         }
-        // A tap on the pager mid-slide starts UIKit's own paging snap toward
-        // the page nearest then (often the one being left). Left running,
-        // it fought the slide and, outlasting it, dragged the strip back —
-        // the session followed (`reportNearestSpread`) and the tap's turn
-        // was undone. The slide owns the strip while it runs.
-        stopDeceleration()
-        let now = link.timestamp
-        let previous = state.lastTimestamp ?? (now - link.duration)
-        state.lastTimestamp = now
-        let target = Double(strip.offsetX(of: state.target))
-        // Exact step of a critically damped spring (BookqCore, tested):
-        // stable at any frame rate, a hitch is clamped to one 1/30 s step,
-        // and it settles without oscillating around the target spread. The
-        // state is the spring's own, never the pixel-rounded offset read
-        // back (`PagerChase`).
-        guard let offset = state.motion.step(offset: Double(pagerScrollView.contentOffset.x),
-                                             targetOffset: target,
-                                             dt: (now - previous) * chaseTimeScale) else {
-            finishChase(at: state.target)
-            PerfMonitor.shared?.checkReader(during: link)
-            return
+        springDelegates[key] = end
+        springKeys.insert(key)
+        a.delegate = end
+        pagerScrollView.layer.add(a, forKey: key)
+    }
+
+    private func springDidEnd(key: String, generation: Int) {
+        guard generation == springGeneration else { return }
+        springKeys.remove(key)
+        springDelegates[key] = nil
+        guard springKeys.isEmpty, let target = chase?.target else { return }
+        finishChase(at: target)
+    }
+
+    private func stopSpringAnimations() {
+        springGeneration &+= 1
+        for key in springKeys {
+            pagerScrollView.layer.removeAnimation(forKey: key)
         }
-        chase = state
-        setPagerOffset(CGFloat(offset))
-        // This frame's move is shown with the frame this callback prepares.
-        PerfMonitor.shared?.checkReader(during: link)
+        springKeys.removeAll()
+        springDelegates.removeAll()
+        springPresentationSeen = false
     }
 
     private func finishChase(at spread: Int) {
         stopChase()
         stopDeceleration()   // a paging snap must not move it on afterwards
+        swipeTargetSpread = nil
         setPagerOffset(strip.offsetX(of: spread))
         reportedSpread = spread
         #if DEBUG
@@ -682,22 +772,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         #endif
         session.engineDidSettle(on: spread)
         didSettleLocally()
+        PerfMonitor.shared?.turningEnded()
     }
 
     private func stopChase() {
         chase = nil
-        displayLink?.invalidate()
-        displayLink = nil
-    }
-
-    private func startDisplayLink() {
-        guard displayLink == nil else { return }
-        let link = CADisplayLink(target: DisplayLinkProxy(owner: self),
-                                 selector: #selector(DisplayLinkProxy.tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120,
-                                                        preferred: 120)
-        link.add(to: .main, forMode: .common)
-        displayLink = link
+        stopSpringAnimations()
     }
 
     // MARK: - Zoom
@@ -708,6 +788,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomScrollView.isScrollEnabled = isZoomedNow
         guard isZoomedNow != zoomed else { return }
         zoomed = isZoomedNow
+        tapTracker.zoomed = isZoomedNow
         updateCurtains()
         session.engineZoomChanged(isZoomedNow)
         if !isZoomedNow { setResolutionFactor(1) }
@@ -780,9 +861,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// test's next gesture comes ~0.4 s after the last — about a whole
     /// turn — so this puts it mid-slide, with what it starts at real speed.
     private var slowTurn = ProcessInfo.processInfo.arguments.contains("-uitestSlowFirstTurn")
-    private var chaseTimeScale: Double { slowTurn ? 0.3 : 1 }
-    #else
-    private var chaseTimeScale: Double { 1 }
     #endif
 
     private func accessibilityTurn(_ intent: TapIntent) {
@@ -887,11 +965,43 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
 extension ReaderPagerController: UIGestureRecognizerDelegate {
     private func configureGestures() {
-        tapRecognizer.addTarget(self, action: #selector(handleTap(_:)))
-        tapRecognizer.cancelsTouchesInView = false
-        tapRecognizer.delaysTouchesEnded = false
-        tapRecognizer.delegate = self
-        rootView.addGestureRecognizer(tapRecognizer)
+        tapStream.cancelsTouchesInView = false
+        tapStream.delaysTouchesEnded = false
+        tapStream.delegate = self
+        tapStream.onBegan = { [weak self] id, point, time in
+            guard let self else { return }
+            if self.touchCount == 0 {
+                self.touchHasMoved = false
+                self.touchPannedContent = false
+            }
+            self.touchCount += 1
+            if self.chromeHiddenByTouch.isEmpty, self.session.hideChromeForPageTouch() {
+                self.chromeHiddenByTouch.insert(id)
+            }
+            self.tapTracker.touchBegan(AnyHashable(id), at: point, time: time)
+        }
+        tapStream.onMoved = { [weak self] id, point in
+            guard let self else { return }
+            self.touchHasMoved = true
+            self.tapTracker.touchMoved(AnyHashable(id), to: point)
+        }
+        tapStream.onEnded = { [weak self] id, time in
+            guard let self else { return }
+            self.touchCount = max(0, self.touchCount - 1)
+            if self.touchCount == 0 { self.touchHasMoved = false }
+            let hidChrome = self.chromeHiddenByTouch.remove(id) != nil
+            guard let tap = self.tapTracker.touchEnded(AnyHashable(id), time: time)
+            else { return }
+            self.handleTap(at: tap.location, hidChrome: hidChrome)
+        }
+        tapStream.onCancelled = { [weak self] id in
+            guard let self else { return }
+            self.touchCount = max(0, self.touchCount - 1)
+            if self.touchCount == 0 { self.touchHasMoved = false }
+            self.chromeHiddenByTouch.remove(id)
+            self.tapTracker.touchCancelled(AnyHashable(id))
+        }
+        rootView.addGestureRecognizer(tapStream)
 
         overviewPinchRecognizer.addTarget(self, action: #selector(handleOverviewPinch(_:)))
         overviewPinchRecognizer.cancelsTouchesInView = false
@@ -902,9 +1012,9 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
 
     /// Every zone acts on touch-up with no wait (there is no double tap to
     /// wait for). Zoomed, the edges do nothing and the centre goes back to
-    /// 1× (`tapIntent`).
-    @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended, session.loadState == .ready else { return }
+    /// 1× (`tapIntent`). `point` is where the finger landed, in rootView.
+    private func handleTap(at point: CGPoint, hidChrome: Bool = false) {
+        guard session.loadState == .ready else { return }
         // A short flick can stay inside the tap's movement tolerance while
         // the pager already pages: the swipe is the gesture, not a tap.
         guard !touchPannedContent, !isFlicking else { return }
@@ -917,25 +1027,26 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
             // The pager's bounds are the slot on screen: a tap left or
             // right of them is on a margin, and it turns toward that side
             // when a page shows there (not past either end of the book).
-            let point = recognizer.location(in: pagerScrollView)
+            let inPager = pagerScrollView.convert(point, from: rootView)
             let slot = pagerScrollView.bounds
-            if point.x < slot.minX || point.x > slot.maxX,
-               strip.spread(atContentX: point.x) != nil
-                || spreadViews.values.contains(where: { $0.frame.contains(point) }) {
-                session.turn(strip.turn(towardMarginOnLeft: point.x < slot.minX))
+            if inPager.x < slot.minX || inPager.x > slot.maxX,
+               strip.spread(atContentX: inPager.x) != nil
+                || spreadViews.values.contains(where: { $0.frame.contains(inPager) }) {
+                session.turn(strip.turn(towardMarginOnLeft: inPager.x < slot.minX))
                 return
             }
         }
         let width = max(rootView.bounds.width, 1)
-        let frac = Double(recognizer.location(in: rootView).x / width)
-        switch tapIntent(frac: frac, tapForwardLeft: session.prefs.tapForwardLeft,
-                         zoomed: zoomed) {
+        let frac = Double(point.x / width)
+        let intent = tapIntent(frac: frac, tapForwardLeft: session.prefs.tapForwardLeft,
+                               zoomed: zoomed)
+        switch intent {
         case .next:
             session.turn(.next)
         case .previous:
             session.turn(.previous)
         case .toggleChrome:
-            session.toggleChrome()
+            if !hidChrome { session.toggleChrome() }
         case .resetZoom:
             resetZoom(animated: true)
         case .none:
@@ -948,6 +1059,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     @objc private func handleOverviewPinch(_ recognizer: UIPinchGestureRecognizer) {
         switch recognizer.state {
         case .began:
+            tapTracker.pinchBegan()
             pinchStartZoom = zoomScrollView.zoomScale
             overviewOpenedByPinch = false
         case .changed:
@@ -964,7 +1076,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
         // A new touch starts with no content movement (see handleTap).
-        if gestureRecognizer === tapRecognizer {
+        if gestureRecognizer === tapStream {
             touchPannedContent = false
         }
         // Controls (a page's 再読み込み) handle their own taps.
@@ -990,7 +1102,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
         // is a drag, so its touch-up must not also count as a tap. Chase
         // moves run under isApplyingLayout and never set this, so taps
         // landing on a decelerating strip still count.
-        if !isApplyingLayout, scrollView.isDragging,
+        if !isApplyingLayout, !isSpuriousDrag, scrollView.isDragging, touchHasMoved,
            abs(scrollView.contentOffset.x - dragStartOffset.x) > Self.tapSlop
             || abs(scrollView.contentOffset.y - dragStartOffset.y) > Self.tapSlop {
             touchPannedContent = true
@@ -998,18 +1110,34 @@ extension ReaderPagerController: UIScrollViewDelegate {
         guard scrollView === pagerScrollView, !isApplyingLayout else { return }
         updateVisibleSpreads()
         PerfMonitor.shared?.checkReader()
-        guard chase == nil else { return }
+        // The destination was told at release; the nearest spread crossing
+        // under deceleration must not pull the session back before landing.
+        guard !isSpuriousDrag, chase == nil, swipeTargetSpread == nil else { return }
         reportNearestSpread()
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragStartOffset = scrollView.contentOffset
         guard scrollView === pagerScrollView else { return }
+        // A pan callback during a chase with no touch movement: synthetic
+        // touch streams can start one when the strip moves programmatically
+        // under a tap. It is not a finger taking hold of the strip.
+        if chase != nil, !touchHasMoved {
+            isSpuriousDrag = true
+            return
+        }
+        isSpuriousDrag = false
+        swipeTargetSpread = nil
+        PerfMonitor.shared?.turningBegan()
         // The finger takes over a programmatic turn mid-flight: the session
         // already points at the chase target, so measure the hand-over
         // against it and pull the session back if the strip is short of it.
         if let target = chase?.target {
+            let visual = visibleContentOffsetX
             stopChase()
+            stopDeceleration()
+            setPagerOffset(visual)
+            dragStartOffset = CGPoint(x: visual, y: 0)
             reportedSpread = target
             reportNearestSpread()
         }
@@ -1018,7 +1146,19 @@ extension ReaderPagerController: UIScrollViewDelegate {
     func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
         if scrollView === pagerScrollView {
-            commitPagerRelease(velocity: velocity, targetContentOffset: targetContentOffset)
+            if isSpuriousDrag { return }
+            let committed = commitPagerRelease(velocity: velocity,
+                                               targetContentOffset: targetContentOffset)
+            // Tell the session where the released swipe is heading now,
+            // before the strip slides there: turns tapped during the slide
+            // count from this target, not from the spread under the finger.
+            if strip.count > 0, strip.pitch > 0, targetContentOffset.pointee.x.isFinite {
+                let target = committed ?? strip.nearestSpread(atOffsetX: targetContentOffset.pointee.x)
+                if target != reportedSpread {
+                    swipeTargetSpread = target
+                    reportSpread(target)
+                }
+            }
             notePerfSwipe(landingAt: targetContentOffset.pointee.x)
             return
         }
@@ -1052,13 +1192,15 @@ extension ReaderPagerController: UIScrollViewDelegate {
     /// enough flick). The pager stays `isPagingEnabled` — only the landing
     /// it chose is moved. When the rule does not commit, UIKit's choice
     /// stands. `velocity` is UIKit's, in points per millisecond.
+    @discardableResult
     private func commitPagerRelease(velocity: CGPoint,
-                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) -> Int? {
         guard !zoomed, strip.count > 0, strip.pitch > 0,
               let spread = strip.releaseSpread(startOffsetX: dragStartOffset.x,
                                                offsetX: pagerScrollView.contentOffset.x,
-                                               velocityX: velocity.x * 1000) else { return }
+                                               velocityX: velocity.x * 1000) else { return nil }
         targetContentOffset.pointee.x = strip.offsetX(of: spread)
+        return spread
     }
 
     /// Opt-in measurement: a released swipe that lands on another spread
@@ -1072,12 +1214,18 @@ extension ReaderPagerController: UIScrollViewDelegate {
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        guard scrollView === pagerScrollView, !decelerate else { return }
+        guard scrollView === pagerScrollView else { return }
+        if isSpuriousDrag {
+            if !decelerate { isSpuriousDrag = false }
+            return
+        }
+        guard !decelerate else { return }
         userScrollDidSettle()
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard scrollView === pagerScrollView else { return }
+        isSpuriousDrag = false
         userScrollDidSettle()
     }
 
@@ -1088,7 +1236,12 @@ extension ReaderPagerController: UIScrollViewDelegate {
 
     private func reportNearestSpread() {
         guard strip.count > 0 else { return }
-        let s = strip.nearestSpread(atOffsetX: pagerScrollView.contentOffset.x)
+        reportSpread(strip.nearestSpread(atOffsetX: pagerScrollView.contentOffset.x))
+    }
+
+    /// Tell the session the reader is now at spread `s` (a swipe's release
+    /// target, the midpoint it crossed, or the spread it landed on).
+    private func reportSpread(_ s: Int) {
         guard s != reportedSpread else { return }
         reportedSpread = s
         session.engineDidChangeSpread(s, userInitiated: true)
@@ -1098,10 +1251,12 @@ extension ReaderPagerController: UIScrollViewDelegate {
 
     private func userScrollDidSettle() {
         guard strip.count > 0, chase == nil else { return }
+        swipeTargetSpread = nil
         let s = strip.nearestSpread(atOffsetX: pagerScrollView.contentOffset.x)
         reportedSpread = s
         session.engineDidSettle(on: s)
         didSettleLocally()
+        PerfMonitor.shared?.turningEnded()
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -1110,6 +1265,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
 
     func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
         guard scrollView === zoomScrollView else { return }
+        tapTracker.pinchBegan()
         // Zoom always acts on a settled spread.
         if let target = chase?.target { finishChase(at: target) }
     }
@@ -1195,20 +1351,16 @@ final class PagerScrollView: UIScrollView {
     }
 }
 
-/// Breaks the CADisplayLink → target retain cycle.
-@MainActor
-private final class DisplayLinkProxy: NSObject {
-    weak var owner: ReaderPagerController?
 
-    init(owner: ReaderPagerController) {
-        self.owner = owner
+/// Runs a closure when a Core Animation spring finishes.
+private final class AnimationEnd: NSObject, CAAnimationDelegate {
+    let done: () -> Void
+
+    init(_ done: @escaping () -> Void) {
+        self.done = done
     }
 
-    @objc func tick(_ link: CADisplayLink) {
-        guard let owner else {
-            link.invalidate()
-            return
-        }
-        owner.chaseStep(link)
+    func animationDidStop(_ anim: CAAnimation, finished flag: Bool) {
+        done()
     }
 }

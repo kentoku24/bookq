@@ -35,6 +35,30 @@ final class ReaderUITests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)).tap()
     }
 
+    /// The rapid-tap fixture: Series/x-rapid/{a: 8 pages,
+    /// b: 1 page}. `b` keeps the server from flattening `x-rapid` away.
+    private func openRapidReader() {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        let rapid = tile("Series/x-rapid")
+        app.assertExists(rapid, within: 30)
+        for _ in 0..<8 where !rapid.isHittable { app.swipeUp() }
+        rapid.tap()
+        let work = tile("Series/x-rapid/a")
+        app.assertExists(work, within: 30)
+        work.tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 8")
+    }
+
+    /// The server keeps the last reading position; the three rapid-tap
+    /// tests start from a forgotten position and a fresh app launch.
+    private func launchForgotten() async throws {
+        app.terminate()
+        try await Server.forget()
+        UITestSupport.launch(app)
+    }
+
     /// Series → Series/vol1 → reader cover. Waits for the page counter
     /// so callers start from a settled reader (the chrome is shown on
     /// open).
@@ -298,6 +322,60 @@ final class ReaderUITests: XCTestCase {
         // next test resumes there.
         tap(atX: 0.68)
         expectCounter("1 / 3")
+    }
+
+    // MARK: - Rapid taps and fingers
+
+    /// Five taps 0.12 s apart — faster than any XCUITest tap() — turn five
+    /// pages; five back on the other edge return to page 1.
+    func testFiveRapidTapsAdvanceFivePages() async throws {
+        try await launchForgotten()
+        openRapidReader()
+        let frame = XCUIApplication().frame
+        let left = CGPoint(x: frame.width * 0.15, y: frame.midY)
+        let right = CGPoint(x: frame.width * 0.85, y: frame.midY)
+        try Fingers.drum([left], count: 5, every: 0.12).perform()
+        expectCounter("6 / 8")
+        try Fingers.drum([right], count: 5, every: 0.12).perform()
+        expectCounter("1 / 8")
+    }
+
+    /// Overlapping fingers — all five down 0.16 s together on alternating
+    /// halves of the left edge — each count as one tap.
+    func testOverlappingFingersCountEachTap() async throws {
+        try await launchForgotten()
+        openRapidReader()
+        let frame = XCUIApplication().frame
+        let x = frame.width * 0.15
+        let points = [CGPoint(x: x, y: frame.height * 0.35),
+                      CGPoint(x: x, y: frame.height * 0.65)]
+        // XCUITest's synthesized event record only preserves shared start
+        // offsets for overlapping paths; all five fingers go down together
+        // and lift together (still overlapping), alternating the two spots.
+        let touches = (0..<5).map { i in
+            Fingers.Touch(from: points[i % 2], to: nil, down: 0.0, up: 0.16)
+        }
+        try Fingers(touches: touches).perform()
+        expectCounter("6 / 8")
+    }
+
+    /// A swipe is committed when the finger lifts, before the strip has
+    /// crossed the midpoint; a tap 0.08 s after release counts from that
+    /// destination and adds one more page.
+    func testTapDuringASwipeTurnsOneMore() async throws {
+        try await launchForgotten()
+        openRapidReader()
+        let frame = XCUIApplication().frame
+        let y = frame.midY
+        let from = CGPoint(x: frame.width * 0.3, y: y)
+        let to = CGPoint(x: frame.width * 0.8, y: y)
+        let tapPoint = CGPoint(x: frame.width * 0.15, y: y)
+        let touches = [
+            Fingers.Touch(from: from, to: to, down: 0.0, up: 0.15),
+            Fingers.Touch(from: tapPoint, to: nil, down: 0.23, up: 0.27),
+        ]
+        try Fingers(touches: touches).perform()
+        expectCounter("3 / 8")
     }
 
     /// A hardware keyboard's G opens and closes the overview with Shift

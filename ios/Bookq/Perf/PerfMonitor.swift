@@ -100,6 +100,9 @@ final class PerfMonitor {
     private var intervals: [String: OSSignpostIntervalState] = [:]
     /// Destination spread of the open page-turn span.
     private var turnTarget: Int?
+    /// A turn (input or drag) is in flight: frames judged until it lands
+    /// belong to the turning interval (`turning` / `turnFrames`).
+    private var isTurning = false
     weak var readerProbe: (any PerfReaderProbe)?
 
     private var displayLink: CADisplayLink?
@@ -153,6 +156,19 @@ final class PerfMonitor {
         checkReader()
     }
 
+    /// A finger took hold of the strip (a swipe that may or may not turn)
+    /// or an input started a turn: frames count as turning until
+    /// `turningEnded`.
+    func turningBegan() {
+        isTurning = true
+    }
+
+    /// The strip landed (or there is nothing left moving): stop counting
+    /// frames as turning.
+    func turningEnded() {
+        isTurning = false
+    }
+
     /// The engine was sent to spread `s` (a jump, or the next turn): a turn
     /// still waiting for another spread will never show and is superseded.
     func readerMoved(to s: Int) {
@@ -198,6 +214,7 @@ final class PerfMonitor {
         finish(recorder.abandonAll(.pageTurn, reason: .closed))
         finish(recorder.abandonAll(.readerOpen, reason: .closed))
         turnTarget = nil
+        isTurning = false
     }
 
     // MARK: - Browse covers
@@ -229,16 +246,24 @@ final class PerfMonitor {
     /// `targetTimestamp`, or the next refresh after now when the callback
     /// is late), and refresh the HUD and the log now and then.
     func tick(timestamp: CFTimeInterval, targetTimestamp: CFTimeInterval) {
+        let presentedAt = Self.presentation(timestamp: timestamp,
+                                            targetTimestamp: targetTimestamp)
+        // Turns slide in the render server; this link is the only per-frame
+        // callback that can notice the destination's pages arriving.
+        checkReader(presentedAt: presentedAt)
         if let frame = detector.observe(timestamp: timestamp, targetTimestamp: targetTimestamp) {
             frameInterval = frame.expected
-            recorder.record(frame)
+            recorder.record(frame, turning: isTurning)
             if frame.isHitch {
                 signposter.emitEvent("Hitch", "\(frame.duration * 1000, format: .fixed(precision: 1)) ms")
             }
         }
-        finish(recorder.frame(start: timestamp,
-                              presentedAt: Self.presentation(timestamp: timestamp,
-                                                             targetTimestamp: targetTimestamp)))
+        finish(recorder.frame(start: timestamp, presentedAt: presentedAt))
+        // The HUD is a UIKit label with an accessibility value: refreshing
+        // it updates the accessibility tree. Keep those updates out of a
+        // page-turn interval so the instrument itself cannot cause a hitch
+        // in the frames it is judging (catch up right after the landing).
+        guard !isTurning else { return }
         if let hud, timestamp - lastHUD >= Self.hudInterval {
             lastHUD = timestamp
             if recorder.revision != hudRevision || !hud.isShowing {
@@ -297,6 +322,7 @@ final class PerfMonitor {
             finish(recorder.abandonAll(metric, reason: .interrupted))
         }
         turnTarget = nil
+        isTurning = false
         if displayLink != nil { log() }
     }
 

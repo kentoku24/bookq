@@ -22,7 +22,7 @@ struct ReaderChrome: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let visible = session.chromeVisible
+        let visible = session.presentedChromeVisible
         let landscape = session.isLandscape
         // One `if` per inserted piece: each one slides from its own edge.
         ZStack {
@@ -57,7 +57,10 @@ struct ReaderChrome: View {
                     .transition(slide(from: .trailing))
             }
         }
-        .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.26),
+        // Reveal slides in; hiding is instant so removing the glass views
+        // never animates under a page turn (the turn's spring must own the
+        // only motion on screen, and a transition here dropped frames).
+        .animation(visible ? (reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.26)) : nil,
                    value: visible)
         .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
         .tint(Theme.accent)

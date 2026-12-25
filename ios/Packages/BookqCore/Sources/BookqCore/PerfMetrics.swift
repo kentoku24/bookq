@@ -255,6 +255,11 @@ public struct PerfRecorder: Sendable {
     /// Seconds of judged frames, and how much of it was hitch lateness.
     public private(set) var frameSeconds: Double = 0
     public private(set) var hitchSeconds: Double = 0
+    /// Hitches judged inside a page-turn interval (input or drag → landing).
+    public private(set) var turningHitches: Int = 0
+    /// Judged frames inside page-turn intervals (the wiring's liveness proof:
+    /// a turn that records none was not measured).
+    public private(set) var turnFrames: Int = 0
 
     public init(limits: Limits = Limits()) {
         self.limits = limits
@@ -341,9 +346,16 @@ public struct PerfRecorder: Sendable {
 
     // MARK: - Frames
 
-    /// Adds one judged frame; a hitch becomes a `.hitch` sample.
-    public mutating func record(_ frame: FrameHitchDetector.Frame) {
+    /// Adds one judged frame; a hitch becomes a `.hitch` sample. `turning`
+    /// marks a frame inside a page-turn interval: it counts towards
+    /// `turnFrames` and a hitch there also towards `turningHitches`.
+    public mutating func record(_ frame: FrameHitchDetector.Frame, turning: Bool = false) {
         frameSeconds += frame.duration
+        if turning {
+            turnFrames += 1
+            revision += 1
+            if frame.isHitch { turningHitches += 1 }
+        }
         guard frame.isHitch else { return }
         hitchSeconds += frame.late
         append(.hitch, Sample(variant: nil, milliseconds: frame.duration * 1000))
@@ -463,6 +475,8 @@ public enum PerfReport {
             }
             if metric == .hitch {
                 fields.append("msPerS=\(ms(recorder.hitchMillisecondsPerSecond))")
+                fields.append("turning=\(recorder.turningHitches)")
+                fields.append("turnFrames=\(recorder.turnFrames)")
             }
             fields.append("drop=\(recorder.droppedTotal(metric))")
             for reason in PerfDropReason.allCases {

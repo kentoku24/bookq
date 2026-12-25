@@ -175,7 +175,8 @@ jobs:
       - name: Build synthetic library tree
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other /tmp/bookq-state
+          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other \
+            /tmp/dl/Series/x-rapid/a /tmp/dl/Series/x-rapid/b /tmp/bookq-state
           uv run --with pillow python - <<'PYEOF'
           from PIL import Image
           for i in range(3):
@@ -183,6 +184,9 @@ jobs:
           for i in range(2):
               Image.new("RGB", (80, 120), (0, i * 60, 0)).save(f"/tmp/dl/Series/vol2/p{i:02d}.jpg")
           Image.new("RGB", (80, 120), (0, 0, 120)).save("/tmp/dl/Other/p00.jpg")
+          for i in range(8):
+              Image.new("RGB", (80, 120), (0, 90, i * 30)).save(f"/tmp/dl/Series/x-rapid/a/p{i:02d}.jpg")
+          Image.new("RGB", (80, 120), (90, 0, 0)).save("/tmp/dl/Series/x-rapid/b/p00.jpg")
           PYEOF
 
       - name: Start bookq (test mode)

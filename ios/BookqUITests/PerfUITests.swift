@@ -106,6 +106,64 @@ final class PerfUITests: XCTestCase {
         XCTAssertGreaterThan(measured, 0, "no turn completed: \(summary)")
     }
 
+    /// C10 measurement for `scripts/ios-perf-turns.sh`: three runs of the
+    /// deterministic fixture's 長編/第1巻 (24 pages), 21 taps 0.5 s apart
+    /// (14 forward, 7 back), then a centre tap to show the counter.
+    /// Skipped unless `BOOKQ_PERF_TURN_HITCHES` is set by the script.
+    func testTurnHitchesAreMeasured() async throws {
+        guard Self.setting("BOOKQ_PERF_TURN_HITCHES") != nil else {
+            throw XCTSkip("BOOKQ_PERF_TURN_HITCHES is not set")
+        }
+        XCUIDevice.shared.orientation = .portrait
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        for run in 1...3 {
+            app.terminate()
+            try await Server.forget()
+            UITestSupport.launch(app, extraArguments: ["-perfMonitor"])
+
+            reveal(app.buttons["tile:長編"]).tap()
+            reveal(app.buttons["tile:長編/第1巻"]).tap()
+            let counter = app.staticTexts["readerCounter"]
+            app.assertExists(counter, within: 60, "reader never opened")
+            let opened = Date().addingTimeInterval(15)
+            while counter.label != "1 / 24", Date() < opened { pause(0.1) }
+            XCTAssertEqual(counter.label, "1 / 24", "opened on \(counter.label)")
+            pause(1)
+
+            for _ in 0..<14 {
+                tap(atX: 0.15)
+                pause(0.5)
+            }
+            for _ in 0..<7 {
+                tap(atX: 0.85)
+                pause(0.5)
+            }
+            tap(atX: 0.5)
+
+            app.assertExists(counter, within: 15, "chrome did not show after the centre tap")
+            let hud = app.staticTexts["perfHUD"]
+            app.assertExists(hud, within: 30, "perf HUD missing")
+            var summary = ""
+            let deadline = Date().addingTimeInterval(20)
+            repeat {
+                summary = (hud.value as? String) ?? ""
+                let groups = Self.parse(summary)
+                let counted = (Int(groups["turn"]?["n"] ?? "") ?? 0)
+                    + (Int(groups["turn"]?["drop"] ?? "") ?? 0)
+                if counted >= 21, groups["hitch"]?["turnFrames"] != nil { break }
+                pause(0.2)
+            } while Date() < deadline
+            // The last turn's trailing frames and the HUD refresh.
+            pause(1)
+            summary = (hud.value as? String) ?? summary
+            let line = "PERF_TURNS \(run)|\(counter.label)|\(summary)"
+            print(line)
+            XCTContext.runActivity(named: "perf turns run \(run)") { activity in
+                activity.add(XCTAttachment(string: line))
+            }
+        }
+    }
+
     /// The grid only holds the cells near the screen: scroll down until
     /// the tile exists and can be tapped.
     private func reveal(_ tile: XCUIElement) -> XCUIElement {
