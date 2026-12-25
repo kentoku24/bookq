@@ -366,6 +366,15 @@ final class BookqAPI: Sendable {
                       etag: resp.value(forHTTPHeaderField: "ETag"))
     }
 
+    /// GET /api/v1/book for its status alone: 404 for a volume that cannot
+    /// be opened, 503 for one that cannot be read just now.
+    func bookStatus(path: String) async throws -> Int {
+        let (_, resp) = try await send(makeRequest(
+            path: "api/v1/book", query: [URLQueryItem(name: "path", value: path)]),
+            unavailableIsAnswer: true)
+        return resp.statusCode
+    }
+
     // MARK: - Image URLs
 
     /// Build a URL from an *already-encoded* path (via ImageURL.encodePath).

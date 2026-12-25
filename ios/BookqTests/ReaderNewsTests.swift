@@ -23,12 +23,9 @@ final class ReaderNewsTests: XCTestCase {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         serve(hidden: [], otherReadAt: 1)
 
-        model = AppModel()
-        model.sessionConfiguration = {
-            let stubbed = URLSessionConfiguration.ephemeral
-            stubbed.protocolClasses = [StubURLProtocol.self]
-            return stubbed
-        }
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [StubURLProtocol.self]
+        model = AppModel(network: network)
         model.config.serverURLString = "https://\(Self.host)"
         model.progress.nowMs = { 1000 }
         model.didLogin()

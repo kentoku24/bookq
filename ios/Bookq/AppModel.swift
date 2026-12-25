@@ -64,6 +64,15 @@ final class AppModel: ObservableObject {
         Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
     }
 
+    /// The order of every browse level, from the ⋯ menu.
+    func chooseSort(_ sort: BrowseSort) {
+        guard sort != config.sort else { return }
+        // AppConfig is not observed by the browse views.
+        objectWillChange.send()
+        config.sort = sort
+        if sort == .added { arrivals.chosen() }
+    }
+
     func browseAnchor(level: String) -> BrowseScrollAnchor? {
         browseScroll.anchor(level: level, scope: browseScope)
     }
@@ -97,7 +106,18 @@ final class AppModel: ObservableObject {
     private(set) lazy var bookFacts = BookFactsStore(
         apiProvider: { [weak self] in self?.api },
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
-        showAll: { [weak self] in self?.visibility.showAll ?? false })
+        showAll: { [weak self] in self?.visibility.showAll ?? false },
+        works: keptWorks)
+    /// The works list as last read, one copy for all who need it.
+    private lazy var keptWorks = KeptWorks(
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
+    /// When the books of a folder came into the library (届いた順).
+    private(set) lazy var arrivals = ArrivalDates(
+        apiProvider: { [weak self] in self?.api },
+        works: keptWorks,
+        isWanted: { [weak self] in self?.config.sort == .added },
+        isListed: { [weak self] in self?.library?.isListed($0) ?? false },
+        showAll: visibility.$showAll)
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -117,17 +137,16 @@ final class AppModel: ObservableObject {
     private(set) lazy var online = OnlineStatusStore(
         apiProvider: { [weak self] in self?.api })
     /// Dual-reader sync (reader_sync server-ws equivalent).
-    private(set) lazy var pair = PairStore(
+    lazy var pair = PairStore(
         url: { [weak self] in self?.api?.readerSyncURL },
         token: { [weak self] in self?.auth.tokenBox.token },
         persistKey: { [weak self] in
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
+    private var pairOpenings: AnyCancellable?
     private(set) var api: BookqAPI?
-    /// What the session of `api` is made from (tests answer in its place).
-    var sessionConfiguration: () -> URLSessionConfiguration = { .default }
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
-    @Published private(set) var library: LibraryStore?
+    @Published var library: LibraryStore?
 
     /// The API the image pipeline's fetch closure reads per request. The
     /// pipeline is reconfigured only when the cache scope changes (that
@@ -151,7 +170,11 @@ final class AppModel: ObservableObject {
     /// `boot()` has run in this process.
     private var hasBooted = false
 
-    init() {
+    /// What every API session is made from; tests answer for the server.
+    private let network: URLSessionConfiguration
+
+    init(network: URLSessionConfiguration = .default) {
+        self.network = network
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -255,7 +278,7 @@ final class AppModel: ObservableObject {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
-                || key == "originalImages" || key == "browseLayout" {
+                || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
                 defaults.removeObject(forKey: key)
             }
         }
@@ -308,7 +331,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Kept page facts and works lists (`Application Support/book-facts`).
+    /// Kept page facts, works lists and title readings
+    /// (`Application Support/book-facts`).
     static func wipeUITestBookFacts(root: URL = BookFactsStore.defaultRoot,
                                     fm: FileManager = .default) {
         try? fm.removeItem(at: root)
@@ -352,7 +376,7 @@ final class AppModel: ObservableObject {
         // replayed to later boots, and authed bodies stay off disk. Cookies
         // stay off too: native auth is Bearer-only, and a stray Set-Cookie
         // session would win over the Bearer header server-side.
-        let cfg = sessionConfiguration()
+        let cfg = network
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
@@ -373,10 +397,13 @@ final class AppModel: ObservableObject {
                            lease: lease)
         self.api = api
         imageAPI.set(api)
-        let library = LibraryStore(api: api)
+        let library = LibraryStore(api: api, titles: TitleReadings(
+            files: ScopedFiles(root: BookFactsStore.defaultRoot), scope: browseScope))
         library.visibility = visibility
         library.offline = offline
         library.online = online
+        library.arrivals = arrivals
+        library.titles.changed = { [weak self] in self?.search.matchFoldersAgain() }
         library.pollingSuspended = isReaderPresented
         self.library = library
         syncImageScope()
@@ -447,6 +474,9 @@ final class AppModel: ObservableObject {
     func openWork(_ path: String, fromStart: Bool = false, sourceID: String? = nil) {
         // Opt-in measurement: the open is timed from the tap, gates included.
         let tappedAt = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
+        // Before anything else: neither the partner nor a connection can
+        // open a damaged file.
+        if refusesBroken(path) { return }
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse.
@@ -459,10 +489,7 @@ final class AppModel: ObservableObject {
         if !online.isOnline, library?.workReadable(path) != true {
             // The web's wording and its error toast; felt and spoken too,
             // so a glance away from the screen does not miss it.
-            let text = "オフラインのため読めません"
-            showNotice(text, isError: true)
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            UIAccessibility.post(notification: .announcement, argument: text)
+            refuse("オフラインのため読めません")
             return
         }
         // spec §9 fail-open: offline with no snapshot, pending can never
@@ -482,6 +509,31 @@ final class AppModel: ObservableObject {
         case .allow:
             presentSolo(path, fromStart: fromStart, sourceID: sourceID, tappedAt: tappedAt)
         }
+    }
+
+    /// A volume whose file is damaged says so instead of opening — unless it
+    /// is hidden, in which case nothing may tell that it is there.
+    private func refusesBroken(_ path: String) -> Bool {
+        guard library?.isBroken(path) == true else { return false }
+        let mayTell = {
+            self.visibility.failOpen(isOnline: self.online.isOnline)
+                || self.visibility.guardPath(path) == .allow
+        }
+        if mayTell() {
+            refuse(BrokenVolumes.notice)
+        } else if visibility.guardPath(path) == .pending {
+            Task {
+                await visibility.refresh()
+                if mayTell() { refuse(BrokenVolumes.notice) }
+            }
+        }
+        return true
+    }
+
+    private func refuse(_ text: String) {
+        showNotice(text, isError: true)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        UIAccessibility.post(notification: .announcement, argument: text)
     }
 
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
@@ -558,7 +610,7 @@ final class AppModel: ObservableObject {
     /// a query is live, and reading-position sync.
     func onlineRecovered() {
         Task {
-            await library?.load()
+            await library?.loadAfterRecovery()
             library?.startPolling()
             ImageRetry.shared.networkReturned()
             await visibility.refresh()
@@ -582,6 +634,13 @@ final class AppModel: ObservableObject {
                   let ref = await self.resolveInitialPageRef(last.path)
             else { return nil }
             return (last.path, ref)
+        }
+        // As when a book is opened alone (`ReaderSession.load`).
+        pairOpenings = pair.openings.sink { [weak self] book in
+            guard let self, let api = self.api else { return }
+            ImagePipeline.shared.reopenPages(under: book.folders.map {
+                api.pageURL(folder: $0, name: "", original: self.config.originalImages)
+            })
         }
     }
 
