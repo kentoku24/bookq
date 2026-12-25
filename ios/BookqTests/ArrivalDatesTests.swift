@@ -215,9 +215,9 @@ final class ArrivalDatesTests: XCTestCase {
         StubURLProtocol.requests = []
         StubURLProtocol.failWith = .notConnectedToInternet
         let (library, arrivals) = launch()
+        XCTAssertEqual(arrivals.lookup()("B"), 50, "at once, for the first screen")
         await library.load()
-        let saved = await eventually { arrivals.lookup()("B") == 50 }
-        XCTAssertTrue(saved)
+        XCTAssertEqual(arrivals.lookup()("B"), 50)
         // Chosen once more while there is no server to ask.
         arrivals.chosen()
         let failed = await eventually { self.asked().count == 1 }
@@ -239,10 +239,85 @@ final class ArrivalDatesTests: XCTestCase {
         StubURLProtocol.failWith = .notConnectedToInternet
         scope = "unit.test|b@b"
         XCTAssertNil(arrivals.lookup()("B"), "the account changed under it")
+        await settle()
+        XCTAssertNil(arrivals.lookup()("B"), "nor is anything of the other account read later")
         let other = launch()
         await other.library.load()
         await settle()
         XCTAssertNil(other.arrivals.lookup()("B"))
+    }
+
+    /// What the device keeps orders the first screen, and the first one
+    /// after 届いた順 was chosen: no tile moves once it is drawn.
+    func testTheFirstScreenIsInTheOrderOfArrival() async {
+        visibility.testApply(owner: "o", revision: 2, roots: [])
+        serve(tree: tree(1), works: works(["A": 10, "B": 50], tag: "w1"))
+        sort = .added
+        let first = launch()
+        await first.library.load()
+        let read = await eventually { first.arrivals.lookup()("B") == 50 }
+        XCTAssertTrue(read)
+
+        StubURLProtocol.failWith = .notConnectedToInternet
+        func shelf(_ library: LibraryStore) -> [String] {
+            library.levelItems(path: "", sort: sort).map(\.path)
+        }
+        let again = launch()
+        XCTAssertEqual(shelf(again.library), ["B", "A"])
+        await settle()
+        XCTAssertEqual(shelf(again.library), ["B", "A"])
+
+        sort = .read
+        let other = launch()
+        XCTAssertEqual(shelf(other.library), ["A", "B"])
+        await settle()
+        choose(.added, in: other.arrivals)
+        XCTAssertEqual(shelf(other.library), ["B", "A"])
+    }
+
+    // MARK: - The kept list
+
+    private func listing(_ added: [String: Int]) -> WorksListing {
+        WorksListing(works: added.map { path, time in
+            .init(id: path, title: path, books: [.init(path: path, label: path, pages: 1, added: time)])
+        })
+    }
+
+    /// Another account gets nothing of the list, neither from memory nor
+    /// from the device, also when its server sends the same tag.
+    func testAKeptListBelongsToItsAccount() async {
+        let kept = KeptWorks(scopeProvider: { self.scope }, root: root)
+        await kept.keep(listing(["B": 50]), tag: "t")
+        let mine = scope
+        scope = "unit.test|b@b"
+        XCTAssertNil(kept.arrivals["B"])
+        let none = await kept.listing()
+        XCTAssertNil(none)
+        let theirs = await kept.keep(listing(["C": 0, "D": 7]), tag: "t")
+        XCTAssertEqual(theirs?["D"], 7)
+        XCTAssertNil(theirs?["B"])
+
+        scope = mine
+        XCTAssertEqual(kept.arrivals["B"], 50)
+        XCTAssertNil(kept.arrivals["D"])
+        let back = await kept.listing()
+        XCTAssertEqual(back?.works.map(\.id), ["B"])
+    }
+
+    /// A list that comes in while the file is being read is the newer one,
+    /// whoever of those waiting for the file goes on first.
+    func testTheFileDoesNotReplaceANewerList() async {
+        await KeptWorks(scopeProvider: { self.scope }, root: root).keep(listing(["old": 1]), tag: nil)
+        let kept = KeptWorks(scopeProvider: { self.scope }, root: root)
+        let new = listing(["new": 2])
+        let before = Task { _ = await kept.listing() }
+        let keeping = Task { _ = await kept.keep(new, tag: "t") }
+        let after = Task { _ = await kept.listing() }
+        for task in [before, keeping, after] { await task.value }
+        let now = await kept.listing()
+        XCTAssertEqual(now?.works.map(\.id), ["new"])
+        XCTAssertEqual(kept.arrivals["new"], 2)
+        XCTAssertNil(kept.arrivals["old"])
     }
 
     /// While the library's drive is away the server says 0 for every time.

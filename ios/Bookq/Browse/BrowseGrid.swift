@@ -132,7 +132,6 @@ struct BrowseGrid<Header: View>: UIViewRepresentable {
     var library: LibraryStore
     var env: BrowseCellEnvironment
     var onFolderTap: (BrowseGridItem) -> Void
-    var onSaveError: (String) -> Void = { _ in }
     /// Pull-to-refresh action; nil = no refresh control.
     var onRefresh: (() async -> Void)? = nil
     /// Level whose scroll position outlives this grid (the root, which
@@ -151,8 +150,8 @@ struct BrowseGrid<Header: View>: UIViewRepresentable {
         context.coordinator.update(BrowseGridCoordinator.State(
             header: header.map { AnyView($0) },
             sections: sections, layout: layout, library: library, env: env,
-            onFolderTap: onFolderTap, onSaveError: onSaveError,
-            onRefresh: onRefresh, scrollMemoryLevel: scrollMemoryLevel))
+            onFolderTap: onFolderTap, onRefresh: onRefresh,
+            scrollMemoryLevel: scrollMemoryLevel))
     }
 
     static func dismantleUIView(_ view: BrowseCollectionView,
@@ -215,7 +214,6 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
         var library: LibraryStore
         var env: BrowseCellEnvironment
         var onFolderTap: (BrowseGridItem) -> Void
-        var onSaveError: (String) -> Void
         var onRefresh: (() async -> Void)?
         var scrollMemoryLevel: String?
     }
@@ -494,8 +492,7 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
                 case .folder:
                     BrowseTileCell(path: item.path, node: item.node, meta: item.meta,
                                    isBroken: item.isBroken, width: width, library: library,
-                                   onTap: { [weak self] in self?.tap(id) },
-                                   onSaveError: { [weak self] in self?.state?.onSaveError($0) })
+                                   onTap: { [weak self] in self?.tap(id) })
                 case .selfTile:
                     SelfTileCell(path: item.path, node: item.node, width: width,
                                  library: library)

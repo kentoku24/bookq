@@ -319,6 +319,89 @@ final class VisibilityStoreTests: XCTestCase {
         XCTAssertEqual(s.revision, 2)
     }
 
+    nonisolated private static func puts() -> [StubURLProtocol.Rec] {
+        StubURLProtocol.requests.filter { $0.request.httpMethod == "PUT" }
+    }
+
+    /// Changes confirmed while one is being sent wait for it and go out one
+    /// by one, in the order they were confirmed.
+    func testChangesDuringASaveAreSentInOrder() async throws {
+        StubURLProtocol.reset()
+        let flight = InFlight()
+        let first = AsyncGate()
+        StubURLProtocol.asyncHandler = { _ in
+            flight.enter()
+            defer { flight.leave() }
+            let n = Self.puts().count
+            if n == 1 { await first.wait() }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return Self.snapshot(rev: n, [["A"], [], ["B"]][n - 1])
+        }
+        let s = liveStore()
+        let changes = [s.change("A", hidden: true), s.change("A", hidden: false),
+                       s.change("B", hidden: true)]
+        await waitUntil { Self.puts().count == 1 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(Self.puts().count, 1, "the others wait for the first answer")
+        XCTAssertTrue(s.saving)
+        first.resume()
+        for change in changes { try await change.value }
+        let sent = Self.puts().map { put -> String in
+            let body = StubURLProtocol.decodedBody(put)
+            return "\(body?["root"] ?? "-") \(body?["hidden"] ?? "-")"
+        }
+        XCTAssertEqual(sent, ["A 1", "A 0", "B 1"])
+        XCTAssertEqual(flight.peak, 1)
+        XCTAssertEqual(s.hiddenRoots, ["B"])
+        XCTAssertFalse(s.saving)
+    }
+
+    /// Changes of an account that has left are not made under the next one,
+    /// and the answer to one already sent is not taken over.
+    func testChangesDoNotFollowToAnotherAccount() async throws {
+        StubURLProtocol.reset()
+        let first = AsyncGate()
+        StubURLProtocol.asyncHandler = { _ in
+            if Self.puts().count == 1 { await first.wait() }
+            return Self.snapshot("o1", rev: 5, ["A"])
+        }
+        let s = liveStore()
+        let changes = [s.change("A", hidden: true), s.change("B", hidden: true)]
+        await waitUntil { Self.puts().count == 1 }
+        s.accountChanged()
+        XCTAssertFalse(s.saving)
+        first.resume()
+        for change in changes {
+            do {
+                try await change.value
+                XCTFail("the change was taken as made")
+            } catch {
+                XCTAssertTrue(error is CancellationError, "\(error)")
+            }
+        }
+        XCTAssertEqual(Self.puts().count, 1)
+        XCTAssertFalse(s.hasSnapshot)
+        XCTAssertFalse(s.saving)
+    }
+
+    /// The server takes a folder off the list by the spelling it was hidden
+    /// under, which may differ from this device's in case or normalization.
+    func testShowingSendsTheStoredSpelling() async throws {
+        let nfc = "\u{304C}", nfd = "\u{304B}\u{3099}"
+        let s = liveStore()
+        for (rev, stored, here) in [(1, "Hide_Me", "hide_me"), (3, nfc, nfd)] {
+            StubURLProtocol.reset()
+            StubURLProtocol.handler = { _ in Self.snapshot(rev: rev + 1, []) }
+            s.testApply(owner: "o1", revision: rev, roots: ["Hide_Me", nfc])
+            try await s.setHidden(here, hidden: false)
+            XCTAssertEqual(Self.puts().count, 1)
+            let body = try XCTUnwrap(StubURLProtocol.decodedBody(Self.puts().first))
+            let root = try XCTUnwrap(body["root"] as? String)
+            XCTAssertEqual(Array(root.utf8), Array(stored.utf8))
+            XCTAssertEqual(body["hidden"] as? Bool, false)
+        }
+    }
+
     /// An account switch cancels the previous owner's pass: the new
     /// owner's refresh does not wait for it, the old answer never lands,
     /// and the old task ending does not unregister the new one.

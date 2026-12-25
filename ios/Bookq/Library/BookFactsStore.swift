@@ -158,7 +158,7 @@ final class BookFactsStore {
 
     /// Ends the questions about volumes no reader has open. While the volume
     /// of an open leaf is still being looked for, all go on: it may be one of
-    /// them, as when the reader crosses into the next chapter.
+    /// them, as when a reader leaves one chapter for the next.
     private func stopAskingForClosed() {
         guard !opened.contains(where: { $0.value.finding != nil }) else { return }
         for (book, task) in asking where !isOpen(book) {

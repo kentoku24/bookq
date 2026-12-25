@@ -1,0 +1,86 @@
+import BookqCore
+import Combine
+import Foundation
+
+/// The chapters one reader has open in the app-wide stores: the server's
+/// facts about their pages (`BookFactsStore`) and their previews
+/// (`PreviewStore`).
+///
+/// A chapter stays open until the reader closes, however often it is left
+/// and entered again: each volume is asked about once per reading.
+@MainActor
+final class ReaderVolumes {
+    /// What is known about an open chapter: once when it is opened with a
+    /// kept copy, and again whenever its volume's facts were replaced.
+    var onFacts: ((LeafFacts) -> Void)?
+    /// More previews are ready.
+    var onPreviews: (() -> Void)?
+
+    private let facts: BookFactsStore?
+    private let previews: PreviewStore?
+    private var opened: ServerPathSet = []
+    /// The chapter being read.
+    private var current: String?
+    private var watches: [AnyCancellable] = []
+
+    init(facts: BookFactsStore?, previews: PreviewStore?) {
+        self.facts = facts
+        self.previews = previews
+        watches = [
+            facts?.changes.sink { [weak self] book in self?.factsChanged(book) },
+            previews?.changes.sink { [weak self] in self?.onPreviews?() },
+        ].compactMap { $0 }
+    }
+
+    func isOpen(_ leaf: String) -> Bool { opened.contains(leaf) }
+
+    /// What the device knows about any chapter, open or not. Never asks the
+    /// server.
+    func facts(for leaf: String) -> LeafFacts? { facts?.facts(for: leaf) }
+
+    /// `leaf` is the chapter on screen now. False when it was already.
+    @discardableResult
+    func read(_ leaf: String) -> Bool {
+        if let current {
+            if ServerPath.same(current, leaf) { return false }
+            facts?.setOnScreen(false, for: current)
+        }
+        current = leaf
+        if isOpen(leaf) {
+            facts?.setOnScreen(true, for: leaf)
+        } else {
+            open(leaf, onScreen: true)
+        }
+        return true
+    }
+
+    /// `leaf` comes next: have what is known about it ready.
+    func warm(_ leaf: String) {
+        if !isOpen(leaf) { open(leaf, onScreen: false) }
+    }
+
+    /// The reader closed: nothing is asked about these chapters any more.
+    func close() {
+        for leaf in opened {
+            previews?.close(leaf)
+            facts?.close(leaf)
+        }
+        opened = []
+        current = nil
+    }
+
+    private func open(_ leaf: String, onScreen: Bool) {
+        opened.insert(leaf)
+        facts?.open(leaf, onScreen: onScreen)
+        previews?.open(leaf)
+        if let known = facts?.facts(for: leaf) { onFacts?(known) }
+    }
+
+    private func factsChanged(_ book: String) {
+        for leaf in opened {
+            guard let path = facts?.bookPath(ofLeaf: leaf), ServerPath.same(path, book),
+                  let known = facts?.facts(for: leaf) else { continue }
+            onFacts?(known)
+        }
+    }
+}

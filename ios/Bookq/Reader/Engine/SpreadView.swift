@@ -50,9 +50,12 @@ final class SpreadView: UIView {
     }
 
     /// Show `content`. Re-configuring the same spread keeps the page views
-    /// (and their bitmaps) and only updates what changed.
+    /// (and their bitmaps) and only updates what changed. `onLoading`: a page
+    /// began or ended loading.
     func configure(_ content: Content, style: Style, pipeline: ImagePipeline,
                    priority: ImagePriority,
+                   preview: @escaping (_ page: Int) -> UIImage? = { _ in nil },
+                   onLoading: @escaping () -> Void = {},
                    onFailureChange: @escaping () -> Void = {},
                    onAspectRatio: @escaping (_ page: Int, _ ratio: CGFloat,
                                              _ laidOut: CGFloat?) -> Void) {
@@ -84,12 +87,15 @@ final class SpreadView: UIView {
             view.onAspectRatio = { [weak self] ratio in
                 onAspectRatio(page, ratio, self?.aspectRatios[safe: i])
             }
+            view.preview = { preview(page) }
+            view.onLoading = onLoading
             view.pageNumber = content.pageNumbers[safe: i]
             view.onFailureChange = onFailureChange
             view.setRequest(content.requests[safe: i] ?? nil, pipeline: pipeline,
                             priority: priority)
         }
         configureStrip(content, pipeline: pipeline, priority: priority,
+                       preview: preview, onLoading: onLoading,
                        onFailureChange: onFailureChange) { [weak self] ratio in
             guard let self, let page = self.pages.first else { return }
             onAspectRatio(page, ratio, self.aspectRatios.first)
@@ -99,6 +105,8 @@ final class SpreadView: UIView {
 
     private func configureStrip(_ content: Content, pipeline: ImagePipeline,
                                 priority: ImagePriority,
+                                preview: @escaping (Int) -> UIImage?,
+                                onLoading: @escaping () -> Void,
                                 onFailureChange: @escaping () -> Void,
                                 onAspectRatio: @escaping (CGFloat) -> Void) {
         guard let strip = content.strip else {
@@ -115,6 +123,8 @@ final class SpreadView: UIView {
         view.frame = bounds.insetBy(dx: style.horizontalInset, dy: 0)
         view.frameColor = style.frameColor
         view.pageNumber = content.pageNumbers.first
+        view.preview = { preview(strip.page) }
+        view.onLoading = onLoading
         view.onFailureChange = onFailureChange
         view.configure(strip, pipeline: pipeline, priority: priority,
                        onAspectRatio: onAspectRatio)
@@ -147,6 +157,22 @@ final class SpreadView: UIView {
     var showsAllPages: Bool {
         if let stripView { return stripView.showsPicture }
         return !pageViews.isEmpty && pageViews.allSatisfy { $0.showsOwnImage }
+    }
+
+    /// Some page is still being loaded.
+    var isAwaitingPages: Bool {
+        stripView?.isAwaitingPage ?? pageViews.contains { $0.isAwaitingPage }
+    }
+
+    /// Previews became ready (`PageImageView.previewArrived`).
+    func previewsArrived() {
+        for view in pageViews { view.previewArrived() }
+        stripView?.previewArrived()
+    }
+
+    func stopLoading() {
+        for view in pageViews { view.stopLoading() }
+        stripView?.stopLoading()
     }
 
     /// Some page lies at least partly inside `rect` of `view` — on screen

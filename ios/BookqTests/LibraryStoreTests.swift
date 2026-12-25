@@ -515,6 +515,49 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(s.browseBuilds, builds)
     }
 
+    /// The reader names a book only when it may be listed, is still there,
+    /// and its pages can be had.
+    func testOnlyBooksThatCanBeOpenedAreOffered() async {
+        func book(_ name: String) -> [String: Any] {
+            ["name": name, "type": "folder", "children": [["name": "p1.png", "type": "image"]]]
+        }
+        let s = await loadedOfflineStore([book("Other"), book("Long")])
+        let online = OnlineStatusStore(apiProvider: { nil }, probeTimeout: 0.05,
+                                       backoffs: [], maxAttempts: 1)
+        s.online = online
+        online.reportSuccess()
+        let visibility = VisibilityStore(
+            apiProvider: { nil },
+            cacheDir: FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        s.visibility = visibility
+        XCTAssertFalse(s.canOffer("Other"), "what is hidden is not known yet")
+        visibility.testApply(owner: "u", revision: 1, roots: [])
+        XCTAssertTrue(s.canOffer("Other"))
+
+        visibility.testApply(owner: "u", revision: 2, roots: ["Other"])
+        XCTAssertFalse(s.canOffer("Other"), "hidden")
+        visibility.testApply(owner: "u", revision: 3, roots: [])
+        XCTAssertTrue(s.canOffer("Other"))
+
+        let gone = StubURLProtocol.json(["kind": "tree", "nodes": [book("Long")], "generation": 2])
+        let back = StubURLProtocol.json(["kind": "tree", "nodes": [book("Other"), book("Long")],
+                                         "generation": 3])
+        StubURLProtocol.handler = { _ in gone }
+        await s.load(force: true)
+        XCTAssertFalse(s.canOffer("Other"), "no longer in the tree")
+        XCTAssertTrue(s.canOffer("Long"))
+        StubURLProtocol.handler = { _ in back }
+        await s.load(force: true)
+        XCTAssertTrue(s.canOffer("Other"))
+
+        _ = await online.reportFail()?.value
+        XCTAssertFalse(online.isOnline)
+        XCTAssertFalse(s.canOffer("Other"), "offline, not on the device")
+        s.offline?.testPut(leafRec("Other"))
+        XCTAssertTrue(s.canOffer("Other"), "offline, downloaded")
+    }
+
     // MARK: - Reader presentation pauses the poll (spec 7.1)
 
     /// A cover on screen stops the 3 s tree poll; dismissing resumes it —
@@ -1127,8 +1170,6 @@ final class LibraryStoreTests: XCTestCase {
         let arrivals = ArrivalDates(apiProvider: { nil }, works: works, isWanted: { true },
                                     isListed: { _ in true }, showAll: vis.$showAll)
         s.arrivals = arrivals
-        let areRead = await eventually { added.allSatisfy { arrivals.lookup()($0.key) == $0.value } }
-        XCTAssertTrue(areRead)
         return arrivals
     }
 

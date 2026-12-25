@@ -12,6 +12,15 @@ enum ThumbWidth {
         let px = points * max(scale, 1)
         return buckets.first { CGFloat($0) >= px } ?? buckets[buckets.count - 1]
     }
+
+    /// Every bucket, `width` first and then the nearest; of two as near, the
+    /// sharper one.
+    static func nearest(to width: Int) -> [Int] {
+        let own = buckets.firstIndex { $0 >= width } ?? buckets.count - 1
+        return buckets.indices
+            .sorted { (abs($0 - own), -$0) < (abs($1 - own), -$1) }
+            .map { buckets[$0] }
+    }
 }
 
 /// Display strings for a leaf (continue shelf, downloads): the work it

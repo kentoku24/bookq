@@ -312,9 +312,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             configure(view, spread: s, in: work)
         }
         // The page being read may have turned out to be a long strip, or not
-        // to be one.
+        // to be one: another view shows it now.
         updateZoomLimit()
         updateAccessibility()
+        session.pagesOnScreenChanged()
         // A finger that merely rests on the screen (`isTracking`) does not
         // hold this up: nothing would come after it to catch up.
         if peekActive, chase == nil, !pagerScrollView.isDragging,
@@ -353,6 +354,21 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         chase != nil || zoomed || zoomScrollView.isZooming
             || pagerScrollView.isDragging || pagerScrollView.isDecelerating
             || currentStripView?.isMoving == true
+    }
+
+    /// Nothing to look at yet counts as loading: a strip that is still to be
+    /// built will ask for the pages on screen first.
+    var isLoadingPagesOnScreen: Bool {
+        guard !needsRebuild, let view = spreadViews[focusSpread] else { return true }
+        return view.isAwaitingPages
+    }
+
+    func previewsChanged() {
+        for view in spreadViews.values { view.previewsArrived() }
+    }
+
+    func stopLoadingOtherPages() {
+        for (s, view) in spreadViews where s != focusSpread { view.stopLoading() }
     }
 
     // MARK: - Layout
@@ -429,6 +445,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateCurtains()
         updateZoomLimit()
         updateAccessibility()
+        session.pagesOnScreenChanged()
         if settlingChase { session.engineDidSettle(on: target) }
         if let monitor = PerfMonitor.shared {
             // The new spread views place their pages later in this layout
@@ -590,6 +607,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                                      horizontalInset: pageInset, frameColor: frameColor)
         view.configure(content, style: style, pipeline: session.pipeline,
                        priority: priority(for: s),
+                       preview: { [weak self] in self?.session.previewImage(ofPage: $0) },
+                       onLoading: { [weak self] in
+                           guard let self, s == self.focusSpread else { return }
+                           self.session.pagesOnScreenChanged()
+                       },
                        onFailureChange: { [weak self] in self?.updateAccessibility() }
         ) { [weak self] page, ratio, laidOut in
             self?.session.pageDidLoad(page, aspectRatio: ratio, laidOutAs: laidOut)
@@ -617,6 +639,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func updatePriorities() {
         for (s, view) in spreadViews { view.setPriority(priority(for: s)) }
         updateZoomLimit()
+        session.pagesOnScreenChanged()
     }
 
     private func setPagerOffset(_ x: CGFloat) {
@@ -1048,6 +1071,8 @@ extension ReaderPagerController: UIScrollViewDelegate {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragStartOffset = scrollView.contentOffset
         guard scrollView === pagerScrollView else { return }
+        // Before the hand-over below, which is no turn back.
+        session.engineWillBeginDragging()
         // The finger takes over a programmatic turn mid-flight: the session
         // already points at the chase target, so measure the hand-over
         // against it and pull the session back if the strip is short of it.

@@ -50,7 +50,8 @@ variant と違えば install・launch をせずに止める — override の取�
 `BrowseGrid`（グリッドの寸法・
 表紙の先読み範囲・スナップショットの差分・スクロール位置の記憶）/ `ReaderWork` /
 `PairModels` / `CanonicalJSON` / `ImageURL` / `ServerPath` / `TreeNode` /
-`PairJoinCode` / `CredentialScope` / `CredentialOrigin` / `PerfMetrics`（性能の計測の区間・百分位））はローカル
+`PairJoinCode` / `CredentialScope` / `CredentialOrigin` / `PerfMetrics`（性能の計測の区間・百分位）/
+`PreviewPack`（巻の小さな絵のまとまりの切り分け））はローカル
 SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode プロジェクト
 は `XCLocalSwiftPackageReference` で参照し、`Bookq` / `BookqTests` ターゲット
 がリンクする。UI に依存しないためシミュレータなしでテストできる：
@@ -87,7 +88,7 @@ viewer-rs はディレクトリ名をバイト列のまま読み（`tree.rs` の
 - パスをキーにする入れ物は `ServerPathMap<Value>` / `ServerPathSet`
   （`ServerPathKey` がバイト列でハッシュ・比較する）。辞書・集合と同じ書き方で
   使え、取り出すパスは元のバイト列のまま。使っている所: `ReadingProgressStore`
-  の読書位置、`OfflineStore` の記録とダウンロード中などの状態、
+  の読書位置、`ReaderNotesStore` のしおり、`OfflineStore` の記録とダウンロード中などの状態、
   `BrowseIndex` のフォルダの索引、`LibraryStore` の葉のメモ・親の索引・
   ダウンロードのまとめ、`ReaderSession` の
   寸法取得の記録、続きを読む棚、ブラウズのスクロール位置。`AspectRatioStore` は
@@ -241,9 +242,9 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Config/AppConfig.swift` | serverURL・原本/正規化切替（UserDefaults） |
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
-| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・階層の並べ替え・進捗・フォルダ名検索 |
+| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・階層の並べ替え・進捗・しおり・フォルダ名検索 |
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
-| `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
+| `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore`、`PreviewStore`（巻の全ページの小さな絵） |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 | `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
@@ -385,8 +386,15 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   開いた時のアカウントのもの（ログアウトではアカウントが先に変わり、読む画面は後から閉じる）。
   サインインの情報が無い間は読み書きしない。起動時に自動で開く本も同じ深さから始まる。
   サーバーへは送らず、段を送っても読書位置は保存し直さない。
-- `BookFactsStore` の `open`・`close` は `ChapterFacts` が行う（読んでいる章だけを開く）。同じ巻の
-  章へ移っても、その巻への問い合わせはそのまま続き、頼み直さない。
+- 段の移動と、縦長だと分かったときの組み直しは、めくりとして数えない（`ReaderOffers`。
+  別の端末の続きの札も「戻る」も残り、まだめくっていなければ段の途中からでも続きへ移る）。
+  移った先が違うページなら最初の段から、今と同じページならその段のまま。
+- 手がかりは `ReaderVolumes` から受け取る（`BookFactsStore` の `open`・`close` を持つのはここだけ。
+  開いた章は本を閉じるまで開いたままなので、章を移っても頼み直さない）。前後の章の分も
+  端末の控えから見る（`facts(for:)`）。
+- 小さな絵（`PreviewStore`）は片ごとではなく、ページ全体の 1 枚を片の後ろに敷く。片が
+  届いていない所にだけ見え、片はその場で（フェードなしで）置き換わる。見えている片が
+  届くか失敗するまで、ほかのページは頼み始めない。
 - ペアリーダーでは、縦長のページも全体を収めて表示する。
 
 ### ズーム・一覧
@@ -396,9 +404,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - ズーム中に内容の端を 60pt 越えて離すとその方向へめくる。
 - 1.5 倍以上で止まると表示中のページを箱 × min(倍率, 3) で再デコードする。
   再デコードに失敗しても表示中の画像は消さない（⚠ と「再読み込み」は何も表示して
-  いないページにだけ出す。`PageImageViewTests`）。
+  いないページと、小さな絵だけが出ているページに出す。`PageImageViewTests`・
+  `ReaderPreviewTests`）。
 - 1 倍からのピンチイン（開始倍率 × 指の比率 ≤ 0.6）で一覧を開く。一覧は章見出し付き、
   章ローカル番号、現在ページを枠で強調、タップでアニメーションなしに着地。
+  「しおりだけ」（`overviewMarksOnly`）で、しおりのあるページだけに絞る。開くたびに全ページから始まる。
 - 拡大中はページャーのアクセシビリティ値に「拡大中」が入る（スワイプがパンになる
   ことを VoiceOver に伝える。UI テストはこれでピンチの拡大を確かめる）。
 - `Info.plist` の `CADisableMinimumFrameDurationOnPhone` で、iPhone でも
@@ -416,8 +426,15 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   スワイプでめくるたびに更新し、ページ一覧・スクラバー・章移動などのジャンプでは
   前向きに戻す。表示中 spread は `.high`、保持中の隣接は `.normal`、
   現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
+- 画面のページの読み込みが終わる（表示か失敗）まで、ほかのページの `/view`・`/image` は
+  頼み始めない。ページャーが「まだ読み込み中」と答える間、セッションが
+  `ImagePipeline.holdOtherPages()` の `PageHold` を持ち、`.high` でないページの取得は
+  ネットワーク枠の列で待つ。既に出ている要求は続け、端末の中にあるページは読み、
+  `/thumb` は待たせない。回線の速さは見ない。`PageHold` は参照が無くなれば終わるので、
+  閉じたリーダーが止めたままにすることはない。本を閉じるときは、先読みと隣の面を
+  取り消してから手放す（逆だと、待っていた分が閉じた瞬間に出る）。
 - 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ + 章内のページ番号 +
-  理由 +「再読み込み」、届いたら 0.15 秒フェードイン。
+  理由 +「再読み込み」、届いたら 0.15 秒フェードイン（仮の画像も小さな絵も無いとき）。
 - 読めないページ（`BookqCore.PageFailure`）: デコードできないバイトと 404・410・415・
   501 は「このページは開けません」、ほかの応答と応答なしは「このページは
   読み込めませんでした」。前者は何度頼んでも変わらないので、サーバーへ頼むのは本を
@@ -448,6 +465,23 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   対象外。`ai/ios-reading-experience-rewrite` c91d5d76（高画質の読み込み中も軽い版を
   出し続ける）と `ai/ios-reading-ux-rewrite` 9e322b88 の考え方を、取得を増やさない形で
   入れた。
+- 仮の画像も無いときは、サーバーが巻ごとにまとめて返す小さな絵
+  （`GET /api/v1/book-previews`、幅 240 画素）を枠いっぱいに出す。順番は、同じページの
+  別の大きさの絵、`/thumb` の絵、小さな絵。仮の画像と同じく「表示した」には数えず、
+  縦横比も報告しない。違うのは 2 つで、スピナーを出さないことと、ページの読み込みが
+  失敗しても消さずにページ番号・理由・「再読み込み」を重ねること（通信の無い所で開いた本も
+  粗い絵で読める）。絵の色は何にでもなるので、重ねる文は枠の色の地を敷く。先読みを待って
+  いる間と、待っているうちに要らなくなった要求は、「開けないページ」の回数に数えない。
+  枠が空のうちに後から届けばその場で埋め、ページの絵が出ていれば何も変えない。
+  ページ一覧（`OverviewView`）とスクラバーの吹き出し（`ReaderScrubberBubble`）も、
+  `/thumb` が届くまで同じ絵を出す（`ReaderThumbnail`、`RemoteImageView` の `standIn`）。
+- 小さな絵の枠がページの枠と同じになるよう、巻の手がかり（`BookFactsStore`）にある
+  ページの寸法を、章を開いた時点で `AspectRatioStore` に入れる。既に分かっている比は
+  変えない。
+- 章がどの巻に入るかと、巻の何枚目かは `BookFactsStore` の手がかりで決める。リーダーが
+  開いた章は `ReaderVolumes` が 1 か所で `BookFactsStore` と `PreviewStore` に開き、
+  本を閉じるまで開いたままにする（往復しても巻ごとに 1 回しか頼まない）。開くのは
+  読んでいる章と、画面のページの読み込みが終わった後の次の章だけ。
 - UI テストでは確かめていない。ページの画像はページャー（1 つのアクセシビリティ要素）
   の中にあって XCUITest から見えず、仮の画像が見えている短い間をとらえるには
   テスト専用の表示と遅いネットワークが要るため、セッション・ページャー・ページの
@@ -479,21 +513,70 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - 保存は従来と同じ意味: 複数章なら leaf パス + 章ローカル page、単章なら開いた
   パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
   非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
-  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。401/403 は再送せず捨てる。
+  {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。
+- サーバーが受け取るまで、記録は端末に `unsent: true` で残る。`ProgressSync` は未送信の
+  記録を `ts` の小さい順に 1 件ずつ、記録した時刻のまま送る。圏外で読んだ本は、アプリを
+  終了しても次の同期で全部届く。400・404 などで断られた記録は次の `syncWithServer()` まで
+  送り直さず、ほかの記録の送信は続ける。401/403 の後は、次のログインかアプリの再起動まで
+  何も送らない。`unsent` の無い記録（旧版が保存したもの）は、サーバーの一覧に無いものと
+  一覧より新しいものだけを未送信とみなす。
+- 新しい記録の `ts` は、端末の時計が戻っても同じフォルダの前の記録より大きくする
+  （`ReadingProgressMath.nextTimestamp`。前の `ts` が 5 分以上先のときだけは時計の値）。
 - 端末内の記録は `bookq_progress_v2:<host>|<email>`（UserDefaults）。
-  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible}}}`
+  `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible,unsent}}}`
   で、NFC と NFD の綴りのフォルダは別の記録になる。v2 が無いスコープは最初の読み込みで
   v1（`bookq_progress_v1:<scope>`、生のパスをキーにした JSON）を読んで v2 に書く。
   v1 は書き換えないので、古いビルドに戻しても v1 の時点の記録を読める。v1 の中で
   すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。スコープ以前の
   `bookq_progress_v1` は従来どおりアカウントの v1 キーへ移してから v2 にする。
   UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
+  新しい順に 50 件まで残すが、未送信のものは 50 件を超えても捨てない。
+- 開いている本の続きが別の端末から届くと（`ReadingProgressStore.adopted`）、まだ 1 度も
+  めくっていなければそのページへ移り、めくった後や「最初から読む」で開いた本では
+  札（`readerElsewhere`）で知らせる。別の作品は、端末のどの記録よりも新しいときだけ札を
+  出す。移った後は「戻る」（`readerReturn`）で元のページへ戻れる。別の作品へ移ったときの
+  戻り先は `AppModel` が次のセッションへ渡す（`ReaderHop`）。「戻る」で戻ったページは、
+  端末に同じページの記録が残っていても、いちばん新しい記録として保存して送る
+  （`ReadingProgressStore.makeNewest`）。判断は `ReaderOffers`、札に出してよい本かは
+  `LibraryStore.canOffer` が決める。別の作品の札は、非表示の一覧をサーバーから取れている間
+  （`VisibilityStore.isCurrent`）だけ出す。別の端末で隠した本の名前を出さないため。
+  取れない間に届いた知らせは控えておき、取れた時点でもう一度判定する（その間に 1 度でも
+  めくれば、開いている本のほうが新しいので捨てる）。出ていた札は見えなくするだけで、めくりは
+  数え続け、取れたら戻す（新しい知らせを控えたら、古いほうの札は捨てる）。アカウントが
+  替わったら全部捨てる。
+  めくりは、タップ・キー・ジャンプは始めた時点で数える。指で引いたものは、着地した面（着地の
+  前に次の指・操作・回転が入ったら、そのときの面）が元と違うときだけ、何面動いても 1 回と
+  数える。指の替わり目は `scrollViewWillBeginDragging` が伝える。札と「戻る」は画面の
+  上端に置き（操作は下端のパネル）、出た直後のタップは `TapBurstGuard` で無視する（札の
+  2 度目のタップが、同じ場所に出た「戻る」に当たるため）。
 - 外部ディスプレイへは、アニメーションするめくりを始めた時点（カウンタとほぼ同時。入力を
   受け付けたフレームのコミットの後に回すため 1 フレーム後。`scheduleTurnStartEffects`。
   外部ディスプレイが接続されているときだけ）・着地・アスペクト比判明・再構成のたびに
   `ExternalDisplayStore.Presentation`（読む方向を含む）を公開する。着地まで待っていたときは、
   タップのたびにモニタが約 0.4 秒遅れ、連打の間は前のページのまま止まっていた（main は
   めくりの開始時に公開していた）。
+
+### しおり
+
+- パネルの「しおり」（`readerBookmarkBtn`）は画面に出ている面が単位。面のどこにもしおりが
+  無ければ最初のページに付け、1 つでもあれば面の全ページから外す
+  （`ReaderSession+Bookmarks.swift`）。読書位置には触らない。
+- しおりは `ReaderNotesStore` が、`/api/v1/reader-state` の鍵（`api/v1-semantics.md` の 11 節）・値・
+  時刻・送信済みかどうかの組で持つ。鍵の種類は BookqCore の `PageNote` が決める。知らない種類の
+  項目も、値を変えずに保存して送受信する。種類を足すときは `PageNote` に項目を足し、
+  `value(_:of:)` で読み、`set(_:)` で書く（食い違う印を同時に消すような複数の変更は 1 回で渡す）。
+  別の端末から届いた変更も `changes` で分かる。
+- 端末内の記録は `bookq_notes_v1:<host>|<email>`（UserDefaults）。
+  `{"rev":…,"notes":{<ServerPath.key(鍵)>: {value,ts,isSent}}}` で、`value` の無いものは外したしおり。
+  UI テストの初期化は `bookq_notes_v` で始まるキーをすべて消す。
+- `ReaderStateSync` が、起動・前面への復帰・接続の回復のたびと、変更の 2 秒後に同期する。
+  `GET ?since=<前回の GET の rev>` が成功したときだけ、未送信のものを 200 件ずつ送る。
+  同じ鍵は `ts` が新しい方を採る。
+  - サーバーは 1 件でも受け付けない項目があると要求全体を 400 で断るので、半分に分けて送り直し、
+    断られた 1 件を見つける。その 1 件は、起動・前面への復帰・接続の回復のときだけ送り直す。
+  - ほかの失敗では何も捨てず、時間を空けた再送もしない。次の同期で同じ `ts` のまま送る。
+- 一覧に出すのは、開いている本のしおりだけ（BookqCore の `BookmarkFilter`）。端末には隠した作品の
+  しおりもあるので、ほかの作品のしおりは名前も件数も出さない。
 
 ### 読書設定（`ReaderPreferences`）
 
@@ -535,14 +618,15 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `serverURLChanged()` で別の組になっていれば閉じる。切り替えの後に閉じるリーダーは、
   次のアカウントの記録に位置を書かない（`ReaderSession.saveNow`）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
-  画像スコープ確認 → `progress.syncWithServer()`（single-flight）。サーバーの位置は最新の
+  画像スコープ確認 → 非表示の一覧の取得 → `progress.syncWithServer()`（single-flight。起動時も
+  一覧の取得が先。`AppModel.syncPositions`）。サーバーの位置は最新の
   1 件だけでなく、フォルダごとに端末より新しいものを全部取り込む。ただし、残り 1 ページの
   位置で、隣の巻にもっと新しい位置があり、この端末に記録の無いものは取り込まない
   （見開きで読み終えた巻もこの位置になり、サーバーの位置からは区別できない。取り込むと、
   読み終えた巻が 1 冊ずつ「続きを読む」に戻る）。開いたままのリーダーは、自分がめくって
   いなければ保存しない（`ReaderSession.isUnmoved`。回転で見開きの先頭ページに移っただけの
-  ときも、記録した後にページ数が変わった本を開いただけのときも同じ。「最初から読む」で
-  開いたときは保存する）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
+  ときも、記録した後にページ数が変わった本を開いただけのときも同じ。「最初から読む」や
+  「戻る」で開いたときは保存する）。別の端末で進めた位置を、置いてあっただけのページで上書きしないため。
 - ライブラリ先頭: 「続きを読む」棚（`continueShelf`、カード `resume:<path>`、
   新しい順に最大 12 件。読み終えた章は同じ作品の新しいカードにまとめ、読みかけの
   作品は親フォルダが同じでも別カード。非表示ルートとツリーに無いものは除外）→
@@ -671,7 +755,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
     ある階層は、どれを選んでもサーバーの順（巻の順）のまま。
   - `added` は `/api/v1/works` にしか無いので、「届いた順」を選んだときと、その間に新しい木
     （304 以外）が届いたときに 1 回ずつ読む（`ArrivalDates`）。読めなかった分は次に木の取得が
-    成功したときに読み、それまでは前に読んだ時刻で並べる。一覧の控えは
+    成功したときに読み、それまでは前に読んだ時刻で並べる。フォルダごとの時刻だけは
+    `arrivals.json` にも控えて同期で読み、最初の画面から届いた順で出す。一覧の控えは
     `BookFactsStore` と 1 つを共有する（`KeptWorks`、サーバーとアカウントごと。読み書きと
     集計は主スレッドの外）。`added` が 0 以下の本は時刻なしで、前の控えに時刻があれば
     それを残す（サーバーは、蔵書のドライブが外れている間 0 を返す）。
@@ -803,6 +888,17 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   消す）とオフラインの壊れたファイルの扱い（58dbe1e0）、`ai/ios-reading-experience-rewrite`
   の壊れたディスクのファイルからネットワークへ戻る考え方（ee2c7833）を、こちらの
   データジョブの形に合わせて入れた。
+- 小さな絵のまとまり（`PreviewStore`）は、要求の URL を鍵としてこのディスクキャッシュに
+  入れる。サーバーとアカウントごとの分離、使用量、消去、古い順の整理は画像と同じ規則に
+  なり、世代（`ImageDiskGeneration`）も共有するので、消去より前に頼んだまとまりが後から
+  戻ってくることはない。切り分けは `BookqCore.PreviewPack`（長さが合わないまとまりは全体を
+  捨てる）。控えがあれば通信を待たずに使い、ETag を付けて 1 回だけ確かめる。202 は
+  `Retry-After` 秒、応答なし・429・5xx は 1・2・4・8・16・30 秒（以後 30 秒ごと）待って
+  頼み直し、ほかの 4xx は本を閉じるまで頼み直さない。パイプラインの枠は使わない。
+  展開は main の外で、先読みの範囲を先に済ませ、最大 48 枚を持つ。一覧に見えている
+  ページは、出たときと消えたときに知らせ、枚数で切らずに 1 回ずつ展開する（大きい画面の
+  一覧は 48 枚より多く見せる）。ダウンロードを消して
+  その巻の章の記録が 1 つも残らなくなれば、控えも消す（`PreviewStore.follow`）。
 - `configure`/`reset` で epoch を進め、それ以前に始まったジョブの結果はキャッシュに
   書かない。設定画面に画像キャッシュの容量と消去がある。
 - 消去（`ImageDiskCache.clear`）は世代を進めてから、ルートを `BookqImages.trash-<uuid>`
@@ -1195,18 +1291,19 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   `-testToken` 起動引数で TEST_MODE サーバーへ直接接続する（fixture は
   android.yml と同じ合成木: Series/vol1+vol2, Other）。`-uitestReset`
   （または `BOOKQ_UI_TEST_RESET`）で起動毎に永続状態を初期化する —
-  ローカルの読書位置・pair-sync・レイアウト設定・読書設定（`bookq.reader.*`）を
+  ローカルの読書位置・しおり・pair-sync・レイアウト設定・読書設定（`bookq.reader.*`）を
   init で wipe し、Documents/ 配下のオフラインダウンロード、画像キャッシュ
   （`Caches/BookqImages`・アスペクト比ストア）、ライブラリの木のスナップショット
   （Application Support の `tree-<host>.json`。前のテストの木が最初の描画に出ないよう、
   `LibraryStore` を作る前に消す。`ai/ios-reading-ux-rewrite` 9e322b88 の 935600a8）
   とサーバー側の reading-positions（boot 内の初回 sync 前に DELETE）も初期化する。
-  テスト間の状態持ち越しによるフレーク防止（#551）。`launch(app, reset: false)` で起動し
+  テスト間の状態持ち越しによるフレーク防止（#551）。サーバーに残るしおりは初期化しないので、
+  しおりを使うテストは `Server.forgetNotes()` で消してから起動し直す。`launch(app, reset: false)` で起動し
   直すと、読みかけの本があれば棚ではなくリーダーから始まる。タップ対象は
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
-  `readerOverviewBtn` / `readerPanel` / `readerTitle` /
-  `overviewCell:<idx>` / `layoutMenuBtn` /
+  `readerOverviewBtn` / `readerBookmarkBtn` / `readerPanel` / `readerTitle` /
+  `overviewCell:<idx>` / `overviewMarksOnly` / `layoutMenuBtn` /
   `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
   リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に
   中央をタップして表示させる。
@@ -1236,6 +1333,12 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   処理を壊した版で落ちることを確かめた。`ai/ios-reading-experience-rewrite`
   b1d5b0fb の `RemoteImageLoaderTests`（向き・LRU・`flushPendingWorkForTesting`）と
   `ai/ios-reading-ux-rewrite` ffc548a3 の用途ごとの縮小のテストの考え方を取り入れた。
+- 小さな絵は `PreviewPackTests`（切り分け）、`PreviewStoreTests`（どの巻をいつ何回頼むか、
+  控え、容量、削除）、`ReaderPreviewTests`（実際のセッションとページャーで、めくった
+  その描画で出ること、同じ枠でフェードなしに置き換わること、ほかのページを待たせること、
+  ページ一覧と吹き出しの画素）で確かめる。サーバーの応答は `PreviewHarness` が止めたり
+  進めたりし、待ち時間は `ManualClock` で進める。CI のサーバーでは応答を止められないので
+  UI テストは無い。
 - 単体テストのホストはシミュレータの `UserDefaults.standard` を共有する。
   アプリを `-serverURL` 付きで起動したことのあるシミュレータでは値が残るため、
   `AppModelTests` は setUp で `serverURL` を消す（CI はスクリプトが専用シミュレータを

@@ -16,7 +16,7 @@ struct VersionResponse: Codable, Hashable {
     var build_date: String?
 }
 
-/// `/api/v1/folder-visibility` response (per-user snapshot).
+/// `/api/v1/folder-visibility` response (one snapshot for the whole library).
 /// Wire shape: {owner, revision, hiddenRoots} — verified against
 /// `app/folder_visibility_routes.py` `_respond`.
 struct VisibilitySnapshot: Codable, Hashable {
@@ -49,6 +49,36 @@ struct PositionBody: Codable {
 /// PUT/DELETE position response — {"status":"ok"|"stale"}.
 struct PositionStatus: Codable {
     var status: String
+}
+
+/// One item of `/api/v1/reader-state`, compared by the bytes of its key.
+struct ReaderStateItem: Codable, Sendable {
+    var key: String
+    /// nil: removed.
+    var value: JSONValue?
+    var ts: Int                    // client timestamp (ms)
+}
+
+extension ReaderStateItem {
+    /// The server refuses an item without a `value`: null has to be there.
+    func encode(to encoder: any Encoder) throws {
+        var item = encoder.container(keyedBy: CodingKeys.self)
+        try item.encode(key, forKey: .key)
+        try item.encode(value, forKey: .value)
+        try item.encode(ts, forKey: .ts)
+    }
+}
+
+/// `/api/v1/reader-state` response. GET: what was written after `since`; PUT:
+/// the items that lost to a newer one.
+struct ReaderStateResponse: Codable, Sendable {
+    var rev: Int
+    var items: [ReaderStateItem]
+}
+
+/// PUT body.
+struct ReaderStateBody: Codable {
+    var items: [ReaderStateItem]
 }
 
 /// `/api/v1/search` response — {query, total, results:[ComicMetadata]}.

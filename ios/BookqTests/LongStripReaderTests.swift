@@ -635,6 +635,94 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(position(controller), 5156)
     }
 
+    // MARK: - Other devices
+
+    /// Another device read `Book` on to `page`.
+    private func readElsewhere(_ page: Int, of total: Int, at ts: Int) {
+        progress.mergeRemote(path: "Book", page: page, total: total, ts: ts)
+    }
+
+    /// Steps are no turns: the reader still goes where the reading went on,
+    /// from any of them.
+    func testAnotherDevicesPlaceIsFollowedFromTheMiddleOfAStrip() async throws {
+        let sizes = [Self.plain, Self.strip, Self.plain, Self.strip, Self.plain]
+        readElsewhere(1, of: 5, at: 1000)
+        let (session, controller) = try await open(sizes)
+        session.turn(.next)
+        session.turn(.next)
+        XCTAssertEqual(position(controller), 1486)
+        // The page that is on screen already.
+        readElsewhere(1, of: 5, at: 2000)
+        XCTAssertEqual(session.counterText, "2 / 5")
+        XCTAssertEqual(position(controller), 1486)
+        XCTAssertNil(session.wayBack)
+
+        readElsewhere(3, of: 5, at: 3000)
+        XCTAssertEqual(session.counterText, "4 / 5")
+        XCTAssertEqual(position(controller), 0)
+        XCTAssertNil(session.elsewhere)
+        XCTAssertEqual(session.wayBack?.text, "Book 2ページへ戻る")
+        // Neither do they take away the way back, or the next offer.
+        readElsewhere(4, of: 5, at: 4000)
+        for _ in 0..<6 { session.turn(.next) }
+        for _ in 0..<4 { session.turn(.previous) }
+        XCTAssertEqual(session.counterText, "4 / 5")
+        XCTAssertEqual(position(controller), 1486)
+        XCTAssertEqual(session.wayBack?.text, "Book 2ページへ戻る")
+        XCTAssertEqual(session.elsewhere?.text, "別の端末の続き: Book 5ページへ")
+        session.goBack()
+        XCTAssertEqual(session.counterText, "2 / 5")
+        XCTAssertEqual(position(controller), 0)
+        XCTAssertNil(session.wayBack)
+    }
+
+    /// The same page under another number is no turn either.
+    func testFindingAStripTakesNoOfferAway() async throws {
+        prefs.landscapeSpread = true
+        let sizes = Array(repeating: Self.plain, count: 8)
+        let (session, _) = try await open(sizes, on: Self.phoneOnItsSide, known: false)
+        readElsewhere(4, of: 8, at: 1000)
+        XCTAssertEqual(session.work?.spreads[session.currentSpread], [4, 5])
+        readElsewhere(0, of: 8, at: 2000)
+        XCTAssertNotNil(session.elsewhere)
+        XCTAssertEqual(session.wayBack?.text, "Book 1ページへ戻る")
+
+        XCTAssertEqual(session.currentSpread, 2)
+        session.pageDidLoad(1, aspectRatio: 400.0 / 6000)
+        let isSplit = await eventually { session.currentSpread == 3 }
+        XCTAssertTrue(isSplit)
+        XCTAssertEqual(session.work?.spreads[session.currentSpread], [4, 5])
+        session.engineWillBeginDragging()
+        XCTAssertNotNil(session.wayBack, "taken for a turn onwards")
+        // The ninth turn ends an offer.
+        for turn in 1...8 {
+            session.turn(turn.isMultiple(of: 2) ? .next : .previous)
+            XCTAssertNotNil(session.elsewhere, "after \(turn) turns")
+        }
+        session.turn(.previous)
+        XCTAssertNil(session.elsewhere)
+    }
+
+    /// Hidden while it is read halfway down a strip: it closes, and goes on
+    /// from there once it is shown again.
+    func testAHiddenBookClosesInTheMiddleOfAStrip() async throws {
+        let sizes = [Self.plain, Self.strip, Self.plain]
+        let model = AppModel(visibilityCache: root.appendingPathComponent("visibility"))
+        model.openReader = .solo(path: "Book", fromStart: false)
+        let (session, controller) = try await open(sizes)
+        for _ in 0..<3 { session.turn(.next) }
+        XCTAssertEqual(position(controller), 1486)
+        model.visibility.testApply(owner: "o1", revision: 1, roots: ["Book"])
+        XCTAssertNil(model.openReader)
+
+        // What the reader's screen does as it goes.
+        closeAll()
+        XCTAssertEqual(progress.entries["Book"]?.page, 1)
+        let (again, pager) = try await open(sizes)
+        XCTAssertEqual(again.counterText, "2 / 3")
+        XCTAssertEqual(position(pager), 1486)
+    }
+
     // MARK: - Touches
 
     private final class Tap: UITapGestureRecognizer {
@@ -958,8 +1046,8 @@ final class LongStripReaderTests: XCTestCase {
         }
     }
 
-    /// The server is asked about a volume while one of its chapters is being
-    /// read: not about a chapter that was left, nor after the book is closed.
+    /// The server is asked about a volume once for all its chapters, and not
+    /// after the book is closed.
     func testClosingTheBookStopsTheQuestions() async throws {
         let parts = ["S/V/1", "S/V/2"].map {
             ["path": $0, "title": $0, "pages": 2] as [String: Any]

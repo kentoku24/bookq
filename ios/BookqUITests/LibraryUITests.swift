@@ -376,6 +376,33 @@ final class LibraryUITests: XCTestCase {
                          "resume card for Series/vol1 missing")
     }
 
+    /// Two volumes read on another device are on the shelf once the app is
+    /// back in front, and open where that device left them.
+    func testPositionsFromAnotherDeviceReachTheShelf() throws {
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+        UITestSupport.launch(app)
+        app.assertExists(tile("Series"), within: 60)
+        XCTAssertFalse(app.buttons["resume:Series/vol1"].exists)
+        // vol1 last: an older volume that stopped one page short of its end
+        // counts as finished and is not taken.
+        try fromServer("put both volumes") {
+            try await Server.put("Series/vol2", page: 0, of: 2)
+            try await Server.put("Series/vol1", page: 1, of: 3)
+        }
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended)
+        app.activate()
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 30, "vol1 never arrived")
+        app.assertExists(app.buttons["resume:Series/vol2"], within: 10, "vol2 never arrived")
+        app.buttons["resume:Series/vol1"].tap()
+        expectCounter("2 / 3")
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
     // MARK: - Launch
 
     private func openVol1() {
@@ -399,6 +426,54 @@ final class LibraryUITests: XCTestCase {
             _ = counter.waitForExistence(timeout: 2)
         }
         expectCounter(text)
+    }
+
+    /// A pixel of the element's screenshot, `y` points below its top, halfway
+    /// across; nil while there is none.
+    private func pixel(of element: XCUIElement, y: CGFloat) -> (r: Int, g: Int, b: Int)? {
+        guard element.exists, let shot = element.screenshot().image.cgImage,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: shot.width, height: shot.height,
+                                      bitsPerComponent: 8, bytesPerRow: shot.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        context.draw(shot, in: CGRect(x: 0, y: 0, width: shot.width, height: shot.height))
+        guard let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let row = Int(y * CGFloat(shot.width) / element.frame.width)
+        guard row < shot.height else { return nil }
+        let at = (row * shot.width + shot.width / 2) * 4
+        return (Int(bytes[at]), Int(bytes[at + 1]), Int(bytes[at + 2]))
+    }
+
+    /// The card shows the scene the reader stopped at, not the cover, and
+    /// opens that page.
+    func testContinueCardIsWideAndOpensWhereReadingStopped() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(1, to: "2 / 3")
+        closeReader()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+
+        let card = app.buttons["resume:Series/vol1"]
+        app.assertExists(card, within: 30, "resume card for Series/vol1 missing")
+        XCTAssertEqual(card.frame.width, 260, accuracy: 1)
+        XCTAssertTrue(card.label.contains("Series"), card.label)
+        XCTAssertTrue(card.label.contains("vol1"), card.label)
+        XCTAssertEqual(card.value as? String, "2 ページ目 / 3")
+
+        // Page 2 is dark red. The cover, page 1, is black.
+        var seen = pixel(of: card, y: 73)
+        func isRed() -> Bool { seen.map { $0.r >= $0.g + 30 && $0.r >= $0.b + 30 } ?? false }
+        let end = Date().addingTimeInterval(10)
+        while !isRed(), Date() < end {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            seen = pixel(of: card, y: 73)
+        }
+        XCTAssertTrue(isRed(), "the card does not show page 2: \(String(describing: seen))")
+
+        card.tap()
+        expectCounter("2 / 3")
     }
 
     /// The app comes back to the page being read without a tap, and to the

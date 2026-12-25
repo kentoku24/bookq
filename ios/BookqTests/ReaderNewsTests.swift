@@ -1,0 +1,167 @@
+import BookqCore
+import XCTest
+@testable import Bookq
+
+/// What another device read reaches an open reader through `AppModel`. A
+/// book that was hidden there, too, must not be named here.
+@MainActor
+final class ReaderNewsTests: XCTestCase {
+    private static let host = "reader-news.test"
+    private static let scope = "\(host)|anon"
+    private static let owner = "reader-news-owner"
+    private static let visibilityPath = "/api/v1/folder-visibility"
+    private static let positionsPath = "/api/v1/reading-positions"
+
+    private var model: AppModel!
+    private var defaults: UserDefaults!
+    private var suiteName = ""
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        forget()
+        suiteName = "ReaderNewsTests-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        serve(hidden: [], otherReadAt: 1)
+
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [StubURLProtocol.self]
+        model = AppModel(network: network)
+        model.config.serverURLString = "https://\(Self.host)"
+        model.progress.nowMs = { 1000 }
+        model.didLogin()
+        // As with a reader on screen: nothing polls.
+        model.setReaderPresented(true)
+        await model.library?.load()
+        XCTAssertEqual(model.library?.tree.map(\.name), ["Long", "Other"])
+        let isKnown = await eventually { self.model.visibility.isCurrent }
+        XCTAssertTrue(isKnown)
+        model.online.reportSuccess()
+    }
+
+    override func tearDown() async throws {
+        model.library?.stopPolling()
+        model.progress.attach(nil)
+        model = nil
+        defaults.removePersistentDomain(forName: suiteName)
+        forget()
+        StubURLProtocol.reset()
+    }
+
+    /// What the app keeps on the device for this server.
+    private func forget() {
+        for key in ["serverURL", ReadingProgressStore.storageKey(scope: Self.scope)] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        for file in ["visibility/last-owner.txt", "visibility/\(Self.owner).json",
+                     LibraryStore.snapshotFileName(host: Self.host)] {
+            try? FileManager.default.removeItem(at: support.appendingPathComponent(file))
+        }
+    }
+
+    /// The server from now on. `hidden` nil: it cannot say.
+    private func serve(hidden: [String]?, otherReadAt ts: Int) {
+        func book(_ name: String) -> [String: Any] {
+            ["name": name, "type": "folder",
+             "children": (1...3).map { ["name": "p\($0).png", "type": "image"] }]
+        }
+        let answers = [
+            "/api/v1/version": StubURLProtocol.json(["version": "1"]),
+            "/api/v1/tree": StubURLProtocol.json(
+                ["kind": "tree", "nodes": [book("Long"), book("Other")], "generation": 1]),
+            Self.visibilityPath: hidden.map {
+                StubURLProtocol.json(["owner": Self.owner, "revision": ts, "hiddenRoots": $0])
+            } ?? StubURLProtocol.json([:], status: 500),
+            Self.positionsPath: StubURLProtocol.json(
+                ["positions": [["folder": "Other", "page": 1, "total": 3, "ts": ts]]]),
+        ]
+        let none = StubURLProtocol.json([:], status: 404)
+        let slow = Self.visibilityPath
+        StubURLProtocol.asyncHandler = { request in
+            let path = request.url?.path ?? ""
+            // Positions asked for at the same time would be here first.
+            if path == slow { try? await Task.sleep(for: .milliseconds(100)) }
+            return answers[path] ?? none
+        }
+    }
+
+    /// `Long` in the reader, as `ReaderScreen` opens it.
+    private func reading() async throws -> ReaderSession {
+        let session = ReaderSession(path: "Long", deps: .init(model: model),
+                                    prefs: ReaderPreferences(defaults: defaults))
+        await session.load(viewport: CGSize(width: 390, height: 844))
+        XCTAssertEqual(session.loadState, .ready)
+        return session
+    }
+
+    /// The app comes back in one of its ways while `Long` is open and
+    /// another device has gone on to `Other`.
+    private func check(_ comeBack: () -> Void, _ message: String) async throws {
+        // Without an answer the list of the round before is still in hand,
+        // and it does not have `Other`.
+        let rounds: [(hidden: [String]?, isNamed: Bool)] = [([], true), (nil, false), (["Other"], false)]
+        for (n, round) in rounds.enumerated() {
+            let what = "\(message), hidden: \(round.hidden?.description ?? "unknown")"
+            let ts = 2000 + n * 1000
+            let session = try await reading()
+            XCTAssertNil(session.elsewhere, what)
+            serve(hidden: round.hidden, otherReadAt: ts)
+            StubURLProtocol.requests = []
+            comeBack()
+            let arrived = await eventually { self.model.progress.entries["Other"]?.ts == ts }
+            XCTAssertTrue(arrived, what)
+            XCTAssertEqual(session.elsewhere?.text,
+                           round.isNamed ? "別の端末の続き: Other 2ページへ" : nil, what)
+            let asked = StubURLProtocol.requests.filter { $0.request.httpMethod == "GET" }
+                .compactMap { $0.request.url?.path }
+            let hiddenList = try XCTUnwrap(asked.firstIndex(of: Self.visibilityPath), what)
+            let positions = try XCTUnwrap(asked.firstIndex(of: Self.positionsPath), what)
+            XCTAssertLessThan(hiddenList, positions, what)
+            session.close()
+        }
+    }
+
+    func testABookHiddenElsewhereIsNotNamedInTheForeground() async throws {
+        try await check({ model.foregrounded() }, "foreground")
+    }
+
+    func testABookHiddenElsewhereIsNotNamedOnceOnlineAgain() async throws {
+        try await check({ model.onlineRecovered() }, "online again")
+    }
+
+    /// The hidden list could not be had when the news came: it is named, or
+    /// not, once the list is there.
+    func testABookIsNamedOnceTheHiddenListIsKnown() async throws {
+        for (n, (hidden, isNamed)) in [([], true), (["Other"], false)].enumerated() {
+            let ts = 2000 + n * 1000
+            let session = try await reading()
+            serve(hidden: nil, otherReadAt: ts)
+            model.foregrounded()
+            let arrived = await eventually { self.model.progress.entries["Other"]?.ts == ts }
+            XCTAssertTrue(arrived)
+            XCTAssertNil(session.elsewhere)
+            serve(hidden: hidden, otherReadAt: ts)
+            StubURLProtocol.requests = []
+            model.foregrounded()
+            let isKnown = await eventually { self.model.visibility.isCurrent }
+            XCTAssertTrue(isKnown)
+            // As the reader's view does (`ReaderOfferChecks`).
+            session.recheckOffers()
+            XCTAssertEqual(session.elsewhere?.text,
+                           isNamed ? "別の端末の続き: Other 2ページへ" : nil, "\(hidden)")
+            // The positions are asked for after the list. The next round's
+            // must not come as the answer to that, while the list is known.
+            let isAsked = await eventually {
+                StubURLProtocol.requests.contains { $0.request.url?.path == Self.positionsPath }
+            }
+            XCTAssertTrue(isAsked)
+            await model.progress.syncWithServer()   // joins the one that asked
+            session.close()
+        }
+    }
+
+    /// The app may start with a book open (`bookToResume`).
+    func testABookHiddenElsewhereIsNotNamedAfterTheLaunch() async throws {
+        try await check({ Task { await model.boot() } }, "launch")
+    }
+}

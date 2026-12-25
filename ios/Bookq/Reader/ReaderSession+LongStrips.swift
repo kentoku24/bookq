@@ -31,38 +31,21 @@ extension ReaderSession {
         }
     }
 
-    /// The chapter being read is the one the server measures first; its
-    /// facts and its neighbours' are looked at whenever it changes.
-    func followChapterFacts() {
-        guard let work, let chapterFacts,
-              let leaf = work.chapters[safe: work.chapterInfo(at: currentIdx).chapterIdx]?.fullPath,
-              chapterFacts.follow(leaf) else { return }
-        findStripsInFacts(in: work, around: currentIdx)
-        regroupAroundStrips()
-    }
-
-    func factsChanged(ofBook book: String) {
-        guard let work, loadState == .ready else { return }
-        findStripsInFacts(in: work, around: currentIdx)
-        regroupAroundStrips()
-    }
-
-    private func findStripsInFacts(in work: ReaderWork, around page: Int) {
-        guard let chapterFacts else { return }
+    /// What the server measured in the chapter of `page` and those beside it:
+    /// a turn back leads into one that nobody may have opened yet.
+    func findStripsInFacts(in work: ReaderWork, around page: Int) {
         let current = work.chapterInfo(at: page).chapterIdx
         for chapter in current - 1...current + 1 {
             guard let leaf = work.chapters[safe: chapter]?.fullPath,
                   let pages = work.pages(ofLeaf: leaf),
-                  let facts = chapterFacts.facts(for: leaf) else { continue }
+                  let facts = volumes.facts(for: leaf) else { continue }
             var known: ServerPathMap<PageFacts> = [:]
             for page in facts.book.pages[facts.range] { known[page.name] = page }
             for idx in pages {
                 guard let page = known[work.images[idx].name], page.isLongStrip else { continue }
                 // What was decoded here is what is drawn.
-                if knownAspectRatio(ofPage: idx) == nil {
-                    strips.learn(aspectRatio: CGFloat(page.width) / CGFloat(page.height),
-                                 ofPage: idx)
-                }
+                strips.learn(aspectRatio: recordedAspectRatio(of: work.images[idx])
+                                ?? CGFloat(page.width) / CGFloat(page.height), ofPage: idx)
                 strips.learn(cuts: page.cuts, ofPage: idx)
             }
         }
@@ -141,7 +124,7 @@ extension ReaderSession {
         regroupAroundStrips()
     }
 
-    private var hasStripsToRegroup: Bool {
+    var hasStripsToRegroup: Bool {
         work.map { $0.longStrips != strips.pages } ?? false
     }
 
