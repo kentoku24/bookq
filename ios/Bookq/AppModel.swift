@@ -112,6 +112,9 @@ final class AppModel: ObservableObject {
         isWanted: { [weak self] in self?.config.sort == .added },
         isListed: { [weak self] in self?.library?.isListed($0) ?? false },
         showAll: visibility.$showAll)
+    /// Bookmarks and whatever else the reader notes about pages.
+    private(set) lazy var notes = ReaderNotesStore(
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -269,6 +272,7 @@ final class AppModel: ObservableObject {
     static func wipeUITestState(in defaults: UserDefaults = .standard) {
         for key in defaults.dictionaryRepresentation().keys {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
+                || key.hasPrefix(ReaderNotesStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
                 || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
@@ -401,6 +405,7 @@ final class AppModel: ObservableObject {
         self.library = library
         syncImageScope()
         progress.attach(ProgressSync(api: api))
+        notes.attach(ReaderStateSync(api: api))
         configurePair()
     }
 
@@ -440,6 +445,7 @@ final class AppModel: ObservableObject {
         // server changes do it themselves; a token refresh does not).
         offline.scopeChanged()
         bookFacts.scopeChanged()
+        notes.scopeChanged()
         let handle = imageAPI
         let offlineFiles = offline.fileIndex
         ImagePipeline.shared.configure(ImagePipeline.Configuration(
@@ -580,7 +586,7 @@ final class AppModel: ObservableObject {
     /// spec §7 online reconciliation — everything the web's
     /// `connectivity → online` handler re-runs after a recovery: tree
     /// reload + fill poll, visibility/facets re-fetch, a re-search when
-    /// a query is live, and reading-position sync.
+    /// a query is live, and the sync of reading positions and notes.
     func onlineRecovered() {
         Task {
             await library?.loadAfterRecovery()
@@ -591,6 +597,7 @@ final class AppModel: ObservableObject {
             if search.active { await search.search() }
             await progress.syncWithServer()
         }
+        Task { await notes.syncWithServer() }
     }
 
     /// PairStore providers — injected per API rebuild so a server switch
@@ -691,6 +698,7 @@ final class AppModel: ObservableObject {
             visibility.accountChanged(to: browseScope)
             offline.scopeChanged()
             bookFacts.scopeChanged()
+            notes.scopeChanged()
             progress.scopeChanged()
             // A 401 during the probe refreshes the token, which can swap
             // the account the image cache is scoped to.
@@ -757,6 +765,7 @@ final class AppModel: ObservableObject {
         configureAPI()
         offline.scopeChanged()
         bookFacts.scopeChanged()
+        notes.scopeChanged()
         progress.scopeChanged()
         Task { await boot() }
     }
@@ -783,7 +792,8 @@ final class AppModel: ObservableObject {
     /// transient refresh failures are ignored (nil → nothing happens).
     /// Then pulls the reading position (spec 7.1): a book read on another
     /// device shows up on the continue shelf without a relaunch. The
-    /// store coalesces this with boot/online-recovery syncs.
+    /// store coalesces this with boot/online-recovery syncs. Bookmarks set
+    /// on another device come along.
     func foregrounded() {
         guard phase == .ready else { return }
         Task {
@@ -793,6 +803,7 @@ final class AppModel: ObservableObject {
             // pages a same-account re-login re-presents.
             guard phase == .ready else { return }
             syncImageScope()
+            Task { await notes.syncWithServer() }
             await progress.syncWithServer()
         }
     }
@@ -804,6 +815,7 @@ final class AppModel: ObservableObject {
         visibility.signedIn(to: browseScope)
         offline.scopeChanged()
         bookFacts.scopeChanged()
+        notes.scopeChanged()
         progress.scopeChanged()
         closeReaderOfAnotherOwner()
         phase = .ready

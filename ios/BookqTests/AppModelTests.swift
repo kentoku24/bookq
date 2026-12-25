@@ -47,6 +47,41 @@ final class AppModelTests: XCTestCase {
         XCTAssertGreaterThan(ImageRetry.shared.epoch, before)
     }
 
+    /// Bookmarks from another device come with the connection and with every
+    /// return to the front.
+    func testRecoveryAndForegroundSyncTheNotes() async {
+        StubURLProtocol.reset()
+        StubURLProtocol.handler = { _ in StubURLProtocol.json(["rev": 0, "items": [Any]()]) }
+        defer { StubURLProtocol.reset() }
+        let model = AppModel()
+        model.didLogin()
+        XCTAssertEqual(model.phase, .ready)
+        model.notes.attach(ReaderStateSync(api: StubURLProtocol.api()))
+        func syncs(_ count: Int) async -> Bool {
+            let arrived = await eventually { StubURLProtocol.hits(path: "api/v1/reader-state") >= count }
+            await settle()
+            return arrived && StubURLProtocol.hits(path: "api/v1/reader-state") == count
+        }
+        model.onlineRecovered()
+        let recovered = await syncs(1)
+        XCTAssertTrue(recovered)
+        model.foregrounded()
+        let foregrounded = await syncs(2)
+        XCTAssertTrue(foregrounded)
+        XCTAssertEqual(StubURLProtocol.last(path: "api/v1/reader-state")?.request.httpMethod, "GET")
+    }
+
+    func testUITestResetWipesNotes() {
+        let suite = "AppModelTests.notes.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = ReaderNotesStore.storageKey(scope: "host|a@b.c")
+        XCTAssertEqual(key, "bookq_notes_v1:host|a@b.c")
+        defaults.set("x", forKey: key)
+        AppModel.wipeUITestState(in: defaults)
+        XCTAssertNil(defaults.object(forKey: key))
+    }
+
     /// A volume whose file is damaged does not open and says so — but not
     /// when it is hidden: nothing may tell that it is there.
     func testOpeningABrokenVolumeIsRefused() async {

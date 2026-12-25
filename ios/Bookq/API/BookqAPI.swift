@@ -517,6 +517,25 @@ final class BookqAPI: Sendable {
         }
     }
 
+    /// GET /api/v1/reader-state — the notes written after `rev`, a number
+    /// from an earlier answer (0: all of them).
+    func readerState(since rev: Int) async throws -> ReaderStateResponse {
+        let (data, resp) = try await send(makeRequest(
+            path: "api/v1/reader-state",
+            query: [URLQueryItem(name: "since", value: String(rev))]), unavailableIsAnswer: true)
+        return try decode(ReaderStateResponse.self, data, resp)
+    }
+
+    /// PUT /api/v1/reader-state — all of them or none: one item the server
+    /// does not accept answers 400 for the whole request.
+    func putReaderState(_ items: [ReaderStateItem]) async throws -> ReaderStateResponse {
+        var req = makeRequest(path: "api/v1/reader-state", method: "PUT")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(ReaderStateBody(items: items))
+        let (data, resp) = try await send(req, unavailableIsAnswer: true)
+        return try decode(ReaderStateResponse.self, data, resp)
+    }
+
     func folderVisibility() async throws -> VisibilitySnapshot {
         let (data, resp) = try await send(makeRequest(path: "api/v1/folder-visibility"))
         return try decode(VisibilitySnapshot.self, data, resp)
