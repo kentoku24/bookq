@@ -823,6 +823,130 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(s.folderMatches("vol", artists: ["hiroshige"]).isEmpty)
     }
 
+    // MARK: - Readings and order
+
+    private func leaf(_ name: String) -> [String: Any] {
+        ["name": name, "type": "folder", "children": [["name": "p.jpg", "type": "image"]]]
+    }
+
+    private func shelf(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
+        ["name": name, "type": "folder", "children": children]
+    }
+
+    private func visibilityStore(hiding roots: [String]) -> VisibilityStore {
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        vis.testApply(owner: "o", revision: 1, roots: roots)
+        return vis
+    }
+
+    /// The names of `s` can be found by their reading.
+    private func readingsAreIn(_ s: LibraryStore, _ name: String = "潮風の町",
+                               _ typed: String = "しおかぜ") async -> Bool {
+        _ = s.folderMatches(typed)      // builds the browse surface
+        return await eventually { s.titles.index.matches(name, .init(typed)) }
+    }
+
+    func testLevelFilterFindsByReading() async {
+        let s = await loadedOnlineStore([shelf("a", [
+            shelf("潮風の町", [leaf("1")]), shelf("灯台", [leaf("1")])])])
+        let ready = await readingsAreIn(s)
+        XCTAssertTrue(ready)
+        func found(_ typed: String) -> [String] {
+            s.levelItems(path: "a", query: typed, sort: .title).map(\.path)
+        }
+        for typed in ["しおかぜ", "shiokaze", "シオカセ", "潮風"] {
+            XCTAssertEqual(found(typed), ["a/潮風の町"], typed)
+        }
+        XCTAssertEqual(found("a/"), ["a/潮風の町", "a/灯台"], "the path is searched too")
+        XCTAssertEqual(found("zzqx"), [])
+        XCTAssertEqual(found(" "), ["a/潮風の町", "a/灯台"], "a blank filter is none")
+    }
+
+    /// A reading finds nothing the browse levels do not show.
+    func testReadingMatchesObeyTheGates() async {
+        let nodes = [shelf("潮風の町", [leaf("1")]), leaf("灯台")]
+        let s = await loadedOnlineStore(nodes)
+        let vis = visibilityStore(hiding: ["潮風の町"])
+        s.visibility = vis
+        let ready = await readingsAreIn(s)
+        XCTAssertTrue(ready)
+        XCTAssertEqual(s.folderMatches("しおかぜ").count, 0, "hidden")
+        XCTAssertEqual(s.levelItems(path: "", query: "しおかぜ", sort: .title).count, 0)
+        XCTAssertEqual(s.levelItems(path: "", sort: .title).map(\.path), ["灯台"])
+        vis.showAll = true
+        XCTAssertEqual(s.folderMatches("しおかぜ").map(\.path), ["潮風の町"])
+        XCTAssertEqual(s.levelItems(path: "", query: "しおかぜ", sort: .title).map(\.path), ["潮風の町"])
+
+        let offline = await loadedOfflineStore(nodes)
+        offline.offline?.testPut(leafRec("灯台"))
+        let readyOffline = await readingsAreIn(offline)
+        XCTAssertTrue(readyOffline)
+        XCTAssertEqual(offline.folderMatches("しおかぜ").count, 0, "not on the device")
+        XCTAssertEqual(offline.folderMatches("とうだい").map(\.path), ["灯台"])
+        offline.offline?.testPut(leafRec("潮風の町/1"))
+        XCTAssertEqual(offline.folderMatches("しおかぜ").map(\.path), ["潮風の町"])
+    }
+
+    /// An order by arrival over `added` (path of a book → its time).
+    private func order(_ s: LibraryStore, byArrival added: [String: Int]) async -> ArrivalDates {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("works-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let works = KeptWorks(scopeProvider: { "order" }, root: root)
+        works.keep(WorksListing(works: added.map { path, time in
+            .init(id: path, title: path, books: [.init(path: path, label: path, pages: 1, added: time)])
+        }), tag: nil)
+        let vis = visibilityStore(hiding: [])
+        let arrivals = ArrivalDates(apiProvider: { nil }, works: works, isWanted: { true },
+                                    isListed: { _ in true }, showAll: vis.$showAll)
+        s.arrivals = arrivals
+        return arrivals
+    }
+
+    private func positions(_ ts: [String: Int]) -> ServerPathMap<ReadingProgressStore.Entry> {
+        var map: ServerPathMap<ReadingProgressStore.Entry> = [:]
+        for (path, ts) in ts { map[path] = .init(page: 1, total: 3, ts: ts) }
+        return map
+    }
+
+    func testSelfTileStaysLastInEveryOrder() async {
+        // Loose pages at the top, and a folder with pages and a subfolder.
+        let page: [String: Any] = ["name": "p.jpg", "type": "image"]
+        let s = await loadedOnlineStore([page, shelf("わに", [page, leaf("1")]), leaf("あめ"),
+                                         shelf("棚", [shelf("二", [page, leaf("1")]), shelf("一", [leaf("1")])])])
+        let ready = await readingsAreIn(s, "棚", "たな")
+        XCTAssertTrue(ready)
+        _ = await order(s, byArrival: ["わに/1": 9, "あめ": 5, "棚/一/1": 1])
+        let read = positions(["わに/1": 100, "あめ": 300])
+        for (sort, folders) in [(BrowseSort.title, ["あめ", "棚", "わに"]),
+                                (.added, ["わに", "あめ", "棚"]), (.read, ["あめ", "わに", "棚"])] {
+            let items = s.levelItems(path: "", sort: sort, positions: read)
+            XCTAssertEqual(items.map(\.path), folders + [""], "\(sort)")
+            XCTAssertEqual(items.last?.kind, .selfTile)
+            let below = s.levelItems(path: "棚", sort: sort, positions: read)
+            XCTAssertEqual(below.map(\.kind), [.folder, .folder, .selfTile], "\(sort)")
+            XCTAssertEqual(below.last?.path, "棚/二")
+        }
+    }
+
+    /// Volumes stay in the order they are read, whatever is chosen.
+    func testVolumeLevelsKeepTheServerOrder() async {
+        let s = await loadedOnlineStore([shelf("作品", [leaf("第二話"), leaf("第十話")]),
+                                         leaf("第二話"), leaf("第十話")])
+        let ready = await readingsAreIn(s, "作品", "さくひん")
+        XCTAssertTrue(ready)
+        _ = await order(s, byArrival: ["作品/第二話": 1, "作品/第十話": 2, "第十話": 3, "第二話": 1])
+        let read = positions(["作品/第二話": 1, "作品/第十話": 2])
+        for sort in BrowseSort.allCases {
+            XCTAssertEqual(s.levelItems(path: "作品", sort: sort, positions: read).map(\.path),
+                           ["作品/第二話", "作品/第十話"], "\(sort)")
+        }
+        // At the top the same names are works like any other.
+        XCTAssertEqual(s.levelItems(path: "", sort: .added).map(\.path), ["第十話", "作品", "第二話"])
+    }
+
     // MARK: - Hierarchy helpers
 
     /// Parents come from the tree — a flattened root node ("A/B" as one

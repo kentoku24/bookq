@@ -53,6 +53,15 @@ final class AppModel: ObservableObject {
         Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
     }
 
+    /// The order of every browse level, from the ⋯ menu.
+    func chooseSort(_ sort: BrowseSort) {
+        guard sort != config.sort else { return }
+        // AppConfig is not observed by the browse views.
+        objectWillChange.send()
+        config.sort = sort
+        if sort == .added { arrivals.chosen() }
+    }
+
     func browseAnchor(level: String) -> BrowseScrollAnchor? {
         browseScroll.anchor(level: level, scope: browseScope)
     }
@@ -86,7 +95,18 @@ final class AppModel: ObservableObject {
     private(set) lazy var bookFacts = BookFactsStore(
         apiProvider: { [weak self] in self?.api },
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
-        showAll: { [weak self] in self?.visibility.showAll ?? false })
+        showAll: { [weak self] in self?.visibility.showAll ?? false },
+        works: keptWorks)
+    /// The works list as last read, one copy for all who need it.
+    private lazy var keptWorks = KeptWorks(
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
+    /// When the books of a folder came into the library (届いた順).
+    private(set) lazy var arrivals = ArrivalDates(
+        apiProvider: { [weak self] in self?.api },
+        works: keptWorks,
+        isWanted: { [weak self] in self?.config.sort == .added },
+        isListed: { [weak self] in self?.library?.isListed($0) ?? false },
+        showAll: visibility.$showAll)
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -239,7 +259,7 @@ final class AppModel: ObservableObject {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
-                || key == "originalImages" || key == "browseLayout" {
+                || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
                 defaults.removeObject(forKey: key)
             }
         }
@@ -361,6 +381,8 @@ final class AppModel: ObservableObject {
         library.visibility = visibility
         library.offline = offline
         library.online = online
+        library.arrivals = arrivals
+        library.titles.changed = { [weak self] in self?.search.matchFoldersAgain() }
         library.pollingSuspended = isReaderPresented
         self.library = library
         syncImageScope()

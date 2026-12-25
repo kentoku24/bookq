@@ -47,6 +47,11 @@ final class LibraryStore: ObservableObject {
     var online: OnlineStatusStore? {
         didSet { browseCache = nil }
     }
+    /// When the books came in (届いた順). Set post-init by AppModel; told
+    /// about every tree the server answers.
+    var arrivals: ArrivalDates?
+    /// How the folder names are read: the name searches and 題名（読み順）.
+    let titles: TitleReadings
 
     /// Connectivity gate for browse filtering — `connecting` shares the
     /// offline presentation (spec §6).
@@ -62,8 +67,9 @@ final class LibraryStore: ObservableObject {
     /// switching servers can't leak the previous server's tree.
     private let snapshotURL: URL
 
-    init(api: BookqAPI) {
+    init(api: BookqAPI, titles: TitleReadings = TitleReadings()) {
         self.api = api
+        self.titles = titles
         snapshotURL = FileManager.default.urls(for: .applicationSupportDirectory,
                                                in: .userDomainMask)[0]
             .appendingPathComponent(Self.snapshotFileName(host: api.baseURL.host))
@@ -122,6 +128,7 @@ final class LibraryStore: ObservableObject {
                 break
             }
             republishTopLevel()
+            arrivals?.treeLoaded(changed: treeChanged)
             if refreshVisibility { Task { await visibility?.refresh() } }
             if treeChanged {
                 saveSnapshot()
@@ -317,6 +324,7 @@ final class LibraryStore: ObservableObject {
         browseCache = BrowseCache(offline: offlineNow, recordsRevision: revision,
                                   records: records, index: index)
         browseBuilds += 1
+        titles.follow(index.roots)
         return index
     }
 
@@ -561,27 +569,19 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Local folder-name search (spec 7.4)
 
-    /// NFC + case-insensitive substring test. NFC first: a name written
-    /// with a decomposed "が" (macOS file names often are) must match the
-    /// precomposed form the keyboard types.
-    static func nameMatches(_ name: String, normalizedQuery: String) -> Bool {
-        name.precomposedStringWithCanonicalMapping
-            .range(of: normalizedQuery, options: .caseInsensitive) != nil
-    }
-
-    /// Folders whose own name contains `query`, in tree (preorder) order,
-    /// at most `limit`. Applies the same gates as the browse grid: hidden
-    /// roots stay hidden (unless showAll / fail-open), and while offline
-    /// only branches holding a download survive — so it works without a
-    /// network and never offers a work that cannot be read. The search's
-    /// artist/tag chips are judged here too (`BrowseModel.matchesFacets`),
+    /// Folders whose own name contains `query`, as written or as read
+    /// (`TitleIndex`), in tree (preorder) order, at most `limit`. Applies
+    /// the same gates as the browse grid: hidden roots stay hidden (unless
+    /// showAll / fail-open), and while offline only branches holding a
+    /// download survive — so it works without a network and never offers a
+    /// work that cannot be read. The search's artist/tag chips are judged
+    /// here too (`BrowseModel.matchesFacets`),
     /// before a match counts toward `limit`: filtering the first 100
     /// afterwards dropped a matching folder that came later, or emptied
     /// the section.
     func folderMatches(_ query: String, limit: Int = 100,
                        artists: Set<String> = [], tags: Set<String> = []) -> [FolderMatch] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            .precomposedStringWithCanonicalMapping
+        let needle = TitleIndex.Query(query)
         guard !needle.isEmpty, limit > 0 else { return [] }
         let vis = visibility.flatMap { v in
             (!v.showAll && !v.failOpen(isOnline: !offlineMode)) ? v : nil
@@ -597,6 +597,7 @@ final class LibraryStore: ObservableObject {
             }
             downloaded = set
         }
+        let roots = browse.roots, titles = titles.index
         var out: [FolderMatch] = []
         func walk(_ nodes: [TreeNode], _ parent: String, _ chain: [String]) {
             for n in nodes where n.isFolder {
@@ -604,14 +605,14 @@ final class LibraryStore: ObservableObject {
                 let full = BrowseModel.fullPath(parent, n.name)
                 if let vis, !vis.isVisible(full) { continue }
                 if let downloaded, !downloaded.contains(full) { continue }
-                if Self.nameMatches(n.name, normalizedQuery: needle),
+                if titles.matches(n.name, needle),
                    BrowseModel.matchesFacets(n.subtreeFacets, artists: artists, tags: tags) {
                     out.append(FolderMatch(path: full, node: n, chain: chain))
                 }
                 walk(n.children ?? [], full, chain + [full])
             }
         }
-        walk(browse.roots, "", [])
+        walk(roots, "", [])
         return out
     }
 
