@@ -11,6 +11,11 @@ struct RemoteImageView: View {
     /// re-runs the load. Grid covers stay badge-only — they sit inside
     /// Buttons, where a nested control can't live.
     var retryable: Bool
+    /// The paired reader opts in: every load asks for the page as if it had
+    /// never failed. How often a page may be asked for is counted from the
+    /// opening of its book (`PageFailureLedger`), and a shared book has no
+    /// one such moment: the pair opens it, joins it, comes back to it.
+    var asksAnew: Bool
     /// Multiplies the decode box. A zoom container that magnifies this
     /// view by transform keeps its layout size at 1×, so without this the
     /// page would stay a screen-size bitmap stretched under the zoom. The
@@ -28,12 +33,13 @@ struct RemoteImageView: View {
     var onImageLoaded: ((UIImage) -> Void)?
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
-         resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
+         asksAnew: Bool = false, resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
          standIn: UIImage? = nil,
          onImageLoaded: ((UIImage) -> Void)? = nil) {
         self.url = url
         self.contentMode = contentMode
         self.retryable = retryable
+        self.asksAnew = asksAnew
         self.resolutionScale = resolutionScale
         self.decodeSize = decodeSize
         self.standIn = standIn
@@ -234,6 +240,7 @@ struct RemoteImageView: View {
         // Something of this page is already on screen (smaller decode or
         // a cached stand-in) → swap in place; fade only from the placeholder.
         let fadeIn = loaded?.url != url && pipeline.cachedAnySize(for: url) == nil
+        if asksAnew { pipeline.reopenPages(under: [url]) }
         // `.cancelled` without our own task being cancelled means the
         // pipeline's scope changed mid-load (login / server switch) — the
         // retry runs in the new scope. Bounded so it can never spin.

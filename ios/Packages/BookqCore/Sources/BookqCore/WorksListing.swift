@@ -49,7 +49,8 @@ public struct WorksListing: Codable, Sendable {
         public var pages: Int
         /// The path `/thumb/` and `/image/` take; nil without a cover.
         public var cover: String?
-        /// When it arrived in the library, in seconds.
+        /// When it arrived in the library, in seconds; nil when the
+        /// server cannot tell.
         public var added: Int?
         /// For an `alternate`: the volume that is read in its place.
         public var of: String?
@@ -64,7 +65,7 @@ public struct WorksListing: Codable, Sendable {
             self.kind = kind
             self.pages = pages
             self.cover = cover
-            self.added = added
+            self.added = Self.known(added)
             self.of = of
             self.parts = parts
         }
@@ -77,9 +78,15 @@ public struct WorksListing: Codable, Sendable {
             pages = try c.decode(Int.self, forKey: .pages)
             // The server sends "" for a file it cannot open.
             cover = try c.decodeIfPresent(String.self, forKey: .cover).flatMap { $0.isEmpty ? nil : $0 }
-            added = try c.decodeIfPresent(Int.self, forKey: .added)
+            added = Self.known(try c.decodeIfPresent(Int.self, forKey: .added))
             of = try c.decodeIfPresent(String.self, forKey: .of)
             parts = try c.decodeIfPresent([Part].self, forKey: .parts) ?? []
+        }
+
+        /// The server sends 0 for a file it cannot look at, as while the
+        /// library's drive is away.
+        private static func known(_ added: Int?) -> Int? {
+            added.flatMap { $0 > 0 ? $0 : nil }
         }
     }
 
@@ -117,6 +124,21 @@ public struct WorksListing: Codable, Sendable {
 
     public init(works: [Work]) {
         self.works = works
+    }
+
+    /// This list, with the times of `old` for the books whose own the
+    /// server could not tell.
+    public func keepingTimes(of old: WorksListing) -> WorksListing {
+        guard works.contains(where: { $0.books.contains { $0.added == nil } }) else { return self }
+        var times: ServerPathMap<Int> = [:]
+        for book in old.works.lazy.flatMap(\.books) { times[book.path] = book.added }
+        var new = self
+        for w in new.works.indices {
+            for b in new.works[w].books.indices where new.works[w].books[b].added == nil {
+                new.works[w].books[b].added = times[new.works[w].books[b].path]
+            }
+        }
+        return new
     }
 
     /// The volume `leaf` belongs to and the page it begins at, compared by

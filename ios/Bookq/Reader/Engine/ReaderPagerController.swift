@@ -570,7 +570,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let content = SpreadView.Content(
             spread: s, pages: pages,
             aspectRatios: pages.map { session.aspectRatio(ofPage: $0) },
-            requests: pages.map { session.pageRequest($0) })
+            requests: pages.map { session.pageRequest($0) },
+            pageNumbers: pages.map { session.chapterLocalPageNumber(ofPage: $0) })
         let style = SpreadView.Style(direction: strip.direction,
                                      horizontalInset: pageInset, frameColor: frameColor)
         view.configure(content, style: style, pipeline: session.pipeline,
@@ -579,7 +580,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                        onLoading: { [weak self] in
                            guard let self, s == self.focusSpread else { return }
                            self.session.pagesOnScreenChanged()
-                       }) { [weak self] page, ratio, laidOut in
+                       },
+                       onFailureChange: { [weak self] in self?.updateAccessibility() }
+        ) { [weak self] page, ratio, laidOut in
             self?.session.pageDidLoad(page, aspectRatio: ratio, laidOutAs: laidOut)
             PerfMonitor.shared?.checkReader()
         }
@@ -785,6 +788,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         // Zoom is announced too: a swipe pans instead of turning while it
         // lasts. The UI tests read this to see that a pinch zoomed.
         var parts = [session.chapterTitle, zoomed ? "拡大中" : nil]
+        // One element stands for the whole pager, so the words in a page's
+        // place are heard only here.
+        parts += spreadViews[focusSpread]?.failureNotes ?? []
         #if DEBUG
         // `-uitestTurnProbe` (Debug only): how many programmatic turns
         // slid to rest, for the UI test that pins tap turns to a slide.

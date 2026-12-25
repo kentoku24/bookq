@@ -14,8 +14,6 @@ struct ReaderScreen: View {
     }
 
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var progress: ReadingProgressStore
-    @Environment(OfflineStore.self) private var offline
     /// Environment objects are not available in `init`, so the session is
     /// created on the first body pass and kept for the view's lifetime.
     @State private var holder = SessionHolder()
@@ -30,21 +28,41 @@ struct ReaderScreen: View {
             // not. `model.external`, not an environment subscription, keeps
             // ReaderScreen itself out of it.
             .modifier(ExternalAccessoryModifier(ext: model.external))
+            .modifier(ReaderOfferChecks(session: holder.session(make: makeSession),
+                                        library: model.library))
     }
 
     private func makeSession() -> ReaderSession {
         ReaderSession(
             path: path,
-            deps: .init(api: model.api,
-                        tree: model.library?.tree ?? [],
-                        progress: progress,
-                        offline: offline,
-                        originalImages: model.config.originalImages,
-                        external: model.external,
-                        bookFacts: model.bookFacts,
-                        previews: model.previews),
+            deps: .init(model: model),
             prefs: .shared,
-            startFromBeginning: startFromBeginning)
+            startFromBeginning: startFromBeginning,
+            hop: model.takeReaderHop(to: path))
+    }
+}
+
+extension ReaderSession.Dependencies {
+    /// Those of a reader in the app.
+    @MainActor
+    init(model: AppModel) {
+        self.init(
+            api: model.api,
+            tree: model.library?.tree ?? [],
+            progress: model.progress,
+            offline: model.offline,
+            originalImages: model.config.originalImages,
+            external: model.external,
+            bookFacts: model.bookFacts,
+            previews: model.previews,
+            canOffer: { [weak model] in model?.library?.canOffer($0) == true },
+            knowsHidden: { [weak model] in
+                guard let visibility = model?.visibility else { return false }
+                return visibility.showAll || visibility.isCurrent
+            },
+            fullTitle: { [weak model] in WorkTitle.full($0, in: model?.library) },
+            openBook: { [weak model] in model?.openBook($0) == true },
+            notes: model.notes)
     }
 }
 
@@ -89,6 +107,7 @@ private struct ReaderSessionView: View {
                     session.viewportChanged(size)
                 }
             ReaderChrome(session: session, onClose: close)
+            ReaderOfferLayer(session: session)
             ReaderTransientLayer(session: session, onClose: close)
             if session.overviewPresented {
                 OverviewView(session: session)

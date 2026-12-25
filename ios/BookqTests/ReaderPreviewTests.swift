@@ -318,6 +318,7 @@ final class ReaderPreviewTests: XCTestCase {
         server.set("/view/Book/p00.jpg", .status(500))
         let refused = await eventually { first.isShowingFailure }
         XCTAssertTrue(refused)
+        XCTAssertEqual(first.failureNote, "1 ページ目 このページは読み込めませんでした")
         XCTAssertTrue(first.showsPreview)
         XCTAssertTrue(first.displayedImage === preview)
         XCTAssertNotNil(earlier.keptPack("Book"))
@@ -345,6 +346,68 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertTrue(shown)
         XCTAssertFalse(page.isShowingFailure)
         XCTAssertFalse(page.showsPreview)
+    }
+
+    /// The words are made for the reader's own dark ground; the picture
+    /// under them can be as light as they are.
+    func testTheReasonIsReadableOverAPreview() async throws {
+        let server = bookServer()
+        let light = TestPicture.jpeg([225, 225, 225], size: CGSize(width: 240, height: 348))
+        let pack = TestPicture.pack(Array(repeating: light, count: 9))
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        let previewed = await eventually { page.showsPreview }
+        XCTAssertTrue(previewed)
+        let first = "/view/Book/p00.jpg"
+        XCTAssertEqual(server.pageRequests, [first])
+
+        server.set(first, .image(Data("not a picture".utf8)))
+        let failed = await eventually { page.isShowingFailure }
+        XCTAssertTrue(failed)
+        XCTAssertTrue(page.showsPreview)
+        XCTAssertEqual(page.failureNote, "1 ページ目 このページは開けません")
+        XCTAssertEqual(page.failureMessage.text, "このページは開けません")
+        XCTAssertEqual(server.pageRequests.filter { $0 == first }.count, 2)
+
+        page.layoutIfNeeded()
+        let words = page.failureMessage.convert(page.failureMessage.bounds, to: page)
+        XCTAssertTrue(page.bounds.contains(words))
+        let shown = try pixels(of: page)
+        for x in [words.minX - 6, words.maxX + 6] {
+            let ground = shown[Int(x), Int(words.midY)]
+            XCTAssertLessThan(ground.max() ?? 255, 80, "light words on a light picture")
+        }
+        XCTAssertTrue(shown.isAt(10, 10, [225, 225, 225], within: 6), "the picture is gone")
+    }
+
+    /// Waiting for the page on screen, and being given up while waiting, says
+    /// nothing about a page: only two requests may fail before the reader
+    /// has to ask.
+    func testPagesHeldBackAreNotCountedAsFailed() async throws {
+        let server = bookServer()
+        let app = launch(server)
+        await app.keepFacts("Book")
+        let pipeline = app.pipeline
+        let url = app.api.pageURL(folder: "Book", name: "p05.jpg", original: false)
+        let request = ImageRequest(url: url, target: .fit(width: 390, height: 844))
+        server.set(url.path, .image(Self.own))
+        var hold: ImagePipeline.PageHold? = pipeline.holdOtherPages()
+        for _ in 0..<3 {
+            let waiting = Task { try await pipeline.image(request, priority: .normal) }
+            await settle(0.05)
+            waiting.cancel()
+            _ = await waiting.result
+            // Longer than a fetch outlives its last waiter.
+            await settle(0.3)
+        }
+        XCTAssertNotNil(hold)
+        XCTAssertEqual(server.pageRequests, [])
+        hold = nil
+        let image = try await pipeline.image(request, priority: .normal)
+        XCTAssertGreaterThan(image.image.size.width, 0)
+        XCTAssertEqual(server.pageRequests, [url.path])
     }
 
     /// The kept pack was made while the server could not read the page; the

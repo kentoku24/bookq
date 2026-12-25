@@ -402,6 +402,15 @@ final class BookqAPI: Sendable {
         }
     }
 
+    /// GET /api/v1/book for its status alone: 404 for a volume that cannot
+    /// be opened, 503 for one that cannot be read just now.
+    func bookStatus(path: String) async throws -> Int {
+        let (_, resp) = try await send(makeRequest(
+            path: "api/v1/book", query: [URLQueryItem(name: "path", value: path)]),
+            unavailableIsAnswer: true)
+        return resp.statusCode
+    }
+
     // MARK: - Image URLs
 
     /// Build a URL from an *already-encoded* path (via ImageURL.encodePath).
@@ -542,6 +551,25 @@ final class BookqAPI: Sendable {
         guard (200..<300).contains(resp.statusCode) else {
             throw APIError.status(resp.statusCode)
         }
+    }
+
+    /// GET /api/v1/reader-state — the notes written after `rev`, a number
+    /// from an earlier answer (0: all of them).
+    func readerState(since rev: Int) async throws -> ReaderStateResponse {
+        let (data, resp) = try await send(makeRequest(
+            path: "api/v1/reader-state",
+            query: [URLQueryItem(name: "since", value: String(rev))]), unavailableIsAnswer: true)
+        return try decode(ReaderStateResponse.self, data, resp)
+    }
+
+    /// PUT /api/v1/reader-state — all of them or none: one item the server
+    /// does not accept answers 400 for the whole request.
+    func putReaderState(_ items: [ReaderStateItem]) async throws -> ReaderStateResponse {
+        var req = makeRequest(path: "api/v1/reader-state", method: "PUT")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(ReaderStateBody(items: items))
+        let (data, resp) = try await send(req, unavailableIsAnswer: true)
+        return try decode(ReaderStateResponse.self, data, resp)
     }
 
     func folderVisibility() async throws -> VisibilitySnapshot {

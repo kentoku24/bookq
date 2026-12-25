@@ -499,4 +499,48 @@ final class PreviewStoreTests: XCTestCase {
         XCTAssertEqual(app.previews.bytes(of: "Read"), size["Read"])
         XCTAssertEqual(app.previews.bytes(of: "Two"), size["Two"])
     }
+
+    /// The app itself, with the stores as it puts them together.
+    func testTheAppDropsThePackWithTheDownload() async throws {
+        let server = PreviewServer([.init("One", pages: 2)])
+        server.start()
+        let host = "previews-\(UUID().uuidString.prefix(8).lowercased()).test"
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "serverURL")
+        let scope = AppModel.imageScope(baseURL: URL(string: "https://\(host)"), email: nil)
+        addTeardownBlock { @MainActor in
+            defaults.removeObject(forKey: "serverURL")
+            ImagePipeline.shared.reset()
+            let fm = FileManager.default
+            let downloads = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("BookqOffline")
+            let left = (try? fm.contentsOfDirectory(at: downloads, includingPropertiesForKeys: nil)) ?? []
+            for item in left.filter({ $0.lastPathComponent.contains(host) }) + [
+                BookFactsStore.defaultRoot.appendingPathComponent(ScopedFiles.name(scope)),
+                ImageDiskCache(root: ImagePipeline.shared.diskRoot, scope: scope).directory,
+            ] { try? fm.removeItem(at: item) }
+        }
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [StubURLProtocol.self]
+        let model = AppModel(network: network)
+        model.config.serverURLString = "https://\(host)"
+        model.configureAPI()
+
+        let reader = ReaderSession.Dependencies(model: model)
+        XCTAssertTrue(reader.bookFacts === model.bookFacts)
+        XCTAssertTrue(reader.previews === model.previews)
+
+        model.bookFacts.open("One", onScreen: true)
+        model.previews.open("One")
+        let kept = await eventually { model.previews.bytes(of: "One") > 0 }
+        XCTAssertTrue(kept)
+        model.previews.close("One")
+        model.bookFacts.close("One")
+
+        model.offline.testPut(.init(folder: "One", pageCount: 2, cachedCount: 2, bytes: 1,
+                                    names: ["p00.jpg", "p01.jpg"], addedAt: 1, lastReadAt: 1))
+        model.offline.delete(path: "One", leaves: ["One"])
+        let gone = await eventually { model.previews.bytes(of: "One") == 0 }
+        XCTAssertTrue(gone)
+    }
 }

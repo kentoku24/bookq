@@ -17,6 +17,8 @@ final class SpreadView: UIView {
         var pages: [Int]
         var aspectRatios: [CGFloat]
         var requests: [ImageRequest?]
+        /// Page numbers inside the chapter, for a page that does not load.
+        var pageNumbers: [Int] = []
     }
 
     struct Style: Equatable {
@@ -51,6 +53,7 @@ final class SpreadView: UIView {
                    priority: ImagePriority,
                    preview: @escaping (_ page: Int) -> UIImage? = { _ in nil },
                    onLoading: @escaping () -> Void = {},
+                   onFailureChange: @escaping () -> Void = {},
                    onAspectRatio: @escaping (_ page: Int, _ ratio: CGFloat,
                                              _ laidOut: CGFloat?) -> Void) {
         if content.spread != spreadIndex || content.pages != pages {
@@ -81,6 +84,8 @@ final class SpreadView: UIView {
             }
             view.preview = { preview(page) }
             view.onLoading = onLoading
+            view.pageNumber = content.pageNumbers[safe: i]
+            view.onFailureChange = onFailureChange
             view.setRequest(content.requests[safe: i] ?? nil, pipeline: pipeline,
                             priority: priority)
         }
@@ -133,6 +138,9 @@ final class SpreadView: UIView {
             return !overlap.isNull && overlap.width >= 1 && overlap.height >= 1
         }
     }
+
+    /// What the pages of this spread that did not load say, in page order.
+    var failureNotes: [String] { pageViews.compactMap(\.failureNote) }
 
     /// Re-request every failed page (VoiceOver's 再読み込み action).
     func retryFailedPages() -> Bool {
