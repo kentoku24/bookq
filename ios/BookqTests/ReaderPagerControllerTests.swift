@@ -33,6 +33,7 @@ final class ReaderPagerControllerTests: XCTestCase {
     private var pipeline: ImagePipeline!
     private var root: URL!
     private var opened: [(ReaderSession, ReaderPagerController)] = []
+    private var windows: [UIWindow] = []
 
     override func setUp() async throws {
         StubURLProtocol.reset()
@@ -52,6 +53,11 @@ final class ReaderPagerControllerTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        for window in windows {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        windows = []
         for (session, controller) in opened {
             controller.teardown()
             session.close()
@@ -137,6 +143,68 @@ final class ReaderPagerControllerTests: XCTestCase {
                 controller.view.layoutIfNeeded()
             }
         }
+    }
+
+    /// Hosts `controller` in a real window so animated turns run their
+    /// display link / additive spring instead of settling instantly.
+    @discardableResult
+    private func host(_ controller: ReaderPagerController, size: CGSize) -> UIWindow {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) }
+            ?? UIWindow(frame: CGRect(origin: .zero, size: size))
+        window.frame = CGRect(origin: .zero, size: size)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        windows.append(window)
+        layOut(controller, size)
+        return window
+    }
+
+    private func pump(_ seconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            RunLoop.current.run(until: min(Date().addingTimeInterval(0.005), deadline))
+        }
+    }
+
+    private func pixelTolerance(of controller: ReaderPagerController) -> CGFloat {
+        1 / max(controller.view.traitCollection.displayScale, 1)
+    }
+
+    private func assertVisible(_ controller: ReaderPagerController, at spread: CGFloat,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        let pitch = controller.pagerScrollView.bounds.width
+        let px = pixelTolerance(of: controller)
+        let error = abs(controller.visibleSpreadPosition - spread) * pitch
+        XCTAssertLessThanOrEqual(error, px + 1e-4,
+                                 "strip at \(controller.visibleSpreadPosition) instead of \(spread)",
+                                 file: file, line: line)
+    }
+
+    private func waitForVisible(_ controller: ReaderPagerController, at spread: CGFloat,
+                                timeout: TimeInterval = 8,
+                                file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(timeout)
+        let pitch = controller.pagerScrollView.bounds.width
+        let px = pixelTolerance(of: controller)
+        while Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            if abs(controller.visibleSpreadPosition - spread) * pitch <= px + 1e-4 {
+                let settle = Date().addingTimeInterval(0.15)
+                var stayed = true
+                while Date() < settle {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    if abs(controller.visibleSpreadPosition - spread) * pitch > px + 1e-4 {
+                        stayed = false
+                        break
+                    }
+                }
+                if stayed { return }
+            }
+        }
+        XCTFail("strip never settled near \(spread) (at \(controller.visibleSpreadPosition))",
+                file: file, line: line)
     }
 
     /// The settled state every rotation must end in.
@@ -397,5 +465,181 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(controller.rightCurtain.backgroundColor, ReaderBackground.white.uiColor)
         controller.teardown()
         session.close()
+    }
+
+    // MARK: - Turns, swipes and animation
+
+    /// A swipe release tells the session its destination spread before the
+    /// strip gets there; a turn tapped before the midpoint counts from
+    /// that destination.
+    func testATurnBeforeTheSwipeLandsCountsFromItsTarget() async throws {
+        let (session, controller) = try await openReader(page: 0, size: Self.portrait)
+        let pager = controller.pagerScrollView
+        let pitch = pager.bounds.width
+        let start = pager.contentOffset.x
+        XCTAssertEqual(session.currentSpread, 0)
+
+        controller.scrollViewWillBeginDragging(pager)
+        pager.contentOffset.x = start - 0.2 * pitch   // next side (RTL)
+        var target = CGPoint(x: start - 0.2 * pitch, y: 0)
+        // UIKit passes points per millisecond; RTL forward is -x.
+        controller.scrollViewWillEndDragging(pager, withVelocity: CGPoint(x: -1, y: 0),
+                                             targetContentOffset: &target)
+        XCTAssertEqual(session.currentSpread, 1, "the released swipe's target is the first spread")
+
+        // The strip is still before the midpoint; the next turn counts
+        // from the target the swipe already committed.
+        pager.contentOffset.x = start - 0.3 * pitch
+        controller.scrollViewDidScroll(pager)
+        session.turn(.next)
+        XCTAssertEqual(session.currentSpread, 2)
+    }
+
+    /// A burst of five turns 0.12 s apart never crosses its destination and
+    /// lands within a pixel of it; five turns back never crosses 0.
+    func testABurstLandsOnItsTargetWithoutCrossingIt() async throws {
+        let (session, controller) = try await openReader(page: 0, size: Self.portrait)
+        host(controller, size: Self.portrait)
+        let pitch = controller.pagerScrollView.bounds.width
+        let px = pixelTolerance(of: controller)
+        let sampler = FrameSampler(controller: controller)
+        defer { sampler.stop() }
+        sampler.start()
+
+        func burst(_ intent: BookqCore.TapIntent) {
+            let start = Date()
+            for i in 0..<5 {
+                let due = start.addingTimeInterval(Double(i) * 0.12)
+                if due > Date() { RunLoop.current.run(until: due) }
+                session.turn(intent)
+            }
+        }
+
+        burst(.next)
+        waitForVisible(controller, at: 5)
+        assertVisible(controller, at: 5)
+        let forward = sampler.positions
+        XCTAssertFalse(forward.isEmpty)
+        XCTAssertLessThanOrEqual(forward.max() ?? 0, 5 + px / pitch + 1e-4,
+                                 "forward burst crossed its target: \(forward.max() ?? 0)")
+
+        sampler.clear()
+        burst(.previous)
+        waitForVisible(controller, at: 0)
+        assertVisible(controller, at: 0)
+        let backward = sampler.positions
+        XCTAssertFalse(backward.isEmpty)
+        XCTAssertGreaterThanOrEqual(backward.min() ?? 0, -px / pitch - 1e-4,
+                                    "returning burst crossed 0: \(backward.min() ?? 0)")
+    }
+
+    /// A jump more than two spreads away is made instant to one spread
+    /// short of the target and slides only the last spread; a jump of two
+    /// spreads slides from the start.
+    func testAFarJumpSlidesOnlyTheLastSpread() async throws {
+        let (session, controller) = try await openReader(page: 0, size: Self.portrait)
+        host(controller, size: Self.portrait)
+        let pitch = controller.pagerScrollView.bounds.width
+        let px = pixelTolerance(of: controller)
+        let tolerance = px / pitch + 1e-4
+        let sampler = FrameSampler(controller: controller)
+        defer { sampler.stop() }
+
+        session.goTo(page: 6, animated: true)
+        sampler.start()
+        waitForVisible(controller, at: 6)
+        assertVisible(controller, at: 6)
+        let far = sampler.positions
+        XCTAssertFalse(far.isEmpty)
+        for position in far {
+            XCTAssertGreaterThanOrEqual(position, 5 - tolerance, "far jump was at \(position)")
+            XCTAssertLessThanOrEqual(position, 6 + tolerance, "far jump was at \(position)")
+        }
+        sampler.stop()
+        sampler.clear()
+
+        session.goTo(page: 0, animated: false)
+        XCTAssertEqual(session.currentSpread, 0)
+        let near = FrameSampler(controller: controller)
+        defer { near.stop() }
+        session.goTo(page: 2, animated: true)
+        near.start()
+        waitForVisible(controller, at: 2)
+        assertVisible(controller, at: 2)
+        let positions = near.positions
+        XCTAssertTrue(positions.contains { $0 > tolerance && $0 < 1 - tolerance },
+                      "two-spread jump did not slide through 0...1: \(positions)")
+        for position in positions {
+            XCTAssertGreaterThanOrEqual(position, -tolerance)
+            XCTAssertLessThanOrEqual(position, 2 + tolerance)
+        }
+    }
+
+    /// Reduce Motion turns at once; with motion enabled the strip is not
+    /// yet at the next spread immediately after the input.
+    func testReduceMotionTurnsAtOnce() async throws {
+        let (session, controller) = try await openReader(page: 0, size: Self.portrait)
+        host(controller, size: Self.portrait)
+
+        controller.isReduceMotionEnabled = { true }
+        session.turn(.next)
+        XCTAssertEqual(session.currentSpread, 1)
+        assertVisible(controller, at: 1)
+
+        controller.isReduceMotionEnabled = { false }
+        session.turn(.next)
+        XCTAssertEqual(session.currentSpread, 2)
+        let pitch = controller.pagerScrollView.bounds.width
+        XCTAssertGreaterThan(abs(controller.visibleSpreadPosition - 2) * pitch,
+                             pixelTolerance(of: controller),
+                             "the animated turn was already at its target")
+    }
+
+    /// VoiceOver increment/decrement move one spread at a time.
+    func testVoiceOverAdjustsOneSpreadAtATime() async throws {
+        let (session, controller) = try await openReader(page: 0, size: Self.portrait)
+        let pager = controller.pagerScrollView
+        XCTAssertEqual(session.counterText, "1 / 9")
+        pager.accessibilityIncrement()
+        pager.accessibilityIncrement()
+        XCTAssertEqual(session.counterText, "3 / 9")
+        pager.accessibilityDecrement()
+        XCTAssertEqual(session.counterText, "2 / 9")
+    }
+
+}
+
+
+/// Samples the pager's visible spread position once per display frame.
+@MainActor
+private final class FrameSampler: NSObject {
+    private let controller: ReaderPagerController
+    private var link: CADisplayLink?
+    private(set) var positions: [CGFloat] = []
+
+    init(controller: ReaderPagerController) {
+        self.controller = controller
+        super.init()
+    }
+
+    func start() {
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120,
+                                                        preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    func clear() {
+        positions.removeAll()
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        positions.append(controller.visibleSpreadPosition)
     }
 }
