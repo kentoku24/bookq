@@ -57,7 +57,7 @@ enum UITestSupport {
 /// The TEST_MODE server, seen from another device of the same reader.
 enum Server {
     private static func ask(_ method: String, _ path: String, _ query: [URLQueryItem] = [],
-                            _ body: (any Encodable)? = nil,
+                            _ body: Data? = nil,
                             headers: [String: String] = [:]) async throws -> Data {
         var comps = URLComponents(string: UITestSupport.serverURL)!
         // Nothing here may ever write to a real library.
@@ -69,13 +69,15 @@ enum Server {
         request.setValue("Bearer \(UITestSupport.testToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        request.httpBody = try body.map { try JSONEncoder().encode($0) }
+        request.httpBody = body
         let (data, answer) = try await URLSession.shared.data(for: request)
         guard (200..<300).contains((answer as? HTTPURLResponse)?.statusCode ?? 0) else {
             throw URLError(.badServerResponse)
         }
         return data
     }
+
+    private static var nowMs: Int { Int(Date().timeIntervalSince1970 * 1000) }
 
     /// As if nobody had read anything yet. Unlike a DELETE of the
     /// positions it leaves no tombstones, which would turn down a
@@ -88,8 +90,7 @@ enum Server {
     static func put(_ folder: String, page: Int, of total: Int) async throws {
         _ = try await ask("PUT", "/api/v1/reading-positions",
                           [URLQueryItem(name: "folder", value: folder)],
-                          ["page": page, "total": total,
-                           "ts": Int(Date().timeIntervalSince1970 * 1000)])
+                          JSONEncoder().encode(["page": page, "total": total, "ts": nowMs]))
     }
 
     /// True once the server has this page of `folder` (counted from 0).
@@ -120,8 +121,54 @@ enum Server {
     /// Another device hides the top-level `folder`, or shows it again.
     static func hide(_ folder: String, _ hidden: Bool = true) async throws {
         struct Change: Encodable { var root: String; var hidden: Bool }
-        _ = try await ask("PUT", "/api/v1/folder-visibility", [], Change(root: folder, hidden: hidden),
+        _ = try await ask("PUT", "/api/v1/folder-visibility", [],
+                          JSONEncoder().encode(Change(root: folder, hidden: hidden)),
                           headers: ["X-Bookq-Visibility-Owner": try await visibility().owner])
+    }
+
+    // MARK: Notes (bookmarks and the like, `/api/v1/reader-state`)
+
+    /// Takes back whatever the reader noted. Neither `-uitestReset` nor
+    /// `forget` does: the server keeps every note, a removed one too.
+    static func forgetNotes() async throws {
+        let notes = try await notes().compactMap { note -> [String: Any]? in
+            guard let key = note["key"], let ts = note["ts"] as? Int else { return nil }
+            return ["key": key, "value": NSNull(), "ts": ts + 1]
+        }
+        if !notes.isEmpty { try await put(notes: notes) }
+    }
+
+    /// Another device bookmarked `pages` ("Series/vol1/p00.jpg") just now, or
+    /// removed their bookmarks. In one request: whoever hears of one of them
+    /// has heard of all.
+    static func setBookmark(_ on: Bool, _ pages: String...) async throws {
+        try await put(notes: pages.map {
+            ["key": "mark/" + $0, "value": on ? [String: Any]() : NSNull(), "ts": nowMs]
+        })
+    }
+
+    /// True once the server has a bookmark on `page`.
+    static func waitsForBookmark(_ page: String, seconds: Double = 40) async throws -> Bool {
+        let until = Date().addingTimeInterval(seconds)
+        while Date() < until {
+            if try await notes().contains(where: {
+                $0["key"] as? String == "mark/" + page && $0["value"] is [String: Any]
+            }) { return true }
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return false
+    }
+
+    private static func notes() async throws -> [[String: Any]] {
+        let answer = try await ask("GET", "/api/v1/reader-state", [URLQueryItem(name: "since", value: "0")])
+        let state = try JSONSerialization.jsonObject(with: answer) as? [String: Any]
+        guard let items = state?["items"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
+        return items
+    }
+
+    private static func put(notes: [[String: Any]]) async throws {
+        _ = try await ask("PUT", "/api/v1/reader-state", [],
+                          JSONSerialization.data(withJSONObject: ["items": notes]))
     }
 }
 

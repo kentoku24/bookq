@@ -194,7 +194,7 @@ final class LaunchResumeTests: XCTestCase {
         let model = try app()
         model.progress.record(path: Self.book, page: 1, total: 3, lastVisible: 2)
         XCTAssertEqual(model.progress.entries[Self.book],
-                       .init(page: 1, total: 3, ts: 1000, lastVisible: 2))
+                       .init(page: 1, total: 3, ts: 1000, lastVisible: 2, unsent: false))
         await model.boot()
         XCTAssertEqual(model.phase, .ready)
         XCTAssertNil(model.openReader)
@@ -249,6 +249,46 @@ final class LaunchResumeTests: XCTestCase {
         expire(model)
         model.auth.testSeed(Self.pair("someone-else@bookq.test"))
         model.didLogin()
+        XCTAssertNil(model.openReader)
+    }
+
+    /// The app after its reader led on to vol2 (`openBook`) and `account`
+    /// signed in once the session had expired.
+    private func appLedOn(thenSignedInAs account: String) async throws -> AppModel {
+        let model = try await appReading()
+        model.online.reportSuccess()
+        XCTAssertTrue(model.openBook(
+            ReaderHop(path: "Series/vol2", back: .init(path: Self.book, page: 1))))
+        model.auth.logout()
+        model.auth.onSessionExpired?()
+        XCTAssertEqual(model.phase, .login)
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol2", fromStart: false))
+        model.auth.testSeed(Self.pair(account))
+        model.didLogin()
+        return model
+    }
+
+    /// It is still the reader of whoever opened the first book.
+    func testSameAccountReturnsToTheBookTheReaderLedTo() async throws {
+        let model = try await appLedOn(thenSignedInAs: Self.me)
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol2", fromStart: false))
+        XCTAssertEqual(model.takeReaderHop(to: "Series/vol2")?.back?.path, Self.book)
+    }
+
+    /// Nor the way back from it.
+    func testAnotherAccountDoesNotSeeTheBookTheReaderLedTo() async throws {
+        let model = try await appLedOn(thenSignedInAs: "someone-else@bookq.test")
+        XCTAssertNil(model.openReader)
+        XCTAssertNil(model.takeReaderHop(to: "Series/vol2"))
+    }
+
+    /// A tap that reaches a reader on its way out opens nothing.
+    func testAClosedReaderLeadsNowhere() async throws {
+        let model = try await appReading()
+        model.online.reportSuccess()
+        XCTAssertEqual(model.library?.canOffer("Series/vol2"), true)
+        model.closeSoloReader()
+        XCTAssertFalse(model.openBook(ReaderHop(path: "Series/vol2")))
         XCTAssertNil(model.openReader)
     }
 

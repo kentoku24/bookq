@@ -82,6 +82,9 @@ final class VisibilityStore: ObservableObject {
     private var snapshotScope: String?
     /// The snapshot in hand is known to be the current account's.
     var hasOwnSnapshot: Bool { hasSnapshot && snapshotScope == scopeProvider() }
+    /// The snapshot in hand is what the server said when last asked, not a
+    /// saved one standing in for an answer that did not come.
+    var isCurrent: Bool { hasSnapshot && status == .ready }
     private var topLevel: Set<String> = []
 
     private let apiProvider: () -> BookqAPI?

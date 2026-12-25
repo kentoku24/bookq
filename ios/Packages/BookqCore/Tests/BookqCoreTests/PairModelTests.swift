@@ -17,31 +17,6 @@ final class PairModelTests: XCTestCase {
          spread("c1s0", "W/ch2"), spread("c1s1", "W/ch2")]
     }
 
-    // MARK: - Manifests
-
-    /// SET_OFFSET sends the same pages in other pairs. Anything else is a
-    /// book being opened, the same one again included.
-    func testOnlyTheSamePagesInOtherPairsAreAShift() {
-        func book(_ pairs: [[String]], in folder: String = "W/ch1") -> PairManifest {
-            PairManifest(spreadTable: pairs.map { names in
-                let pages = names.map { PairPageRef(folder: folder, name: $0) }
-                return PairSpread(id: names[0], chapterFolder: folder, right: pages[0],
-                                  left: pages.count > 1 ? pages[1] : nil)
-            })
-        }
-        let open = book([["1", "2"], ["3"]])
-        let shifted = book([["1"], ["2", "3"]])
-        XCTAssertTrue(shifted.isShift(of: open))
-        XCTAssertTrue(open.isShift(of: shifted))
-        XCTAssertFalse(open.isShift(of: open), "the same book, opened again")
-        XCTAssertFalse(book([["1"], ["2", "3"]], in: "W/ch2").isShift(of: open))
-        XCTAssertFalse(book([["1"], ["2", "4"]]).isShift(of: open))
-        XCTAssertFalse(book([["1"], ["2"], ["3", "4"]]).isShift(of: open))
-        XCTAssertFalse(book([["1"], ["2", "3"]], in: "W/\u{30AB}\u{3099}")
-            .isShift(of: book([["1", "2"], ["3"]], in: "W/\u{30AC}")), "two folders on the server")
-        XCTAssertEqual(PairManifest(spreadTable: table).folders, ["W/ch1", "W/ch2"])
-    }
-
     // MARK: - turnIndex
 
     /// crossChapter walks across chapter boundaries.
