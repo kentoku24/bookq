@@ -203,15 +203,11 @@ private struct DownloadsList: View {
         let active = activeDownloads(key: group.key)
         if !active.isEmpty {
             DownloadRowProgress(paths: active)
-        } else if group.isComplete {
-            Label("完了", systemImage: "checkmark.circle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.green)
         } else {
-            Label("一部 \(Int((group.fraction * 100).rounded()))%",
-                  systemImage: "circle.lefthalf.filled")
+            Label(group.stateText, systemImage: group.isComplete
+                  ? "checkmark.circle.fill" : "circle.lefthalf.filled")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.accent)
+                .foregroundStyle(group.isComplete ? Color.green : Theme.accent)
         }
     }
 

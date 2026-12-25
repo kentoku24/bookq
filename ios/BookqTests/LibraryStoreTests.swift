@@ -933,6 +933,67 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(groups[0].leaves.isEmpty)
     }
 
+    /// 完了 is for the whole work: with some volumes not downloaded the row
+    /// says how many are there, although every page asked for is saved.
+    func testDownloadGroupIsCompleteOnlyWithEveryVolume() {
+        func rec(_ folder: String, cached: Int = 10) -> OfflineStore.LeafRecord {
+            OfflineStore.LeafRecord(folder: folder, pageCount: 10, cachedCount: cached, bytes: 1,
+                                    thumb: nil, names: [], addedAt: 1, lastReadAt: 1)
+        }
+        func group(_ records: [OfflineStore.LeafRecord], volumes: Int) -> DownloadGroup? {
+            var map: ServerPathMap<OfflineStore.LeafRecord> = [:]
+            for r in records { map[r.folder] = r }
+            return DownloadGroup.build(
+                records: map, inFlight: [], workKey: { _ in "S" },
+                leaves: { _ in (1...volumes).map { "S/vol\($0)" } }).first
+        }
+        let two = group([rec("S/vol1"), rec("S/vol2")], volumes: 10)
+        XCTAssertEqual(two?.isComplete, false)
+        XCTAssertEqual(two?.stateText, "2/10 冊")
+        XCTAssertEqual(group([rec("S/vol1"), rec("S/vol2", cached: 5)], volumes: 10)?.stateText,
+                       "1/10 冊", "a volume counts when all of it is here")
+        XCTAssertEqual(group([rec("S/vol1"), rec("S/vol2")], volumes: 2)?.stateText, "完了")
+        XCTAssertEqual(group([rec("S/vol1"), rec("S/vol2", cached: 5)], volumes: 2)?.stateText,
+                       "一部 75%")
+    }
+
+    /// The Downloads tab's groups know the volumes the tree lists.
+    func testDownloadGroupsCountTheVolumesNotDownloaded() async {
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.offline = offlineStore()
+        let volumes = s.leafPaths(under: "Series")
+        XCTAssertGreaterThan(volumes.count, 1)
+        s.offline?.testPut(leafRec(volumes[0]))
+        XCTAssertEqual(s.downloadGroups().first?.missingLeaves, volumes.count - 1)
+    }
+
+    /// Only the group's own volumes count: a folder of extras inside the
+    /// series is a group of its own, and loose images at the top of the
+    /// library are not one of all its volumes. Both rows could never read
+    /// 完了.
+    func testDownloadGroupsCountOnlyTheirOwnVolumes() async {
+        func folder(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
+            ["name": name, "type": "folder", "children": children]
+        }
+        let page: [String: Any] = ["name": "p.jpg", "type": "image"]
+        let s = await loadedOnlineStore([
+            folder("Series", [folder("vol1", [page]), folder("vol2", [page]),
+                              folder("番外編", [folder("ex1", [page]), folder("ex2", [page])])]),
+            page,
+        ])
+        s.offline = offlineStore()
+        let leaves = s.leafPaths()
+        XCTAssertTrue(leaves.contains(""), "the loose images are a leaf")
+        XCTAssertEqual(leaves.count, 5)
+        for leaf in leaves { s.offline?.testPut(leafRec(leaf)) }
+        let groups = s.downloadGroups()
+        XCTAssertEqual(Set(groups.map(\.key)), ["", "Series", "Series/番外編"])
+        for group in groups {
+            XCTAssertEqual(group.missingLeaves, 0, group.key)
+            XCTAssertEqual(group.stateText, "完了", group.key)
+        }
+    }
+
     /// The question names the volume, not only the series it belongs to:
     /// one volume's delete read like the whole series'.
     func testDeleteQuestionNamesTheVolume() async {
