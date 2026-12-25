@@ -25,6 +25,7 @@ mod admin;
 mod admin_ui;
 mod assetlinks;
 mod auth;
+mod books;
 #[cfg(test)]
 mod conformance_vectors;
 mod folders;
@@ -33,8 +34,11 @@ mod guest;
 mod healthcheck;
 mod library;
 mod oauth;
+mod pages;
 mod pair_report;
+mod reader_state;
 mod reader_sync;
+mod refresh_tokens;
 mod search;
 mod serve;
 mod shell;
@@ -43,6 +47,7 @@ mod thumbs;
 mod tree;
 mod users;
 mod users_cli;
+mod works;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -106,6 +111,10 @@ pub(crate) struct AppState {
     pub(crate) csp_extra: Vec<String>,
     /// Per-IP fixed-window limiter for `POST /api/v1/guest/redeem`.
     pub(crate) guest_redeem_limit: guest::RedeemRateLimit,
+    /// Works and page facts for the reader app, resolved off the index.
+    pub(crate) books: std::sync::Arc<books::Books>,
+    /// Per-user bookmarks and spread corrections.
+    pub(crate) reader_state: std::sync::Arc<reader_state::Store>,
 }
 
 /// A local 405 carries the RFC 9110 `Allow` header.
@@ -235,7 +244,9 @@ async fn guest_write_guard(
     // reason and must not slip past the guard unmarked.
     let positions_path =
         path == "/api/v1/reading-positions" || path.starts_with("/api/v1/reading-positions/");
-    if (safe_method && !admin_path && !library_path && !positions_path)
+    // Bookmarks are as private as positions.
+    let reader_state_path = path == "/api/v1/reader-state";
+    if (safe_method && !admin_path && !library_path && !positions_path && !reader_state_path)
         || path == "/api/v1/guest/redeem"
     {
         return next.run(req).await;
@@ -478,11 +489,13 @@ async fn reading_positions(State(st): State<AppState>, req: Request<Body>) -> Re
                     return state::detail(StatusCode::BAD_REQUEST, "invalid body");
                 }
             };
-            state::put_position(st.position_store.clone(), &key, &folder, &body).await
+            let store = st.position_store.clone();
+            state::put_position(store, &st.library, &key, &folder, &body).await
         }
         axum::http::Method::DELETE => {
             state::delete_positions(
                 st.position_store.clone(),
+                &st.library,
                 &key,
                 q.get("folder").map(|s| s.as_str()),
             )
@@ -1383,7 +1396,10 @@ async fn auth_token(State(st): State<AppState>, req: Request<Body>) -> Response 
             return state::detail(StatusCode::BAD_REQUEST, "invalid body");
         }
     };
-    let res = oauth::token(&flow, &body, &ip);
+    let exchanged = tokio::task::spawn_blocking(move || oauth::token(&flow, &body, &ip)).await;
+    let Ok(res) = exchanged else {
+        return state::detail(StatusCode::INTERNAL_SERVER_ERROR, "token exchange failed");
+    };
     serve::maybe_gzip(&headers, res, true).await
 }
 
@@ -1828,16 +1844,17 @@ async fn main() {
     let directory = std::sync::Arc::new(users::UserDirectory::new(users_store.clone()));
     // #400: the auth surface needs the full OAuth config — missing config
     // answers 501 (warned at startup).
-    let auth_flow = match oauth::AuthFlow::from_env(users_store.clone(), directory.clone()) {
-        oauth::Configured::Ready(flow) => Some(std::sync::Arc::new(flow)),
-        oauth::Configured::Missing(missing) => {
-            tracing::warn!(
-                missing = ?missing,
-                "OAuth config missing — /auth/* and /api/v1/auth/token answer 501"
-            );
-            None
-        }
-    };
+    let auth_flow =
+        match oauth::AuthFlow::from_env(users_store.clone(), directory.clone(), &state_dir) {
+            oauth::Configured::Ready(flow) => Some(std::sync::Arc::new(flow)),
+            oauth::Configured::Missing(missing) => {
+                tracing::warn!(
+                    missing = ?missing,
+                    "OAuth config missing — /auth/* and /api/v1/auth/token answer 501"
+                );
+                None
+            }
+        };
 
     let index = std::sync::Arc::new(folders::IndexState::new());
     let registry =
@@ -1891,6 +1908,8 @@ async fn main() {
         session_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         csp_extra,
         guest_redeem_limit: guest::RedeemRateLimit::from_env(),
+        books: Default::default(),
+        reader_state: std::sync::Arc::new(reader_state::Store::new(&state_dir)),
     };
     // #608: TEST_MODE trusts every caller as the mock user. An admin role in
     // that posture makes `/admin` reachable by anyone who can hit the URL, so
@@ -1927,6 +1946,19 @@ async fn main() {
                 if let Ok(Err(e)) = tokio::task::spawn_blocking(move || dir.refresh()).await {
                     tracing::debug!(error = %e, "user directory refresh failed");
                 }
+            }
+        });
+    }
+
+    // Positions in a ZIP whose names were misread go on under the right ones. An
+    // archive that is away now has its turn at the next start.
+    {
+        let (positions, library) = (st.position_store.clone(), library.clone());
+        tokio::task::spawn_blocking(move || {
+            match positions.rename(|folder| serve::folder_now(&library, folder)) {
+                Ok(0) => {}
+                Ok(moved) => tracing::info!(moved, "positions moved to renamed folders"),
+                Err(e) => tracing::warn!(error = %e, "positions in renamed folders not moved"),
             }
         });
     }
@@ -1971,6 +2003,10 @@ async fn main() {
         .route("/api/v1/facets", any(api_facets))
         .route("/api/v1/reading-positions", any(reading_positions))
         .route("/api/v1/folder-visibility", any(folder_visibility))
+        .route("/api/v1/works", any(books::works))
+        .route("/api/v1/book", any(books::book))
+        .route("/api/v1/book-previews", any(books::previews))
+        .route("/api/v1/reader-state", any(reader_state::handle))
         .route("/api/v1/health", any(api_health))
         .route("/api/v1/version", any(api_version))
         .route("/api/v1/index/refresh", any(api_refresh))
@@ -2390,6 +2426,8 @@ mod handler_tests {
             session_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             csp_extra: Vec::new(),
             guest_redeem_limit: guest::RedeemRateLimit::default(),
+            books: Default::default(),
+            reader_state: std::sync::Arc::new(reader_state::Store::new(&dir)),
         }
     }
 

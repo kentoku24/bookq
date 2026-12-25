@@ -196,7 +196,7 @@ bookq の画面・UI要素・機能・API・状態に正式な和名と英名を
 
 ### 自然順ソート (Natural Sort)
 - **根拠**: `natural_key()` (app/scanner.py) / `_naturalSortKey()` (app.js) / `scan_tree()`
-- **説明**: 埋め込み数字を数値として比較し「1 < 2 < 10」の順にファイル名・フォルダ名を並べる。
+- **説明**: 埋め込み数字（全角を含む）を数値として比較し「1 < 2 < 10」の順にファイル名・フォルダ名を並べる。
 
 ### 漢数字正規化 (Kanji Numeral Normalization)
 - **根拠**: `_normalizeKanji()` (app.js) / `natural_key()` (app/scanner.py)

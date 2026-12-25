@@ -60,6 +60,7 @@ jobs:
             run-rs:
               - ".github/workflows/*.yml"
               - "rust/**"
+              - "scripts/check_library.py"
               - "tests/**"
               - "web/static/**"
               - "web/templates/**"

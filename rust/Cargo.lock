@@ -180,6 +180,7 @@ name = "bookq-core"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "image",
  "lopdf",
@@ -2646,6 +2647,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
 ]
 
 [[package]]

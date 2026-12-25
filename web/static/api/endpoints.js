@@ -11,6 +11,8 @@
 
   var E = {
     authToken: "/api/v1/auth/token",
+    book: "/api/v1/book",
+    bookPreviews: "/api/v1/book-previews",
     facets: "/api/v1/facets",
     folderVisibility: "/api/v1/folder-visibility",
     guestRedeem: "/api/v1/guest/redeem",
@@ -21,11 +23,13 @@
     libraryUploads: "/api/v1/library/uploads",
     libraryUpload: "/api/v1/library/uploads/{id}",
     libraryUploadFinalize: "/api/v1/library/uploads/{id}/finalize",
+    readerState: "/api/v1/reader-state",
     readingPositions: "/api/v1/reading-positions",
     search: "/api/v1/search",
     thumbSprite: "/api/v1/thumb-sprite",
     tree: "/api/v1/tree",
     version: "/api/v1/version",
+    works: "/api/v1/works",
     pairReport: "/api/v1/pair-report",
   };
 
