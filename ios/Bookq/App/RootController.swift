@@ -4,9 +4,13 @@ import UIKit
 
 /// The shelf, with the open book in front of it.
 @MainActor
-final class RootController: UIViewController, ReaderHost {
+final class RootController: UIViewController, ReaderHost, PairReaderHost {
     let vigil = Vigil()
     private(set) var reader: ReaderController?
+    /// The book that is shared with another device.
+    private(set) var pairReader: PairReaderController?
+    /// What lies in front of the shelf.
+    var front: UIViewController? { pairReader ?? reader }
     private var account: Account?
     private var shelf: ShelfController?
     private var connect: UIViewController?
@@ -21,8 +25,8 @@ final class RootController: UIViewController, ReaderHost {
         start()
     }
 
-    override var childForStatusBarHidden: UIViewController? { reader }
-    override var childForHomeIndicatorAutoHidden: UIViewController? { reader }
+    override var childForStatusBarHidden: UIViewController? { front }
+    override var childForHomeIndicatorAutoHidden: UIViewController? { front }
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
     private func start() {
@@ -57,14 +61,19 @@ final class RootController: UIViewController, ReaderHost {
 
     private func enter(_ credentials: Credentials) {
         leaveAccount()
-        let a = Account(credentials: credentials)
+        enter(Account(credentials: credentials))
+    }
+
+    func enter(_ a: Account) {
         account = a
-        credentials.onExpired = { [weak self] in self?.askToSignIn() }
+        a.credentials.onExpired = { [weak self] in self?.askToSignIn() }
 
         let s = ShelfController(account: a)
         s.onOpen = { [weak self] work, spot in self?.open(work, spot) }
         s.onSettings = { [weak self] in self?.showSettings() }
         s.onSignIn = { [weak self] in self?.signInAgain() }
+        s.onPair = { [weak self] in self?.showPairing() }
+        s.onPairNote = { [weak self] in self?.returnToPair() }
         shelf = s
         addChild(s)
         s.view.frame = view.bounds
@@ -81,6 +90,9 @@ final class RootController: UIViewController, ReaderHost {
             show(ReadingSession(account: a, work: work, spot: o.spot, back: o.back, stamp: o.stamp), animated: false)
             reader?.reminds = o.stamp > 0 && Clock.stamp() - o.stamp > Self.while_ * 1000
         }
+        a.pair.changed.listen(self) { [weak self] in self?.followPair() }
+        a.pair.failed.listen(self) { [weak self] why in self?.tell(PairWords.reason(why)) }
+        a.pair.resumeAtLaunch()
         Task {
             await a.sync.pull()
             await a.library.refresh()
@@ -91,6 +103,11 @@ final class RootController: UIViewController, ReaderHost {
     private func leaveAccount() {
         if let reader { remove(reader) }
         reader = nil
+        if let pairReader { remove(pairReader) }
+        pairReader = nil
+        aside = nil
+        pairStatus = .idle
+        pairPhase = nil
         vigil.reading(false)
         if let shelf {
             shelf.willMove(toParent: nil)
@@ -148,6 +165,7 @@ final class RootController: UIViewController, ReaderHost {
         guard let account else { return }
         let v = SettingsView(account: account) { [weak self] in
             self?.dismiss(animated: true)
+            account.pair.leave()
             account.credentials.signOut()
             Preferences.shared.server = nil
             self?.showConnect()
@@ -160,7 +178,8 @@ final class RootController: UIViewController, ReaderHost {
     // MARK: The open book
 
     func open(_ work: Work, _ spot: Spot) {
-        guard let account, reader == nil else { return }
+        guard let account, front == nil else { return }
+        if account.pair.role == .leader, account.pair.isPaired { return share(spot) }
         show(ReadingSession(account: account, work: work, spot: spot), animated: true)
     }
 
@@ -168,6 +187,10 @@ final class RootController: UIViewController, ReaderHost {
         let r = ReaderController(session: session)
         r.host = self
         reader = r
+        bring(r, animated: animated)
+    }
+
+    private func bring(_ r: UIViewController, animated: Bool) {
         addChild(r)
         r.view.frame = view.bounds
         r.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -192,8 +215,9 @@ final class RootController: UIViewController, ReaderHost {
         vigil.shade?.update()
     }
 
-    private func remove(_ r: ReaderController) {
-        r.willClose()
+    private func remove(_ r: UIViewController) {
+        (r as? ReaderController)?.willClose()
+        (r as? PairReaderController)?.willClose()
         r.willMove(toParent: nil)
         r.view.removeFromSuperview()
         r.removeFromParent()
@@ -201,10 +225,14 @@ final class RootController: UIViewController, ReaderHost {
 
     func readerWantsToOpen(_ work: Work, _ spot: Spot) {
         guard let old = reader else { return }
-        old.willClose()
         reader = nil
-        open(work, spot)
-        // Under the new one until that has come up.
+        cover(old) { open(work, spot) }
+    }
+
+    /// `old` stays under the new one until that has come up.
+    private func cover(_ old: ReaderController, _ bring: () -> Void) {
+        old.willClose()
+        bring()
         Task {
             try? await Task.sleep(for: .milliseconds(400))
             remove(old)
@@ -214,7 +242,7 @@ final class RootController: UIViewController, ReaderHost {
     func readerTouched() -> Bool { vigil.touched() }
 
     func readerPulled(_ y: CGFloat) {
-        guard let r = reader else { return }
+        guard let r = front else { return }
         if y == 0 {
             UIView.animate(springDuration: 0.25, bounce: 0, options: .allowUserInteraction) {
                 r.view.transform = .identity
@@ -232,10 +260,15 @@ final class RootController: UIViewController, ReaderHost {
         guard r === reader else { return }
         r.willClose()
         reader = nil
+        account?.putDown()
+        putAway(r)
+        Task { await account?.sync.flush() }
+    }
+
+    private func putAway(_ r: UIViewController) {
         vigil.reading(false)
         // A finger that is still tapping must not open whatever lies below.
         shelf?.view.isUserInteractionEnabled = false
-        account?.putDown()
         shelf?.reload()
         shelf?.view.accessibilityElementsHidden = false
         chromeChanged()
@@ -248,7 +281,95 @@ final class RootController: UIViewController, ReaderHost {
             self.shelf?.view.isUserInteractionEnabled = true
         }
         UIAccessibility.post(notification: .screenChanged, argument: shelf?.view)
-        Task { await account?.sync.flush() }
+    }
+
+    // MARK: A book for two
+
+    /// The round of the shared book that was put aside here. The next book
+    /// comes up again.
+    private var aside: Int?
+    private var pairStatus = PairStore.Status.idle
+    private var pairPhase: PairPhase?
+
+    private func followPair() {
+        guard let pair = account?.pair else { return }
+        let before = pairStatus, phase = pairPhase
+        pairStatus = pair.status
+        pairPhase = pair.phase
+        if pair.member == nil { aside = nil }
+        if !PairReaderGate.presents(pair.phase, to: pair.role) {
+            if let r = pairReader { putAsideShared(r) }
+        } else if pairReader == nil, pair.state?.workEpoch != aside {
+            let r = PairReaderController(account: account!)
+            r.host = self
+            let old = reader
+            reader = nil
+            pairReader = r
+            account?.putDown()
+            if let old { cover(old) { bring(r, animated: true) } } else { bring(r, animated: true) }
+        }
+        if case .ended(let why) = pair.status, before != pair.status { tell(PairWords.reason(why)) }
+        if pair.phase == .waiting, pair.role == .leader, let phase, phase != .waiting { tell("相手がペアから抜けました") }
+    }
+
+    private func putAsideShared(_ r: PairReaderController) {
+        r.willClose()
+        pairReader = nil
+        putAway(r)
+    }
+
+    /// The sheet says it itself.
+    private func tell(_ words: String) {
+        guard presentedViewController == nil else { return }
+        if let pairReader { pairReader.say(words) } else { shelf?.say(words) }
+    }
+
+    /// The leader has picked a book for both.
+    private func share(_ spot: Spot) {
+        guard let account else { return }
+        let slow = Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            if !Task.isCancelled, pairReader == nil { shelf?.say("作品を開いています…") }
+        }
+        Task {
+            let page = await account.reference(to: spot)
+            slow.cancel()
+            guard account === self.account else { return }
+            guard let page else { return tell(PairWords.reason("manifest_error")) }
+            // It opens here when the server has opened it for both.
+            if !account.pair.open(page) { tell(PairWords.reason("forbidden")) }
+        }
+    }
+
+    func pairReaderWantsToClose(_ r: PairReaderController) {
+        guard r === pairReader, let pair = account?.pair else { return }
+        aside = pair.state?.workEpoch
+        if pair.role == .leader, PairReaderGate.closeSignalsSelecting(pair.phase) { pair.browse(true) }
+        putAsideShared(r)
+    }
+
+    func pairReaderWantsPairing() { showPairing() }
+
+    private func returnToPair() {
+        guard let pair = account?.pair else { return }
+        if PairReaderGate.presents(pair.phase, to: pair.role) {
+            aside = nil
+            followPair()
+        } else if pair.isBound, pair.role == .leader, pair.phase == .selecting, (pair.state?.manifestVersion ?? 0) > 0 {
+            aside = nil
+            pair.browse(false)
+        } else {
+            showPairing()
+        }
+    }
+
+    private func showPairing() {
+        guard let account, presentedViewController == nil else { return }
+        let h = UIHostingController(rootView: PairSheet(pair: account.pair, server: account.server))
+        h.overrideUserInterfaceStyle = .dark
+        h.sheetPresentationController?.detents = [.medium(), .large()]
+        h.sheetPresentationController?.prefersGrabberVisible = true
+        present(h, animated: true)
     }
 
     // MARK: App
@@ -258,7 +379,7 @@ final class RootController: UIViewController, ReaderHost {
         if let left, left.timeIntervalSinceNow < -120 { reader?.session.rest() }
         account.comeForward()
         if let left, left.timeIntervalSinceNow < -Double(Self.while_) { reader?.remind() }
-        if reader != nil { vigil.reading(true) }
+        if front != nil { vigil.reading(true) }
     }
 
     /// Seconds after which a reader may have forgotten which book is open.

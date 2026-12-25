@@ -1,7 +1,8 @@
 import XCTest
 
 /// What would spoil an evening if it broke: the page count, the seam between
-/// volumes, the place to continue, the pairing, and reading without a network.
+/// volumes, the place to continue, the pairing of pages and of devices, and
+/// reading without a network.
 ///
 /// The books are drawn by `.github/scripts/ios-ui-library.py`.
 @MainActor
@@ -77,6 +78,76 @@ final class ReadingUITests: XCTestCase {
             XCTAssertEqual(XCTWaiter.wait(for: [there], timeout: 20), .completed, "on \(app.page.value ?? "-") instead of \(faces)")
             app.tap(at: 0.15)
         }
+    }
+
+    // MARK: Two devices
+
+    /// To look at afterwards.
+    private func keep(_ name: String) {
+        let a = XCTAttachment(screenshot: app.screenshot())
+        a.name = name
+        a.lifetime = .keepAlways
+        add(a)
+    }
+
+    func testTwoDevicesShowOneBookBetweenThem() async throws {
+        UITestSupport.launch(app)
+        press("ペアリング")
+        XCTAssertTrue(app.buttons["コードを発行する"].firstMatch.waitForExistence(timeout: 5))
+        keep("pair-1-start")
+        press("コードを発行する")
+        let code = app.staticTexts["pairCodeShown"].firstMatch
+        XCTAssertTrue(code.waitForExistence(timeout: 10))
+        keep("pair-2-code")
+        let other = try await OtherDevice(joining: code.label.filter(\.isNumber))
+
+        // The sheet has done its work.
+        let note = app.buttons["pairNote"].firstMatch
+        func expectNote(_ words: String, line: UInt = #line) {
+            let there = expectation(for: NSPredicate(format: "label CONTAINS %@ AND hittable == true", words), evaluatedWith: note)
+            XCTAssertEqual(XCTWaiter.wait(for: [there], timeout: 15), .completed, "it says \(note.exists ? note.label : "-")", line: line)
+        }
+        expectNote("作品を選んでください")
+        keep("pair-3-shelf")
+
+        let page = app.descendants(matching: .any)["pairPage"].firstMatch
+        func expectSpread(_ n: Int, line: UInt = #line) {
+            let there = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "\(n)、"), evaluatedWith: page)
+            XCTAssertEqual(XCTWaiter.wait(for: [there], timeout: 15), .completed, "at \(page.exists ? page.value ?? "-" : "nothing")", line: line)
+        }
+        let work = app.descendants(matching: .any)["work:Series"].firstMatch
+        XCTAssertTrue(work.waitForExistence(timeout: 20))
+        work.tap()
+        expectSpread(1)
+        let isReading = await other.sees { $0.phase == "reading" }
+        XCTAssertTrue(isReading)
+        let first = other.spread
+        app.tap(at: 0.15)
+        expectSpread(2)
+        let hasTurned = await other.sees { $0.spread != first }
+        XCTAssertTrue(hasTurned)
+        other.turn(-1)
+        expectSpread(1)
+        keep("pair-4-page")
+        app.tap(at: 0.5)
+        press("左右を入れ替え")
+        let hasSwapped = await other.sees { $0.state["leaderSide"] as? String == "left" }
+        XCTAssertTrue(hasSwapped)
+        keep("pair-5-controls")
+
+        // The leader looks for another book, and stays with this one.
+        press("棚")
+        expectNote("作品を選んでください")
+        let isWaiting = await other.sees { $0.phase == "selecting" }
+        XCTAssertTrue(isWaiting)
+        note.tap()
+        expectSpread(1)
+        other.leave()
+        expectNote("参加者を待っています")
+        note.tap()
+        XCTAssertTrue(code.waitForExistence(timeout: 5))
+        press("キャンセル")
+        XCTAssertTrue(note.waitForNonExistence(timeout: 5))
     }
 
     // MARK: Long pages and damaged ones

@@ -72,34 +72,42 @@ final class FaceView: UIView, UIScrollViewDelegate {
 
     /// `depth`: how far down a strip to begin.
     func show(_ leaf: Leaf, _ session: ReadingSession, zoom: CGFloat, fromEnd: Bool = false, depth: Double? = nil) {
-        let b = session[leaf.book]
+        guard leaf.isEnd else {
+            return show(leaf, of: session[leaf.book], amongPairs: session.paired, zoom: zoom, fromEnd: fromEnd, depth: depth)
+        }
+        begin(leaf, nil)
+        for p in pages { p.removeFromSuperview() }
+        pages = []
+        tiles = []
+        near = []
+        isStrip = false
+        layout = nil
+        stops = [.zero]
+        scroll.setZoomScale(1, animated: false)
+        scroll.contentSize = bounds.size
+        scroll.isScrollEnabled = false
+        scroll.pinchGestureRecognizer?.isEnabled = false
+        let e = EndView(frame: bounds)
+        e.show(session.ending)
+        addSubview(e)
+        end = e
+    }
+
+    private func begin(_ leaf: Leaf, _ b: LoadedBook?) {
         self.leaf = leaf
         book = b
         stop = nil
         end?.removeFromSuperview()
         end = nil
-        if leaf.isEnd {
-            for p in pages { p.removeFromSuperview() }
-            pages = []
-            tiles = []
-            near = []
-            isStrip = false
-            layout = nil
-            stops = [.zero]
-            scroll.setZoomScale(1, animated: false)
-            scroll.contentSize = bounds.size
-            scroll.isScrollEnabled = false
-            scroll.pinchGestureRecognizer?.isEnabled = false
-            let e = EndView(frame: bounds)
-            e.show(session.ending)
-            addSubview(e)
-            end = e
-            return
-        }
+    }
+
+    /// `amongPairs`: the leaves around it have two pages.
+    func show(_ leaf: Leaf, of b: LoadedBook?, amongPairs: Bool = false, zoom: CGFloat = 1, fromEnd: Bool = false, depth: Double? = nil) {
+        begin(leaf, b)
         guard let b else { return }
         let scale = max(traitCollection.displayScale, 1)
         let l = FaceLayout(face: leaf.face, pages: b.book.pages, cropping: b.cropping,
-                           in: bounds.size, hairline: 1 / scale, amongPairs: session.paired)
+                           in: bounds.size, hairline: 1 / scale, amongPairs: amongPairs)
         layout = l
         aspects = leaf.face.pages.map { b.book.pages[$0].aspect }
         isStrip = b.book.pages[leaf.face.first].isStrip

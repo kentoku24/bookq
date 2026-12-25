@@ -73,10 +73,10 @@ final class ShadeWindow: UIWindow {
         }
         // The system asks the topmost window about these.
         override var childForStatusBarHidden: UIViewController? { nil }
-        override var prefersStatusBarHidden: Bool { (below as? RootController)?.reader != nil }
+        override var prefersStatusBarHidden: Bool { (below as? RootController)?.front != nil }
         override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
         override var prefersHomeIndicatorAutoHidden: Bool {
-            (below as? RootController)?.reader?.prefersHomeIndicatorAutoHidden ?? false
+            (below as? RootController)?.front?.prefersHomeIndicatorAutoHidden ?? false
         }
         override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .all }
     }

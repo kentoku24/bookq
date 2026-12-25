@@ -23,11 +23,12 @@ xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080
 
 | 場所 | 役割 |
 |---|---|
-| `Packages/BookqCore` | 画面を持たない規則。本の型 (`Books`)、見開きの組み (`Faces`)、余白と拡大中の読む順 (`Layout`)、現在地と帰り先・読みかけの並び (`Wayfinder`)、パス (`LibraryPath`) |
+| `Packages/BookqCore` | 画面を持たない規則。本の型 (`Books`)、見開きの組み (`Faces`)、余白と拡大中の読む順 (`Layout`)、現在地と帰り先・読みかけの並び (`Wayfinder`)、パス (`LibraryPath`)、ペア読書でやり取りする型と表の検算 (`PairModels`・`CanonicalJSON`) |
 | `Bookq/Data` | `Account` がサーバー 1 つ・人 1 人ぶんの部品をすべて持つ。切り替えるときは丸ごと作り直す |
 | `Bookq/Images` | 原本の取得 (`Originals`・離れている間は `Courier`)、描画 (`Renderer`・`Pictures`)、小さな絵 (`Previews`)、表紙 (`Covers`)、紙の色 (`Tone`) |
 | `Bookq/Reader` | めくり (`PagerView`)、1 面 (`FaceView`)、現在地 (`ReadingSession`)、操作 (`ControlsView`)、ページ一覧 (`OverviewController`) |
 | `Bookq/Shelf` | 棚と巻の一覧 |
+| `Bookq/Pairing` | ペア読書。サーバーとの接続と 2 台の状態 (`PairStore`)、相手の言うページを自分の蔵書で探す役 (`PairPages`)、片側のページの画面 (`PairReaderController`)、つなぐ・別れるシート (`PairSheet`) |
 | `Bookq/External` | 外部画面。手元がめくる役になる。本を閉じているあいだは窓を持たず、端末のミラーリングに任せる |
 
 ## 崩してはいけないこと
@@ -49,7 +50,8 @@ xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080
 
 `GET /api/v1/works` (棚)、`GET /api/v1/book` (1 冊のページと測った値)、`GET /api/v1/book-previews` (全ページの小さな絵)、
 `GET/PUT /api/v1/reader-state` (しおりと組みの手直し)、`GET/PUT /api/v1/reading-positions` (読んだ場所。web・Android と共通)、
-`/image/…` (原本)、`/thumb/…` (表紙)、`/api/v1/works?hidden=only` と `/api/v1/folder-visibility` (隠した作品)。
+`/image/…` (原本)、`/thumb/…` (表紙)、`/api/v1/works?hidden=only` と `/api/v1/folder-visibility` (隠した作品)、
+WebSocket の `/ws/reader-sync` (ペア読書。[取り決め](../api/asyncapi.yaml)は web と共通)。
 サインインは `GET /auth/login?client=native` を PKCE で通り、`bookq://auth?code=…` で戻って `/api/v1/auth/token` で受け取る。
 
 サインインが切れても、端末にある本は読める。棚に「サインインし直す」が出る。
@@ -96,6 +98,33 @@ xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080
 **蔵書のフォルダに足した本**は、サーバーに調べ直させるまで棚に出ない。棚を引き下げると `POST /api/v1/index/refresh` を送り、
 終わってから棚を取り直す (`Library.lookForMore`)。
 
+## ペア読書
+
+2 台を並べ、見開きの右と左を 1 ページずつ受け持つ。相手は web でもよい。棚の「ペアリング」から、6 桁のコードか QR コード、
+または同じアカウントの 2 台で同時に「自動で接続」を押してつなぐ。先に始めたほうが開始者、もう一方が参加者になる。
+
+| | 開始者 | 参加者 |
+|---|---|---|
+| 作品を選ぶ | 棚で選ぶと 2 台で開く | 選べない。棚で選ぶと自分の端末だけで開く |
+| めくる・左右の入れ替え・1 ページずらす | できる | できる |
+| 画面を閉じる | 「作品を選んでいる」状態になり、参加者は待つ | 自分の画面だけが閉じる |
+| ペアを解除する | 2 台とも終わる | 開始者は残り、新しいコードで次の参加者を待つ |
+
+閉じた本は、棚の検索欄の上に出る「ペアで読書中」から戻れる。つないだ直後は、開始者が最後に読んだ本を開く。
+
+**現在地を決めるのはサーバー。** めくる操作は `TURN` を送るだけで、画面は `STATE` が届いてから変わる。先に動かすと、2 台のページがずれたときに
+直す手がかりがない。`PairReaderController` は現在地を持たず、`PairStore.projection` を描く。
+
+**ページは名前で探す。** サーバーはフォルダとファイル名でページを指す。`PairPages` がそれを棚の巻と `/book` のページに直すので、
+原本・小さな絵・寸法は 1 人で読むときと同じものを使う。棚に見つからないフォルダは、棚を 1 回だけ取り直して探す。
+それでも無いか、この端末で隠している作品なら「この端末では開けない作品です」とだけ出し、名前は出さない。めくることもできない。
+開始者の端末で隠れている作品は、相手に送らない (`Library.isBarred`)。
+
+**切れても 5 分はつなぎ直す。** そのあいだページは出したままにする。切れる前に頼んだことは、つながった後に送り直さない。
+どのペアの誰なのかは `Store` の `pair` に控えるので、アプリを終えても次の起動で戻れる。サインアウトするとペアも解除する。
+
+読んだ場所は記録しない。web も同じで、2 台で開いたページを 1 人の続きにすると、それぞれの読みかけが上書きされる。
+
 ## 端末に置く本
 
 読みかけの 3 作品のいまの巻と次の巻は、Wi-Fi のあいだに自動で入る。量は設定で決め (既定 4GB)、読んでから長いものから消える。
@@ -141,9 +170,9 @@ xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080
 
 | 場所 | 守るもの |
 |---|---|
-| `swift test --package-path ios/Packages/BookqCore` | 見開きの組み、余白、拡大中の読む順、現在地と帰り先、一緒に隠れる作品、パス、サーバーの例の復号 |
-| `BookqTests` | 読んだ場所・しおりの保存と勝ち負け、縦に長い絵の読み進み、読んでいる巻のページ数が変わったとき、短い巻が続く作品で近くの小さな絵がそろっていること、小さな絵が巻と一緒に数えられて消えること、サインアウトのあとに通信が続かないこと、断られた記録と書き込めない端末での送り直し、隠した直後の棚、隠した作品が全表示モードの外に出ないこと、前の版からの引き継ぎ、蔵書が変わったときと他の端末でも読むときの現在地、何をいつ取りに行くか、棚・巻の一覧・外部画面の作り直し。`LibraryTests` は[乱れた蔵書](../tests/README.md#乱れた蔵書)の全作品を読み通す |
-| `BookqUITests` | めくりの数、巻の境目、見開き、縦に長い絵、開けない巻と別版、終了後の再開、扱いにくい名前の本、別の端末の続き、圏外、全表示モードと隠す・戻す |
+| `swift test --package-path ios/Packages/BookqCore` | 見開きの組み、余白、拡大中の読む順、現在地と帰り先、一緒に隠れる作品、パス、サーバーの例の復号、ペア読書の表とコード |
+| `BookqTests` | 読んだ場所・しおりの保存と勝ち負け、縦に長い絵の読み進み、読んでいる巻のページ数が変わったとき、短い巻が続く作品で近くの小さな絵がそろっていること、小さな絵が巻と一緒に数えられて消えること、サインアウトのあとに通信が続かないこと、断られた記録と書き込めない端末での送り直し、隠した直後の棚、隠した作品が全表示モードの外に出ないこと、ペア読書のつなぎ方・切れたとき・2 台の持ち場、前の版からの引き継ぎ、蔵書が変わったときと他の端末でも読むときの現在地、何をいつ取りに行くか、棚・巻の一覧・外部画面の作り直し。`LibraryTests` は[乱れた蔵書](../tests/README.md#乱れた蔵書)の全作品を読み通し、本物のサーバーを挟んだ 2 台でも全巻を開く |
+| `BookqUITests` | めくりの数、巻の境目、見開き、縦に長い絵、開けない巻と別版、終了後の再開、扱いにくい名前の本、別の端末の続き、圏外、全表示モードと隠す・戻す、もう 1 台とのペア読書 |
 
 ```bash
 uv run --with pillow python .github/scripts/ios-ui-library.py /tmp/dl   # テスト用の本を描く
@@ -152,7 +181,7 @@ uv run --with pillow python -m tests.fixtures.messy_library /tmp/messy  # 乱れ
 bash .github/scripts/ios-ui-test.sh http://127.0.0.1:8080 http://127.0.0.1:8081
 ```
 
-`Fingers` は XCUITest が待たずに指を動かすための小さな道具で、連打と 2 本指に使う。`Line` は途中で切れる回線の役をする。
+`Fingers` は XCUITest が待たずに指を動かすための小さな道具で、連打と 2 本指に使う。`Line` は途中で切れる回線の役を、`OtherDevice` はペアの相手の役をする。
 
 ## 速さを測る
 

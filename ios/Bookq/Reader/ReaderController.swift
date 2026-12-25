@@ -264,12 +264,7 @@ final class ReaderController: UIViewController, PagerDelegate {
     }
 
     private func reason(late: Bool) -> String? {
-        let o = account.originals
-        let ref = session.current.refs[session.leaf.face.first]
-        if let ref, o.isMissing(ref) { return "このページは読み込めませんでした" }
-        if !o.isOnline { return "圏外です。このページはまだ端末にありません" }
-        if account.library.isStale || ref.map(o.isStuck) == true { return "サーバーにつながりません。このページはまだ端末にありません" }
-        return late ? "ページが届くのを待っています" : nil
+        account.excuse(for: session.current.refs[session.leaf.face.first], late: late)
     }
 
     // MARK: Pager

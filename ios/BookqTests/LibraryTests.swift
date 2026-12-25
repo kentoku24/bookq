@@ -8,9 +8,9 @@ private let messy = ProcessInfo.processInfo.environment["BOOKQ_MESSY_SERVER_URL"
 /// Gives up only on what will never happen: the server alone may take 25
 /// seconds to answer, and the machine may be busy.
 @MainActor
-func until(within seconds: Double = 90, _ isSo: () -> Bool) async -> Bool {
+func until(within seconds: Double = 90, _ isSo: () async -> Bool) async -> Bool {
     let end = Date(timeIntervalSinceNow: seconds)
-    while !isSo() {
+    while await !isSo() {
         if Date() > end { return false }
         try? await Task.sleep(for: .milliseconds(5))
     }
@@ -96,6 +96,56 @@ struct LibraryTests {
             s.turned(to: next, forward: true)
         }
         return volumes
+    }
+
+    /// Whatever a folder or a page is called, two devices mean the same one,
+    /// and the real server says yes to both.
+    @Test func twoDevicesFindEveryBookTogether() async throws {
+        let both = [try device(), try device()], pages = both.map(PairPages.init)
+        defer {
+            for p in pages { p.close() }
+            for a in both { a.close() }
+        }
+        for a in both { await a.library.refresh() }
+        let (one, two) = (both[0].pair, both[1].pair)
+        try await one.create()
+        #expect(await until(within: 10) { one.code != nil })
+        try await two.join(code: try #require(one.code))
+        try #require(await until(within: 20) { one.phase == .selecting && two.phase == .selecting })
+
+        let volumes = both[0].library.works.flatMap(\.volumes).filter { !$0.isDamaged }
+        #expect(volumes.count > 60)
+        for v in volumes {
+            let picked = try #require(await both[0].reference(to: Spot(book: v.path, page: v.pages / 2)), "\(v.path)")
+            let before = one.state?.workEpoch ?? 0
+            #expect(one.open(picked))
+            guard await until(within: 30, { both.allSatisfy { $0.pair.isReading && $0.pair.state!.workEpoch > before && $0.pair.projection != nil } }) else {
+                Issue.record("\(v.path) does not open: \(one.trouble ?? "-"), \(two.trouble ?? "-")")
+                continue
+            }
+            #expect(both.contains { $0.pair.projection?.ref == picked }, "\(v.path) opens somewhere else")
+            for (a, p) in zip(both, pages) {
+                guard let ref = a.pair.projection?.ref else { continue }
+                #expect(await until(within: 30) {
+                    guard case .here(let b, let i) = p.find(ref) else { return false }
+                    return b.book.path == v.path && b.book.pages[i].name == ref.name && b.book.locate(i)?.part.path == ref.folder
+                }, "\(ref.folder), \(ref.name)")
+            }
+        }
+        // They go on together, whoever turns.
+        let at = try #require(one.projection).spreadIndex
+        #expect(at > 0 ? two.turn(-1) : two.turn(1))
+        #expect(await until(within: 10) { both.allSatisfy { $0.pair.projection?.spreadIndex != at } })
+        #expect(one.projection?.spreadIndex == two.projection?.spreadIndex)
+
+        // Whoever only took part can come back; without the leader it is over.
+        let code = one.code
+        two.leave()
+        #expect(await until(within: 10) { one.phase == .waiting && one.code != nil && one.code != code })
+        try await two.join(code: try #require(one.code))
+        #expect(await until(within: 20) { one.isPaired && two.isPaired })
+        one.leave()
+        #expect(await until(within: 10) { two.status == .ended("left") })
     }
 
     @Test func everyWorkIsReadFromCoverToCoverAndRemembered() async throws {

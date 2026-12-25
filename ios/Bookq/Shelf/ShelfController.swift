@@ -7,6 +7,9 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     var onOpen: ((Work, Spot) -> Void)?
     var onSettings: (() -> Void)?
     var onSignIn: (() -> Void)?
+    var onPair: (() -> Void)?
+    /// The line about the other device was touched.
+    var onPairNote: (() -> Void)?
     var needsSignIn = false { didSet { if isViewLoaded { showNews() } } }
 
     private enum Section: Hashable { case reading, more, works }
@@ -37,6 +40,9 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     private lazy var signIn = UIButton(configuration: .plain(), primaryAction: UIAction { [weak self] _ in self?.onSignIn?() })
     private let empty = UILabel(.text(.body), .quiet, lines: 0)
     private lazy var sort = UIButton.named("並べ替え", "arrow.up.arrow.down") {}
+    private lazy var pairing = UIButton.named("ペアリング", "person.2") { [weak self] in self?.onPair?() }
+    /// How things stand with the other device.
+    private lazy var pairNote = UIButton(configuration: .plain(), primaryAction: UIAction { [weak self] _ in self?.onPairNote?() })
 
     init(account: Account) {
         self.account = account
@@ -47,6 +53,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             if let self, isCutOff != wasCutOff { reload() }
         }
         Preferences.shared.changed.listen(self) { [weak self] in self?.toneChanged() }
+        account.pair.changed.listen(self) { [weak self] in self?.showPair() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -129,8 +136,9 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         field.addAction(UIAction { [weak self] _ in self?.search() }, for: .editingChanged)
         sort.showsMenuAsPrimaryAction = true
         let settings = UIButton.named("設定", "gearshape") { [weak self] in self?.onSettings?() }
-        for b in [sort, settings] { b.setContentHuggingPriority(.required, for: .horizontal) }
-        let row = UIStackView(arrangedSubviews: [field, sort, settings])
+        pairing.accessibilityIdentifier = "pairBtn"
+        for b in [pairing, sort, settings] { b.setContentHuggingPriority(.required, for: .horizontal) }
+        let row = UIStackView(arrangedSubviews: [field, pairing, sort, settings])
         row.spacing = 14
         row.alignment = .center
 
@@ -147,7 +155,10 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         told.spacing = 14
         told.alignment = .center
         for v in [told, news, signIn] { v.isHidden = true }
-        let all = UIStackView(arrangedSubviews: [told, row])
+        pairNote.isHidden = true
+        pairNote.contentHorizontalAlignment = .leading
+        pairNote.accessibilityIdentifier = "pairNote"
+        let all = UIStackView(arrangedSubviews: [told, pairNote, row])
         all.axis = .vertical
         all.spacing = 8
         all.translatesAutoresizingMaskIntoConstraints = false
@@ -169,6 +180,24 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             wide,
         ])
         sortMenu()
+        showPair()
+    }
+
+    private func showPair() {
+        guard isViewLoaded else { return }
+        let pair = account.pair, isOn = pair.member != nil
+        pairing.configuration?.image = UIImage(systemName: isOn ? "person.2.fill" : "person.2")
+        pairing.isEnabled = isOn || account.originals.isOnline
+        var c = UIButton.Configuration.plain()
+        c.contentInsets = .init(top: 6, leading: 0, bottom: 6, trailing: 0)
+        c.baseForegroundColor = .words
+        c.attributedTitle = AttributedString(PairWords.note(pair) ?? "", attributes: AttributeContainer([.font: UIFont.text(.subheadline)]))
+        c.image = UIImage(systemName: "chevron.forward")
+        c.preferredSymbolConfigurationForImage = .init(textStyle: .caption1)
+        c.imagePlacement = .trailing
+        c.imagePadding = 6
+        pairNote.configuration = c
+        pairNote.isHidden = !isOn
     }
 
     private func sortMenu() {
@@ -280,7 +309,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     private var saying: Task<Void, Never>?
 
     /// For a moment, in place of the news.
-    private func say(_ words: String) {
+    func say(_ words: String) {
         saying?.cancel()
         tell(words)
         UIAccessibility.post(notification: .announcement, argument: words)
@@ -327,6 +356,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     private func showNews() {
         let library = account.library
         signIn.isHidden = !needsSignIn
+        showPair()
         guard saying == nil else { return }
         let rest = onDevice.isEmpty ? "" : "。明るい表紙の本は、このまま読めます"
         let words = needsSignIn ? "サインインの期限が切れました\(rest)"

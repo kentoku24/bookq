@@ -17,11 +17,13 @@ final class Account {
     let originals: Originals
     let previews: Previews
     let covers: Covers
+    /// The other device, when two show one book.
+    let pair: PairStore
     private let monitor = NWPathMonitor()
     private var wasOnline = true
     private var closed = false
 
-    init(credentials: Credentials) {
+    init(credentials: Credentials, line: @escaping () -> any PairTransporting = { PairSocket() }) {
         self.credentials = credentials
         server = credentials.server
         client = Client(server: server, bearer: credentials.bearer) { [weak credentials] in
@@ -42,6 +44,16 @@ final class Account {
         originals = Originals(directory: home.appending(path: "pages"), previews: small, store: store, client: client)
         covers = Covers(directory: home.appending(path: "covers"), client: client, originals: originals)
         previews = Previews(directory: small, store: store, client: client, originals: originals, covers: covers)
+        pair = PairStore(url: Self.pairing(at: server), token: { [weak credentials] in
+            // The line outlives the token, but does not begin without one.
+            _ = await credentials?.prolong()
+            return credentials?.bearer.token
+        }, transport: line, load: { [store] in store.value("pair") }, save: { [store] in store.set("pair", $0) })
+        pair.isConcealed = { [library] in library.isBarred($0) }
+        pair.firstPage = { [weak self] in
+            guard let self, let last = library.shelf.reading.first else { return nil }
+            return await reference(to: last.spot)
+        }
 
         monitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
@@ -58,10 +70,17 @@ final class Account {
         keepOnDevice()
     }
 
+    private static func pairing(at server: URL) -> URL {
+        var c = URLComponents(url: server.appending(path: "ws/reader-sync"), resolvingAgainstBaseURL: false)!
+        c.scheme = c.scheme == "http" ? "ws" : "wss"
+        return c.url!
+    }
+
     private func network(_ online: Bool, _ expensive: Bool, _ constrained: Bool) {
         originals.network(online: online, expensive: expensive, constrained: constrained)
         if online, !wasOnline {
             sync.comeForward()
+            pair.hurry()
             Task { await library.refresh() }
             keepOnDevice(after: 1)
         }
@@ -214,6 +233,7 @@ final class Account {
     /// for it. The system gets the rest.
     func leave() {
         sync.leave()
+        pair.active(false)
         isAway = true
         trip += 1
         rounds = 0
@@ -251,6 +271,7 @@ final class Account {
         isAway = false
         trip += 1
         sync.comeForward()
+        pair.active(true)
         Task { await originals.takeBack() }
         Task { await library.refresh() }
         // Whatever was cut short while away.
@@ -264,11 +285,20 @@ final class Account {
         keeping?.cancel()
         monitor.cancel()
         sync.close()
+        pair.close()
         library.close()
         previews.close()
         covers.close()
         originals.close()
         client.cancelAll()
+    }
+
+    /// Why a page is not there yet, once it is worth a word.
+    func excuse(for page: PageRef?, late: Bool) -> String? {
+        if let page, originals.isMissing(page) { return "このページは読み込めませんでした" }
+        if !originals.isOnline { return "圏外です。このページはまだ端末にありません" }
+        if library.isStale || page.map(originals.isStuck) == true { return "サーバーにつながりません。このページはまだ端末にありません" }
+        return late ? "ページが届くのを待っています" : nil
     }
 
     // MARK: Where to start next time
