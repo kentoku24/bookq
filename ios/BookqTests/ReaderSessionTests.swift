@@ -1,5 +1,7 @@
 import BookqCore
 import Combine
+import Observation
+import os
 import UIKit
 import XCTest
 @testable import Bookq
@@ -21,6 +23,7 @@ final class ReaderSessionTests: XCTestCase {
     private var offline: OfflineStore!
     private var pipeline: ImagePipeline!
     private var root: URL!
+    private var snapshotFiles: [URL] = []
 
     override func setUp() async throws {
         StubURLProtocol.reset()
@@ -43,6 +46,8 @@ final class ReaderSessionTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         try? FileManager.default.removeItem(at: root)
+        for file in snapshotFiles { try? FileManager.default.removeItem(at: file) }
+        snapshotFiles = []
         StubURLProtocol.reset()
     }
 
@@ -74,11 +79,20 @@ final class ReaderSessionTests: XCTestCase {
     private func makeSession(_ path: String, api: BookqAPI? = StubURLProtocol.api(),
                              fromStart: Bool = false,
                              external: ExternalDisplayStore? = nil,
-                             engine: RecordingEngine? = nil) -> ReaderSession {
+                             engine: RecordingEngine? = nil,
+                             canOffer: @escaping (String) -> Bool = { _ in true },
+                             workTitle: @escaping (String) -> String = {
+                                 $0.split(separator: "/").last.map(String.init) ?? $0
+                             },
+                             openOther: ((ReaderSession.Offer, ReaderSession.Back) -> Void)? = nil,
+                             returnTo: ((ReaderSession.Back) -> Void)? = nil,
+                             back: ReaderSession.Back? = nil) -> ReaderSession {
         let session = ReaderSession(
             path: path,
             deps: .init(api: api, tree: Self.tree, progress: progress, offline: offline,
-                        originalImages: false, external: external, pipeline: pipeline),
+                        originalImages: false, external: external, pipeline: pipeline,
+                        canOffer: canOffer, workTitle: workTitle,
+                        openOther: openOther, returnTo: returnTo, back: back),
             prefs: prefs, startFromBeginning: fromStart)
         session.engine = engine
         return session
@@ -87,11 +101,45 @@ final class ReaderSessionTests: XCTestCase {
     private func loaded(_ path: String, viewport: CGSize = ReaderSessionTests.portrait,
                         api: BookqAPI? = StubURLProtocol.api(), fromStart: Bool = false,
                         external: ExternalDisplayStore? = nil,
-                        engine: RecordingEngine? = nil) async -> ReaderSession {
+                        engine: RecordingEngine? = nil,
+                        canOffer: @escaping (String) -> Bool = { _ in true },
+                        workTitle: @escaping (String) -> String = {
+                            $0.split(separator: "/").last.map(String.init) ?? $0
+                        },
+                        openOther: ((ReaderSession.Offer, ReaderSession.Back) -> Void)? = nil,
+                        returnTo: ((ReaderSession.Back) -> Void)? = nil,
+                        back: ReaderSession.Back? = nil) async -> ReaderSession {
         let session = makeSession(path, api: api, fromStart: fromStart,
-                                  external: external, engine: engine)
+                                  external: external, engine: engine,
+                                  canOffer: canOffer, workTitle: workTitle,
+                                  openOther: openOther, returnTo: returnTo, back: back)
         await session.load(viewport: viewport)
         return session
+    }
+
+    /// A LibraryStore loaded with this suite's tree from a snapshot, so
+    /// WorkTitle.full(_:in:) resolves the same names as the app.
+    private func makeLibrary() throws -> LibraryStore {
+        let host = "reader-\(UUID().uuidString.lowercased()).test"
+        let treeObj = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(Self.tree))
+        let env: [String: Any] = [
+            "snapshot": ["tree": treeObj, "generation": 1],
+        ]
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                           in: .userDomainMask)[0]
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(LibraryStore.snapshotFileName(host: host))
+        try JSONSerialization.data(withJSONObject: env).write(to: url, options: .atomic)
+        snapshotFiles.append(url)
+        return LibraryStore(api: StubURLProtocol.api(host: host))
+    }
+
+    private func freshProgress() -> ReadingProgressStore {
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        let store = ReadingProgressStore(scopeProvider: { Self.scope })
+        progress = store
+        return store
     }
 
     private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool,
@@ -972,7 +1020,7 @@ final class ReaderSessionTests: XCTestCase {
         progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1)
         s.turn(.next)
         s.close()
-        XCTAssertEqual(progress.entries["Long"]?.page, 3)
+        XCTAssertEqual(progress.entries["Long"]?.page, 8)
     }
 
     /// Opening a book and closing it again still puts it on the shelf.
@@ -1125,6 +1173,236 @@ final class ReaderSessionTests: XCTestCase {
         let mid = try XCTUnwrap(s.thumbnailURL(ofPage: 0, width: 401))
         XCTAssertEqual(mid.query, "w=800")
         XCTAssertEqual(mid.path, "/thumb/Other/p00.jpg")
+    }
+
+    // MARK: - Another device's position (C12..C24)
+
+    /// C12, C13: before the first turn the reader follows a newer page;
+    /// the move itself records nothing and pushes nothing.
+    func testFollowsANewerPageBeforeTheFirstTurn() async {
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let sync = ProgressSync(api: StubURLProtocol.api())
+        sync.sleep = { _ in try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+        progress.attach(sync)
+        defer { sync.reset() }
+        let s = await loaded("Long")
+        XCTAssertEqual(s.currentIdx, 2)
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 7)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7)
+        XCTAssertEqual(progress.entries["Long"]?.ts, 2000)
+        let puts = StubURLProtocol.requests.filter {
+            $0.request.url?.path == "/api/v1/reading-positions"
+                && $0.request.httpMethod == "PUT"
+        }
+        XCTAssertEqual(puts.count, 0)
+    }
+
+    /// C12: a newer position in another chapter of the same work moves
+    /// the open reader there.
+    func testFollowsIntoAnotherChapterOfTheWork() async {
+        let s = await loaded("Lib/Series/ch1")
+        progress.mergeRemote(path: "Lib/Series/ch2", page: 1, total: 2, ts: 2000)
+        XCTAssertEqual(s.counterText, "2 / 2")
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        s.close()
+    }
+
+    /// C14: opened with 最初から読む, a newer page is only offered.
+    func testBookOpenedFromTheStartIsOnlyOffered() async {
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long", fromStart: true)
+        XCTAssertEqual(s.currentIdx, 0)
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 0)
+        XCTAssertEqual(s.offer?.text, "別の端末の続き: Long 8ページへ")
+        s.close()
+    }
+
+    /// C15, C18: after a turn (tap, swipe or scrubber) the page stays and
+    /// the newer position is offered with its label.
+    func testAfterATurnTheNewerPageIsOnlyOffered() async {
+        enum Way { case tap, swipe, scrub }
+        for way in [Way.tap, .swipe, .scrub] {
+            let store = freshProgress()
+            store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+            let s = await loaded("Long")
+            XCTAssertEqual(s.currentIdx, 2)
+            switch way {
+            case .tap: s.turn(.next)
+            case .swipe: s.engineDidSettle(on: 3)
+            case .scrub: s.scrub(to: 3)
+            }
+            XCTAssertEqual(s.currentIdx, 3)
+            store.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+            XCTAssertEqual(s.currentIdx, 3)
+            XCTAssertEqual(s.offer?.text, "別の端末の続き: Long 8ページへ")
+            s.close()
+        }
+    }
+
+    /// C16: older, already-visible and impossible pages change nothing.
+    func testOldOrVisibleOrImpossiblePagesChangeNothing() async {
+        // Older than the newest record of the same work.
+        var store = freshProgress()
+        store.mergeRemote(path: "Lib/Series/ch1", page: 0, total: 3, ts: 2000)
+        var s = await loaded("Lib/Series/ch1")
+        XCTAssertEqual(s.currentIdx, 0)
+        store.mergeRemote(path: "Lib/Series/ch2", page: 1, total: 2, ts: 1500)
+        XCTAssertEqual(s.currentIdx, 0)
+        XCTAssertNil(s.offer)
+        s.close()
+
+        // A page already on the visible spread (landscape pages 2 and 3).
+        store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        s = await loaded("Long", viewport: Self.landscape)
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], [2, 3])
+        XCTAssertEqual(s.currentIdx, 2)
+        store.mergeRemote(path: "Long", page: 3, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertNil(s.offer)
+        s.close()
+
+        // A page number past the end of the chapter.
+        store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        s = await loaded("Long")
+        XCTAssertEqual(s.currentIdx, 2)
+        store.mergeRemote(path: "Long", page: 10, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertNil(s.offer)
+        s.close()
+    }
+
+    /// C17, C18: another work is offered only when newer than every record
+    /// on the device; tapping it is left to the screen.
+    func testAnotherWorkIsOfferedOnlyWhenNewest() async throws {
+        let library = try makeLibrary()
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 0, total: 10, ts: 1000)
+        var opens: [String] = []
+        let s = await loaded(
+            "Long",
+            workTitle: { WorkTitle.full($0, in: library) },
+            openOther: { offer, _ in opens.append(offer.path) })
+        XCTAssertEqual(s.currentIdx, 0)
+
+        store.mergeRemote(path: "Other", page: 2, total: 4, ts: 500)
+        XCTAssertNil(s.offer)
+
+        store.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000)
+        XCTAssertEqual(s.offer?.text, "別の端末の続き: Other 3ページへ")
+
+        store.mergeRemote(path: "Lib/Series/ch2", page: 1, total: 2, ts: 3000)
+        XCTAssertEqual(s.offer?.text, "別の端末の続き: Series ch2 2ページへ")
+        XCTAssertTrue(opens.isEmpty, "offering does not open anything by itself")
+        s.close()
+    }
+
+    /// C19, C22: tapping the offer moves there and shows "戻る"; tapping
+    /// "戻る" comes back and records the page with a ts newer than the
+    /// offered record.
+    func testTheOfferLeadsThereAndBack() async {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long")
+        s.turn(.next)
+        store.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.offer?.text, "別の端末の続き: Long 8ページへ")
+        XCTAssertEqual(s.currentIdx, 3)
+
+        s.acceptOffer()
+        XCTAssertEqual(s.currentIdx, 7)
+        XCTAssertNil(s.offer)
+        XCTAssertEqual(s.returnOffer?.text, "Long 4ページへ戻る")
+
+        s.acceptReturn()
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertEqual(store.entries["Long"]?.page, 3)
+        XCTAssertGreaterThan(store.entries["Long"]?.ts ?? 0, 2000)
+        s.close()
+    }
+
+    /// C20: the offer goes away on the ninth turn after it appeared.
+    func testTheOfferGoesAtTheNinthTurn() async {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long")
+        s.turn(.next)
+        store.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertNotNil(s.offer)
+        for i in 0..<8 {
+            s.turn(i % 2 == 0 ? .next : .previous)
+        }
+        XCTAssertNotNil(s.offer, "still there after 8 turns")
+        s.turn(.next)
+        XCTAssertNil(s.offer, "gone on the 9th turn")
+        s.close()
+    }
+
+    /// C21: offers and "戻る" disappear when the book cannot be opened;
+    /// clearing the offer notifies an observation reader once.
+    func testAnOfferForAHiddenOrMissingBookIsDropped() async {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        var canOpenOther = false
+        var canOpenLong = true
+        let s = await loaded(
+            "Long",
+            canOffer: { path in path == "Other" ? canOpenOther
+                : path == "Long" ? canOpenLong : true })
+        XCTAssertEqual(s.currentIdx, 2)
+
+        store.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000)
+        XCTAssertNil(s.offer, "cannot open it → no offer")
+
+        canOpenOther = true
+        store.mergeRemote(path: "Other", page: 2, total: 4, ts: 3000)
+        XCTAssertNotNil(s.offer)
+        XCTAssertEqual(s.offer?.text, "別の端末の続き: Other 3ページへ")
+
+        let onChangeCalls = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = s.offer
+        } onChange: {
+            onChangeCalls.withLock { $0 += 1 }
+        }
+        canOpenOther = false
+        s.recheckOffers()
+        XCTAssertNil(s.offer)
+        XCTAssertEqual(onChangeCalls.withLock { $0 }, 1)
+        s.close()
+
+        // A work opened from Long's offer: hiding Long drops "戻る".
+        let other = await loaded(
+            "Other",
+            canOffer: { path in path == "Long" ? canOpenLong : true },
+            back: .init(path: "Long", page: 2, total: 10))
+        XCTAssertNotNil(other.returnOffer)
+        canOpenLong = false
+        other.recheckOffers()
+        XCTAssertNil(other.returnOffer)
+        other.close()
+    }
+
+    /// C23: turning forward settles the new place and clears "戻る"; a
+    /// turn back keeps it.
+    func testReadingOnSettlesTheNewPlace() async {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long")
+        store.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 7)
+        XCTAssertNotNil(s.returnOffer)
+        s.turn(.previous)
+        XCTAssertEqual(s.currentIdx, 6)
+        XCTAssertNotNil(s.returnOffer, "a turn back keeps 戻る")
+        s.turn(.next)
+        XCTAssertEqual(s.currentIdx, 7)
+        XCTAssertNil(s.returnOffer, "reading on clears 戻る")
+        s.close()
     }
 }
 

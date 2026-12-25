@@ -20,6 +20,9 @@ final class AppModel: ObservableObject {
     /// Kept across session expiry: re-login returns to `.ready` and the
     /// host re-presents the reader at its saved page.
     @Published var openReader: ReaderPresentation?
+    /// Where "戻る" goes when a reader was opened from another work's
+    /// offered position (C24). One target; cleared when the reader closes.
+    private(set) var readerBack: ReaderSession.Back?
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
@@ -455,15 +458,35 @@ final class AppModel: ObservableObject {
     }
 
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
-                             tappedAt: CFTimeInterval? = nil) {
+                             tappedAt: CFTimeInterval? = nil,
+                             back: ReaderSession.Back? = nil) {
         readerZoomSource = sourceID
+        readerBack = back
         openReader = .solo(path: path, fromStart: fromStart)
         if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
+    }
+
+    /// The reader asked to open another work from its "別の端末の続き" offer
+    /// (C19/C24). `back` is the position to come back to.
+    func openFromElsewhere(_ path: String, back: ReaderSession.Back) {
+        guard online.isOnline || library?.workReadable(path) == true else {
+            showNotice("オフラインのため読めません", isError: true)
+            return
+        }
+        guard visibility.guardPath(path) != .hidden else { return }
+        presentSolo(path, fromStart: false, sourceID: nil, back: back)
+    }
+
+    /// Tap on "戻る" in a work opened from another work's offer (C24):
+    /// reopen the earlier work at its stored position.
+    func returnToEarlierWork(_ back: ReaderSession.Back) {
+        presentSolo(back.path, fromStart: false, sourceID: nil, back: nil)
     }
 
     /// The solo cover was dismissed (close button or system gesture).
     func closeSoloReader() {
         openReader = nil
+        readerBack = nil
     }
 
     /// The paired cover was dismissed by hand — remember its epoch.

@@ -153,6 +153,7 @@ struct MainTabView: View {
         switch p {
         case .solo(let path, let fromStart):
             ReaderScreen(path: path, startFromBeginning: fromStart)
+                .id(p.id)
                 .modifier(ReaderZoomTransition(
                     sourceID: model.readerZoomSource,
                     namespace: reduceMotion ? nil : zoomNamespace))
