@@ -69,12 +69,17 @@ enum Server {
         c.queryItems = query.isEmpty ? nil : query
         var r = URLRequest(url: c.url!)
         r.httpMethod = method
+        r.timeoutInterval = 15
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.setValue("Bearer \(UITestSupport.token)",
                    forHTTPHeaderField: "Authorization")
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         r.httpBody = body
-        let (d, answer) = try await URLSession.shared.data(for: r)
+        // A dedicated ephemeral session: the other device in the test
+        // process holds a WebSocket on URLSession.shared to the same host.
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (d, answer) = try await session.data(for: r)
         guard (answer as? HTTPURLResponse)?.statusCode ?? 0 < 300 else {
             throw URLError(.badServerResponse)
         }

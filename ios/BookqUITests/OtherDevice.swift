@@ -3,9 +3,14 @@ import Foundation
 /// A second device in a pair, as far as the server can tell. It takes
 /// part, says READY when a manifest arrives, can create a pair or join
 /// one, can lose its line and RESUME, and can leave.
-@MainActor
-final class OtherDevice {
+///
+/// Its WebSocket loop is deliberately independent of the main actor: it
+/// must answer server PINGs and approve a JOIN_REQUEST while XCUITest is
+/// blocked in a synchronous query on the test's main thread.
+final class OtherDevice: @unchecked Sendable {
     private let serverURL: URL
+    private let lock = NSLock()
+
     private var line: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var generation = 0
@@ -16,19 +21,27 @@ final class OtherDevice {
     private var resumeToken: String?
     private var role: String?
     private var relay: String?
-    private(set) var code: String?
-    /// Where the pair is, by the server's last word.
-    private(set) var state: [String: Any] = [:]
-    private(set) var stateGeneration = 0
+    private var _code: String?
+    private var _state: [String: Any] = [:]
+    private var _stateGeneration = 0
 
     private var waiters: [String: CheckedContinuation<[String: Any], Never>] = [:]
     private var chunkKey = ""
     private var chunkParts: [String?] = []
     private var manifestChapters: [String: String] = [:]
 
-    var phase: String? { state["phase"] as? String }
-    var spread: String? { state["spreadId"] as? String }
-    var workEpoch: Int? { state["workEpoch"] as? Int }
+    var code: String? { locked { _code } }
+    var phase: String? { locked { _state["phase"] as? String } }
+    var spread: String? { locked { _state["spreadId"] as? String } }
+    var workEpoch: Int? { locked { _state["workEpoch"] as? Int } }
+    var stateGeneration: Int { locked { _stateGeneration } }
+    var state: [String: Any] { locked { _state } }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
 
     private static func endpoint() throws -> URL {
         guard var c = URLComponents(string: UITestSupport.serverURL) else {
@@ -83,26 +96,29 @@ final class OtherDevice {
                    forHTTPHeaderField: "Authorization")
         let task = URLSession.shared.webSocketTask(with: r)
         task.maximumMessageSize = 1 << 24
-        line = task
-        generation += 1
-        let gen = generation
-        greeted = false
-        receiveTask = Task { [weak self, weak task] in
+        let gen = locked { () -> Int in
+            line = task
+            generation += 1
+            greeted = false
+            return generation
+        }
+        receiveTask = Task.detached { [weak self, weak task] in
             while !Task.isCancelled {
                 guard let self, let task else { return }
-                guard let text = await self.next(task) else { return }
-                guard gen == self.generation else { return }
+                guard let text = await Self.next(task) else { return }
+                let current = self.locked { gen == self.generation }
+                guard current else { return }
                 self.hear(text)
             }
         }
         task.resume()
         let deadline = Date().addingTimeInterval(10)
-        while !greeted && Date() < deadline {
+        while !locked({ greeted }) && Date() < deadline {
             try? await Task.sleep(for: .milliseconds(30))
         }
     }
 
-    private func next(_ task: URLSessionWebSocketTask) async -> String? {
+    private static func next(_ task: URLSessionWebSocketTask) async -> String? {
         do {
             while true {
                 switch try await task.receive() {
@@ -118,15 +134,20 @@ final class OtherDevice {
     }
 
     private func closeCurrentLine() {
-        generation += 1
-        receiveTask?.cancel()
-        receiveTask = nil
-        line?.cancel(with: .normalClosure, reason: nil)
-        line = nil
-        greeted = false
-        let ws = waiters
-        waiters.removeAll()
-        for c in ws.values { c.resume(returning: [:]) }
+        let (task, waiting): (URLSessionWebSocketTask?, [CheckedContinuation<[String: Any], Never>]) =
+            locked {
+                generation += 1
+                receiveTask?.cancel()
+                receiveTask = nil
+                let t = line
+                line = nil
+                greeted = false
+                let ws = Array(waiters.values)
+                waiters.removeAll()
+                return (t, ws)
+            }
+        task?.cancel(with: .normalClosure, reason: nil)
+        for c in waiting { c.resume(returning: [:]) }
     }
 
     /// Lose the line without saying LEAVE — the server holds the seat for
@@ -139,7 +160,8 @@ final class OtherDevice {
     func resume() async throws {
         let before = stateGeneration
         await connectLine()
-        guard let memberId, let resumeToken else {
+        let creds = locked { (memberId, resumeToken) }
+        guard let memberId = creds.0, let resumeToken = creds.1 else {
             throw URLError(.badServerResponse)
         }
         let ack = await ask("RESUME", [
@@ -157,11 +179,12 @@ final class OtherDevice {
 
     func leave() {
         say("LEAVE", [:])
-        let task = line
-        Task { @MainActor [weak self] in
+        let task = locked { line }
+        Task.detached { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
-            guard let self, self.line === task else { return }
-            self.closeCurrentLine()
+            guard let self else { return }
+            let same = self.locked { self.line === task }
+            if same { self.closeCurrentLine() }
         }
     }
 
@@ -169,7 +192,8 @@ final class OtherDevice {
 
     /// Share a work (leader only). `page` is a file name in `folder`.
     func openWork(folder: String, page: String) async throws {
-        let mv = state["manifestVersion"] as? Int ?? 0
+        let before = stateGeneration
+        let mv = locked { _state["manifestVersion"] as? Int ?? 0 }
         let ack = await ask("OPEN_WORK", [
             "folder": folder,
             "page": ["folder": folder, "name": page],
@@ -178,23 +202,26 @@ final class OtherDevice {
         guard ack["type"] as? String == "ACK" else {
             throw URLError(.badServerResponse)
         }
-        guard await sees({ $0.phase == "reading" }, timeout: 20) else {
+        guard await sees({ $0.stateGeneration > before &&
+            $0.phase == "reading" }, timeout: 20) else {
             throw URLError(.timedOut)
         }
     }
 
     func turn(_ delta: Int) {
-        let from = (state["spreadId"] as? String).flatMap {
-            manifestChapters[$0]
+        let info = locked {
+            (_state["spreadId"] as? String,
+             _state["manifestVersion"] as? Int ?? 0)
         }
+        let from = info.0.flatMap { manifestChapters[$0] }
         say("TURN", [
             "delta": delta, "crossChapter": true,
             "fromChapter": from ?? NSNull(),
-            "manifestVersion": state["manifestVersion"] as? Int ?? 0,
+            "manifestVersion": info.1,
         ])
     }
 
-    func sees(_ isSo: @escaping (OtherDevice) -> Bool,
+    func sees(_ isSo: @escaping @Sendable (OtherDevice) -> Bool,
               timeout: TimeInterval = 15) async -> Bool {
         let end = Date().addingTimeInterval(timeout)
         while !isSo(self) {
@@ -212,29 +239,35 @@ final class OtherDevice {
     ]
 
     private func adoptBind(_ data: [String: Any]) {
-        if let s = data["sessionId"] as? String { session = s }
-        if let m = data["memberId"] as? String { memberId = m }
-        if let r = data["role"] as? String { role = r }
-        if let t = data["resumeToken"] as? String { resumeToken = t }
-        if let c = data["code"] as? String { code = c }
+        locked {
+            if let s = data["sessionId"] as? String { session = s }
+            if let m = data["memberId"] as? String { memberId = m }
+            if let r = data["role"] as? String { role = r }
+            if let t = data["resumeToken"] as? String { resumeToken = t }
+            if let c = data["code"] as? String { _code = c }
+        }
     }
 
     private func makeFrame(_ type: String, _ payload: [String: Any],
                            rid: String, epoch: Int? = nil) -> [String: Any] {
         var payload = payload
-        if let relay, Self.sequenced.contains(type) {
+        let snapshot = locked {
+            (relay, session, _state["workEpoch"] as? Int ?? 0,
+             _state["revision"] as? Int ?? 0)
+        }
+        if let relay = snapshot.0, Self.sequenced.contains(type) {
             payload["relayEpoch"] = relay
         }
         let sid: Any
         if type == "CREATE" || type == "JOIN" || type == "MATCH" {
             sid = NSNull()
         } else {
-            sid = session ?? NSNull()
+            sid = snapshot.1 ?? NSNull()
         }
         return [
             "v": 1, "requestId": rid, "sessionId": sid,
-            "workEpoch": epoch ?? state["workEpoch"] as? Int ?? 0,
-            "baseRevision": state["revision"] as? Int ?? 0,
+            "workEpoch": epoch ?? snapshot.2,
+            "baseRevision": snapshot.3,
             "type": type, "payload": payload,
         ]
     }
@@ -245,13 +278,12 @@ final class OtherDevice {
         let frame = makeFrame(type, payload, rid: rid)
         let result: [String: Any] = await withCheckedContinuation {
             (cont: CheckedContinuation<[String: Any], Never>) in
-            waiters[rid] = cont
-            Task { @MainActor [weak self] in
+            locked { waiters[rid] = cont }
+            Task.detached { [weak self] in
                 try? await Task.sleep(for: .seconds(15))
                 guard let self else { return }
-                if let c = self.waiters.removeValue(forKey: rid) {
-                    c.resume(returning: [:])
-                }
+                let c = self.locked { self.waiters.removeValue(forKey: rid) }
+                c?.resume(returning: [:])
             }
             sendFrame(frame)
         }
@@ -267,7 +299,7 @@ final class OtherDevice {
     private func sendFrame(_ frame: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: frame),
               let text = String(data: data, encoding: .utf8) else { return }
-        guard let line else {
+        guard let line = locked({ line }) else {
             // A cut line must not swallow frames meant for the new one.
             return
         }
@@ -281,24 +313,27 @@ final class OtherDevice {
               let type = f["type"] as? String else { return }
         switch type {
         case "HELLO":
-            greeted = true
+            locked { greeted = true }
         case "PING":
             sendFrame(["v": 1, "type": "PONG",
                        "seq": f["seq"] ?? NSNull()])
         case "ACK", "REJECT":
-            if let rid = f["requestId"] as? String,
-               let cont = waiters.removeValue(forKey: rid) {
-                cont.resume(returning: f)
+            if let rid = f["requestId"] as? String {
+                let c = locked { waiters.removeValue(forKey: rid) }
+                c?.resume(returning: f)
             }
         case "MEMBER_EPOCH":
-            relay = f["relayEpoch"] as? String
+            locked { relay = f["relayEpoch"] as? String }
         case "JOIN_REQUEST":
-            if role == "leader", let id = f["memberId"] as? String {
+            let r = locked { role }
+            if r == "leader", let id = f["memberId"] as? String {
                 say("APPROVE", ["memberId": id])
             }
         case "STATE":
-            state = f
-            stateGeneration += 1
+            locked {
+                _state = f
+                _stateGeneration += 1
+            }
         case "MANIFEST":
             collectManifest(f)
         default:
@@ -311,30 +346,35 @@ final class OtherDevice {
               let index = f["index"] as? Int, let count = f["count"] as? Int,
               let text = f["data"] as? String,
               let epoch = f["workEpoch"] as? Int,
-              let mv = f["manifestVersion"] as? Int else { return }
-        let key = "\(epoch)|\(mv)"
-        if chunkKey != key || chunkParts.count != count {
-            chunkKey = key
-            chunkParts = [String?](repeating: nil, count: count)
+              let mv = f["manifestVersion"] as? Int,
+              index >= 0, index < count else { return }
+        let complete = locked { () -> String? in
+            let key = "\(epoch)|\(mv)"
+            if chunkKey != key || chunkParts.count != count {
+                chunkKey = key
+                chunkParts = [String?](repeating: nil, count: count)
+            }
+            chunkParts[index] = text
+            let parts = chunkParts.compactMap { $0 }
+            guard parts.count == count else { return nil }
+            chunkKey = ""
+            chunkParts = []
+            return parts.joined()
         }
-        guard index >= 0, index < count else { return }
-        chunkParts[index] = text
-        let parts = chunkParts.compactMap { $0 }
-        guard parts.count == count else { return }
-        let joined = parts.joined()
+        guard let joined = complete else { return }
         if let data = joined.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data)
                     as? [String: Any],
            let spreads = obj["spreadTable"] as? [[String: Any]] {
-            for s in spreads {
-                if let id = s["id"] as? String,
-                   let folder = s["chapterFolder"] as? String {
-                    manifestChapters[id] = folder
+            locked {
+                for s in spreads {
+                    if let id = s["id"] as? String,
+                       let folder = s["chapterFolder"] as? String {
+                        manifestChapters[id] = folder
+                    }
                 }
             }
         }
-        chunkKey = ""
-        chunkParts = []
         say("READY", ["manifestVersion": mv], epoch: epoch)
     }
 }

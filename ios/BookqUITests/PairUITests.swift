@@ -9,7 +9,6 @@ final class PairUITests: XCTestCase {
     private var others: [OtherDevice] = []
 
     override func setUp() async throws {
-        continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         try await Server.forget()
         try? await Server.setHidden("Other", hidden: false)
@@ -39,10 +38,21 @@ final class PairUITests: XCTestCase {
                          "pair sheet did not open")
     }
 
-    private func waitPairSheetGone() {
-        let nav = app.navigationBars["ペアリング"].firstMatch
-        let gone = nav.waitForNonExistence(timeout: 15)
-        XCTAssertTrue(gone, "pair sheet did not close")
+    /// Async on purpose: the leader-side OtherDevice lives in this test
+    /// process, so it must get main-actor turns to approve the join.
+    private func waitPairSheetGone() async {
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            let present = app.navigationBars["ペアリング"].exists ||
+                app.buttons["コードを発行する"].exists ||
+                app.buttons["参加する"].exists ||
+                app.buttons["ペアを解除"].exists ||
+                app.textFields["6桁のコード"].exists
+            if !present { return }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        app.attachUIState()
+        XCTFail("pair sheet did not close")
     }
 
     private func issueCode() async -> String {
@@ -88,7 +98,7 @@ final class PairUITests: XCTestCase {
 
     private func expectPairPage(_ prefix: String, timeout: TimeInterval = 20,
                                 file: StaticString = #filePath,
-                                line: UInt = #line) {
+                                line: UInt = #line) async {
         let page = element("pairPage")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -96,7 +106,7 @@ final class PairUITests: XCTestCase {
                value.hasPrefix(prefix) {
                 return
             }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            try? await Task.sleep(for: .milliseconds(100))
         }
         app.attachUIState()
         let value = page.exists ? (page.value as? String ?? "-") : "missing"
@@ -106,12 +116,12 @@ final class PairUITests: XCTestCase {
 
     private func expectReaderCounter(_ text: String, timeout: TimeInterval = 60,
                                      file: StaticString = #filePath,
-                                     line: UInt = #line) {
+                                     line: UInt = #line) async {
         let counter = app.staticTexts["readerCounter"].firstMatch
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if counter.exists, counter.label == text { return }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            try? await Task.sleep(for: .milliseconds(100))
         }
         app.attachUIState()
         XCTFail("readerCounter never read '\(text)' (was '\(counter.exists ? counter.label : "missing")')",
@@ -125,12 +135,14 @@ final class PairUITests: XCTestCase {
         let code = await issueCode()
         let other = try await OtherDevice(joining: code)
         others.append(other)
-        waitPairSheetGone()
+        await waitPairSheetGone()
         // The leader is on the shelf, with no shared book yet.
         app.assertExists(app.buttons["pairBanner"].firstMatch, within: 15)
 
         selectWork("Series/vol1")
         await expectPairPage("1 / ")
+        let ready = await other.sees { $0.phase == "reading" }
+        XCTAssertTrue(ready, "the pair never reached reading")
         let firstSpread = other.spread
         // Left edge zone = next page for the leader.
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
@@ -161,11 +173,13 @@ final class PairUITests: XCTestCase {
         let code = await issueCode()
         let other = try await OtherDevice(joining: code)
         others.append(other)
-        waitPairSheetGone()
+        await waitPairSheetGone()
         app.assertExists(app.buttons["pairBanner"].firstMatch, within: 15)
 
         selectWork("Series/vol1")
         await expectPairPage("1 / ")
+        let ready = await other.sees { $0.phase == "reading" }
+        XCTAssertTrue(ready, "the pair never reached reading")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
         await expectPairPage("2 / ")
 
@@ -184,6 +198,8 @@ final class PairUITests: XCTestCase {
         app.terminate()
         UITestSupport.launch(app, reset: false)
         await expectPairPage("1 / ", timeout: 30)
+        let resumed = await other.sees { $0.phase == "reading" }
+        XCTAssertTrue(resumed, "the resumed pair never reached reading")
         let before = other.spread
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
         let moved = await other.sees { $0.spread != before }
@@ -203,7 +219,7 @@ final class PairUITests: XCTestCase {
         others.append(other)
         let code = try XCTUnwrap(other.code)
         join(code: code)
-        waitPairSheetGone()
+        await waitPairSheetGone()
 
         try await other.openWork(folder: "Series/vol1", page: "p00.jpg")
         await expectPairPage("1 / ", timeout: 20)
@@ -247,7 +263,7 @@ final class PairUITests: XCTestCase {
 
         app.assertExists(app.buttons["tile:Series"].firstMatch, within: 20)
         selectWork("Series/vol1")
-        expectReaderCounter("1 / 3")
+        await expectReaderCounter("1 / 3")
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(other.workEpoch, epochBefore,
                        "the follower's solo read changed the pair's book")
