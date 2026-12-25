@@ -9,6 +9,7 @@ final class PairUITests: XCTestCase {
     private var others: [OtherDevice] = []
 
     override func setUp() async throws {
+        continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         try await Server.forget()
         try? await Server.setHidden("Other", hidden: false)
