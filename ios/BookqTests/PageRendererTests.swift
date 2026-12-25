@@ -22,6 +22,11 @@ final class PageRendererTests: XCTestCase {
         }
     }
 
+    /// A picture of the wrong size has no pixels where the next check looks.
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+    }
+
     // MARK: - Pictures
 
     private func image(width: Int, height: Int, _ pixel: (Int, Int) -> Pixel) throws -> CGImage {
@@ -155,6 +160,88 @@ final class PageRendererTests: XCTestCase {
         XCTAssertEqual(row[20], 64)
         XCTAssertEqual(row[160], 192)
     }
+
+    /// A scan three times the frame each way: the part asked for, in its
+    /// place and as sharp as the filter makes it.
+    func testALargeScanIsReducedInPlace() throws {
+        let page = try file(image(width: 600, height: 900) { x, y in
+            guard (60..<540).contains(x), (90..<810).contains(y) else { return .red }
+            let value: UInt8 = (x < 300) == (y < 450) ? 64 : 192
+            return Pixel(red: value, green: value, blue: value)
+        })
+        let crop = PageCrop(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        let decoded = try decode(page, width: 160, height: 240, crop: crop)
+        XCTAssertEqual(decoded.pixelSize, CGSize(width: 160, height: 240))
+        XCTAssertEqual(decoded.crop, crop)
+        let drawn = try pixels(decoded)
+        for (x, y) in [(3, 3), (156, 3), (3, 236), (156, 236)] {
+            let value: UInt8 = (x < 80) == (y < 120) ? 64 : 192
+            XCTAssertTrue(drawn[y][x].isNear(Pixel(red: value, green: value, blue: value),
+                                             within: 2), "\(drawn[y][x]) at \(x),\(y)")
+        }
+        // The panels meet between 79 and 80, and between 119 and 120.
+        let row = drawn[60].map { Int($0.green) }, column = drawn.map { Int($0[40].green) }
+        XCTAssertLessThan(row[79], 128)
+        XCTAssertGreaterThan(row[80], 128)
+        XCTAssertLessThan(column[119], 128)
+        XCTAssertGreaterThan(column[120], 128)
+
+        // Lines four pixels wide stand out as they do when the whole scan
+        // goes through the filter (51 and 205). ImageIO on its own, straight
+        // to this size, greys them (66 and 190).
+        let lines = try file(image(width: 600, height: 60) { x, _ in
+            let value: UInt8 = x % 8 < 4 ? 64 : 192
+            return Pixel(red: value, green: value, blue: value)
+        })
+        let fine = try pixels(decode(lines, width: 200, height: 20))[10][50..<150].map(\.green)
+        XCTAssertLessThan(try XCTUnwrap(fine.min()), 58)
+        XCTAssertGreaterThan(try XCTUnwrap(fine.max()), 198)
+    }
+
+    // MARK: - Kinds of pictures
+
+    /// Most scans have no colours at all, and a bitmap for the screen does.
+    func testAGreyPageIsDrawn() throws {
+        let bytes = Data((0..<60 * 90).map { $0 % 60 < 30 ? 0 : 255 })
+        let grey = try XCTUnwrap(CGImage(
+            width: 60, height: 90, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: 60,
+            space: XCTUnwrap(CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: XCTUnwrap(CGDataProvider(data: bytes as CFData)), decode: nil,
+            shouldInterpolate: false, intent: .defaultIntent))
+        let crop = PageCrop(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        let decoded = try decode(file(grey), width: 96, height: 144, crop: crop)
+        XCTAssertEqual(decoded.pixelSize, CGSize(width: 96, height: 144))
+        XCTAssertEqual(decoded.crop, crop)
+        let drawn = try pixels(decoded)
+        XCTAssertEqual(drawn[72][10], Pixel(red: 0, green: 0, blue: 0))
+        XCTAssertEqual(drawn[72][85], Pixel(red: 255, green: 255, blue: 255))
+        // However ImageIO hands it over.
+        let direct = try XCTUnwrap(PageRenderer.draw(grey, crop: .whole, width: 120, height: 180))
+        XCTAssertEqual(try pixels(direct)[90][110], Pixel(red: 255, green: 255, blue: 255))
+    }
+
+    func testATransparentPageLiesOnWhite() throws {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 60, height: 90, bitsPerComponent: 8, bytesPerRow: 0,
+            space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 30, height: 90))
+        let page = try file(XCTUnwrap(context.makeImage()))
+        let crop = PageCrop(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        // Copied and scaled.
+        for (width, height) in [(48, 72), (96, 144)] {
+            let decoded = try decode(page, width: width, height: height, crop: crop)
+            XCTAssertEqual(decoded.pixelSize, CGSize(width: width, height: height))
+            XCTAssertEqual(decoded.crop, crop)
+            let row = try pixels(decoded)[height / 2]
+            XCTAssertEqual(row[5], .blue)
+            XCTAssertEqual(row[width - 6], Pixel(red: 255, green: 255, blue: 255))
+        }
+    }
+
+    // MARK: - Turned pictures
 
     func testTheCropFollowsTheUprightPicture() throws {
         // Orientation 6 is turned to the right: its left half ends up on top.

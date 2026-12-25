@@ -560,8 +560,9 @@ final class ReaderUITests: XCTestCase {
         // The element is the whole row; the switch itself lies inside it.
         let knob = toggle.switches.firstMatch
         (knob.exists ? knob : toggle).tap()
-        let off = expectation(for: NSPredicate(format: "value == '0'"), evaluatedWith: toggle)
-        wait(for: [off], timeout: 10)
+        let off = app.switches.matching(NSPredicate(
+            format: "identifier == %@ AND value == '0'", "readerPrefTrimsMargins")).firstMatch
+        app.assertExists(off, within: 10, "the margin setting did not turn off")
 
         app.terminate()
         UITestSupport.launch(app, reset: false)

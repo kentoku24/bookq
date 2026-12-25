@@ -64,6 +64,9 @@ final class PageTrimTests: XCTestCase {
         }
         check(mixed(narrow: 2), 0.085, 0.065, 0.085, 0.065)
         check(mixed(narrow: 3), 0.035, 0.065, 0.085, 0.065)
+        // Half a percent is no margin, and says nothing about the others.
+        narrow.left = 0.005
+        check(mixed(narrow: 3), 0.085, 0.065, 0.085, 0.065)
 
         let wide = PageMargins(left: 0.3, top: 0.3, right: 0.3, bottom: 0.3)
         check(PageTrim(facts: facts(Array(repeating: wide, count: 10))).limit,
@@ -191,9 +194,9 @@ final class PageTrimTests: XCTestCase {
         let square = CGSize(width: 1000, height: 1024)
         XCTAssertEqual(single(source(), in: square, gap: 0, amongPairs: true),
                        single(source(), in: square, gap: 0))
-        let double = source(aspectRatio: 1.4)
-        XCTAssertEqual(single(double, in: tablet, gap: 0, amongPairs: true),
-                       single(double, in: tablet, gap: 0))
+        let double = source(aspectRatio: 1.2), phone = CGSize(width: 844, height: 390)
+        XCTAssertEqual(single(double, in: phone, gap: 0, amongPairs: true),
+                       single(double, in: phone, gap: 0))
     }
 
     // MARK: - Nothing cut
