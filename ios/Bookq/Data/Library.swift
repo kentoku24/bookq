@@ -91,6 +91,14 @@ final class Library {
         await refresh()
     }
 
+    /// The reader looks for books that were just put into the folders. The
+    /// server goes through them only when it is told to. False when it did not.
+    func lookForMore() async -> Bool {
+        let done = (try? await client.rescan()) != nil
+        await refreshAfterChange()
+        return done
+    }
+
     /// The network can be up while the server is out of reach (Tailscale off,
     /// the server restarting), and nothing announces its return.
     private func tryAgain() {

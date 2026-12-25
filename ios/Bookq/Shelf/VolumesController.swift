@@ -14,6 +14,15 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
     private var usage: [LibraryPath: (files: Int, bytes: Int)] = [:]
     private var kept: Set<LibraryPath> = []
     private var shelf: Shelf
+    /// What a row says.
+    private struct Line: Equatable {
+        var state: String
+        /// Without one the volume cannot be opened.
+        var action: String?
+        var isCurrent: Bool
+    }
+    /// As the table shows them.
+    private var lines: [[Line]] = []
     private let more = UIButton()
     private lazy var read = UIButton(primaryAction: UIAction { [weak self] _ in
         guard let self, let s = shelf.start(work) else { return }
@@ -210,7 +219,17 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
             // Read on elsewhere in the meantime?
             shelf = account.library.shelf
             nameRead()
-            table.reloadData()
+            let old = lines
+            lines = rows.map { $0.map(line) }
+            if old.isEmpty {
+                table.reloadData()
+            } else {
+                // Reloading would hand the cells out anew, and a finger that
+                // is on a button would lose it.
+                table.reconfigureRows(at: lines.enumerated().flatMap { s, r in
+                    r.indices.filter { r[$0] != old[s][$0] }.map { IndexPath(row: $0, section: s) }
+                })
+            }
             let menu = menu()
             more.menu = menu
             more.isHidden = menu.children.isEmpty
@@ -239,14 +258,8 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         return v
     }
 
-    func tableView(_ t: UITableView, cellForRowAt i: IndexPath) -> UITableViewCell {
-        let cell = t.dequeueReusableCell(withIdentifier: "volume", for: i) as! VolumeCell
-        let b = rows[i.section][i.row]
-        cell.accessibilityIdentifier = "volume:\(b.label)"
-        guard !b.isDamaged else {
-            cell.show(b, state: "ファイルが壊れていて開けません", action: nil, current: false, account.covers)
-            return cell
-        }
+    private func line(_ b: BookSummary) -> Line {
+        guard !b.isDamaged else { return Line(state: "ファイルが壊れていて開けません", action: nil, isCurrent: false) }
         let o = account.originals
         let waiting = !o.isOnline || account.library.isStale ? "つながるとダウンロードします" : o.isWaitingForWiFi ? "Wi-Fi につながるとダウンロードします"
             : o.isCramped ? "空き容量が足りません" : "ダウンロード中"
@@ -255,8 +268,14 @@ final class VolumesController: UIViewController, UITableViewDataSource, UITableV
         let state = whole ? "\(read ?? "\(b.pages)ページ")   \(kept.contains(b.path) ? "ダウンロード済み" : "圏外でも読めます")"
             : kept.contains(b.path) ? [read, "\(waiting) \(files) / \(b.pages)"].compactMap { $0 }.joined(separator: "\n")
             : read ?? "\(b.pages)ページ"
-        cell.show(b, state: state, action: !kept.contains(b.path) ? "ダウンロード" : whole ? "削除" : "やめる",
-                  current: current == b.path, account.covers)
+        return Line(state: state, action: !kept.contains(b.path) ? "ダウンロード" : whole ? "削除" : "やめる", isCurrent: current == b.path)
+    }
+
+    func tableView(_ t: UITableView, cellForRowAt i: IndexPath) -> UITableViewCell {
+        let cell = t.dequeueReusableCell(withIdentifier: "volume", for: i) as! VolumeCell
+        let b = rows[i.section][i.row], l = line(b)
+        cell.accessibilityIdentifier = "volume:\(b.label)"
+        cell.show(b, state: l.state, action: l.action, current: l.isCurrent, account.covers)
         cell.onKeep = { [weak self] in self.map { $0.keep([b.path], !$0.kept.contains(b.path)) } }
         return cell
     }

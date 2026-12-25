@@ -1,0 +1,121 @@
+import BookqCore
+import Foundation
+import Testing
+import UIKit
+@testable import Bookq
+
+/// The shelf, the list of volumes and a connected display, as they stand on
+/// the screen.
+@MainActor
+@Suite struct ScreensTests {
+    private let host = Host(), server: Parrot, account: Account
+    private let one = LibraryPath("潮風/1.zip"), two = LibraryPath("潮風/2.zip")
+
+    init() throws {
+        server = try Parrot { [host] in await host.answer($0) }
+        account = Account(credentials: Credentials(server: server.url))
+    }
+
+    private func volume(_ path: LibraryPath, pages: Int = 3) -> Book {
+        Book(path: path, work: "潮風", label: path.raw, parts: [Part(path: path, title: "", pages: pages)],
+             pages: (1...pages).map { Page(name: "\($0).jpg", version: "v", width: 800, height: 1200) })
+    }
+
+    private func work(_ books: Book..., author: String? = nil) -> Work { work(books, author: author) }
+
+    private func work(_ books: [Book], author: String? = nil) -> Work {
+        Work(id: "潮風", title: "潮風", author: author, books: books.map {
+            BookSummary(path: $0.path, label: $0.label, pages: $0.pages.count, cover: $0.path.child("1.jpg"), parts: $0.parts)
+        })
+    }
+
+    private var scene: UIWindowScene {
+        get throws { try #require(UIApplication.shared.connectedScenes.lazy.compactMap { $0 as? UIWindowScene }.first) }
+    }
+
+    /// On screen, in front of everything else.
+    private func put(_ c: UIViewController) throws -> UIWindow {
+        let w = UIWindow(windowScene: try scene)
+        w.rootViewController = c
+        w.isHidden = false
+        w.layoutIfNeeded()
+        return w
+    }
+
+    private func find<V: UIView>(_ type: V.Type, in v: UIView) -> [V] {
+        v.subviews.flatMap { ($0 as? V).map { [$0] } ?? find(type, in: $0) }
+    }
+
+    // MARK: The shelf
+
+    /// The server names a work after its folder and title.
+    @Test func twoWorksOfOneNameAreNoReasonToStop() async throws {
+        let a = volume(one), b = volume(two)
+        host.set([work(a, author: "甲"), work(b, author: "乙")], [a, b])
+        await account.library.refresh()
+        account.library.record(a.parts[0], page: 1)
+        account.library.record(b.parts[0], page: 1)
+        #expect(account.library.shelf.reading.count == 2)
+        let shelf = ShelfController(account: account), w = try put(shelf)
+        defer { w.isHidden = true; account.close() }
+        let grid = try #require(find(UICollectionView.self, in: shelf.view).first)
+        #expect((0..<grid.numberOfSections).map(grid.numberOfItems) == [1, 1])
+    }
+
+    @Test func pullingTheShelfDownLooksForBooksThatWereAdded() async throws {
+        let a = volume(one), other = Work(id: "灯台", title: "灯台", books: work(volume(two)).books)
+        host.set([work(a)], [a])
+        host.add([work(a), other])
+        await account.library.refresh()
+        let shelf = ShelfController(account: account), w = try put(shelf)
+        defer { w.isHidden = true; account.close() }
+        let grid = try #require(find(UICollectionView.self, in: shelf.view).first)
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        let control = try #require(grid.refreshControl)
+        control.beginRefreshing()
+        control.sendActions(for: .valueChanged)
+        #expect(await until(within: 10) { !control.isRefreshing })
+        #expect(server.heard.contains { $0.hasPrefix("POST") && $0.contains("/api/v1/index/refresh") })
+        #expect(grid.numberOfItems(inSection: 0) == 2)
+    }
+
+    // MARK: The volumes
+
+    /// Notices when it is taken off the screen, as a finger on it would.
+    private final class Finger: UIView {
+        var isLost = false
+        override func willMove(toWindow w: UIWindow?) {
+            super.willMove(toWindow: w)
+            if window != nil, w == nil { isLost = true }
+        }
+    }
+
+    @Test func aFingerOnAButtonOutlastsWhatComesInMeanwhile() async throws {
+        let a = volume(one), all = [a] + (2...6).map { volume(LibraryPath("潮風/\($0).zip")) }
+        host.set([work(all)], all)
+        account.store.setKept(one, true)
+        await account.library.refresh()
+        let volumes = VolumesController(work: work(all), account: account), w = try put(volumes)
+        defer { w.isHidden = true; account.close() }
+        let table = try #require(find(UITableView.self, in: volumes.view).first)
+        func says(_ row: Int, _ words: String) -> Bool {
+            table.cellForRow(at: IndexPath(row: row, section: 0)).map { find(UILabel.self, in: $0).contains { $0.text?.contains(words) == true } } == true
+        }
+        // The list has settled.
+        #expect(await until(within: 10) { says(0, "0 / 3") })
+        try await Task.sleep(for: .milliseconds(500))
+        let cells = (0..<4).compactMap { table.cellForRow(at: IndexPath(row: $0, section: 0)) }
+        let fingers = cells.map { c in
+            let f = Finger()
+            c.contentView.addSubview(f)
+            return f
+        }
+        for (i, page) in LoadedBook(a, trims: false).refs.enumerated() {
+            account.store.addFile(page!.name, book: one, bytes: 1)
+            account.originals.progress.send()
+            #expect(await until(within: 10) { says(0, i < 2 ? "\(i + 1) / 3" : "ダウンロード済み") })
+        }
+        #expect(fingers.allSatisfy { !$0.isLost && $0.window != nil })
+        #expect((0..<4).compactMap { table.cellForRow(at: IndexPath(row: $0, section: 0)) } == cells)
+    }
+}

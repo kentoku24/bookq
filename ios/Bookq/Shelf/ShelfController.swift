@@ -65,6 +65,10 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         grid.backgroundColor = .clear
         grid.delegate = self
         grid.keyboardDismissMode = .onDrag
+        grid.alwaysBounceVertical = true
+        let pulled = UIRefreshControl(frame: .zero, primaryAction: UIAction { [weak self] _ in self?.lookForMore() })
+        pulled.tintColor = .quiet
+        grid.refreshControl = pulled
         grid.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(grid)
         makeBar()
@@ -196,8 +200,13 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
 
         var s = NSDiffableDataSourceSnapshot<Section, Item>()
         var list = library.works
+        // The snapshot takes nothing twice, and ends the app over it.
+        func once(_ ids: [String]) -> [String] {
+            var seen = Set<String>()
+            return ids.filter { seen.insert($0).inserted }
+        }
         if query.isEmpty {
-            let some = shelf.reading.map { Item.reading($0.work.id) }
+            let some = once(shelf.reading.map(\.work.id)).map(Item.reading)
             if !some.isEmpty {
                 let few = 1 + 4
                 s.appendSections([.reading])
@@ -218,8 +227,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         case .read: list.sort { (shelf.lastRead($0) ?? 0) > (shelf.lastRead($1) ?? 0) }
         }
         s.appendSections([.works])
-        var seen = Set<String>()
-        s.appendItems(list.filter { seen.insert($0.id).inserted }.map { .work($0.id) })
+        s.appendItems(once(list.map(\.id)).map(Item.work))
         let had = Set(source.snapshot().itemIdentifiers)
         s.reconfigureItems(s.itemIdentifiers.filter(had.contains))
         // Whoever has not scrolled sees what has come in above.
@@ -230,6 +238,16 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
 
         wasCutOff = isCutOff
         if isCutOff { findLocal() } else { onDevice = [:] }
+    }
+
+    /// Books that were just put into the library's folders.
+    private func lookForMore() {
+        Task {
+            let done = await account.library.lookForMore()
+            grid.refreshControl?.endRefreshing()
+            // When nothing can be reached, the news say so already.
+            if !done, !isCutOff { say("ライブラリを調べ直せませんでした。しばらくしてから、もう一度お試しください") }
+        }
     }
 
     private var isAtTop: Bool { grid.contentOffset.y <= -grid.adjustedContentInset.top + 1 }
@@ -246,7 +264,18 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
         source.apply(s, animatingDifferences: false)
     }
 
-    private var cannot: Task<Void, Never>?
+    private var saying: Task<Void, Never>?
+
+    /// For a moment, in place of the news.
+    private func say(_ words: String) {
+        saying?.cancel()
+        tell(words)
+        UIAccessibility.post(notification: .announcement, argument: words)
+        saying = Task {
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled { saying = nil; showNews() }
+        }
+    }
 
     private var wasCutOff = false
     private var isCutOff: Bool { !account.originals.isOnline || account.library.isStale }
@@ -285,7 +314,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
     private func showNews() {
         let library = account.library
         signIn.isHidden = !needsSignIn
-        guard cannot == nil else { return }
+        guard saying == nil else { return }
         let rest = onDevice.isEmpty ? "" : "。明るい表紙の本は、このまま読めます"
         let words = needsSignIn ? "サインインの期限が切れました\(rest)"
             : isCutOff && library.isLoaded ? "\(account.originals.isOnline ? "サーバーにつながりません" : "圏外です")\(rest)" : nil
@@ -437,14 +466,7 @@ final class ShelfController: UIViewController, UICollectionViewDelegate, UISearc
             if await Task.detached(operation: { store.usage()[spot.book] != nil }).value { onOpen?(w, spot); return }
             await account.library.refresh()
             if !isCutOff { onOpen?(w, spot); return }
-            cannot?.cancel()
-            let words = "「\(w.title)」はまだ端末にありません。サーバーにつながると読めます"
-            tell(words)
-            UIAccessibility.post(notification: .announcement, argument: words)
-            cannot = Task {
-                try? await Task.sleep(for: .seconds(4))
-                if !Task.isCancelled { cannot = nil; showNews() }
-            }
+            say("「\(w.title)」はまだ端末にありません。サーバーにつながると読めます")
         }
     }
 

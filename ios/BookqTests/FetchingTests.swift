@@ -122,4 +122,29 @@ import Testing
         let all = refs(first) + refs(second)
         #expect(await until(within: 10) { all.allSatisfy(a.originals.has) })
     }
+
+    // MARK: Books that were added
+
+    @Test func theShelfShowsWhatWasPutIntoTheFolders() async throws {
+        let first = volume(one, ["v"]), second = volume(two, ["v"])
+        host.set([work(first)], [first])
+        host.add([work(first, second)])
+        let a = account()
+        defer { a.close() }
+        await a.library.refresh()
+        #expect(a.library.works.map(\.books.count) == [1])
+        #expect(await a.library.lookForMore())
+        #expect(a.library.works.map(\.books.count) == [2])
+    }
+
+    @Test func aServerThatCannotLookIsNoReasonToKeepTheOldList() async throws {
+        let first = volume(one, ["v"]), second = volume(two, ["v"])
+        host.set([work(first)], [first])
+        let a = account()
+        defer { a.close() }
+        await a.library.refresh()
+        host.set([work(first, second)], [first, second])
+        #expect(await !a.library.lookForMore())
+        #expect(a.library.works.map(\.books.count) == [2])
+    }
 }

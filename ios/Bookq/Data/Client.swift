@@ -179,6 +179,14 @@ final class Client: Sendable {
         }
     }
 
+    /// The server goes through its folders. That is done when this returns, and
+    /// takes a while where there are many books.
+    func rescan() async throws {
+        var r = request("/api/v1/index/refresh", method: "POST")
+        r.timeoutInterval = 300
+        _ = try await data(r)
+    }
+
     func hiddenWorks() async throws -> [Work] {
         try decoded(Works.self, try await data(request("/api/v1/works", [("hidden", "only")])).0).works
     }
