@@ -22,20 +22,15 @@ struct SearchResultsView: View {
     var body: some View {
         // `_visibleResults` — raw results filtered by the visibility
         // predicate on every render (late responses / mode switches stay
-        // consistent). Local matches are already gated by the store.
+        // consistent). The local matches below are judged again as well.
         let server = search.results
             .filter { visibility.isVisible($0.folder_path) }
             .map { BrowseGridItem(kind: .folder, path: $0.folder_path,
                                   node: library.node(at: $0.folder_path) ?? placeholder($0),
                                   meta: $0) }
         let serverPaths = ServerPathSet(server.map(\.path))
-        // A folder the index already returned is not listed twice (two
-        // cells with one `tile:` identifier would also be ambiguous). By
-        // bytes: the NFD sibling of a returned NFC folder still shows.
-        let local = search.localMatches
-            .filter { !serverPaths.contains($0.path) }
-            .map { BrowseGridItem(kind: .folder, path: $0.path, node: $0.node,
-                                  meta: $0.node.metadata, chain: $0.chain) }
+        let local = Self.localItems(search.localMatches, besides: serverPaths,
+                                    in: library)
         Group {
             if server.isEmpty && local.isEmpty {
                 Group {
@@ -118,6 +113,19 @@ struct SearchResultsView: View {
                     }
             }
         }
+    }
+
+    /// The folder-name section's items. A folder the index already
+    /// returned is not listed twice (two cells with one `tile:` identifier
+    /// would also be ambiguous). By bytes: the NFD sibling of a returned
+    /// NFC folder still shows. The matches were found when the search ran:
+    /// a folder hidden since then is left out here.
+    static func localItems(_ matches: [FolderMatch], besides serverPaths: ServerPathSet,
+                           in library: LibraryStore) -> [BrowseGridItem] {
+        matches
+            .filter { !serverPaths.contains($0.path) && library.isListed($0.path) }
+            .map { BrowseGridItem(kind: .folder, path: $0.path, node: $0.node,
+                                  meta: $0.node.metadata, chain: $0.chain) }
     }
 
     /// The web clears the input on a result tap. A shelf hit then drills

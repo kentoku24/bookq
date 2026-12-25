@@ -658,6 +658,12 @@ final class LibraryStore: ObservableObject {
         return vis
     }
 
+    /// Whether a list made earlier (search matches) may still show `path`:
+    /// the gate the browse levels apply, judged now.
+    func isListed(_ path: String) -> Bool {
+        visibilityGate?.isVisible(path) ?? true
+    }
+
     /// Downloads that write into `key`'s records: the path itself, an
     /// ancestor whose download spans it, one of its leaves, or one that
     /// lands its records under it. The Downloads tab offers 停止 for them

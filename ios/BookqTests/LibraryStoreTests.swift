@@ -751,6 +751,30 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(s.folderMatches("other").map(\.path), ["Other"])
     }
 
+    /// A folder hidden after the search ran (the snapshot landed, another
+    /// device hid it) leaves the results on the next render: the matches
+    /// are judged again there, like the server's hits.
+    func testFolderNameResultsFollowTheHiddenRoots() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        vis.testApply(owner: "o", revision: 1, roots: [])
+        let s = await loadedOnlineStore(searchTreeJSON)
+        s.visibility = vis
+        let matches = s.folderMatches("vol")
+        func shown() -> [String] {
+            SearchResultsView.localItems(matches, besides: [], in: s).map(\.path)
+        }
+        XCTAssertFalse(matches.isEmpty)
+        XCTAssertEqual(shown(), matches.map(\.path))
+
+        vis.testApply(owner: "o", revision: 2, roots: ["Series"])
+        XCTAssertFalse(shown().contains { $0.hasPrefix("Series") })
+        vis.showAll = true
+        XCTAssertEqual(shown(), matches.map(\.path), "全表示 lists them")
+    }
+
     /// The chips are judged before a match counts toward the limit: the
     /// only folder carrying the artist is the 150th name match, and the
     /// first 100 then filtered (the earlier order) lost it.
