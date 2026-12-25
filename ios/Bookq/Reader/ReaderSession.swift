@@ -416,6 +416,7 @@ final class ReaderSession {
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         endReached = false
         loadState = .ready
+        if let position = position(in: assembled) { notePosition(position) }
         engine?.reloadLayout(scrollTo: currentSpread)
         prefetchAround()
         publishExternal()
@@ -689,12 +690,19 @@ final class ReaderSession {
         let mode = pageMode
         if mode != .spread { spreadOffset = 0 }
         let rebuilt = old.withMode(mode, offset: spreadOffset)
+        let unmoved = noted != nil && position(in: old) == noted?.position
         if mode == .spread, old.pageMode != .spread,
            let pairStart = rebuilt.spreads[safe: rebuilt.spreadOf(currentIdx)]?.first {
             currentIdx = pairStart
         }
         let unchanged = rebuilt.spreads == old.spreads && rebuilt.pageMode == old.pageMode
         work = rebuilt
+        // Turning the device is not reading on: the first page of the pair
+        // is where this reader has been all along.
+        if unmoved, let position = position(in: rebuilt), position != noted?.position {
+            noted?.position = position
+            noted?.regrouped = true
+        }
         currentSpread = clampedSpread(rebuilt.spreadOf(currentIdx), in: rebuilt)
         guard !unchanged else {
             // The device's grouping did not change (portrait keeps single
@@ -1048,6 +1056,7 @@ final class ReaderSession {
         // `currentIdx`, the page to resume on (a spread's first page after
         // a turn).
         let lastOnScreen = work.spreads[safe: work.spreadOf(currentIdx)]?.max() ?? currentIdx
+        guard let position = position(in: work), !isUnmoved(at: position) else { return }
         if work.isCrossChapter {
             let info = work.chapterInfo(at: currentIdx)
             guard let chapter = work.chapters[safe: info.chapterIdx] else { return }
@@ -1061,6 +1070,41 @@ final class ReaderSession {
                                  title: BrowseModel.splitDisplayName(path).leaf,
                                  lastVisible: max(lastOnScreen, currentIdx))
         }
+        notePosition(position)
+    }
+
+    /// Where this reader is, as `saveNow` names it.
+    private struct Position: Equatable {
+        var path: String
+        var page: Int
+    }
+
+    /// The position the reader opened at or last saved, and the stored
+    /// entry's time then. `regrouped`: a layout change alone has moved it
+    /// to the first page of its spread since, so it is not the saved page.
+    @ObservationIgnored
+    private var noted: (position: Position, storedAt: Int?, regrouped: Bool)?
+
+    private func position(in work: ReaderWork) -> Position? {
+        guard work.isCrossChapter else { return Position(path: path, page: currentIdx) }
+        let info = work.chapterInfo(at: currentIdx)
+        return work.chapters[safe: info.chapterIdx].map {
+            Position(path: $0.fullPath, page: info.localIdx)
+        }
+    }
+
+    private func notePosition(_ position: Position) {
+        noted = (position, deps.progress.entries[position.path]?.ts, false)
+    }
+
+    /// The reader has not moved since `noted`, and saving would still write
+    /// a new position: over another device's newer one that the sync brought
+    /// meanwhile, or — after a rotation — over a stored page one further on.
+    /// The page that merely stayed open must not become the newest.
+    private func isUnmoved(at position: Position) -> Bool {
+        guard let noted, noted.position == position else { return false }
+        let storedAt = deps.progress.entries[position.path]?.ts
+        return storedAt != noted.storedAt || (noted.regrouped && storedAt != nil)
     }
 
     // MARK: - Lifecycle
