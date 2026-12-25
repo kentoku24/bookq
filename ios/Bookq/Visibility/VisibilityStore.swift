@@ -21,8 +21,8 @@ final class VisibilityStore: ObservableObject {
     enum SaveError: Error { case invalid, busy, offline, conflict, save, net }
 
     struct Presentation: Equatable {
-        var badge: String?      // 非表示 / 配下に非表示 (under a hidden folder: dimmed only)
-        var dimmed: Bool        // self/descendant hidden → tile dim
+        var badge: String?      // 非表示 / 上位フォルダが非表示 / 配下に非表示
+        var dimmed: Bool        // self/descendant hidden (the tile shows the badge only)
         var toggle: Bool        // eye button allowed (editable & not ancestor)
         var hidden: Bool        // covered by hidden set → toggle offers 再表示
     }
@@ -445,9 +445,9 @@ final class VisibilityStore: ObservableObject {
         let badge: String?
         switch m?.kind {
         case .self_: badge = "非表示"
-        // Under a hidden folder: dimmed, no badge — the folder above
-        // already says 非表示, and repeating it on every item was noise.
-        case .descendant: badge = nil
+        // As main and the web say it: a search hit or a drilled level
+        // shows no folder above that would.
+        case .descendant: badge = "上位フォルダが非表示"
         case .ancestor: badge = "配下に非表示"
         case nil: badge = nil
         }
