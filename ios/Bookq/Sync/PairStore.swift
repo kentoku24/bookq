@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import Foundation
 import SwiftUI
 
@@ -116,6 +117,8 @@ final class PairStore: ObservableObject {
     private var deferredState: [String: Any]?
     private var manifestMV: Int?
     private var manifestEpoch: Int?
+    /// Each manifest as it is taken up (`openings`).
+    let loads = PassthroughSubject<PairLoad, Never>()
     private var chunks: (key: String, digest: String, count: Int,
                          parts: [String?], got: Int,
                          epoch: Int, mv: Int)?
@@ -818,6 +821,7 @@ final class PairStore: ObservableObject {
         manifest = parsed
         manifestEpoch = b.epoch
         manifestMV = b.mv
+        loads.send(PairLoad(session: member?.sessionId, epoch: b.epoch, book: parsed))
         sendReady()
         if let d = deferredState {
             deferredState = nil
