@@ -455,9 +455,11 @@ struct ReaderChromeGlassGroup<Content: View>: View {
     }
 }
 
-/// Liquid Glass on iOS 26; a tinted material before that. The tint keeps
-/// glyphs legible when a white page sits under a dark panel (and the
-/// reverse on the white canvas), which a bare ultra-thin material does not.
+/// Liquid Glass on iOS 26; a material before that. Both are tinted: that
+/// keeps glyphs legible when a white page sits under a dark panel (and the
+/// reverse on the white canvas), which bare glass or a bare ultra-thin
+/// material does not (white glyphs on plain glass over a white page
+/// measured about 2:1).
 struct ReaderChromeSurface<S: InsettableShape>: ViewModifier {
     let shape: S
     var interactive = false
@@ -467,7 +469,9 @@ struct ReaderChromeSurface<S: InsettableShape>: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
-            content.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+            let glass = Glass.regular.tint(
+                colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.45))
+            content.glassEffect(interactive ? glass.interactive() : glass, in: shape)
         } else {
             let dark = colorScheme == .dark
             content
