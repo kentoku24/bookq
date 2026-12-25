@@ -259,6 +259,11 @@ final class PerfMonitor {
             }
         }
         finish(recorder.frame(start: timestamp, presentedAt: presentedAt))
+        // The HUD is a UIKit label with an accessibility value: refreshing
+        // it updates the accessibility tree. Keep those updates out of a
+        // page-turn interval so the instrument itself cannot cause a hitch
+        // in the frames it is judging (catch up right after the landing).
+        guard !isTurning else { return }
         if let hud, timestamp - lastHUD >= Self.hudInterval {
             lastHUD = timestamp
             if recorder.revision != hudRevision || !hud.isShowing {
