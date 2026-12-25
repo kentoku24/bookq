@@ -40,10 +40,6 @@ if [[ -x "$HOME/.local/bin/disk-guard" ]]; then
 fi
 RESULTS="${IOS_TEST_RESULTS:-ios/build/ios-test-results}"
 mkdir -p "$RESULTS"
-# xcodebuild refuses to reuse an existing -resultBundlePath, and the
-# results dir survives between local runs — clean last run's bundles.
-rm -rf "$RESULTS/build.xcresult" "$RESULTS/tests.xcresult" \
-  "$RESULTS"/tests.attempt*.log
 
 # Warm the Xcode build service in the background: the first real
 # xcodebuild invocation otherwise sits silent for minutes before printing
@@ -84,8 +80,7 @@ done
 # available via IOS_SIM_ERASE=1). Reusing a
 # daily-driver sim lets leftovers fail stateful unit tests —
 # ProgressSyncTests read UserDefaults.standard and break on progress
-# entries the UI tests wrote on an earlier run (clones inherit device
-# app data).
+# entries the UI tests wrote on an earlier run.
 DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
@@ -154,9 +149,9 @@ fi
 # XCUITest `typeText` can only target a field whose keyboard focus is
 # visible to XCTest. Hardware-keyboard mode suppresses the software
 # keyboard; iOS 27's bottom `.searchable` can then show a caret while
-# XCTest still reports no focused input (#621). Parallel test clones do
-# not inherit per-device DevicePreferences, so the legacy global key is
-# still the only public mechanism that covers them.
+# XCTest still reports no focused input (#621). The legacy global key
+# covers every device, also parallel test clones, which do not inherit
+# per-device DevicePreferences.
 #
 # The key is shared by every simulator for this macOS user. Keep a small
 # reference count while cooperating test runs overlap: the first run
@@ -254,6 +249,44 @@ release_keyboard_pref() {
 # same release function. The early trap covers the narrow boot/erase path.
 trap release_keyboard_pref EXIT
 
+# The tests run on this device itself, so claim it the way
+# scripts/reader-sync/verify_drivers.py does (#596): sim-teardown.sh in
+# another session then skips it, and a second run on it ends here instead of
+# rebooting it under the first. The flock on fd 9 is the claim: it goes when
+# the last process with that fd does. A stuck bootstatus or an Xcode daemon
+# would keep it for good, hence their 9>&-. The `tee` of the tests may have it:
+# should this script be killed, the device stays claimed until they end. The
+# .json only names the owner.
+SIM_OWNER="/tmp/bookq-sim-owners/u$(id -u)/$UDID"
+mkdir -p "${SIM_OWNER%/*}" && : >> "$SIM_OWNER.lock" \
+  || { echo "ERROR: cannot write $SIM_OWNER.lock"; exit 1; }
+exec 9>> "$SIM_OWNER.lock"
+python3 - "$SIM_OWNER.json" "$$" "ios-ui-test.sh $PWD" <<'PY' || exit 1
+import fcntl, json, sys, time
+path, pid, label = sys.argv[1:]
+for _ in range(10):  # sim-teardown.sh has the claim only for a shutdown
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        time.sleep(1)
+else:
+    try:
+        owner = open(path).read()
+    except OSError:
+        owner = "unknown"
+    sys.exit(f"ERROR: the simulator is in use by {owner}\n"
+             "  wait for that run, or set IOS_DEVICE_NAME in another checkout")
+with open(path, "w") as f:
+    json.dump({"pid": int(pid), "label": label}, f)
+PY
+
+# xcodebuild refuses to reuse an existing -resultBundlePath, and the
+# results dir survives between local runs — clean last run's bundles.
+# Only now: a run that was refused above must not delete those of the other.
+rm -rf "$RESULTS/build.xcresult" "$RESULTS/tests.xcresult" \
+  "$RESULTS"/tests.attempt*.log
+
 xcrun simctl shutdown "$UDID" 2>/dev/null || true
 # Isolation without a full erase: `simctl erase` pays a cold first boot
 # (~3min) every run. Uninstalling the app + test bundles below removes
@@ -269,7 +302,7 @@ xcrun simctl boot "$UDID" 2>/dev/null || true
 # locally on CoreSimulator after repeated erase/boot cycles) — bound it.
 # The wait overlaps build-for-testing: a build only needs the
 # destination device to exist, not to be Booted.
-xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 &
+xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 9>&- &
 BSPID=$!
 
 [ -z "$DEVNAME" ] && DEVNAME="$DEVICE_NAME"
@@ -311,6 +344,9 @@ for devs in json.load(sys.stdin).get("devices", {}).values():
     echo "ERROR: simulator keyboard preference restore could not be coordinated"
     rc=1
   fi
+  # We are done with the device, and sim-teardown.sh claims it itself.
+  rm -f "$SIM_OWNER.json"
+  exec 9>&-
   if [ -z "${CI:-}" ] && [ -x scripts/sim-teardown.sh ]; then
     if pgrep -f "xcodebuild|idb_companion|simctl diagnose" >/dev/null 2>&1; then
       scripts/sim-teardown.sh --udid "$UDID" --audit-only \
@@ -334,10 +370,10 @@ xcodebuild build-for-testing \
   -project "$PROJECT" -scheme "$SCHEME" \
   -destination "$DEST" \
   -derivedDataPath "$DD" \
-  -resultBundlePath "$RESULTS/build.xcresult" || exit 1
+  -resultBundlePath "$RESULTS/build.xcresult" 9>&- || exit 1
 
 # The boot usually finished during the build; wait (bounded) for the
-# cases where it did not — the test clones need a Booted device.
+# cases where it did not — the tests need a Booted device.
 for _ in $(seq 1 48); do
   kill -0 "$BSPID" 2>/dev/null || break
   sleep 5
@@ -358,12 +394,12 @@ if ! out="$(xcrun simctl keychain "$UDID" reset 2>&1)"; then
   echo "WARN: simctl keychain reset failed: $out"
 fi
 
-# Drop the app + test-bundle containers so clones inherit clean state —
+# Drop the app + test-bundle containers so the run starts clean —
 # replaces the old full-device erase (a no-op when IOS_SIM_ERASE=1 ran).
-# The .xctrunner id covers the auto-generated UI-test runner for the
-# non-parallel edge case. On a Booted device uninstall is a silent no-op
-# when the bundle is absent; the only realistic failure is the device
-# not being Booted — surface that instead of swallowing it silently.
+# The .xctrunner id covers the auto-generated UI-test runner. On a
+# Booted device uninstall is a silent no-op when the bundle is absent;
+# the only realistic failure is the device not being Booted — surface
+# that instead of swallowing it silently.
 for bid in dev.bookq.reader dev.bookq.reader.tests dev.bookq.reader.uitests \
            dev.bookq.reader.uitests.xctrunner; do
   if ! out="$(xcrun simctl uninstall "$UDID" "$bid" 2>&1)"; then
@@ -410,33 +446,38 @@ if [ "$INJECTED" != 1 ]; then
 fi
 
 # One test-without-building invocation runs BOTH bundles from the
-# xctestrun (BookqTests + BookqUITests) in a single clone session —
-# halves the clone-creation surface where the "device remained in
-# Creating state" flake lives, and skips a second device setup.
-# Parallel testing stays ON (the default): the per-run device clone is
-# the test-isolation boundary — running directly on the booted device
-# lets app/UserDefaults state leak between suites (ProgressSyncTests
-# fail on leftovers from UI-test runs).
+# xctestrun (BookqTests + BookqUITests), directly on the device. Parallel
+# testing, the default, boots two clones beside it: three simulators on
+# the 3 cores of the CI runner. In one job of six the app then failed to
+# launch or to answer (#688), and the tests took no less time.
 #
-# Retry ONCE, and only when the failure looks infrastructural — real
-# assertion failures must never get a second chance to pass. Console
-# signatures cover transport/clone errors; app.launch() flakes such as
-# "does not have a process ID" / "Failed to terminate" are recorded
-# only inside the xcresult, so failure messages there are inspected as
-# a second signal: retry only when EVERY recorded failure is
-# launch/transport-class.
+# Retry ONCE, and only when the failure looks infrastructural — a real
+# assertion failure must not get a second chance to pass. Two signals:
+# - What xcodebuild says about the session as a whole: it broke off, so what
+#   the tests recorded until then does not count. The console also has the
+#   failure message and the steps of each test, and the app's own log; lines
+#   that begin like those are left out, one test must not speak for the others.
+# - The failures in the xcresult, when EVERY one is an app that did not
+#   launch or stopped answering. One that hangs again fails attempt 2.
+# Neither "CoreSimulator" nor "com.apple.CoreSimulator" is a signature by
+# itself: they are in the paths and identifiers of runtimes and devices,
+# which any run may print.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  # Not a pipe: grep -q stops at the first match, and pipefail would turn the
+  # SIGPIPE of the other grep into "no match".
+  grep -qE "Failed to clone device|com\.apple\.CoreSimulator\.SimError|CoreSimulatorService|remained in Creating|Failed to install|Lost connection to (testmanagerd|the test runner|test process)|timed out waiting|test runner crashed|encountered an error|died unexpectedly" \
+    <(grep -avE ": error: -\[|^(✘|↳) |^ +t = +[0-9.nan]+s |Bookq[^ ]*\[[0-9]+:[0-9]+\] " "$log") && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
 INFRA = re.compile(
     r"does not have a process ID|[Ff]ailed to launch|[Uu]nable to launch|"
     r"[Ff]ailed to terminate|[Ll]ost connection|[Ff]ailed to install|"
-    r"testmanagerd|process exited", re.I)
+    r"testmanagerd|process exited|Timed out while evaluating UI query|"
+    r"[Ff]ailed to get (background assertion|launch progress)", re.I)
 try:
     root = json.load(sys.stdin)
 except Exception:
@@ -458,14 +499,15 @@ for attempt in 1 2; do
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
       -destination "$DEST" \
-      -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then
+      -parallel-testing-enabled NO \
+      -resultBundlePath "$BUNDLE" 2>&1 9>&- | tee "$log"; then
     exit 0
   fi
   if ! infra_failure "$log"; then
     echo "== test failures (not infra) — no retry"
     exit 1
   fi
-  [ "$attempt" -eq 1 ] || break
+  [ "$attempt" -eq 1 ] || { echo "== infra error on attempt $attempt too — giving up"; break; }
   echo "== infra error on attempt $attempt — retrying once"
   # xcodebuild refuses to reuse an existing -resultBundlePath; the
   # attempt-1 bundle holds only the infra failure, so drop it.

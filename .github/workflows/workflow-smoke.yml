@@ -25,7 +25,9 @@ permissions:
 
 concurrency:
   group: oc-smoke-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  # A push replaces the runs before it. A rerun of an older commit must not
+  # replace the run of a newer one (requeue-macos.yml).
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
   # Job-level path gating so every PR reports these check names — see
@@ -88,6 +90,12 @@ jobs:
 
       - name: oc-fail-classify regression tests
         run: bash .github/scripts/test_oc_fail_classify.sh
+
+      - name: requeue-macos regression tests
+        run: bash .github/scripts/test_requeue_macos.sh
+
+      - name: ios-ui-test retry rule regression tests
+        run: bash .github/scripts/test_ios_ui_test.sh
 
   # #503/#532 rs-only: the suite oracles viewer-rs (all routes
   # native). Split on the `browser` marker;

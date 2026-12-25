@@ -1,0 +1,44 @@
+# Puts the macOS jobs of open PRs that never got a runner back in line, until
+# they get one.
+#
+# GitHub cancels a job for which it finds no hosted macOS runner within 15
+# minutes, and `ios-test` and `safari-gate-all` are required checks: a PR stays
+# unmergeable although no test has failed. What counts as such a job, and when
+# to stop, is in .github/scripts/requeue-macos.sh.
+#
+# A rerun made with GITHUB_TOKEN ends in a workflow_run event like any other
+# run, so one lost attempt leads to the next without a wait in here. The
+# schedule only catches what an API error let slip: GitHub starts it every few
+# hours, whatever the cron line says.
+name: requeue-macos
+
+on:
+  workflow_run:
+    workflows: [ios, workflow-smoke]
+    types: [completed]
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+# No concurrency group: in one, a run that skips its job (see the `if`) would
+# push out a sweep that is waiting. Two sweeps at a time do no harm, GitHub
+# refuses to rerun a run that is under way.
+jobs:
+  requeue:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The default branch, never the PR's own code: this token can start runs.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rerun the jobs that got no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/requeue-macos.sh "$GITHUB_REPOSITORY"

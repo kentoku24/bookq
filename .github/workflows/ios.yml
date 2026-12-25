@@ -16,7 +16,9 @@ permissions:
 
 concurrency:
   group: ios-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  # A push replaces the runs before it. A rerun of an older commit must not
+  # replace the run of a newer one (requeue-macos.yml).
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
   # Job-level path gating (not on.pull_request.paths) so required checks
