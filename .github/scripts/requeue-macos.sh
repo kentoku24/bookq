@@ -19,8 +19,8 @@ WORKFLOWS=(ios.yml workflow-smoke.yml)
 MAX_ATTEMPTS=40 # GitHub refuses to rerun a run more than 50 times
 MAX_AGE_DAYS=7
 
-# The newest run of each branch, if it failed. An older run must stay as it is:
-# it shares a concurrency group with the newer one and would cancel it.
+# The newest run of each branch, if it failed. An older one would only keep a
+# macOS runner from the commit that counts.
 candidates='
   .workflow_runs
   | group_by([.head_repository.id, .head_branch]) | map(max_by(.id)) | sort_by(.id)[]
@@ -49,8 +49,8 @@ for workflow in "${WORKFLOWS[@]}"; do
       echo "$workflow: run $id failed on a runner, left alone"
       continue
     fi
-    # Asked last, and anew for each run: after a push the rerun would cancel the
-    # run of the new commit.
+    # Asked last, and anew for each run: there may have been a push. One that
+    # comes later still is safe, a rerun does not cancel the runs in its group.
     if ! heads="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha')"; then
       echo "::warning::$workflow: could not list the open PRs"
     elif ! grep -qxF "$sha" <<< "$heads"; then
