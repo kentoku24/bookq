@@ -76,8 +76,7 @@ struct FolderLevelView: View {
             BrowseGridItem(kind: .selfTile, path: $0.path, node: $0.node)
         }
         // Works = image-only folders directly under this level (spec 7.3).
-        let works = path.isEmpty || !query.isEmpty
-            ? [] : folders.filter { BrowseModel.hasOnlyImages($0.node) }
+        let works = path.isEmpty || !query.isEmpty ? [] : LibraryStore.volumes(in: folders)
         // The grid keeps its cells across updates (stable ids, diffable
         // snapshot) — see BrowseGrid for why there is no `.id(items)`.
         return BrowseGrid(

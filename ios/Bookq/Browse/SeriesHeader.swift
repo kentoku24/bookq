@@ -174,6 +174,21 @@ struct SeriesHeader: View {
         return .reread(path: first)
     }
 
+    /// What opening a whole shelf or download group reads (the tile menu's
+    /// 読む, a Downloads row): the leaf the header's button would open, and
+    /// whether from its first page. `works` are the volumes the header
+    /// lists; a shelf without any goes by its leaves. A single book opens
+    /// as its tile does, at its saved page.
+    static func opening(works: [String] = [], leaves: [String],
+                        entry: (String) -> ReadingProgressStore.Entry?)
+        -> (path: String, fromStart: Bool)? {
+        if leaves.count == 1 { return (leaves[0], false) }
+        guard let action = primary(works: works.isEmpty ? leaves : works, leaves: leaves,
+                                   entry: entry) else { return nil }
+        if case .resume = action { return (action.path, false) }
+        return (action.path, true)
+    }
+
     private var primary: Primary? {
         Self.primary(works: works.map(\.path), leaves: library.leafPaths(under: path),
                      entry: { progress.entries[$0] })

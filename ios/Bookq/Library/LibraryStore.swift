@@ -477,6 +477,17 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// The volumes a series screen's header counts and starts: the
+    /// image-only folders directly under the level (spec 7.3).
+    static func volumes(in folders: [(path: String, node: TreeNode)])
+        -> [(path: String, node: TreeNode)] {
+        folders.filter { BrowseModel.hasOnlyImages($0.node) }
+    }
+
+    func volumes(of path: String) -> [String] {
+        Self.volumes(in: levelFolders(path: path)).map(\.path)
+    }
+
     /// Self/read tiles for a level (mixed children, or root loose images).
     /// Offline they follow the same node rule as their folder entry
     /// (subtree download); a `""` record can surface the root self tile

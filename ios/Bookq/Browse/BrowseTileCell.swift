@@ -102,8 +102,10 @@ struct BrowseTileCell: View {
         Button {
             if isWork {
                 model.openWork(path, sourceID: "tile:\(path)")
-            } else if let target = resumeTarget(leaves: leaves) {
-                model.openWork(target)
+            } else if let target = SeriesHeader.opening(works: library.volumes(of: path),
+                                                        leaves: leaves,
+                                                        entry: { progress.entries[$0] }) {
+                model.openWork(target.path, fromStart: target.fromStart)
             }
         } label: {
             Label("読む", systemImage: "book")
@@ -163,17 +165,6 @@ struct BrowseTileCell: View {
         case .stopping, .deleting:
             EmptyView()
         }
-    }
-
-    /// A shelf has no pages of its own — "読む" continues the newest
-    /// unfinished leaf under it, else starts at its first leaf.
-    private func resumeTarget(leaves: [String]) -> String? {
-        let inProgress = leaves.compactMap { leaf in
-            progress.entries[leaf].map { (leaf, $0) }
-        }
-        .filter { $0.1.total > 0 && !$0.1.isFinished }
-        .max { $0.1.ts < $1.1.ts }
-        return inProgress?.0 ?? leaves.first
     }
 }
 

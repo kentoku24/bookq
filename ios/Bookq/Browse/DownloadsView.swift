@@ -226,16 +226,12 @@ private struct DownloadsList: View {
                                                  scale: displayScale))
     }
 
-    /// Opens the newest unfinished leaf of the work, else its first leaf —
-    /// a series folder has no pages of its own to open.
+    /// Opens the volume the series screen's button would, among the ones
+    /// downloaded — a series folder has no pages of its own to open.
     private func open(_ group: DownloadGroup, sourceID: String) {
-        let target = group.leaves
-            .compactMap { leaf in progress.entries[leaf].map { (leaf, $0) } }
-            .filter { $0.1.total > 0 && !$0.1.isFinished }
-            .max { $0.1.ts < $1.1.ts }?.0
-            ?? group.leaves.first
-        guard let target else { return }
-        model.openWork(target, sourceID: sourceID)
+        guard let target = SeriesHeader.opening(leaves: group.leaves,
+                                                entry: { progress.entries[$0] }) else { return }
+        model.openWork(target.path, fromStart: target.fromStart, sourceID: sourceID)
     }
 }
 
