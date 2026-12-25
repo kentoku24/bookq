@@ -128,6 +128,42 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTFail("condition not met within \(timeout)s", file: file, line: line)
     }
 
+    /// One page of nine is gone from the server. The book stays open, says
+    /// which page it is, and reads on past it.
+    func testAnUnreadablePageKeepsTheBookOpen() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let size = CGSize(width: 60, height: 80)
+        let png = UIGraphicsImageRenderer(size: size, format: format).pngData { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+        }
+        pipeline.configure(ImagePipeline.Configuration(scope: Self.scope, fetch: { url, _ in
+            if url.lastPathComponent == "p01.jpg" { throw APIError.status(404) }
+            return .data(png, etag: nil)
+        }))
+        let (session, controller) = try await openReader(page: 1, size: Self.portrait)
+        let words = "2 ページ目 このページは開けません"
+        func value() -> String { controller.pagerScrollView.accessibilityValue ?? "" }
+
+        await waitUntil { value().contains(words) }
+        XCTAssertEqual(session.loadState, .ready)
+        XCTAssertEqual(session.counterText, "2 / 9")
+
+        session.turn(.next)
+        XCTAssertEqual(session.loadState, .ready)
+        XCTAssertEqual(session.counterText, "3 / 9")
+        XCTAssertEqual(session.sliderValue, 2)
+        await waitUntil { !value().contains(words) }
+        session.flush()
+        XCTAssertEqual(progress.entries["Book"]?.page, 2)
+
+        // Back on it, without a new load: the words are there at once.
+        session.goTo(page: 1, animated: false)
+        XCTAssertTrue(value().contains(words), value())
+    }
+
     /// One frame of a rotation: the engine's new bounds and ReaderScreen's
     /// geometry report (which ignores a zero size), in either order.
     private func resize(_ session: ReaderSession, _ controller: ReaderPagerController,

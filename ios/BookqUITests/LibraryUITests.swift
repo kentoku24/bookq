@@ -61,6 +61,25 @@ final class LibraryUITests: XCTestCase {
                          "drilled level did not show Series/vol2")
     }
 
+    /// 第2巻 is a file of 0 bytes: its tile stays between its neighbours,
+    /// says why, and cannot be pressed.
+    func testADamagedVolumeStaysOnTheShelf() throws {
+        try fromServer("positions forgotten") { try await Server.forget() }
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/y-damaged"), within: 30)
+        tile("Series/y-damaged").tap()
+        app.assertExists(tile("Series/y-damaged/第1巻.zip"), within: 30)
+        let damaged = tile("Series/y-damaged/第2巻.zip")
+        // The verdict comes after the tile.
+        let marked = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "tile:Series/y-damaged/第2巻.zip",
+            "ファイルが壊れていて開けません")).firstMatch
+        app.assertExists(marked, within: 30, "the damaged volume does not say so")
+        XCTAssertFalse(damaged.isEnabled)
+        XCTAssertTrue(tile("Series/y-damaged/第1巻.zip").isEnabled)
+    }
+
     func testSearchModeToggles() throws {
         app.assertExists(tile("Series"), within: 60)
         let field = openSearchField()
@@ -355,5 +374,156 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(shelf, within: 15, "continue shelf missing after reading")
         app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
                          "resume card for Series/vol1 missing")
+    }
+
+    /// Two volumes read on another device are on the shelf once the app is
+    /// back in front, and open where that device left them.
+    func testPositionsFromAnotherDeviceReachTheShelf() throws {
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+        UITestSupport.launch(app)
+        app.assertExists(tile("Series"), within: 60)
+        XCTAssertFalse(app.buttons["resume:Series/vol1"].exists)
+        // vol1 last: an older volume that stopped one page short of its end
+        // counts as finished and is not taken.
+        try fromServer("put both volumes") {
+            try await Server.put("Series/vol2", page: 0, of: 2)
+            try await Server.put("Series/vol1", page: 1, of: 3)
+        }
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended)
+        app.activate()
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 30, "vol1 never arrived")
+        app.assertExists(app.buttons["resume:Series/vol2"], within: 10, "vol2 never arrived")
+        app.buttons["resume:Series/vol1"].tap()
+        expectCounter("2 / 3")
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
+    // MARK: - Launch
+
+    private func openVol1() {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+    }
+
+    /// Turns `pages` pages forward (left edge) and reads the counter there.
+    /// The first turn hides the chrome; a centre tap brings it back, but
+    /// not while it could still be one more tap of the turning.
+    private func turnForward(_ pages: Int, to text: String) {
+        for _ in 0..<pages {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+        }
+        app.assertGone(counter, within: 10, "chrome did not hide on the first page turn")
+        for _ in 0..<5 where !counter.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            _ = counter.waitForExistence(timeout: 2)
+        }
+        expectCounter(text)
+    }
+
+    /// The app comes back to the page being read without a tap, and to the
+    /// shelf once that book is closed.
+    func testRelaunchOpensTheBookBeingRead() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(1, to: "2 / 3")
+        // The position is saved 0.5 s after the turn.
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        expectCounter("2 / 3")
+        closeReader()
+        app.assertExists(tile("Series"), within: 30, "closing did not lead to the shelf")
+    }
+
+    /// A book read to its last page is not opened again.
+    func testRelaunchAfterTheLastPageShowsTheShelf() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(2, to: "3 / 3")
+        closeReader()
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        app.assertExists(tile("Series"), within: 60, "the shelf did not come up")
+        XCTAssertFalse(app.buttons["readerClose"].waitForExistence(timeout: 2),
+                       "a finished book was opened")
+        XCTAssertFalse(counter.exists, "a finished book was opened")
+    }
+
+    // MARK: - 並べ替え
+
+    /// Wait until the tile `a` stands before the tile `b`.
+    private func expect(_ a: String, before b: String, file: StaticString = #filePath,
+                        line: UInt = #line) {
+        app.assertExists(tile(a), within: 60, file: file, line: line)
+        app.assertExists(tile(b), within: 15, file: file, line: line)
+        var frames = (CGRect.zero, CGRect.zero)
+        for _ in 0..<30 {
+            frames = (tile(a).frame, tile(b).frame)
+            let sameRow = abs(frames.0.minY - frames.1.minY) < frames.0.height / 2
+            if sameRow ? frames.0.minX < frames.1.minX : frames.0.minY < frames.1.minY { return }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        }
+        app.attachUIState()
+        XCTFail("\(a) \(frames.0) does not stand before \(b) \(frames.1)", file: file, line: line)
+    }
+
+    /// Open ⋯ > 並べ替え.
+    private func openSortMenu() {
+        app.buttons["layoutMenuBtn"].tap()
+        let sort = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "並べ替え")).firstMatch
+        app.assertExists(sort, within: 10, "the ⋯ menu does not offer 並べ替え")
+        sort.tap()
+    }
+
+    func testSortMenuReordersAndSurvivesRelaunch() throws {
+        try fromServer("the positions are gone") { try await Server.forget() }
+        UITestSupport.launch(app)
+        // By reading: おてへる, せりえす.
+        expect("Other", before: "Series")
+
+        // The same menu on the level below; the order there stays.
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        openSortMenu()
+        let names = ["題名（読み順）", "届いた順", "読んだ順"]
+        for name in names { app.assertExists(app.buttons[name], within: 10, "\(name) is not offered") }
+        XCTAssertEqual(names.map { app.buttons[$0].frame.minY },
+                       names.map { app.buttons[$0].frame.minY }.sorted(), "from top to bottom")
+        app.buttons["題名（読み順）"].tap()
+
+        // Read a page of the first volume.
+        app.assertExists(tile("Series/vol1"), within: 15)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+        turnForward(1, to: "2 / 3")
+        closeReader()
+
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+        expect("Other", before: "Series")
+        openSortMenu()
+        app.assertExists(app.buttons["読んだ順"], within: 10)
+        app.buttons["読んだ順"].tap()
+        expect("Series", before: "Other")
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app may begin with the book that was being read, on top of
+        // the library.
+        let begun = app.buttons.matching(NSPredicate(
+            format: "identifier IN %@", ["readerClose", "tile:Series"])).firstMatch
+        app.assertExists(begun, within: 60, "neither the library nor the reader came up")
+        if app.buttons["readerClose"].waitForExistence(timeout: 5) { closeReader() }
+        expect("Series", before: "Other")
     }
 }

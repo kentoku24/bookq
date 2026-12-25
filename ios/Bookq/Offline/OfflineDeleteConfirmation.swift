@@ -61,5 +61,6 @@ extension View {
         } message: { item in
             Text("\(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)) が端末から削除されます。")
         }
+        .takenBackWhenHidden(request.wrappedValue?.path) { request.wrappedValue = nil }
     }
 }

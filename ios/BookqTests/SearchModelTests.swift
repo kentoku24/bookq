@@ -229,6 +229,56 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(offline.serverStatus, .idle)
     }
 
+    /// Readings are for the folder names on the device; the server gets
+    /// what was typed and decides the order of its works.
+    func testServerQueryAndOrderAreUntouched() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json(self.searchBody(["わ", "あ"])) }
+        await model.search("しおかぜ")
+        let sent = StubURLProtocol.last(path: "api/v1/search")?.request.url
+            .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        XCTAssertEqual(sent?.queryItems?.first { $0.name == "q" }?.value, "しおかぜ")
+        XCTAssertEqual(model.results.map(\.folder_name), ["わ", "あ"])
+    }
+
+    /// The names are still being read when the query is typed: the match
+    /// comes in as soon as that is done.
+    func testReadingMatchesArriveWithTheIndex() async {
+        let host = "search-\(UUID().uuidString.prefix(8)).test"
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: FileManager.default.urls(
+                for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent(LibraryStore.snapshotFileName(host: host)))
+        }
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [
+                ["name": "潮風の町", "type": "folder", "children": [["name": "1.jpg", "type": "image"]]],
+                ["name": "灯台", "type": "folder", "children": [["name": "1.jpg", "type": "image"]]]]])
+        }
+        let gate = AsyncGate()
+        let library = LibraryStore(api: StubURLProtocol.api(host: host), titles: TitleReadings { names in
+            await gate.wait()
+            return TitleIndex(names)
+        })
+        await library.load()
+        let local = SearchModel(apiProvider: { nil },
+                                localMatcher: { q, _, _ in library.folderMatches(q) })
+        library.titles.changed = { local.matchFoldersAgain() }
+        await local.search("しおかぜ")
+        await settle()
+        XCTAssertTrue(local.active)
+        XCTAssertEqual(local.localMatches.count, 0)
+
+        gate.resume()
+        let arrived = await eventually { !local.localMatches.isEmpty }
+        XCTAssertTrue(arrived)
+        XCTAssertEqual(local.localMatches.map(\.path), ["潮風の町"])
+
+        // Nothing comes back into a search that was left.
+        local.clear()
+        local.matchFoldersAgain()
+        XCTAssertTrue(local.localMatches.isEmpty)
+    }
+
     /// clear() also empties the local matches.
     func testClearDropsLocalMatches() async {
         let local = SearchModel(apiProvider: { nil },

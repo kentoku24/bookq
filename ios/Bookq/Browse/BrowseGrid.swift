@@ -15,6 +15,8 @@ struct BrowseGridItem {
     var meta: ComicMetadata? = nil
     /// Ancestors of a search hit, root first (search results only).
     var chain: [String]? = nil
+    /// The volume cannot be opened (`LibraryStore.isBroken`).
+    var isBroken = false
 
     /// A mixed folder shows BOTH a folder tile and a "read self" tile at
     /// the same path, so the two kinds are namespaced. The path goes in as
@@ -37,6 +39,7 @@ struct BrowseGridItem {
         var firstImage: String?
         var archive: Bool?
         var pdf: Bool?
+        var isBroken: Bool
     }
 
     var signature: Signature {
@@ -49,7 +52,8 @@ struct BrowseGridItem {
         }
         return Signature(name: node.name, thumb: node.thumb, thumbs: node.thumbs,
                          meta: meta, childCount: children.count, imageChildren: images,
-                         firstImage: firstImage, archive: node.archive, pdf: node.pdf)
+                         firstImage: firstImage, archive: node.archive, pdf: node.pdf,
+                         isBroken: isBroken)
     }
 }
 
@@ -128,7 +132,6 @@ struct BrowseGrid<Header: View>: UIViewRepresentable {
     var library: LibraryStore
     var env: BrowseCellEnvironment
     var onFolderTap: (BrowseGridItem) -> Void
-    var onSaveError: (String) -> Void = { _ in }
     /// Pull-to-refresh action; nil = no refresh control.
     var onRefresh: (() async -> Void)? = nil
     /// Level whose scroll position outlives this grid (the root, which
@@ -147,8 +150,8 @@ struct BrowseGrid<Header: View>: UIViewRepresentable {
         context.coordinator.update(BrowseGridCoordinator.State(
             header: header.map { AnyView($0) },
             sections: sections, layout: layout, library: library, env: env,
-            onFolderTap: onFolderTap, onSaveError: onSaveError,
-            onRefresh: onRefresh, scrollMemoryLevel: scrollMemoryLevel))
+            onFolderTap: onFolderTap, onRefresh: onRefresh,
+            scrollMemoryLevel: scrollMemoryLevel))
     }
 
     static func dismantleUIView(_ view: BrowseCollectionView,
@@ -211,7 +214,6 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
         var library: LibraryStore
         var env: BrowseCellEnvironment
         var onFolderTap: (BrowseGridItem) -> Void
-        var onSaveError: (String) -> Void
         var onRefresh: (() async -> Void)?
         var scrollMemoryLevel: String?
     }
@@ -489,9 +491,8 @@ final class BrowseGridCoordinator: NSObject, UICollectionViewDelegate {
                 switch item.kind {
                 case .folder:
                     BrowseTileCell(path: item.path, node: item.node, meta: item.meta,
-                                   width: width, library: library,
-                                   onTap: { [weak self] in self?.tap(id) },
-                                   onSaveError: { [weak self] in self?.state?.onSaveError($0) })
+                                   isBroken: item.isBroken, width: width, library: library,
+                                   onTap: { [weak self] in self?.tap(id) })
                 case .selfTile:
                     SelfTileCell(path: item.path, node: item.node, width: width,
                                  library: library)

@@ -30,7 +30,8 @@ struct ContinueShelf: View {
     }
 
     var body: some View {
-        let items = shelfItems
+        let items = Self.items(progress: progress, library: library,
+                               visibility: visibility, isOnline: online.isOnline)
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeading(title: "続きを読む")
@@ -56,16 +57,16 @@ struct ContinueShelf: View {
     /// the same work key — a series read volume after volume does not fill
     /// the shelf with its finished volumes, while unfinished works that
     /// merely share a parent folder (短編集/A, 短編集/B) all stay.
-    private var shelfItems: [Item] {
-        let gate = (!visibility.showAll && !visibility.failOpen(isOnline: online.isOnline))
+    static func items(progress: ReadingProgressStore, library: LibraryStore,
+                      visibility: VisibilityStore, isOnline: Bool) -> [Item] {
+        let gate = (!visibility.showAll && !visibility.failOpen(isOnline: isOnline))
             ? visibility : nil
-        let library = library
-        return Self.select(progress.recentEntries,
-                           include: { path in
-                               library.node(at: path) != nil
-                                   && (gate?.isVisible(path) ?? true)
-                           },
-                           workKey: { library.workKey(for: $0) })
+        return select(progress.recentEntries,
+                      include: { path in
+                          knows(path, in: library)
+                              && (gate?.isVisible(path) ?? true)
+                      },
+                      workKey: { library.workKey(for: $0) })
             .map { Item(path: $0.path, entry: $0.entry) }
     }
 
@@ -91,12 +92,28 @@ struct ContinueShelf: View {
         return out
     }
 
+    /// The library still has `path`. A damaged archive keeps the cards of
+    /// its folders, which are gone from the tree.
+    static func knows(_ path: String, in library: LibraryStore) -> Bool {
+        library.node(at: path) != nil || library.isBroken(path)
+    }
+
+    /// The card's last line: the page to resume on, or why there is none.
+    static func detail(_ entry: ReadingProgressStore.Entry, isBroken: Bool) -> String {
+        isBroken ? BrokenVolumes.notice : "p.\(resumePage(entry)) / \(entry.total)"
+    }
+
+    private static func resumePage(_ entry: ReadingProgressStore.Entry) -> Int {
+        min(entry.page + 1, entry.total)
+    }
+
     private func card(_ item: Item) -> some View {
         let names = WorkTitle.of(item.path, in: library)
         // The label names the page to resume on; the bar shows how far the
         // book was read. They differ on a final two-page spread (p.9 / 10,
         // full bar) — by design.
-        let page = min(item.entry.page + 1, item.entry.total)
+        let page = Self.resumePage(item.entry)
+        let isBroken = library.isBroken(item.path)
         let fraction = item.entry.fraction
         let unavailable = library.tileUnavailable(path: item.path, episodeLike: true)
         let sourceID = "resume:\(item.path)"
@@ -125,7 +142,7 @@ struct ContinueShelf: View {
                         .foregroundStyle(Theme.secondaryText)
                         .lineLimit(1)
                 }
-                Text("p.\(page) / \(item.entry.total)")
+                Text(Self.detail(item.entry, isBroken: isBroken))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Theme.tertiaryText)
             }
@@ -136,7 +153,8 @@ struct ContinueShelf: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel([names.title, names.chapter].compactMap { $0 }.joined(separator: " "))
-        .accessibilityValue("\(page) ページ目 / \(item.entry.total)")
+        .accessibilityValue(isBroken ? BrokenVolumes.notice
+                                     : "\(page) ページ目 / \(item.entry.total)")
         .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
         .accessibilityIdentifier(sourceID)
     }
