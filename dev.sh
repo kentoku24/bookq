@@ -16,7 +16,9 @@
 
 #   （#532: --rs は撤去済み。viewer サービス自体が viewer-rs を実行する
 #    rs-only 構成のため、指定があっても無視される）
-#   ./dev.sh up [name] [--local [--port N] [--lan-allow]] [--fixture] [--writable-library]   起動（--local: tailscale 無しで http://127.0.0.1:<port> に公開。2つ目の同時環境には --port が必要）
+#   ./dev.sh up [name] [--local [--port N] [--lan-allow]] [--fixture] [--writable-library] [--expose]   起動（--local: tailscale 無しで http://127.0.0.1:<port> に公開。2つ目の同時環境には --port が必要。--expose: bookq-dev.mats.dpdns.org で公開）
+#   ./dev.sh expose [name]           環境を https://bookq-dev.mats.dpdns.org で公開 (#728、同時に 1 環境のみ。他環境の expose は自動停止)
+#   ./dev.sh unexpose [name]         Cloudflare 公開を停止
 #   ./dev.sh down [name] [--full]    停止・削除（--full 無しはボリューム保持でスロット再利用 / --full は state ボリュームまで削除してスロット解放）
 #   ./dev.sh down --all [--full] [--yes] [--no-prune-volumes]   全環境を削除（--all --full は --yes 必須）
 #                                    --full: ボリューム・イメージ・ノード登録まで完全撤去
@@ -299,6 +301,97 @@ compose_env_defaults() {
         BOOKQ_CSP_EXTRA_ORIGINS="$(dotenv_value BOOKQ_CSP_EXTRA_ORIGINS || true)"
     fi
     [ -z "${BOOKQ_CSP_EXTRA_ORIGINS:-}" ] || export BOOKQ_CSP_EXTRA_ORIGINS
+    # #728: Cloudflare dev tunnel / Access service token — TS_AUTHKEY と同様に
+    # メインのチェックアウトの .env からも解決する。
+    if [ -z "${CLOUDFLARE_DEV_TUNNEL_TOKEN:-}" ]; then
+        CLOUDFLARE_DEV_TUNNEL_TOKEN="$(dotenv_value CLOUDFLARE_DEV_TUNNEL_TOKEN || true)"
+    fi
+    [ -z "${CLOUDFLARE_DEV_TUNNEL_TOKEN:-}" ] || export CLOUDFLARE_DEV_TUNNEL_TOKEN
+    if [ -z "${CLOUDFLARE_ACCESS_CLIENT_ID:-}" ]; then
+        CLOUDFLARE_ACCESS_CLIENT_ID="$(dotenv_value CLOUDFLARE_ACCESS_CLIENT_ID || true)"
+    fi
+    [ -z "${CLOUDFLARE_ACCESS_CLIENT_ID:-}" ] || export CLOUDFLARE_ACCESS_CLIENT_ID
+    if [ -z "${CLOUDFLARE_ACCESS_CLIENT_SECRET:-}" ]; then
+        CLOUDFLARE_ACCESS_CLIENT_SECRET="$(dotenv_value CLOUDFLARE_ACCESS_CLIENT_SECRET || true)"
+    fi
+    [ -z "${CLOUDFLARE_ACCESS_CLIENT_SECRET:-}" ] || export CLOUDFLARE_ACCESS_CLIENT_SECRET
+}
+
+# #728: Cloudflare dev tunnel 経由の固定公開 URL。DNS / ingress / Access は
+# Cloudflare 側で一元管理（docs/deployment.md「dev 環境の Cloudflare 公開」）。
+CF_DEV_URL="https://bookq-dev.mats.dpdns.org"
+
+# 現在 expose 中 (= cloudflared が running) の環境名を出力。無ければ空。
+exposed_env_name() {
+    docker ps --filter "label=com.bookq.expose=true" --filter "status=running" \
+        --format '{{.Label "com.bookq.name"}}' 2>/dev/null | sort -u | head -1 || true
+}
+
+# env を Cloudflare 公開側に切り替える。同じ tunnel token を複数環境で動かすと
+# replica 扱いで traffic が分散するため、他環境の cloudflared は先に停止する
+# （docker stop なので unless-stopped の自動復帰も起きない）。
+expose_env() {
+    local name="$1" project="$2" slot=""
+    [ -n "${CLOUDFLARE_DEV_TUNNEL_TOKEN:-}" ] \
+        || die "CLOUDFLARE_DEV_TUNNEL_TOKEN が見つかりません。環境変数に設定するか $(main_checkout)/.env に書いてください（docs/deployment.md「dev 環境の Cloudflare 公開」）。"
+
+    # compose の container_name / labels は DEV_POOL_SLOT・DEV_NAME を補間する。
+    # up 以外からの expose では未設定なので、対象環境のスロットを解決してから
+    # compose を叩く（ダミーのままだと container name が他環境と衝突し、
+    # com.bookq.name ラベルも壊れて管理対象を見失う）。
+    slot="$(find_slot_for_env "$name" || true)"
+    [ -n "$slot" ] \
+        || die "環境 '$name' の pool_slot を特定できません。./dev.sh up $name で起動し直してください。"
+    export DEV_POOL_SLOT="$(normalize_pool_slot "$slot")"
+    export DEV_NAME="$name" DEV_ENV_NAME="$name"
+
+    local row other_project other_name id
+    while IFS='|' read -r id other_project other_name; do
+        [ -n "$id" ] || continue
+        if [ "$other_project" != "$project" ]; then
+            printf '⏸  環境 "%s" の expose を停止します（同時に expose できるのは 1 環境だけです）\n' "$other_name"
+            docker stop "$id" >/dev/null 2>&1 || true
+        fi
+    done < <(docker ps --filter "label=com.bookq.expose=true" \
+        --format '{{.ID}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.bookq.name"}}' 2>/dev/null || true)
+
+    # --no-deps: 対象は cloudflared のみ。viewer の compose 定義が環境作成時の
+    # ブランチとズレている場合に viewer まで recreate されるのを防ぐ
+    # （expose は env 起動済みが前提なので depends_on の制御は不要）。
+    compose "$project" --profile expose up -d --no-deps cloudflared \
+        || die "cloudflared の起動に失敗しました。ログ: docker compose -p $project --profile expose logs cloudflared"
+}
+
+# expose 後の疎通確認。service token があれば Access 越しの viewer 到達まで
+# 確認し、無ければ Access の login redirect だけを確認する。
+verify_expose() {
+    local code=""
+    printf '⏳ %s を確認しています\n' "$CF_DEV_URL"
+    sleep 3
+    if [ -n "${CLOUDFLARE_ACCESS_CLIENT_ID:-}" ] && [ -n "${CLOUDFLARE_ACCESS_CLIENT_SECRET:-}" ]; then
+        for _ in $(seq 1 15); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+                -H "CF-Access-Client-Id: $CLOUDFLARE_ACCESS_CLIENT_ID" \
+                -H "CF-Access-Client-Secret: $CLOUDFLARE_ACCESS_CLIENT_SECRET" \
+                "$CF_DEV_URL/api/v1/health" || true)"
+            [ "$code" = "200" ] && break
+            sleep 2
+        done
+        [ "$code" = "200" ] \
+            || die "$CF_DEV_URL/api/v1/health が 200 を返しません (HTTP ${code:-なし})。docker logs bookq-dev-cloudflared-dev-* を確認してください。"
+        printf '✅ %s は Access service token 経由で応答しています\n' "$CF_DEV_URL"
+    else
+        for _ in $(seq 1 15); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$CF_DEV_URL/" || true)"
+            [ "$code" = "302" ] && break
+            sleep 2
+        done
+        if [ "$code" = "302" ]; then
+            printf '✅ %s は Cloudflare Access の login に redirect します（service token 未設定のため viewer 到達は未確認）\n' "$CF_DEV_URL"
+        else
+            warn "$CF_DEV_URL が Access の redirect (302) を返しません (HTTP ${code:-なし})。tunnel の接続を確認してください。"
+        fi
+    fi
 }
 
 compose() {
@@ -425,11 +518,12 @@ cmd_up() {
     # 一度効けばよい。未マウント等の失敗は up を止めない)
     "$SCRIPT_DIR/scripts/ensure-cargo-target.sh" 2>/dev/null || true
 
-    local name="" ref="" fixture="" local_mode="" local_port="8080" local_port_set="" lan_allow="" writable=""
+    local name="" ref="" fixture="" local_mode="" local_port="8080" local_port_set="" lan_allow="" writable="" expose=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --ref)  [ $# -ge 2 ] || die "--ref には値が必要です";  ref="$2";  shift 2 ;;
             --ref=*)  ref="${1#--ref=}";  shift ;;
+            --expose) expose=1; shift ;;
             --fixture) fixture=1; shift ;;
             --writable-library) writable=1; shift ;;
             --rs) warn "--rs は #532 で撤去済み（rs-only のため無視）"; shift ;;
@@ -627,6 +721,12 @@ cmd_up() {
     # up 成功後の自動お掃除。gc の失敗は up を失敗させない。
     cmd_gc || warn "gc の自動実行に失敗しました（up 自体には影響ありません）。"
 
+    # --expose: Cloudflare dev tunnel 側に切り替える（他環境の expose は停止）。
+    if [ -n "$expose" ]; then
+        expose_env "$name" "$project"
+        verify_expose
+    fi
+
     printf '\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n'
     if [ -n "$writable" ]; then
         printf '✅ 開発環境 "%s" が起動しました（認証なし / ライブラリ書き込み可 — upload/delete 有効）\n' "$name"
@@ -645,6 +745,10 @@ cmd_up() {
     else
         printf '   https://%s\n' "$DEV_FQDN"
         printf '   (slot %s / hostname %s, tailnet 内のどの端末からでも。ポートは公開しません — ホストからも HTTPS)\n\n' "$slot" "$hostname"
+    fi
+    if [ -n "$expose" ]; then
+        printf '   %s  (Cloudflare Access 認証あり / 同時に expose できるのは 1 環境)
+' "$CF_DEV_URL"
     fi
     printf '停止:  ./dev.sh down %s\n' "$name"
     printf '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n'
@@ -949,7 +1053,7 @@ cmd_list() {
     require_repo_root
     local rows domain
     rows="$(docker ps -a --filter "label=$DEV_LABEL" \
-        --format '{{.Label "com.bookq.name"}}|{{.Label "com.bookq.pool_slot"}}|{{.State}}|{{.Label "com.bookq.ref"}}|{{.Label "com.bookq.commit"}}|{{.Label "com.bookq.local"}}|{{.Label "com.bookq.local_port"}}|{{.Label "com.bookq.local_bind"}}' \
+        --format '{{.Label "com.bookq.name"}}|{{.Label "com.bookq.pool_slot"}}|{{.State}}|{{.Label "com.bookq.ref"}}|{{.Label "com.bookq.commit"}}|{{.Label "com.bookq.local"}}|{{.Label "com.bookq.local_port"}}|{{.Label "com.bookq.local_bind"}}|{{.Label "com.bookq.expose"}}' \
         2>/dev/null | sort -u || true)"
 
     if [ -z "$rows" ]; then
@@ -959,8 +1063,13 @@ cmd_list() {
 
     domain="$(tailnet_domain 2>/dev/null || true)"
     printf '%-30s %-6s %-9s %-24s %-13s %s\n' "ENV" "SLOT" "STATE" "REF" "COMMIT" "URL"
-    printf '%s\n' "$rows" | while IFS='|' read -r name slot state ref commit is_local local_port local_bind; do
+    local exposed
+    exposed="$(exposed_env_name)"
+    printf '%s\n' "$rows" | while IFS='|' read -r name slot state ref commit is_local local_port local_bind is_expose; do
         [ -n "$name" ] || continue
+        # cloudflared (expose) コンテナは viewer と同じ name/slot を持つため
+        # 行が重複する — list の行は viewer 側だけを表示する。
+        [ "$is_expose" = "true" ] && continue
         # legacy fallback: slot が空なら hostname 由来や "-" を表示
         # "-" /空センチネルは dying helper に通さない（set -e 下の while-read を abort するため）
         if [ -n "$slot" ]; then
@@ -1002,12 +1111,49 @@ cmd_list() {
         else
             url="(DEV_TS_DOMAIN 未設定)"
         fi
+        if [ -n "$exposed" ] && [ "$name" = "$exposed" ]; then
+            url="$url +expose"
+        fi
         printf '%-30s %-6s %-9s %-24s %-13s %s\n' "$name" "$slot" "$state" "$ref" "$commit" "$url"
     done
 
     # キー期限切れの静的警告（ネットワーク不要の --quick モード）
     [ -x "$SCRIPT_DIR/scripts/ensure-ts-authkey.sh" ] \
         && "$SCRIPT_DIR/scripts/ensure-ts-authkey.sh" --quick || true
+}
+
+cmd_expose() {
+    require_repo_root
+    local name project
+    name="$(env_name "${1:-}")"
+    project="$(find_project_for_env "$name" || true)"
+    [ -n "$project" ] || die "環境 '$name' は見つかりません。先に ./dev.sh up $name で起動してください。"
+    compose_env_defaults
+    expose_env "$name" "$project"
+    verify_expose
+    printf '\n✅ 環境 "%s" を公開しました\n' "$name"
+    printf '   %s\n' "$CF_DEV_URL"
+    printf '   browser は所有者メール + one-time PIN、API/native client は service token header で通過します\n\n'
+    printf '停止:  ./dev.sh unexpose %s\n' "$name"
+}
+
+cmd_unexpose() {
+    require_repo_root
+    local name project ids
+    name="$(env_name "${1:-}")"
+    project="$(find_project_for_env "$name" || true)"
+    [ -n "$project" ] || die "環境 '$name' は見つかりません。"
+    ids="$(docker ps --filter "label=com.bookq.expose=true" \
+        --filter "label=com.docker.compose.project=$project" \
+        --format '{{.ID}}' 2>/dev/null || true)"
+    if [ -z "$ids" ]; then
+        printf 'ℹ️  環境 "%s" は expose されていません。\n' "$name"
+        return 0
+    fi
+    # docker stop なので restart: unless-stopped の自動復帰は起きない。
+    # コンテナは project に残り、再 expose は compose が再起動する。
+    docker stop $ids >/dev/null 2>&1 || true
+    printf '✅ 環境 "%s" の expose を停止しました (%s はもうこの環境に届きません)\n' "$name" "$CF_DEV_URL"
 }
 
 cmd_url() {
@@ -1231,6 +1377,8 @@ usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 case "${1:-}" in
     up)        shift; cmd_up "$@" ;;
     down)      shift; cmd_down "$@" ;;
+    expose)    shift; cmd_expose "${1:-}" ;;
+    unexpose)  shift; cmd_unexpose "${1:-}" ;;
     list|ls)   shift; cmd_list ;;
     url)       shift; cmd_url "${1:-}" ;;
     logs)      shift; cmd_logs "$@" ;;

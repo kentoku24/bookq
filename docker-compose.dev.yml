@@ -81,6 +81,32 @@ services:
     # Mac のスリープや Docker 再起動をまたいで生き残らせる。
     restart: unless-stopped
 
+  # Cloudflare Tunnel (#728): dev 専用 tunnel 経由の固定公開 URL
+  # https://bookq-dev.mats.dpdns.org。profile `expose` でのみ起動する。
+  # ingress (hostname → http://viewer:8080) は Cloudflare 側で remotely-managed
+  # なので、どの dev 環境でも同じサービス名 viewer に届く。同じ tunnel token を
+  # 複数環境で同時に動かすと replica 扱いで traffic が分散してしまうため、
+  # 同時に 1 環境だけが起動できるよう dev.sh expose が排他制御する。
+  # 到達には Cloudflare Access の認証（所有者メール + one-time PIN、
+  # native/API は service token）が必要 — TEST_MODE の認証 bypass を
+  # インターネットに晒さないための必須ゲート。
+  cloudflared:
+    profiles: ["expose"]
+    image: cloudflare/cloudflared:2026.11.1
+    container_name: "bookq-dev-cloudflared-dev-${DEV_POOL_SLOT}"
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_DEV_TUNNEL_TOKEN:?CLOUDFLARE_DEV_TUNNEL_TOKEN is required — .env に設定してください (docs/deployment.md「dev 環境の Cloudflare 公開」)}
+    restart: unless-stopped
+    depends_on:
+      viewer:
+        condition: service_healthy
+    labels:
+      com.bookq.role: dev
+      com.bookq.name: "${DEV_ENV_NAME:-${DEV_NAME}}"
+      com.bookq.pool_slot: "${DEV_POOL_SLOT}"
+      com.bookq.expose: "true"
+
   # 本番と同じサイドカー。entrypoint の既定 serve（http://viewer:8080 → :443）を
   # そのまま使い、ノード名 dev-XX（XX は 01..10）がそのまま HTTPS URL になる。
   # スロットごとに state ボリュームを持つので、down（ボリューム保持）後は同じ
