@@ -209,10 +209,10 @@ final class BookFactsStore {
         let listing: WorksListing
         do {
             listing = try await api.works()
-            if isCurrent(epoch) { works.keep(listing, tag: api.worksETag()) }
+            if isCurrent(epoch) { await works.keep(listing, tag: api.worksETag()) }
         } catch {
             guard isCurrent(epoch),
-                  let place = works.listing?.place(ofLeaf: leaf) else { throw error }
+                  let place = await works.listing()?.place(ofLeaf: leaf) else { throw error }
             return place
         }
         if let place = listing.place(ofLeaf: leaf) { return place }

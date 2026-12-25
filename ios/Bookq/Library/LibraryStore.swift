@@ -52,6 +52,8 @@ final class LibraryStore: ObservableObject {
     var arrivals: ArrivalDates?
     /// How the folder names are read: the name searches and 題名（読み順）.
     let titles: TitleReadings
+    /// The order the browse levels are in (`levelItems`).
+    let orders = LevelOrders()
 
     /// Connectivity gate for browse filtering — `connecting` shares the
     /// offline presentation (spec §6).
@@ -579,6 +581,10 @@ final class LibraryStore: ObservableObject {
     /// before a match counts toward `limit`: filtering the first 100
     /// afterwards dropped a matching folder that came later, or emptied
     /// the section.
+    ///
+    /// A short query is part of a great many readings (every 第N巻 has a
+    /// だい in it), so names found by their reading only fill what those
+    /// found as written leave of `limit`.
     func folderMatches(_ query: String, limit: Int = 100,
                        artists: Set<String> = [], tags: Set<String> = []) -> [FolderMatch] {
         let needle = TitleIndex.Query(query)
@@ -598,22 +604,29 @@ final class LibraryStore: ObservableObject {
             downloaded = set
         }
         let roots = browse.roots, titles = titles.index
-        var out: [FolderMatch] = []
+        var written: [(at: Int, match: FolderMatch)] = [], read = written
         func walk(_ nodes: [TreeNode], _ parent: String, _ chain: [String]) {
             for n in nodes where n.isFolder {
-                guard out.count < limit else { return }
+                guard written.count < limit else { return }
                 let full = BrowseModel.fullPath(parent, n.name)
                 if let vis, !vis.isVisible(full) { continue }
                 if let downloaded, !downloaded.contains(full) { continue }
-                if titles.matches(n.name, needle),
+                if let how = titles.match(n.name, needle),
                    BrowseModel.matchesFacets(n.subtreeFacets, artists: artists, tags: tags) {
-                    out.append(FolderMatch(path: full, node: n, chain: chain))
+                    let found = (at: written.count + read.count,
+                                 match: FolderMatch(path: full, node: n, chain: chain))
+                    if how == .written {
+                        written.append(found)
+                    } else if read.count < limit {
+                        read.append(found)
+                    }
                 }
                 walk(n.children ?? [], full, chain + [full])
             }
         }
         walk(roots, "", [])
-        return out
+        return (written + read.prefix(limit - written.count))
+            .sorted { $0.at < $1.at }.map(\.match)
     }
 
     // MARK: - Downloads (spec 7.5)

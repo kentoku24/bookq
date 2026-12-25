@@ -50,18 +50,41 @@ final class TitleIndexTests: XCTestCase {
     func testTitlesSortByReadingAndNumber() {
         let names = ["わに", "第10巻", "灯台", "かさ", "潮風の町", "第2巻", "あめ", "なつ", "さくら"]
         let index = TitleIndex(Set(names))
-        XCTAssertEqual(names.sorted { index.compare($0, $1) == .orderedAscending },
+        XCTAssertEqual(inOrder(names, index),
                        ["あめ", "かさ", "さくら", "潮風の町", "第2巻", "第10巻", "灯台", "なつ", "わに"])
 
         // Latin titles stand where they are read, スーツ as すうつ, and か
         // comes before が.
         let mixed = ["Series", "か", "Other", "そら", "スズメ", "が", "うみ", "かい", "スーツ"]
         let other = TitleIndex(Set(mixed))
-        XCTAssertEqual(mixed.sorted { other.compare($0, $1) == .orderedAscending },
+        XCTAssertEqual(inOrder(mixed, other),
                        ["うみ", "Other", "か", "が", "かい", "スーツ", "スズメ", "Series", "そら"])
-        XCTAssertEqual(index.compare("さくら", "さくら"), .orderedSame)
-        // A name that came in after the index was built still has a place.
-        XCTAssertEqual(index.compare("きた", "かさ"), .orderedDescending)
-        XCTAssertEqual(index.compare("きた", "さくら"), .orderedAscending)
+        XCTAssertNil(index.place(of: "きた"), "not a name of the index")
+    }
+
+    /// Marks and spaces do not count, but they keep two numbers apart.
+    func testNumbersBesideEachOtherStayTwoNumbers() {
+        for names in [["1・2の三四郎", "3月のライオン"],
+                      ["2024-1-15", "2024-10-2"],
+                      ["作品 1 10", "作品 2 3"],
+                      ["第1話（2）", "第1話（10）", "第2話"]] {
+            XCTAssertEqual(inOrder(names.reversed(), TitleIndex(Set(names))), names)
+        }
+        // Elsewhere they are as good as not there.
+        let marked = ["あ・か", "あき", "あ く"]
+        XCTAssertEqual(inOrder(marked.reversed(), TitleIndex(Set(marked))), marked)
+    }
+
+    func testAnIndexIsTheSameAfterItWasKept() throws {
+        let names: Set = ["潮風の町", "灯台", "Series", "第10巻", "第2巻", "か\u{3099}っこう"]
+        let index = TitleIndex(names)
+        let kept = try JSONDecoder().decode(TitleIndex.self, from: JSONEncoder().encode(index))
+        XCTAssertEqual(kept, index)
+        XCTAssertEqual(inOrder(Array(names), kept), inOrder(Array(names), index))
+        XCTAssertTrue(kept.matches("潮風の町", .init("しおかぜ")))
+    }
+
+    private func inOrder(_ names: [String], _ index: TitleIndex) -> [String] {
+        names.sorted { index.place(of: $0) ?? -1 < index.place(of: $1) ?? -1 }
     }
 }

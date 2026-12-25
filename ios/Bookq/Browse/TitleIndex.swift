@@ -8,19 +8,17 @@ import Observation
 ///
 /// Readings come from the system's Japanese dictionary, which takes too
 /// long for a large library on the main actor: `TitleReadings` builds the
-/// index elsewhere. A name the index does not know is matched and compared
-/// as it is written.
+/// index elsewhere. A name the index does not know is matched as it is
+/// written and has no place in the order.
 ///
 /// Keyed by `String` on purpose: the NFC and NFD spellings of a name are
 /// two folders but have one reading.
-struct TitleIndex: Sendable {
-    private struct Entry {
+struct TitleIndex: Equatable, Sendable {
+    private struct Entry: Equatable {
         /// The name as written and as read, both folded.
-        var folded: [String]
-        /// The reading names are ordered by: か before が, スーツ as すうつ.
-        var reading: String
+        var written, read: String
         /// Where the name stands among all names of the index.
-        var place = 0
+        var place: Int
     }
     private var entries: [String: Entry] = [:]
 
@@ -30,15 +28,20 @@ struct TitleIndex: Sendable {
         let tokenizer = CFStringTokenizerCreate(
             nil, "" as CFString, CFRange(), kCFStringTokenizerUnitWordBoundary,
             Self.japanese as CFLocale)
-        for name in names {
+        let read = names.map { name in
             let reading = tokenizer.map { Self.kana(name, $0) } ?? name
-            entries[name] = Entry(folded: [Self.fold(name), Self.fold(reading)],
-                                  reading: Self.order(reading))
+            return (name: name, reading: reading, order: Self.order(reading))
         }
-        let order = entries.sorted {
-            Self.compare($0.value.reading, $0.key, $1.value.reading, $1.key) == .orderedAscending
+        // The order of a Japanese bookshelf: by reading, numbers by their
+        // size, and names that are read alike as they are written.
+        let inOrder = read.sorted { a, b in
+            let order = a.order.compare(b.order, options: .numeric, locale: Self.japanese)
+            return order == .orderedSame ? a.name < b.name : order == .orderedAscending
         }
-        for (place, entry) in order.enumerated() { entries[entry.key]?.place = place }
+        for (place, title) in inOrder.enumerated() {
+            entries[title.name] = Entry(written: Self.fold(title.name),
+                                        read: Self.fold(title.reading), place: place)
+        }
     }
 
     // MARK: - Finding
@@ -68,40 +71,31 @@ struct TitleIndex: Sendable {
         }
     }
 
-    /// Whether `name` contains the query as written (ignoring case) or as
-    /// read. An empty query finds nothing.
-    func matches(_ name: String, _ query: Query) -> Bool {
-        guard !query.isEmpty else { return false }
+    enum Match { case written, read }
+
+    /// How `name` contains the query: as written (ignoring case), or else
+    /// as read. An empty query finds nothing.
+    func match(_ name: String, _ query: Query) -> Match? {
+        guard !query.isEmpty else { return nil }
         // NFC first: a name written with a decomposed "が" (macOS file
         // names often are) must match the precomposed form the keyboard
         // types.
         if name.precomposedStringWithCanonicalMapping
-            .range(of: query.text, options: .caseInsensitive) != nil { return true }
-        guard let entry = entries[name] else { return false }
-        return query.folded.contains { form in
-            entry.folded.contains { $0.range(of: form, options: .literal) != nil }
+            .range(of: query.text, options: .caseInsensitive) != nil { return .written }
+        guard let entry = entries[name] else { return nil }
+        let isRead = query.folded.contains { form in
+            [entry.written, entry.read].contains { $0.range(of: form, options: .literal) != nil }
         }
+        return isRead ? .read : nil
     }
+
+    func matches(_ name: String, _ query: Query) -> Bool { match(name, query) != nil }
 
     // MARK: - Order
 
-    /// The order of a Japanese bookshelf: by reading, numbers by their
-    /// size, and names that are read alike as they are written.
-    func compare(_ a: String, _ b: String) -> ComparisonResult {
-        let x = entries[a], y = entries[b]
-        if let x, let y {
-            return x.place == y.place ? .orderedSame
-                : x.place < y.place ? .orderedAscending : .orderedDescending
-        }
-        return Self.compare(x?.reading ?? a, a, y?.reading ?? b, b)
-    }
-
-    private static func compare(_ readingA: String, _ a: String,
-                                _ readingB: String, _ b: String) -> ComparisonResult {
-        let order = readingA.compare(readingB, options: .numeric, locale: japanese)
-        guard order == .orderedSame else { return order }
-        return a == b ? .orderedSame : a < b ? .orderedAscending : .orderedDescending
-    }
+    /// Where `name` stands among the names of the index; nil when it is not
+    /// one of them.
+    func place(of name: String) -> Int? { entries[name]?.place }
 
     // MARK: - Forms
 
@@ -118,10 +112,25 @@ struct TitleIndex: Sendable {
         }
     }
 
-    /// The same for the order, where voicing and long vowels count.
+    /// The same for the order, where voicing and long vowels count, and
+    /// 1・2 is two numbers, not 12.
     private static func order(_ s: String) -> String {
-        unmarked(hiragana(plain(s)))
+        var out = String.UnicodeScalarView(), isApart = false
+        for scalar in hiragana(plain(s)).unicodeScalars {
+            if isMark(scalar) {
+                isApart = true
+                continue
+            }
+            if isApart, let last = out.last, digits.contains(last), digits.contains(scalar) {
+                out.append(" ")
+            }
+            isApart = false
+            out.append(scalar)
+        }
+        return String(out)
     }
+
+    private static let digits: ClosedRange<Unicode.Scalar> = "0"..."9"
 
     private static func plain(_ s: String) -> String {
         s.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: nil)
@@ -131,8 +140,12 @@ struct TitleIndex: Sendable {
         s.applyingTransform(.hiraganaToKatakana, reverse: true) ?? s
     }
 
+    private static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isWhitespace || marks.contains(scalar)
+    }
+
     private static func unmarked(_ s: String) -> String {
-        keeping(s) { !$0.properties.isWhitespace && !marks.contains($0) }
+        keeping(s) { !isMark($0) }
     }
 
     private static func keeping(_ s: String, _ isKept: (Unicode.Scalar) -> Bool) -> String {
@@ -166,28 +179,61 @@ struct TitleIndex: Sendable {
     }
 }
 
+/// `[name, written, read]` for every name, in the order of the titles.
+extension TitleIndex: Codable {
+    init(from decoder: Decoder) throws {
+        let titles = try decoder.singleValueContainer().decode([[String]].self)
+        for (place, title) in titles.enumerated() where title.count == 3 {
+            entries[title[0]] = Entry(written: title[1], read: title[2], place: place)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(entries.sorted { $0.value.place < $1.value.place }
+            .map { [$0.key, $0.value.written, $0.value.read] })
+    }
+}
+
 /// The `TitleIndex` of the folders a library shows. It is built off the
-/// main actor whenever a folder name comes in that it does not have; until
-/// that is done the index before it stays in use.
+/// main actor, once per run and whenever a folder name comes in that it
+/// does not have; until that is done the index before it stays in use.
 ///
-/// It holds the names of hidden folders too: whoever asks it judges first
-/// which folders may be shown.
+/// The device keeps it, and like the tree it is read before the first
+/// screen: titles that found their places only later would move a tile away
+/// from under a finger.
+///
+/// It holds the names of hidden folders too, as the kept tree does: whoever
+/// asks it judges first which folders may be shown.
 @MainActor
 @Observable
 final class TitleReadings {
-    private(set) var index = TitleIndex([])
+    private(set) var index: TitleIndex
+    /// Counts the indexes that were in place.
+    @ObservationIgnored private(set) var revision = 0
     /// A new `index` is in place.
     @ObservationIgnored var changed: () -> Void = {}
 
+    /// What the index of this run is built from.
     @ObservationIgnored private var names: Set<String> = []
     @ObservationIgnored private var building: Task<Void, Never>?
+    @ObservationIgnored private let files: ScopedFiles?
+    @ObservationIgnored private let scope: String
     /// Injectable for tests, which hold it back.
     @ObservationIgnored private let build: @Sendable (Set<String>) async -> TitleIndex
 
-    init(build: @escaping @Sendable (Set<String>) async -> TitleIndex = { names in
-        await Task.detached(priority: .userInitiated) { TitleIndex(names) }.value
-    }) {
+    private nonisolated static let fileName = "readings.json"
+
+    /// Keeps the index in `files` for `scope`, the server and account;
+    /// without `files` nowhere.
+    init(files: ScopedFiles? = nil, scope: String = "",
+         build: @escaping @Sendable (Set<String>) async -> TitleIndex = { names in
+             await Task.detached(priority: .userInitiated) { TitleIndex(names) }.value
+         }) {
+        self.files = files
+        self.scope = scope
         self.build = build
+        index = files?.read(TitleIndex.self, from: Self.fileName, scope: scope) ?? TitleIndex([])
     }
 
     func follow(_ roots: [TreeNode]) {
@@ -202,11 +248,16 @@ final class TitleReadings {
         guard !names.isSubset(of: self.names) else { return }
         self.names = names
         building?.cancel()
-        building = Task { [weak self, build] in
-            let index = await build(names)
-            guard !Task.isCancelled, let self else { return }
-            self.index = index
+        let old = index
+        building = Task { [weak self, build, files, scope] in
+            let new = await build(names)
+            // Usually it is the one the device kept.
+            let isNew = await Task.detached { new != old }.value
+            guard isNew, !Task.isCancelled, let self else { return }
+            self.index = new
+            self.revision += 1
             self.changed()
+            await Task.detached { files?.write(new, to: Self.fileName, scope: scope) }.value
         }
     }
 }

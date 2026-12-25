@@ -32,26 +32,28 @@ import Foundation
         return latest
     }
 
-    /// Latest `time` first; folders without one come last. Equal times go
-    /// by title (`titles` compares two node names), equal titles by the
-    /// path's bytes, so that the order never depends on the one before.
-    public static func sorted(_ folders: [(path: String, node: TreeNode)],
-                              time: (String) -> Int? = { _ in nil },
-                              titles: (String, String) -> ComparisonResult)
-        -> [(path: String, node: TreeNode)] {
-        folders.map { (folder: $0, time: time($0.path)) }.sorted { a, b in
-            if a.time != b.time {
-                guard let x = a.time else { return false }
-                guard let y = b.time else { return true }
+    /// `folders` in order, as offsets into it.
+    ///
+    /// The latest of `times` (one per folder, or empty) comes first, and
+    /// folders without one come last. Equal times go by `title`, which is
+    /// asked once per folder for its node name, equal titles by the path's
+    /// bytes. Folders whose title gives nil, because nobody knows yet how
+    /// it is read, follow the others in the order they were given.
+    public static func order<Title: Comparable>(
+        of folders: [(path: String, node: TreeNode)], times: [Int?] = [],
+        title: (String) -> Title?) -> [Int] {
+        let titles = folders.map { title($0.node.name) }
+        return folders.indices.sorted { a, b in
+            if !times.isEmpty, times[a] != times[b] {
+                guard let x = times[a] else { return false }
+                guard let y = times[b] else { return true }
                 return x > y
             }
-            switch titles(a.folder.node.name, b.folder.node.name) {
-            case .orderedAscending: return true
-            case .orderedDescending: return false
-            case .orderedSame:
-                return a.folder.path.utf8.lexicographicallyPrecedes(b.folder.path.utf8)
-            }
-        }.map(\.folder)
+            guard let x = titles[a] else { return titles[b] == nil && a < b }
+            guard let y = titles[b] else { return true }
+            return x == y ? folders[a].path.utf8.lexicographicallyPrecedes(folders[b].path.utf8)
+                : x < y
+        }
     }
 }
 

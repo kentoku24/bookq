@@ -895,13 +895,15 @@ final class LibraryStoreTests: XCTestCase {
             .appendingPathComponent("works-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let works = KeptWorks(scopeProvider: { "order" }, root: root)
-        works.keep(WorksListing(works: added.map { path, time in
+        await works.keep(WorksListing(works: added.map { path, time in
             .init(id: path, title: path, books: [.init(path: path, label: path, pages: 1, added: time)])
         }), tag: nil)
         let vis = visibilityStore(hiding: [])
         let arrivals = ArrivalDates(apiProvider: { nil }, works: works, isWanted: { true },
                                     isListed: { _ in true }, showAll: vis.$showAll)
         s.arrivals = arrivals
+        let areRead = await eventually { added.allSatisfy { arrivals.lookup()($0.key) == $0.value } }
+        XCTAssertTrue(areRead)
         return arrivals
     }
 
@@ -945,6 +947,109 @@ final class LibraryStoreTests: XCTestCase {
         }
         // At the top the same names are works like any other.
         XCTAssertEqual(s.levelItems(path: "", sort: .added).map(\.path), ["第十話", "作品", "第二話"])
+    }
+
+    /// だい is in the reading of every 第N巻: those must not use up the
+    /// limit before the names that have it as written.
+    func testReadingMatchesLeaveRoomForWrittenOnes() async {
+        let s = await loadedOnlineStore([shelf("棚", (1...5).map { leaf("第\($0)巻") }),
+                                         leaf("だいすき"), leaf("灯台"), leaf("まだいる")])
+        let ready = await readingsAreIn(s, "第1巻", "だい")
+        XCTAssertTrue(ready)
+        func found(_ typed: String, _ limit: Int) -> [String] {
+            s.folderMatches(typed, limit: limit).map(\.path)
+        }
+        XCTAssertEqual(found("だい", 1), ["だいすき"])
+        XCTAssertEqual(found("だい", 2), ["だいすき", "まだいる"])
+        // What is left goes to the readings, and all is in tree order.
+        XCTAssertEqual(found("だい", 4), ["棚/第1巻", "棚/第2巻", "だいすき", "まだいる"])
+        XCTAssertEqual(found("だい", 100), (1...5).map { "棚/第\($0)巻" } + ["だいすき", "灯台", "まだいる"])
+    }
+
+    /// A level is put in order when something its order depends on is new,
+    /// not every time it is drawn.
+    func testLevelsAreOrderedOnlyWhenSomethingIsNew() async {
+        let nodes = [leaf("わに"), leaf("潮風の町"), leaf("あめ")]
+        let s = await loadedOnlineStore(nodes)
+        let vis = visibilityStore(hiding: [])
+        s.visibility = vis
+        let ready = await readingsAreIn(s)
+        XCTAssertTrue(ready)
+        func level(_ sort: BrowseSort, _ read: [String: Int] = [:], _ query: String = "") -> [String] {
+            s.levelItems(path: "", query: query, sort: sort, positions: positions(read)).map(\.path)
+        }
+        XCTAssertEqual(level(.title), ["あめ", "潮風の町", "わに"])
+        let count = s.orders.count
+        // The poll that finds nothing new, a page saved, a filter typed.
+        StubURLProtocol.handler = { _ in .init(status: 304, body: Data()) }
+        await s.load()
+        XCTAssertEqual(level(.title), ["あめ", "潮風の町", "わに"])
+        XCTAssertEqual(level(.title, ["わに": 5]), ["あめ", "潮風の町", "わに"])
+        XCTAssertEqual(level(.title, [:], "しおかぜ"), ["潮風の町"])
+        XCTAssertEqual(s.orders.count, count)
+
+        XCTAssertEqual(level(.read, ["わに": 5]), ["わに", "あめ", "潮風の町"])
+        XCTAssertEqual(level(.read, ["わに": 5]), ["わに", "あめ", "潮風の町"])
+        XCTAssertEqual(s.orders.count, count + 1)
+        XCTAssertEqual(level(.read, ["わに": 5, "潮風の町": 6]), ["潮風の町", "わに", "あめ"])
+        XCTAssertEqual(s.orders.count, count + 2)
+
+        XCTAssertEqual(level(.title), ["あめ", "潮風の町", "わに"])
+        vis.testApply(owner: "o", revision: 2, roots: ["潮風の町"])
+        XCTAssertEqual(level(.title), ["あめ", "わに"])
+        XCTAssertEqual(s.orders.count, count + 4)
+    }
+
+    /// The readings of the last run are in place from the first screen on;
+    /// where there are none, the server's order stays until they are made.
+    func testTitlesAreInOrderFromTheStart() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readings-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let files = ScopedFiles(root: root)
+        var nodes = [leaf("わに"), leaf("潮風の町"), leaf("あめ")]
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["kind": "tree", "nodes": nodes, "generation": 1])
+        }
+        /// The next run of the app; its readings are made when `gate` opens.
+        func launch(_ scope: String, _ gate: AsyncGate) -> LibraryStore {
+            LibraryStore(api: api(), titles: TitleReadings(files: files, scope: scope) { names in
+                await gate.wait()
+                return TitleIndex(names)
+            })
+        }
+        func level(_ s: LibraryStore) -> [String] {
+            s.levelItems(path: "", sort: .title).map(\.path)
+        }
+        let server = ["わに", "潮風の町", "あめ"], read = ["あめ", "潮風の町", "わに"]
+
+        let gate = AsyncGate(), first = launch("a", gate)
+        await first.load()
+        XCTAssertEqual(level(first), server)
+        XCTAssertEqual(first.levelItems(path: "", sort: .read, positions: positions(["潮風の町": 1]))
+            .map(\.path), ["潮風の町", "わに", "あめ"])
+        await settle()
+        XCTAssertEqual(level(first), server)
+        gate.resume()
+        let isInOrder = await eventually { level(first) == read }
+        XCTAssertTrue(isInOrder)
+        let isKept = await eventually { files.read(TitleIndex.self, from: "readings.json", scope: "a") != nil }
+        XCTAssertTrue(isKept)
+
+        // From the kept tree, before anything was asked or made.
+        let held = AsyncGate(), second = launch("a", held)
+        XCTAssertEqual(level(second), read)
+        XCTAssertEqual(second.folderMatches("しおかぜ").map(\.path), ["潮風の町"])
+        // A new name waits after the others until it was read.
+        nodes = [leaf("わに"), leaf("海"), leaf("潮風の町"), leaf("あめ")]
+        await second.load()
+        XCTAssertEqual(level(second), read + ["海"])
+        held.resume()
+        let hasNew = await eventually { level(second) == ["あめ", "海", "潮風の町", "わに"] }
+        XCTAssertTrue(hasNew)
+
+        XCTAssertEqual(level(launch("b", AsyncGate())), ["わに", "海", "潮風の町", "あめ"],
+                       "another account has its own")
     }
 
     // MARK: - Hierarchy helpers
