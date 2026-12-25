@@ -519,6 +519,11 @@ final class VisibilityStore: ObservableObject {
                    allowDownrev: Bool = false) {
         applySnapshot(owner: owner, revision: revision, roots: roots,
                       allowDownrev: allowDownrev)
+        if hasSnapshot {
+            status = .ready
+            readOnly = false
+            lastError = nil
+        }
     }
 
     /// Status row text (web `_updateStatusDom` labels).
