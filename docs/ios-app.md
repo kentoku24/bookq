@@ -257,7 +257,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 ```
 ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
  ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
- │                  帯 (UIScrollView) の上に、めくっている間だけ PageCurl (Metal) を重ねる
+ │                  帯 (UIScrollView)。紙のめくりがオンなら、めくっている間だけ PageCurl (Metal) を重ねる
  ├ ReaderChrome     SwiftUI クローム (縦: 上バー+下スクラバー / 横: 左右レール)
  ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
  └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
@@ -276,7 +276,16 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 
 設計: `docs/superpowers/specs/2026-12-25-ios-page-curl-design.md`
 
-- ページは紙としてめくれる。指でつまんだ紙が付いてきて、途中で戻せる。飛んでいる紙と
+- **feature flag `ReaderPreferences.paperPageTurn`（既定オフ）で切り替える。** オフなら下の
+  「ページ送り（帯）」だけが動き、紙のビューもジェスチャも作らず、シェーダもコンパイルしない。
+  - 切り替え: 読書設定・アプリの設定の「操作 → 紙のようにめくる」。開いている本にもその場で効く
+    （`ReaderPagerController.apply(paperPageTurn:)` → 帯の組み直し → `layoutCurl` が紙を用意するか外す）。
+  - 起動引数でも切り替えられる: `-bookq.reader.paperPageTurn '<true/>'`（保存した値より優先。
+    `YES` や `1` は文字列として届くので効かない）。
+  - UI テスト全体を紙で流す: `TEST_RUNNER_BOOKQ_UI_TEST_PAPER=1 xcodebuild test …`。CI は既定の
+    オフで流し、紙は `testPaperSwitchChangesTheOpenBook`・`testSpreadTurnsAsPaperInLandscape` が見る。
+  - 既定をオンにするときは `paperPageTurn` の初期値を変える。
+- オンのとき、ページは紙としてめくれる。指でつまんだ紙が付いてきて、途中で戻せる。飛んでいる紙と
   逆向きに引けばその紙をつかみ直し、同じ向きなら次の紙をつまむ。タップ・キー・
   VoiceOver では紙が 1 枚めくれ、連打では着地を待たずに次の紙が続く（同時に 6 枚まで）。
 - **止まっている間は下の「ページ送り」の帯がそのまま画面に出ていて、紙の描画は無い。**
@@ -287,8 +296,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   そろえる。分けると、行き先のページや前回のめくりの絵が 1 コマだけ見える。着地したときの絵は
   帯と同じ（ページの位置は両方とも `SpreadPlacement` で決める。`CurlRendererTests`・
   `PageCurlTests` で固定）。
-- 次のときは紙にせず、下の「ページ送り」の帯を滑らせる（`ReaderPagerController.curlsPages`）:
-  Reduce Motion、横向き単ページの隣ページ表示（`landscapePeek`）、シェーダを使えない端末、
+- オンでも、次のときは紙にせず、下の「ページ送り」の帯がめくる（`ReaderPagerController.curlsPages`）:
+  Reduce Motion（タップは即時、指では滑る）、横向き単ページの隣ページ表示（`landscapePeek`）、シェーダを使えない端末、
   シェーダのコンパイルが終わるまで（初回だけ。メインスレッドでは待たない）。
 - 紙の形（`PaperFold`）: 平らな部分・曲がり・裏返った部分の 3 つ。曲がりは、紙を 2 枚の板で
   挟んだときの弾性曲線（曲率 ∝ √sin φ）。円筒にすると、平らな部分との境目に筋が出る。綴じ目は
@@ -313,7 +322,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 
 ### ページ送り（帯）
 
-止まっているときの表示と、紙にしないときのめくり。
+止まっているときの表示と、紙のめくりがオフのとき（既定）や紙にしないときのめくり。
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
   OS の慣性・バウンスそのまま。スロット幅は `viewport.width + 1px`
@@ -483,7 +492,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 | direction | rtl | 読む方向。切り替えると tapForwardLeft も追従 |
 | landscapeSpread | true | 横向きで見開き |
 | tapForwardLeft | true | 左タップで次へ |
-| pageTurnAnimation | true | タップ・キーのめくりをアニメーションする（オフでも、指で引いた紙は付いてくる） |
+| pageTurnAnimation | true | タップ・キーのめくりをアニメーションする（紙のめくりがオンなら、これがオフでも指で引いた紙は付いてくる） |
+| paperPageTurn | false | 紙のページめくり（feature flag、試験中）。オフなら帯が横に滑る |
 | keepScreenOn | true | 読書中は消灯しない |
 | landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
 | background | black | black / gray / white |
@@ -901,7 +911,7 @@ p95 749 ms だった（その回は入力が巻の終わりを越え、読了カ
 cold のめくりを測るには先読みより速くめくる必要があり、XCUITest の入力の間隔
 （約 1 秒）ではほぼ起きない。実機で指で速くめくるときに測る。
 
-紙のめくりにしたあと（2026-12-25）、同じ木と同じ操作を iPhone 18 Pro シミュレータ（iOS 27.2、60Hz、
+紙のめくり（`paperPageTurn` オン）では（2026-12-25）、同じ木と同じ操作を iPhone 18 Pro シミュレータ（iOS 27.2、60Hz、
 Debug ビルド、load average は直近 1 分で 10、5 分で 46）で測った値。応答は帯のときと変わらない。
 
 | 区間 | 件数 | p50 | p95 | 備考 |

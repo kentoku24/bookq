@@ -35,6 +35,7 @@ final class ReaderPreferencesTests: XCTestCase {
         p.landscapeSpread = false
         p.tapForwardLeft = false
         p.pageTurnAnimation = false
+        p.paperPageTurn = true
         p.keepScreenOn = false
         p.landscapePeek = false
         p.background = .white
@@ -49,6 +50,7 @@ final class ReaderPreferencesTests: XCTestCase {
         XCTAssertTrue(p.landscapeSpread)
         XCTAssertTrue(p.tapForwardLeft)
         XCTAssertTrue(p.pageTurnAnimation)
+        XCTAssertFalse(p.paperPageTurn, "a feature flag: off until it is switched on")
         XCTAssertTrue(p.keepScreenOn)
         XCTAssertTrue(p.landscapePeek)
         XCTAssertEqual(p.background, .black)
@@ -72,6 +74,7 @@ final class ReaderPreferencesTests: XCTestCase {
         XCTAssertFalse(reloaded.landscapeSpread)
         XCTAssertFalse(reloaded.tapForwardLeft)
         XCTAssertFalse(reloaded.pageTurnAnimation)
+        XCTAssertTrue(reloaded.paperPageTurn)
         XCTAssertFalse(reloaded.keepScreenOn)
         XCTAssertFalse(reloaded.landscapePeek)
         XCTAssertEqual(reloaded.background, .white)

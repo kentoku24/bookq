@@ -34,6 +34,7 @@ final class PageCurlTests: XCTestCase {
         suiteName = "PageCurlTests-\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         prefs = ReaderPreferences(defaults: defaults)
+        prefs.paperPageTurn = true
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         progress = ReadingProgressStore(scopeProvider: { Self.scope })
         root = FileManager.default.temporaryDirectory
@@ -86,6 +87,13 @@ final class PageCurlTests: XCTestCase {
     /// A 12-page chapter open on `spread` in a window of its own.
     private func openReader(spread: Int = 3, size: CGSize = portrait) async throws
         -> (ReaderSession, ReaderPagerController, PageCurl) {
+        let (session, controller) = try await openBook(spread: spread, size: size)
+        return (session, controller, try XCTUnwrap(controller.curl))
+    }
+
+    /// The same, whichever way its pages turn.
+    private func openBook(spread: Int = 3, size: CGSize = portrait) async throws
+        -> (ReaderSession, ReaderPagerController) {
         let tree = [TreeNode(name: "Book", type: "folder", children: (0..<12).map {
             TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
         })]
@@ -100,14 +108,14 @@ final class PageCurlTests: XCTestCase {
         window.rootViewController = controller
         window.isHidden = false
         controller.loadViewIfNeeded()
-        await wait("shaders") { controller.curl != nil }
+        if prefs.paperPageTurn { await wait("shaders") { controller.curl != nil } }
         await session.load(viewport: size)
         XCTAssertEqual(session.loadState, .ready)
         layOut(controller, size)
         let page = try XCTUnwrap(session.work?.spreads[safe: spread]?.first)
         session.goTo(page: page, animated: false)
         XCTAssertEqual(session.currentSpread, spread)
-        return (session, controller, try XCTUnwrap(controller.curl))
+        return (session, controller)
     }
 
     private func layOut(_ controller: ReaderPagerController, _ size: CGSize) {
@@ -381,6 +389,136 @@ final class PageCurlTests: XCTestCase {
         curl.dragEnded(at: CGPoint(x: 200, y: 400), velocity: .zero)
         await wait("release") { !curl.isActive }
         assertAtRest(session, controller, on: 4)
+    }
+
+    // MARK: - The feature flag
+
+    /// The paper's overlay, wherever it is.
+    private func overlays(_ controller: ReaderPagerController) -> Int {
+        controller.view.subviews.filter { $0 is CurlOverlayView }.count
+    }
+
+    /// As the settings do it to an open book.
+    private func switchPaper(_ on: Bool, _ controller: ReaderPagerController) {
+        controller.apply(paperPageTurn: on)
+        controller.view.layoutIfNeeded()
+    }
+
+    /// Off, there is no paper at all: nothing made, nothing in the view tree,
+    /// and the strip turns the pages.
+    func testSwitchedOffThePagesSlide() async throws {
+        prefs.paperPageTurn = false
+        let (session, controller) = try await openBook()
+        // Time enough for shaders that are compiled already.
+        _ = await Task.detached { CurlPipelines.shared }.value
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(controller.curl)
+        XCTAssertFalse(controller.curlsPages)
+        XCTAssertEqual(overlays(controller), 0)
+        XCTAssertTrue(controller.pagerScrollView.isScrollEnabled)
+        let landings = session.landings
+        session.turn(.next)
+        XCTAssertNotEqual(stripSpread(controller), 4, "it slides there")
+        await wait("slide") { session.landings > landings }
+        XCTAssertEqual(session.currentSpread, 4)
+        XCTAssertEqual(stripSpread(controller), 4)
+    }
+
+    /// Off, a sheet over the reader or a glance at another app leaves a
+    /// running slide alone, as before there was any paper.
+    func testSwitchedOffInterruptionsLeaveTheSlideAlone() async throws {
+        prefs.paperPageTurn = false
+        let (session, controller) = try await openBook()
+        let landings = session.landings
+        session.turn(.next)
+        controller.setCovered(true)
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.post(
+            name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+        XCTAssertEqual(session.landings, landings, "still on its way")
+        await wait("slide") { session.landings > landings }
+        XCTAssertEqual(session.landings, landings + 1)
+        XCTAssertEqual(stripSpread(controller), 4)
+    }
+
+    /// Switched while a book is open, the next turn is the other kind, and
+    /// the reader stays on the page.
+    func testSwitchingChangesTheOpenBook() async throws {
+        prefs.paperPageTurn = false
+        let (session, controller) = try await openBook()
+        for _ in 0..<2 {
+            let start = session.currentSpread
+            switchPaper(true, controller)
+            await wait("paper") { controller.curlsPages }
+            XCTAssertEqual(overlays(controller), 1)
+            XCTAssertFalse(controller.pagerScrollView.isScrollEnabled)
+            assertAtRest(session, controller, on: start)
+            session.turn(.next)
+            XCTAssertEqual(controller.curl?.isActive, true)
+            await wait("turn") { controller.curl?.isActive == false }
+            assertAtRest(session, controller, on: start + 1)
+
+            weak let paper = controller.curl
+            switchPaper(false, controller)
+            XCTAssertNil(controller.curl)
+            XCTAssertEqual(overlays(controller), 0)
+            XCTAssertTrue(controller.pagerScrollView.isScrollEnabled)
+            XCTAssertEqual(session.currentSpread, start + 1)
+            XCTAssertEqual(stripSpread(controller), start + 1)
+            await wait("the paper's memory") { paper == nil }
+            let landings = session.landings
+            session.turn(.next)
+            await wait("slide") { session.landings > landings }
+            XCTAssertEqual(stripSpread(controller), start + 2)
+        }
+    }
+
+    func testSwitchingOffMidTurnLandsIt() async throws {
+        let (session, controller, _) = try await openReader()
+        session.turn(.next)
+        let landings = session.landings
+        switchPaper(false, controller)
+        XCTAssertNil(controller.curl)
+        XCTAssertEqual(session.currentSpread, 4)
+        XCTAssertEqual(stripSpread(controller), 4)
+        XCTAssertEqual(session.landings, landings + 1)
+    }
+
+    /// The paper is ready while the strip slides, and the device is turned
+    /// before that has landed: the paper has the next turn all the same.
+    func testPaperReadyMidSlideTakesOverAfterARotation() async throws {
+        prefs.paperPageTurn = false
+        let (session, controller) = try await openBook()
+        switchPaper(true, controller)
+        session.turn(.next)
+        _ = await Task.detached { CurlPipelines.shared }.value
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(controller.curl, "never under a slide")
+        session.viewportChanged(Self.landscape)
+        layOut(controller, Self.landscape)
+        XCTAssertTrue(controller.curlsPages)
+        XCTAssertEqual(session.currentIdx, 4)
+        assertAtRest(session, controller, on: session.currentSpread)
+    }
+
+    /// Switched on and off again before the shaders are there: the late
+    /// answer must not bring the paper back.
+    func testSwitchedOffWhileThePaperIsBeingMade() async throws {
+        prefs.paperPageTurn = false
+        let (_, controller) = try await openBook()
+        switchPaper(true, controller)
+        switchPaper(false, controller)
+        _ = await Task.detached { CurlPipelines.shared }.value
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(controller.curl)
+        XCTAssertTrue(controller.pagerScrollView.isScrollEnabled)
+        // On twice in a row makes one overlay.
+        switchPaper(true, controller)
+        switchPaper(false, controller)
+        switchPaper(true, controller)
+        await wait("paper") { controller.curlsPages }
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(overlays(controller), 1)
     }
 
     // MARK: - Interruptions

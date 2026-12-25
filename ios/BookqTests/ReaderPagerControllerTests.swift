@@ -225,11 +225,11 @@ final class ReaderPagerControllerTests: XCTestCase {
         zoom.setZoomScale(2.5, animated: false)
         zoom.contentOffset = CGPoint(x: 300, y: 700)
         XCTAssertTrue(session.isZoomed)
-        XCTAssertFalse(controller.swipesTurnPages, "zoomed: swipes pan")
+        XCTAssertFalse(controller.pagerScrollView.isScrollEnabled, "zoomed: swipes pan")
 
         resize(session, controller, through: Self.toLandscape, viewportFirst: true)
         try assertSettled(session, controller, at: Self.landscape, "landscape")
-        XCTAssertTrue(controller.swipesTurnPages, "1×: swipes page again")
+        XCTAssertTrue(controller.pagerScrollView.isScrollEnabled, "1×: swipes page again")
         XCTAssertFalse(zoom.isScrollEnabled)
     }
 

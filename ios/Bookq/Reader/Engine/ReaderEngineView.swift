@@ -9,6 +9,8 @@ struct ReaderEngineView: UIViewControllerRepresentable {
     let session: ReaderSession
     /// Drives the page-frame colour shown before a bitmap lands.
     var background: ReaderBackground
+    /// Pages turn as paper; may change while the book is open.
+    var paperPageTurn: Bool
     /// The overview or the settings sheet is over the pager.
     var isCovered: Bool
     /// Esc on a hardware keyboard.
@@ -23,6 +25,7 @@ struct ReaderEngineView: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: ReaderPagerController, context: Context) {
         controller.onClose = onClose
         controller.apply(background: background)
+        controller.apply(paperPageTurn: paperPageTurn)
         controller.setCovered(isCovered)
     }
 

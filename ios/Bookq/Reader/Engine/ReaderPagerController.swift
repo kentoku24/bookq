@@ -14,19 +14,21 @@ import UIKit
 ///  └ PageCurl.view         the turning pages, only while they turn
 /// ```
 ///
-/// Pages turn as paper (`PageCurl`): it draws them with the GPU over the
-/// strip, which waits underneath, already where the pages lead, and is what
-/// is on screen as soon as nothing moves.
+/// Swipes are a real paging `UIScrollView`, so drag, momentum and the
+/// rubber band are UIKit's own physics at the display's refresh rate.
+/// Programmatic turns (taps, keys, VoiceOver) run a critically damped
+/// spring on a display link instead of `setContentOffset(animated:)`: a
+/// new tap re-targets the running spring without restarting it from rest,
+/// so every tap of a burst lands one spread further and the strip never
+/// stalls between them.
 ///
-/// The strip slides by itself where paper would be wrong: with Reduce
-/// Motion, in the landscape strip that shows the neighbouring pages, and
-/// where the GPU cannot run the curl. There, swipes are a real paging
-/// `UIScrollView`, so drag, momentum and the rubber band are UIKit's own
-/// physics at the display's refresh rate. Programmatic turns (taps, keys,
-/// VoiceOver) run a critically damped spring on a display link instead of
-/// `setContentOffset(animated:)`: a new tap re-targets the running spring
-/// without restarting it from rest, so every tap of a burst lands one
-/// spread further and the strip never stalls between them.
+/// With `ReaderPreferences.paperPageTurn` on, pages turn as paper instead
+/// (`PageCurl`): it draws them with the GPU over the strip, which waits
+/// underneath, already where the pages lead, and is what is on screen as
+/// soon as nothing moves. The strip still slides by itself where paper would
+/// be wrong: with Reduce Motion, in the landscape strip that shows the
+/// neighbouring pages, and where the GPU cannot run the curl. Switched off,
+/// there is no `curl` and nothing of it runs.
 ///
 /// All reading state lives in `ReaderSession`; this controller only reports
 /// what the finger did and draws what it is told.
@@ -77,6 +79,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     #if DEBUG
     /// Programmatic turns that slid to rest (read via `-uitestTurnProbe`).
     private var slidTurns = 0
+    /// Those of them that were paper.
+    private var paperTurns = 0
     #endif
     private var peekActive = false
     private var layoutSize: CGSize = .zero
@@ -116,8 +120,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var chase: Chase?
     private var displayLink: CADisplayLink?
 
-    /// The turning pages; nil until the GPU is ready to draw them, or where
-    /// it cannot.
+    /// `ReaderPreferences.paperPageTurn` as the strip is laid out for it.
+    private var paperPageTurn: Bool
+    /// The turning pages; nil while they are switched off, until the GPU is
+    /// ready to draw them, or where it cannot.
     private(set) var curl: PageCurl?
     /// Ready, but the strip was moving: takes over when it is at rest.
     private var nextCurl: PageCurl?
@@ -149,6 +155,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     init(session: ReaderSession, onClose: @escaping () -> Void) {
         self.session = session
         self.onClose = onClose
+        paperPageTurn = session.prefs.paperPageTurn
         super.init(nibName: nil, bundle: nil)
         session.engine = self
     }
@@ -267,13 +274,22 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         for view in spreadPool { view.setFrameColor(color) }
     }
 
+    /// Paper and strip change places only in a layout pass, which has the
+    /// strip at rest on a page.
+    func apply(paperPageTurn on: Bool) {
+        guard on != paperPageTurn else { return }
+        paperPageTurn = on
+        needsRebuild = true
+        rootView.setNeedsLayout()
+    }
+
     /// The overview or the settings sheet covers the pager: hide it from
     /// VoiceOver and give key focus back when it is uncovered.
     func setCovered(_ covered: Bool) {
         guard covered != isCovered else { return }
         isCovered = covered
         rootView.accessibilityElementsHidden = covered
-        if covered { finishTurn() }
+        if covered { landCurl() }
         if !covered, isViewLoaded, view.window != nil { becomeFirstResponder() }
     }
 
@@ -661,10 +677,14 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
     }
 
-    /// Whatever is turning has arrived: before a zoom, a sheet over the
-    /// reader, or the app leaving the screen.
+    /// Whatever is turning has arrived: before a zoom, or the reader going.
     private func finishTurn() {
         if let target = chase?.target { finishChase(at: target) }
+        landCurl()
+    }
+
+    /// The paper only: a slide goes on under a sheet over the reader.
+    private func landCurl() {
         if let target = curl?.land() { curlRested(on: target) }
     }
 
@@ -681,17 +701,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     private func configureCurl() {
-        // The first time, the GPU's driver compiles the shaders, which can
-        // take longer than a frame: never on the main thread. Pages slide
-        // until it is done — in practice, while the book still loads.
-        Task { [weak self] in
-            let pipelines = await Task.detached(priority: .userInitiated) {
-                CurlPipelines.shared
-            }.value
-            guard let self, let pipelines else { return }
-            self.nextCurl = PageCurl(renderer: CurlRenderer(pipelines: pipelines), host: self)
-            self.adoptCurl()
-        }
+        if paperPageTurn { makeCurl() }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(appWillResignActive),
                            name: UIApplication.willResignActiveNotification, object: nil)
@@ -703,9 +713,35 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                            name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
     }
 
+    /// The first time, the GPU's driver compiles the shaders, which can take
+    /// longer than a frame: never on the main thread. Pages slide until it is
+    /// done — in practice, while the book still loads.
+    private func makeCurl() {
+        Task { [weak self] in
+            let pipelines = await Task.detached(priority: .userInitiated) {
+                CurlPipelines.shared
+            }.value
+            // Switched off, or on twice, while it took its time?
+            guard let self, let pipelines, self.paperPageTurn,
+                  self.curl == nil, self.nextCurl == nil else { return }
+            self.nextCurl = PageCurl(renderer: CurlRenderer(pipelines: pipelines), host: self)
+            self.adoptCurl()
+        }
+    }
+
+    /// Switched off: the strip has the swipes back and nothing of the paper
+    /// stays. Only called with no page in the air.
+    private func removeCurl() {
+        nextCurl = nil
+        guard let curl else { return }
+        curl.view.removeFromSuperview()
+        rootView.removeGestureRecognizer(curl.pan)
+        self.curl = nil
+    }
+
     /// The GPU must not be used in the background, and what the app
     /// switcher shows should be a page, not half a turn.
-    @objc private func appWillResignActive() { finishTurn() }
+    @objc private func appWillResignActive() { landCurl() }
 
     /// Pages that arrived in the meantime have no texture yet: the GPU does
     /// no work for an app in the background.
@@ -715,9 +751,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     @objc private func memoryIsShort() { curl?.releaseTextures() }
 
+    /// See `apply(paperPageTurn:)`.
     @objc private func reduceMotionChanged() {
-        finishTurn()
-        updateTurnStyle()
+        guard curl != nil else { return }
+        needsRebuild = true
+        rootView.setNeedsLayout()
     }
 
     private var curlSetting: PageCurl.Setting {
@@ -741,9 +779,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateTurnStyle()
     }
 
-    /// Part of every layout pass: the book as it lies open on the new strip.
+    /// Part of every layout pass: paper or none, as the setting has it, and
+    /// the book as it lies open on the new strip.
     private func layoutCurl() {
-        guard let curl else { return }
+        guard paperPageTurn else { return removeCurl() }
+        guard let curl else { return nextCurl == nil ? makeCurl() : adoptCurl() }
         curl.view.frame = CGRect(origin: .zero, size: layoutSize)
         curl.setting = curlSetting
         // Among double spreads a single page is on two sheets (`CurlBook`).
@@ -758,6 +798,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.isScrollEnabled = !zoomed && !curlsPages
         curl?.pan.isEnabled = !zoomed && curlsPages
         if curlsPages, chase == nil { curl?.rest(at: reportedSpread) }
+        #if DEBUG
+        if Self.turnProbe { updateAccessibility() }
+        #endif
     }
 
     private func startCurl(to spread: Int) {
@@ -925,8 +968,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         var parts = [session.chapterTitle, zoomed ? "拡大中" : nil]
         #if DEBUG
         // `-uitestTurnProbe` (Debug only): how many programmatic turns
-        // slid to rest, for the UI test that pins tap turns to a slide.
-        if Self.turnProbe { parts.append("slid:\(slidTurns)") }
+        // slid to rest, for the UI test that pins tap turns to a slide, and
+        // how many of them were paper. `style:` is how the next one goes.
+        if Self.turnProbe {
+            parts += ["style:\(curlsPages ? "paper" : "strip")",
+                      "paper:\(paperTurns)", "slid:\(slidTurns)"]
+        }
         #endif
         pagerScrollView.accessibilityValue = parts
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "、")
@@ -1190,7 +1237,10 @@ extension ReaderPagerController: PageCurlHost {
     func curlRested(on spread: Int) {
         reportedSpread = spread
         #if DEBUG
-        if curlCommanded { slidTurns += 1 }
+        if curlCommanded {
+            slidTurns += 1
+            paperTurns += 1
+        }
         curlCommanded = false
         #endif
         spreadViews[spread]?.finishFades()
