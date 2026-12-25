@@ -249,6 +249,21 @@ public struct PagerChase: Equatable, Sendable {
         displacement = nil
     }
 
+    /// Farthest distance (spreads) a spring may carry the strip on its own;
+    /// farther jumps are made instant to one spread short of the target.
+    public static let maxAnimatedSpreads: Double = 2
+
+    /// Where a turn to `target` starts: the current position, unless it is
+    /// more than `maxDistance` spreads away — then one spread short of the
+    /// target (farther pages are jumped over, not slid past).
+    public static func startPosition(from current: Double, to target: Int,
+                                     maxDistance: Double = maxAnimatedSpreads) -> Double {
+        guard current.isFinite, maxDistance.isFinite, maxDistance >= 0 else { return current }
+        let distance = Double(target) - current
+        guard abs(distance) > maxDistance else { return current }
+        return Double(target) - (distance > 0 ? 1 : -1)
+    }
+
     /// A further turn while this one slides: the momentum carries over and
     /// the distance is measured anew from where the strip is.
     public mutating func retarget(_ spread: Int) {

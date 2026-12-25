@@ -192,6 +192,16 @@ final class PagerSpringTests: XCTestCase {
         XCTAssertFalse(PagerSpring.State(displacement: 0, velocity: -25).isAtRest)
     }
 
+    /// A target more than two spreads away starts one spread short of it
+    /// (the rest is jumped over before the last spread slides); two or less
+    /// starts from where the strip is.
+    func testAFarTargetStartsOneSpreadShort() {
+        XCTAssertEqual(PagerChase.startPosition(from: 0, to: 2), 0)
+        XCTAssertEqual(PagerChase.startPosition(from: 0, to: 3), 2)
+        XCTAssertEqual(PagerChase.startPosition(from: 5, to: 2), 3)
+        XCTAssertEqual(PagerChase.startPosition(from: 0.9, to: 3), 2)
+    }
+
     // MARK: - PagerChase (a turn drawn on a pixel-rounded scroll view)
 
     /// What a scroll view does to an offset: round it to device pixels.

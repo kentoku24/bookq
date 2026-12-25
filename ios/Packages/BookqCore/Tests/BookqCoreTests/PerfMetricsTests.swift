@@ -315,6 +315,36 @@ final class PerfMetricsTests: XCTestCase {
 
     // MARK: - Report
 
+    /// Page-turn intervals judge their own hitches: the overall `hitch`
+    /// count still has all of them, and the `hitch` group also reports how
+    /// many happened while turning and how many frames those intervals
+    /// actually judged.
+    func testHitchesWhileTurningAreCountedApart() {
+        var r = PerfRecorder()
+        let hitch = FrameHitchDetector.Frame(duration: 0.050, expected: Self.frame120, isHitch: true)
+        let frame = FrameHitchDetector.Frame(duration: Self.frame120, expected: Self.frame120, isHitch: false)
+        r.record(hitch)
+        r.record(hitch)
+        r.record(hitch, turning: true)
+        for _ in 0..<3 { r.record(frame, turning: true) }
+        XCTAssertEqual(r.total(.hitch), 3)
+        XCTAssertEqual(r.turningHitches, 1)
+        XCTAssertEqual(r.turnFrames, 4)
+
+        let groups = Dictionary(uniqueKeysWithValues: PerfReport.compact(r)
+            .split(separator: ";").map { group -> (String, [String: String]) in
+                let parts = group.split(separator: ":", maxSplits: 1)
+                let fields = Dictionary(uniqueKeysWithValues: parts[1].split(separator: ",").map {
+                    let kv = $0.split(separator: "=", maxSplits: 1)
+                    return (String(kv[0]), String(kv[1]))
+                })
+                return (String(parts[0]), fields)
+            })
+        XCTAssertEqual(groups["hitch"]?["n"], "3")
+        XCTAssertEqual(groups["hitch"]?["turning"], "1")
+        XCTAssertEqual(groups["hitch"]?["turnFrames"], "4")
+    }
+
     func testCompactReportIsParseable() {
         var r = PerfRecorder()
         r.begin(.pageTurn, key: "turn", at: 0, variant: .warm)
