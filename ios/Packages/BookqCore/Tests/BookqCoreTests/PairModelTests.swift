@@ -158,4 +158,24 @@ final class PairModelTests: XCTestCase {
         }
         XCTAssertFalse(PairReaderGate.closeSignalsSelecting(nil))
     }
+
+    // MARK: - A closed reader and a shifted spread (#777)
+
+    /// A one-spread shift bumps workEpoch by one and flips offset; that is
+    /// still the same book. The baseline moves with it, so the next shift
+    /// back is the same book too. A missing offset flip or a larger jump
+    /// is another book.
+    func testOnlyAnotherBookBringsTheReaderBack() {
+        // Closed on workEpoch 4, offset 0.
+        XCTAssertTrue(PairModel.sameBook(closedEpoch: 4, closedOffset: 0,
+                                         workEpoch: 5, offset: 1))
+        // After moving the baseline to (5, 1), the shift back is still it.
+        XCTAssertTrue(PairModel.sameBook(closedEpoch: 5, closedOffset: 1,
+                                         workEpoch: 6, offset: 0))
+        // Directly from (4, 0): no offset flip, or a bigger jump.
+        XCTAssertFalse(PairModel.sameBook(closedEpoch: 4, closedOffset: 0,
+                                          workEpoch: 5, offset: 0))
+        XCTAssertFalse(PairModel.sameBook(closedEpoch: 4, closedOffset: 0,
+                                          workEpoch: 7, offset: 1))
+    }
 }
