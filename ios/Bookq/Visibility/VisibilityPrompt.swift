@@ -146,7 +146,6 @@ final class VisibilityPrompt: ObservableObject {
     /// `dialog` was closed, whichever button it was.
     func close(_ dialog: Dialog) {
         guard shown == dialog else { return }
-        shown = nil
         showNext()
     }
 
@@ -156,7 +155,7 @@ final class VisibilityPrompt: ObservableObject {
     }
 
     private func showNext() {
-        if !waiting.isEmpty { shown = waiting.removeFirst() }
+        shown = waiting.isEmpty ? nil : waiting.removeFirst()
     }
 
     /// Takes back the questions, also the one being put together.

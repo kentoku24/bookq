@@ -1,4 +1,5 @@
 import BookqCore
+import SwiftUI
 import XCTest
 @testable import Bookq
 
@@ -190,6 +191,121 @@ final class VisibilityConcealTests: XCTestCase {
             "shelf": ["Other"], "works": [], "folders": [],
             "level": ["Other"], "downloads": ["Other"],
         ])
+    }
+
+    // MARK: - Questions about downloads
+
+    /// What is asked about the download of `Secret`.
+    private final class Asked: ObservableObject {
+        @Published var delete: OfflineDeleteRequest?
+        @Published var partial: OfflinePartialPrompt?
+        var isAny: Bool { delete != nil || partial != nil }
+    }
+
+    /// Where it is asked: a list that stays, or, as the downloads do, one
+    /// that goes with its last row.
+    private struct Rows: View {
+        @ObservedObject var asked: Asked
+        let store: OfflineStore
+        let goesWithItsRows: Bool
+        @EnvironmentObject private var visibility: VisibilityStore
+
+        var body: some View {
+            if goesWithItsRows, !visibility.isVisible("Secret") {
+                Color.black
+            } else {
+                Color.gray
+                    .offlinePartialDialog($asked.partial, store: store)
+                    .offlineDeleteConfirmation($asked.delete) { _ in }
+            }
+        }
+    }
+
+    /// The confirmations of a download tell the work's name or its pages.
+    /// They go as soon as it is hidden, whatever told so, and do not come
+    /// back with it.
+    func testAQuestionAboutADownloadGoesWithItsWork() async throws {
+        let offline = OfflineStore(apiProvider: { nil }, root: dir.appendingPathComponent("offline"))
+        offline.testPut(.init(folder: "Secret", pageCount: 3, cachedCount: 2, bytes: 20,
+                              thumb: nil, names: ["p0.jpg", "p1.jpg"], addedAt: 1, lastReadAt: 1))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let questions: [(title: String, ask: (Asked) -> Void)] = [
+            ("「Secret」を削除しますか？", {
+                $0.delete = .init(path: "Secret", leaves: ["Secret"], title: "Secret", bytes: 20)
+            }),
+            ("一部ダウンロード済み (2/3 ページ)", {
+                $0.partial = .init(path: "Secret", leaves: ["Secret"])
+            }),
+        ]
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["owner": "o2", "revision": 1, "hiddenRoots": ["Secret"]])
+        }
+        let api = StubURLProtocol.api()
+        for (title, ask) in questions {
+            for goesWithItsRows in [false, true] {
+                var isServerThere = false
+                let visibility = VisibilityStore(apiProvider: { isServerThere ? api : nil },
+                                                 cacheDir: dir.appendingPathComponent(UUID().uuidString))
+                var revision = 0
+                func hide(_ roots: [String]) {
+                    revision += 1
+                    visibility.testApply(owner: "o1", revision: revision, roots: roots)
+                }
+                hide([])
+                let asked = Asked()
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = UIHostingController(rootView: Rows(
+                    asked: asked, store: offline, goesWithItsRows: goesWithItsRows)
+                    .environmentObject(visibility))
+                window.isHidden = false
+                defer { window.isHidden = true }
+                func isUp() -> Bool {
+                    (window.rootViewController?.presentedViewController as? UIAlertController)?.title == title
+                }
+                func question(_ expected: Bool, _ when: String, line: UInt = #line) async {
+                    let came = await eventually {
+                        isUp() == expected && asked.isAny == expected
+                            && (expected || window.rootViewController?.presentedViewController == nil)
+                    }
+                    XCTAssertTrue(came, "\(title) \(goesWithItsRows): \(when)", line: line)
+                }
+
+                await settle(0.1)
+                ask(asked)
+                await question(true, "asked")
+                hide(["Other"])
+                await settle(0.3)
+                await question(true, "another work is hidden")
+                hide(["Secret"])
+                await question(false, "hidden")
+                hide([])
+                await settle(0.3)
+                await question(false, "shown again")
+
+                // Hidden all along in 全表示モード, which then ends.
+                visibility.showAll = true
+                hide(["Secret"])
+                ask(asked)
+                await question(true, "asked in 全表示モード")
+                visibility.showAll = false
+                await question(false, "全表示モード ended")
+                guard !goesWithItsRows else { continue }
+
+                // Another account signs in: nothing is known until its list
+                // is there.
+                hide([])
+                ask(asked)
+                await question(true, "asked again")
+                visibility.accountChanged()
+                XCTAssertEqual(visibility.guardPath("Secret"), .pending)
+                await settle(0.3)
+                await question(true, "not judged yet")
+                isServerThere = true
+                await visibility.refresh()
+                await question(false, "judged")
+            }
+        }
     }
 
     /// The tree a library store starts from: `Other`, and `Secret` with two

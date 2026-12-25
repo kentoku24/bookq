@@ -73,6 +73,7 @@ struct OfflineButton: View {
                    role: .destructive) { store.delete(path: path, leaves: leaves) }
             Button("キャンセル", role: .cancel) {}
         }
+        .takenBackWhenHidden(showPartialSheet ? path : nil) { showPartialSheet = false }
         .accessibilityLabel(Self.accessibility(state))
         .accessibilityIdentifier("offlineBtn:\(path)")
     }
@@ -184,5 +185,6 @@ private struct OfflinePartialDialog: ViewModifier {
                    role: .destructive) { store.delete(path: item.path, leaves: item.leaves) }
             Button("キャンセル", role: .cancel) {}
         }
+        .takenBackWhenHidden(prompt?.path) { prompt = nil }
     }
 }

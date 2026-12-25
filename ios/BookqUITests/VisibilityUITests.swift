@@ -11,12 +11,20 @@ final class VisibilityUITests: XCTestCase {
         app = XCUIApplication()
     }
 
-    /// What is hidden here is hidden for every test that follows.
-    override func tearDown() async throws {
-        try await Server.forget()
-        for folder in ["Other", "Series"] { try await Server.hide(folder, false) }
-        let left = try await Server.hiddenFolders()
-        XCTAssertEqual(left, [])
+    override func tearDownWithError() throws {
+        // XCTest calls this on the main thread, but does not declare it so.
+        nonisolated(unsafe) let test = self
+        try MainActor.assumeIsolated { try test.putBack() }
+    }
+
+    /// What is hidden here is hidden for every test that follows, so that is
+    /// undone first.
+    private func putBack() throws {
+        for folder in ["Other", "Series"] {
+            try fromServer("show \(folder)") { try await Server.hide(folder, false) }
+        }
+        XCTAssertEqual(try fromServer("the hidden folders") { try await Server.hiddenFolders() }, [])
+        try fromServer("forget the positions") { try await Server.forget() }
     }
 
     private func tile(_ path: String) -> XCUIElement { app.buttons["tile:\(path)"] }
@@ -83,6 +91,45 @@ final class VisibilityUITests: XCTestCase {
         app.assertExists(tile("Series"), within: 15, "the shelf did not come back")
         XCTAssertFalse(tile("Other").exists)
         let named = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Other'"))
+        XCTAssertEqual(named.count, 0, "the hidden work is still named: \(named.firstMatch.debugDescription)")
+    }
+
+    /// The question before a download is deleted names the work. It goes
+    /// with the work, from the downloads (whose last row this is) and from
+    /// the shelf, and does not come back with it.
+    func testTheDeleteQuestionGoesWithTheHiddenWork() throws {
+        UITestSupport.launch(app)
+        app.assertExists(tile("Other"), within: 60)
+        app.buttons["offlineBtn:Other"].tap()
+        app.assertLabel("offlineBtn:Other", in: app.buttons, equals: "完了（タップで削除確認）", within: 30)
+        let question = app.staticTexts["「Other」を削除しますか？"]
+        let named = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Other'"))
+        let delete = app.buttons["削除"].firstMatch
+
+        app.tapTab("ダウンロード")
+        let row = app.descendants(matching: .any).matching(identifier: "downloadRow:Other").firstMatch
+        app.assertExists(row, within: 15)
+        row.swipeLeft()
+        app.assertExists(delete, within: 10)
+        delete.tap()
+        app.assertExists(question, within: 10, "削除 did not ask first")
+        try fromServer("hide Other") { try await Server.hide("Other") }
+        app.assertGone(question, within: 15, "the question outlived the work")
+        app.assertExists(app.descendants(matching: .any)["downloadsEmpty"].firstMatch, within: 10)
+        XCTAssertEqual(named.count, 0, "the hidden work is still named: \(named.firstMatch.debugDescription)")
+        try fromServer("show Other") { try await Server.hide("Other", false) }
+        app.assertExists(row, within: 15, "the download did not come back")
+        XCTAssertFalse(question.exists, "the question came back")
+
+        app.tapTab("ライブラリ")
+        app.assertExists(tile("Other"), within: 15)
+        tile("Other").press(forDuration: 1.2)
+        app.assertExists(delete, within: 10, "long-press menu lacks 削除")
+        delete.tap()
+        app.assertExists(question, within: 10, "削除 did not ask first")
+        try fromServer("hide Other again") { try await Server.hide("Other") }
+        app.assertGone(question, within: 15, "the question outlived the work")
+        app.assertGone(tile("Other"), within: 10)
         XCTAssertEqual(named.count, 0, "the hidden work is still named: \(named.firstMatch.debugDescription)")
     }
 

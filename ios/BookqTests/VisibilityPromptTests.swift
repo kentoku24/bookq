@@ -309,6 +309,69 @@ final class VisibilityPromptTests: XCTestCase {
         XCTAssertNotNil(window.rootViewController?.presentedViewController, "the reader went with it")
     }
 
+    /// The keys are the alert's while one is up, and go back to where they
+    /// were in the very turn the last one closes: nothing that is still
+    /// fading, or never does in the background, keeps them.
+    func testTheKeysAreTheAlertsAndGoBack() async throws {
+        final class Reader: UIViewController {
+            let field = UITextField()
+            override var canBecomeFirstResponder: Bool { true }
+        }
+        let refused = StubURLProtocol.Response(status: 500, body: Data())
+        begin(hidden: ["C"], puts: [refused, refused]) { _ in Self.works([]) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let theApps = scene.keyWindow
+        let window = UIWindow(windowScene: scene), reader = Reader()
+        window.rootViewController = reader
+        reader.view.addSubview(reader.field)
+        reader.view.addSubview(VisibilityAlert.Anchor(prompt))
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            theApps?.makeKey()
+        }
+
+        /// The title of the alert the keys go to.
+        func keyAlert() -> String? {
+            (scene.keyWindow?.rootViewController?.presentedViewController as? UIAlertController)?.title
+        }
+
+        XCTAssertTrue(reader.becomeFirstResponder())
+        _ = try await ask("A", hides: true)
+        XCTAssertEqual(keyAlert(), "「A」を棚から隠しますか？")
+        try confirm()
+        XCTAssertTrue(window.isKeyWindow)
+        XCTAssertTrue(reader.isFirstResponder)
+
+        // Two refusals: from one to the other they stay with the alerts.
+        prompt.confirm(.init(path: "B", hides: true))
+        _ = try await alert()
+        let both = await eventually { Self.puts.count == 2 && !self.store.saving }
+        XCTAssertTrue(both)
+        await settle(0.1)
+        XCTAssertEqual(keyAlert(), "隠せませんでした")
+        prompt.close(try XCTUnwrap(prompt.shown))
+        XCTAssertFalse(window.isKeyWindow)
+        XCTAssertEqual(keyAlert(), "隠せませんでした")
+        prompt.close(try XCTUnwrap(prompt.shown))
+        XCTAssertTrue(window.isKeyWindow)
+        XCTAssertTrue(reader.isFirstResponder)
+
+        // A field's keyboard goes while the question is up. This one is
+        // taken back, not answered.
+        XCTAssertTrue(reader.field.becomeFirstResponder())
+        _ = try await ask("C", hides: false)
+        XCTAssertFalse(window.isKeyWindow)
+        XCTAssertFalse(reader.field.isFirstResponder)
+        store.showAll = false
+        XCTAssertTrue(window.isKeyWindow)
+        XCTAssertTrue(reader.field.isFirstResponder)
+        await settle(0.6)
+        XCTAssertTrue(window.isKeyWindow, "the alert took them again while it went")
+        XCTAssertTrue(reader.field.isFirstResponder)
+    }
+
     /// A question would name what is hidden: it does not outlive 全表示モード,
     /// neither on screen nor while it is being put together.
     func testLeavingShowAllTakesTheQuestionBack() async throws {
