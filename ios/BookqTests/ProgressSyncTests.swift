@@ -170,13 +170,13 @@ final class ProgressSyncTests: XCTestCase {
         }
         var res = await sync.pull()
         XCTAssertTrue(res.ok)
-        XCTAssertEqual(res.position?.folder, "B")
-        XCTAssertEqual(res.position?.page, 4)
+        XCTAssertEqual(res.positions.map(\.folder), ["B"])
+        XCTAssertEqual(res.positions.map(\.page), [4])
 
         StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 500) }
         res = await sync.pull()
         XCTAssertFalse(res.ok)
-        XCTAssertNil(res.position)
+        XCTAssertTrue(res.positions.isEmpty)
     }
 
     /// remove() clears the pending queue so a later flush sends nothing.
@@ -268,6 +268,59 @@ final class ProgressSyncTests: XCTestCase {
         store.mergeRemote(path: "A", page: 1, total: 10, ts: 100)
         await store.syncWithServer()
         XCTAssertEqual(store.entries["A"]?.page, 8)
+    }
+
+    /// The server lists one position per folder. All of them count, each
+    /// against this device's own for that folder: taking only the newest
+    /// left volumes finished on another device unread here.
+    func testSyncAdoptsEveryNewerPosition() async {
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": [
+                    ["folder": "S/vol3", "page": 2, "total": 10, "ts": 9000],
+                    ["folder": "S/vol2", "page": 9, "total": 10, "ts": 8000],
+                    ["folder": "S/vol1", "page": 9, "total": 10, "ts": 50],
+                ]])
+                : StubURLProtocol.json([:])
+        }
+        let store = ReadingProgressStore()
+        store.attach(sync)
+        store.mergeRemote(path: "S/vol1", page: 4, total: 10, ts: 100)
+        await store.syncWithServer()
+        XCTAssertEqual(store.entries["S/vol3"]?.page, 2)
+        XCTAssertEqual(store.entries["S/vol2"]?.page, 9)
+        XCTAssertEqual(store.entries["S/vol2"]?.ts, 8000)
+        XCTAssertEqual(store.entries["S/vol1"]?.page, 4, "newer here")
+        XCTAssertEqual(store.lastRead?.path, "S/vol3")
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/reading-positions"), 1, "no echo")
+    }
+
+    /// One page short of the end can be a last spread read to the end — the
+    /// wire does not say. Volumes left behind like that must not come back
+    /// as three books in progress; the newest of the series, one this
+    /// device already has, and a book of its own are adopted.
+    func testSyncAddsNoOlderVolumeThatMayBeFinished() async {
+        StubURLProtocol.handler = { req in
+            req.httpMethod == "GET"
+                ? StubURLProtocol.json(["positions": [
+                    ["folder": "S/vol4", "page": 8, "total": 10, "ts": 9000],
+                    ["folder": "S/vol3", "page": 8, "total": 10, "ts": 8000],
+                    ["folder": "S/vol2", "page": 8, "total": 10, "ts": 7000],
+                    ["folder": "S/vol1", "page": 7, "total": 10, "ts": 6000],
+                    ["folder": "Book", "page": 8, "total": 10, "ts": 5000],
+                ]])
+                : StubURLProtocol.json([:])
+        }
+        let store = ReadingProgressStore()
+        store.attach(sync)
+        store.mergeRemote(path: "S/vol2", page: 4, total: 10, ts: 100)
+        await store.syncWithServer()
+        XCTAssertEqual(store.entries["S/vol4"]?.page, 8, "the newest of the series")
+        XCTAssertNil(store.entries["S/vol3"])
+        XCTAssertEqual(store.entries["S/vol2"]?.page, 8, "already on this device")
+        XCTAssertEqual(store.entries["S/vol1"]?.page, 7, "two pages left: in progress")
+        XCTAssertEqual(store.entries["Book"]?.page, 8, "nothing newer beside it")
     }
 
     /// Boot merge: local newer → pushed to server.

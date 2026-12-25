@@ -35,6 +35,23 @@ final class SeriesHeaderTests: XCTestCase {
                        .next(path: "S/vol2"))
     }
 
+    /// The next volume follows the one finished last: earlier volumes can
+    /// be read without a position on this device (read elsewhere, or past
+    /// the 50 it keeps), and the button went back to volume 1.
+    func testNextFollowsTheVolumeFinishedLast() {
+        let works = (1...5).map { "S/vol\($0)" }
+        func primary(_ entries: [String: Entry]) -> SeriesHeader.Primary? {
+            SeriesHeader.primary(works: works, leaves: works, entry: { entries[$0] })
+        }
+        XCTAssertEqual(primary(["S/vol3": read(9, of: 10)]), .next(path: "S/vol4"))
+        XCTAssertEqual(primary(["S/vol4": read(9, of: 10, ts: 1), "S/vol2": read(9, of: 10, ts: 2)]),
+                       .next(path: "S/vol3"), "the one finished last, not the furthest")
+        XCTAssertEqual(primary(["S/vol2": read(9, of: 10, ts: 2), "S/vol3": read(9, of: 10, ts: 1)]),
+                       .next(path: "S/vol4"), "a finished one in between is skipped")
+        XCTAssertEqual(primary(["S/vol5": read(9, of: 10)]), .next(path: "S/vol1"),
+                       "nothing after it: the first unread one")
+    }
+
     /// Everything finished: read again from the first.
     func testAllFinishedRereadsFromTheFirst() {
         XCTAssertEqual(primary(Dictionary(uniqueKeysWithValues: works.map { ($0, read(9, of: 10)) })),

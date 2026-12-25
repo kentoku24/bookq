@@ -133,8 +133,8 @@ struct SeriesHeader: View {
         case resume(path: String, page: Int)
         /// Nothing read yet: start the first volume.
         case start(path: String)
-        /// Some volumes finished, none in progress: the first unread one —
-        /// not the first volume again.
+        /// Some volumes finished, none in progress: the unread one that
+        /// follows the volume finished last — not the first volume again.
         case next(path: String)
         /// Every volume finished: read again from the first.
         case reread(path: String)
@@ -157,9 +157,20 @@ struct SeriesHeader: View {
             return .resume(path: resume.0, page: resume.1.page)
         }
         guard let first = works.first else { return nil }
-        let finished = works.map { w in entry(w).map { $0.total > 0 && $0.isFinished } ?? false }
-        if !finished.contains(true) { return .start(path: first) }
-        if let i = finished.firstIndex(of: false) { return .next(path: works[i]) }
+        // When each volume was finished; nil for an unread one. "Unread"
+        // is only what this device knows — an earlier volume may have been
+        // read elsewhere, or have dropped out of the positions it keeps —
+        // so the next one is looked for after the volume finished last, and
+        // among all of them only when nothing follows it.
+        let finishedAt = works.map { w in
+            entry(w).flatMap { $0.total > 0 && $0.isFinished ? $0.ts : nil }
+        }
+        guard let last = finishedAt.indices.filter({ finishedAt[$0] != nil })
+            .max(by: { finishedAt[$0]! < finishedAt[$1]! }) else { return .start(path: first) }
+        let unread = finishedAt.indices.filter { finishedAt[$0] == nil }
+        if let i = unread.first(where: { $0 > last }) ?? unread.first {
+            return .next(path: works[i])
+        }
         return .reread(path: first)
     }
 
