@@ -467,6 +467,9 @@ final class NoticeView: UIControl {
     private var action: (() -> Void)?
     private var leaving: Task<Void, Never>?
     private var shown = false
+    /// The UI tests look later than a reader does, on a slow machine by many
+    /// seconds. They ask for lines that stay longer.
+    private let least = UserDefaults.standard.double(forKey: "noticeSeconds")
     var hasAction: Bool { shown && action != nil }
 
     init() {
@@ -497,8 +500,8 @@ final class NoticeView: UIControl {
         leaving?.cancel()
         UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) { self.alpha = 1 }
         guard let seconds else { return }
-        leaving = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(seconds))
+        leaving = Task { [weak self, least] in
+            try? await Task.sleep(for: .seconds(max(seconds, least)))
             if !Task.isCancelled { self?.hide() }
         }
     }

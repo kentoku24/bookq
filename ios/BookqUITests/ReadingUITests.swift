@@ -131,7 +131,9 @@ final class ReadingUITests: XCTestCase {
     }
 
     func testADamagedVolumeIsPassedOverAndSaidSo() throws {
-        UITestSupport.launch(app)
+        // What was passed over is said for four seconds. A slow machine has
+        // taken nine to look.
+        UITestSupport.launch(app, ["-noticeSeconds", "60"])
         open("Damaged")
         expect(1, in: "第1巻")
         for _ in 0..<3 { app.tap(at: 0.15) }
