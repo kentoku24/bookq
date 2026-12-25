@@ -823,6 +823,156 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(s.folderMatches("vol", artists: ["hiroshige"]).isEmpty)
     }
 
+    // MARK: - Volumes that cannot be opened
+
+    private func broken(_ s: LibraryStore) -> [String] {
+        BrokenVolumes.candidates(in: s.tree).filter { s.isBroken($0) }
+    }
+
+    /// Of four empty archives only the one that both answers call damaged
+    /// counts. A hidden one is asked about in 全表示 alone.
+    func testBrokenVolumesAreConfirmedByTheServer() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        vis.testApply(owner: "o", revision: 1, roots: ["H"])
+        StubLibrary(
+            tree: ["S/A.zip", "S/B.zip", "S/C.zip", "S/D.zip", "H/E.zip"].map { ($0, 0) },
+            works: ["S/A.zip": 0, "S/B.zip": 0, "S/C.zip": 0],
+            hidden: ["H/E.zip": 0],
+            book: ["S/B.zip": 503, "S/C.zip": 200]).serve()
+        let s = LibraryStore(api: api())
+        s.visibility = vis
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "S/A.zip"), 1)
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "S/D.zip"), 0)
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "H/E.zip"), 0)
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 0)
+
+        vis.showAll = true
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(broken(s), ["S/A.zip", "H/E.zip"])
+
+        // Back in normal mode nothing is asked about it.
+        let asked = StubURLProtocol.requests.count
+        vis.showAll = false
+        await settle()
+        XCTAssertEqual(StubURLProtocol.requests.count, asked)
+        await s.loadAndCheck()
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "H/E.zip"), 1)
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 1)
+    }
+
+    func testNoAnswerNeverMarksAVolumeBroken() async {
+        let s = LibraryStore(api: api())
+        var stub = StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: ["S/A.zip"])
+        for status in [404, 500] {
+            stub.worksStatus = status
+            stub.serve()
+            await s.loadAndCheck()
+            XCTAssertEqual(broken(s), [], "\(status)")
+        }
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 2)
+        StubURLProtocol.failWith = .notConnectedToInternet
+        await s.loadAfterRecovery()
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(broken(s), [], "no answer")
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 3)
+        StubURLProtocol.failWith = nil
+
+        // What is known stays while nobody answers, and goes with an answer.
+        stub.worksStatus = 200
+        stub.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+        StubURLProtocol.failWith = .notConnectedToInternet
+        await s.loadAfterRecovery()
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 5)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+        StubURLProtocol.failWith = nil
+        stub.book = ["S/A.zip": 503]
+        stub.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), [])
+
+        // Nothing looks broken: nothing to ask.
+        StubURLProtocol.requests = []
+        StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: []).serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 1)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 0)
+    }
+
+    func testABrokenVolumeRecoversWithTheTree() async {
+        let volumes = ["S/A.zip", "S/B.zip"]
+        let damaged = StubLibrary.shelf(volumes, broken: ["S/A.zip"])
+        damaged.serve()
+        let s = LibraryStore(api: api())
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        // Its pages are in the tree: no longer broken, without asking.
+        var changes = 0
+        let watch = s.objectWillChange.sink { changes += 1 }
+        defer { watch.cancel() }
+        var mended = damaged
+        mended.tree = [("S/A.zip", 3), ("S/B.zip", 2)]
+        mended.serve()
+        await s.load()
+        XCTAssertFalse(s.isBroken("S/A.zip"))
+        XCTAssertGreaterThan(changes, 0)
+        await s.brokenCheck.running?.value
+
+        damaged.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        // Its pages are in the list of works only, the tree is behind.
+        var listed = damaged
+        listed.works["S/A.zip"] = 3
+        listed.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), [])
+    }
+
+    func testABrokenVolumeIsListedButNotCounted() async {
+        let volumes = ["S/第1巻.zip", "S/第2巻.zip", "S/第3巻.zip"]
+        StubLibrary.shelf(volumes, broken: ["S/第2巻.zip"]).serve()
+        let s = LibraryStore(api: api())
+        await s.loadAndCheck()
+        XCTAssertTrue(s.isBroken("S/第2巻.zip"))
+        XCTAssertEqual(s.levelFolders(path: "S").map(\.path), volumes)
+        let counted = LibraryStore.volumes(in: s.levelFolders(path: "S")).map(\.path)
+        XCTAssertEqual(counted, ["S/第1巻.zip", "S/第3巻.zip"])
+        let finished = ReadingProgressStore.Entry(page: 1, total: 2, ts: 1, title: nil,
+                                                  lastVisible: nil)
+        XCTAssertEqual(SeriesHeader.primary(works: counted, leaves: s.leafPaths(under: "S"),
+                                            entry: { $0 == "S/第1巻.zip" ? finished : nil }),
+                       .next(path: "S/第3巻.zip"))
+
+        // Offline it stays among the volumes of a series with a download,
+        // and one that is on the device itself is not broken there.
+        s.offline = offlineStore()
+        s.online = OnlineStatusStore(apiProvider: { nil })
+        s.offline?.testPut(leafRec("S/第1巻.zip"))
+        XCTAssertEqual(s.levelFolders(path: "S").map(\.path), volumes)
+        s.offline?.testPut(leafRec("S/第2巻.zip"))
+        XCTAssertFalse(s.isBroken("S/第2巻.zip"))
+    }
+
+    func testSearchResultsCarryTheBrokenMark() async {
+        let volumes = ["S/第1巻.zip", "S/第2巻.zip", "S/第3巻.zip"]
+        StubLibrary.shelf(volumes, broken: ["S/第2巻.zip"]).serve()
+        let s = LibraryStore(api: api())
+        await s.loadAndCheck()
+        let items = SearchResultsView.localItems(s.folderMatches("第"), besides: [], in: s)
+        XCTAssertEqual(items.map(\.path), volumes)
+        XCTAssertEqual(items.map(\.isBroken), [false, true, false])
+    }
+
     // MARK: - Hierarchy helpers
 
     /// Parents come from the tree — a flattened root node ("A/B" as one

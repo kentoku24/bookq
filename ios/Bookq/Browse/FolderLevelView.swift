@@ -71,7 +71,8 @@ struct FolderLevelView: View {
         let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
         let selfTiles = query.isEmpty ? library.selfTiles(path: path) : []
         let items = folders.map {
-            BrowseGridItem(kind: .folder, path: $0.path, node: $0.node, meta: $0.node.metadata)
+            BrowseGridItem(kind: .folder, path: $0.path, node: $0.node, meta: $0.node.metadata,
+                           isBroken: library.isBroken($0.path))
         } + selfTiles.map {
             BrowseGridItem(kind: .selfTile, path: $0.path, node: $0.node)
         }

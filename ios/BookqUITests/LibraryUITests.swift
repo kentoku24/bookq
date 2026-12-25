@@ -61,6 +61,25 @@ final class LibraryUITests: XCTestCase {
                          "drilled level did not show Series/vol2")
     }
 
+    /// 第2巻 is a file of 0 bytes: its tile stays between its neighbours,
+    /// says why, and cannot be pressed.
+    func testADamagedVolumeStaysOnTheShelf() throws {
+        try fromServer("positions forgotten") { try await Server.forget() }
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/y-damaged"), within: 30)
+        tile("Series/y-damaged").tap()
+        app.assertExists(tile("Series/y-damaged/第1巻.zip"), within: 30)
+        let damaged = tile("Series/y-damaged/第2巻.zip")
+        // The verdict comes after the tile.
+        let marked = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "tile:Series/y-damaged/第2巻.zip",
+            "ファイルが壊れていて開けません")).firstMatch
+        app.assertExists(marked, within: 30, "the damaged volume does not say so")
+        XCTAssertFalse(damaged.isEnabled)
+        XCTAssertTrue(tile("Series/y-damaged/第1巻.zip").isEnabled)
+    }
+
     func testSearchModeToggles() throws {
         app.assertExists(tile("Series"), within: 60)
         let field = openSearchField()
