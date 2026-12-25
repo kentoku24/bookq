@@ -172,7 +172,9 @@ final class ReaderPanelLayoutTests: XCTestCase {
 
         // A book that failed to load, or has no pages: only buttons are left.
         for phase in [ReaderControl.State.Phase.failed, .empty] {
-            let left = ReaderControl.shown(in: .init(phase: phase, isLandscape: true, hasTitle: true))
+            let left = ReaderControl.shown(in: .init(phase: phase, isLandscape: true, isSpread: false,
+                                                     chapterCount: 0, sliderMax: 0,
+                                                     hasExternalDisplay: false, hasTitle: true))
             let closed = layout(screens[4], left)
             let opened = layout(screens[4], left, drawerHeight: ReaderDrawer.light.height(low: true))
             XCTAssertEqual(opened.panel, closed.panel, "\(phase)")
