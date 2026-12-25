@@ -13,6 +13,22 @@ struct ImageRequest: Hashable, Sendable {
         case fit(width: Int, height: Int)
         /// Full-resolution decode (zoom).
         case original
+        /// A part of a long strip, `width` pixels wide — or as wide as the
+        /// page is, if that is less. Whole, such a page either has too few
+        /// pixels across or takes more memory than a page may.
+        case piece(Piece, width: Int)
+
+        /// nil: the whole page.
+        var piece: Piece? {
+            if case .piece(let piece, _) = self { return piece }
+            return nil
+        }
+    }
+
+    /// One of `count` equal parts of a page, from the top down.
+    struct Piece: Hashable, Sendable {
+        var index: Int
+        var count: Int
     }
 
     var url: URL
@@ -53,7 +69,8 @@ struct DecodedImage: @unchecked Sendable {
 
     /// Whether this bitmap has at least the detail `target` would decode,
     /// so a request for `target` can be served by it without a re-decode.
-    /// 1 px slack absorbs ImageIO's rounding of the short side.
+    /// 1 px slack absorbs ImageIO's rounding of the short side. For a piece
+    /// this holds only for a bitmap of that very piece.
     func covers(_ target: ImageRequest.Target) -> Bool {
         let need: CGSize
         switch target {
@@ -62,6 +79,8 @@ struct DecodedImage: @unchecked Sendable {
         case .fit(let width, let height):
             need = DecodeMath.fitPixelSize(
                 source: sourcePixelSize, box: CGSize(width: width, height: height))
+        case .piece(_, let width):
+            return pixelSize.width >= min(CGFloat(width), sourcePixelSize.width)
         }
         let have = pixelSize
         return have.width + 1 >= need.width && have.height + 1 >= need.height
@@ -153,6 +172,9 @@ actor ImagePipeline {
     static let writesPerTrimCheck = 32
     static let networkConcurrency = 6
     static let decodeConcurrency = 3
+    /// Pieces of a long strip are decoded one at a time: some formats unpack
+    /// the whole page (hundreds of MB) to give up a part of it.
+    static let pieceDecodeConcurrency = 1
     /// Conditional requests in flight at once. They have their own slots,
     /// so a burst of stale covers never holds the network slots visible
     /// pages wait for.
@@ -325,7 +347,7 @@ actor ImagePipeline {
         case abandoned
     }
 
-    private enum SlotKind: Sendable { case network, decode, revalidation }
+    private enum SlotKind: Sendable { case network, decode, pieceDecode, revalidation }
 
     private struct SlotRequest {
         let ticket: UInt64
@@ -372,6 +394,7 @@ actor ImagePipeline {
     private var prefetchSet: Set<ImageRequest> = []
     private var networkSlots = SlotLimiter(limit: ImagePipeline.networkConcurrency)
     private var decodeSlots = SlotLimiter(limit: ImagePipeline.decodeConcurrency)
+    private var pieceDecodeSlots = SlotLimiter(limit: ImagePipeline.pieceDecodeConcurrency)
     private var revalidationSlots = SlotLimiter(limit: ImagePipeline.revalidationConcurrency)
     private var revalidations: [URL: RevalidationJob] = [:]
     private var revalidationBackoff: RevalidationBackoff
@@ -497,6 +520,15 @@ actor ImagePipeline {
 
     nonisolated func clearMemory() {
         memory.removeAll()
+    }
+
+    /// A long strip scrolled on: of its pieces decoded at `width`, only
+    /// `indices` stay in memory.
+    nonisolated func keepPieces(_ indices: Range<Int>, of count: Int, width: Int, for url: URL) {
+        for index in 0..<count where !indices.contains(index) {
+            memory.remove(ImageRequest(url: url, target: .piece(
+                .init(index: index, count: count), width: width)))
+        }
     }
 
     /// The user asked for `url` again (再読み込み): if the server's bytes
@@ -654,6 +686,7 @@ actor ImagePipeline {
         guard priority > job.priority else { return }
         job.priority = priority
         decodeSlots.raise(ticket: job.id, to: priority)
+        pieceDecodeSlots.raise(ticket: job.id, to: priority)
         if let key = job.dataKey, let data = dataJobs[key], data.epoch == job.epoch,
            priority > data.priority {
             data.priority = priority
@@ -709,8 +742,9 @@ actor ImagePipeline {
         // being recorded (it would write the cleared file back).
         let generation = aspectRatios.generation
         let (priority, seq) = order(ofDecodeJob: jobID, request)
-        try await acquireSlot(.decode, ticket: jobID, priority: priority, seq: seq)
-        defer { releaseSlot(.decode) }
+        let slot: SlotKind = request.target.piece == nil ? .decode : .pieceDecode
+        try await acquireSlot(slot, ticket: jobID, priority: priority, seq: seq)
+        defer { releaseSlot(slot) }
         return try await Self.decodeDetached(
             loaded.data, request: request, priority: priority, ratios: aspectRatios,
             generation: generation)
@@ -779,6 +813,8 @@ actor ImagePipeline {
         }
         let waiters = job?.waiters ?? [:]
         job?.waiters = [:]
+        // A piece nobody wants any more was scrolled past (`keepPieces`).
+        if job == nil, request.target.piece != nil { return }
         switch result {
         case .success(let image):
             // Even an orphaned job (its waiters cancelled) keeps the
@@ -1234,6 +1270,7 @@ actor ImagePipeline {
         switch kind {
         case .network: return body(&networkSlots)
         case .decode: return body(&decodeSlots)
+        case .pieceDecode: return body(&pieceDecodeSlots)
         case .revalidation: return body(&revalidationSlots)
         }
     }

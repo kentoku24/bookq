@@ -49,7 +49,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     // MARK: State
 
-    private let session: ReaderSession
+    let session: ReaderSession
     var onClose: () -> Void
 
     private let rootView = ReaderRootView()
@@ -79,7 +79,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// Content offset when the current drag began (pager or zoom view).
     private var dragStartOffset: CGPoint = .zero
     /// The current touch moved content past `tapSlop`, so it is a drag.
-    private var touchPannedContent = false
+    var touchPannedContent = false
+    /// The current touch came down on a gliding long strip and stopped it.
+    private var touchStoppedStrip = false
 
     /// A fast flick can page before its content has travelled `tapSlop`
     /// (the pan's start hysteresis eats the first points). A finger that
@@ -94,7 +96,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
     /// Spread last reported to (or commanded by) the session.
     private var reportedSpread = 0
-    private var spreadViews: [Int: SpreadView] = [:]
+    private(set) var spreadViews: [Int: SpreadView] = [:]
     private var spreadPool: [SpreadView] = []
     private var frameColor = UIColor(white: 0.12, alpha: 1)
     private var isCovered = false
@@ -330,6 +332,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
     }
 
+    /// Not the running strip only: a regrouping also undoes a zoom.
+    var isMoving: Bool {
+        chase != nil || zoomed || pagerScrollView.isDragging || pagerScrollView.isDecelerating
+            || currentStripView?.isMoving == true
+    }
+
     // MARK: - Layout
 
     private struct Geometry {
@@ -350,7 +358,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let direction = session.prefs.direction
         let gutter = Self.gutter(scale: view.traitCollection.displayScale)
         if session.prefs.landscapePeek, size.width >= size.height,
-           work?.pageMode == .single, count > 1,
+           work?.pageMode == .single, count > 1, work?.longStrip(inSpread: spread) == nil,
            let page = work?.spreads[safe: spread]?.first {
             let fit = ReaderWork.spreadFit(ars: [session.aspectRatio(ofPage: page)],
                                            gap: gutter, in: size)
@@ -402,6 +410,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         reportedSpread = target
         updateVisibleSpreads()
         updateCurtains()
+        updateZoomLimit()
         updateAccessibility()
         if settlingChase { session.engineDidSettle(on: target) }
         if let monitor = PerfMonitor.shared {
@@ -458,6 +467,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func peekWidth(_ s: Int) -> CGFloat {
         if let width = peekWidths[s] { return width }
         guard s >= 0, let page = session.work?.spreads[safe: s]?.first else { return strip.pitch }
+        if isStrip(s) { return layoutSize.width + 2 * pageInset }
         let fit = ReaderWork.spreadFit(ars: [session.aspectRatio(ofPage: page)],
                                        gap: 2 * pageInset, in: layoutSize)
         let width = fit.width + 2 * pageInset
@@ -469,6 +479,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// end of the book, where the strip only bounces, the uniform one.
     private func peekStep(after s: Int) -> CGFloat {
         guard s >= 0, s + 1 < strip.count else { return strip.pitch }
+        // A long strip is never a neighbour: a whole screen away.
+        if isStrip(s) || isStrip(s + 1) { return layoutSize.width + 2 * pageInset }
         return (peekWidth(s) + peekWidth(s + 1)) / 2
     }
 
@@ -554,7 +566,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let content = SpreadView.Content(
             spread: s, pages: pages,
             aspectRatios: pages.map { session.aspectRatio(ofPage: $0) },
-            requests: pages.map { session.pageRequest($0) })
+            requests: pages.map { session.pageRequest($0) },
+            strip: session.stripContent(ofSpread: s))
         let style = SpreadView.Style(direction: strip.direction,
                                      horizontalInset: pageInset, frameColor: frameColor)
         view.configure(content, style: style, pipeline: session.pipeline,
@@ -562,6 +575,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             self?.session.pageDidLoad(page, aspectRatio: ratio, laidOutAs: laidOut)
             PerfMonitor.shared?.checkReader()
         }
+        view.stripView?.delegate = self
         if s == focusSpread, resolutionFactor > 1 { view.setResolutionFactor(resolutionFactor) }
     }
 
@@ -572,7 +586,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     /// The spread the reader is on or heading to.
-    private var focusSpread: Int { chase?.target ?? reportedSpread }
+    var focusSpread: Int { chase?.target ?? reportedSpread }
 
     /// The focused spread's pages load first; off-screen neighbours wait
     /// behind them so they never steal the network from the visible page.
@@ -582,6 +596,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func updatePriorities() {
         for (s, view) in spreadViews { view.setPriority(priority(for: s)) }
+        updateZoomLimit()
     }
 
     private func setPagerOffset(_ x: CGFloat) {
@@ -609,6 +624,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     /// Engine-side housekeeping once the strip rests on `reportedSpread`.
     private func didSettleLocally() {
+        placeStrips()
         updatePriorities()
         updateAccessibility()
         if peekActive,
@@ -756,13 +772,13 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateAccessibility()
     }
 
-    private func updateAccessibility() {
+    func updateAccessibility() {
         pagerScrollView.readingDirection = session.prefs.direction
         let counter = session.counterText
         pagerScrollView.accessibilityLabel = counter.isEmpty ? "ページ" : "ページ \(counter)"
         // Zoom is announced too: a swipe pans instead of turning while it
         // lasts. The UI tests read this to see that a pinch zoomed.
-        var parts = [session.chapterTitle, zoomed ? "拡大中" : nil]
+        var parts = [session.chapterTitle, zoomed ? "拡大中" : nil, session.stripDepthText]
         #if DEBUG
         // `-uitestTurnProbe` (Debug only): how many programmatic turns
         // slid to rest, for the UI test that pins tap turns to a slide.
@@ -903,11 +919,12 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     /// Every zone acts on touch-up with no wait (there is no double tap to
     /// wait for). Zoomed, the edges do nothing and the centre goes back to
     /// 1× (`tapIntent`).
-    @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
+    @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, session.loadState == .ready else { return }
         // A short flick can stay inside the tap's movement tolerance while
         // the pager already pages: the swipe is the gesture, not a tap.
-        guard !touchPannedContent, !isFlicking else { return }
+        guard !touchPannedContent, !isFlicking, !touchStoppedStrip,
+              currentStripView?.isFlicked != true else { return }
         // Landscape single page: a tap on a neighbour showing in a margin
         // goes to that neighbour, whatever the zones say there (main's
         // "tap the page you see"). Part of each margin lies in the centre
@@ -945,7 +962,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
 
     /// Pinch-in to the overview, judged on the absolute scale from where
     /// the pinch started — un-zooming a page (start > 1×) never opens it.
-    @objc private func handleOverviewPinch(_ recognizer: UIPinchGestureRecognizer) {
+    @objc func handleOverviewPinch(_ recognizer: UIPinchGestureRecognizer) {
         switch recognizer.state {
         case .began:
             pinchStartZoom = zoomScrollView.zoomScale
@@ -966,6 +983,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         // A new touch starts with no content movement (see handleTap).
         if gestureRecognizer === tapRecognizer {
             touchPannedContent = false
+            touchStoppedStrip = currentStripView?.isGliding() ?? false
         }
         // Controls (a page's 再読み込み) handle their own taps.
         var view = touch.view

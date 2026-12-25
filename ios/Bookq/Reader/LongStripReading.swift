@@ -1,0 +1,153 @@
+import BookqCore
+import CoreGraphics
+
+/// The long strips of the open work, and where on the one being read the
+/// reader is. `ReaderSession` owns it: it says which page was reached and
+/// how, and gets back layouts and offsets.
+///
+/// The place is a depth, not an offset, so it means the same after the
+/// device is turned and on an external display.
+@MainActor
+final class LongStripReading {
+    enum Place: Equatable {
+        /// The first step and the last. They stand for a depth as soon as
+        /// the page's shape is known.
+        case start, end
+        case depth(Double)
+    }
+
+    /// Aspect ratio of every page known to be a long strip, by global index.
+    private(set) var ratios: [Int: CGFloat] = [:]
+    private var cuts: [Int: [Double]] = [:]
+    private var layouts: [Int: LongStrip] = [:]
+
+    var screen: CGSize = .zero {
+        willSet { if newValue != screen { fixPlace() } }
+        didSet { if oldValue != screen { layouts = [:] } }
+    }
+    /// The external display's, while it shows the page too.
+    var otherScreen: CGSize? {
+        willSet { if newValue != otherScreen { fixPlace() } }
+        didSet { if oldValue != otherScreen { layouts = [:] } }
+    }
+
+    private(set) var page = 0
+    private(set) var place = Place.start
+    /// Where the reader was before a turn that has not come to rest yet: the
+    /// finger may still take them back there.
+    private var departed: (page: Int, place: Place)?
+
+    var pages: Set<Int> { Set(ratios.keys) }
+
+    func reset() {
+        ratios = [:]
+        cuts = [:]
+        layouts = [:]
+        departed = nil
+    }
+
+    // MARK: Shapes
+
+    /// A page's shape is known. Whether that changed which pages are strips.
+    @discardableResult
+    func learn(aspectRatio: CGFloat, ofPage page: Int) -> Bool {
+        let ratio = LongStrip.isLongStrip(aspectRatio: aspectRatio) ? aspectRatio : nil
+        guard ratios[page] != ratio else { return false }
+        let changes = (ratios[page] == nil) != (ratio == nil)
+        ratios[page] = ratio
+        layouts[page] = nil
+        return changes
+    }
+
+    func learn(cuts new: [Double], ofPage page: Int) {
+        guard cuts[page, default: []] != new else { return }
+        cuts[page] = new
+        layouts[page] = nil
+    }
+
+    /// nil for an ordinary page, and before the first layout.
+    func layout(ofPage page: Int) -> LongStrip? {
+        if let known = layouts[page] { return known }
+        guard let ratio = ratios[page], screen.width > 0, screen.height > 0 else { return nil }
+        let made = LongStrip(aspectRatio: ratio, screen: screen, cuts: cuts[page] ?? [],
+                             otherScreen: otherScreen)
+        layouts[page] = made
+        return made
+    }
+
+    // MARK: Place
+
+    /// How deep the reader is in the page being read; nil unless it is a
+    /// strip.
+    var depth: Double? {
+        guard let strip = layout(ofPage: page) else { return nil }
+        if case .depth(let depth) = place { return depth }
+        return strip.depth(atOffset: offset(of: place, on: strip))
+    }
+
+    /// The offset a strip is shown at: where the reader is on the page being
+    /// read, and on any other where they would enter it.
+    func offset(ofPage page: Int) -> CGFloat? {
+        layout(ofPage: page).map { offset(of: place(ofPage: page), on: $0) }
+    }
+
+    private func place(ofPage page: Int) -> Place {
+        if page == self.page { return place }
+        if let departed, departed.page == page { return departed.place }
+        return page < self.page ? .end : .start
+    }
+
+    private func offset(of place: Place, on strip: LongStrip) -> CGFloat {
+        switch place {
+        case .start: return strip.stops.first ?? 0
+        case .end: return strip.stops.last ?? 0
+        case .depth(let depth): return strip.offset(atDepth: depth)
+        }
+    }
+
+    /// The same content must stay in place when the screens change, wherever
+    /// the first and last steps are then.
+    private func fixPlace() {
+        if let depth { place = .depth(depth) }
+    }
+
+    // MARK: Moving
+
+    /// The reader opened the work at `page`.
+    func open(at page: Int, place: Place) {
+        self.page = page
+        self.place = place
+        departed = nil
+    }
+
+    /// The reader turned to `page`.
+    func turn(to page: Int, place: Place) {
+        guard page != self.page else { return }
+        let old = (page: self.page, place: self.place)
+        self.place = departed?.page == page ? departed?.place ?? place : place
+        departed = departed ?? old
+        self.page = page
+    }
+
+    /// The turn came to rest.
+    func settle() {
+        departed = nil
+    }
+
+    /// The next step down (or up) the page being read, as an offset. nil:
+    /// it is not a strip, or that end of it has been reached.
+    func step(forward: Bool) -> CGFloat? {
+        guard let strip = layout(ofPage: page), let depth else { return nil }
+        let y = strip.offset(atDepth: depth)
+        guard let stop = forward ? strip.stop(after: y) : strip.stop(before: y) else { return nil }
+        place = .depth(strip.depth(atOffset: stop))
+        departed = nil
+        return stop
+    }
+
+    /// The page being read was moved by hand.
+    func move(to offset: CGFloat) {
+        guard let strip = layout(ofPage: page) else { return }
+        place = .depth(strip.depth(atOffset: offset))
+    }
+}

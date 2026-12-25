@@ -337,6 +337,40 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   1 倍のときだけ出し、拡大中も、一覧へ向かう 1 倍未満のピンチ中も外す）。帯が無いと 2 つ先のページの端が画面の両端に細く出て、±1 だけを作ると
   めくり始めにそのページが端に急に現れていた。
 
+### 縦長のページ（ウェブトゥーン）
+
+- 幅 ≤ 高さ × 0.4 のページだけを縦長として扱う（`LongStrip.isLongStrip`）。寸法は
+  `sizes`、`/api/v1/book` の手がかり（`BookFactsStore`）、復号した絵の実測のどれかで、
+  分からないページは普通のページのまま。縦長のページの比は `lastAR` に入れない
+  （隣の未知のページまで縦長に見える）。
+- 幅は `min(画面の幅, max(画面の高さ × 0.9, 480))` pt、高さは縦横比どおりで、左右の中央に置く。
+  縦にスクロールし、左右のスワイプはどの深さでもページをめくる。
+- 「次へ」「前へ」のタップとキーは、ページの中の次の段・前の段へ動き、最後の段の次と最初の
+  段の前でページをめくる。前のページへ戻ると最後の段から始まる。段の終わりは、コマの
+  切れ目（`cuts`）が段の始まりから窓（画面の高さ）の 0.4〜1 倍にあればその中の最後の切れ目、
+  無ければ窓の高さだけ進んだ所で、そのときは次の段の初めに窓の 15% を重ねる。止まる位置は
+  段の中央を窓の中央に合わせた値。次の段は今見えている位置から数え、窓の 8% 以下しか
+  動かない段は飛ばす（最後の段だけは残りが 2pt を超えれば飛ばさない）。
+- 段の動きは 0.32 秒（`pageTurnAnimation=false` と Reduce Motion では動かさない）。
+  惰性で動いている間のタップは止めるだけ。拡大はできず、ピンチインの一覧は開く。
+- 計算は `BookqCore/LongStrip.swift`（`swift test`）。見つけた縦長のページ・深さ・段の状態は
+  `LongStripReading`、画面は `LongStripView`（`SpreadView` の中に 1 枚分を置く）。
+- 見開きでは 1 枚で出し、その次のページから組み直す。組は章の境目をまたがない
+  （`ReaderWork.longStrips`。縦長のページが無い本の組み方は変わらない）。横向き単ページの
+  隣ページ表示では、縦長のページの隣にも、縦長のページを隣としても、何も出さない。
+  読んでいる途中で縦長だと分かったら、めくり・ドラッグ・拡大が終わってから組み直す。
+- 絵は同じ高さの片に分けて持つ（`ImageRequest.Target.piece`。片の高さは窓以下、横は
+  `min(原本の幅, 表示の幅 × 画面の倍率)` 画素）。持つのは見えている範囲・次の 1 画面・前の
+  半画面に掛かる片だけで、離れた片はメモリのキャッシュからも外す（`keepPieces`）。形式に
+  よっては 1 片のために全体を展開するので、片の復号は 1 つずつ行う。
+- 深さ（絵の上端から画面の上端までの距離 ÷ 全高）は、向きや画面の大きさが変わっても同じ
+  値のまま。端末の `bookq_strip_depth_v1:<host>|<email>`（`StripDepthStore`、UserDefaults）に
+  章ごとに 1 件、新しい 30 件まで控え、同じページから再開するときだけ使う。キーは本を
+  開いた時のアカウントのもの（ログアウトではアカウントが先に変わり、読む画面は後から閉じる）。
+  サーバーへは送らず、段を送っても読書位置は保存し直さない。
+- `BookFactsStore` の `open`・`close` は `ChapterFacts` が行う（読んでいる章だけを開く）。
+- ペアリーダーでは、縦長のページも全体を収めて表示する。
+
 ### ズーム・一覧
 
 - spread 全体をズームする（見開きの両ページをまたいでパンできる）。最大 4 倍。
@@ -1020,10 +1054,14 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   隣ページは、読書設定「単ページで前後のページを見せる」（`Presentation.landscapePeek`）が
   オンの間だけ出す（`ExternalReaderView.showsNeighbors`）。
   画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
+  縦長のページは、外部の画面の大きさで決めた幅と高さで、端末と同じ深さに出す
+  （`Presentation.stripDepth`。段送りは動き始めに、指の動きはそのまま追う）。端末の段の窓は、
+  2 つの画面のうち絵の見える範囲が狭い方に合わせる（外部の大きさは
+  `ExternalDisplayStore.contentSize`）。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。
 - `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/spreadOffset/
-  landscapeSpread/landscapePeek/direction/urlFor）を `ExternalDisplayStore.shared` に公開。
+  landscapeSpread/landscapePeek/direction/stripDepth/slidesToDepth/urlFor）を `ExternalDisplayStore.shared` に公開。
   リーダー本体（`ReaderSessionView`）は `ExternalDisplayStore` を observe しない。observe するのは
   tv ボタンと、accessory シーンを宣言する `ExternalAccessoryModifier`（`userEnabled` を読み、
   接続の可否は `onAvailabilityChange` でストアに報告する）で、modifier が公開のたびに描き直しても、
@@ -1047,8 +1085,7 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   見え、逆の組み合わせでは隙間が 1px より広く空く。着地すると幅を測り直して組み直す。
   spread ごとにスロット幅を変えるとページングを自前で組むことになるので、見開きのスキャンが
   混ざる本に限った見た目の制約として受け入れている（依頼者の判断）
-- 縦スクロール（webtoon）モード、バックグラウンドダウンロード、ペアリーダーの
-  新エンジン統合は未対応
+- バックグラウンドダウンロード、ペアリーダーの新エンジン統合は未対応
 - 1 つのフォルダの中に、正規化だけが違う 2 つのページ名（NFC と NFD）があるとき、
   この扱いを入れる前にダウンロードした分は 1 つのファイルを共有したまま（記録に
   `hashedNames` が無いので一覧のままの場所を見る）。消してダウンロードし直すと

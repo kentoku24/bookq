@@ -1,0 +1,383 @@
+import BookqCore
+import UIKit
+
+/// What a finger does to a long strip.
+@MainActor
+protocol LongStripViewDelegate: AnyObject {
+    /// The page moved under a finger, or glides on after one.
+    func longStripMoved(_ view: LongStripView)
+    /// It lies still again.
+    func longStripRested(_ view: LongStripView)
+}
+
+/// A long strip (`LongStrip`): the page at a readable width, centred, in a
+/// scroll view that only goes up and down — so a sideways swipe still belongs
+/// to the pager around it.
+///
+/// The picture is made of pieces, and only those around the screen exist.
+@MainActor
+final class LongStripView: UIView {
+    struct Content {
+        var page: Int
+        var layout: LongStrip
+        /// Distance from the page's top to the screen's.
+        var offset: CGFloat
+        var url: URL
+        /// Pixels across, for the decoder.
+        var pieceWidth: Int
+
+        func request(forPiece index: Int) -> ImageRequest {
+            ImageRequest(url: url, target: .piece(
+                .init(index: index, count: layout.pieceCount), width: pieceWidth))
+        }
+    }
+
+    /// How long a step takes.
+    nonisolated static let stepDuration: TimeInterval = 0.32
+    /// A finger that lands on a gliding page has stopped it before its tap is
+    /// judged; for this long it still counts as gliding.
+    nonisolated static let glideGrace: CFTimeInterval = 0.05
+
+    weak var delegate: (any LongStripViewDelegate)?
+    let scrollView = UIScrollView()
+    private let picture = UIView()
+    private(set) var content: Content?
+    /// The pieces that exist, by index.
+    private(set) var pieces: [Int: PageImageView] = [:]
+    private var spare: [PageImageView] = []
+    private var pipeline: ImagePipeline = .shared
+    private var onAspectRatio: ((CGFloat) -> Void)?
+    private var laidOutSize: CGSize = .zero
+    /// The pieces `updatePieces` last settled on.
+    private var held: (wanted: Range<Int>, seen: Range<Int>)?
+    /// The app moves the page itself: not a finger's doing.
+    private var isPlacing = false
+    /// Where a running step set out from.
+    private var stepOrigin: CGFloat?
+    private var stepCount = 0
+    private var glidedAt: CFTimeInterval = 0
+    private var dragStart: CGFloat = 0
+
+    /// Whether the page is gliding on after a finger let go. Replaceable for
+    /// tests, which cannot fling it.
+    lazy var isGliding: () -> Bool = { [weak self] in
+        guard let self else { return false }
+        return scrollView.isDecelerating || CACurrentMediaTime() - glidedAt < Self.glideGrace
+    }
+
+    /// Drawn at the high priority of the page being read: with the pieces it
+    /// is about to need, not just those on screen.
+    private var priority: ImagePriority = .normal
+    private var isBeingRead: Bool { priority == .high }
+
+    var frameColor = UIColor(white: 0.12, alpha: 1) {
+        didSet { for piece in pieces.values { piece.frameColor = frameColor } }
+    }
+    /// Off on a screen nobody can touch.
+    var offersRetry = true
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        scrollView.delegate = self
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.scrollsToTop = false
+        scrollView.backgroundColor = .clear
+        // Two fingers are a pinch to the page list, never a scroll.
+        scrollView.panGestureRecognizer.maximumNumberOfTouches = 1
+        addSubview(scrollView)
+        scrollView.addSubview(picture)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("LongStripView is created in code only")
+    }
+
+    // MARK: - Content
+
+    /// Shows `new`. The page is moved only when its layout or its place
+    /// changed, and never away from under a finger.
+    func configure(_ new: Content, pipeline: ImagePipeline, priority: ImagePriority,
+                   onAspectRatio: @escaping (CGFloat) -> Void) {
+        let old = content
+        if let old, old.url != new.url || old.layout.pieceCount != new.layout.pieceCount {
+            dropPieces()
+        }
+        content = new
+        self.pipeline = pipeline
+        self.priority = priority
+        self.onAspectRatio = onAspectRatio
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if old == nil || !old!.layout.isDrawn(like: new.layout) || laidOutSize != bounds.size {
+            layOut()
+        } else {
+            place(at: new.offset)
+            held = nil
+            updatePieces()
+        }
+    }
+
+    func setPriority(_ priority: ImagePriority) {
+        guard priority != self.priority else { return }
+        self.priority = priority
+        held = nil
+        updatePieces()
+    }
+
+    func prepareForReuse() {
+        dropPieces()
+        stopMoving()
+        content = nil
+        onAspectRatio = nil
+        delegate = nil
+        laidOutSize = .zero
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if laidOutSize != bounds.size { layOut() }
+    }
+
+    private func layOut() {
+        guard let content, bounds.width > 0, bounds.height > 0 else { return }
+        let layout = content.layout
+        laidOutSize = bounds.size
+        stopMoving()
+        isPlacing = true
+        scrollView.frame = bounds
+        scrollView.contentSize = CGSize(width: bounds.width, height: layout.height)
+        let left = align((bounds.width - layout.width) / 2)
+        picture.frame = CGRect(x: left, y: 0, width: align(left + layout.width) - left,
+                               height: layout.height)
+        // The last step of a screen that shows more than the other one leaves
+        // room below the page; a page that fits is centred.
+        let short = max(layout.window - layout.height, 0)
+        scrollView.contentInset = UIEdgeInsets(
+            top: align(short / 2), left: 0,
+            bottom: max(bounds.height - layout.window, 0), right: 0)
+        scrollView.isScrollEnabled = layout.maxOffset > 0
+        isPlacing = false
+        for (index, piece) in pieces { piece.frame = frame(ofPiece: index) }
+        held = nil
+        place(at: content.offset)
+        updatePieces()
+    }
+
+    private func align(_ value: CGFloat) -> CGFloat {
+        let scale = max(traitCollection.displayScale, 1)
+        return (value * scale).rounded() / scale
+    }
+
+    // MARK: - Moving
+
+    /// Distance from the page's top to the screen's, as the finger left it.
+    var offset: CGFloat { scrollView.contentOffset.y }
+
+    private var isHeld: Bool {
+        scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking
+    }
+
+    /// The page is under way: a finger has it, or it glides.
+    var isMoving: Bool { scrollView.isDragging || scrollView.isDecelerating }
+
+    /// A flick can be over before the page has moved far enough to be told
+    /// from a tap.
+    var isFlicked: Bool {
+        let pan = scrollView.panGestureRecognizer
+        return [.began, .changed, .ended].contains(pan.state)
+            && abs(pan.velocity(in: self).y) > ReaderPagerController.flickVelocity
+    }
+
+    /// The finger on it has moved the page further than a tap may.
+    var isDraggedPastTap: Bool {
+        scrollView.isDragging && abs(offset - dragStart) > ReaderPagerController.tapSlop
+    }
+
+    /// A step, or a place given from outside.
+    func scroll(to offset: CGFloat, animated: Bool) {
+        guard animated, window != nil else {
+            stopMoving()
+            place(at: offset)
+            updatePieces()
+            return
+        }
+        if scrollView.isDecelerating { scrollView.setContentOffset(scrollView.contentOffset, animated: false) }
+        let shown = shownOffset
+        stepOrigin = shown
+        stepCount += 1
+        let count = stepCount
+        content?.offset = offset
+        updatePieces()
+        isPlacing = true
+        UIView.animate(springDuration: Self.stepDuration, bounce: 0,
+                       options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.scrollView.contentOffset.y = self.align(offset)
+        } completion: { _ in
+            guard count == self.stepCount else { return }
+            self.stepOrigin = nil
+            self.updatePieces()
+        }
+        isPlacing = false
+    }
+
+    /// Puts the page where it belongs, unless a step is on its way there.
+    func settle(at offset: CGFloat) {
+        place(at: offset)
+        updatePieces()
+    }
+
+    /// Where the page is seen right now, in the middle of a step too.
+    private var shownOffset: CGFloat {
+        guard stepOrigin != nil, let layer = scrollView.layer.presentation() else { return offset }
+        return layer.bounds.origin.y
+    }
+
+    private func place(at offset: CGFloat) {
+        content?.offset = offset
+        let y = align(offset) - scrollView.contentInset.top
+        guard !isHeld, abs(scrollView.contentOffset.y - y) > 0.5 else { return }
+        isPlacing = true
+        scrollView.contentOffset = CGPoint(x: 0, y: y)
+        isPlacing = false
+    }
+
+    private func stopMoving() {
+        stepCount += 1
+        stepOrigin = nil
+        scrollView.layer.removeAllAnimations()
+        guard scrollView.isDecelerating else { return }
+        isPlacing = true
+        scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        isPlacing = false
+    }
+
+    // MARK: - Pieces
+
+    private func frame(ofPiece index: Int) -> CGRect {
+        guard let layout = content?.layout else { return .zero }
+        let height = layout.height / CGFloat(layout.pieceCount)
+        let top = align(CGFloat(index) * height)
+        return CGRect(x: 0, y: top, width: picture.bounds.width,
+                      height: align(CGFloat(index + 1) * height) - top)
+    }
+
+    /// Pieces around the screen come, the others go. During a step only what
+    /// slides past is held, so that both ends of it fit the limit.
+    private func updatePieces() {
+        guard let content, laidOutSize != .zero else { return }
+        let layout = content.layout
+        let y = offset
+        let seen = layout.piecesSeen(at: y)
+        let wanted: Range<Int>
+        if let stepOrigin {
+            wanted = layout.pieces(from: min(stepOrigin, y),
+                                   to: max(stepOrigin, y) + layout.screenHeight)
+        } else {
+            wanted = isBeingRead ? layout.piecesKept(at: y) : seen
+        }
+        if let held, held == (wanted, seen) { return }
+        held = (wanted, seen)
+        var changed = false
+        for (index, piece) in pieces where !wanted.contains(index) {
+            retire(piece)
+            pieces[index] = nil
+            changed = true
+        }
+        UIView.performWithoutAnimation {
+            // On screen first, then what comes next, then what was before.
+            let order = seen.clamped(to: wanted) + wanted.filter { $0 >= seen.upperBound }
+                + wanted.filter { $0 < seen.lowerBound }
+            for index in order {
+                let piece: PageImageView
+                if let existing = pieces[index] {
+                    piece = existing
+                } else {
+                    piece = spare.popLast() ?? PageImageView()
+                    piece.frame = frame(ofPiece: index)
+                    piece.frameColor = frameColor
+                    piece.offersRetry = offersRetry
+                    piece.onAspectRatio = { [weak self] in self?.onAspectRatio?($0) }
+                    picture.addSubview(piece)
+                    pieces[index] = piece
+                    changed = true
+                }
+                piece.setRequest(content.request(forPiece: index), pipeline: pipeline,
+                                 priority: isBeingRead && seen.contains(index) ? .high : .normal)
+            }
+        }
+        if changed, isBeingRead {
+            pipeline.keepPieces(wanted, of: layout.pieceCount, width: content.pieceWidth,
+                                for: content.url)
+        }
+    }
+
+    private func dropPieces() {
+        held = nil
+        for piece in pieces.values { retire(piece) }
+        pieces = [:]
+    }
+
+    private func retire(_ piece: PageImageView) {
+        piece.prepareForReuse()
+        piece.removeFromSuperview()
+        if spare.count < 3 { spare.append(piece) }
+    }
+
+    // MARK: - State of the pictures
+
+    private var piecesOnScreen: [PageImageView] {
+        guard let content else { return [] }
+        return content.layout.piecesSeen(at: offset).compactMap { pieces[$0] }
+    }
+
+    var showsPicture: Bool {
+        let seen = piecesOnScreen
+        return !seen.isEmpty && seen.allSatisfy(\.showsOwnImage)
+    }
+
+    func retryFailedPieces() -> Bool {
+        let failed = pieces.values.filter(\.failed)
+        for piece in failed { piece.retry() }
+        return !failed.isEmpty
+    }
+}
+
+extension LongStripView: UIScrollViewDelegate {
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // Taken over in the middle of a step: go on from what is seen.
+        let shown = shownOffset
+        if stepOrigin != nil {
+            stopMoving()
+            isPlacing = true
+            scrollView.contentOffset.y = shown
+            isPlacing = false
+        }
+        dragStart = shown
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isPlacing else { return }
+        if scrollView.isDecelerating { glidedAt = CACurrentMediaTime() }
+        updatePieces()
+        if isMoving { delegate?.longStripMoved(self) }
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { delegate?.longStripRested(self) }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        delegate?.longStripRested(self)
+    }
+}
+
+private extension LongStrip {
+    /// Only the steps differ.
+    func isDrawn(like other: LongStrip) -> Bool {
+        width == other.width && height == other.height
+            && screenHeight == other.screenHeight && window == other.window
+    }
+}

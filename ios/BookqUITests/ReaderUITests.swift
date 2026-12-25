@@ -312,4 +312,87 @@ final class ReaderUITests: XCTestCase {
         app.typeKey("g", modifierFlags: .shift)
         app.assertGone(overview, within: 10, "Shift+G did not close the overview")
     }
+
+    // MARK: - Long pages
+
+    /// How deep in a long page the screen is, in percent, once `isRight`
+    /// says that is it.
+    private func waitForDepth(_ what: String, within seconds: TimeInterval = 20,
+                              file: StaticString = #filePath, line: UInt = #line,
+                              _ isRight: (Int) -> Bool) -> Int {
+        let deadline = Date().addingTimeInterval(seconds)
+        var value = ""
+        repeat {
+            value = element("readerPager").value as? String ?? ""
+            if let depth = value.firstMatch(of: /(\d+)パーセント/).flatMap({ Int($0.1) }),
+               isRight(depth) {
+                return depth
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < deadline
+        app.attachUIState()
+        XCTFail("\(what): the page is at '\(value)'", file: file, line: line)
+        return -1
+    }
+
+    /// The reader on `Series/webtoon`, from the library or already open.
+    private func openWebtoon() {
+        let deadline = Date().addingTimeInterval(60)
+        while !tile("Series").exists, !counter.exists, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        guard !counter.exists else { return }
+        app.assertExists(tile("Series"), within: 5)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        for _ in 0..<10 where !tile("Series/webtoon").isHittable { app.swipeUp() }
+        app.assertExists(tile("Series/webtoon"), within: 5)
+        tile("Series/webtoon").tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+    }
+
+    /// The middle page of `Series/webtoon` is 400 x 6000: taps go down (and
+    /// up) it before they turn the page, and the app opens it again at the
+    /// height it was left at.
+    func testALongPageIsReadDownwardsAndRememberedHalfway() throws {
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+        UITestSupport.launch(app)
+        openWebtoon()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        XCTAssertEqual(waitForDepth("the top") { $0 == 0 }, 0)
+
+        tap(atX: 0.15)
+        let one = waitForDepth("a step down") { $0 > 0 }
+        tap(atX: 0.15)
+        let two = waitForDepth("two steps down") { $0 > one }
+        expectCounter("2 / 3")
+        tap(atX: 0.85)
+        let back = waitForDepth("a step back up") { $0 < two }
+        expectCounter("2 / 3")
+        let isSaved = try fromServer("the position", within: 60) {
+            try await Server.waits("Series/webtoon", for: 1)
+        }
+        XCTAssertTrue(isSaved)
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        openWebtoon()
+        expectCounter("2 / 3")
+        XCTAssertEqual(waitForDepth("where it was left") { $0 == back }, back)
+
+        app.swipeUp()
+        _ = waitForDepth("moved on by a finger") { $0 > back }
+        expectCounter("2 / 3")
+        app.swipeRight()
+        expectCounter("3 / 3")
+        tap(atX: 0.85)
+        expectCounter("2 / 3")
+        XCTAssertGreaterThanOrEqual(waitForDepth("entered from its end") { $0 >= 60 }, 60)
+
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+    }
 }

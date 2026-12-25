@@ -62,6 +62,11 @@ final class PageImageView: UIView {
     /// The ⚠ + 再読み込み overlay is up (only ever over an empty frame).
     var isShowingFailure: Bool { !failureStack.isHidden }
 
+    /// Whether a failed page shows a button to load it again.
+    var offersRetry = true {
+        didSet { retryButton.isHidden = !offersRetry }
+    }
+
     var frameColor: UIColor = UIColor(white: 0.12, alpha: 1) {
         didSet { applyFrameColor() }
     }
@@ -145,11 +150,14 @@ final class PageImageView: UIView {
             setPriority(priority)
             return
         }
+        let samePart = request?.target.piece == self.request?.target.piece
         self.pipeline = pipeline
         self.priority = priority
         self.request = request
         resolutionFactor = 1
-        if request?.url != shownURL { clearImage() }
+        // Pieces must meet: not even a hair of the frame may show between.
+        imageView.contentMode = request?.target.piece == nil ? .scaleAspectFit : .scaleToFill
+        if request?.url != shownURL || !samePart { clearImage() }
         load()
     }
 
@@ -226,8 +234,9 @@ final class PageImageView: UIView {
         // A different size of the same page keeps the screen filled while
         // the right one decodes (rotation, zoom, a smaller prefetch). With
         // none, a thumbnail of the page already in memory (the page list
-        // or the scrubber drew it) stands in — never fetched for this.
-        if shownURL != base.url || showsPlaceholder {
+        // or the scrubber drew it) stands in — never fetched for this. Not
+        // for a piece of a long strip: those bitmaps are of the whole page.
+        if base.target.piece == nil, shownURL != base.url || showsPlaceholder {
             if let standIn = pipeline.cachedAnySize(for: base.url) {
                 present(standIn, url: base.url, fade: false)
             } else if shownURL != base.url,

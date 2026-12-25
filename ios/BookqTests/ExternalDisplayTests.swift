@@ -1,4 +1,5 @@
 import BookqCore
+import SwiftUI
 import XCTest
 @testable import Bookq
 
@@ -32,6 +33,107 @@ final class ExternalDisplayTests: XCTestCase {
             pageMode: .spread, landscapePeek: true, in: landscape))
         XCTAssertFalse(ExternalReaderView.showsNeighbors(
             pageMode: .single, landscapePeek: true, in: CGSize(width: 1080, height: 1920)))
+    }
+
+    // MARK: - Long strips
+
+    /// Takes the reader's commands and never comes to rest.
+    private final class SlidingEngine: ReaderEngine {
+        var steps: [(offset: CGFloat, animated: Bool)] = []
+        func reloadLayout(scrollTo spread: Int) {}
+        func scroll(to spread: Int, animated: Bool) {}
+        func resetZoom(animated: Bool) {}
+        func pageGeometryChanged() {}
+        func scrollStrip(to offset: CGFloat, animated: Bool) { steps.append((offset, animated)) }
+    }
+
+    private func stripView(in view: UIView) -> LongStripView? {
+        view as? LongStripView ?? view.subviews.lazy.compactMap { self.stripView(in: $0) }.first
+    }
+
+    func testTheExternalScreenFollowsTheDepth() async throws {
+        let monitor = CGSize(width: 1920, height: 1080)
+        let ratio: CGFloat = 400 / 6000
+
+        // What the monitor draws at a depth.
+        var presentation = makePresentation()
+        presentation.work = presentation.work.withLongStrips([0], offset: 0)
+        presentation.pageAR = [0: ratio]
+        presentation.urlFor = { _ in URL(string: "http://unit.test/view/w/1.jpg") }
+        presentation.stripDepth = 0.5
+        let host = UIHostingController(rootView: ExternalReaderView(p: presentation))
+        let window = UIWindow(frame: CGRect(origin: .zero, size: monitor))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func draw(_ new: ExternalDisplayStore.Presentation) async throws -> LongStripView {
+            host.rootView = ExternalReaderView(p: new)
+            await settle(0.1)
+            window.layoutIfNeeded()
+            return try XCTUnwrap(stripView(in: host.view))
+        }
+        let half = try await draw(presentation)
+        XCTAssertEqual(half.bounds.size, monitor)
+        XCTAssertEqual(try XCTUnwrap(half.content).layout.width, 972, accuracy: 0.001)
+        XCTAssertEqual(half.scrollView.contentSize.height, 14580, accuracy: 0.001)
+        XCTAssertEqual(half.offset, 7290, accuracy: 0.001)
+        presentation.stripDepth = 0.99
+        let end = try await draw(presentation)
+        XCTAssertEqual(end.offset, 13500, accuracy: 0.001)
+
+        // What the reader tells it, and how far a step goes meanwhile.
+        StubURLProtocol.reset()
+        defer { StubURLProtocol.reset() }
+        let suite = "ExternalDisplayTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pipeline = ImagePipeline(diskRoot: root, memoryLimitBytes: 1 << 20, aspectRatioFile: nil)
+        let api = StubURLProtocol.api()
+        pipeline.recordPixelSize(CGSize(width: 400, height: 6000),
+                                 for: api.pageURL(folder: "Book", name: "1.jpg", original: false),
+                                 generation: pipeline.aspectRatioGeneration)
+        let store = ExternalDisplayStore()
+        store.markAccessoryPresented()
+        store.contentResized(to: monitor)
+        let tree = [TreeNode(name: "Book", type: "folder",
+                             children: [TreeNode(name: "1.jpg", type: "image")])]
+        let progress = ReadingProgressStore(scopeProvider: { suite })
+        defer {
+            UserDefaults.standard.removeObject(
+                forKey: ReadingProgressStore.storageKey(scope: suite))
+        }
+        let session = ReaderSession(
+            path: "Book",
+            deps: .init(api: api, tree: tree, progress: progress,
+                        offline: OfflineStore(apiProvider: { nil }, root: root),
+                        originalImages: false, external: store, pipeline: pipeline),
+            prefs: ReaderPreferences(defaults: defaults))
+        let engine = SlidingEngine()
+        session.engine = engine
+        await session.load(viewport: CGSize(width: 402, height: 874))
+        defer { session.close() }
+        XCTAssertEqual(try XCTUnwrap(session.strips.layout(ofPage: 0)).window, 446.7, accuracy: 0.05)
+        XCTAssertEqual(store.presentation?.stripDepth, 0)
+        for (step, offset) in [380, 759].enumerated() {
+            session.turn(.next)
+            XCTAssertEqual(engine.steps.count, step + 1)
+            XCTAssertEqual(engine.steps.last?.offset, CGFloat(offset))
+            XCTAssertEqual(engine.steps.last?.animated, true)
+            let depth = try XCTUnwrap(store.presentation?.stripDepth)
+            XCTAssertEqual(depth, Double(offset) / 6030, accuracy: 1e-9)
+        }
+
+        // Under a finger it follows all the way.
+        session.stripMoved(to: 1000)
+        XCTAssertEqual(try XCTUnwrap(store.presentation?.stripDepth), 1000.0 / 6030, accuracy: 1e-9)
+
+        // Without the monitor a step is a screen of the phone again.
+        store.screenLost()
+        XCTAssertEqual(try XCTUnwrap(session.strips.layout(ofPage: 0)).window, 874)
+        session.turn(.next)
+        XCTAssertEqual(engine.steps.last?.offset, 1486)
     }
 
     // MARK: - Page seams

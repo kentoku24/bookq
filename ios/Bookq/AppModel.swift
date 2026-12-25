@@ -87,6 +87,8 @@ final class AppModel: ObservableObject {
         apiProvider: { [weak self] in self?.api },
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
         showAll: { [weak self] in self?.visibility.showAll ?? false })
+    /// How deep the reader was in long pages, for a book opened now.
+    var stripDepths: StripDepthStore { StripDepthStore(scope: browseScope) }
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -239,6 +241,7 @@ final class AppModel: ObservableObject {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
+                || key.hasPrefix(StripDepthStore.storagePrefix)
                 || key == "originalImages" || key == "browseLayout" {
                 defaults.removeObject(forKey: key)
             }

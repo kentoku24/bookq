@@ -1,0 +1,688 @@
+import BookqCore
+import os
+import UIKit
+import XCTest
+@testable import Bookq
+
+/// Long strips in the reader, with the whole engine: session, pager, strip
+/// view and image pipeline. Screens are 402 x 874 pt at 3x unless a test
+/// says otherwise; a strip of 400 x 6000 pixels is 6030 pt high there.
+@MainActor
+final class LongStripReaderTests: XCTestCase {
+    nonisolated private static let scope = "long-strip.test|anon"
+    private static let phone = CGSize(width: 402, height: 874)
+    private static let phoneOnItsSide = CGSize(width: 874, height: 402)
+    private static let plain = CGSize(width: 80, height: 120)
+    private static let strip = CGSize(width: 400, height: 6000)
+    /// The steps down `strip` when nothing is known of its gutters.
+    private static let steps: [CGFloat] = [743, 1486, 2229, 2972, 3715, 4457, 5156]
+
+    private var suiteName = ""
+    private var defaults: UserDefaults!
+    private var prefs: ReaderPreferences!
+    private var progress: ReadingProgressStore!
+    private var offline: OfflineStore!
+    private var pipeline: ImagePipeline!
+    private var account = "a@b"
+    private var root: URL!
+    private var opened: [(ReaderSession, ReaderPagerController)] = []
+
+    /// Page bytes by file name; a page without any never arrives.
+    private final class Pages: Sendable {
+        private let files = OSAllocatedUnfairLock<[String: Data]>(initialState: [:])
+
+        subscript(name: String) -> Data? {
+            get { files.withLock { $0[name] } }
+            set { files.withLock { $0[name] = newValue } }
+        }
+    }
+    private let pages = Pages()
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 404) }
+        suiteName = "LongStripReaderTests-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        prefs = ReaderPreferences(defaults: defaults)
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        progress = ReadingProgressStore(scopeProvider: { Self.scope })
+        account = "a@b"
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true)
+        offline = OfflineStore(apiProvider: { nil }, root: root.appendingPathComponent("offline"))
+        pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("images"),
+                                 memoryLimitBytes: 384 * 1024 * 1024, aspectRatioFile: nil)
+        let pages = self.pages
+        pipeline.configure(ImagePipeline.Configuration(
+            scope: Self.scope,
+            fetch: { url, _ in
+                while true {
+                    if let data = pages[url.lastPathComponent] { return .data(data, etag: nil) }
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                }
+            }))
+    }
+
+    override func tearDown() async throws {
+        closeAll()
+        pipeline.reset()
+        defaults.removePersistentDomain(forName: suiteName)
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        try? FileManager.default.removeItem(at: root)
+        StubURLProtocol.reset()
+    }
+
+    private func closeAll() {
+        for (session, controller) in opened {
+            controller.teardown()
+            session.close()
+        }
+        opened = []
+    }
+
+    // MARK: - Fixtures
+
+    private var depths: StripDepthStore {
+        StripDepthStore(defaults: defaults, scope: "unit.test|\(account)")
+    }
+
+    private static func name(_ page: Int) -> String { String(format: "p%02d.jpg", page) }
+
+    /// How bright `drawing` paints the row at `height` (0 to 1): a different
+    /// grey for each tenth of the page.
+    private static func grey(at height: CGFloat) -> CGFloat {
+        (0.5 + (height * 10).rounded(.down)) / 10
+    }
+
+    private static func drawing(_ size: CGSize) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.jpegData(withCompressionQuality: 0.8) { ctx in
+            for band in 0..<10 {
+                UIColor(white: grey(at: (CGFloat(band) + 0.5) / 10), alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: size.height * CGFloat(band) / 10,
+                                width: size.width, height: size.height / 10))
+            }
+        }
+    }
+
+    private static func book(_ name: String, pages: Int) -> TreeNode {
+        TreeNode(name: name, type: "folder", children: (0..<pages).map {
+            TreeNode(name: Self.name($0), type: "image")
+        })
+    }
+
+    /// Opens the root folder `path` with these page sizes. `known`: the app
+    /// has seen the pages before, so it knows their shapes.
+    private func open(_ sizes: [CGSize], as path: String = "Book", on screen: CGSize = phone,
+                      known: Bool = true, fromStart: Bool = false,
+                      facts: BookFactsStore? = nil) async throws
+        -> (ReaderSession, ReaderPagerController) {
+        let api = StubURLProtocol.api()
+        if known {
+            for (page, size) in sizes.enumerated() {
+                pipeline.recordPixelSize(
+                    size, for: api.pageURL(folder: path, name: Self.name(page), original: false),
+                    generation: pipeline.aspectRatioGeneration)
+            }
+        }
+        let session = ReaderSession(
+            path: path,
+            deps: .init(api: api, tree: [Self.book(path, pages: sizes.count)], progress: progress,
+                        offline: offline, originalImages: false, external: nil,
+                        pipeline: pipeline, bookFacts: facts, stripDepths: depths),
+            prefs: prefs, startFromBeginning: fromStart)
+        session.setDisplayScale(3)
+        let controller = ReaderPagerController(session: session, onClose: {})
+        opened.append((session, controller))
+        controller.loadViewIfNeeded()
+        await session.load(viewport: screen)
+        XCTAssertEqual(session.loadState, .ready)
+        controller.view.frame = CGRect(origin: .zero, size: screen)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        return (session, controller)
+    }
+
+    /// Where the strip on screen is; nil when the page is not shown as one.
+    private func position(_ controller: ReaderPagerController) -> CGFloat? {
+        controller.currentStripView?.offset
+    }
+
+    private func gray(of image: UIImage?, atRow share: CGFloat) -> CGFloat? {
+        guard let cg = image?.cgImage else { return nil }
+        let row = min(Int(CGFloat(cg.height) * share), cg.height - 1)
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        guard let part = cg.cropping(to: CGRect(x: cg.width / 2, y: row, width: 1, height: 1)),
+              let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
+                                      bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        context.draw(part, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return CGFloat(pixel[0]) / 255
+    }
+
+    // MARK: - Which pages
+
+    func testAnUnknownPageBesideALongStripIsOrdinary() async throws {
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        let (session, controller) = try await open([Self.strip, Self.plain, Self.plain], known: false)
+        XCTAssertNil(position(controller), "nothing is known of the page yet")
+        let found = await eventually(within: 20) { self.position(controller) != nil }
+        XCTAssertTrue(found, "the decoded page did not become a strip")
+
+        XCTAssertEqual(session.work?.longStrips, [0])
+        XCTAssertEqual(session.aspectRatio(ofPage: 0), 400.0 / 6000, accuracy: 1e-6)
+        XCTAssertEqual(session.aspectRatio(ofPage: 1), 0.7)
+        session.goTo(page: 1, animated: false)
+        XCTAssertEqual(session.counterText, "2 / 3")
+        XCTAssertNil(position(controller))
+        XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 4)
+    }
+
+    // MARK: - Pictures
+
+    func testPicturesKeepTheirWidthAndOnlyNearbyOnesAreHeld() async throws {
+        let tall = CGSize(width: 1600, height: 20000)
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        pages[Self.name(1)] = Self.drawing(tall)
+        let (session, controller) = try await open([Self.strip, tall])
+
+        func loaded(_ what: String) async throws -> LongStripView {
+            let view = try XCTUnwrap(controller.currentStripView, what)
+            let isLoaded = await eventually(within: 30) {
+                !view.pieces.isEmpty && view.pieces.values.allSatisfy(\.showsOwnImage)
+            }
+            XCTAssertTrue(isLoaded, "pieces are missing: \(what)")
+            XCTAssertTrue(view.showsPicture, what)
+            return view
+        }
+        func pixelsAcross(_ view: LongStripView) -> [CGFloat] {
+            view.pieces.values.compactMap { $0.displayedImage.map { $0.size.width * $0.scale } }
+        }
+
+        let small = try await loaded("the small page")
+        XCTAssertEqual(Set(pixelsAcross(small)), [400])
+
+        session.goTo(page: 1, animated: false)
+        var most: CGFloat = 0
+        var seen: Set<Int> = []
+        var stops = 0
+        repeat {
+            let view = try await loaded("\(stops) steps down")
+            let content = try XCTUnwrap(view.content)
+            let count = content.layout.pieceCount
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(pixelsAcross(view).min()), 1206)
+
+            // Held by the view or by the cache: one bitmap either way.
+            var held: [Int: UIImage] = [:]
+            for index in 0..<count {
+                held[index] = view.pieces[index]?.displayedImage
+                    ?? pipeline.cached(content.request(forPiece: index))?.image
+            }
+            var pixels = held.values.reduce(0) { $0 + $1.size.width * $1.size.height }
+            if let whole = pipeline.cachedAnySize(for: content.url) {
+                pixels += whole.pixelSize.width * whole.pixelSize.height
+            }
+            most = max(most, pixels)
+
+            // Each piece is its own part of the page, the right way up.
+            for (index, piece) in view.pieces {
+                for share in [0.02, 0.5, 0.98] as [CGFloat] {
+                    let height = (CGFloat(index) + share) / CGFloat(count)
+                    let shown = try XCTUnwrap(gray(of: piece.displayedImage, atRow: share))
+                    XCTAssertEqual(shown, Self.grey(at: height), accuracy: 0.03,
+                                   "piece \(index) at \(share)")
+                }
+            }
+            seen.formUnion(view.pieces.keys)
+            stops += 1
+        } while session.stepInStrip(.next)
+        XCTAssertGreaterThan(stops, 5)
+        XCTAssertEqual(seen, Set(0..<6), "the whole page came by")
+        XCTAssertLessThanOrEqual(most, 1206 * 2622 * 5)
+        XCTAssertGreaterThan(most, 1206 * 2622, "what is on screen is held")
+    }
+
+    /// A piece is one part of the page: it answers for no other part, nor
+    /// for the page, nor the page for it.
+    func testAPieceIsNeverTakenForAnotherPart() async throws {
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        let url = StubURLProtocol.api().pageURL(folder: "Book", name: Self.name(0), original: false)
+        func piece(_ index: Int, width: Int) -> ImageRequest {
+            ImageRequest(url: url, target: .piece(.init(index: index, count: 7), width: width))
+        }
+        let first = try await pipeline.image(piece(0, width: 300))
+        XCTAssertEqual(first.pixelSize.width, 300)
+        XCTAssertEqual(first.aspectRatio, 400.0 / 6000, accuracy: 1e-6, "the page's, not its own")
+        XCTAssertNotNil(pipeline.cached(piece(0, width: 200)), "more detail than asked for")
+        XCTAssertNil(pipeline.cached(piece(0, width: 400)))
+        XCTAssertNil(pipeline.cached(piece(1, width: 300)))
+        XCTAssertNil(pipeline.cachedAnySize(for: url))
+        _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+        XCTAssertNil(pipeline.cached(piece(1, width: 300)))
+
+        pipeline.keepPieces(1..<3, of: 7, width: 300, for: url)
+        XCTAssertNil(pipeline.cached(piece(0, width: 300)))
+    }
+
+    // MARK: - Steps
+
+    func testStepsThenTurns() async throws {
+        let (session, controller) = try await open([Self.plain, Self.strip, Self.plain])
+        session.turn(.next)
+        XCTAssertEqual(session.counterText, "2 / 3")
+        XCTAssertEqual(position(controller), 0)
+        session.toggleChrome()
+        XCTAssertTrue(session.chromeVisible)
+        for stop in Self.steps {
+            session.turn(.next)
+            XCTAssertEqual(position(controller), stop)
+            XCTAssertEqual(session.counterText, "2 / 3")
+            XCTAssertFalse(session.chromeVisible)
+        }
+        session.turn(.next)
+        XCTAssertEqual(session.counterText, "3 / 3")
+        XCTAssertNil(position(controller))
+
+        session.turn(.previous)
+        XCTAssertEqual(session.counterText, "2 / 3")
+        XCTAssertEqual(position(controller), 5156)
+        for stop in Self.steps.dropLast().reversed() + [0] {
+            session.turn(.previous)
+            XCTAssertEqual(position(controller), stop)
+            XCTAssertEqual(session.counterText, "2 / 3")
+        }
+        session.turn(.previous)
+        XCTAssertEqual(session.counterText, "1 / 3")
+
+        // As the last page: the end is said once all of it has been read.
+        let (last, _) = try await open([Self.plain, Self.strip], as: "Ends")
+        last.turn(.next)
+        for _ in Self.steps { last.turn(.next) }
+        XCTAssertFalse(last.endReached)
+        last.turn(.next)
+        XCTAssertTrue(last.endReached)
+        XCTAssertEqual(last.counterText, "2 / 2")
+        last.turn(.previous)
+        XCTAssertFalse(last.endReached)
+    }
+
+    /// Home and End go to the ends of a strip that is already being read; a
+    /// jump lands at a page's top.
+    func testJumpsLandOnTheEndsOfAStrip() async throws {
+        let (session, controller) = try await open([Self.strip, Self.plain, Self.strip])
+        session.turn(.next)
+        session.goToChapterStart()
+        XCTAssertEqual(position(controller), 0)
+        session.goToChapterEnd()
+        XCTAssertEqual(session.counterText, "3 / 3")
+        XCTAssertEqual(position(controller), 5156)
+        session.goTo(page: 0, animated: false)
+        XCTAssertEqual(position(controller), 0)
+    }
+
+    /// A finger that takes the page halfway to the next one and back again
+    /// finds the strip as it was.
+    func testATurnTakenBackKeepsThePlace() async throws {
+        let (session, controller) = try await open([Self.plain, Self.strip, Self.plain])
+        session.goTo(page: 1, animated: false)
+        session.turn(.next)
+        session.engineDidChangeSpread(2, userInitiated: true)
+        XCTAssertEqual(session.counterText, "3 / 3")
+        session.engineDidChangeSpread(1, userInitiated: true)
+        session.engineDidSettle(on: 1)
+        XCTAssertEqual(session.strips.offset(ofPage: 1), 743)
+        XCTAssertEqual(position(controller), 743)
+
+        // Once it has come to rest there, it is entered from its end.
+        session.goTo(page: 2, animated: false)
+        session.turn(.previous)
+        XCTAssertEqual(position(controller), 5156)
+    }
+
+    // MARK: - Touches
+
+    private final class Tap: UITapGestureRecognizer {
+        var point = CGPoint.zero
+        override var state: UIGestureRecognizer.State {
+            get { .ended }
+            set {}
+        }
+        override func location(in view: UIView?) -> CGPoint { point }
+    }
+
+    private final class Pinch: UIPinchGestureRecognizer {
+        var phase = UIGestureRecognizer.State.began
+        override var state: UIGestureRecognizer.State {
+            get { phase }
+            set {}
+        }
+    }
+
+    /// A finger down and up again, `x` being a share of the width.
+    private func tap(_ controller: ReaderPagerController, x: CGFloat) throws {
+        let own = try XCTUnwrap(controller.view.gestureRecognizers?
+            .first { $0 is UITapGestureRecognizer })
+        XCTAssertTrue(controller.gestureRecognizer(own, shouldReceive: UITouch()))
+        let tap = Tap()
+        tap.point = CGPoint(x: controller.view.bounds.width * x, y: 400)
+        controller.handleTap(tap)
+    }
+
+    func testATapOnAMovingStripOnlyStopsIt() async throws {
+        let (session, controller) = try await open([Self.strip, Self.plain])
+        let view = try XCTUnwrap(controller.currentStripView)
+        view.isGliding = { true }
+        try tap(controller, x: 0.15)
+        XCTAssertEqual(position(controller), 0)
+        XCTAssertEqual(session.counterText, "1 / 2")
+
+        view.isGliding = { false }
+        try tap(controller, x: 0.15)
+        XCTAssertEqual(position(controller), 743)
+
+        // On the last step the page must not turn either.
+        while session.stepInStrip(.next) {}
+        XCTAssertEqual(position(controller), 5156)
+        view.isGliding = { true }
+        try tap(controller, x: 0.15)
+        XCTAssertEqual(session.counterText, "1 / 2")
+        view.isGliding = { false }
+        try tap(controller, x: 0.15)
+        XCTAssertEqual(session.counterText, "2 / 2")
+    }
+
+    func testALongStripIsNotMagnified() async throws {
+        let (session, controller) = try await open([Self.strip, Self.plain])
+        XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 1)
+        session.turn(.next)
+        XCTAssertEqual(position(controller), 743)
+
+        let chrome = session.chromeVisible
+        try tap(controller, x: 0.5)
+        XCTAssertEqual(session.chromeVisible, !chrome)
+        XCTAssertEqual(position(controller), 743)
+
+        let pinch = Pinch()
+        controller.handleOverviewPinch(pinch)
+        pinch.phase = .changed
+        pinch.scale = 0.61
+        controller.handleOverviewPinch(pinch)
+        XCTAssertFalse(session.overviewPresented)
+        pinch.scale = 0.6
+        controller.handleOverviewPinch(pinch)
+        XCTAssertTrue(session.overviewPresented)
+        session.overviewPresented = false
+
+        session.goTo(page: 1, animated: false)
+        XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 4)
+        session.goTo(page: 0, animated: false)
+        XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 1)
+    }
+
+    // MARK: - Depth
+
+    func testTheDepthIsKeptPerAccount() async throws {
+        let sizes = [Self.plain, Self.strip, Self.plain]
+        func reopened(_ sizes: [CGSize], as path: String = "Book",
+                      fromStart: Bool = false) async throws -> CGFloat? {
+            closeAll()
+            return position(try await open(sizes, as: path, fromStart: fromStart).1)
+        }
+        func readTo1486(_ path: String = "Book") async throws {
+            closeAll()
+            let (session, controller) = try await open(sizes, as: path, fromStart: true)
+            session.turn(.next)
+            session.turn(.next)
+            session.turn(.next)
+            XCTAssertEqual(position(controller), 1486)
+        }
+
+        try await readTo1486()
+        let again = try await reopened(sizes)
+        XCTAssertEqual(opened.last?.0.counterText, "2 / 3")
+        XCTAssertEqual(again, 1486)
+
+        // The account changes first and the reader closes after, as on a
+        // logout.
+        account = "b@b"
+        let other = try await reopened(sizes)
+        XCTAssertEqual(opened.last?.0.counterText, "2 / 3")
+        XCTAssertEqual(other, 0)
+        closeAll()
+        account = "a@b"
+        let own = try await reopened(sizes)
+        XCTAssertEqual(own, 1486)
+
+        // Two folders on the server that `String` takes for one.
+        let nfc = "\u{30AC}", nfd = "\u{30AB}\u{3099}"
+        XCTAssertEqual(nfc, nfd)
+        try await readTo1486(nfc)
+        progress.record(path: nfd, page: 1, total: 3)
+        let sibling = try await reopened(sizes, as: nfd)
+        XCTAssertEqual(opened.last?.0.counterText, "2 / 3")
+        XCTAssertEqual(sibling, 0)
+        let same = try await reopened(sizes, as: nfc)
+        XCTAssertEqual(same, 1486)
+
+        // 「最初から読む」, on a book that begins with the strip.
+        closeAll()
+        let (first, _) = try await open([Self.strip, Self.plain], as: "First")
+        first.turn(.next)
+        let resumed = try await reopened([Self.strip, Self.plain], as: "First")
+        XCTAssertEqual(resumed, 743)
+        let fromStart = try await reopened([Self.strip, Self.plain], as: "First", fromStart: true)
+        XCTAssertEqual(fromStart, 0)
+
+        // Another page: the note is gone, and the way back enters at the end.
+        try await readTo1486()
+        XCTAssertEqual(try XCTUnwrap(depths.depth(leaf: "Book", page: Self.name(1))),
+                       1486.0 / 6030, accuracy: 1e-6)
+        let (session, controller) = try XCTUnwrap(opened.last)
+        session.goTo(page: 2, animated: false)
+        XCTAssertNil(depths.depth(leaf: "Book", page: Self.name(1)))
+        session.turn(.previous)
+        XCTAssertEqual(position(controller), 5156)
+        closeAll()
+
+        // The newest 30 chapters are kept, one page of each.
+        let many = StripDepthStore(defaults: defaults, scope: "unit.test|many")
+        for chapter in 1...31 { many.keep(0.5, leaf: "S/\(chapter)", page: "1.jpg") }
+        many.keep(0.25, leaf: "S/31", page: "2.jpg")
+        XCTAssertNil(many.depth(leaf: "S/1", page: "1.jpg"))
+        for chapter in 2...30 {
+            XCTAssertEqual(many.depth(leaf: "S/\(chapter)", page: "1.jpg"), 0.5, "\(chapter)")
+        }
+        XCTAssertNil(many.depth(leaf: "S/31", page: "1.jpg"))
+        XCTAssertEqual(many.depth(leaf: "S/31", page: "2.jpg"), 0.25)
+
+        let isDepth = { (key: String) in key.hasPrefix(StripDepthStore.storagePrefix) }
+        XCTAssertFalse(defaults.dictionaryRepresentation().keys.filter(isDepth).isEmpty)
+        AppModel.wipeUITestState(in: defaults)
+        XCTAssertEqual(defaults.dictionaryRepresentation().keys.filter(isDepth), [])
+    }
+
+    func testTheDepthIsNotSent() async throws {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+        let sync = ProgressSync(api: StubURLProtocol.api())
+        sync.sleep = { _ in }
+        progress.attach(sync)
+        defer { sync.reset() }
+        func puts() -> [StubURLProtocol.Rec] {
+            StubURLProtocol.requests.filter {
+                $0.request.httpMethod == "PUT" && $0.request.url?.path == "/api/v1/reading-positions"
+            }
+        }
+
+        let (session, controller) = try await open([Self.plain, Self.strip, Self.plain])
+        session.turn(.next)
+        let isSaved = await eventually { puts().count == 1 }
+        XCTAssertTrue(isSaved, "opening the page is a position")
+        for _ in 0..<3 { session.turn(.next) }
+        XCTAssertEqual(position(controller), 2229)
+        // Longer than a save is put off for.
+        await settle(0.8)
+        session.close()
+        await settle(0.3)
+
+        XCTAssertEqual(puts().count, 1)
+        let body = try XCTUnwrap(StubURLProtocol.decodedBody(puts().first))
+        XCTAssertEqual(Set(body.keys), ["page", "total", "ts"])
+        XCTAssertEqual(body["page"] as? Int, 1)
+    }
+
+    /// Turning the device keeps the same drawing at the top.
+    func testTheDepthSurvivesARotation() async throws {
+        prefs.landscapeSpread = false
+        let (session, controller) = try await open([Self.strip, Self.plain])
+        for _ in 0..<4 { session.turn(.next) }
+        let depth = try XCTUnwrap(session.strips.depth)
+        for size in [Self.phoneOnItsSide, Self.phone] {
+            controller.view.frame = CGRect(origin: .zero, size: size)
+            controller.view.layoutIfNeeded()
+            session.viewportChanged(size)
+            controller.view.layoutIfNeeded()
+            XCTAssertEqual(session.strips.depth, depth)
+            let height = LongStrip.displayWidth(in: size) * 15
+            XCTAssertEqual(try XCTUnwrap(position(controller)), CGFloat(depth) * height,
+                           accuracy: 0.34, "\(size)")
+        }
+        XCTAssertEqual(try XCTUnwrap(position(controller)), 2972, accuracy: 0.001)
+    }
+
+    // MARK: - Neighbours
+
+    func testNoNeighboursBesideALongStrip() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        let (session, controller) = try await open(
+            [Self.plain, Self.plain, Self.strip, Self.plain], on: Self.phoneOnItsSide)
+        let screen = CGRect(origin: .zero, size: Self.phoneOnItsSide)
+        func isOnScreen(_ s: Int) throws -> Bool {
+            controller.view.layoutIfNeeded()
+            let view = try XCTUnwrap(controller.spreadViews[s], "\(s) is not laid out")
+            view.layoutIfNeeded()
+            return view.hasPage(inside: screen, of: controller.view)
+        }
+
+        session.goTo(page: 1, animated: false)
+        XCTAssertTrue(try isOnScreen(0), "the ordinary neighbour is shown")
+        XCTAssertTrue(try isOnScreen(1))
+        XCTAssertFalse(try isOnScreen(2), "a strip is shown beside a page")
+
+        session.goTo(page: 2, animated: false)
+        XCTAssertFalse(try isOnScreen(1))
+        XCTAssertTrue(try isOnScreen(2))
+        XCTAssertFalse(try isOnScreen(3))
+        XCTAssertEqual(try XCTUnwrap(controller.currentStripView?.content).layout.width, 480)
+
+        session.goTo(page: 3, animated: false)
+        XCTAssertFalse(try isOnScreen(2))
+        XCTAssertTrue(try isOnScreen(3))
+    }
+
+    // MARK: - Learning late
+
+    private final class BusyEngine: ReaderEngine {
+        var isMoving = true
+        var reloads = 0
+        func reloadLayout(scrollTo spread: Int) { reloads += 1 }
+        func scroll(to spread: Int, animated: Bool) {}
+        func resetZoom(animated: Bool) {}
+        func pageGeometryChanged() {}
+    }
+
+    func testLateFactsKeepThePlace() async throws {
+        // The picture itself says so, after the page has been opened.
+        progress.record(path: "Book", page: 1, total: 3)
+        depths.keep(0.5, leaf: "Book", page: Self.name(1))
+        let (session, controller) = try await open([Self.plain, Self.strip, Self.plain], known: false)
+        XCTAssertEqual(session.counterText, "2 / 3")
+        XCTAssertNil(position(controller))
+        pages[Self.name(1)] = Self.drawing(Self.strip)
+        let isStrip = await eventually(within: 20) { self.position(controller) != nil }
+        XCTAssertTrue(isStrip)
+        XCTAssertEqual(session.counterText, "2 / 3")
+        XCTAssertEqual(position(controller), 3015)
+        XCTAssertEqual(depths.depth(leaf: "Book", page: Self.name(1)), 0.5)
+        closeAll()
+        pages[Self.name(1)] = nil
+
+        // One of the two pages being read turns out to be a strip.
+        prefs.landscapeSpread = true
+        let sizes = [Self.plain, Self.strip, Self.plain, Self.plain]
+        let (spread, _) = try await open(sizes, as: "Spread", on: Self.phoneOnItsSide, known: false)
+        XCTAssertEqual(spread.work?.spreads, [[0, 1], [2, 3]])
+        spread.pageDidLoad(1, aspectRatio: 400.0 / 6000)
+        let isSplit = await eventually { spread.work?.spreads == [[0], [1], [2, 3]] }
+        XCTAssertTrue(isSplit)
+        XCTAssertEqual(spread.currentIdx, 0)
+        XCTAssertEqual(spread.currentSpread, 0)
+
+        // In the middle of a turn that waits until it is over.
+        let (busy, _) = try await open(sizes, as: "Busy", on: Self.phoneOnItsSide, known: false)
+        let engine = BusyEngine()
+        busy.engine = engine
+        busy.pageDidLoad(1, aspectRatio: 400.0 / 6000)
+        await settle(0.1)
+        XCTAssertEqual(busy.work?.spreads, [[0, 1], [2, 3]])
+        XCTAssertEqual(engine.reloads, 0)
+        busy.engineDidSettle(on: 0)
+        XCTAssertEqual(busy.work?.spreads, [[0], [1], [2, 3]])
+        XCTAssertEqual(engine.reloads, 1)
+        XCTAssertEqual(busy.currentIdx, 0)
+        closeAll()
+
+        // The gutters come while the page is being read.
+        let gate = AsyncGate()
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        StubURLProtocol.asyncHandler = { request in
+            switch request.url?.path {
+            case "/api/v1/works":
+                return StubURLProtocol.json(["works": [["id": "Cuts", "title": "Cuts", "books": [
+                    ["path": "Cuts", "label": "Cuts", "kind": "volume", "pages": 3,
+                     "cover": "", "v": "", "added": 1] as [String: Any]]] as [String: Any]]])
+            case "/api/v1/book":
+                let isFirst = asked.withLock { count in
+                    count += 1
+                    return count == 1
+                }
+                if !isFirst { await gate.wait() }
+                let cuts = isFirst ? [] : (0..<10).map { Double(580 + $0 * 600) / 6000 }
+                return StubURLProtocol.json([
+                    "path": "Cuts", "complete": !isFirst,
+                    "parts": [["path": "Cuts", "title": "Cuts", "pages": 3] as [String: Any]],
+                    "pages": (0..<3).map { page in
+                        ["n": String(format: "p%02d.jpg", page), "v": "1",
+                         "w": page == 1 ? 400 : 80, "h": page == 1 ? 6000 : 120,
+                         "cuts": page == 1 ? cuts : []] as [String: Any]
+                    }] as [String: Any])
+            default:
+                return StubURLProtocol.json([:], status: 404)
+            }
+        }
+        let api = StubURLProtocol.api()
+        let store = BookFactsStore(apiProvider: { api }, scopeProvider: { "unit.test|a@b" },
+                                   root: root.appendingPathComponent("facts"))
+        // Nothing but the server's answer says that page 2 is a strip.
+        progress.record(path: "Cuts", page: 1, total: 3)
+        let (reading, engineOfCuts) = try await open(
+            [Self.plain, Self.strip, Self.plain], as: "Cuts", known: false, facts: store)
+        let isKnown = await eventually { self.position(engineOfCuts) != nil }
+        XCTAssertTrue(isKnown, "the server's size did not make it a strip")
+        reading.turn(.next)
+        XCTAssertEqual(position(engineOfCuts), 743)
+        gate.resume()
+        let haveCuts = await eventually {
+            store.facts(for: "Cuts")?.page(named: Self.name(1))?.cuts.count == 10
+        }
+        XCTAssertTrue(haveCuts)
+        XCTAssertEqual(position(engineOfCuts), 743)
+        XCTAssertEqual(reading.counterText, "2 / 3")
+        reading.turn(.next)
+        XCTAssertEqual(position(engineOfCuts), 1050)
+    }
+}

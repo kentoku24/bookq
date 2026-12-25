@@ -41,6 +41,9 @@ struct ExternalDisplayRootView: View {
     var body: some View {
         ZStack {
             Color.black
+                .onGeometryChange(for: CGSize.self) { $0.size } action: {
+                    store.contentResized(to: $0)
+                }
             if let p = store.presentation {
                 ExternalReaderView(p: p)
             }
@@ -104,16 +107,32 @@ struct ExternalReaderView: View {
         GeometryReader { geo in
             let ext = externalWork(in: geo.size)
             let s = ext.spreadOf(p.currentIdx)
-            ZStack {
-                if Self.showsNeighbors(pageMode: ext.pageMode,
-                                       landscapePeek: p.landscapePeek, in: geo.size) {
-                    neighborCells(ext: ext, around: s, in: geo.size)
+            if let strip = stripContent(ext: ext, spread: s, in: geo.size) {
+                ExternalStripView(content: strip, slides: p.slidesToDepth)
+            } else {
+                ZStack {
+                    if Self.showsNeighbors(pageMode: ext.pageMode,
+                                           landscapePeek: p.landscapePeek, in: geo.size) {
+                        neighborCells(ext: ext, around: s, in: geo.size)
+                    }
+                    spreadCell(ext: ext, pages: ext.spreads[safe: s] ?? [],
+                               in: geo.size)
                 }
-                spreadCell(ext: ext, pages: ext.spreads[safe: s] ?? [],
-                           in: geo.size)
             }
         }
         .ignoresSafeArea()
+    }
+
+    /// A long strip at the device's depth, as wide as this screen reads it;
+    /// nil for any other spread.
+    private func stripContent(ext: ReaderWork, spread s: Int,
+                              in size: CGSize) -> LongStripView.Content? {
+        guard let idx = ext.longStrip(inSpread: s), let ratio = p.pageAR[idx],
+              let url = p.urlFor(ext.images[idx]) else { return nil }
+        let layout = LongStrip(aspectRatio: ratio, screen: size)
+        return .init(page: idx, layout: layout, offset: layout.offset(atDepth: p.stripDepth),
+                     url: url,
+                     pieceWidth: ReaderSession.pieceWidth(of: layout, scale: displayScale))
     }
 
     /// Prev/next page previews in the side margins — same
@@ -127,8 +146,8 @@ struct ExternalReaderView: View {
         let curAR = ext.spreads[safe: s]?.first
             .map { p.pageAR[$0] ?? p.lastAR } ?? p.lastAR
         func ar(_ spread: Int?) -> CGFloat? {
-            guard let spread, let g = ext.spreads[safe: spread]?.first
-            else { return nil }
+            guard let spread, let g = ext.spreads[safe: spread]?.first,
+                  ext.longStrip(inSpread: spread) == nil else { return nil }
             return p.pageAR[g] ?? p.lastAR
         }
         let prevAR = s > 0 ? ar(s - 1) : nil
@@ -193,5 +212,26 @@ struct ExternalReaderView: View {
         // manga, left for left-to-right books (device SpreadView parity).
         .environment(\.layoutDirection,
                      p.direction == .rightToLeft ? .rightToLeft : .leftToRight)
+    }
+}
+
+/// The device reader's strip view, moved from there.
+private struct ExternalStripView: UIViewRepresentable {
+    let content: LongStripView.Content
+    let slides: Bool
+
+    func makeUIView(context: Context) -> LongStripView {
+        let view = LongStripView()
+        view.isUserInteractionEnabled = false
+        view.offersRetry = false
+        view.frameColor = .black
+        return view
+    }
+
+    func updateUIView(_ view: LongStripView, context: Context) {
+        if slides, view.content?.page == content.page {
+            view.scroll(to: content.offset, animated: !UIAccessibility.isReduceMotionEnabled)
+        }
+        view.configure(content, pipeline: .shared, priority: .high) { _ in }
     }
 }
