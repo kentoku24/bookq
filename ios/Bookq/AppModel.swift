@@ -123,6 +123,8 @@ final class AppModel: ObservableObject {
         persistKey: { [weak self] in
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
     private(set) var api: BookqAPI?
+    /// What the session of `api` is made from (tests answer in its place).
+    var sessionConfiguration: () -> URLSessionConfiguration = { .default }
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
     @Published private(set) var library: LibraryStore?
@@ -350,7 +352,7 @@ final class AppModel: ObservableObject {
         // replayed to later boots, and authed bodies stay off disk. Cookies
         // stay off too: native auth is Bearer-only, and a stray Set-Cookie
         // session would win over the Bearer header server-side.
-        let cfg = URLSessionConfiguration.default
+        let cfg = sessionConfiguration()
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
@@ -668,7 +670,7 @@ final class AppModel: ObservableObject {
             // A 401 during the probe refreshes the token, which can swap
             // the account the image cache is scoped to.
             syncImageScope()
-            Task { await progress.syncWithServer() }
+            Task { await syncPositions() }
             pair.bootResume()
             print("[bookq] boot: probe ok")
         } catch APIError.unauthorized {
@@ -766,8 +768,19 @@ final class AppModel: ObservableObject {
             // pages a same-account re-login re-presents.
             guard phase == .ready else { return }
             syncImageScope()
-            await progress.syncWithServer()
+            await syncPositions()
         }
+    }
+
+    /// Takes over what other devices read — once it is known what they hid:
+    /// the open reader names a book that is read elsewhere, and while it is
+    /// up nothing else asks for the hidden list.
+    private func syncPositions() async {
+        await visibility.refresh(afterChange: true)
+        // The session may have ended over that request. The reader going
+        // off the screen still saves, to the account it was opened under.
+        guard phase == .ready else { return }
+        await progress.syncWithServer()
     }
 
     func didLogin() {

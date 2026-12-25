@@ -5,10 +5,15 @@ import SwiftUI
 /// The 札 for where another device went on and the way back from there, at
 /// the top center where the chapter banner shows — below it while it is up.
 /// One at a time: the way back waits while there is something new.
+///
+/// The way back comes up under the finger that has just tapped the 札, so
+/// the rest of that burst of taps does nothing (`TapBurstGuard`): it would
+/// save the old page over the other device's.
 struct ReaderOfferLayer: View {
     let session: ReaderSession
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var taps = TapBurstGuard()
 
     var body: some View {
         let shown = session.elsewhere ?? session.wayBack
@@ -27,7 +32,11 @@ struct ReaderOfferLayer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.28), value: shown)
         .animation(.easeInOut(duration: 0.2), value: session.chapterBanner)
+        // Also the way back that is there from the start, in the book the
+        // 札 has opened.
+        .onAppear { taps.began(at: .now) }
         .onChange(of: shown) { _, offer in
+            taps.began(at: .now)
             if let offer { AccessibilityNotification.Announcement(offer.text).post() }
         }
         .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
@@ -35,7 +44,7 @@ struct ReaderOfferLayer: View {
 
     private func button(_ offer: ReaderOffers.Offer, identifier: String,
                         action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button { if taps.accepts(at: .now) { action() } } label: {
             Text(offer.text)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.primary)
@@ -49,7 +58,9 @@ struct ReaderOfferLayer: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)
-        // Clear of the side rails in landscape.
+        // As the panel: larger text would cover the page, and two lines of
+        // it no longer hold where the button leads.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .frame(maxWidth: 480)
         .padding(.horizontal, 24)
         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -10)))

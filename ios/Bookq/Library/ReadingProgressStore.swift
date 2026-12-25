@@ -203,6 +203,21 @@ final class ReadingProgressStore: ObservableObject {
         sync?.push(.init(folder: path, page: page, total: total, ts: ts))
     }
 
+    /// The user came back to `path` from a place read later (「戻る」): its
+    /// record becomes the newest of all, on every device.
+    func makeNewest(_ path: String) {
+        guard let cur = entries[path], let newest = entries.values.map(\.ts).max(),
+              cur.ts < newest else { return }
+        let ts = ReadingProgressMath.nextTimestamp(after: newest, now: nowMs())
+        // The newest is too far ahead to go on from.
+        guard ts > cur.ts else { return }
+        var next = entries
+        next[path]?.ts = ts
+        next[path]?.unsent = true
+        adopt(next)
+        sync?.push(.init(folder: path, page: cur.page, total: cur.total, ts: ts))
+    }
+
     /// Adopt a server-pulled position: same write, remote ts verbatim,
     /// never re-pushes (no echo loop). One no newer than this device's own
     /// for the folder is left alone. The wire has no `lastVisible`; a

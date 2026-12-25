@@ -981,6 +981,8 @@ final class ReaderSessionTests: XCTestCase {
 
     /// Answers `canOffer` for the sessions of `reading`.
     private var canOffer: (String) -> Bool = { _ in true }
+    /// Answers `knowsHidden`, the same way.
+    private var knowsHidden = true
     /// The other books those sessions asked for.
     private var hops: [ReaderHop] = []
 
@@ -1012,6 +1014,7 @@ final class ReaderSessionTests: XCTestCase {
             deps: .init(api: StubURLProtocol.api(), tree: Self.tree, progress: progress,
                         offline: offline, originalImages: false, external: nil, pipeline: pipeline,
                         canOffer: { [unowned self] in canOffer($0) },
+                        knowsHidden: { [unowned self] in knowsHidden },
                         fullTitle: { WorkTitle.full($0, in: library) },
                         openBook: { [unowned self] in hops.append($0); return true }),
             prefs: prefs, startFromBeginning: fromStart, hop: hop)
@@ -1211,6 +1214,58 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(progress.entries["Long"]?.ts), 9000)
     }
 
+    /// The chapter that was left still has its record, older than the one
+    /// of the chapter that was turned down: going back must outdo that one.
+    func testGoingBackToAChapterMakesItsRecordTheNewest() async throws {
+        _ = countingPuts()
+        defer { progress.attach(nil) }
+        progress.nowMs = { 1500 }
+        let s = try await reading("Lib/Series/ch1")
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.entries["Lib/Series/ch1"]?.ts, 1500)
+        progress.mergeRemote(path: "Lib/Series/ch2", page: 1, total: 2, ts: 2000)
+        s.followElsewhere()
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        s.flush()
+        XCTAssertEqual(progress.lastRead?.path, "Lib/Series/ch2", "going there is no choice yet")
+
+        s.goBack()
+        XCTAssertEqual(s.chapterTitle, "ch1")
+        XCTAssertEqual(s.counterText, "2 / 3")
+        s.close()
+        XCTAssertEqual(progress.lastRead?.path, "Lib/Series/ch1")
+        XCTAssertEqual(progress.entries["Lib/Series/ch1"]?.page, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(progress.entries["Lib/Series/ch1"]?.ts), 2000)
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.ts, 2000)
+        let sent = await eventually { self.progress.entries["Lib/Series/ch1"]?.unsent == false }
+        XCTAssertTrue(sent)
+        let last = StubURLProtocol.requests.last { $0.request.httpMethod == "PUT" }
+        XCTAssertEqual(StubURLProtocol.decodedBody(last)?["ts"] as? Int,
+                       progress.entries["Lib/Series/ch1"]?.ts)
+    }
+
+    /// The same between two books, saved without waiting for the close.
+    func testGoingBackToABookMakesItsRecordTheNewest() async throws {
+        let s = try await readingLongFromPage3()
+        progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000)
+        s.followElsewhere()
+        XCTAssertEqual(progress.entries["Long"]?.ts, 1500)
+        let other = try await reading("Other", hop: hops.last)
+        other.goBack()
+        XCTAssertEqual(progress.lastRead?.path, "Other")
+
+        let back = try await reading("Long", hop: hops.last)
+        XCTAssertEqual(back.currentIdx, 3)
+        let saved = await eventually { self.progress.lastRead?.path == "Long" }
+        XCTAssertTrue(saved)
+        XCTAssertEqual(progress.entries["Long"]?.page, 3)
+        let ts = try XCTUnwrap(progress.entries["Long"]?.ts)
+        XCTAssertGreaterThan(ts, 2000)
+        back.close()
+        XCTAssertEqual(progress.entries["Long"]?.ts, ts, "once")
+    }
+
     /// The page the way back names is gone from the book: it opens at the
     /// first one, which nobody chose.
     func testAWayBackToALostPageKeepsTheRecord() async throws {
@@ -1281,6 +1336,58 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertNil(other.wayBack)
         let later = try await reading("Other", hop: hop)
         XCTAssertNil(later.wayBack, "hidden before it opened")
+    }
+
+    /// While it is not known what is hidden by now, no other book is named.
+    /// The open one is no secret.
+    func testNoOtherBookIsNamedWhileTheHiddenOnesAreUnknown() async throws {
+        let s = try await readingLongFromPage3()
+        progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 2000)
+        XCTAssertNotNil(s.elsewhere)
+        knowsHidden = false
+        s.recheckOffers()
+        XCTAssertNil(s.elsewhere)
+        progress.mergeRemote(path: "Other", page: 3, total: 4, ts: 3000)
+        XCTAssertNil(s.elsewhere)
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 4000)
+        s.recheckOffers()
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: Long 8ページへ")
+    }
+
+    /// A finger that takes the strip past the midpoint and back has not
+    /// turned a page.
+    func testASwipeTakenBackIsNoTurn() async throws {
+        func swipe(_ s: ReaderSession, over spreads: Int...) {
+            for spread in spreads { s.engineDidChangeSpread(spread, userInitiated: true) }
+            s.engineDidSettle(on: spreads.last ?? s.currentSpread)
+        }
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = try await reading("Long")
+        swipe(s, over: 3, 2)
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 7, "nobody has turned a page yet")
+        swipe(s, over: 8, 7)
+        XCTAssertNotNil(s.wayBack)
+        swipe(s, over: 8)
+        XCTAssertNil(s.wayBack)
+
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 3000)
+        for _ in 1...9 { swipe(s, over: 7, 8) }
+        XCTAssertNotNil(s.elsewhere)
+        for n in 1...8 { swipe(s, over: n.isMultiple(of: 2) ? 8 : 7) }
+        XCTAssertNotNil(s.elsewhere)
+        swipe(s, over: 7)
+        XCTAssertNil(s.elsewhere, "the ninth turn")
+    }
+
+    /// The page under a finger that is turning it stays.
+    func testNewsDuringASwipeIsOnlyOffered() async throws {
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = try await reading("Long")
+        s.engineDidChangeSpread(3, userInitiated: true)
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertNotNil(s.elsewhere)
     }
 
     func testReadingOnSettlesTheNewPlace() async throws {

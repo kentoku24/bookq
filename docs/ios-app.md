@@ -440,8 +440,14 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   めくっていなければそのページへ移り、めくった後や「最初から読む」で開いた本では
   札（`readerElsewhere`）で知らせる。別の作品は、端末のどの記録よりも新しいときだけ札を
   出す。移った後は「戻る」（`readerReturn`）で元のページへ戻れる。別の作品へ移ったときの
-  戻り先は `AppModel` が次のセッションへ渡す（`ReaderHop`）。判断は `ReaderOffers`、
-  札に出してよい本かは `LibraryStore.canOffer` が決める。
+  戻り先は `AppModel` が次のセッションへ渡す（`ReaderHop`）。「戻る」で戻ったページは、
+  端末に同じページの記録が残っていても、いちばん新しい記録として保存して送る
+  （`ReadingProgressStore.makeNewest`）。判断は `ReaderOffers`、札に出してよい本かは
+  `LibraryStore.canOffer` が決める。別の作品の札は、非表示の一覧をサーバーから取れている間
+  （`VisibilityStore.isCurrent`）だけ出す。別の端末で隠した本の名前を出さないため。
+  めくりは、タップ・キー・ジャンプは始めた時点で、指で引いたものは着地した面が元と違うとき
+  だけ数える。札と「戻る」は画面の上端に置き（操作は下端のパネル）、出た直後のタップは
+  `TapBurstGuard` で無視する（札の 2 度目のタップが、同じ場所に出た「戻る」に当たるため）。
 - 外部ディスプレイへは、アニメーションするめくりを始めた時点（カウンタとほぼ同時。入力を
   受け付けたフレームのコミットの後に回すため 1 フレーム後。`scheduleTurnStartEffects`。
   外部ディスプレイが接続されているときだけ）・着地・アスペクト比判明・再構成のたびに
@@ -489,7 +495,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `serverURLChanged()` で別の組になっていれば閉じる。切り替えの後に閉じるリーダーは、
   次のアカウントの記録に位置を書かない（`ReaderSession.saveNow`）。
 - リーダー表示中はツリーのポーリングを止める。foreground 復帰時は token refresh →
-  画像スコープ確認 → `progress.syncWithServer()`（single-flight）。サーバーの位置は最新の
+  画像スコープ確認 → 非表示の一覧の取得 → `progress.syncWithServer()`（single-flight。起動時も
+  一覧の取得が先。`AppModel.syncPositions`）。サーバーの位置は最新の
   1 件だけでなく、フォルダごとに端末より新しいものを全部取り込む。ただし、残り 1 ページの
   位置で、隣の巻にもっと新しい位置があり、この端末に記録の無いものは取り込まない
   （見開きで読み終えた巻もこの位置になり、サーバーの位置からは区別できない。取り込むと、

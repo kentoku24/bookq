@@ -47,6 +47,9 @@ final class ReaderSession {
         var pipeline: ImagePipeline = .shared
         /// Whether a leaf may be offered (`LibraryStore.canOffer`).
         var canOffer: @MainActor (String) -> Bool = { _ in true }
+        /// Whether `canOffer` knows of everything that is hidden by now
+        /// (`VisibilityStore.isCurrent`).
+        var knowsHidden: @MainActor () -> Bool = { true }
         /// Work and volume of a leaf (`WorkTitle.full`).
         var fullTitle: @MainActor (String) -> String = { WorkTitle.lastComponent($0) }
         /// Opens another book in this reader's place; false when it did not.
@@ -103,6 +106,9 @@ final class ReaderSession {
     /// Spread being read. A tap moves it at once (the engine catches up),
     /// so rapid taps each advance one spread from here.
     private(set) var currentSpread = 0
+    /// The spread last come to rest on or turned to. A finger still on the
+    /// strip can have `currentSpread` elsewhere.
+    @ObservationIgnored private var restingSpread = 0
     /// 0 = default pairing, 1 = cover shown alone (spread mode only).
     private(set) var spreadOffset = 0
     private(set) var viewport: CGSize = .zero
@@ -433,12 +439,13 @@ final class ReaderSession {
         work = assembled
         currentIdx = start
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
+        restingSpread = currentSpread
         endReached = false
         loadState = .ready
-        // Unless 「戻る」 led to this very page. One the book has lost since is
-        // no choice of its first page.
-        if let position = position(in: assembled), position.page != startPage {
-            notePosition(position)
+        // Unless 「戻る」 led to this very page, which is saved at once. One the
+        // book has lost since is no choice of its first page.
+        if let position = position(in: assembled) {
+            if position.page == startPage { scheduleSave() } else { notePosition(position) }
         }
         engine?.reloadLayout(scrollTo: currentSpread)
         prefetchAround()
@@ -731,6 +738,7 @@ final class ReaderSession {
             noted?.regrouped = true
         }
         currentSpread = clampedSpread(rebuilt.spreadOf(currentIdx), in: rebuilt)
+        restingSpread = currentSpread
         guard !unchanged else {
             // The device's grouping did not change (portrait keeps single
             // pages), but the external display groups by the settings with
@@ -855,7 +863,8 @@ final class ReaderSession {
                       isJump: Bool = false, isTurn: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
-                      isJump: isJump, isTurn: isTurn)
+                      isJump: isJump)
+        rest(on: s, isTurn: isTurn)
         // The resume point follows the counter from the turn's start, as the
         // web's snapTo does: waiting for the strip to settle let a process
         // ended mid-turn (a crash, a kill without a scene change) resume
@@ -883,12 +892,10 @@ final class ReaderSession {
     /// Moves the reading position and runs the immediate (turn-start)
     /// effects: prefetch heading, chrome, end card, chapter banner. A turn
     /// (tap, key, swipe) points the heading the way it went; a jump reads
-    /// on forward. `isTurn`: the user went there by turning or jumping, not
-    /// through an offer.
+    /// on forward.
     private func applyPosition(spread s: Int, page idx: Int, in work: ReaderWork,
-                               hidesChrome: Bool, isJump: Bool = false, isTurn: Bool = true) {
+                               hidesChrome: Bool, isJump: Bool = false) {
         let previousChapter = work.chapterInfo(at: currentIdx).chapterIdx
-        if isTurn, s != currentSpread { offers.turned(forward: s > currentSpread) }
         if isJump {
             prefetchHeading = .forward
         } else if let heading = PrefetchPlan.Heading(from: currentSpread, to: s) {
@@ -905,6 +912,14 @@ final class ReaderSession {
            let name = work.chapters[safe: chapter]?.name {
             announceChapter(name)
         }
+    }
+
+    /// Tells the offers of a turn. A tap, a key or a jump is one at once; a
+    /// finger can take the strip past the midpoint and back, so a swipe
+    /// counts where it lands. `isTurn` false: an offer led there.
+    private func rest(on s: Int, isTurn: Bool = true) {
+        if isTurn, s != restingSpread { offers.turned(forward: s > restingSpread) }
+        restingSpread = s
     }
 
     /// The effects of a turn that has started but not yet settled: the
@@ -970,6 +985,7 @@ final class ReaderSession {
         if s != currentSpread {
             applyPosition(spread: s, page: first, in: work, hidesChrome: true)
         }
+        rest(on: s)
         landed()
     }
 
@@ -1111,6 +1127,9 @@ final class ReaderSession {
                                  title: BrowseModel.splitDisplayName(path).leaf,
                                  lastVisible: max(lastOnScreen, currentIdx))
         }
+        // Back from another chapter or book, this one's record is still the
+        // page left there, and older than the place that was turned down.
+        if noted == nil { deps.progress.makeNewest(position.path) }
         notePosition(position)
     }
 
@@ -1190,7 +1209,9 @@ final class ReaderSession {
             // Within the chapter on screen a move tells nothing that a
             // hidden folder keeps to itself.
             let isHere = work.place(at: currentIdx).map { ServerPath.same($0.path, place.path) }
-            if offers.mayFollow, !startFromBeginning, canOffer || isHere == true {
+            // A swipe on its way is as good as a turn.
+            if offers.mayFollow, currentSpread == restingSpread, !startFromBeginning,
+               canOffer || isHere == true {
                 go(toOffered: index, in: work)
                 // Not a position of its own: the stored one stays as the
                 // other device wrote it.
@@ -1199,7 +1220,9 @@ final class ReaderSession {
                 offers.offer(place, name: name(of: place, in: work))
             }
         case .otherWork(let place):
-            guard deps.canOffer(place.path) else { return }
+            // Nobody here has asked for that book: it is not named while it
+            // may have been hidden since.
+            guard deps.canOffer(place.path), deps.knowsHidden() else { return }
             offers.offer(place, name: deps.fullTitle(place.path))
         }
     }
@@ -1234,9 +1257,12 @@ final class ReaderSession {
         jump(to: index, in: work)
     }
 
-    /// Something `canOffer` judges by has changed.
+    /// Something `canOffer` or `knowsHidden` judges by has changed.
     func recheckOffers() {
         offers.recheck(canOffer: deps.canOffer)
+        if let place = offers.elsewhere?.place, work?.index(of: place) == nil, !deps.knowsHidden() {
+            offers.dropElsewhere()
+        }
     }
 
     private func go(toOffered index: Int, in work: ReaderWork) {
