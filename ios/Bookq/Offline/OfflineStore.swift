@@ -367,8 +367,10 @@ final class OfflineStore {
     /// - works-v2.json: its records, plus what an older build — which reads
     ///   and writes works.json only — recorded there after v2 existed
     ///   (new → old → new build): a leaf v2 has no record of (by bytes)
-    ///   whose directory is there and that holds pages. A work deleted by
-    ///   this build lost its directory, so it does not come back.
+    ///   whose directory is there and that holds pages, with the pages
+    ///   found on disk. A work deleted by this build lost its directory, so
+    ///   it does not come back; one downloaded again part-way comes back as
+    ///   the part that is there.
     /// works.json itself is never written.
     private static func readRecords(in scopedRoot: URL)
         -> (records: ServerPathMap<LeafRecord>, fromV1: Bool) {
@@ -392,10 +394,28 @@ final class OfflineStore {
         for (leaf, rec) in v1 ?? [:]
         where !loaded.contains(path: leaf) && rec.cachedCount > 0
             && FileManager.default.fileExists(atPath: dirURL(for: leaf, in: scopedRoot).path) {
+            let rec = countingFiles(rec, leaf: leaf, in: scopedRoot)
+            guard rec.cachedCount > 0 else { continue }
             loaded[leaf] = rec
             fromV1 = true
         }
         return (loaded, fromV1)
+    }
+
+    /// `rec` with the pages and bytes that are on disk. v1 is never
+    /// written, so it still calls a work complete that this build deleted;
+    /// a new download of it cut short leaves the directory (and no v2
+    /// record) with only some of the pages.
+    private static func countingFiles(_ rec: LeafRecord, leaf: String,
+                                      in scopedRoot: URL) -> LeafRecord {
+        let sizes = rec.names.compactMap { name in
+            try? fileURL(folder: leaf, name: name, in: scopedRoot)
+                .resourceValues(forKeys: [.fileSizeKey]).fileSize
+        }
+        var rec = rec
+        rec.cachedCount = sizes.count
+        rec.bytes = sizes.reduce(0) { $0 + Int64($1) }
+        return rec
     }
 
     /// works.json (v1), or nil when there is none. Its keys are the leaf
