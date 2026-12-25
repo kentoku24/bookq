@@ -7,8 +7,10 @@ import SwiftUI
 struct PairedReaderView: View {
     @EnvironmentObject private var pair: PairStore
     @EnvironmentObject private var model: AppModel
+    /// Observed: the judgment of the shared work changes with them.
+    @EnvironmentObject private var visibility: VisibilityStore
+    @EnvironmentObject private var online: OnlineStatusStore
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showChrome = true
     /// Zoom of the page on screen, tagged with that page so a new page
@@ -16,51 +18,54 @@ struct PairedReaderView: View {
     @State private var zoom = PairedPageZoom()
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black
-                content(in: geo.size)
+        let screen = model.pairScreen
+        Group {
+            if screen.content == .nothing {
+                PairBlackout()
+                    .statusBarHidden()
+                    .persistentSystemOverlays(.hidden)
+            } else {
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black
+                        content(of: screen, in: geo.size)
+                        if let note = screen.note { noteOverlay(note) }
+                    }
+                    .statusBarHidden(isPage(screen) && !showChrome)
+                }
             }
-            .statusBarHidden(!showChrome)
-            .overlay(alignment: .top) { if showChrome { chrome } }
         }
         // Full-screen geometry (ReaderView parity): pages use every point
-        // of the display; the chrome overlay keeps its own safe-area
-        // insets automatically.
+        // of the display.
         .ignoresSafeArea()
-        .onChange(of: scenePhase) { _, ph in pair.scenePhase(ph) }
-        .onDisappear {
-            // Leader closing the paired view = browsing the work list —
-            // SET_ACTIVITY selecting (web sidebar-open equivalent). The
-            // follower's close is a local look only; the pair stays.
-            // Only a close while `reading` is user intent — phase-driven
-            // dismissals (transient loading on SET_OFFSET/OPEN_WORK, paused,
-            // ended) must not flip the session to selecting (#216).
-            if pair.role == .leader && pair.bound &&
-                PairReaderGate.closeSignalsSelecting(pair.phase) {
-                pair.setActivity("selecting")
-            }
+        // Outside of it: inside, the buttons lay under the status bar, where
+        // no tap reaches them.
+        .overlay(alignment: .top) {
+            if isPage(screen), showChrome { chrome(screen.controls) }
         }
     }
 
+    private func isPage(_ screen: PairScreen) -> Bool {
+        if case .page = screen.content { return true }
+        return false
+    }
+
     @ViewBuilder
-    private func content(in size: CGSize) -> some View {
-        switch pair.phase {
-        case .reading, .paused, .loading:
-            if let p = pair.projection {
-                page(p, in: size)
-            } else {
-                ProgressView("同期中…").tint(.white)
-            }
-            if pair.phase == .paused {
-                pauseOverlay
-            }
+    private func content(of screen: PairScreen, in size: CGSize) -> some View {
+        switch screen.content {
+        case .nothing:
+            EmptyView()
+        case .page(let p):
+            page(p, in: size)
         case .selecting:
-            selectingOverlay
-        case .waiting:
-            ProgressView("相手の参加を待っています…").tint(.white)
-        default:
-            ProgressView("同期中…").tint(.white)
+            messageOverlay(screen) {
+                Image(systemName: "books.vertical")
+                    .font(.largeTitle).foregroundStyle(.white.opacity(0.7))
+            }
+        case .message(let isBusy):
+            messageOverlay(screen) {
+                if isBusy { ProgressView().tint(.white) }
+            }
         }
     }
 
@@ -69,7 +74,7 @@ struct PairedReaderView: View {
     /// One side of the committed spread. `ref == nil` renders the blank
     /// partner side — web shows an empty half, never back-fills.
     private func page(_ p: PairProjection, in size: CGSize) -> some View {
-        let key = p.ref.map(Self.pageKey)
+        let key = p.ref?.key
         return ZStack {
             if let ref = p.ref, let key {
                 let url = model.api?.pageURL(folder: ref.folder, name: ref.name,
@@ -78,7 +83,8 @@ struct PairedReaderView: View {
                     onZoomChange: { z in zoom.zoomChanged(z, on: key) },
                     onZoomSettled: { scale in zoom.settled(at: scale, on: key) }) {
                     RemoteImageView(url: url, contentMode: .fit, retryable: true,
-                                    resolutionScale: zoom.resolutionScale(for: key))
+                                    resolutionScale: zoom.resolutionScale(for: key),
+                                    onLoadFailed: { model.pairPageFailed(ref, $0) })
                         .background(Color.black)
                 }
                 .id(key)   // fresh zoom state per page
@@ -92,6 +98,16 @@ struct PairedReaderView: View {
                 Color(white: 0.12)
                     .overlay { Text("空白").foregroundStyle(.secondary) }
             }
+        }
+        .overlay {
+            // Where the pair is, for VoiceOver and the UI tests — also while
+            // the chrome with the page count is hidden.
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityElement()
+                .accessibilityLabel("ページ")
+                .accessibilityValue(count(p))
+                .accessibilityIdentifier("pairPage")
         }
         .gesture(SpatialTapGesture().onEnded { ev in
             let frac = ev.location.x / max(size.width, 1)
@@ -112,10 +128,8 @@ struct PairedReaderView: View {
         .onKeyPress(.leftArrow) { turn(-1); return .handled }
     }
 
-    /// Identity of one page side — keys the zoom container and its state.
-    /// By bytes: a page of the NFD sibling folder is another page.
-    private static func pageKey(_ ref: PairPageRef) -> String {
-        "\(ServerPath.key(ref.folder))|\(ServerPath.key(ref.name))"
+    private func count(_ p: PairProjection) -> String {
+        "\(p.spreadIndex + 1) / \(p.spreadTotal)"
     }
 
     private func turn(_ delta: Int, cross: Bool = true) {
@@ -125,45 +139,53 @@ struct PairedReaderView: View {
 
     // MARK: - Overlays
 
-    private var pauseOverlay: some View {
+    private func noteOverlay(_ note: String) -> some View {
         VStack {
             Spacer()
-            Text("相手が離席中・再接続待ち")
+            Text(note)
                 .font(.subheadline)
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(.bottom, 80)
         }
+        .allowsHitTesting(false)
     }
 
-    private var selectingOverlay: some View {
+    /// No page: a sentence and the way out.
+    private func messageOverlay(_ screen: PairScreen,
+                                @ViewBuilder symbol: () -> some View) -> some View {
         VStack(spacing: 14) {
-            Image(systemName: "books.vertical")
-                .font(.largeTitle).foregroundStyle(.white.opacity(0.7))
-            Text(pair.role == .leader
-                 ? "ブラウズから共有する作品を選んでください"
-                 : "開始者が作品を選ぶのを待っています")
-                .foregroundStyle(.white).font(.subheadline)
-            Button("閉じる") { dismiss() }
-                .buttonStyle(.borderedProminent)
+            symbol()
+            if let message = screen.message {
+                Text(message).foregroundStyle(.white).font(.subheadline)
+            }
+            if screen.controls.contains(.close) {
+                Button("閉じる") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("pairClose")
+            }
         }
         .padding()
     }
 
     // MARK: - Chrome
 
-    private var chrome: some View {
+    private func chrome(_ controls: [PairScreen.Control]) -> some View {
         VStack {
             HStack {
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .padding(10)
-                        .background(.black.opacity(0.5), in: Circle())
+                if controls.contains(.close) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .padding(10)
+                            .background(.black.opacity(0.5), in: Circle())
+                    }
+                    .accessibilityLabel("閉じる")
+                    .accessibilityIdentifier("pairClose")
                 }
                 Spacer()
                 if let p = pair.projection {
                     VStack(spacing: 2) {
-                        Text("\(p.spreadIndex + 1) / \(p.spreadTotal)")
+                        Text(count(p))
                             .font(.subheadline).monospacedDigit()
                         Text(pair.role == .leader ? "開始者" : "参加者")
                             .font(.caption2).foregroundStyle(.white.opacity(0.8))
@@ -173,37 +195,41 @@ struct PairedReaderView: View {
                     .background(.black.opacity(0.5), in: Capsule())
                 }
                 Spacer()
-                modeButtons
+                modeButtons(controls)
             }
             .padding(10)
             Spacer()
-            if let m = pair.manifest, let p = pair.projection {
+            if controls.contains(.scrubber), let m = pair.manifest, let p = pair.projection {
                 sliderRow(m, p)
             }
         }
         .transition(.opacity)
     }
 
-    private var modeButtons: some View {
+    private func modeButtons(_ controls: [PairScreen.Control]) -> some View {
         HStack(spacing: 8) {
-            Button { pair.swapSides() } label: {
-                Image(systemName: "arrow.left.arrow.right")
-                    .padding(10)
-                    .background(.black.opacity(0.5), in: Circle())
+            if controls.contains(.swapSides) {
+                Button { pair.swapSides() } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .padding(10)
+                        .background(.black.opacity(0.5), in: Circle())
+                }
+                .accessibilityLabel("左右入れ替え")
             }
-            .accessibilityLabel("左右入れ替え")
-            Button {
-                pair.setOffset((pair.lastState?.offset ?? 0) == 0 ? 1 : 0)
-            } label: {
-                Image(systemName: (pair.lastState?.offset ?? 0) == 1 ? "book" : "book.pages")
-                    .padding(10)
-                    .background((pair.lastState?.offset ?? 0) == 1
-                                ? Color.accentColor : .black.opacity(0.5), in: Circle())
+            if controls.contains(.offset) {
+                Button {
+                    pair.setOffset((pair.lastState?.offset ?? 0) == 0 ? 1 : 0)
+                } label: {
+                    Image(systemName: (pair.lastState?.offset ?? 0) == 1 ? "book" : "book.pages")
+                        .padding(10)
+                        .background((pair.lastState?.offset ?? 0) == 1
+                                    ? Color.accentColor : .black.opacity(0.5), in: Circle())
+                }
+                .accessibilityLabel("spread offset")
             }
-            .accessibilityLabel("spread offset")
         }
         .foregroundStyle(.white)
-        .disabled(pair.phase != .reading)
+        .disabled(!pair.canMove)
     }
 
     /// Chapter-local slider → GOTO the target spread's anchor (right)
@@ -229,7 +255,7 @@ struct PairedReaderView: View {
             in: 0...Double(max(span, 1)),
             step: 1
         )
-        .disabled(span <= 0)
+        .disabled(span <= 0 || !pair.canMove)
         .environment(\.layoutDirection, .rightToLeft)
         .padding(.horizontal, 20)
         .padding(.bottom, 30)

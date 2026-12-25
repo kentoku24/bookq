@@ -981,17 +981,55 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   同じく全ページ送り操作が章跨ぎ可)、章ローカルスライダー GOTO
   （`PairModel.chapterRange` で現在 chapterFolder の spread 範囲に
   スコープ）、offset/入替トグル。leader が閉じると
-  SET_ACTIVITY selecting。
+  SET_ACTIVITY selecting。何を出すかは `Sync/PairPresentation.swift`
+  （`AppModel` の拡張）が決め、棚のペア行・ペアリングのボタン・シートの項目も
+  同じ所から出す。画面側は値を描くだけにする。ペア行は棚の最上段だけでなく、
+  フォルダに入った先の階層にも出す。
 - `AppModel.openWork` — leader+paired の作品タップは OPEN_WORK intent に
   ルーティング（solo リーダーは開かない）。phase→reading で
   PairedReaderView が `MainTabView` の同じ cover に全画面表示（solo リーダー
-  表示中は閉じた後）、手動 dismiss は workEpoch 毎に `AppModel` が記憶し
-  「同期中」バナーから再入室。ペアリーダーは従来の `ZoomableScrollView` を使い、
+  表示中は閉じた後）、手動 dismiss は `PairStore.closedMark` が記憶し
+  棚のペア行から再入室。1 ページずらしは `workEpoch` を 1 進めて offset を変えるだけ
+  なので同じ本とみなし（`PairBookMark.isSameBook`）、閉じたままにする。
+  ペアリーダーは従来の `ZoomableScrollView` を使い、
   新エンジンへの統合は後続。`ZoomableScrollView` は transform で拡大するため、
   拡大が止まった倍率を `onZoomSettled` で受け取り、ソロリーダーと同じ規則
   （`DecodeMath.zoomResolutionFactor`: 1.5 倍以上で box × min(倍率, 3)）で
   `RemoteImageView(resolutionScale:)` に再デコードさせる。拡大状態はページごとに
   持ち、そのページの拡大コンテナが消えたら捨てる（`PairedPageZoom`）。
+
+### 切断とつなぎ直し
+
+- 接続とペアは別に扱う。接続を失っても（`hangUp`）席・最後の STATE・ページは残し、
+  消す（`clearPair`）のはペアが終わったときと、別のペアに入るときだけ。
+- 参加者は、自分の接続が無いか開始者の presence が `active` でない間、画面全体が
+  黒くなり何も操作できない（`PairStore.isBlackedOut`、`PairBlackout`）。棚と単独の
+  リーダーでは黒くしない。棚のペア行も、押すと黒い画面に入る間は効かない。
+- 開始者は最後のページを出したまま「つなぎ直しています…」と重ね、0.5〜5 秒おきに
+  RESUME を試す。その間のめくり・移動・ずらし・入れ替えは送らず、後でも送らない。
+- 切断に気づいてからちょうど 300 秒で終える。`scenePhase` の `.background` で
+  `suspended` を送り、背面ではつなぎ直さない。前面に戻ったとき最後の受信から 20 秒以上
+  たっていれば、その受信の時刻から 300 秒を数える。`.inactive` だけなら何も送らない。
+- `sessionExpired` では LEAVE を送らず、席の保存を残す。サインアウトとサーバーの切り替えは
+  LEAVE を送って保存を消す。保存の鍵は `bookq.pairSync.v2.<ホスト名>|<メールアドレス>`。
+- 接続が無いときの解除は、この端末ではすぐ終わり、`PairFarewell` が別の接続で
+  RESUME → LEAVE を送る。切断から 300 秒でやめる。
+- 開始者がつなぎ直している間に選んだ作品は、最後の 1 件だけを 5 秒待つ（`PairPicks`）。
+  間に合えば OPEN_WORK を 1 回送り、間に合わなければ知らせて捨てる。サーバーに
+  届かない（`isOnline` が false）ときは、ダウンロード済みの作品を単独で開く。
+- アクセストークンの期限切れで WebSocket の接続が 403 で断られたら、トークンを
+  取り直してから次を試す。
+
+### 隠した作品
+
+- OPEN_WORK を送る前に `VisibilityStore.guardPath` を見る。まだ分からないときは 1 回取り直し、
+  分からないままなら送らない。ペア成立直後の自動共有も同じ。
+- 相手が共有した本がこの端末で隠れているとき、またはページの画像が 404 のときは
+  「この端末では開けない作品です」と閉じるボタンだけを出す。名前もページ数も出さず、
+  隠れた本の画像は取りに行かない。まだ分からない間は「読込中…」とし、3 秒おきに
+  取り直す。どちらの間も READY は送る（送らないと相手が「読み込み中」で止まる）。
+
+時刻と待ちは `PairClock` を通す。テストは `ManualClock` を渡し、300 秒を待たずに試す。
 
 ## 外部ディスプレイ投影（USB-C → モニタ）
 

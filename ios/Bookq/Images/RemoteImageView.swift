@@ -22,16 +22,19 @@ struct RemoteImageView: View {
     /// nil = the measured size.
     var decodeSize: CGSize?
     var onImageLoaded: ((UIImage) -> Void)?
+    var onLoadFailed: ((any Error) -> Void)?
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
          resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
-         onImageLoaded: ((UIImage) -> Void)? = nil) {
+         onImageLoaded: ((UIImage) -> Void)? = nil,
+         onLoadFailed: ((any Error) -> Void)? = nil) {
         self.url = url
         self.contentMode = contentMode
         self.retryable = retryable
         self.resolutionScale = resolutionScale
         self.decodeSize = decodeSize
         self.onImageLoaded = onImageLoaded
+        self.onLoadFailed = onLoadFailed
     }
 
     @Environment(\.displayScale) private var displayScale
@@ -241,6 +244,7 @@ struct RemoteImageView: View {
             } catch {
                 if Task.isCancelled { return }
                 failedURL = url
+                onLoadFailed?(error)
                 return
             }
         }
