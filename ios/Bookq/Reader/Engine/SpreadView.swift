@@ -121,6 +121,10 @@ final class SpreadView: UIView {
         for view in pageViews { view.previewArrived() }
     }
 
+    func stopLoading() {
+        for view in pageViews { view.stopLoading() }
+    }
+
     /// Some page lies at least partly inside `rect` of `view` — on screen
     /// when `rect` is the viewport (the perf monitor's "visible").
     func hasPage(inside rect: CGRect, of view: UIView) -> Bool {

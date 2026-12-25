@@ -21,7 +21,10 @@ struct ReaderThumbnail: View {
             .onChange(of: preview) { old, new in
                 if new == nil { kept = old }
             }
-            .onAppear { session.wantPreview(ofPage: page) }
-            .onDisappear { kept = nil }
+            .onAppear { session.thumbnailAppeared(ofPage: page) }
+            .onDisappear {
+                session.thumbnailDisappeared(ofPage: page)
+                kept = nil
+            }
     }
 }

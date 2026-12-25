@@ -139,6 +139,34 @@ final class PreviewStoreTests: XCTestCase {
         XCTAssertTrue(woken, "closing the book ends the wait")
     }
 
+    func testTheServerSaysHowLongToWait() async throws {
+        let server = PreviewServer([.init("Book", pages: 2)])
+        server.start()
+        let pack = PreviewServer.pack(of: server.volumes[0])
+        let app = launch(server)
+        await app.keepFacts("Book")
+        let waits = [5, 3]
+        server.answerPreviews { _, asked in
+            asked <= waits.count ? Self.empty(202, ["Retry-After": "\(waits[asked - 1])"])
+                : .init(status: 200, body: pack)
+        }
+        app.previews.open("Book")
+        for (i, wait) in waits.enumerated() {
+            let sleeping = await eventually {
+                app.clock.asked.count == i + 1 && app.clock.sleeping == 1
+            }
+            XCTAssertTrue(sleeping)
+            app.clock.advance(by: TimeInterval(wait) - 0.5)
+            await settle(0.1)
+            XCTAssertEqual(server.previewRequests("Book").count, i + 1, "asked too early")
+            app.clock.advance(by: 0.5)
+        }
+        let arrived = await eventually { app.keptPack("Book") != nil }
+        XCTAssertTrue(arrived)
+        XCTAssertEqual(app.clock.asked, [5, 3])
+        app.previews.close("Book")
+    }
+
     func testARefusedVolumeIsAskedOnce() async throws {
         for status in [400, 401, 403, 404] {
             let server = series()
@@ -191,6 +219,7 @@ final class PreviewStoreTests: XCTestCase {
 
         /// The next launch: page 1's picture must come from the kept copy
         /// while the server's answer is held back, then the answer comes.
+        /// It is asked about once, whatever the answer.
         func read(answer: Response, ifNoneMatch: String, kept: Int) async -> PreviewHarness {
             let gate = AsyncGate()
             server.answerPreviews { _, _ in
@@ -211,6 +240,9 @@ final class PreviewStoreTests: XCTestCase {
             XCTAssertEqual(server.previewRequests("Book").last?
                 .value(forHTTPHeaderField: "If-None-Match"), ifNoneMatch)
             gate.resume()
+            await settle()
+            XCTAssertEqual(server.previewRequests("Book").count, before + 1,
+                           "asked again after \(answer.status)")
             return app
         }
 
@@ -249,6 +281,154 @@ final class PreviewStoreTests: XCTestCase {
     private func XCTAssertColor(_ app: PreviewHarness, _ color: TestPicture.RGB,
                                 line: UInt = #line) {
         XCTAssertTrue(colorIs(color, in: app), "not the picture in \(color)", line: line)
+    }
+
+    /// More pages on screen than are kept decoded, all of them wanted before
+    /// the pack is there: a page list on a large iPad.
+    func testEveryPageOfALongListGetsItsPicture() async throws {
+        let server = PreviewServer([.init("Book", pages: 90)])
+        server.start()
+        let small = TestPicture.jpeg([90, 90, 90], size: CGSize(width: 24, height: 35))
+        let pack = TestPicture.pack(Array(repeating: small, count: 90))
+        let gate = AsyncGate()
+        server.answerPreviews { _, _ in
+            await gate.wait()
+            return .init(status: 200, body: pack)
+        }
+        let app = launch(server)
+        await app.keepFacts("Book")
+        func page(_ n: Int) -> PreviewStore.Page { .init(leaf: "Book", name: PreviewServer.name(n)) }
+        func isReady(_ n: Int) -> Bool {
+            app.previews.image(ofLeaf: "Book", name: PreviewServer.name(n)) != nil
+        }
+        app.previews.open("Book")
+        app.previews.prepare((0..<5).map(page))
+        // Scrolled through, then 64 at once.
+        for n in 5..<20 { app.previews.show(page(n)) }
+        for n in 5..<20 { app.previews.hide(page(n)) }
+        for n in 20..<84 { app.previews.show(page(n)) }
+
+        var seen: Set<Int> = []
+        var changes = 0
+        let watch = app.previews.changes.sink {
+            changes += 1
+            seen.formUnion((0..<90).filter(isReady))
+        }
+        gate.resume()
+        let all = Set(0..<5).union(20..<84)
+        let done = await eventually { seen.isSuperset(of: all) }
+        XCTAssertTrue(done, "never made: \(all.subtracting(seen).sorted())")
+        XCTAssertEqual(seen, all, "made for pages nobody looks at")
+        await settle()
+        XCTAssertLessThanOrEqual((0..<90).filter(isReady).count, PreviewStore.maxDecoded)
+        let settled = changes
+        await settle()
+        XCTAssertEqual(changes, settled, "pictures push each other out for ever")
+
+        // The reader's own pages come back when it asks for them again.
+        app.previews.prepare((0..<5).map(page))
+        let back = await eventually { (0..<5).allSatisfy(isReady) }
+        XCTAssertTrue(back)
+        watch.cancel()
+        app.previews.close("Book")
+    }
+
+    // MARK: - Accounts and clearing
+
+    func testPicturesStayWithTheirAccount() async throws {
+        let server = PreviewServer([.init("Book", pages: 2)])
+        server.start()
+        let mine = PreviewServer.pack(of: server.volumes[0])
+        let theirs = PreviewServer.pack(of: server.volumes[0], shift: 4)
+        let app = launch(server)
+        let first = app.scope, second = app.scope + "-b"
+        // Both know the volume, so nothing but the account tells them apart.
+        app.scope = second
+        await app.keepFacts("Book")
+        app.scope = first
+        await app.keepFacts("Book")
+
+        app.previews.open("Book")
+        app.previews.prepare([.init(leaf: "Book", name: "p00.jpg")])
+        let shown = await eventually { self.colorIs(TestPicture.color(0), in: app) }
+        XCTAssertTrue(shown)
+        XCTAssertGreaterThan(app.previews.bytes(of: "Book"), 0)
+
+        let gate = AsyncGate()
+        server.answerPreviews { _, _ in
+            await gate.wait()
+            return .init(status: 200, body: theirs, headers: ["ETag": "\"two\""])
+        }
+        app.scope = second
+        XCTAssertNil(app.previews.image(ofLeaf: "Book", name: "p00.jpg"))
+        XCTAssertEqual(app.previews.bytes(of: "Book"), 0)
+        let asked = await eventually { server.previewRequests("Book").count == 2 }
+        XCTAssertTrue(asked, "the book is still open: the new account asks for itself")
+        XCTAssertNil(server.previewRequests("Book").last?
+            .value(forHTTPHeaderField: "If-None-Match"))
+        await settle()
+        XCTAssertNil(app.previews.image(ofLeaf: "Book", name: "p00.jpg"))
+        gate.resume()
+        let own = await eventually { self.colorIs(TestPicture.color(4), in: app) }
+        XCTAssertTrue(own)
+        XCTAssertEqual(app.keptPack("Book")?.data, theirs)
+        app.scope = first
+        XCTAssertEqual(app.keptPack("Book")?.data, mine)
+        app.previews.close("Book")
+    }
+
+    /// Also when nobody has told the store about the switch yet.
+    func testAPackForTheOldAccountIsDropped() async throws {
+        let server = PreviewServer([.init("Book", pages: 2)])
+        server.start()
+        let pack = PreviewServer.pack(of: server.volumes[0])
+        let app = launch(server)
+        await app.keepFacts("Book")
+        let first = app.scope
+        let gate = AsyncGate()
+        server.answerPreviews { _, _ in
+            await gate.wait()
+            return .init(status: 200, body: pack)
+        }
+        app.previews.open("Book")
+        app.previews.prepare([.init(leaf: "Book", name: "p00.jpg")])
+        let asked = await eventually { server.previewRequests("Book").count == 1 }
+        XCTAssertTrue(asked)
+        app.scope = first + "-b"
+        gate.resume()
+        await settle()
+        XCTAssertNil(app.keptPack("Book"))
+        XCTAssertNil(app.previews.image(ofLeaf: "Book", name: "p00.jpg"))
+        app.scope = first
+        XCTAssertNil(app.keptPack("Book"))
+        app.previews.close("Book")
+    }
+
+    func testAClearedCacheStaysCleared() async throws {
+        let server = PreviewServer([.init("Book", pages: 2)])
+        server.start()
+        let pack = PreviewServer.pack(of: server.volumes[0])
+        let app = launch(server)
+        await app.keepFacts("Book")
+        let gate = AsyncGate()
+        server.answerPreviews { _, _ in
+            await gate.wait()
+            return .init(status: 200, body: pack)
+        }
+        app.previews.open("Book")
+        app.previews.prepare([.init(leaf: "Book", name: "p00.jpg")])
+        let asked = await eventually { server.previewRequests("Book").count == 1 }
+        XCTAssertTrue(asked)
+        await app.pipeline.clearDiskCache()
+        gate.resume()
+        let shown = await eventually { self.colorIs(TestPicture.color(0), in: app) }
+        XCTAssertTrue(shown, "the open book still gets its pictures")
+        await settle()
+        XCTAssertNil(app.keptPack("Book"), "the answer came back into the cleared cache")
+        XCTAssertEqual(app.previews.bytes(of: "Book"), 0)
+        let used = await app.pipeline.diskUsageBytes()
+        XCTAssertEqual(used, 0)
+        app.previews.close("Book")
     }
 
     func testPacksCountAsImageCache() async throws {

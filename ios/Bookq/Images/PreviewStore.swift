@@ -10,8 +10,10 @@ import UIKit
 /// `open(_:)` … `close(_:)` brackets a reader's use of a leaf; the volume it
 /// lies in comes from `BookFactsStore`, which the reader opens beside this.
 /// Each open volume is asked about once: the copy kept on the device is used
-/// at once, then checked with the server. `prepare(_:)` decodes off the main
-/// thread, and `image(ofLeaf:name:)` returns what is ready.
+/// at once, then checked with the server. The pictures of the pages around
+/// the one being read (`prepare(_:)`) and of those in a list (`show(_:)` …
+/// `hide(_:)`) are decoded off the main thread, and `image(ofLeaf:name:)`
+/// returns what is ready.
 ///
 /// The packs are files of the image cache, named by their request: per
 /// server and account, counted in its size, cleared with it, and trimmed by
@@ -35,6 +37,10 @@ final class PreviewStore {
     struct Page: Sendable {
         var leaf: String
         var name: String
+
+        fileprivate func isSame(as other: Page) -> Bool {
+            ServerPath.same(name, other.name) && ServerPath.same(leaf, other.leaf)
+        }
     }
 
     private let apiProvider: () -> BookqAPI?
@@ -68,16 +74,18 @@ final class PreviewStore {
         var pack: Int
         var page: Int
     }
-    private struct Picture {
-        var page: Page
-        var image: UIImage
-    }
-    private var decoded: [Key: Picture] = [:]
+    private var decoded: [Key: UIImage] = [:]
     /// Keys of `decoded`, the one used last at the end.
     private var recent: [Key] = []
-    /// Pages to decode, first come first; those whose pack is not here yet
-    /// wait for it.
-    private var wanted: [Page] = []
+    /// The pages around the one being read, the most urgent first.
+    private var near: [Page] = []
+    /// The pages lists show now, the latest first. Not limited in number:
+    /// a page says only once that it is there.
+    private var listed: [Page] = []
+    /// What was done for `near` and `listed`. A list can show more pages
+    /// than are kept decoded; without this they would push each other out
+    /// for ever.
+    private var handled: Set<Key> = []
     private var decoding = false
 
     /// Tasks of a scope the app has left must not write into the new one.
@@ -103,34 +111,43 @@ final class PreviewStore {
     /// The picture of a page, if it is decoded. Never waits.
     func image(ofLeaf leaf: String, name: String) -> UIImage? {
         followScope()
-        guard let (loaded, index) = place(of: Page(leaf: leaf, name: name)) else { return nil }
-        return use(Key(pack: loaded.id, page: index))
+        return place(of: Page(leaf: leaf, name: name)).flatMap { use($0.key) }
     }
 
-    /// Decodes these pages next, in this order. Pages whose pack is still on
-    /// its way are decoded when it arrives.
+    /// The reader is at these pages now: they are decoded before all others,
+    /// in this order, and again if they were let go of. Pages whose pack is
+    /// still on its way are decoded when it arrives.
     func prepare(_ pages: [Page]) {
         followScope()
-        wanted.removeAll { old in
-            pages.contains {
-                ServerPath.same($0.name, old.name) && ServerPath.same($0.leaf, old.leaf)
-            }
-        }
-        wanted = Array((pages + wanted).prefix(Self.maxDecoded))
+        near = pages
+        handled.subtract(pages.compactMap { place(of: $0)?.key })
         decodeWanted()
     }
 
+    /// A list shows this page from now on. Balanced by `hide(_:)`.
+    func show(_ page: Page) {
+        followScope()
+        listed.insert(page, at: 0)
+        if let key = place(of: page)?.key { handled.remove(key) }
+        decodeWanted()
+    }
+
+    func hide(_ page: Page) {
+        guard let i = listed.lastIndex(where: { $0.isSame(as: page) }) else { return }
+        listed.remove(at: i)
+    }
+
     /// Which picture of which pack a page is.
-    private func place(of page: Page) -> (Loaded, Int)? {
+    private func place(of page: Page) -> (key: Key, pack: PreviewPack)? {
         guard let book = facts.bookPath(ofLeaf: page.leaf), let loaded = packs[book],
               let known = facts.facts(for: page.leaf)?.book,
               let index = loaded.pack.index(ofLeaf: page.leaf, name: page.name, in: known)
         else { return nil }
-        return (loaded, index)
+        return (Key(pack: loaded.id, page: index), loaded.pack)
     }
 
     private func use(_ key: Key) -> UIImage? {
-        guard let image = decoded[key]?.image else { return nil }
+        guard let image = decoded[key] else { return nil }
         if recent.last != key, let i = recent.firstIndex(of: key) {
             recent.append(recent.remove(at: i))
         }
@@ -139,12 +156,11 @@ final class PreviewStore {
 
     private func decodeWanted() {
         guard !decoding else { return }
-        var next: [(key: Key, page: Page, jpeg: Data)] = []
-        wanted.removeAll { page in
-            guard next.count < Self.batch, let (loaded, index) = place(of: page) else { return false }
-            let key = Key(pack: loaded.id, page: index)
-            if use(key) == nil, let jpeg = loaded.pack[index] { next.append((key, page, jpeg)) }
-            return true
+        var next: [(key: Key, jpeg: Data)] = []
+        for page in near + listed {
+            guard next.count < Self.batch else { break }
+            guard let (key, pack) = place(of: page), handled.insert(key).inserted else { continue }
+            if use(key) == nil, let jpeg = pack[key.page] { next.append((key, jpeg)) }
         }
         guard !next.isEmpty else { return }
         decoding = true
@@ -152,7 +168,7 @@ final class PreviewStore {
         Task { [weak self] in
             let images = await Task.detached(priority: .userInitiated) {
                 work.map {
-                    ($0.key, $0.page,
+                    ($0.key,
                      try? ImageDecoder.decode($0.jpeg, target: .original, onSourceSize: { _ in }))
                 }
             }.value
@@ -160,12 +176,12 @@ final class PreviewStore {
         }
     }
 
-    private func decodingEnded(_ images: [(Key, Page, DecodedImage?)]) {
+    private func decodingEnded(_ images: [(Key, DecodedImage?)]) {
         decoding = false
         let live = Set(packs.values.map(\.id))
         var any = false
-        for case (let key, let page, let image?) in images where live.contains(key.pack) {
-            decoded[key] = Picture(page: page, image: image.image)
+        for case (let key, let image?) in images where live.contains(key.pack) {
+            decoded[key] = image.image
             recent.append(key)
             any = true
         }
@@ -181,7 +197,7 @@ final class PreviewStore {
     }
 
     private func pixelCount(of key: Key) -> CGFloat {
-        decoded[key].map { $0.image.size.width * $0.image.size.height } ?? 0
+        decoded[key].map { $0.size.width * $0.size.height } ?? 0
     }
 
     // MARK: - Open volumes
@@ -206,7 +222,8 @@ final class PreviewStore {
             return
         }
         opened.removeValue(forKey: leaf)
-        wanted.removeAll { ServerPath.same($0.leaf, leaf) }
+        near.removeAll { ServerPath.same($0.leaf, leaf) }
+        listed.removeAll { ServerPath.same($0.leaf, leaf) }
         if let book = entry.book { leave(book) }
     }
 
@@ -312,20 +329,16 @@ final class PreviewStore {
     }
 
     private func adopt(_ pack: PreviewPack, for book: String) {
-        // What was ready stays ready, from the new pack.
-        var again: [Page] = []
-        if let old = packs[book] {
-            again = recent.reversed().filter { $0.pack == old.id }.compactMap { decoded[$0]?.page }
-            forget(pack: old.id)
-        }
+        if let old = packs[book] { forget(pack: old.id) }
         lastPackID += 1
         packs[book] = Loaded(id: lastPackID, pack: pack)
-        prepare(again)
+        decodeWanted()
     }
 
     private func forget(pack id: Int) {
         decoded = decoded.filter { $0.key.pack != id }
         recent.removeAll { $0.pack == id }
+        handled = handled.filter { $0.pack != id }
     }
 
     // MARK: - Scope
@@ -343,6 +356,7 @@ final class PreviewStore {
         packs = [:]
         decoded = [:]
         recent = []
+        handled = []
         for leaf in opened.keys {
             opened[leaf]?.book = nil
             find(leaf)

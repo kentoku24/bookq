@@ -268,9 +268,17 @@ final class PreviewServer: Sendable {
 final class PreviewHarness {
     static let size = CGSize(width: 390, height: 844)
 
+    private final class Account { var scope = "" }
+
     let device: URL
     let server: PreviewServer
-    let scope: String
+    private let account = Account()
+    /// Whom the stores work for. Setting it is the switch of an account:
+    /// nobody tells the stores.
+    var scope: String {
+        get { account.scope }
+        set { account.scope = newValue }
+    }
     let clock = ManualClock()
     let api = StubURLProtocol.api(host: "previews.test")
     let pipeline: ImagePipeline
@@ -291,24 +299,24 @@ final class PreviewHarness {
     init(_ server: PreviewServer, device: URL, pipeline shared: ImagePipeline? = nil) {
         self.server = server
         self.device = device
-        let scope = "previews.test|\(device.lastPathComponent)"
-        self.scope = scope
+        let account = account
+        account.scope = "previews.test|\(device.lastPathComponent)"
         suiteName = "previews-\(UUID().uuidString)"
         prefs = ReaderPreferences(defaults: UserDefaults(suiteName: suiteName)!)
-        progress = ReadingProgressStore(scopeProvider: { scope })
+        progress = ReadingProgressStore(scopeProvider: { account.scope })
         pipeline = shared ?? ImagePipeline(
             diskRoot: device.appendingPathComponent("images"),
             memoryLimitBytes: 64 * 1024 * 1024, aspectRatioFile: nil)
         pipeline.configure(ImagePipeline.Configuration(
-            scope: scope, fetch: { url, _ in try await server.fetch(url) }))
+            scope: account.scope, fetch: { url, _ in try await server.fetch(url) }))
         let api = api, clock = clock
-        offline = OfflineStore(apiProvider: { nil }, scopeProvider: { scope },
+        offline = OfflineStore(apiProvider: { nil }, scopeProvider: { account.scope },
                                root: device.appendingPathComponent("offline"))
-        facts = BookFactsStore(apiProvider: { api }, scopeProvider: { scope },
+        facts = BookFactsStore(apiProvider: { api }, scopeProvider: { account.scope },
                                root: device.appendingPathComponent("facts"),
                                // Its own pauses are not what is tested here.
                                sleep: { _ in try await Task.sleep(nanoseconds: 50_000_000) })
-        previews = PreviewStore(apiProvider: { api }, scopeProvider: { scope }, facts: facts,
+        previews = PreviewStore(apiProvider: { api }, scopeProvider: { account.scope }, facts: facts,
                                 pipeline: pipeline, sleep: { try await clock.sleep($0) })
     }
 

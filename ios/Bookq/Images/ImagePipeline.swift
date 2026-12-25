@@ -600,6 +600,14 @@ actor ImagePipeline {
         }
     }
 
+    /// Ends `hold` for someone who just gave up what it kept waiting: a
+    /// fetch outlives its last waiter by `orphanGrace`, and would start in
+    /// that time.
+    func endAfterAbandonedFetches(_ hold: PageHold) async {
+        try? await Task.sleep(for: Self.orphanGrace * 2)
+        withExtendedLifetime(hold) {}
+    }
+
     private nonisolated var holdsPages: Bool { pageHolds.withLock { $0 > 0 } }
 
     private static func isPage(_ url: URL) -> Bool {

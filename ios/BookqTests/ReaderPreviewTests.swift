@@ -347,6 +347,89 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertFalse(page.showsPreview)
     }
 
+    /// The kept pack was made while the server could not read the page; the
+    /// one that replaces it has the picture.
+    func testAPictureTheKeptPackLackedIsShown() async throws {
+        let server = bookServer()
+        let whole = PreviewServer.pack(of: server.volumes[0])
+        let partial = TestPicture.pack((0..<9).map {
+            $0 == 0 ? nil : TestPicture.jpeg(TestPicture.color($0), size: CGSize(width: 240, height: 348))
+        })
+        server.answerPreviews { _, _ in
+            .init(status: 200, body: partial, headers: ["ETag": "\"partial\""])
+        }
+        let earlier = launch(server)
+        await earlier.keepFacts("Book")
+        await earlier.keepPack("Book")
+        earlier.end()
+
+        let gate = AsyncGate()
+        server.answerPreviews { _, _ in
+            await gate.wait()
+            return .init(status: 200, body: whole, headers: ["ETag": "\"whole\""])
+        }
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let ready = await eventually { session.previewImage(ofPage: 1) != nil }
+        XCTAssertTrue(ready, "the kept pack is used")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        XCTAssertNil(page.displayedImage)
+        gate.resume()
+        let filled = await eventually { page.showsPreview }
+        XCTAssertTrue(filled)
+        XCTAssertFalse(page.hasSpinner)
+    }
+
+    /// A long page list scrolled while the server still makes the pictures.
+    func testAScrolledListDoesNotCrowdOutThePageOnScreen() async throws {
+        let server = PreviewServer([.init("Book", pages: 90)])
+        server.start()
+        let small = TestPicture.jpeg([90, 90, 90], size: CGSize(width: 24, height: 35))
+        let pack = TestPicture.pack(Array(repeating: small, count: 90))
+        server.answerPreviews { _, asked in
+            asked == 1 ? .init(status: 202, body: Data(), headers: ["Retry-After": "2"])
+                : .init(status: 200, body: pack)
+        }
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let waits = await eventually { app.clock.sleeping == 1 }
+        XCTAssertTrue(waits)
+        for page in 0..<90 { session.thumbnailAppeared(ofPage: page) }
+        for page in 0..<90 { session.thumbnailDisappeared(ofPage: page) }
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        XCTAssertNil(page.displayedImage)
+        app.clock.advance(by: 2)
+        let filled = await eventually { page.showsPreview }
+        XCTAssertTrue(filled)
+        XCTAssertNil(session.previewImage(ofPage: 60), "made for a page that is gone")
+    }
+
+    func testClosingTheBookSendsNothing() async throws {
+        let server = bookServer()
+        let app = launch(server)
+        let (session, _) = try await app.openReader("Book")
+        let asked = await eventually { !server.pageRequests.isEmpty }
+        XCTAssertTrue(asked)
+        await settle()
+        XCTAssertEqual(server.pageRequests, ["/view/Book/p00.jpg"])
+        session.close()
+        await settle(1)
+        XCTAssertEqual(server.pageRequests, ["/view/Book/p00.jpg"],
+                       "pages that were held back went out as the book closed")
+
+        // The hold went with the book.
+        let url = try XCTUnwrap(session.pageURL(5))
+        server.set("/view", .image(Self.own))
+        let pipeline = app.pipeline
+        let later = Task {
+            try await pipeline.image(
+                ImageRequest(url: url, target: .fit(width: 384, height: 384)), priority: .low)
+        }
+        let sent = await eventually { server.pageRequests.contains(url.path) }
+        XCTAssertTrue(sent)
+        later.cancel()
+    }
+
     // MARK: - The page list and the scrubber
 
     /// Draws `view` in a window as it is on screen.

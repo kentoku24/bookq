@@ -27,11 +27,15 @@ protocol ReaderEngine: AnyObject {
     /// calls `ReaderSession.pagesOnScreenChanged()` whenever this may have
     /// changed.
     var isLoadingPagesOnScreen: Bool { get }
+    /// The reader closes: nobody gets to see the pages beside the ones on
+    /// screen.
+    func stopLoadingOtherPages()
 }
 
 extension ReaderEngine {
     func previewsChanged() {}
     var isLoadingPagesOnScreen: Bool { false }
+    func stopLoadingOtherPages() {}
 }
 
 /// The reader's single source of truth: what is open, which page is being
@@ -363,22 +367,26 @@ final class ReaderSession {
     }
 
     /// The page's preview, when it is ready. The page list and the scrubber
-    /// ask for the ones they show (`wantPreview`); those around the page
-    /// being read are prepared as it moves.
+    /// tell which ones they show (`thumbnailAppeared`); those around the
+    /// page being read are prepared as it moves.
     func previewImage(ofPage idx: Int) -> UIImage? {
         _ = previewRevision
         guard let page = work?.images[safe: idx], !page.isSpacer else { return nil }
         return deps.previews?.image(ofLeaf: page.folder, name: page.name)
     }
 
-    func wantPreview(ofPage idx: Int) { preparePreviews([idx]) }
+    func thumbnailAppeared(ofPage idx: Int) {
+        previewPage(idx).map { deps.previews?.show($0) }
+    }
 
-    private func preparePreviews(_ pages: [Int]) {
-        guard let previews = deps.previews, let work else { return }
-        previews.prepare(pages.compactMap { idx in
-            guard let page = work.images[safe: idx], !page.isSpacer else { return nil }
-            return PreviewStore.Page(leaf: page.folder, name: page.name)
-        })
+    /// Balances one `thumbnailAppeared`.
+    func thumbnailDisappeared(ofPage idx: Int) {
+        previewPage(idx).map { deps.previews?.hide($0) }
+    }
+
+    private func previewPage(_ idx: Int) -> PreviewStore.Page? {
+        guard let page = work?.images[safe: idx], !page.isSpacer else { return nil }
+        return PreviewStore.Page(leaf: page.folder, name: page.name)
     }
 
     /// Scrubber value → the page it would land on (`chapterSliderToIdx`).
@@ -1106,7 +1114,7 @@ final class ReaderSession {
         let pages = prefetchPages
         submitPrefetch(pages.compactMap { pageRequest($0) })
         followChapter()
-        preparePreviews(pages)
+        deps.previews?.prepare(pages.compactMap { previewPage($0) })
     }
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
@@ -1252,14 +1260,27 @@ final class ReaderSession {
         bannerTask?.cancel()
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
-        pageHold = nil
         volumes.close()
         deps.external?.endPresentation()
         if let before = idleTimerBefore {
             UIApplication.shared.isIdleTimerDisabled = before
             idleTimerBefore = nil
         }
+        engine?.stopLoadingOtherPages()
         submitPrefetch([])
+        releasePageHold(after: prefetchTask)
+    }
+
+    /// The pages held back are not wanted any more. They are dropped before
+    /// the hold is, or closing the book would send for all of them.
+    private func releasePageHold(after dropped: Task<Void, Never>?) {
+        guard let hold = pageHold else { return }
+        pageHold = nil
+        let pipeline = deps.pipeline
+        Task {
+            await dropped?.value
+            await pipeline.endAfterAbandonedFetches(hold)
+        }
     }
 }
 

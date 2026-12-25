@@ -304,6 +304,9 @@ final class PageImageView: UIView {
         }
     }
 
+    /// Gives up on the page; what is shown stays.
+    func stopLoading() { cancelLoad() }
+
     private func cancelLoad() {
         loadTask?.cancel()
         loadTask = nil

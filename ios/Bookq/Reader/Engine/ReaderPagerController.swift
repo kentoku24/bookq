@@ -341,6 +341,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         for view in spreadViews.values { view.previewsArrived() }
     }
 
+    func stopLoadingOtherPages() {
+        for (s, view) in spreadViews where s != focusSpread { view.stopLoading() }
+    }
+
     // MARK: - Layout
 
     private struct Geometry {
