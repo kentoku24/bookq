@@ -44,6 +44,11 @@ final class ReaderSession {
         /// nil = no projection (tests).
         var external: ExternalDisplayStore?
         var pipeline: ImagePipeline = .shared
+        /// Of the device's screen, 0…1; read again whenever the screen
+        /// says that it changed.
+        var brightness: @MainActor () -> Double = { UIScreen.main.brightness }
+        /// nil = nobody watches whether the reader falls asleep (tests).
+        var vigil: Vigil?
     }
 
     // MARK: Tuning
@@ -106,7 +111,11 @@ final class ReaderSession {
     /// A jump (overview, scrubber, chapter keys) reads on forward again.
     @ObservationIgnored private(set) var prefetchHeading: PrefetchPlan.Heading = .forward
     /// Shown on open (UI tests rely on it), hidden by the first page turn.
-    var chromeVisible = true
+    var chromeVisible = true {
+        didSet { if chromeVisible, !oldValue { openDrawer = nil } }
+    }
+    /// What is open inside the panel. A chrome shown again starts closed.
+    private(set) var openDrawer: ReaderDrawer?
     var overviewPresented = false
     var settingsPresented = false
     @ObservationIgnored weak var engine: (any ReaderEngine)?
@@ -117,6 +126,9 @@ final class ReaderSession {
     /// Web `lastAR`: the most recent measurement, assumed for pages that
     /// have none yet so an unmeasured spread looks like its neighbours.
     private(set) var lastAR: CGFloat = ReaderSession.defaultAspectRatio
+    /// Colour of the paper right now: the setting, and for the automatic
+    /// one the brightness of the screen.
+    private(set) var tone: Tone
 
     // MARK: Internals
 
@@ -124,7 +136,7 @@ final class ReaderSession {
     @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private(set) var hasStartedLoading = false
     @ObservationIgnored private var closed = false
-    @ObservationIgnored private var idleTimerBefore: Bool?
+    @ObservationIgnored private var brightnessObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
     /// Prefetch submissions are chained so a newer window can never be
@@ -216,6 +228,7 @@ final class ReaderSession {
         self.deps = deps
         self.prefs = prefs
         self.startFromBeginning = startFromBeginning
+        tone = Tone(prefs.paper, brightness: deps.brightness())
         progressScope = deps.progress.lastScope
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
@@ -311,7 +324,7 @@ final class ReaderSession {
     /// screen misses the bitmap prefetch already decoded.
     func pageRequest(_ idx: Int) -> ImageRequest? {
         guard let url = pageURL(idx), let target = pageDecodeTarget else { return nil }
-        return ImageRequest(url: url, target: target)
+        return ImageRequest(url: url, target: target, tone: tone)
     }
 
     /// Viewport × display scale, each side rounded up to 128 px: small
@@ -678,11 +691,32 @@ final class ReaderSession {
         prefs.background = background
     }
 
-    func setKeepScreenOn(_ on: Bool) {
-        prefs.keepScreenOn = on
-        if idleTimerBefore != nil, !closed {
-            UIApplication.shared.isIdleTimerDisabled = on
-        }
+    /// Scheme of the chrome and of the status bar over the pages.
+    var chromeColorScheme: ColorScheme { prefs.background.chromeColorScheme(on: tone) }
+
+    func toggleDrawer(_ drawer: ReaderDrawer) {
+        openDrawer = openDrawer == drawer ? nil : drawer
+    }
+
+    func setPaper(_ paper: ReaderPaper) {
+        prefs.paper = paper
+        followPaper()
+    }
+
+    func setShade(_ shade: Double) {
+        prefs.shade = Shade.clamped(shade)
+        deps.vigil?.shadeChanged()
+    }
+
+    /// The setting or the brightness changed: the pages on screen are asked
+    /// for again on the new paper, each keeping its old bitmap until then.
+    func followPaper() {
+        let now = Tone(prefs.paper, brightness: deps.brightness())
+        guard now != tone else { return }
+        tone = now
+        guard loadState == .ready, !closed else { return }
+        engine?.pageGeometryChanged()
+        prefetchAround()
     }
 
     /// Re-groups spreads for the current mode/offset while keeping the page
@@ -734,6 +768,8 @@ final class ReaderSession {
     /// wherever an in-flight slide currently is), so rapid taps never lose
     /// a turn. At the ends it gives feedback instead of moving.
     func turn(_ intent: TapIntent) {
+        // VoiceOver's commands never touch the screen.
+        deps.vigil?.touched()
         guard let work, loadState == .ready, !work.spreads.isEmpty else { return }
         // Opt-in measurement times the turn from here, the input.
         let perfStart = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
@@ -870,6 +906,7 @@ final class ReaderSession {
         }
         currentSpread = s
         currentIdx = idx
+        deps.vigil?.touched()
         if endReached {
             withAnimation(.easeOut(duration: 0.2)) { endReached = false }
         }
@@ -1132,11 +1169,24 @@ final class ReaderSession {
 
     // MARK: - Lifecycle
 
-    /// The reader came on screen: keep the display awake if asked to.
+    /// The reader came on screen: keep the display awake while somebody
+    /// reads, and follow its brightness.
     func activate() {
-        guard !closed, idleTimerBefore == nil else { return }
-        idleTimerBefore = UIApplication.shared.isIdleTimerDisabled
-        UIApplication.shared.isIdleTimerDisabled = prefs.keepScreenOn
+        guard !closed else { return }
+        deps.vigil?.begin(self)
+        guard brightnessObserver == nil else { return }
+        brightnessObserver = NotificationCenter.default.addObserver(
+            forName: UIScreen.brightnessDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followPaper() }
+        }
+        followPaper()
+    }
+
+    /// A key was pressed. True when that only woke the screen: the key does
+    /// nothing else then.
+    func keySpentOnWaking() -> Bool {
+        deps.vigil?.touched() ?? false
     }
 
     /// Save now and push the pending position (scene going inactive).
@@ -1149,8 +1199,8 @@ final class ReaderSession {
         deps.progress.sync?.flush()
     }
 
-    /// Final save, end the external projection, restore the idle timer and
-    /// release the prefetch window. Idempotent.
+    /// Final save, end the external projection and the vigil, and release
+    /// the prefetch window. Idempotent.
     func close() {
         guard !closed else { return }
         PerfMonitor.shared?.readerClosed()
@@ -1161,10 +1211,9 @@ final class ReaderSession {
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
         deps.external?.endPresentation()
-        if let before = idleTimerBefore {
-            UIApplication.shared.isIdleTimerDisabled = before
-            idleTimerBefore = nil
-        }
+        if let brightnessObserver { NotificationCenter.default.removeObserver(brightnessObserver) }
+        brightnessObserver = nil
+        deps.vigil?.end(self)
         submitPrefetch([])
     }
 }

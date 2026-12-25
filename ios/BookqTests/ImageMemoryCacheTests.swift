@@ -1,3 +1,4 @@
+import BookqCore
 import UIKit
 import XCTest
 @testable import Bookq
@@ -44,6 +45,34 @@ final class ImageMemoryCacheTests: XCTestCase {
         }
         XCTAssertGreaterThan(kept, 0)
         XCTAssertLessThanOrEqual(kept, 6)
+    }
+
+    /// A white page must not flash on a dark screen: a bitmap stands in only
+    /// for the paper it was made for.
+    func testABitmapOfAnotherLevelDoesNotStandIn() throws {
+        let cache = ImageMemoryCache(costLimit: 64 * 1024 * 1024)
+        let page = try Self.url("view/a/1.png"), thumb = try Self.url("thumb/a/1.png?w=400")
+        let night = Tone(level: 7)
+        func request(_ url: URL, _ tone: Tone) -> ImageRequest {
+            ImageRequest(url: url, target: .fit(width: 256, height: 256), tone: tone)
+        }
+        for url in [page, thumb] {
+            cache.insert(Self.decoded(width: 256, height: 256), for: request(url, .white), version: 0)
+        }
+        XCTAssertNotNil(cache.covering(request(page, .white)))
+        XCTAssertNotNil(cache.largest(for: page, on: .white))
+        XCTAssertNotNil(cache.largestOtherRendition(ofPage: page, on: .white))
+        XCTAssertNil(cache.covering(request(page, night)))
+        XCTAssertNil(cache.largest(for: page, on: night))
+        XCTAssertNil(cache.largestOtherRendition(ofPage: page, on: night))
+
+        cache.insert(Self.decoded(width: 256, height: 256), for: request(page, night), version: 0)
+        XCTAssertNotNil(cache.covering(request(page, night)))
+        XCTAssertNotNil(cache.largest(for: page, on: night))
+        // New bytes drop the page on every paper.
+        cache.invalidate(page)
+        XCTAssertNil(cache.covering(request(page, night)))
+        XCTAssertNil(cache.covering(request(page, .white)))
     }
 
     /// Replaced bytes drop every decode of the URL, and a decode of the

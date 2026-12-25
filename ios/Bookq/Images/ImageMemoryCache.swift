@@ -2,9 +2,9 @@ import BookqCore
 import Foundation
 import os
 
-/// Decoded bitmaps keyed by URL + target, plus a small per-URL index of
-/// which targets are cached so a request can be served by a larger
-/// decode of the same page.
+/// Decoded bitmaps keyed by URL + target + paper, plus a small per-URL
+/// index of which of them are cached so a request can be served by a larger
+/// decode of the same page on the same paper.
 ///
 /// Two budgets (`ImageMemoryBudget`): thumbnails (covers, page-list
 /// thumbnails) and pages, each in its own `NSCache`, so a few full-screen
@@ -36,8 +36,14 @@ final class ImageMemoryCache: @unchecked Sendable {
         }
     }
 
+    /// One decode of a URL.
+    private struct Variant: Equatable {
+        var target: ImageRequest.Target
+        var tone: Tone
+    }
+
     private struct Index {
-        var variants: [String: [ImageRequest.Target]] = [:]
+        var variants: [String: [Variant]] = [:]
         /// Per-URL byte version; absent = 0. Only URLs whose bytes were
         /// replaced get an entry, and none is ever reset (not even by
         /// `removeAll`): a reset could let a decode that started before
@@ -73,11 +79,13 @@ final class ImageMemoryCache: @unchecked Sendable {
         ImageCacheClass.of(path: url.path) == .thumbnail ? thumbnails : pages
     }
 
-    private static func key(_ urlKey: String, _ target: ImageRequest.Target) -> NSString {
+    private static func key(_ urlKey: String, _ variant: Variant) -> NSString {
         // A space never appears in an absoluteString, so the join is unambiguous.
-        switch target {
-        case .fit(let width, let height): return "\(urlKey) fit:\(width)x\(height)" as NSString
-        case .original: return "\(urlKey) original" as NSString
+        let level = variant.tone.level
+        switch variant.target {
+        case .fit(let width, let height):
+            return "\(urlKey) fit:\(width)x\(height) \(level)" as NSString
+        case .original: return "\(urlKey) original \(level)" as NSString
         }
     }
 
@@ -94,12 +102,12 @@ final class ImageMemoryCache: @unchecked Sendable {
     @discardableResult
     func insert(_ image: DecodedImage, for request: ImageRequest, version: UInt64) -> Bool {
         let urlKey = request.url.absoluteString
-        let key = Self.key(urlKey, request.target)
+        let variant = Variant(target: request.target, tone: request.tone)
+        let key = Self.key(urlKey, variant)
         let px = image.pixelSize
         let cost = max(Int(px.width * px.height * 4), 1)
         let cache = cache(for: request.url)
         let entry = Entry(image, version: version)
-        let target = request.target
         let url = request.url
         let page = ImagePageKey(url: url)
         return index.withLockUnchecked { state -> Bool in
@@ -109,8 +117,8 @@ final class ImageMemoryCache: @unchecked Sendable {
                 state.variants.removeAll(keepingCapacity: true)
             }
             var list = state.variants[urlKey] ?? []
-            list.removeAll { $0 == target }
-            list.append(target)
+            list.removeAll { $0 == variant }
+            list.append(variant)
             if list.count > Self.maxVariantsPerURL {
                 list.removeFirst(list.count - Self.maxVariantsPerURL)
             }
@@ -139,25 +147,26 @@ final class ImageMemoryCache: @unchecked Sendable {
         let cache = cache(for: url)
         index.withLockUnchecked { state in
             state.versions[urlKey, default: 0] &+= 1
-            for target in state.variants.removeValue(forKey: urlKey) ?? [] {
-                cache.removeObject(forKey: Self.key(urlKey, target))
+            for variant in state.variants.removeValue(forKey: urlKey) ?? [] {
+                cache.removeObject(forKey: Self.key(urlKey, variant))
             }
         }
     }
 
-    /// Exact hit, else the smallest cached decode of the same URL that
-    /// still covers the request.
+    /// Exact hit, else the smallest cached decode of the same URL on the
+    /// same paper that still covers the request.
     func covering(_ request: ImageRequest) -> DecodedImage? {
         let urlKey = request.url.absoluteString
         let cache = cache(for: request.url)
-        let (targets, version) = lookupState(urlKey)
-        if let exact = cache.object(forKey: Self.key(urlKey, request.target)),
+        let wanted = Variant(target: request.target, tone: request.tone)
+        let (variants, version) = lookupState(urlKey, on: request.tone)
+        if let exact = cache.object(forKey: Self.key(urlKey, wanted)),
            exact.version == version {
             return exact.image
         }
         var best: DecodedImage?
-        for target in targets where target != request.target {
-            guard let entry = cache.object(forKey: Self.key(urlKey, target)),
+        for variant in variants where variant != wanted {
+            guard let entry = cache.object(forKey: Self.key(urlKey, variant)),
                   entry.version == version,
                   entry.image.covers(request.target) else { continue }
             if let current = best, Self.area(current) <= Self.area(entry.image) { continue }
@@ -166,14 +175,14 @@ final class ImageMemoryCache: @unchecked Sendable {
         return best
     }
 
-    /// The most detailed cached decode of `url`, at any target.
-    func largest(for url: URL) -> DecodedImage? {
+    /// The most detailed cached decode of `url` on `tone`, at any target.
+    func largest(for url: URL, on tone: Tone = .white) -> DecodedImage? {
         let urlKey = url.absoluteString
         let cache = cache(for: url)
-        let (targets, version) = lookupState(urlKey)
+        let (variants, version) = lookupState(urlKey, on: tone)
         var best: DecodedImage?
-        for target in targets {
-            guard let entry = cache.object(forKey: Self.key(urlKey, target)),
+        for variant in variants {
+            guard let entry = cache.object(forKey: Self.key(urlKey, variant)),
                   entry.version == version else { continue }
             if let current = best, Self.area(current) >= Self.area(entry.image) { continue }
             best = entry.image
@@ -185,14 +194,14 @@ final class ImageMemoryCache: @unchecked Sendable {
     /// same page as `url` (`ImagePageKey`) — for a reader page, the
     /// thumbnail the page list or the scrubber just drew. nil when there
     /// is none; `url`'s own decodes are `largest(for:)`'s.
-    func largestOtherRendition(ofPage url: URL) -> DecodedImage? {
+    func largestOtherRendition(ofPage url: URL, on tone: Tone = .white) -> DecodedImage? {
         guard let page = ImagePageKey(url: url) else { return nil }
         let urlKey = url.absoluteString
         let others = index.withLock { $0.renditions[page] ?? [] }
             .filter { $0.absoluteString != urlKey }
         var best: DecodedImage?
         for other in others {
-            guard let image = largest(for: other) else { continue }
+            guard let image = largest(for: other, on: tone) else { continue }
             if let current = best, Self.area(current) >= Self.area(image) { continue }
             best = image
         }
@@ -209,8 +218,11 @@ final class ImageMemoryCache: @unchecked Sendable {
         }
     }
 
-    private func lookupState(_ urlKey: String) -> ([ImageRequest.Target], UInt64) {
-        index.withLock { ($0.variants[urlKey] ?? [], $0.versions[urlKey] ?? 0) }
+    private func lookupState(_ urlKey: String, on tone: Tone) -> ([Variant], UInt64) {
+        let (variants, version) = index.withLock {
+            ($0.variants[urlKey] ?? [], $0.versions[urlKey] ?? 0)
+        }
+        return (variants.filter { $0.tone == tone }, version)
     }
 
     private static func area(_ image: DecodedImage) -> CGFloat {

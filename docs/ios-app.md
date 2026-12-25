@@ -166,20 +166,21 @@ native フローは TEST_MODE でも Google OAuth を通る（`?client=native` �
 `AuthManager.testSeed(_:origin:)` フックか実 OAuth が必要。
 
 テスト用のトークン注入（`-testToken` / `BOOKQ_TEST_TOKEN`、`-testRefreshToken`）、
-`-uitestReset`（`BOOKQ_UI_TEST_RESET`）、`AuthManager.testSeed` は `#if DEBUG` の
+`-uitestReset`（`BOOKQ_UI_TEST_RESET`）、放置で暗くなるまでの時間を縮める
+`-idleSeconds <秒>`、`AuthManager.testSeed` は `#if DEBUG` の
 中にだけあり、Release ビルドには入らない。単体テストも UI テストも Debug で動くので、
 これらを `#if DEBUG` の外へ出してもテストは落ちない。そこで CI（`ios.yml` の
 「Check Release build has no test hooks」）が、Release のシミュレータ向けビルドの
 `Bookq.app` の Mach-O に、`testSeed` / `injectedTestToken` /
-`injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` のシンボル
-（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
+`injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` /
+`injectedIdleSeconds` のシンボル（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
 `BOOKQ_UI_TEST_RESET` / `-testRefreshToken` とログの文字列が無いことを
 `scripts/ios-release-hooks-check.sh` で確かめる。同じ検査を、テストが作った Debug の
 `Bookq.app` には全部有ることとして流し（`--expect-present`）、関数や文字列の名前が
 変わって検査が空振りしていないことも確かめる（どちらの向きでも、常に有るはずの
 `AppModel` のシンボルと `BOOKQ_SERVER_URL` が見つからなければ失敗にする）。
 `#if DEBUG` を外した Release では検査が落ちることも確かめた。15 バイト以下の文字列
-（`-testToken`・`-uitestReset`）は -O で命令の即値になり、Release では有っても
+（`-testToken`・`-uitestReset`・`-idleSeconds`）は -O で命令の即値になり、Release では有っても
 見つからない（Release でも使う `-serverURL` も見つからない）ので、それを読む関数の
 シンボルで見る。Release でも効くのは
 `-serverURL` / `BOOKQ_SERVER_URL` だけで、下の origin の束縛により、注入した
@@ -243,6 +244,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
+| `Shade/` | `Vigil`（読んでいる人がいるかの見張り）、`ShadeWindow`（アプリ全体に重ねる黒い窓）、`TouchWatcher`（触り始めを見張りに知らせる）。下の「暗い部屋」 |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 | `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
 
@@ -270,6 +272,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 `BookqCore/ReaderPanelLayout.swift` にある。操作を足すときは `ReaderControl` に項目と出る条件を
 足し、`ReaderPanel` にその描き方を足す（手が届く高さ・重なり・はみ出しは、足した項目も
 `ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。
+
+パネルの中に開く中身（いまは「明るさ」）は `BookqCore/ReaderDrawer.swift` に項目と高さを足し、
+`ReaderPanel` にその描き方を足す。ボタンの段のすぐ上に入るので、開いてもボタンは動かない
+（画面高 500pt 未満では上の段と入れ替わる）。開いているものは `ReaderSession.openDrawer` が
+1 つだけ持ち、クロームを出し直すと閉じている。
 
 ### ページ送り
 
@@ -442,13 +449,33 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 | landscapeSpread | true | 横向きで見開き |
 | tapForwardLeft | true | 左タップで次へ |
 | pageTurnAnimation | true | タップ・キーのめくりをアニメーションする |
-| keepScreenOn | true | 読書中は消灯しない |
 | landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
-| background | black | black / gray / white |
+| background | black | black / gray / white（white はページの紙の色になる） |
+| paper | auto | 紙の色。auto / white / cream / night。リーダーの「明るさ」で変える |
+| shade | 0 | 「さらに暗く」。0〜1。リーダーの「明るさ」で変える |
 | haptics | true | 章移動・本の端のハプティクス |
 
 リーダー内の設定シート（`readerSettingsBtn`）とアプリの設定画面が同じ
 `ReaderPreferencesSections` を使う。
+
+### 暗い部屋（`Tone`・`Shade`・`Vigil`）
+
+- **紙の色**: `Tone`（BookqCore）の段階 0〜8 が、白と黒の間を温かい色の紙と柔らかい墨の間へ
+  置き換える。0 は原本のまま。「自動」は画面の明るさから段階を選び、
+  `UIScreen.brightnessDidChangeNotification` で追う。色は復号の直後に付ける
+  （`PaperTint.swift`）。段階は `ImageRequest.tone` で頼み、メモリのデコードも段階ごとに分かれる
+  （別の段階の絵は代わりに出さない）。バイト列は 1 つのままなので、段階が変わっても取り直さない。
+  付くのはリーダーの中の絵（ページ・ページ一覧・スクラバーの吹き出し）だけで、棚の表紙・
+  「続きを読む」・外部ディスプレイ・ペア読書は 0 のまま。
+- **さらに暗く**: `ShadeWindow` がステータスバーより上に黒い窓を重ね、アプリ全体を覆う。
+  濃さは `Shade`（BookqCore）が決める（普段は値 × 0.7）。`RootView` に置いた `ShadeInstaller` が、
+  場面ごとに 1 つずつ付ける。一番上の窓なので、ステータスバーとホームインジケータの出し入れは、
+  この窓が下の画面に代わって答える（ペア読書は `statusBarHiddenUnderShade` で伝える）。
+- **見張り**: 1 人で読む画面が開いている間、`Vigil` が画面を点けたままにする。300 秒のあいだ
+  触り・キー・ページめくりのどれも無ければ、4 秒かけて濃さ 0.86 まで暗くし、端末の自動消灯を
+  許す。起こした触りは、指が全部離れるまで暗幕の窓が受け取り、下の画面には届かない。
+  起こしたキーも何もしない（`ReaderSession.keySpentOnWaking`）。リーダーを閉じると
+  `isIdleTimerDisabled` は開く前の値に戻る。ペア読書では「さらに暗く」だけが効く。
 
 ## ライブラリ・シェル
 
@@ -1097,6 +1124,7 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
   `readerOverviewBtn` / `readerPanel` / `readerTitle` /
+  `readerLightBtn` / `readerPaper` / `readerShade` /
   `overviewCell:<idx>` / `layoutMenuBtn` /
   `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
   リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に

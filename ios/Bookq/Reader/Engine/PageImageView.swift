@@ -205,7 +205,9 @@ final class PageImageView: UIView {
             let steps = (CGFloat(pixels) * factor / quantum).rounded(.up)
             return Int(min(steps, 128)) * ReaderSession.decodeQuantum
         }
-        return ImageRequest(url: base.url, target: .fit(width: grow(width), height: grow(height)))
+        var zoomed = base
+        zoomed.target = .fit(width: grow(width), height: grow(height))
+        return zoomed
     }
 
     private func load() {
@@ -228,10 +230,11 @@ final class PageImageView: UIView {
         // none, a thumbnail of the page already in memory (the page list
         // or the scrubber drew it) stands in — never fetched for this.
         if shownURL != base.url || showsPlaceholder {
-            if let standIn = pipeline.cachedAnySize(for: base.url) {
+            if let standIn = pipeline.cachedAnySize(for: base.url, on: base.tone) {
                 present(standIn, url: base.url, fade: false)
             } else if shownURL != base.url,
-                      let thumbnail = pipeline.cachedPlaceholder(forPage: base.url) {
+                      let thumbnail = pipeline.cachedPlaceholder(forPage: base.url,
+                                                                 on: base.tone) {
                 presentPlaceholder(thumbnail, url: base.url)
             }
         }

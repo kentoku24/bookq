@@ -151,7 +151,8 @@ struct ReaderScrubber: View {
         return CGSize(width: width, height: Self.bubbleThumbHeight + 44)
     }
 
-    private func bubble(for value: Int) -> some View {
+    /// Not private only so that a test can draw it without a finger.
+    func bubble(for value: Int) -> some View {
         let ps = pages(for: value)
         // Manga spreads put the first page on the right.
         let ordered = isRTL ? Array(ps.reversed()) : ps
@@ -159,7 +160,7 @@ struct ReaderScrubber: View {
             HStack(spacing: 2) {
                 ForEach(ordered, id: \.self) { page in
                     RemoteImageView(url: session.thumbnailURL(ofPage: page, width: 200),
-                                    contentMode: .fit)
+                                    contentMode: .fit, tone: session.tone)
                         .frame(width: thumbWidth(page), height: Self.bubbleThumbHeight)
                         .background(Theme.placeholder)
                 }

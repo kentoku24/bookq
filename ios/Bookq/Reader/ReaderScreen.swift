@@ -40,7 +40,8 @@ struct ReaderScreen: View {
                         progress: progress,
                         offline: offline,
                         originalImages: model.config.originalImages,
-                        external: model.external),
+                        external: model.external,
+                        vigil: .shared),
             prefs: .shared,
             startFromBeginning: startFromBeginning)
     }
@@ -73,9 +74,9 @@ private struct ReaderSessionView: View {
     var body: some View {
         let background = session.prefs.background
         ZStack {
-            background.color
+            background.color(on: session.tone)
                 .ignoresSafeArea()
-            ReaderEngineView(session: session, background: background,
+            ReaderEngineView(session: session, background: background, tone: session.tone,
                              isCovered: session.overviewPresented || session.settingsPresented,
                              onClose: close)
                 .ignoresSafeArea()
@@ -107,7 +108,7 @@ private struct ReaderSessionView: View {
         // invisible over the white (白) canvas. Follow the canvas instead;
         // the overview always draws its own dark canvas.
         .preferredColorScheme(session.overviewPresented
-                              ? .dark : background.chromeColorScheme)
+                              ? .dark : session.chromeColorScheme)
         .persistentSystemOverlays(session.chromeVisible ? .automatic : .hidden)
         .onAppear {
             session.setDisplayScale(displayScale)
@@ -118,6 +119,8 @@ private struct ReaderSessionView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { session.flush() }
+            // The room may have changed while the app was away.
+            if phase == .active { session.followPaper() }
         }
         .onDisappear {
             session.close()

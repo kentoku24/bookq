@@ -4,8 +4,8 @@
 #
 # The credential injection (`-testToken` / `BOOKQ_TEST_TOKEN`,
 # `-testRefreshToken` / `BOOKQ_TEST_REFRESH_TOKEN`), the `-uitestReset` /
-# `BOOKQ_UI_TEST_RESET` wipe and `AuthManager.testSeed` exist only inside
-# `#if DEBUG` (docs/ios-app.md). Every unit and UI test runs the Debug
+# `BOOKQ_UI_TEST_RESET` wipe, `-idleSeconds` and `AuthManager.testSeed` exist
+# only inside `#if DEBUG` (docs/ios-app.md). Every unit and UI test runs the Debug
 # configuration, so moving one of them out of its `#if` passes them all:
 # only the Release binary shows it. This script looks there.
 #
@@ -36,12 +36,14 @@ HOOK_SYMBOLS=(
   injectedTestRefreshToken
   uitestResetRequested
   wipeUITest
+  injectedIdleSeconds
 )
 # Byte strings, searched anywhere in the binaries (`grep -a`). Only
 # literals longer than 15 UTF-8 bytes: under -O Swift builds a shorter one
 # ("-testToken", "-uitestReset") from immediates in the instructions, so it
 # would be "absent" from a Release binary whether or not the code is there.
-# The symbols above cover the functions that read those two.
+# The symbols above cover the functions that read those two and
+# "-idleSeconds".
 HOOK_STRINGS=(
   BOOKQ_TEST_TOKEN
   BOOKQ_TEST_REFRESH_TOKEN

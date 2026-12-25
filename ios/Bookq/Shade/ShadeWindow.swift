@@ -1,0 +1,150 @@
+import BookqCore
+import SwiftUI
+import UIKit
+
+/// Black laid over the whole app — shelf, reader and whatever sheet is on
+/// top of them — for rooms in which the darkest setting of the screen is
+/// still too bright.
+///
+/// Touches go through it to the app, except while everybody is asleep: then
+/// it takes them, and keeps taking them until every finger that woke the
+/// screen has left it.
+final class ShadeWindow: UIWindow {
+    /// The ones there are, one per scene (iPad).
+    static var all: [ShadeWindow] {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows.compactMap { $0 as? ShadeWindow } }
+    }
+
+    private let vigil: Vigil
+    private let root: ShadeRoot
+    private var fingers: Set<UITouch> = []
+
+    init(in scene: UIWindowScene, vigil: Vigil) {
+        self.vigil = vigil
+        root = ShadeRoot(vigil: vigil)
+        super.init(windowScene: scene)
+        rootViewController = root
+        // Above the status bar, which would otherwise stay as bright as ever.
+        windowLevel = .statusBar + 1
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        isMultipleTouchEnabled = true
+        set(vigil.darkness, over: 0)
+        isHidden = false
+        followStatusBar()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("ShadeWindow is created in code only")
+    }
+
+    /// The keys belong to the app below, touched or not.
+    override var canBecomeKey: Bool { false }
+
+    func set(_ darkness: Double, over seconds: TimeInterval) {
+        settleTouches()
+        UIView.animate(withDuration: seconds, delay: 0, options: .beginFromCurrentState) {
+            self.root.view.alpha = darkness
+        }
+    }
+
+    // MARK: - Touches
+
+    /// The window itself, not the view in it: a view being animated is
+    /// passed over, and the touch would reach the page below.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        isUserInteractionEnabled ? self : nil
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        fingers.formUnion(touches)
+        vigil.touched()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        fingers.subtract(touches)
+        settleTouches()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchesEnded(touches, with: event)
+    }
+
+    private func settleTouches() {
+        isUserInteractionEnabled = vigil.isAsleep || !fingers.isEmpty
+    }
+
+    // MARK: - Status bar
+
+    /// The system asks the topmost window about the status bar and the home
+    /// indicator, so what the app below wants has to be passed on.
+    private func followStatusBar() {
+        withObservationTracking {
+            root.readWishes()
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                UIView.animate(withDuration: 0.2) { self.root.setNeedsStatusBarAppearanceUpdate() }
+                self.root.setNeedsUpdateOfHomeIndicatorAutoHidden()
+                self.followStatusBar()
+            }
+        }
+    }
+}
+
+/// The black itself, and the answers about the system's own bars.
+private final class ShadeRoot: UIViewController {
+    private let vigil: Vigil
+
+    init(vigil: Vigil) {
+        self.vigil = vigil
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("ShadeRoot is created in code only")
+    }
+
+    override func loadView() {
+        view = UIView()
+        view.backgroundColor = .black
+        view.alpha = 0
+        view.accessibilityElementsHidden = true
+    }
+
+    func readWishes() {
+        _ = prefersStatusBarHidden
+        _ = preferredStatusBarStyle
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        vigil.reader.map { !$0.chromeVisible } ?? vigil.hidesStatusBar
+    }
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        vigil.reader.map { !$0.chromeVisible } ?? false
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        guard let reader = vigil.reader, !reader.overviewPresented,
+              reader.chromeColorScheme == .light else { return .lightContent }
+        return .darkContent
+    }
+
+    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
+}
+
+extension View {
+    /// `statusBarHidden` for a full screen without a `ReaderSession`. The
+    /// system only asks the topmost window, which cannot tell what is
+    /// wanted below it.
+    func statusBarHiddenUnderShade(_ hidden: Bool) -> some View {
+        statusBarHidden(hidden)
+            .onChange(of: hidden, initial: true) { Vigil.shared.hidesStatusBar = hidden }
+            .onDisappear { Vigil.shared.hidesStatusBar = false }
+    }
+}

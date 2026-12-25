@@ -17,6 +17,7 @@ struct ReaderPanel: View {
 
     @EnvironmentObject private var external: ExternalDisplayStore
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
@@ -34,7 +35,8 @@ struct ReaderPanel: View {
                 counterWidth: text.counterWidth(session.counterText),
                 chapterButtonWidth: bareArrows(low)
                     ? ReaderPanelLayout.target
-                    : text.chapterButtonWidth(ReaderControl.nextChapter.label))
+                    : text.chapterButtonWidth(ReaderControl.nextChapter.label),
+                drawerHeight: session.openDrawer?.height(low: low) ?? 0)
             panel(layout, low: low)
         }
     }
@@ -54,6 +56,12 @@ struct ReaderPanel: View {
                     .position(x: frame.midX - layout.panel.minX, y: frame.midY - layout.panel.minY)
                     // The scrubber's bubble covers the rows above it.
                     .zIndex(control == .scrubber ? 1 : 0)
+            }
+            if let drawer = session.openDrawer, let frame = layout.drawer {
+                view(for: drawer, low: low)
+                    .frame(width: frame.width, height: frame.height)
+                    .position(x: frame.midX - layout.panel.minX, y: frame.midY - layout.panel.minY)
+                    .transition(.opacity)
             }
         }
         .frame(width: layout.panel.width, height: layout.panel.height)
@@ -118,6 +126,8 @@ struct ReaderPanel: View {
             toggle(control, external.connected && on ? "tv.fill" : "tv", isOn: on) {
                 external.userEnabled.toggle()
             }
+        case .light:
+            opener(control, "sun.max", of: .light)
         case .settings:
             icon(control, "textformat.size") { session.settingsPresented = true }
         case .previousChapter:
@@ -134,6 +144,13 @@ struct ReaderPanel: View {
             counter
         case .title:
             title(oneLine: low)
+        }
+    }
+
+    @ViewBuilder
+    private func view(for drawer: ReaderDrawer, low: Bool) -> some View {
+        switch drawer {
+        case .light: ReaderLightDrawer(session: session, low: low)
         }
     }
 
@@ -156,6 +173,18 @@ struct ReaderPanel: View {
                         action: @escaping () -> Void) -> some View {
         icon(control, systemName, isOn: isOn, action: action)
             .accessibilityValue(isOn ? "オン" : "オフ")
+    }
+
+    /// Opens its drawer above the buttons, and closes it again.
+    private func opener(_ control: ReaderControl, _ systemName: String,
+                        of drawer: ReaderDrawer) -> some View {
+        let isOpen = session.openDrawer == drawer
+        return icon(control, systemName, isOn: isOpen) {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.26)) {
+                session.toggleDrawer(drawer)
+            }
+        }
+        .accessibilityAddTraits(isOpen ? .isSelected : [])
     }
 
     /// The arrow points where the chapter lies: the next one is on the left

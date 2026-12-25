@@ -5,8 +5,8 @@ import UIKit
 
 // MARK: - Public value types
 
-/// One decode: a URL at a target pixel size. Two requests that differ
-/// only in target share one byte fetch but decode separately.
+/// One decode: a URL at a target pixel size, on a paper. Two requests that
+/// differ only in target or paper share one byte fetch but decode separately.
 struct ImageRequest: Hashable, Sendable {
     enum Target: Hashable, Sendable {
         /// Pixel box; the long side comes from `DecodeMath.maxPixelSize`.
@@ -17,6 +17,9 @@ struct ImageRequest: Hashable, Sendable {
 
     var url: URL
     var target: Target
+    /// Colour of the paper: white, the picture as it came, for everything
+    /// but the reader's own pictures.
+    var tone = Tone.white
 }
 
 enum ImagePriority: Int, Comparable, Sendable {
@@ -462,8 +465,9 @@ actor ImagePipeline {
 
     /// The most detailed cached decode of `url` at any size — a stand-in
     /// while the right size is decoded, or before a view knows its size.
-    nonisolated func cachedAnySize(for url: URL) -> DecodedImage? {
-        memory.largest(for: url)
+    /// Only on the paper asked for: a white page must not flash at night.
+    nonisolated func cachedAnySize(for url: URL, on tone: Tone = .white) -> DecodedImage? {
+        memory.largest(for: url, on: tone)
     }
 
     /// A decode in memory of another rendition of the page `url` shows —
@@ -471,8 +475,8 @@ actor ImagePipeline {
     /// stand in while `url` itself loads. Memory only: never fetches, so
     /// a jump costs no extra request. Its pixels are a thumbnail's, and
     /// its size says nothing about the page's own bitmap.
-    nonisolated func cachedPlaceholder(forPage url: URL) -> DecodedImage? {
-        memory.largestOtherRendition(ofPage: url)
+    nonisolated func cachedPlaceholder(forPage url: URL, on tone: Tone = .white) -> DecodedImage? {
+        memory.largestOtherRendition(ofPage: url, on: tone)
     }
 
     /// Aspect ratio (w/h) recorded from any earlier header read of this
@@ -766,7 +770,7 @@ actor ImagePipeline {
         try await Task.detached(priority: priority.taskPriority) {
             try ImageDecoder.decode(data, target: request.target) { size in
                 ratios.record(pixelSize: size, for: request.url, generation: generation)
-            }
+            }.printed(on: request.tone)
         }.value
     }
 

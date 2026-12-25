@@ -9,6 +9,10 @@ import Foundation
 /// buttons. A screen lower than `lowScreen` (a phone on its side) puts all
 /// but the buttons into one row, or the panel would cover half the page.
 /// A row with nothing in it takes no space.
+///
+/// What a button opens inside the panel, its drawer, goes right above the
+/// buttons, so the button that closes it again stays under the thumb. On a
+/// low screen it takes the place of the upper row.
 public struct ReaderPanelLayout: Equatable, Sendable {
     /// Height of a row and least size of a button.
     public static let target: CGFloat = 44
@@ -33,6 +37,8 @@ public struct ReaderPanelLayout: Equatable, Sendable {
     /// Same coordinate space as `panel`. The title is the one control that
     /// can be missing: a low screen may have no room for it.
     public let frames: [ReaderControl: CGRect]
+    /// Where the open drawer goes; nil while none is open.
+    public let drawer: CGRect?
 
     /// - Parameters:
     ///   - screenHeight: full height of the screen, safe area included.
@@ -43,9 +49,10 @@ public struct ReaderPanelLayout: Equatable, Sendable {
     ///   - counterWidth: measured width of the counter.
     ///   - chapterButtonWidth: measured width of a chapter button, or
     ///     `target` for a bare arrow.
+    ///   - drawerHeight: height of the open drawer; 0 = none is open.
     public init(screenHeight: CGFloat, safeArea: CGRect, controls: [ReaderControl],
                 direction: ReadingDirection, titleHeight: CGFloat, counterWidth: CGFloat,
-                chapterButtonWidth: CGFloat) {
+                chapterButtonWidth: CGFloat, drawerHeight: CGFloat = 0) {
         let low = Self.isLow(screenHeight: screenHeight)
         let width = max(min(safeArea.width - 2 * Self.marginSide,
                             low ? Self.maxWidthOnLowScreen : Self.maxWidth), 0)
@@ -53,16 +60,22 @@ public struct ReaderPanelLayout: Equatable, Sendable {
                               direction: direction, titleHeight: max(titleHeight, Self.target),
                               counterWidth: counterWidth,
                               chapterButtonWidth: max(chapterButtonWidth, Self.target))
-        let rows = ((low ? [content.lowRow] : content.highRows) + content.buttonRows)
-            .filter { !$0.spans.isEmpty }
+        let drawers = drawerHeight > 0 ? [Row(height: drawerHeight, spans: [], isDrawer: true)] : []
+        let upper = low ? (drawers.isEmpty ? [content.lowRow] : []) : content.highRows
+        let rows = (upper + drawers + content.buttonRows).filter { $0.isDrawer || !$0.spans.isEmpty }
 
         let height = Self.paddingTop + rows.reduce(0) { $0 + $1.height } + Self.paddingBottom
         let panel = CGRect(x: safeArea.minX + (safeArea.width - width) / 2,
                            y: safeArea.maxY - Self.marginBottom - height,
                            width: width, height: height)
         var frames: [ReaderControl: CGRect] = [:]
+        var drawer: CGRect?
         var y = panel.minY + Self.paddingTop
         for row in rows {
+            if row.isDrawer {
+                drawer = CGRect(x: panel.minX + Self.paddingSide, y: y,
+                                width: content.width, height: row.height)
+            }
             for span in row.spans {
                 frames[span.control] = CGRect(x: panel.minX + Self.paddingSide + span.x, y: y,
                                               width: span.width, height: row.height)
@@ -71,6 +84,7 @@ public struct ReaderPanelLayout: Equatable, Sendable {
         }
         self.panel = panel
         self.frames = frames
+        self.drawer = drawer
     }
 
     public static func isLow(screenHeight: CGFloat) -> Bool {
@@ -96,6 +110,7 @@ private struct Row {
 
     var height = ReaderPanelLayout.target
     var spans: [Span]
+    var isDrawer = false
 }
 
 private struct Content {

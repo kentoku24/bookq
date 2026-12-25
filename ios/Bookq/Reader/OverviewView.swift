@@ -183,7 +183,7 @@ struct OverviewView: View {
         } label: {
             VStack(spacing: 4) {
                 RemoteImageView(url: session.thumbnailURL(ofPage: page, width: Self.thumbWidth),
-                                contentMode: .fit)
+                                contentMode: .fit, tone: session.tone)
                     .aspectRatio(ar, contentMode: .fit)
                     .background(Theme.placeholder)
                     .clipShape(frame)
@@ -260,6 +260,8 @@ struct OverviewView: View {
     /// fades the overlay out. After a jump the page underneath has already
     /// landed, so the fade reveals it in place.
     private func close() {
+        // Its keys never pass the pager, which asks this for all others.
+        guard !session.keySpentOnWaking() else { return }
         guard session.overviewPresented else { return }
         withAnimation(.easeInOut(duration: 0.2)) {
             session.overviewPresented = false

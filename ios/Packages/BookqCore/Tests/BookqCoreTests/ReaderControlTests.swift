@@ -15,17 +15,17 @@ final class ReaderControlTests: XCTestCase {
     }
 
     func testShownControlsByState() {
-        let portrait: [ReaderControl] = [.close, .overview, .settings, .scrubber, .counter, .title]
+        let portrait: [ReaderControl] = [.close, .overview, .light, .settings, .scrubber, .counter, .title]
         XCTAssertEqual(shown(), portrait)
 
         // Chapter jumps need somewhere to jump to; a phone on its side has
         // them too.
         XCTAssertEqual(shown { $0.chapterCount = 0 }, portrait)
         XCTAssertEqual(shown { $0.chapterCount = 2 },
-                       [.close, .overview, .settings, .previousChapter, .nextChapter,
+                       [.close, .overview, .light, .settings, .previousChapter, .nextChapter,
                         .scrubber, .counter, .title])
         XCTAssertEqual(shown { $0.isLandscape = true; $0.isSpread = true; $0.chapterCount = 2 },
-                       [.close, .overview, .spread, .coverAlone, .settings,
+                       [.close, .overview, .spread, .coverAlone, .light, .settings,
                         .previousChapter, .nextChapter, .scrubber, .counter, .title])
         let low = ReaderPanelLayout(screenHeight: 402,
                                     safeArea: CGRect(x: 62, y: 0, width: 750, height: 382),
@@ -37,25 +37,39 @@ final class ReaderControlTests: XCTestCase {
 
         // The spread belongs to landscape, its cover to an actual spread.
         XCTAssertEqual(shown { $0.isLandscape = true },
-                       [.close, .overview, .spread, .settings, .scrubber, .counter, .title])
+                       [.close, .overview, .spread, .light, .settings, .scrubber, .counter, .title])
         XCTAssertEqual(shown { $0.isSpread = true }, portrait)
 
         XCTAssertEqual(shown { $0.sliderMax = 0 },
-                       [.close, .overview, .settings, .counter, .title])
+                       [.close, .overview, .light, .settings, .counter, .title])
         XCTAssertEqual(shown { $0.sliderMax = 1 }, portrait)
         XCTAssertEqual(shown { $0.hasTitle = false },
-                       [.close, .overview, .settings, .scrubber, .counter])
+                       [.close, .overview, .light, .settings, .scrubber, .counter])
         XCTAssertEqual(shown { $0.hasExternalDisplay = true },
-                       [.close, .overview, .externalDisplay, .settings, .scrubber, .counter, .title])
+                       [.close, .overview, .externalDisplay, .light, .settings, .scrubber, .counter, .title])
 
-        XCTAssertEqual(shown { $0.phase = .loading }, [.close, .settings, .title])
-        XCTAssertEqual(shown { $0.phase = .loading; $0.hasTitle = false }, [.close, .settings])
+        XCTAssertEqual(shown { $0.phase = .loading }, [.close, .light, .settings, .title])
+        XCTAssertEqual(shown { $0.phase = .loading; $0.hasTitle = false }, [.close, .light, .settings])
         XCTAssertEqual(shown { $0.phase = .loading; $0.isLandscape = true; $0.isSpread = true },
-                       [.close, .spread, .coverAlone, .settings, .title])
+                       [.close, .spread, .coverAlone, .light, .settings, .title])
         for phase in [ReaderControl.State.Phase.failed, .empty] {
-            XCTAssertEqual(shown { $0.phase = phase }, [.close, .settings])
-            XCTAssertEqual(shown { $0.phase = phase; $0.chapterCount = 2 }, [.close, .settings])
+            XCTAssertEqual(shown { $0.phase = phase }, [.close, .light, .settings])
+            XCTAssertEqual(shown { $0.phase = phase; $0.chapterCount = 2 }, [.close, .light, .settings])
         }
+    }
+
+    /// Dark enough to read by is something to ask for in any state, a book
+    /// that failed to load included.
+    func testTheLightButtonIsAlwaysThere() {
+        for phase in ReaderControl.State.Phase.allCases {
+            for isLandscape in [false, true] {
+                let controls = shown { $0.phase = phase; $0.isLandscape = isLandscape }
+                XCTAssertTrue(controls.contains(.light), "\(phase), landscape \(isLandscape)")
+            }
+        }
+        XCTAssertTrue(ReaderControl.light.isButton)
+        XCTAssertEqual(ReaderControl.light.identifier, "readerLightBtn")
+        XCTAssertEqual(ReaderControl.light.label, "明るさ")
     }
 
     func testIdentifiersAndLabels() {

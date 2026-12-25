@@ -40,11 +40,12 @@ final class ReaderPanelLayoutTests: XCTestCase {
     private func layout(_ screen: Screen, _ controls: [ReaderControl]? = nil,
                         direction: ReadingDirection = .rightToLeft, titleHeight: CGFloat = 44,
                         counterWidth: CGFloat = 60,
-                        chapterButtonWidth: CGFloat = 44) -> ReaderPanelLayout {
+                        chapterButtonWidth: CGFloat = 44,
+                        drawerHeight: CGFloat = 0) -> ReaderPanelLayout {
         ReaderPanelLayout(screenHeight: screen.height, safeArea: screen.safeArea,
                           controls: controls ?? everything(on: screen), direction: direction,
                           titleHeight: titleHeight, counterWidth: counterWidth,
-                          chapterButtonWidth: chapterButtonWidth)
+                          chapterButtonWidth: chapterButtonWidth, drawerHeight: drawerHeight)
     }
 
     func testButtonsSitWithinReach() throws {
@@ -133,6 +134,38 @@ final class ReaderPanelLayoutTests: XCTestCase {
         // Nothing but buttons: no empty row above them.
         XCTAssertEqual(layout(screens[4], [.close, .settings]).panel.height, 50)
         XCTAssertEqual(layout(screens[3], [.close, .settings]).panel.height, 50)
+    }
+
+    /// 明るさ: two rows upright, one beside the other on a phone on its side.
+    func testTheLightDrawerKeepsTheButtonsInPlace() throws {
+        func buttons(_ layout: ReaderPanelLayout) -> [ReaderControl: CGRect] {
+            layout.frames.filter { $0.key.isButton && !$0.key.isChapterJump }
+        }
+        func open(_ screen: Screen) -> ReaderPanelLayout {
+            let low = ReaderPanelLayout.isLow(screenHeight: screen.height)
+            return layout(screen, drawerHeight: ReaderDrawer.light.height(low: low))
+        }
+        let high = layout(screens[3]), highOpen = open(screens[3])
+        XCTAssertEqual(high.panel.minY, 652)
+        XCTAssertEqual(highOpen.panel.minY, 564)
+        XCTAssertNil(high.drawer)
+        XCTAssertEqual(buttons(highOpen), buttons(high))
+        XCTAssertEqual(buttons(high).count, 5)
+        XCTAssertEqual(Set(highOpen.frames.keys), Set(high.frames.keys))
+        let drawer = try XCTUnwrap(highOpen.drawer)
+        XCTAssertEqual(drawer.height, 88)
+        XCTAssertEqual(drawer.maxY, try XCTUnwrap(high.frames[.light]).minY)
+        XCTAssertEqual(try XCTUnwrap(highOpen.frames[.scrubber]).maxY, drawer.minY)
+        XCTAssertTrue(highOpen.panel.contains(drawer))
+
+        let low = layout(screens[4]), lowOpen = open(screens[4])
+        XCTAssertEqual(low.panel.minY, 282)
+        XCTAssertEqual(lowOpen.panel, low.panel)
+        XCTAssertEqual(buttons(lowOpen), buttons(low))
+        XCTAssertEqual(buttons(low).count, 7)
+        XCTAssertEqual(Set(lowOpen.frames.keys), Set(buttons(low).keys), "the upper row is still there")
+        XCTAssertEqual(try XCTUnwrap(lowOpen.drawer).minY, try XCTUnwrap(low.frames[.scrubber]).minY)
+        XCTAssertEqual(try XCTUnwrap(lowOpen.drawer).height, 44)
     }
 
     func testButtonsWrapWhenTheyDoNotFit() {

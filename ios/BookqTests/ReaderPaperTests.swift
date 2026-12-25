@@ -1,0 +1,453 @@
+import BookqCore
+import os
+import SwiftUI
+import UIKit
+import XCTest
+@testable import Bookq
+
+/// The colour of the paper: which pictures get it, that every pixel is the
+/// one the tables say, and that a page changes over without going blank.
+@MainActor
+final class ReaderPaperTests: XCTestCase {
+    nonisolated private static let scope = "reader-paper.test|anon"
+    private static let night = Tone(level: 7)
+
+    private var suiteName = ""
+    private var prefs: ReaderPreferences!
+    private var progress: ReadingProgressStore!
+    private var offline: OfflineStore!
+    private var root: URL!
+    private var brightness = 1.0
+    private var opened: [(ReaderSession, ReaderPagerController)] = []
+    private var windows: [UIWindow] = []
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        suiteName = "ReaderPaperTests-\(UUID().uuidString)"
+        prefs = ReaderPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: suiteName)))
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        progress = ReadingProgressStore(scopeProvider: { Self.scope })
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true)
+        offline = OfflineStore(apiProvider: { nil }, root: root.appendingPathComponent("offline"))
+    }
+
+    override func tearDown() async throws {
+        for (session, controller) in opened {
+            controller.teardown()
+            session.close()
+        }
+        opened = []
+        for window in windows { window.isHidden = true }
+        windows = []
+        ImagePipeline.shared.reset()
+        UserDefaults().removePersistentDomain(forName: suiteName)
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+        try? FileManager.default.removeItem(at: root)
+        StubURLProtocol.reset()
+    }
+
+    // MARK: - Helpers
+
+    /// Upright stripes of equal width, one per colour.
+    nonisolated private static func png(_ colours: [UIColor], width: Int = 900, height: Int = 1200,
+                                        opaque: Bool = true) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = opaque
+        format.preferredRange = .standard
+        let size = CGSize(width: width, height: height)
+        let stripe = size.width / CGFloat(colours.count)
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            for (i, colour) in colours.enumerated() {
+                colour.setFill()
+                context.cgContext.setBlendMode(.copy)
+                context.fill(CGRect(x: CGFloat(i) * stripe, y: 0, width: stripe, height: size.height))
+            }
+        }
+    }
+
+    /// Red, green, blue and alpha at `x` (0…1) of the picture's middle row,
+    /// as they lie in memory: darkened by the alpha.
+    private func pixel(_ image: UIImage?, at x: CGFloat = 0.5) throws -> [Int] {
+        let picture = try XCTUnwrap(image?.cgImage)
+        var bytes = [UInt8](repeating: 0, count: 4)
+        let context = try XCTUnwrap(CGContext(
+            data: &bytes, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.interpolationQuality = .none
+        context.setBlendMode(.copy)
+        context.draw(picture, in: CGRect(x: -(CGFloat(picture.width) * x).rounded(.down),
+                                         y: -CGFloat(picture.height / 2),
+                                         width: CGFloat(picture.width), height: CGFloat(picture.height)))
+        return bytes.map(Int.init)
+    }
+
+    private func assert(_ colour: [Int], is expected: [Int], _ message: String = "",
+                        file: StaticString = #filePath, line: UInt = #line) {
+        for (value, wanted) in zip(colour, expected) where abs(value - wanted) > 1 {
+            XCTFail("\(colour) is not \(expected) \(message)", file: file, line: line)
+            return
+        }
+    }
+
+    private func pipeline(_ fetch: @escaping @Sendable (URL, String?) async throws -> ImageFetchResult)
+        -> ImagePipeline {
+        let pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("images"),
+                                     memoryLimitBytes: 256 * 1024 * 1024, aspectRatioFile: nil)
+        pipeline.configure(ImagePipeline.Configuration(scope: Self.scope, fetch: fetch))
+        return pipeline
+    }
+
+    /// A single-chapter book laid out in portrait, on page 1.
+    private func openReader(pages: Int, pipeline: ImagePipeline,
+                            external: ExternalDisplayStore? = nil) async throws
+        -> (ReaderSession, ReaderPagerController) {
+        let size = CGSize(width: 390, height: 844)
+        let tree = [TreeNode(name: "Book", type: "folder", children: (0..<pages).map {
+            TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
+        })]
+        let session = ReaderSession(
+            path: "Book",
+            deps: .init(api: StubURLProtocol.api(), tree: tree, progress: progress,
+                        offline: offline, originalImages: false, external: external,
+                        pipeline: pipeline, brightness: { [unowned self] in brightness }),
+            prefs: prefs)
+        let controller = ReaderPagerController(session: session, onClose: {})
+        opened.append((session, controller))
+        controller.loadViewIfNeeded()
+        session.activate()
+        await session.load(viewport: size)
+        XCTAssertEqual(session.loadState, .ready)
+        controller.view.frame = CGRect(origin: .zero, size: size)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        return (session, controller)
+    }
+
+    private func pageView(showing idx: Int, session: ReaderSession,
+                          in controller: ReaderPagerController) throws -> PageImageView {
+        let url = try XCTUnwrap(session.pageURL(idx))
+        return try XCTUnwrap(controller.pagerScrollView.subviews
+            .compactMap { $0 as? SpreadView }
+            .flatMap { $0.subviews.compactMap { $0 as? PageImageView } }
+            .first { $0.request?.url == url })
+    }
+
+    private func show(_ view: some View) throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = UIHostingController(rootView: view)
+        window.isHidden = false
+        window.layoutIfNeeded()
+        windows.append(window)
+    }
+
+    /// The levels at which `ImagePipeline.shared` holds a bitmap of `url`.
+    private func levels(_ url: URL) -> Set<Int> {
+        Set(Tone.levels.filter {
+            ImagePipeline.shared.cachedAnySize(for: url, on: Tone(level: $0)) != nil
+        })
+    }
+
+    // MARK: - Pixels
+
+    func testPagesAreDrawnInThePaperColour() async throws {
+        let png = Self.png([.white, .black])
+        let pipeline = pipeline { _, _ in .data(png, etag: nil) }
+        let url = try XCTUnwrap(URL(string: "http://unit.test/image/Book/p00.png"))
+        let box = ImageRequest.Target.fit(width: 384, height: 512)
+
+        let dark = try await pipeline.image(ImageRequest(url: url, target: box, tone: Self.night))
+        assert(try pixel(dark.image, at: 0.25), is: [130, 113, 89, 255])
+        assert(try pixel(dark.image, at: 0.75), is: [9, 7, 5, 255])
+        let plain = try await pipeline.image(ImageRequest(url: url, target: box))
+        XCTAssertEqual(try pixel(plain.image, at: 0.25), [255, 255, 255, 255])
+        XCTAssertEqual(try pixel(plain.image, at: 0.75), [0, 0, 0, 255])
+        XCTAssertEqual(dark.pixelSize, plain.pixelSize)
+    }
+
+    /// What was see-through stays so, and what is half there is paper too.
+    func testTransparentPicturesStayTransparent() async throws {
+        let png = Self.png([.white, .clear, UIColor(white: 1, alpha: 0.5)], opaque: false)
+        let pipeline = pipeline { _, _ in .data(png, etag: nil) }
+        let url = try XCTUnwrap(URL(string: "http://unit.test/image/Book/p00.png"))
+        let image = try await pipeline.image(ImageRequest(
+            url: url, target: .fit(width: 384, height: 512), tone: Self.night)).image
+        assert(try pixel(image, at: 1 / 6), is: [130, 113, 89, 255])
+        assert(try pixel(image, at: 3 / 6), is: [0, 0, 0, 0])
+        assert(try pixel(image, at: 5 / 6), is: [65, 57, 45, 128])
+    }
+
+    // MARK: - Which pictures
+
+    func testOnlyTheReadersOwnPicturesAreTinted() async throws {
+        let png = Self.png([.white])
+        let fetched = OSAllocatedUnfairLock(initialState: [URL]())
+        /// The scope is new every time: nothing comes from an earlier run.
+        func serve() {
+            ImagePipeline.shared.configure(ImagePipeline.Configuration(
+                scope: "\(Self.scope)|\(UUID().uuidString)",
+                fetch: { url, _ in
+                    fetched.withLock { $0.append(url) }
+                    return .data(png, etag: nil)
+                }))
+        }
+        /// Every picture fetched since `count`: pages, or thumbnails.
+        func pages(since count: Int = 0) -> [URL] {
+            fetched.withLock { Array($0.dropFirst(count)) }.filter { !$0.path.hasPrefix("/thumb/") }
+        }
+        func thumbs(since count: Int = 0) -> [URL] {
+            fetched.withLock { Array($0.dropFirst(count)) }.filter { $0.path.hasPrefix("/thumb/") }
+        }
+        func arrived(_ urls: [URL], atLeast count: Int) -> Bool {
+            urls.count >= count && urls.allSatisfy { !levels($0).isEmpty }
+        }
+
+        // The reader: the page, the ones fetched ahead, the bubble, the list.
+        serve()
+        prefs.paper = .night
+        let external = ExternalDisplayStore()
+        let (session, controller) = try await openReader(pages: 9, pipeline: .shared,
+                                                         external: external)
+        XCTAssertEqual(session.pageRequest(0)?.tone, Self.night)
+        let read = await eventually { arrived(pages(), atLeast: 4) }
+        XCTAssertTrue(read, "\(pages())")
+        for url in pages() { XCTAssertEqual(levels(url), [7], url.path) }
+        assert(try pixel(pageView(showing: 0, session: session, in: controller).displayedImage),
+               is: [130, 113, 89])
+
+        try show(ReaderScrubber(session: session).bubble(for: 1))
+        let bubbled = await eventually { arrived(thumbs(), atLeast: 1) }
+        XCTAssertTrue(bubbled)
+        let bubble = thumbs()
+        for url in bubble { XCTAssertEqual(levels(url), [7], "bubble \(url)") }
+        try show(OverviewView(session: session))
+        let listed = await eventually { arrived(thumbs(), atLeast: bubble.count + 4) }
+        XCTAssertTrue(listed)
+        for url in thumbs() { XCTAssertEqual(levels(url), [7], "list \(url)") }
+
+        // Zoomed in, a page asks again for a sharper decode.
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: try XCTUnwrap(session.pageURL(8)),
+                                     target: .fit(width: 128, height: 128), tone: session.tone),
+                        pipeline: .shared, priority: .high)
+        let shown = await eventually { view.displayedImage != nil }
+        XCTAssertTrue(shown)
+        let width = try XCTUnwrap(view.displayedImage?.cgImage?.width)
+        view.setResolutionFactor(2.5)
+        let sharper = await eventually { (view.displayedImage?.cgImage?.width ?? 0) > width }
+        XCTAssertTrue(sharper)
+        assert(try pixel(view.displayedImage), is: [130, 113, 89])
+
+        // The same page on the external display.
+        let page = try XCTUnwrap(session.pageURL(0))
+        XCTAssertEqual(levels(page), [7])
+        try show(ExternalReaderView(p: try XCTUnwrap(external.presentation)))
+        let projected = await eventually { levels(page).count == 2 }
+        XCTAssertTrue(projected)
+        XCTAssertEqual(levels(page), [0, 7])
+
+        // The shelf, with the setting still at night.
+        let model = AppModel()
+        model.config.serverURLString = "http://127.0.0.1:9"
+        model.configureAPI()
+        serve()
+        StubURLProtocol.handler = { request in
+            guard request.url?.path == "/api/v1/tree" else {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            return StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [
+                ["name": "作品A", "type": "folder", "thumb": "p1.png",
+                 "children": [["name": "p1.png", "type": "image"],
+                              ["name": "p2.png", "type": "image"]]],
+            ]])
+        }
+        let library = LibraryStore(api: StubURLProtocol.api(host: "paper-\(UUID().uuidString).test"))
+        await library.load()
+        let node = try XCTUnwrap(library.node(at: "作品A"))
+        var count = fetched.withLock { $0.count }
+        try show(FolderTileView(path: "作品A", node: node).environmentObject(model))
+        let covered = await eventually { arrived(thumbs(since: count), atLeast: 1) }
+        XCTAssertTrue(covered)
+        for url in thumbs(since: count) { XCTAssertEqual(levels(url), [0], "cover") }
+
+        serve()
+        count = fetched.withLock { $0.count }
+        progress.record(path: "作品A", page: 1, total: 2)
+        let visibility = VisibilityStore(apiProvider: { nil })
+        visibility.showAll = true
+        try show(ContinueShelf(library: library)
+            .environmentObject(model).environmentObject(progress)
+            .environmentObject(visibility).environmentObject(model.online))
+        let continued = await eventually { arrived(thumbs(since: count), atLeast: 1) }
+        XCTAssertTrue(continued)
+        for url in thumbs(since: count) { XCTAssertEqual(levels(url), [0], "card") }
+
+        // The page of a paired reader.
+        count = fetched.withLock { $0.count }
+        let key = "test.pair.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        try show(PairedReaderView()
+            .environmentObject(try await pairReading(key: key)).environmentObject(model))
+        let paired = await eventually { arrived(pages(since: count), atLeast: 1) }
+        XCTAssertTrue(paired)
+        for url in pages(since: count) { XCTAssertEqual(levels(url), [0], "paired") }
+    }
+
+    /// A pair with a book open, as the server would bring it there.
+    private func pairReading(key: String) async throws -> PairStore {
+        let link = FakeTransport()
+        let pair = PairStore(url: { URL(string: "ws://test/ws/reader-sync") }, token: { "tok" },
+                             transportFactory: { link }, persistKey: { key })
+        func send(_ frame: [String: Any]) async throws {
+            await link.emit(String(decoding: try JSONSerialization.data(withJSONObject: frame),
+                                   as: UTF8.self))
+        }
+        var cases = URL(fileURLWithPath: #filePath)
+        for _ in 0..<3 { cases.deleteLastPathComponent() }
+        cases.appendPathComponent("tests/fixtures/reader_sync_cases.json")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cases))
+            as? [String: Any])
+        let first = try XCTUnwrap((fixture["manifestDigestCases"] as? [[String: Any]])?.first)
+        var manifest = try XCTUnwrap(first["manifest"] as? [String: Any])
+        manifest["digest"] = first["expectDigest"]
+
+        let creation = Task { try await pair.create() }
+        try await send(["v": 1, "type": "HELLO"])
+        var sent: [String] = []
+        for _ in 0..<200 where sent.isEmpty {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            sent = await link.sent()
+        }
+        let create = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(try XCTUnwrap(sent.first).utf8)) as? [String: Any])
+        try await send(["v": 1, "type": "ACK", "requestId": try XCTUnwrap(create["requestId"]),
+                        "request": "CREATE",
+                        "data": ["sessionId": "s1", "memberId": "m1", "role": "leader",
+                                 "resumeToken": "rt1", "code": "123456"]])
+        try await creation.value
+        try await send(["v": 1, "type": "MANIFEST", "kind": "manifest-chunk", "sessionId": "s1",
+                        "workEpoch": 1, "manifestVersion": 1,
+                        "digest": try XCTUnwrap(first["expectDigest"]), "index": 0, "count": 1,
+                        "data": String(decoding: try JSONSerialization.data(withJSONObject: manifest),
+                                       as: UTF8.self)])
+        try await send(["v": 1, "type": "STATE", "sessionId": "s1", "revision": 5, "workEpoch": 1,
+                        "manifestVersion": 1, "phase": "reading", "spreadId": "s0", "offset": 1,
+                        "leaderSide": "right", "dataPlane": "server-ws",
+                        "presence": [String: Any]()])
+        let reading = await eventually { pair.projection?.ref != nil }
+        XCTAssertTrue(reading)
+        return pair
+    }
+
+    // MARK: - Changing over
+
+    func testABrightnessChangeRedrawsTheShownPage() async throws {
+        let png = Self.png([.white])
+        StubURLProtocol.handler = { request in
+            request.url?.path.hasPrefix("/view/Book/") == true
+                ? StubURLProtocol.Response(status: 200, body: png, headers: ["ETag": "\"e1\""])
+                : StubURLProtocol.Response(status: 404, body: Data())
+        }
+        let api = StubURLProtocol.api()
+        let pipeline = pipeline { try await api.imageFetch(url: $0, ifNoneMatch: $1) }
+        let (session, controller) = try await openReader(pages: 3, pipeline: pipeline)
+        let view = try pageView(showing: 0, session: session, in: controller)
+        let loaded = await eventually {
+            view.displayedImage != nil && (0..<3).allSatisfy {
+                session.pageRequest($0).flatMap(pipeline.cached) != nil
+            }
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(session.tone.level, 1)
+        assert(try pixel(view.displayedImage), is: [253, 250, 243])
+        await settle()
+        let requests = StubURLProtocol.requests.count
+        XCTAssertGreaterThanOrEqual(requests, 3)
+
+        // Every picture the page is given from here on.
+        var given: [UIImage?] = []
+        let canvas = try XCTUnwrap(view.subviews.lazy.compactMap { $0 as? UIImageView }
+            .first { $0.image === view.displayedImage })
+        let watch = canvas.observe(\.image, options: [.new]) { canvas, _ in
+            MainActor.assumeIsolated { given.append(canvas.image) }
+        }
+        defer { watch.invalidate() }
+
+        brightness = 0.05
+        let white = view.displayedImage
+        NotificationCenter.default.post(name: UIScreen.brightnessDidChangeNotification, object: nil)
+        XCTAssertEqual(session.tone.level, 8)
+        XCTAssertTrue(view.displayedImage === white, "the old page left before the new one was there")
+        let darkened = await eventually { view.displayedImage !== white }
+        XCTAssertTrue(darkened)
+        assert(try pixel(view.displayedImage), is: [106, 91, 70])
+
+        let dark = view.displayedImage
+        session.setPaper(.night)
+        XCTAssertTrue(view.displayedImage === dark)
+        let atNight = await eventually { view.displayedImage !== dark }
+        XCTAssertTrue(atNight)
+        assert(try pixel(view.displayedImage), is: [130, 113, 89])
+
+        await settle()
+        XCTAssertGreaterThanOrEqual(given.count, 2, "the changes were not seen")
+        XCTAssertFalse(given.contains { $0 == nil }, "the page was blank in between")
+        XCTAssertEqual(StubURLProtocol.requests.count, requests, "a page was fetched again")
+        XCTAssertTrue(try pageView(showing: 0, session: session, in: controller) === view)
+
+        // Nothing follows the screen once the reader is closed.
+        session.setPaper(.auto)
+        let last = session.tone
+        session.close()
+        brightness = 1
+        NotificationCenter.default.post(name: UIScreen.brightnessDidChangeNotification, object: nil)
+        XCTAssertEqual(session.tone, last)
+    }
+
+    // MARK: - Around the pages
+
+    func testTheWhiteCanvasTakesThePaperColour() async throws {
+        func colour(_ colour: UIColor?) throws -> [Int] {
+            var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
+            XCTAssertTrue(try XCTUnwrap(colour).getRed(&red, green: &green, blue: &blue, alpha: nil))
+            return [red, green, blue].map { Int(($0 * 255).rounded()) }
+        }
+        let expected: [(level: Int, canvas: [Int], scheme: ColorScheme)] = [
+            (0, [255, 255, 255], .light), (4, [202, 186, 160], .light), (5, [178, 160, 133], .dark),
+        ]
+        for (level, canvas, scheme) in expected {
+            let tone = Tone(level: level)
+            XCTAssertEqual(try colour(ReaderBackground.white.uiColor(on: tone)), canvas)
+            XCTAssertEqual(ReaderBackground.white.chromeColorScheme(on: tone), scheme, "level \(level)")
+        }
+        for level in Tone.levels {
+            let tone = Tone(level: level)
+            XCTAssertEqual(ReaderBackground.white.chromeColorScheme(on: tone),
+                           level <= 4 ? .light : .dark, "level \(level)")
+            XCTAssertEqual(try colour(ReaderBackground.black.uiColor(on: tone)), [0, 0, 0])
+            XCTAssertEqual(try colour(ReaderBackground.gray.uiColor(on: tone)), [43, 43, 43])
+            XCTAssertEqual(ReaderBackground.black.chromeColorScheme(on: tone), .dark)
+            XCTAssertEqual(ReaderBackground.gray.chromeColorScheme(on: tone), .dark)
+        }
+
+        // The pager's own surfaces, and the scheme the chrome asks for.
+        let pipeline = pipeline { _, _ in throw URLError(.notConnectedToInternet) }
+        let (session, controller) = try await openReader(pages: 3, pipeline: pipeline)
+        session.setBackground(.white)
+        session.setPaper(.night)
+        XCTAssertEqual(session.chromeColorScheme, .dark)
+        controller.apply(background: .white, tone: session.tone)
+        XCTAssertEqual(try colour(controller.leftCurtain.backgroundColor), [130, 113, 89])
+        XCTAssertEqual(try colour(controller.rightCurtain.backgroundColor), [130, 113, 89])
+        session.setPaper(.white)
+        XCTAssertEqual(session.chromeColorScheme, .light)
+        session.setBackground(.black)
+        XCTAssertEqual(session.chromeColorScheme, .dark)
+    }
+}

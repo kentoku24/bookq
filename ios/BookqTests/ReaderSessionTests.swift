@@ -650,6 +650,23 @@ final class ReaderSessionTests: XCTestCase {
         await waitUntil(timeout: 4) { s.chapterBanner == nil }
     }
 
+    /// The button that opens a drawer closes it, and a chrome that comes
+    /// back does so without one.
+    func testADrawerClosesWithItsButtonAndWithTheChrome() async {
+        let s = await loaded("Other")
+        XCTAssertNil(s.openDrawer)
+        s.toggleDrawer(.light)
+        XCTAssertEqual(s.openDrawer, .light)
+        s.toggleDrawer(.light)
+        XCTAssertNil(s.openDrawer)
+
+        s.toggleDrawer(.light)
+        s.toggleChrome()
+        s.toggleChrome()
+        XCTAssertTrue(s.chromeVisible)
+        XCTAssertNil(s.openDrawer)
+    }
+
     func testScrubAndChapterJumpsKeepChrome() async {
         let s = await loaded("Lib/Series/ch1")
         XCTAssertEqual(s.sliderMax, 2)
@@ -1208,6 +1225,7 @@ final class ReaderSessionTests: XCTestCase {
     // MARK: - Image requests
 
     func testPageRequestRoundsDecodeBoxUpTo128() async throws {
+        prefs.paper = .white
         let s = await loaded("Other")
         s.setDisplayScale(3)
         let url = try XCTUnwrap(s.pageURL(0))

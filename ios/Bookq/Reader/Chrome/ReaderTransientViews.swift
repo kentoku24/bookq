@@ -64,7 +64,7 @@ struct ReaderTransientLayer: View {
             // The banner is visual only; VoiceOver users hear the change.
             if let title { AccessibilityNotification.Announcement(title).post() }
         }
-        .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
+        .environment(\.colorScheme, session.chromeColorScheme)
         .tint(Theme.accent)
     }
 

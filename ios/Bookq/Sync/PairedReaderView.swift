@@ -21,7 +21,7 @@ struct PairedReaderView: View {
                 Color.black
                 content(in: geo.size)
             }
-            .statusBarHidden(!showChrome)
+            .statusBarHiddenUnderShade(!showChrome)
             .overlay(alignment: .top) { if showChrome { chrome } }
         }
         // Full-screen geometry (ReaderView parity): pages use every point

@@ -108,8 +108,6 @@ struct ReaderPreferencesSections: View {
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("readerPrefBackground")
-            Toggle("読書中は画面を消灯しない", isOn: keepScreenOnBinding)
-                .accessibilityIdentifier("readerPrefKeepScreenOn")
         } header: {
             Text("表示")
         }
@@ -158,15 +156,6 @@ struct ReaderPreferencesSections: View {
         return Binding(get: { prefs.background },
                        set: { bg in
                            if let session { session.setBackground(bg) } else { prefs.background = bg }
-                       })
-    }
-
-    private var keepScreenOnBinding: Binding<Bool> {
-        let prefs = prefs
-        let session = session
-        return Binding(get: { prefs.keepScreenOn },
-                       set: { on in
-                           if let session { session.setKeepScreenOn(on) } else { prefs.keepScreenOn = on }
                        })
     }
 }

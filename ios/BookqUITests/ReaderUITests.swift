@@ -471,4 +471,26 @@ final class ReaderUITests: XCTestCase {
         app.typeKey("g", modifierFlags: .shift)
         app.assertGone(overview, within: 10, "Shift+G did not close the overview")
     }
+    /// Left alone, the reader goes dark. What ends the dark — a touch or a
+    /// key — does nothing else; the next one works.
+    func testTheTouchThatWakesTheScreenTurnsNothing() throws {
+        try startOver(extraArguments: ["-idleSeconds", "10"])
+        openVol1Reader()
+        let awake = try Display.luminance()
+        XCTAssertGreaterThan(awake, 0.005, "nothing to compare with")
+
+        try Display.waitForDark(comparedTo: awake, within: 40, "never went dark")
+        tap(atX: 0.15)
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+
+        // Compared with the same picture: a new one may already be dark.
+        try Display.waitForDark(comparedTo: awake, within: 40, "did not go dark again")
+        app.typeKey(.leftArrow, modifierFlags: [])
+        app.typeKey(.leftArrow, modifierFlags: [])
+        let endCard = element("readerEndCard")
+        XCTAssertFalse(endCard.waitForExistence(timeout: 2), "the first key turned the page too")
+        expectCounter("3 / 3")
+        XCTAssertFalse(endCard.exists)
+    }
 }

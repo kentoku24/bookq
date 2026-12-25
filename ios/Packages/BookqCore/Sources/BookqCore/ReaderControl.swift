@@ -11,6 +11,7 @@
     case spread = "readerSpreadToggle"
     case coverAlone = "readerOffsetToggle"
     case externalDisplay = "readerExternalBtn"
+    case light = "readerLightBtn"
     case settings = "readerSettingsBtn"
     case previousChapter = "readerPrevChapterBtn"
     case nextChapter = "readerNextChapterBtn"
@@ -29,6 +30,7 @@
         case .spread: return "見開き表示"
         case .coverAlone: return "表紙を単独で表示"
         case .externalDisplay: return "外部ディスプレイに表示"
+        case .light: return "明るさ"
         case .settings: return "読書設定"
         case .previousChapter: return "前の章"
         case .nextChapter: return "次の章"
@@ -92,7 +94,7 @@ extension ReaderControl {
     private func isShown(in state: State) -> Bool {
         let isReady = state.phase == .ready
         switch self {
-        case .close, .settings: return true
+        case .close, .light, .settings: return true
         case .overview, .counter: return isReady
         case .spread: return state.isLandscape
         case .coverAlone: return state.isLandscape && state.isSpread
