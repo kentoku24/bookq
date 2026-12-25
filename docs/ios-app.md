@@ -59,6 +59,9 @@ SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode �
 swift test --package-path ios/Packages/BookqCore
 ```
 
+`Bookq` スキームには入っていないので、CI では `ios-test` がシミュレータの準備より先に
+この `swift test` を走らせる（`.github/workflows/ios.yml` の "Run BookqCore tests"）。
+
 ドメインのテストは言語共通テストケース（`api/vectors/*.json`、#280）を
 `TestRepo` 経由の `#filePath` 相対パスで読む。Linux でも通ること
 （CryptoKit/`CGFloat` を使わず純粋 Swift のみ）が条件。
@@ -1140,4 +1143,4 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   ならテストはスキップされる（`#available` は実行時ガードのみで
   コンパイルには SDK 自体が必要）。イメージが再指向・退行した場合の
   安全網としてゲートは残してある。
-  ローカル再現は `.github/scripts/ios-ui-test.sh`。
+  ローカル再現は `.github/scripts/ios-ui-test.sh`（BookqCore は別に `swift test`）。
