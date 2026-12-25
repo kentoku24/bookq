@@ -3,8 +3,10 @@
 //!
 //! The server does not know what an item means. An item is a key, a JSON value
 //! (or `null` once removed) and the time the reader set it; the newer one
-//! wins, so any device can send what it has in any order. `rev` counts writes,
-//! which lets a device ask only for what changed since it last looked.
+//! wins, so any device can send what it has in any order. `rev` numbers the
+//! writes, which lets a device ask only for what changed since it last looked.
+//! It is never behind the clock: a database that is lost or set back to a backup
+//! goes on where no device has been yet.
 //!
 //! Its own SQLite file rather than a table in the user-state DB: that schema
 //! is shared and versioned, and losing bookmarks must never be able to take
@@ -119,6 +121,7 @@ impl Store {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut rev = Self::rev(&tx, user)?;
+        let now = (now_secs() * 1000.0) as i64;
         let mut newer = Vec::new();
         for item in items {
             let have: Option<(Option<String>, i64)> = tx
@@ -137,7 +140,7 @@ impl Store {
                 // The same write sent twice is not a change.
                 Some((value, ts)) if ts == item.ts && value == item.value => {}
                 _ => {
-                    rev += 1;
+                    rev = (rev + 1).max(now);
                     tx.execute(
                         "INSERT INTO items (user_key, key, value, ts, rev) VALUES (?1, ?2, ?3, ?4, ?5) \
                          ON CONFLICT (user_key, key) DO UPDATE \
@@ -329,6 +332,64 @@ mod tests {
         let (rev, _) = s.put("a", &all).unwrap().unwrap();
         assert_eq!(s.since("a", rev + 1).unwrap(), (rev, all.to_vec()));
         assert_eq!(s.since("a", rev).unwrap(), (rev, vec![]));
+    }
+
+    #[test]
+    fn a_device_misses_nothing_when_the_database_starts_over() {
+        let write = |s: &Store, key: &str| {
+            let (rev, _) = s.put("a", &[item(key, Some("1"), 1)]).unwrap().unwrap();
+            rev
+        };
+        let keys = |s: &Store, since: i64| -> Vec<String> {
+            let items = s.since("a", since).unwrap().1;
+            items.into_iter().map(|i| i.key).collect()
+        };
+        let s = store("lost");
+        for key in ["1", "2", "3"] {
+            write(&s, key);
+        }
+        let backup = s.path.with_extension("backup");
+        let copy = |from: &Path, to: &Path| {
+            Connection::open(from)
+                .unwrap()
+                .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+                .unwrap();
+        };
+        copy(&s.path, &backup);
+        write(&s, "4");
+        let known = s.since("a", 0).unwrap().0;
+
+        // Other devices have written more than this one ever saw by the time it asks.
+        let lost = store("lost-anew");
+        let more: Vec<_> = (0..9).map(|i| format!("new {i}")).collect();
+        more.iter().for_each(|key| {
+            write(&lost, key);
+        });
+        assert_eq!(keys(&lost, known), more);
+
+        let set_back = store("lost-set-back");
+        std::fs::create_dir_all(set_back.path.parent().unwrap()).unwrap();
+        copy(&backup, &set_back.path);
+        more.iter().for_each(|key| {
+            write(&set_back, key);
+        });
+        assert_eq!(keys(&set_back, known), more);
+        // One that knew less than the backup is told the rest of it, too.
+        assert_eq!(keys(&set_back, 0).len(), 3 + more.len());
+    }
+
+    #[test]
+    fn writes_are_told_apart_whatever_the_clock_says() {
+        let s = store("clock");
+        // Longer ago than the last write, as far as the clock goes.
+        let ahead = 4_000_000_000_000;
+        s.put("a", &[item("x", Some("1"), 1)]).unwrap();
+        let conn = s.connect().unwrap();
+        conn.execute("UPDATE items SET rev = ?1", [ahead]).unwrap();
+        let two = [item("y", Some("1"), 1), item("z", Some("1"), 1)];
+        let (rev, _) = s.put("a", &two).unwrap().unwrap();
+        assert_eq!(rev, ahead + 2);
+        assert_eq!(s.since("a", ahead + 1).unwrap().1, two[1..]);
     }
 
     #[test]
