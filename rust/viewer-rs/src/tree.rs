@@ -14,7 +14,7 @@
 //! interned once per build (`Interner`) and shared via `Arc<str>`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 
 use bookq_core::{self, ComicRec, FsDir};
 
-use crate::serve::{list_archive_entries, suffix_is_epub};
+use crate::serve::{read_archive_entries, suffix_is_epub};
 
 const ARCHIVE_TREE_MAX_DEPTH: usize = 32;
 
@@ -33,6 +33,9 @@ const ARCHIVE_TREE_MAX_DEPTH: usize = 32;
 #[derive(Default)]
 pub struct Interner {
     map: HashMap<Box<str>, Arc<str>>,
+    /// The archives and PDFs that could not be read: the tree does not show what is
+    /// in them.
+    pub unread: Vec<PathBuf>,
 }
 
 impl Interner {
@@ -345,14 +348,12 @@ fn archive_entries_cost(entries: &[Arc<str>]) -> usize {
     entries.iter().map(|e| e.len() + 16).sum()
 }
 
-pub(crate) fn cached_archive_entries(path: &Path) -> ArchiveEntries {
+/// `None` when the archive cannot be read just now. That is not kept: it would be
+/// empty for as long as the file stays as it is.
+pub(crate) fn cached_archive_entries(path: &Path) -> Option<ArchiveEntries> {
     let Some(key) = archive_list_key(path) else {
-        return Arc::new(
-            list_archive_entries(path)
-                .into_iter()
-                .map(Arc::from)
-                .collect(),
-        );
+        let entries = read_archive_entries(path)?;
+        return Some(Arc::new(entries.into_iter().map(Arc::from).collect()));
     };
     if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
         if let Some(hit) = memo.map.get(&key).cloned() {
@@ -360,11 +361,11 @@ pub(crate) fn cached_archive_entries(path: &Path) -> ArchiveEntries {
                 let k = memo.lru.remove(pos).unwrap();
                 memo.lru.push_back(k);
             }
-            return hit;
+            return Some(hit);
         }
     }
     let entries: ArchiveEntries = Arc::new(
-        list_archive_entries(path)
+        read_archive_entries(path)?
             .into_iter()
             .map(Arc::from)
             .collect(),
@@ -372,7 +373,7 @@ pub(crate) fn cached_archive_entries(path: &Path) -> ArchiveEntries {
     let cost = archive_entries_cost(&entries);
     if let Ok(mut memo) = ARCHIVE_LIST_MEMO.lock() {
         if let Some(existing) = memo.map.get(&key) {
-            return existing.clone();
+            return Some(existing.clone());
         }
         memo.map.insert(key.clone(), entries.clone());
         memo.lru.push_back(key);
@@ -388,7 +389,7 @@ pub(crate) fn cached_archive_entries(path: &Path) -> ArchiveEntries {
             }
         }
     }
-    entries
+    Some(entries)
 }
 
 /// Drop every cached listing for one library path (all stat generations).
@@ -462,6 +463,10 @@ fn possible_rar_volume(path: &Path) -> bool {
 /// `_scan_archive_node` — virtual folder for ZIP/CBZ/RAR/EPUB.
 fn archive_node(path: &Path, aname: &str, interner: &mut Interner) -> Node {
     let inner = cached_archive_entries(path);
+    if inner.is_none() {
+        interner.unread.push(path.to_path_buf());
+    }
+    let inner = inner.unwrap_or_default();
     if suffix_is_epub(aname) {
         let children: Vec<Node> = inner.iter().map(|n| image_node(n, interner)).collect();
         let thumb = inner.first().map(|s| interner.intern(s));
@@ -492,7 +497,11 @@ fn archive_node(path: &Path, aname: &str, interner: &mut Interner) -> Node {
 
 /// `_scan_pdf_node` — virtual folder with `p%03d.png` synthetic page names.
 fn pdf_node(path: &Path, pname: &str, interner: &mut Interner) -> Node {
-    let count = bookq_core::pdf_page_count(path);
+    let count = bookq_core::pdf_pages(path);
+    if count.is_none() {
+        interner.unread.push(path.to_path_buf());
+    }
+    let count = count.unwrap_or(0);
     let children: Vec<Node> = (0..count)
         .map(|i| image_node(&format!("p{:03}.png", i + 1), interner))
         .collect();
@@ -578,6 +587,25 @@ fn invalidate_media_memos(path: &Path) {
     }
 }
 
+/// Put back what was in the folders of `closed` at the last scan. Whoever is reading
+/// there would lose their place, and a chapter less makes another book.
+pub fn keep_closed(fs: &mut FsDir, base: &Path, closed: &[PathBuf], last: &FsDir) {
+    for path in closed {
+        let Some(rel) = path.strip_prefix(base).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        let (parent, leaf) = split_rel_parent(rel);
+        let Some(known) = find_fs_dir(last, rel).cloned() else {
+            continue;
+        };
+        if let Some(dir) = find_fs_dir_mut(fs, parent) {
+            dir.subdirs.push((leaf.to_string(), known));
+            dir.subdirs
+                .sort_by(|(a, _), (b, _)| bookq_core::natural_cmp(a, b));
+        }
+    }
+}
+
 /// Refresh one library-relative physical path inside a cached `FsDir`
 /// skeleton. `rel` may name either a directory or a file. The directory's
 /// subtree is fully rescanned; a file causes its parent level to be
@@ -592,9 +620,11 @@ fn invalidate_media_memos(path: &Path) {
 pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
     let rel = rel.trim_matches('/');
     if rel.is_empty() {
-        let Some(fs) = bookq_core::scan_fs(base) else {
+        let scan = bookq_core::scan_fs_report(base);
+        let Some(scan) = scan.filter(|scan| scan.closed.is_empty()) else {
             return false;
         };
+        let fs = scan.tree;
         // An explicit whole-tree scoped refresh is authoritative for the
         // media it is about to reassemble. Stat-keyed memos otherwise cannot
         // notice byte replacements that preserved both mtime and size.
@@ -644,6 +674,8 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
     parent.archives = level.archives;
     parent.pdfs = level.pdfs;
 
+    // With a gap in it the full scan knows what to keep.
+    let is_whole = |scan: &bookq_core::FsScan| !scan.has_symlinked_dirs && scan.closed.is_empty();
     let mut old: HashMap<String, FsDir> = std::mem::take(&mut parent.subdirs).into_iter().collect();
     let mut subdirs = Vec::with_capacity(level.dirs.len());
     for name in level.dirs {
@@ -654,7 +686,7 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
         let child = if name == leaf {
             let scan = bookq_core::scan_fs_report(&child_path);
             match scan {
-                Some(scan) if !scan.has_symlinked_dirs => Some(scan.tree),
+                Some(scan) if is_whole(&scan) => Some(scan.tree),
                 _ => return false,
             }
         } else if let Some(cached) = old.remove(&name) {
@@ -666,7 +698,7 @@ pub fn refresh_fs_path(root: &mut FsDir, base: &Path, rel: &str) -> bool {
             // first-seen problem, so fall back instead of guessing.
             let scan = bookq_core::scan_fs_report(&child_path);
             match scan {
-                Some(scan) if !scan.has_symlinked_dirs => Some(scan.tree),
+                Some(scan) if is_whole(&scan) => Some(scan.tree),
                 _ => return false,
             }
         };
@@ -1406,6 +1438,33 @@ mod tests {
     // ── single-child flatten (AGENTS.md / scanner.py contract) ─────────
     // A folder with NO own media and exactly ONE subdir is hoisted: its
     // children move up with "parent/child" names, recursively.
+
+    #[test]
+    fn an_archive_older_than_the_clock_is_listed() {
+        let dir = std::env::temp_dir().join(format!("bookq-tree-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("a.zip");
+        crate::thumbs::tests::write_zip(&zip, &[("1.png", b"x".to_vec())]);
+        let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+        let file = std::fs::File::options().write(true).open(&zip).unwrap();
+        file.set_modified(old).unwrap();
+        let entries = cached_archive_entries(&zip);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(entries.map(|e| e.len()), Some(1));
+    }
+
+    #[test]
+    fn an_archive_that_opens_and_cannot_be_read_is_not_empty() {
+        let dir = std::env::temp_dir().join(format!("bookq-tree-eio-{}", std::process::id()));
+        for name in ["a.zip", "a.cbz", "a.epub", "a.rar", "a.cbr"] {
+            // A folder opens as a file does and gives an error when read, like a
+            // share that has been cut.
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            assert_eq!(cached_archive_entries(&path), None, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn flatten_collapses_single_child_chain_to_leaf() {

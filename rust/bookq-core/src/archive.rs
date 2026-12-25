@@ -1260,7 +1260,7 @@ fn find_sfx(path: &Path) -> Result<(u8, u64), ()> {
             match f.read(&mut chunk[got..]) {
                 Ok(0) => break,
                 Ok(k) => got += k,
-                Err(_) => break,
+                Err(_) => return Err(()),
             }
         }
         if got == 0 {

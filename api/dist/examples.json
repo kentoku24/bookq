@@ -685,7 +685,7 @@
       "name": "default",
       "summary": "しおり 1 件と、消されたしおり 1 件",
       "value": {
-        "rev": 3,
+        "rev": 1716000100250,
         "items": [
           {
             "key": "mark/潮風の町 第1巻/012.jpg",
@@ -710,7 +710,7 @@
       "name": "empty",
       "summary": "新しいものなし",
       "value": {
-        "rev": 3,
+        "rev": 1716000100250,
         "items": []
       }
     },
@@ -780,7 +780,7 @@
       "name": "default",
       "summary": "すべて受理",
       "value": {
-        "rev": 4,
+        "rev": 1716000200500,
         "items": []
       }
     },

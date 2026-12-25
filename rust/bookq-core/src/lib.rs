@@ -27,7 +27,7 @@ pub use archive::{
 pub use meta::{meta_walk, parse_metadata_batch, ComicRec};
 pub use pdf::{
     clear_pdf_page_count_memo, invalidate_pdf_page_count, parse_pdf_page_name, pdf_memo_stats,
-    pdf_page_count, pdf_page_name, render_pdf_page,
+    pdf_page_count, pdf_page_name, pdf_pages, render_pdf_page,
 };
 pub use scans::{
     classified_suffix, is_unlisted, list_images, natural_cmp, scan_dir_entries, scan_fs,

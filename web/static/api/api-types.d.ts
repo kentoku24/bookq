@@ -110,6 +110,8 @@ export interface paths {
          *     復号して測るため、測り終えるまで `complete: false` で、
          *     分かったページにだけ付く。`wait` で測定完了を待てる。
          *     結果はサーバーに残り、ファイルが変わるまで再計算しない。
+         *     章かページのファイルがいまだけ読めないときの扱いは
+         *     `api/v1-semantics.md` §10（章なら 503）。
          */
         get: operations["getBook"];
         put?: never;
@@ -606,6 +608,10 @@ export interface components {
             ts: number;
         };
         ReaderState: {
+            /**
+             * Format: int64
+             * @description 書き込みの番号。サーバーの時刻（ミリ秒）に合わせて進む
+             */
             rev: number;
             items: components["schemas"]["ReaderStateItem"][];
         };

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, Request, State};
@@ -40,6 +40,9 @@ const PREVIEWS_KEPT: usize = 500;
 const AT_ONCE: usize = 2;
 /// Volumes that are answered from memory because the disk would not take them.
 const UNSAVED_KEPT: usize = 8;
+/// How long a volume with pages that could not be read is left alone. Every request
+/// in between is answered with what there is.
+const UNREAD_KEPT: Duration = Duration::from_secs(60);
 const INDEX_WAIT: Duration = Duration::from_secs(20);
 const MEASURE_WAIT_MAX_MS: u64 = 25_000;
 
@@ -54,16 +57,28 @@ struct Shelf {
     book_at: HashMap<String, (usize, usize)>,
     /// Every folder of the tree, and whether it lists pages itself.
     folders: HashMap<String, bool>,
+    /// What could not be read when the index was made.
+    unread: HashSet<PathBuf>,
 }
 
-/// One volume to be measured. `pages` fills in as workers get to them, each
-/// with its preview (empty when the page could not be read).
+/// What is known of a page once somebody has looked at it.
+struct Seen {
+    measured: Measured,
+    /// Empty when there is nothing to show.
+    preview: Vec<u8>,
+    /// Its bytes were not to be had. That may pass.
+    is_unread: bool,
+}
+
+/// One volume to be measured. `pages` fills in as workers get to them.
 struct Job {
     stamp: String,
     refs: Arc<Vec<PageRef>>,
     facts_file: PathBuf,
     previews_file: PathBuf,
-    pages: Mutex<Vec<Option<(Measured, Vec<u8>)>>>,
+    pages: Mutex<Vec<Option<Seen>>>,
+    /// When to do it over because some pages could not be read.
+    again: Mutex<Option<Instant>>,
     finished: AtomicBool,
     progress: Notify,
 }
@@ -126,9 +141,22 @@ struct Jobs {
     /// Those in line, those being done, and the `unsaved` ones, by stamp.
     all: HashMap<String, Arc<Job>>,
     line: Line<(Arc<Job>, Task)>,
-    /// Done, but the disk would not take the result. Doing them over with every
-    /// request would not help; the oldest makes room.
+    /// Done, but the disk would not take the result, or some pages could not be read.
+    /// Doing them over with every request would not help; the oldest makes room.
     unsaved: VecDeque<String>,
+}
+
+impl Jobs {
+    fn get(&mut self, stamp: &str) -> Option<Arc<Job>> {
+        let job = self.all.get(stamp)?.clone();
+        let again = *job.again.lock().unwrap();
+        if again.is_some_and(|at| at <= Instant::now()) {
+            self.all.remove(stamp);
+            self.unsaved.retain(|s| s != stamp);
+            return None;
+        }
+        Some(job)
+    }
 }
 
 pub struct Books {
@@ -171,8 +199,12 @@ fn page_version(library: &Path, part: &str, name: &str) -> String {
 
 impl Shelf {
     fn build(library: &Path, data: &CacheData) -> Self {
+        let unread: HashSet<PathBuf> = data.unread.iter().cloned().collect();
         let works = works::resolve(&data.fs, &data.tree, |path| {
-            std::fs::metadata(library.join(path)).is_ok_and(|m| m.is_file() && m.len() == 0)
+            let file = library.join(path);
+            // Left out, it would be a book that has never been.
+            unread.contains(&file)
+                || std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() == 0)
         });
         // Hiding works on whole top-level entries of the tree; a node's name
         // may span several folders.
@@ -235,6 +267,7 @@ impl Shelf {
             roots,
             book_at,
             folders,
+            unread,
         }
     }
 
@@ -447,6 +480,12 @@ struct PageRef {
     v: String,
 }
 
+impl PageRef {
+    fn path(&self) -> String {
+        format!("{}/{}", self.part, self.name)
+    }
+}
+
 /// The book a request names, its pages, and how long to wait for its facts.
 struct Asked {
     shelf: Arc<Shelf>,
@@ -489,22 +528,47 @@ async fn asked(st: &AppState, req: Request<Body>) -> Result<Asked, Response> {
         return Err(state::detail(StatusCode::NOT_FOUND, "no such book"));
     };
     let library = st.library.clone();
-    let list_from = shelf.clone();
+    let (index, list_from) = (st.index.clone(), shelf.clone());
     let listed = tokio::task::spawn_blocking(move || {
         let mut refs = Vec::new();
         let mut is_gone = false;
         let parts = &list_from.works[at.0].books[at.1].parts;
         let folders: HashSet<&str> = parts.iter().map(|p| p.path.as_str()).collect();
         for part in parts {
-            let names = match serve::page_names(&library, &part.path) {
-                Ok(names) => names,
-                // Renamed or deleted since the index was made. The others are
+            let file = library.join(&part.path);
+            if part.pages == 0 && list_from.unread.contains(&file) {
+                // Its chapters are not known before the index is made again, and a place
+                // in it goes by them.
+                if !serve::is_closed(&file) {
+                    index.schedule_refresh(&library);
+                }
+                return Err(unavailable("a chapter cannot be read just now"));
+            }
+            let ask = || serve::page_names(&library, &part.path);
+            let mut names = ask();
+            let is_nothing = match &names {
+                Ok(names) => names.is_empty(),
+                Err(refused) => refused.status() == StatusCode::NOT_FOUND,
+            };
+            if is_nothing {
+                // Without it the place of whoever is in it would be lost.
+                if serve::is_closed(&serve::file_of(&library, &part.path)) {
+                    return Err(unavailable("a chapter cannot be read just now"));
+                }
+                // It may have been closed only when it was asked for.
+                names = ask();
+            }
+            let names = match names {
+                Ok(names) if !names.is_empty() || part.pages == 0 => names,
+                Err(refused) if refused.status() != StatusCode::NOT_FOUND => {
+                    return Err(refused);
+                }
+                // Renamed, deleted or emptied since the index was made. The others are
                 // still there to be read.
-                Err(refused) if refused.status() == StatusCode::NOT_FOUND => {
+                _ => {
                     is_gone = true;
                     continue;
                 }
-                Err(refused) => return Err(refused),
             };
             // An archive lists what is in its folders, too, and those are parts of
             // their own.
@@ -562,6 +626,7 @@ pub async fn previews(State(st): State<AppState>, req: Request<Body>) -> Respons
         .await
         .ok()
         .flatten();
+    let mut tag = stamp.clone();
     let body = match kept {
         Some(body) => Some(body),
         // Only so many are kept. What is known about the pages outlives them, so
@@ -573,6 +638,10 @@ pub async fn previews(State(st): State<AppState>, req: Request<Body>) -> Respons
             };
             let job = st.measured(&a.path, &stamp, &a.refs, running, waiting);
             let done = job.done_within(a.wait).await;
+            // The same pages may give more another time.
+            if job.again.lock().unwrap().is_some() {
+                tag.push_str(&format!(" without {:?}", job.unread()));
+            }
             // From memory: the disk may be full.
             done.then(|| pack(&job)).flatten()
         }
@@ -583,7 +652,7 @@ pub async fn previews(State(st): State<AppState>, req: Request<Body>) -> Respons
             .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
         return res;
     };
-    let etag = format!("\"p-{}\"", &sha1hex(&stamp)[..24]);
+    let etag = format!("\"p-{}\"", &sha1hex(&tag)[..24]);
     let mut res = tagged_as(etag, body, &headers);
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -748,6 +817,7 @@ impl AppState {
             facts_file: self.facts_file(book),
             previews_file: self.previews_file(book),
             pages: Mutex::new((0..refs.len()).map(|_| None).collect()),
+            again: Mutex::default(),
             finished: AtomicBool::new(false),
             progress: Notify::new(),
         };
@@ -759,14 +829,14 @@ impl AppState {
 
 impl Books {
     fn job(&self, stamp: &str) -> Option<Arc<Job>> {
-        self.jobs.lock().unwrap().all.get(stamp).cloned()
+        self.jobs.lock().unwrap().get(stamp)
     }
 
     /// Put a job in line, unless it is there already. Nothing about it hangs on
     /// the request, which may be cancelled at any time.
     fn enlist(self: &Arc<Self>, job: Job, waiting: Waiting, task: Task) -> Arc<Job> {
         let mut jobs = self.jobs.lock().unwrap();
-        if let Some(there) = jobs.all.get(&job.stamp).cloned() {
+        if let Some(there) = jobs.get(&job.stamp) {
             jobs.line.ask(&there.stamp, waiting);
             return there;
         }
@@ -810,15 +880,64 @@ impl Books {
 impl Job {
     /// Measure every page and write down what was found; false if that failed.
     fn run(&self, library: &Path) -> bool {
-        measure_all(library, self);
+        let all: Vec<usize> = (0..self.refs.len()).collect();
+        measure_all(library, self, &all);
+        let is_whole = self.look_again(library);
         // What is on disk may be better than what could be read just now.
         if self.pages.lock().unwrap().iter().any(Option::is_none) {
             return true;
         }
+        if !is_whole {
+            *self.again.lock().unwrap() = Some(Instant::now() + UNREAD_KEPT);
+            return false;
+        }
         save_previews(self);
-        save(&self.facts_file, &self.stamp, &known(self));
+        // A page that is broken for this server may have been read by the last one.
+        let is_known = || read_facts(&self.facts_file, &self.stamp, self.refs.len()).is_some();
+        if self.unread().is_empty() || !is_known() {
+            save(&self.facts_file, &self.stamp, &known(self));
+        }
         read_previews(&self.previews_file, &self.stamp).is_some()
             && read_facts(&self.facts_file, &self.stamp, self.refs.len()).is_some()
+    }
+
+    fn unread(&self) -> Vec<usize> {
+        let pages = self.pages.lock().unwrap();
+        let is_unread = |p: &Option<Seen>| p.as_ref().is_some_and(|p| p.is_unread);
+        (0..pages.len()).filter(|&i| is_unread(&pages[i])).collect()
+    }
+
+    /// Try the pages once more that could not be read. False when some still cannot
+    /// and it is not they that are broken.
+    fn look_again(&self, library: &Path) -> bool {
+        let files = |unread: &[usize]| -> HashSet<PathBuf> {
+            let of = |i: &usize| serve::file_of(library, &self.refs[*i].path());
+            unread.iter().map(of).collect()
+        };
+        let can_be_read = |files: &HashSet<PathBuf>| files.iter().all(|f| serve::reads_through(f));
+        let unread = self.unread();
+        let suspects = files(&unread);
+        // An archive is kept open, and that may have gone bad with its share.
+        for file in &suspects {
+            bookq_core::invalidate_open_archive(file);
+        }
+        if !can_be_read(&suspects) {
+            return false;
+        }
+        measure_all(library, self, &unread);
+        // A page of an archive that can be read before and after is broken. An image
+        // of its own can only be one that lies elsewhere, and is not shown for that.
+        let unread = self.unread();
+        let home = library.canonicalize();
+        let is_final = |i: &usize| {
+            let path = self.refs[*i].path();
+            serve::resolve_archive(library, &path).is_some()
+                || match (&home, library.join(path).canonicalize()) {
+                    (Ok(home), Ok(file)) => !file.starts_with(home),
+                    _ => false,
+                }
+        };
+        unread.iter().all(is_final) && can_be_read(&files(&unread))
     }
 
     async fn done_within(&self, wait: Duration) -> bool {
@@ -842,20 +961,20 @@ fn known(job: &Job) -> Vec<Option<Facts>> {
     let pages = job.pages.lock().unwrap();
     (0..pages.len())
         .map(|i| {
-            let (this, _) = pages[i].as_ref()?;
+            let this = &pages[i].as_ref()?.measured;
             let mut facts = this.facts.clone();
-            if let Some(Some((next, _))) = pages.get(i + 1) {
-                facts.join = pages::join(this, next);
+            if let Some(Some(next)) = pages.get(i + 1) {
+                facts.join = pages::join(this, &next.measured);
             }
             Some(facts)
         })
         .collect()
 }
 
-fn measure_all(library: &Path, job: &Job) {
-    let refs = &job.refs;
-    let in_rar = refs.iter().any(|r| {
-        serve::resolve_archive(library, &format!("{}/{}", r.part, r.name))
+/// Measure the pages of a job that `which` names.
+fn measure_all(library: &Path, job: &Job, which: &[usize]) {
+    let in_rar = which.iter().any(|&i| {
+        serve::resolve_archive(library, &job.refs[i].path())
             .is_some_and(|(a, _)| serve::is_rar_path(&a))
     });
     // Every entry of a solid RAR unpacks all the ones before it; more hands
@@ -871,13 +990,13 @@ fn measure_all(library: &Path, job: &Job) {
     std::thread::scope(|scope| {
         for _ in 0..hands {
             scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(r) = refs.get(i) else { return };
-                let measured = measure(library, r);
-                if measured.is_none() {
-                    next.store(refs.len(), Ordering::Relaxed);
+                let nth = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&i) = which.get(nth) else { return };
+                let seen = measure(library, &job.refs[i]);
+                if seen.is_none() {
+                    next.store(which.len(), Ordering::Relaxed);
                 }
-                job.pages.lock().unwrap()[i] = measured;
+                job.pages.lock().unwrap()[i] = seen;
             });
         }
     });
@@ -885,14 +1004,20 @@ fn measure_all(library: &Path, job: &Job) {
 
 /// `None` when it is not the page that was asked about: it has changed since,
 /// or the library is out of reach.
-fn measure(library: &Path, r: &PageRef) -> Option<(Measured, Vec<u8>)> {
-    let path = format!("{}/{}", r.part, r.name);
-    let source = thumbs::native_decodable(&r.name)
-        .then(|| thumbs::load_source_bytes(library, &path).ok().flatten())
+fn measure(library: &Path, r: &PageRef) -> Option<Seen> {
+    let can_be_shown = thumbs::native_decodable(&r.name);
+    let source = can_be_shown
+        .then(|| thumbs::load_source_bytes(library, &r.path()).ok().flatten())
         .flatten();
     if page_version(library, &r.part, &r.name) != r.v {
         return None;
     }
+    let is_unread = can_be_shown && source.is_none();
+    let seen = |measured: Measured, preview: Vec<u8>| Seen {
+        measured,
+        preview,
+        is_unread,
+    };
     let image = source.and_then(|(bytes, ..)| {
         // One broken page must not take the volume's facts with it.
         std::panic::catch_unwind(|| thumbs::load_oriented(&bytes).map(on_paper))
@@ -900,14 +1025,15 @@ fn measure(library: &Path, r: &PageRef) -> Option<(Measured, Vec<u8>)> {
             .flatten()
     });
     let Some(im) = image else {
-        return Some((Measured::unknown(), Vec::new()));
+        return Some(seen(Measured::unknown(), Vec::new()));
     };
     let measured = std::panic::catch_unwind(|| (pages::measure(&im), preview(&im)));
-    Some(measured.unwrap_or_else(|_| {
+    let (measured, preview) = measured.unwrap_or_else(|_| {
         let mut m = Measured::unknown();
         (m.facts.w, m.facts.h) = (im.width(), im.height());
         (m, Vec::new())
-    }))
+    });
+    Some(seen(measured, preview))
 }
 
 /// The page as it is seen. Whatever colour a transparent pixel has, often
@@ -957,7 +1083,7 @@ fn pack(job: &Job) -> Option<Bytes> {
     let pages = job.pages.lock().unwrap();
     let jpegs: Option<Vec<&[u8]>> = pages
         .iter()
-        .map(|p| p.as_ref().map(|(_, jpeg)| &jpeg[..]))
+        .map(|p| p.as_ref().map(|p| &p.preview[..]))
         .collect();
     let jpegs = jpegs?;
     let mut out = Vec::with_capacity(jpegs.iter().map(|j| j.len() + 4).sum::<usize>() + 4);
@@ -1086,6 +1212,7 @@ mod tests {
             facts_file: PathBuf::new(),
             previews_file: PathBuf::new(),
             pages: Mutex::default(),
+            again: Mutex::default(),
             finished: AtomicBool::new(false),
             progress: Notify::new(),
         }
@@ -1715,6 +1842,285 @@ mod tests {
         panic!("still {found}");
     }
 
+    /// Whether `path` can be read by nobody now; root reads everything.
+    fn close(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, PermissionsExt::from_mode(0o000)).unwrap();
+        std::fs::File::open(path).is_err()
+    }
+
+    fn open(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o755 } else { 0o644 };
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+    }
+
+    /// The time a volume with unread pages is left alone is over.
+    fn time_passes(st: &AppState) {
+        for job in st.books.jobs.lock().unwrap().all.values() {
+            let mut again = job.again.lock().unwrap();
+            *again = again.map(|_| Instant::now());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_be_read_for_a_while_is_looked_at_again() {
+        let st = server(&[("潮風 第1巻", 3), ("潮風 第2巻", 3)]);
+        let volume = "潮風 第1巻";
+        let widths = |book: &Value| -> Vec<Value> {
+            let pages = book["pages"].as_array().unwrap().iter();
+            pages.map(|p| p["w"].clone()).collect()
+        };
+        let page = st.library.join(volume).join("002.png");
+        listed(&st, "").await;
+        if !close(&page) {
+            return;
+        }
+        let book = opened(&st, volume).await;
+        assert_eq!(widths(&book), [json!(60), Value::Null, json!(60)]);
+        assert_eq!(book["complete"], true, "or whoever reads it asks for ever");
+        let (status, gap) = get(&st, "book-previews", volume, 20_000).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(gap[8..12], [0; 4], "no picture of the second page");
+        assert!(!st.facts_file(volume).exists() && !st.previews_file(volume).exists());
+
+        open(&page);
+        // Not with every request.
+        assert_eq!(opened(&st, volume).await, book);
+        time_passes(&st);
+        let whole = opened(&st, volume).await;
+        assert_eq!(widths(&whole), [60, 60, 60].map(|w| json!(w)));
+        let (_, previews) = get(&st, "book-previews", volume, 20_000).await;
+        assert!(previews.len() > gap.len());
+        assert!(st.facts_file(volume).exists() && st.previews_file(volume).exists());
+        all_turns_are_back(&st.books).await;
+        assert!(st.books.jobs.lock().unwrap().all.is_empty());
+
+        // What is known stays known when the small pictures are made again.
+        std::fs::remove_file(st.previews_file(volume)).unwrap();
+        close(&page);
+        let (status, _) = get(&st, "book-previews", volume, 20_000).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(opened(&st, volume).await, whole);
+        open(&page);
+        time_passes(&st);
+        let (_, again) = get(&st, "book-previews", volume, 20_000).await;
+        assert_eq!(again, previews);
+        assert_eq!(opened(&st, volume).await, whole);
+    }
+
+    #[tokio::test]
+    async fn pictures_with_a_gap_go_by_another_tag() {
+        let st = server(&[("潮風 第1巻", 3), ("潮風 第2巻", 3)]);
+        let volume = "潮風 第1巻";
+        let tag = || async {
+            let path: String = volume.bytes().map(|b| format!("%{b:02X}")).collect();
+            let uri = format!("/api/v1/book-previews?path={path}&wait=20000");
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let res = previews(State(st.clone()), req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            res.headers()[header::ETAG].clone()
+        };
+        let page = st.library.join(volume).join("002.png");
+        listed(&st, "").await;
+        let is_closed = close(&page);
+        let gap = tag().await;
+        open(&page);
+        time_passes(&st);
+        let whole = tag().await;
+        assert_eq!(gap != whole, is_closed);
+        assert_eq!(tag().await, whole, "from disk");
+    }
+
+    #[tokio::test]
+    async fn a_page_that_is_broken_is_not_looked_at_over_and_over() {
+        let st = server(&[("潮風 第1巻", 3), ("潮風 第2巻", 3)]);
+        std::fs::write(st.library.join("潮風 第1巻/002.png"), b"no picture").unwrap();
+        let archive = st.library.join("潮風 第3巻.zip");
+        let pages: Vec<_> = ["1.png", "2.png"].map(|n| (n, small_page())).into();
+        crate::thumbs::tests::write_zip(&archive, &pages);
+        // One bit of the first page: its checksum is wrong for good.
+        let mut bytes = std::fs::read(&archive).unwrap();
+        bytes[60] ^= 1;
+        std::fs::write(&archive, bytes).unwrap();
+        for (volume, broken) in [("潮風 第1巻", 1), ("潮風 第3巻.zip", 0)] {
+            let book = opened(&st, volume).await;
+            assert_eq!(book["complete"], true);
+            for (i, page) in book["pages"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(page.get("w").is_none(), i == broken, "{volume} {i}");
+            }
+            assert!(st.facts_file(volume).exists(), "{volume}");
+        }
+        all_turns_are_back(&st.books).await;
+        assert!(st.books.jobs.lock().unwrap().all.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_chapter_that_cannot_be_read_for_a_while_is_not_empty() {
+        let st = server(&[
+            ("潮風/第1巻/第1話", 3),
+            ("潮風/第1巻/第2話", 3),
+            ("潮風/第2巻", 3),
+        ]);
+        let volumes = [("坂 第1巻.zip", ""), ("坂 第2巻.zip", "scan/")];
+        for (volume, inside) in volumes {
+            let pages = ["1.png", "2.png"].map(|n| format!("{inside}{n}"));
+            let pages: Vec<_> = pages.iter().map(|n| (&**n, small_page())).collect();
+            crate::thumbs::tests::write_zip(&st.library.join(volume), &pages);
+        }
+        listed(&st, "").await;
+        for (volume, closed, pages) in [
+            ("潮風/第1巻", "潮風/第1巻/第2話", 6),
+            ("潮風/第1巻", "潮風/第1巻", 6),
+            (volumes[0].0, volumes[0].0, 2),
+            (volumes[1].0, volumes[1].0, 2),
+        ] {
+            let file = st.library.join(closed);
+            // Only what is not remembered has to be read.
+            tree::invalidate_archive_listing(&file);
+            if !close(&file) {
+                return;
+            }
+            for what in ["book", "book-previews"] {
+                let (status, _) = get(&st, what, volume, 0).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{closed} {what}");
+            }
+            open(&file);
+            let book = opened(&st, volume).await;
+            assert_eq!(book["pages"].as_array().unwrap().len(), pages, "{closed}");
+            assert_eq!(book["complete"], true, "{closed}");
+        }
+        // For one that is broken for good nobody has to ask again.
+        std::fs::write(st.library.join(volumes[0].0), b"no archive").unwrap();
+        let (status, _) = get(&st, "book", volumes[0].0, 0).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_index_made_meanwhile_does_not_lose_the_chapter() {
+        let chapter = "潮風/第1巻/第2話";
+        let st = server(&[("潮風/第1巻/第1話", 3), (chapter, 3), ("潮風/第2巻", 3)]);
+        listed(&st, "").await;
+        let folder = st.library.join(chapter);
+        if !close(&folder) {
+            return;
+        }
+        crate::folders::force_rebuild_detailed(&st.index, &st.library).await;
+        let (status, _) = get(&st, "book", "潮風/第1巻", 0).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        open(&folder);
+        let book = opened(&st, "潮風/第1巻").await;
+        assert_eq!(book["pages"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_book_that_nothing_is_known_of_comes_back_whole() {
+        // Nothing else in the work can be read, or tells that it is one.
+        for (names, closed) in [
+            (&["潮風/第1巻.zip", "潮風/第2巻.zip"][..], &["潮風"][..]),
+            (&["短編.zip"], &["短編.zip"]),
+            (&["坂 第1巻.zip", "坂 おまけ.zip"], &["坂 おまけ.zip"]),
+            (
+                &["森 第1巻.zip", "森 第2巻.zip"],
+                &["森 第1巻.zip", "森 第2巻.zip"],
+            ),
+            (&["谷 第1巻.zip", "谷 第2巻.zip"], &["谷 第2巻.zip"]),
+        ] {
+            let st = server(&[("他 第1巻", 1)]);
+            for name in names {
+                let file = st.library.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let pages = [("第1話/1.png", small_page()), ("第2話/1.png", small_page())];
+                crate::thumbs::tests::write_zip(&file, &pages);
+            }
+            let volume = names.last().unwrap();
+            let before = listed(&st, "").await;
+            let parts = opened(&st, volume).await["parts"].clone();
+            assert_eq!(parts.as_array().unwrap().len(), 2, "{volume}");
+            for name in names {
+                tree::invalidate_archive_listing(&st.library.join(name));
+            }
+            for name in closed {
+                if !close(&st.library.join(name)) {
+                    return;
+                }
+            }
+            crate::folders::force_rebuild_detailed(&st.index, &st.library).await;
+            let (status, _) = get(&st, "book", volume, 0).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{volume}");
+            for name in closed {
+                open(&st.library.join(name));
+            }
+            // Whoever asks again gets all of it or is told to wait.
+            let mut answer = get(&st, "book", volume, 20_000).await;
+            for _ in 0..400 {
+                if answer.0 != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                answer = get(&st, "book", volume, 20_000).await;
+            }
+            assert_eq!(answer.0, StatusCode::OK, "{volume}");
+            let book: Value = serde_json::from_slice(&answer.1).unwrap();
+            assert_eq!(book["parts"], parts, "{volume}");
+            assert_eq!(listed(&st, "").await, before, "{volume}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_from_elsewhere_is_not_waited_for() {
+        let st = server(&[("潮風 第1巻", 3)]);
+        let elsewhere = scratch().join("page.png");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, small_page()).unwrap();
+        let page = st.library.join("潮風 第1巻/002.png");
+        std::fs::remove_file(&page).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &page).unwrap();
+        listed(&st, "").await;
+        let book = opened(&st, "潮風 第1巻").await;
+        assert_eq!(book["pages"][1].get("w"), None);
+        assert!(st.facts_file("潮風 第1巻").exists());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_gone_is_not_waited_for() {
+        let st = server(&[("潮風 第1巻", 1)]);
+        let page = [("1.png", small_page())];
+        for name in ["坂 第1巻.zip", "坂 第2巻.zip"] {
+            crate::thumbs::tests::write_zip(&st.library.join(name), &page);
+        }
+        for name in ["森 第1巻.pdf", "森 第2巻.pdf"] {
+            let page = b"1 0 obj << /Type /Page >> endobj";
+            std::fs::write(st.library.join(name), page).unwrap();
+        }
+        listed(&st, "").await;
+        for name in ["坂 第2巻.zip", "森 第2巻.pdf"] {
+            std::fs::remove_file(st.library.join(name)).unwrap();
+            let (status, _) = get(&st, "book", name, 0).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_known_is_not_replaced_by_less() {
+        let st = server(&[("潮風 第1巻", 1)]);
+        // Without a renderer nothing is seen of it, though the file can be read.
+        let volume = "坂 第1巻.pdf";
+        std::fs::write(st.library.join(volume), b"1 0 obj << /Type /Page >> endobj").unwrap();
+        let book = opened(&st, volume).await;
+        if book["pages"][0].get("w").is_some() {
+            return;
+        }
+        let file = st.facts_file(volume);
+        let mut facts: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        (facts["pages"][0]["w"], facts["pages"][0]["h"]) = (json!(1000), json!(1400));
+        std::fs::write(&file, facts.to_string()).unwrap();
+        std::fs::remove_file(st.previews_file(volume)).unwrap();
+        let (status, _) = get(&st, "book-previews", volume, 20_000).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(opened(&st, volume).await["pages"][0]["w"], 1000);
+    }
+
     #[test]
     fn a_library_is_there_when_something_is_left_in_it() {
         let library = scratch().join("lib");
@@ -1829,12 +2235,15 @@ mod tests {
             measure(&library, &r).unwrap()
         };
         let white = read("white.png", white);
-        assert_eq!((white.0.facts.w, white.0.facts.trim), (400, [0.0; 4]));
+        assert_eq!(
+            (white.measured.facts.w, white.measured.facts.trim),
+            (400, [0.0; 4])
+        );
         let (clear, grey) = (read("clear.png", clear), read("grey.png", grey));
         for (page, what) in [(&clear, "clear"), (&grey, "grey")] {
-            assert_eq!(page.0.facts, white.0.facts, "{what}");
+            assert_eq!(page.measured.facts, white.measured.facts, "{what}");
             let seen = |jpeg| image::load_from_memory(jpeg).unwrap().to_luma8();
-            let (page, white) = (seen(&page.1), seen(&white.1));
+            let (page, white) = (seen(&page.preview), seen(&white.preview));
             let differs = |(a, b): (&u8, &u8)| a.abs_diff(*b) > 2;
             assert!(!page.iter().zip(white.iter()).any(differs), "{what}");
         }

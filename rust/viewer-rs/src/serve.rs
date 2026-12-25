@@ -165,6 +165,35 @@ pub(crate) fn resolve_archive(library: &Path, rel: &str) -> Option<(PathBuf, Str
     None
 }
 
+/// The file on disk that a page or a folder of pages is in: the archive or PDF
+/// around it, or what `rel` itself leads to.
+pub(crate) fn file_of(library: &Path, rel: &str) -> PathBuf {
+    match resolve_archive(library, rel) {
+        Some((archive, _)) => archive,
+        None => library.join(rel),
+    }
+}
+
+/// Whether a file can be read from end to end. If so, whatever is wrong with it
+/// is in the file and stays; if not, it may be fine once the disk or share is.
+pub(crate) fn reads_through(file: &Path) -> bool {
+    std::fs::File::open(file)
+        .and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink()))
+        .is_ok()
+}
+
+/// Whether something is there and what is in it cannot be told just now.
+pub(crate) fn is_closed(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    if is_archive_file(path) {
+        return crate::tree::cached_archive_entries(path).is_none();
+    }
+    if is_pdf_file(path) {
+        return bookq_core::pdf_pages(path).is_none();
+    }
+    std::fs::read_dir(path).is_err_and(|e| !matches!(e.kind(), NotFound | NotADirectory))
+}
+
 // ── Archive listing (port of app/archive.py) ──────────────────────────────────
 
 /// `_is_safe_entry`: no drive-letter / absolute / unsafe components.
@@ -271,6 +300,18 @@ pub(crate) fn list_archive_entries(path: &Path) -> Vec<String> {
     }
 }
 
+/// [`list_archive_entries`], or `None` when the archive cannot be read just now.
+pub(crate) fn read_archive_entries(path: &Path) -> Option<Vec<String>> {
+    // Once open, a ZIP or RAR has told what is in it; an EPUB has yet to.
+    let is_told = bookq_core::open_archive(path).is_some() && suffix_lower(path) != ".epub";
+    let names = list_archive_entries(path);
+    if is_told || !names.is_empty() {
+        return Some(names);
+    }
+    // Broken for good, or out of reach. That may have been over before this.
+    reads_through(path).then(|| list_archive_entries(path))
+}
+
 /// unrar allocates the decompress window per extraction (RAR5 dict sizes
 /// run 32MB–4GB); spawn_blocking's ≤512 threads could otherwise stack
 /// enough concurrent windows to OOM the gateway. Cap concurrent
@@ -336,6 +377,7 @@ pub(crate) fn list_archive_prefix(archive: &Path, inner: &str) -> Vec<String> {
     let head = format!("{}/", now.as_deref().unwrap_or(prefix));
     // From the memo: a volume may ask for hundreds of folders of one archive.
     crate::tree::cached_archive_entries(archive)
+        .unwrap_or_default()
         .iter()
         .filter_map(|e| Some(e.strip_prefix(&head)?.to_string()))
         .collect()
@@ -564,7 +606,8 @@ pub fn api_images(library: &Path, folder: &str) -> Response {
     }
 }
 
-/// The images of one folder, archive or PDF in reading order.
+/// The images of one folder, archive or PDF in reading order. None as well when it
+/// cannot be read just now: [`is_closed`] tells.
 pub(crate) fn page_names(library: &Path, folder: &str) -> Result<Vec<String>, Response> {
     // Dot-prefixed components are never listable — same invisibility rule
     // as the media path and the tree API (`.bookq-uploads` stays unprobed).
@@ -583,8 +626,8 @@ pub(crate) fn page_names(library: &Path, folder: &str) -> Result<Vec<String>, Re
         Err(_) => return Err(detail(StatusCode::FORBIDDEN, "Forbidden")),
     };
     if is_archive_file(&resolved) {
-        let names = list_archive_entries(&resolved);
-        return Ok(names);
+        let names = crate::tree::cached_archive_entries(&resolved).unwrap_or_default();
+        return Ok(names.iter().map(|n| n.to_string()).collect());
     }
     if is_pdf_file(&resolved) {
         let count = bookq_core::pdf_page_count(&resolved);
@@ -656,7 +699,10 @@ fn dir_images_cached(dir: &Path) -> Vec<String> {
             }
         }
     }
-    let names = bookq_core::list_images(dir).unwrap_or_default();
+    // That it cannot be read may pass without its mtime telling: not to be kept.
+    let Some(names) = bookq_core::list_images(dir) else {
+        return Vec::new();
+    };
     if let Some(mt) = mt {
         if let Ok(mut g) = DIR_IMAGES_MEMO.lock() {
             g.map.insert(dir.to_path_buf(), (mt, names.clone()));
