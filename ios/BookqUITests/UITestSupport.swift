@@ -57,7 +57,8 @@ enum UITestSupport {
 /// The TEST_MODE server, seen from another device of the same reader.
 enum Server {
     private static func ask(_ method: String, _ path: String, _ query: [URLQueryItem] = [],
-                            _ body: Data? = nil) async throws -> Data {
+                            _ body: Data? = nil,
+                            headers: [String: String] = [:]) async throws -> Data {
         var comps = URLComponents(string: UITestSupport.serverURL)!
         // Nothing here may ever write to a real library.
         precondition(comps.host == "127.0.0.1" || comps.host == "localhost")
@@ -67,6 +68,7 @@ enum Server {
         request.httpMethod = method
         request.setValue("Bearer \(UITestSupport.testToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         request.httpBody = body
         let (data, answer) = try await URLSession.shared.data(for: request)
         guard (200..<300).contains((answer as? HTTPURLResponse)?.statusCode ?? 0) else {
@@ -105,6 +107,23 @@ enum Server {
             try await Task.sleep(nanoseconds: 300_000_000)
         }
         return false
+    }
+
+    private struct Visibility: Decodable { var owner: String; var hiddenRoots: [String] }
+
+    private static func visibility() async throws -> Visibility {
+        try JSONDecoder().decode(Visibility.self, from: await ask("GET", "/api/v1/folder-visibility"))
+    }
+
+    /// The folders nobody sees now: there is one list for the whole server.
+    static func hiddenFolders() async throws -> [String] { try await visibility().hiddenRoots }
+
+    /// Another device hides the top-level `folder`, or shows it again.
+    static func hide(_ folder: String, _ hidden: Bool = true) async throws {
+        struct Change: Encodable { var root: String; var hidden: Bool }
+        _ = try await ask("PUT", "/api/v1/folder-visibility", [],
+                          JSONEncoder().encode(Change(root: folder, hidden: hidden)),
+                          headers: ["X-Bookq-Visibility-Owner": try await visibility().owner])
     }
 
     // MARK: Notes (bookmarks and the like, `/api/v1/reader-state`)
