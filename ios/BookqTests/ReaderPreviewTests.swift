@@ -66,15 +66,24 @@ final class ReaderPreviewTests: XCTestCase {
             let app = launch(server, on: device.appendingPathComponent("\(withPreviews)"))
             let (session, controller) = try await app.openReader("Book", withPreviews: withPreviews)
             if withPreviews {
-                let ready = await eventually { session.previewImage(ofPage: 1) != nil }
+                let ready = await eventually {
+                    session.previewImage(ofPage: 1) != nil && session.previewImage(ofPage: 3) != nil
+                }
                 XCTAssertTrue(ready)
             } else {
                 await settle()
             }
 
+            // Page 1's view was there before its preview; page 3's is made by
+            // this turn. Nothing else runs until both are checked.
+            XCTAssertNil(app.pageView(3, session, controller))
             session.turn(.next)
             controller.view.layoutIfNeeded()
             let page = try XCTUnwrap(app.pageView(1, session, controller))
+            let made = try XCTUnwrap(app.pageView(3, session, controller))
+            XCTAssertEqual(made.displayedImage != nil, withPreviews)
+            XCTAssertEqual(made.showsPreview, withPreviews)
+            XCTAssertEqual(made.hasSpinner, !withPreviews)
             XCTAssertEqual(session.currentIdx, 1)
             XCTAssertEqual(page.displayedImage != nil, withPreviews)
             XCTAssertEqual(page.hasSpinner, !withPreviews)
