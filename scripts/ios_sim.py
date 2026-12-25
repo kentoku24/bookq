@@ -134,8 +134,15 @@ def prune(apply):
     if apply:
         refuse_if_running()
         # 消した端末を使っていた人がすぐ移れるよう、代わりを先に用意する。
-        print("代わりに使う標準端末:")
         available = available_runtimes()
+        devices = query("list", "devices")["devices"]
+        losing = {d["deviceTypeIdentifier"] for i in extras for d in devices.get(i["runtimeIdentifier"], [])}
+        for name, device_type, version in DEVICES.values():
+            if device_type in losing and runtime_id(version) not in available:
+                raise Stop(2, "%s の代わりを用意できないので、何も消さずに中止しました。iOS %s が要ります。\n"
+                              "  取得するとき (約 8GB): xcodebuild -downloadPlatform iOS -buildVersion %s"
+                           % (name, version, version))
+        print("代わりに使う標準端末:")
         for role, (name, _, version) in DEVICES.items():
             if runtime_id(version) in available:
                 print("  %s = %s (%s) / iOS %s" % (role, name, device_udid(role), version))

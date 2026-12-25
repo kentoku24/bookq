@@ -224,6 +224,17 @@ def test_prune_apply_works_without_the_optional_duo_runtime(simctl):
     assert ("create", "iPhone Duo") not in [c[:2] for c in simctl.changes]
 
 
+def test_prune_apply_refuses_to_delete_a_duo_that_cannot_be_replaced(simctl, capsys):
+    """iOS 27.3 が無いと、消した iPhone Duo の代わりを作れない。"""
+    del simctl.images["IMG-273"]
+    simctl.add_runtime("IMG-DUO", "iOS-27-2-iPhone19-4", "27.2", "24B91016s")
+    simctl.add_device("iOS-27-2-iPhone19-4", "OLD-DUO", "iPhone Duo", DT + "iPhone-Duo")
+    assert ios_sim.main(["prune", "--apply"]) == 2
+    err = capsys.readouterr().err
+    assert "iPhone Duo" in err and "xcodebuild -downloadPlatform iOS -buildVersion 27.3" in err
+    assert simctl.changes == []
+
+
 @pytest.mark.parametrize("state", ["Booted", "Booting", "Shutting Down"])
 def test_prune_apply_refuses_while_any_simulator_runs(simctl, capsys, state):
     """1 つ消すと全ランタイムの端末が止まる — 無関係な watchOS の端末でも拒否する。"""
