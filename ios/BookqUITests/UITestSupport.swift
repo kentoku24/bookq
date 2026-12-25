@@ -36,18 +36,23 @@ enum UITestSupport {
         return "\(header).\(payload).sig"
     }()
 
+    static func setting(_ key: String) -> String? {
+        let value = ProcessInfo.processInfo.environment[key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return value?.isEmpty == false ? value : nil
+    }
+
     /// Launch the app pre-configured for the TEST_MODE fixture server.
+    /// `reset` (`-uitestReset`, default true) wipes persisted device state;
+    /// pass false to relaunch against the same state (a test of resume).
     /// `extraArguments` follow the standard ones (`-perfMonitor`).
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
+    static func launch(_ app: XCUIApplication, reset: Bool = true,
+                       extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
-            // Every test method starts from clean persisted state —
-            // positions/pair-sync/layout prefs would otherwise leak
-            // between tests sharing one app install.
-            "-uitestReset",
-        ] + extraArguments
+        ] + (reset ? ["-uitestReset"] : []) + extraArguments
         app.launch()
     }
 }
@@ -266,5 +271,30 @@ extension XCUIApplication {
             activity.add(XCTAttachment(screenshot: screenshot()))
             activity.add(XCTAttachment(string: debugDescription))
         }
+    }
+}
+
+
+/// The TEST_MODE server as the UI tests see it.
+enum Server {
+    private static func ask(_ method: String, _ path: String,
+                            _ query: [URLQueryItem]) async throws -> Data {
+        var c = URLComponents(string: UITestSupport.serverURL)!
+        // Nothing here may ever write to a real library.
+        precondition(c.host == "127.0.0.1" || c.host == "localhost")
+        c.path = path
+        c.queryItems = query.isEmpty ? nil : query
+        var r = URLRequest(url: c.url!)
+        r.httpMethod = method
+        let (data, answer) = try await URLSession.shared.data(for: r)
+        guard (answer as? HTTPURLResponse)?.statusCode ?? 0 < 300 else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+
+    /// As if nobody had read anything yet: clear the server's positions.
+    static func forget() async throws {
+        _ = try await ask("DELETE", "/api/v1/test-positions-reset", [])
     }
 }
