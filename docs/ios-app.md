@@ -153,10 +153,12 @@ foreground 復帰時は `AppModel.foregrounded()` が refresh を事前行使し
 失効したセッションをページをめくる前に検知する。
 リーダー/ペアリーダーのページ画像は失敗時に目立つ ⚠️ +「再読み込み」ボタンを
 表示し、タップでそのページだけ再取得する（グリッドのカバー類はバッジのみ）。
+リーダーはそこに章内のページ番号と理由も出す（下の「画像と先読み」）。
 失敗した画像は、アプリがオンラインに戻ったとき（`AppModel.onlineRecovered` →
 `ImageRetry.networkReturned`。通信が 1 つ通るか、アプリを前面に戻すと戻る。回線の
 監視はしない）に自分で読み直す。リーダーのページは、画面外で失敗した
 あと現在ページになったときにも読み直す（`PageImageView.setPriority`）。
+「このページは開けません」と出たページは、どちらでも読み直さない。
 DEBUG 起動では `-testToken` と併用する `-testRefreshToken <rt>` で refresh
 経路を再現できる — TEST_MODE サーバーが発行していない値を渡すと refresh が
 401 で拒否され、上記の sessionExpired → Login 遷移をそのまま検証できる。
@@ -364,8 +366,20 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   スワイプでめくるたびに更新し、ページ一覧・スクラバー・章移動などのジャンプでは
   前向きに戻す。表示中 spread は `.high`、保持中の隣接は `.normal`、
   現在ページになった時点で `.high` に引き上げる（6 本のネットワーク枠を隣に奪われない）。
-- 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ +「再読み込み」、
-  届いたら 0.15 秒フェードイン。
+- 読み込み中はページ枠と 0.3 秒遅れのスピナー、失敗時は ⚠ + 章内のページ番号 +
+  理由 +「再読み込み」、届いたら 0.15 秒フェードイン。
+- 読めないページ（`BookqCore.PageFailure`）: デコードできないバイトと 404・410・415・
+  501 は「このページは開けません」、ほかの応答と応答なしは「このページは
+  読み込めませんでした」。前者は何度頼んでも変わらないので、サーバーへ頼むのは本を
+  1 回開くごとに 2 回まで（最初の 1 回と、`PageImageView` が続けて頼む 1 回）で、
+  2 回目も駄目だったときに初めて表示する。先読みも表示も同じ回数に数え
+  （`PageFailureLedger`、鍵はページの URL、時刻は見ない）、2 回を超えると `ImagePipeline` が
+  通信せずに前回と同じエラーを返す。1 回増えるのは「再読み込み」を押したとき
+  （`forgetUndecodable`）、0 に戻るのは読めたときと本を開き直したとき
+  （`ReaderSession.load` → `reopenPages`）。表紙と縮小画像は数えない。回数を戻す
+  きっかけが無く、2 回失敗した表紙がアプリの終了まで出なくなるため。本は開いたままで、
+  めくりも位置の保存も続く。VoiceOver には `readerPager` の値で
+  「2 ページ目 このページは開けません」と伝える。
 - メモリに無いページは、まずメモリにあるものを出す。同じ URL の別サイズのデコードが
   あればそれ、無ければ同じページの別のレンディション（ページ一覧の `/thumb?w=400`、
   スクラバーの `w=200`、ブラウズの表紙など、`ImagePipeline.cachedPlaceholder`）を
@@ -671,7 +685,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   替わった版）には印は効かず、上の回復の経路を通る。⚠ の再読み込み
   （`PageImageView.retry` / `RemoteImageView`）は印を外してから読むので、サーバーで
   直ったファイルは利用者の操作 1 回につき 1 回だけ取り直せる
-  （`ImagePipeline.forgetUndecodable`）。取り消された読み込み（デコードの枠を
+  （`ImagePipeline.forgetUndecodable`）。リーダーのページは、その前に自動で 1 回
+  取り直す（上の「読めないページ」）。本を開き直したときも印を外す。取り消された読み込み（デコードの枠を
   待つ間のキャンセルなど）は `.decodeFailed` にならないので、印も付けず、消しも
   取り直しもしない。
   `ai/ios-reading-ux-rewrite` の `evictUndecodableBytes`（866a38fb、バイトが同じときだけ

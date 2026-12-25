@@ -102,6 +102,10 @@ enum ImagePipelineError: Error, Equatable {
 /// their cached copy failing again ends the load instead of fetching them
 /// once more — until the user asks again (`forgetUndecodable`).
 ///
+/// A page the server twice could not give (`PageFailureLedger`) fails with
+/// its last error, without a request, until the user asks again or opens
+/// the book again (`reopenPages`). Copies on this device are still read.
+///
 /// The actor only does bookkeeping (job tables, waiter lists, slot
 /// queues). File reads/writes, hashing and decoding run in detached
 /// tasks, and the network fetch is an awaited nonisolated closure, so the
@@ -181,6 +185,9 @@ actor ImagePipeline {
         var configuration: Configuration?
         /// Keyed by `undecodableKey(url)`. For this process and epoch only.
         var undecodableFromServer: [String: UndecodableMark] = [:]
+        /// Same keys. Pages only: nothing would ever start a cover's count
+        /// over, and it would be gone until the app is.
+        var pageFailures = PageFailureLedger()
 
         mutating func markUndecodable(_ key: String, _ mark: UndecodableMark) {
             if undecodableFromServer.count >= ImagePipeline.maxUndecodableMarks,
@@ -273,6 +280,11 @@ actor ImagePipeline {
         let source: ByteSource
         let etag: String?
         let version: UInt64
+        /// The data job that read them (`PageFailureLedger.record`).
+        let ask: UInt64
+        /// The server was asked for them: they are its answer, or bytes of
+        /// this device that it was asked to confirm.
+        let asked: Bool
     }
 
     private final class DataJob {
@@ -419,6 +431,7 @@ actor ImagePipeline {
             s.epoch &+= 1
             s.configuration = configuration
             s.undecodableFromServer = [:]
+            s.pageFailures = PageFailureLedger()
             return previous
         }
         memory.removeAll()
@@ -445,6 +458,7 @@ actor ImagePipeline {
             s.epoch &+= 1
             s.configuration = nil
             s.undecodableFromServer = [:]
+            s.pageFailures = PageFailureLedger()
         }
         memory.removeAll()
         aspectRatios.removeAll()
@@ -502,11 +516,52 @@ actor ImagePipeline {
     /// The user asked for `url` again (再読み込み): if the server's bytes
     /// for it did not decode, the next load deletes their cached copy and
     /// fetches them once more instead of failing on it — the server may
-    /// have fixed the file. Takes effect before this returns, so a load
+    /// have fixed the file. A page the server is no longer asked for gets
+    /// one more request. Takes effect before this returns, so a load
     /// started right after already sees it.
     nonisolated func forgetUndecodable(_ url: URL) {
         let key = Self.undecodableKey(url)
-        sync.withLock { _ = $0.undecodableFromServer.removeValue(forKey: key) }
+        sync.withLock {
+            $0.undecodableFromServer.removeValue(forKey: key)
+            $0.pageFailures.allowOneMore(for: key)
+        }
+    }
+
+    /// Whether the page `url`, which just failed, may be asked for again —
+    /// if so, the next load does not settle for the bytes that failed.
+    nonisolated func allowsSecondAsk(for url: URL) -> Bool {
+        let key = Self.undecodableKey(url)
+        return sync.withLock {
+            guard $0.pageFailures.refusal(for: key) == nil else { return false }
+            $0.undecodableFromServer.removeValue(forKey: key)
+            return true
+        }
+    }
+
+    /// A book is opened: its pages, the URLs that begin with one of
+    /// `folders`, are asked for as if none had failed before. The file may
+    /// have been mended since.
+    nonisolated func reopenPages(under folders: [URL]) {
+        let prefixes = folders.map(Self.undecodableKey)
+        sync.withLock { s in
+            for prefix in prefixes {
+                s.pageFailures.startOver(prefix: prefix)
+                s.undecodableFromServer = s.undecodableFromServer.filter {
+                    !$0.key.utf8.starts(with: prefix.utf8)
+                }
+            }
+        }
+    }
+
+    /// The error a page ended with that is not asked for any more; nil for
+    /// every other URL.
+    private nonisolated func refusal(for url: URL) -> ImagePipelineError? {
+        let key = Self.undecodableKey(url)
+        return sync.withLock { $0.pageFailures.refusal(for: key) }.map(ImagePipelineError.init)
+    }
+
+    private static func countsFailures(of url: URL) -> Bool {
+        ImageCacheClass.of(path: url.path) == .page
     }
 
     // MARK: - Loading
@@ -738,6 +793,9 @@ actor ImagePipeline {
         let (scope, fromServer) = sync.withLock { s -> (String?, Bool) in
             guard s.epoch == epoch else { return (nil, false) }
             if source == .network { s.markUndecodable(key, mark) }
+            if loaded.asked, Self.countsFailures(of: url) {
+                s.pageFailures.record(.undecodable, for: key, ask: loaded.ask)
+            }
             return (s.configuration?.scope, s.undecodableFromServer[key] == mark)
         }
         guard let scope else { return nil }
@@ -811,8 +869,10 @@ actor ImagePipeline {
     private func storeInMemory(_ image: DecodedImage, for request: ImageRequest,
                                epoch: UInt64, version: UInt64) -> StoreOutcome {
         let memory = self.memory
+        let key = Self.undecodableKey(request.url)
         return sync.withLock { s -> StoreOutcome in
             guard s.epoch == epoch else { return .staleEpoch }
+            s.pageFailures.recordSuccess(for: key)
             return memory.insert(image, for: request, version: version) ? .stored : .superseded
         }
     }
@@ -902,10 +962,10 @@ actor ImagePipeline {
         let version = memory.version(for: key.url)
         let result: Result<LoadedBytes, any Error>
         do {
-            let (data, source, etag) = try await loadBytes(
+            let (data, source, etag, asked) = try await loadBytes(
                 jobID: id, key: key, epoch: epoch, configuration: configuration)
             result = .success(LoadedBytes(data: data, source: source, etag: etag,
-                                          version: version))
+                                          version: version, ask: id, asked: asked))
         } catch {
             result = .failure(error)
         }
@@ -913,17 +973,18 @@ actor ImagePipeline {
     }
 
     /// Offline file → disk cache → network (bounded by the network slots),
-    /// starting at `key.from`: the bytes, their source and their ETag.
+    /// starting at `key.from`: the bytes, their source, their ETag and
+    /// whether the server was asked for them.
     private func loadBytes(jobID: UInt64, key: DataKey, epoch: UInt64,
                            configuration: Configuration) async throws
-        -> (Data, ByteSource, String?) {
+        -> (Data, ByteSource, String?, asked: Bool) {
         let url = key.url
         // 1. A downloaded page — the SW cache-first equivalent. Never
         //    copied into the byte cache: it already lives on disk.
         if key.from <= .offline,
            let local = await configuration.offlineFile(url),
            let data = await Self.readFileDetached(local) {
-            return (data, .offline, nil)
+            return (data, .offline, nil, asked: false)
         }
         try Task.checkCancellation()
         // 2. Byte cache of this scope. The generation is taken before the
@@ -935,12 +996,14 @@ actor ImagePipeline {
             ImageDiskCache(root: root, scope: scope).read(url)
         }).value {
             // Served now; re-checked in the background when due.
-            revalidateIfDue(url: url, cached: cached, epoch: epoch,
-                            generation: generation, configuration: configuration)
-            return (cached.data, .disk, cached.etag)
+            let asked = refusal(for: url) == nil
+                && revalidateIfDue(url: url, cached: cached, epoch: epoch,
+                                   generation: generation, configuration: configuration)
+            return (cached.data, .disk, cached.etag, asked: asked)
         }
         try Task.checkCancellation()
         // 3. Network.
+        if let refusal = refusal(for: url) { throw refusal }
         let (priority, seq) = order(ofDataJob: jobID, key)
         try await acquireSlot(.network, ticket: jobID, priority: priority, seq: seq)
         let fetched: ImageFetchResult
@@ -948,6 +1011,13 @@ actor ImagePipeline {
             fetched = try await configuration.fetch(url, nil)
         } catch {
             releaseSlot(.network)
+            if Self.countsFailures(of: url), let cause = Self.map(error).cause {
+                let page = Self.undecodableKey(url)
+                sync.withLock { s in
+                    guard s.epoch == epoch else { return }
+                    s.pageFailures.record(cause, for: page, ask: jobID)
+                }
+            }
             throw error
         }
         releaseSlot(.network)
@@ -959,7 +1029,7 @@ actor ImagePipeline {
         // The server answered: whatever paused revalidation is over.
         revalidationBackoff.recordSuccess()
         persist(data, etag: etag, for: url, scope: scope, epoch: epoch, generation: generation)
-        return (data, .network, etag)
+        return (data, .network, etag, asked: true)
     }
 
     private func order(ofDataJob id: UInt64, _ key: DataKey) -> (ImagePriority, UInt64) {
@@ -1018,19 +1088,19 @@ actor ImagePipeline {
     /// the disk cache, when they are due (`ImageRevalidationPolicy`) and
     /// revalidation is not paused after the server could not be reached
     /// (`RevalidationBackoff`). One per URL at a time. Never delays the
-    /// caller — it already has the cached bytes.
+    /// caller — it already has the cached bytes. True when one is under way.
     private func revalidateIfDue(url: URL, cached: ImageDiskCache.Entry, epoch: UInt64,
-                                 generation: UInt64, configuration: Configuration) {
+                                 generation: UInt64, configuration: Configuration) -> Bool {
         let now = Date()
         guard let etag = cached.etag,
               revalidationPolicy.needsRevalidation(
                 etag: etag, validatedAt: cached.validatedAt, now: now),
-              revalidationBackoff.allows(at: now) else { return }
+              revalidationBackoff.allows(at: now) else { return false }
         if let existing = revalidations[url] {
-            if existing.epoch == epoch { return }
+            if existing.epoch == epoch { return true }
             abortRevalidation(existing, url: url)
         }
-        guard revalidations.count < Self.maxPendingRevalidations else { return }
+        guard revalidations.count < Self.maxPendingRevalidations else { return false }
         let id = makeID()
         let job = RevalidationJob(id: id, epoch: epoch)
         revalidations[url] = job
@@ -1042,6 +1112,7 @@ actor ImagePipeline {
                              generation: generation, scope: configuration.scope)
             self.finishRevalidation(id: id, url: url)
         }
+        return true
     }
 
     /// The `If-None-Match` request, on a revalidation slot at low priority.

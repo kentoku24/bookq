@@ -1,5 +1,6 @@
 import BookqCore
 import Combine
+import os
 import UIKit
 import XCTest
 @testable import Bookq
@@ -105,6 +106,31 @@ final class ReaderSessionTests: XCTestCase {
     }
 
     // MARK: - Loading and resume
+
+    /// The file may have been mended since the book was open last. (The
+    /// page is the last of the book, out of the prefetch's reach.)
+    func testReopeningABookAsksForItsUnreadablePagesAgain() async throws {
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        pipeline.configure(ImagePipeline.Configuration(scope: Self.scope, fetch: { url, _ in
+            if url.lastPathComponent == "p09.jpg" { asked.withLock { $0 += 1 } }
+            throw APIError.status(404)
+        }))
+        let first = await loaded("Long")
+        let request = try XCTUnwrap(first.pageRequest(9))
+        for _ in 0..<3 { _ = try? await pipeline.image(request) }
+        XCTAssertEqual(asked.withLock { $0 }, 2)
+        first.close()
+
+        // Another book does not count as opening this one again.
+        await loaded("Other").close()
+        _ = try? await pipeline.image(request)
+        XCTAssertEqual(asked.withLock { $0 }, 2)
+
+        let second = await loaded("Long")
+        _ = try? await pipeline.image(try XCTUnwrap(second.pageRequest(9)))
+        XCTAssertEqual(asked.withLock { $0 }, 3)
+        second.close()
+    }
 
     func testSingleChapterResumesSavedPage() async {
         progress.record(path: "Other", page: 2, total: 4)

@@ -363,6 +363,9 @@ final class ReaderSession {
             return
         }
         var (chapters, _) = ReaderWork.chapters(for: path, in: deps.tree)
+        deps.pipeline.reopenPages(under: chapters.map {
+            api.pageURL(folder: $0.fullPath, name: "", original: deps.originalImages)
+        })
         let ratioGeneration = deps.pipeline.aspectRatioGeneration
         do {
             for i in chapters.indices where chapters[i].images.isEmpty {
