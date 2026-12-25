@@ -18,6 +18,11 @@ import UIKit
 /// is only a placeholder: it reports no aspect ratio, does not count as
 /// the page being shown (`showsOwnImage`), keeps the spinner, and gives
 /// way to the ⚠ frame when the page itself fails.
+///
+/// With none of these in memory the volume's preview of the page stands in
+/// (`PreviewStore`). It is a placeholder too, but it is what a page on a
+/// slow line looks like for seconds: no spinner turns over it, and a
+/// failed page keeps it under the ⚠.
 @MainActor
 final class PageImageView: UIView {
     /// Delay before the spinner appears: a load that finishes sooner
@@ -26,9 +31,16 @@ final class PageImageView: UIView {
     nonisolated static let fadeDuration: TimeInterval = 0.15
     /// Zoomed re-decodes are capped at this multiple of the normal box.
     nonisolated static let maxResolutionFactor = DecodeMath.maxZoomResolutionFactor
+    /// How far a preview's shape may be off the frame's (relative) and
+    /// still be a matter of rounding.
+    nonisolated static let previewShapeTolerance: CGFloat = 0.02
 
     /// Real aspect ratio (w/h) of the page once a bitmap is known.
     var onAspectRatio: ((CGFloat) -> Void)?
+    /// The page's preview, when one is ready.
+    var preview: (() -> UIImage?)?
+    /// `isAwaitingPage` may have changed.
+    var onLoading: (() -> Void)?
 
     private let imageView = UIImageView()
     private let spinner = UIActivityIndicatorView(style: .medium)
@@ -50,6 +62,8 @@ final class PageImageView: UIView {
     /// The bitmap on screen is another rendition of the page (a
     /// thumbnail), not a decode of the page's own bytes.
     private(set) var showsPlaceholder = false
+    /// That rendition is the volume's preview.
+    private(set) var showsPreview = false
     private var loadTask: Task<Void, Never>?
     private var spinnerTask: Task<Void, Never>?
     private(set) var failed = false
@@ -59,8 +73,14 @@ final class PageImageView: UIView {
     /// A decode of the page's own bytes is on screen — not just a
     /// placeholder thumbnail (the perf monitor's "shown").
     var showsOwnImage: Bool { displayedImage != nil && !showsPlaceholder }
-    /// The ⚠ + 再読み込み overlay is up (only ever over an empty frame).
+    /// The ⚠ + 再読み込み overlay is up (over an empty frame or a preview).
     var isShowingFailure: Bool { !failureStack.isHidden }
+    /// The page is being loaded and is not on screen yet.
+    var isAwaitingPage: Bool { loadTask != nil && !showsOwnImage }
+    /// The spinner turns, or will unless the page comes first.
+    var hasSpinner: Bool { spinnerTask != nil || spinner.isAnimating }
+    /// Something should tell that the page is still on its way.
+    private var wantsSpinner: Bool { shownURL == nil || (showsPlaceholder && !showsPreview) }
 
     var frameColor: UIColor = UIColor(white: 0.12, alpha: 1) {
         didSet { applyFrameColor() }
@@ -128,6 +148,7 @@ final class PageImageView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         imageView.frame = bounds
+        fitImage()
         spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
         let size = failureStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         failureStack.frame = CGRect(x: bounds.midX - size.width / 2,
@@ -180,7 +201,20 @@ final class PageImageView: UIView {
         activeRequest = nil
         resolutionFactor = 1
         onAspectRatio = nil
+        preview = nil
+        onLoading = nil
         clearImage()
+    }
+
+    /// Previews became ready: fills a frame that has nothing to show. An
+    /// image that is up stays.
+    func previewArrived() {
+        guard let url = request?.url, shownURL == nil, let preview = preview?() else { return }
+        spinnerTask?.cancel()
+        spinnerTask = nil
+        spinner.stopAnimating()
+        presentPlaceholder(preview, url: url, isPreview: true)
+        failureStack.isHidden = !failed
     }
 
     /// 再読み込み: the user asks for the page again, so bytes the server
@@ -209,6 +243,7 @@ final class PageImageView: UIView {
     }
 
     private func load() {
+        defer { onLoading?() }
         cancelLoad()
         failed = false
         failureStack.isHidden = true
@@ -226,16 +261,19 @@ final class PageImageView: UIView {
         // A different size of the same page keeps the screen filled while
         // the right one decodes (rotation, zoom, a smaller prefetch). With
         // none, a thumbnail of the page already in memory (the page list
-        // or the scrubber drew it) stands in — never fetched for this.
+        // or the scrubber drew it) stands in — never fetched for this —
+        // and without one the page's preview.
         if shownURL != base.url || showsPlaceholder {
             if let standIn = pipeline.cachedAnySize(for: base.url) {
                 present(standIn, url: base.url, fade: false)
-            } else if shownURL != base.url,
+            } else if shownURL != base.url || showsPreview,
                       let thumbnail = pipeline.cachedPlaceholder(forPage: base.url) {
-                presentPlaceholder(thumbnail, url: base.url)
+                presentPlaceholder(thumbnail.image, url: base.url)
+            } else if shownURL != base.url, let preview = preview?() {
+                presentPlaceholder(preview, url: base.url, isPreview: true)
             }
         }
-        if shownURL == nil || showsPlaceholder { scheduleSpinner() }
+        if wantsSpinner { scheduleSpinner() }
         let pipeline = self.pipeline
         let priority = self.priority
         loadTask = Task { [weak self] in
@@ -249,6 +287,7 @@ final class PageImageView: UIView {
                     let fade = self.shownURL != target.url
                     self.loadTask = nil
                     self.present(image, url: target.url, fade: fade)
+                    self.onLoading?()
                     return
                 } catch ImagePipelineError.cancelled {
                     if Task.isCancelled { return }
@@ -256,10 +295,12 @@ final class PageImageView: UIView {
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
                     self.loadTask = nil
                     self.showFailure()
+                    self.onLoading?()
                     return
                 }
             }
             self?.loadTask = nil
+            self?.onLoading?()
         }
     }
 
@@ -275,23 +316,24 @@ final class PageImageView: UIView {
         spinnerTask?.cancel()
         spinnerTask = Task { [weak self] in
             try? await Task.sleep(for: Self.spinnerDelay)
-            guard !Task.isCancelled, let self, self.shownURL == nil || self.showsPlaceholder,
-                  !self.failed else { return }
+            guard !Task.isCancelled, let self, self.wantsSpinner, !self.failed else { return }
             self.spinner.startAnimating()
         }
     }
 
-    /// A thumbnail of this page while its own bitmap loads. No fade (it is
-    /// the first thing on an empty frame, and the page replaces it in
-    /// place) and no aspect ratio: a thumbnail's rounded pixel size must
-    /// not re-lay the spread out.
-    private func presentPlaceholder(_ image: DecodedImage, url: URL) {
+    /// A thumbnail or the preview of this page while its own bitmap loads.
+    /// No fade (it is the first thing on an empty frame, and the page
+    /// replaces it in place) and no aspect ratio: a thumbnail's rounded
+    /// pixel size must not re-lay the spread out.
+    private func presentPlaceholder(_ image: UIImage, url: URL, isPreview: Bool = false) {
         failureStack.isHidden = true
         imageView.layer.removeAllAnimations()
         imageView.alpha = 1
-        imageView.image = image.image
+        imageView.image = image
         shownURL = url
         showsPlaceholder = true
+        showsPreview = isPreview
+        fitImage()
         applyFrameColor()
     }
 
@@ -303,6 +345,8 @@ final class PageImageView: UIView {
         imageView.image = image.image
         shownURL = url
         showsPlaceholder = false
+        showsPreview = false
+        fitImage()
         applyFrameColor()
         if fade && !UIAccessibility.isReduceMotionEnabled {
             imageView.alpha = 0
@@ -320,14 +364,19 @@ final class PageImageView: UIView {
     private func showFailure() {
         // A thumbnail is not the page: the frame empties and gets the ⚠ +
         // 再読み込み, or the reader could not tell a failed page from a
-        // coarse one.
-        if showsPlaceholder { clearImage() }
+        // coarse one. Its preview stays: it is all there is to read, and
+        // the ⚠ goes on top of it.
+        if showsPlaceholder, !showsPreview { clearImage() }
         failed = true
         spinnerTask?.cancel()
         spinnerTask = nil
         spinner.stopAnimating()
-        // A stand-in of this page may stay; only an empty frame gets the ⚠.
-        guard shownURL == nil else { return }
+        if shownURL == nil, let url = request?.url, let preview = preview?() {
+            presentPlaceholder(preview, url: url, isPreview: true)
+        }
+        // A stand-in of this page may stay; only a frame without the page's
+        // own pixels gets the ⚠.
+        guard shownURL == nil || showsPreview else { return }
         failureStack.isHidden = false
         setNeedsLayout()
     }
@@ -338,9 +387,23 @@ final class PageImageView: UIView {
         imageView.alpha = 1
         shownURL = nil
         showsPlaceholder = false
+        showsPreview = false
         failed = false
         failureStack.isHidden = true
         applyFrameColor()
+    }
+
+    /// A preview is a few hundred pixels, each side rounded: fitted, it
+    /// would leave a hairline of the frame along one edge that the page
+    /// then covers. One that is clearly of another shape than the frame
+    /// (the page's size is not known yet) is not stretched.
+    private func fitImage() {
+        var fills = false
+        if showsPreview, let size = imageView.image?.size, bounds.height > 0, size.height > 0 {
+            let frame = bounds.width / bounds.height
+            fills = abs(size.width / size.height - frame) <= frame * Self.previewShapeTolerance
+        }
+        imageView.contentMode = fills ? .scaleToFill : .scaleAspectFit
     }
 
     /// The frame (slightly lighter than the reader background) marks where

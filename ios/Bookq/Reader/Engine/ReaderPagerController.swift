@@ -330,6 +330,17 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
     }
 
+    /// Nothing to look at yet counts as loading: a strip that is still to be
+    /// built will ask for the pages on screen first.
+    var isLoadingPagesOnScreen: Bool {
+        guard !needsRebuild, let view = spreadViews[focusSpread] else { return true }
+        return view.isAwaitingPages
+    }
+
+    func previewsChanged() {
+        for view in spreadViews.values { view.previewsArrived() }
+    }
+
     // MARK: - Layout
 
     private struct Geometry {
@@ -403,6 +414,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateVisibleSpreads()
         updateCurtains()
         updateAccessibility()
+        session.pagesOnScreenChanged()
         if settlingChase { session.engineDidSettle(on: target) }
         if let monitor = PerfMonitor.shared {
             // The new spread views place their pages later in this layout
@@ -558,7 +570,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let style = SpreadView.Style(direction: strip.direction,
                                      horizontalInset: pageInset, frameColor: frameColor)
         view.configure(content, style: style, pipeline: session.pipeline,
-                       priority: priority(for: s)) { [weak self] page, ratio, laidOut in
+                       priority: priority(for: s),
+                       preview: { [weak self] in self?.session.previewImage(ofPage: $0) },
+                       onLoading: { [weak self] in
+                           guard let self, s == self.focusSpread else { return }
+                           self.session.pagesOnScreenChanged()
+                       }) { [weak self] page, ratio, laidOut in
             self?.session.pageDidLoad(page, aspectRatio: ratio, laidOutAs: laidOut)
             PerfMonitor.shared?.checkReader()
         }
@@ -582,6 +599,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func updatePriorities() {
         for (s, view) in spreadViews { view.setPriority(priority(for: s)) }
+        session.pagesOnScreenChanged()
     }
 
     private func setPagerOffset(_ x: CGFloat) {

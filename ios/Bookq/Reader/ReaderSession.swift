@@ -21,6 +21,17 @@ protocol ReaderEngine: AnyObject {
     /// A page's real aspect ratio became known: re-fit the materialized
     /// spreads while keeping the current one in place.
     func pageGeometryChanged()
+    /// More previews are ready (`ReaderSession.previewImage(ofPage:)`).
+    func previewsChanged()
+    /// The pages on screen are neither shown nor failed yet. The engine
+    /// calls `ReaderSession.pagesOnScreenChanged()` whenever this may have
+    /// changed.
+    var isLoadingPagesOnScreen: Bool { get }
+}
+
+extension ReaderEngine {
+    func previewsChanged() {}
+    var isLoadingPagesOnScreen: Bool { false }
 }
 
 /// The reader's single source of truth: what is open, which page is being
@@ -44,6 +55,9 @@ final class ReaderSession {
         /// nil = no projection (tests).
         var external: ExternalDisplayStore?
         var pipeline: ImagePipeline = .shared
+        /// nil = no facts about the pages, and no previews (tests).
+        var bookFacts: BookFactsStore?
+        var previews: PreviewStore?
     }
 
     // MARK: Tuning
@@ -82,6 +96,8 @@ final class ReaderSession {
     /// (「最初から読む」).
     let startFromBeginning: Bool
     @ObservationIgnored private let deps: Dependencies
+    /// Facts and previews of the chapters this reader has opened.
+    @ObservationIgnored let volumes: ReaderVolumes
 
     // MARK: Reading state
 
@@ -118,8 +134,13 @@ final class ReaderSession {
     /// have none yet so an unmeasured spread looks like its neighbours.
     private(set) var lastAR: CGFloat = ReaderSession.defaultAspectRatio
 
+    /// Bumped when previews became ready; read by whoever shows them.
+    private(set) var previewRevision = 0
+
     // MARK: Internals
 
+    /// Held while the pages on screen load: no other page is asked for.
+    @ObservationIgnored private var pageHold: ImagePipeline.PageHold?
     @ObservationIgnored private var displayScale: CGFloat = 2
     @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private(set) var hasStartedLoading = false
@@ -216,6 +237,13 @@ final class ReaderSession {
         self.startFromBeginning = startFromBeginning
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
+        volumes = ReaderVolumes(facts: deps.bookFacts, previews: deps.previews)
+        volumes.onFacts = { [weak self] in self?.adoptFacts($0) }
+        volumes.onPreviews = { [weak self] in
+            guard let self, !self.closed else { return }
+            self.previewRevision &+= 1
+            self.engine?.previewsChanged()
+        }
     }
 
     // MARK: - Derived state
@@ -334,6 +362,25 @@ final class ReaderSession {
         return api.thumbURL(folder: page.folder, name: page.name, w: snapped)
     }
 
+    /// The page's preview, when it is ready. The page list and the scrubber
+    /// ask for the ones they show (`wantPreview`); those around the page
+    /// being read are prepared as it moves.
+    func previewImage(ofPage idx: Int) -> UIImage? {
+        _ = previewRevision
+        guard let page = work?.images[safe: idx], !page.isSpacer else { return nil }
+        return deps.previews?.image(ofLeaf: page.folder, name: page.name)
+    }
+
+    func wantPreview(ofPage idx: Int) { preparePreviews([idx]) }
+
+    private func preparePreviews(_ pages: [Int]) {
+        guard let previews = deps.previews, let work else { return }
+        previews.prepare(pages.compactMap { idx in
+            guard let page = work.images[safe: idx], !page.isSpacer else { return nil }
+            return PreviewStore.Page(leaf: page.folder, name: page.name)
+        })
+    }
+
     /// Scrubber value → the page it would land on (`chapterSliderToIdx`).
     func pageIndex(forSliderValue v: Int) -> Int? {
         work?.chapterSliderToIdx(v, at: currentIdx)
@@ -358,6 +405,7 @@ final class ReaderSession {
         let generation = loadGeneration
         if size.width > 0, size.height > 0 { viewport = size }
         loadState = .loading
+        pageHold = nil
         guard let api = deps.api else {
             loadState = .failed("未接続")
             return
@@ -415,9 +463,13 @@ final class ReaderSession {
         currentIdx = start
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         endReached = false
+        // Before the first layout: page sizes kept from an earlier reading
+        // shape it.
+        followChapter()
         loadState = .ready
         if let position = position(in: assembled) { notePosition(position) }
         engine?.reloadLayout(scrollTo: currentSpread)
+        pagesOnScreenChanged()
         prefetchAround()
         publishExternal()
         // The opened chapter counts as entered: its retry waits for a
@@ -608,6 +660,33 @@ final class ReaderSession {
             learned = true
         }
         return learned
+    }
+
+    /// The chapter's facts name the size of every page the server could
+    /// read. With them a page's frame — and so its preview — is where the
+    /// page itself will be. A ratio already known came from the page's own
+    /// bytes and stays.
+    private func adoptFacts(_ facts: LeafFacts) {
+        guard !closed, let api = deps.api else { return }
+        let pipeline = deps.pipeline
+        let generation = pipeline.aspectRatioGeneration
+        var learned = false
+        for page in facts.book.pages[facts.range] where page.width > 0 && page.height > 0 {
+            let url = api.pageURL(folder: facts.leaf, name: page.name,
+                                  original: deps.originalImages)
+            guard pipeline.aspectRatio(for: url) == nil else { continue }
+            pipeline.recordPixelSize(CGSize(width: page.width, height: page.height), for: url,
+                                     generation: generation)
+            learned = true
+        }
+        guard learned, loadState == .ready else { return }
+        // Not from here: this also runs while the engine lays out.
+        let load = loadGeneration
+        Task { [weak self] in
+            guard let self, self.isLive(load) else { return }
+            self.engine?.pageGeometryChanged()
+            self.publishExternal()
+        }
     }
 
     private static func message(for error: any Error) -> String {
@@ -978,6 +1057,31 @@ final class ReaderSession {
         publishExternal()
     }
 
+    /// The engine shows other pages, or the ones on screen began or ended
+    /// loading. Until they are there (or failed) no other page is asked for;
+    /// then the next chapter's volume is looked up too.
+    func pagesOnScreenChanged() {
+        guard !closed, loadState == .ready else { return }
+        guard engine?.isLoadingPagesOnScreen != true else {
+            if pageHold == nil { pageHold = deps.pipeline.holdOtherPages() }
+            return
+        }
+        pageHold = nil
+        guard let work, let next = work.nextChapterFirstPage(after: currentIdx),
+              let leaf = work.images[safe: next]?.folder, !volumes.isOpen(leaf) else { return }
+        // Not from here: this also runs while the engine lays out.
+        Task { [weak self] in
+            guard let self, !self.closed else { return }
+            self.volumes.warm(leaf)
+        }
+    }
+
+    /// The chapter being read is the one whose volume is on screen.
+    private func followChapter() {
+        guard let leaf = work?.images[safe: currentIdx]?.folder else { return }
+        volumes.read(leaf)
+    }
+
     // MARK: - Landing side effects
 
     /// Effects of coming to rest on the current position: save (debounced),
@@ -999,7 +1103,10 @@ final class ReaderSession {
 
     private func prefetchAround() {
         guard !closed, work != nil else { return }
-        submitPrefetch(prefetchPages.compactMap { pageRequest($0) })
+        let pages = prefetchPages
+        submitPrefetch(pages.compactMap { pageRequest($0) })
+        followChapter()
+        preparePreviews(pages)
     }
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
@@ -1145,6 +1252,8 @@ final class ReaderSession {
         bannerTask?.cancel()
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
+        pageHold = nil
+        volumes.close()
         deps.external?.endPresentation()
         if let before = idleTimerBefore {
             UIApplication.shared.isIdleTimerDisabled = before

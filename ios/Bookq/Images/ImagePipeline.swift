@@ -211,10 +211,15 @@ actor ImagePipeline {
     private let sync: OSAllocatedUnfairLock<SyncState>
     private let memory: ImageMemoryCache
     private let aspectRatios: AspectRatioStore
-    private let diskRoot: URL
+    /// Shared with `PreviewStore`, whose packs are files of this cache.
+    nonisolated let diskRoot: URL
     /// Bumped by `clearDiskCache`; a write issued before a clear is
     /// dropped instead of landing in the emptied cache.
-    private let diskGeneration = ImageDiskGeneration()
+    nonisolated let diskGeneration = ImageDiskGeneration()
+
+    /// `PageHold`s alive. Behind a lock, so a hold is in force before any
+    /// load the same main-actor turn started can reach the actor.
+    private let pageHolds = OSAllocatedUnfairLock(initialState: 0)
 
     // MARK: Actor-isolated bookkeeping
 
@@ -331,13 +336,15 @@ actor ImagePipeline {
         let ticket: UInt64
         var priority: ImagePriority
         let seq: UInt64
+        /// Fetches a page's bytes: held back by a `PageHold` below `.high`.
+        let isPage: Bool
         let continuation: CheckedContinuation<Void, any Error>
     }
 
     /// Counting semaphore with a priority-ordered wait queue (high before
     /// normal before low, FIFO by seq within a priority). A released slot
     /// is handed straight to the next waiter, so `running` only drops
-    /// when nobody is queued.
+    /// when nobody is queued that may run.
     private struct SlotLimiter {
         let limit: Int
         var running = 0
@@ -345,15 +352,19 @@ actor ImagePipeline {
 
         init(limit: Int) { self.limit = limit }
 
-        mutating func popNext() -> SlotRequest? {
-            guard var best = waiting.indices.first else { return nil }
-            for i in waiting.indices.dropFirst() {
-                let c = waiting[i], b = waiting[best]
+        /// `holdingPages`: only the pages on screen may start (`PageHold`).
+        mutating func popNext(holdingPages: Bool) -> SlotRequest? {
+            var next: Int?
+            for i in waiting.indices {
+                let c = waiting[i]
+                if holdingPages, c.isPage, c.priority < .high { continue }
+                guard let best = next else { next = i; continue }
+                let b = waiting[best]
                 if c.priority > b.priority || (c.priority == b.priority && c.seq < b.seq) {
-                    best = i
+                    next = i
                 }
             }
-            return waiting.remove(at: best)
+            return next.map { waiting.remove(at: $0) }
         }
 
         mutating func raise(ticket: UInt64, to priority: ImagePriority) {
@@ -566,7 +577,42 @@ actor ImagePipeline {
         }
     }
 
+    // MARK: - Pages on screen first
+
+    /// Keeps fetches of other pages from starting while the pages on screen
+    /// load. Ends when the last reference goes, so a reader that is dropped
+    /// can never leave the pipeline held.
+    final class PageHold: Sendable {
+        private let end: @Sendable () -> Void
+        fileprivate init(end: @escaping @Sendable () -> Void) { self.end = end }
+        deinit { end() }
+    }
+
+    /// From the moment this returns, no request for a page (`/view`,
+    /// `/image`) below `.high` starts. Requests already out go on, pages
+    /// already on the device are still read, and thumbnails are not held.
+    nonisolated func holdOtherPages() -> PageHold {
+        pageHolds.withLock { $0 += 1 }
+        return PageHold { [weak self] in
+            guard let self else { return }
+            self.pageHolds.withLock { $0 -= 1 }
+            Task { await self.startWaitingFetches() }
+        }
+    }
+
+    private nonisolated var holdsPages: Bool { pageHolds.withLock { $0 > 0 } }
+
+    private static func isPage(_ url: URL) -> Bool {
+        ImageCacheClass.of(path: url.path) == .page
+    }
+
     // MARK: - Disk cache maintenance
+
+    /// A file was put in this cache by someone else (`PreviewStore`): it
+    /// counts toward the limit like a cached image.
+    func noteDiskWrite() async {
+        if countWriteForTrim() { await trimDiskIfNeeded() }
+    }
 
     /// Bytes on disk for every scope.
     func diskUsageBytes() async -> Int64 {
@@ -658,6 +704,7 @@ actor ImagePipeline {
            priority > data.priority {
             data.priority = priority
             networkSlots.raise(ticket: data.id, to: priority)
+            startWaitingFetches()
         }
     }
 
@@ -881,6 +928,7 @@ actor ImagePipeline {
                 if priority > existing.priority {
                     existing.priority = priority
                     networkSlots.raise(ticket: existing.id, to: priority)
+                    startWaitingFetches()
                 }
                 return existing
             }
@@ -942,7 +990,8 @@ actor ImagePipeline {
         try Task.checkCancellation()
         // 3. Network.
         let (priority, seq) = order(ofDataJob: jobID, key)
-        try await acquireSlot(.network, ticket: jobID, priority: priority, seq: seq)
+        try await acquireSlot(.network, ticket: jobID, priority: priority, seq: seq,
+                              isPage: Self.isPage(url))
         let fetched: ImageFetchResult
         do {
             fetched = try await configuration.fetch(url, nil)
@@ -1053,7 +1102,8 @@ actor ImagePipeline {
     private func conditionalFetch(id: UInt64, url: URL, etag: String,
                                   configuration: Configuration) async -> RevalidationOutcome {
         do {
-            try await acquireSlot(.revalidation, ticket: id, priority: .low, seq: id)
+            try await acquireSlot(.revalidation, ticket: id, priority: .low, seq: id,
+                                  isPage: Self.isPage(url))
         } catch {
             return .abandoned
         }
@@ -1241,8 +1291,8 @@ actor ImagePipeline {
     /// Takes a slot, waiting in priority order when all are busy. A
     /// cancelled waiter leaves the queue and throws; a slot handed over to
     /// a task cancelled in the meantime is given straight back.
-    private func acquireSlot(_ kind: SlotKind, ticket: UInt64,
-                             priority: ImagePriority, seq: UInt64) async throws {
+    private func acquireSlot(_ kind: SlotKind, ticket: UInt64, priority: ImagePriority,
+                             seq: UInt64, isPage: Bool = false) async throws {
         if Task.isCancelled { throw CancellationError() }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
@@ -1250,13 +1300,15 @@ actor ImagePipeline {
                 // Free slot → take it now; otherwise queue. Deciding both
                 // in one actor turn means a slot freed in between can
                 // never be missed.
+                let held = isPage && priority < .high && holdsPages
                 let granted = withSlots(kind) { slots -> Bool in
-                    if slots.running < slots.limit {
+                    if slots.running < slots.limit, !held {
                         slots.running += 1
                         return true
                     }
                     slots.waiting.append(SlotRequest(ticket: ticket, priority: priority,
-                                                     seq: seq, continuation: continuation))
+                                                     seq: seq, isPage: isPage,
+                                                     continuation: continuation))
                     return false
                 }
                 if granted { continuation.resume() }
@@ -1271,12 +1323,31 @@ actor ImagePipeline {
     }
 
     private func releaseSlot(_ kind: SlotKind) {
+        let holding = holdsPages
         let next = withSlots(kind) { slots -> SlotRequest? in
-            if let next = slots.popNext() { return next }
+            if let next = slots.popNext(holdingPages: holding) { return next }
             slots.running = max(slots.running - 1, 0)
             return nil
         }
         next?.continuation.resume()
+    }
+
+    /// Hands free slots to fetches a `PageHold` kept waiting: it ended, or
+    /// their page came on screen.
+    private func startWaitingFetches() {
+        let holding = holdsPages
+        for kind in [SlotKind.network, .revalidation] {
+            let started = withSlots(kind) { slots -> [SlotRequest] in
+                var out: [SlotRequest] = []
+                while slots.running < slots.limit,
+                      let next = slots.popNext(holdingPages: holding) {
+                    slots.running += 1
+                    out.append(next)
+                }
+                return out
+            }
+            for request in started { request.continuation.resume() }
+        }
     }
 
     private func cancelSlotWait(_ kind: SlotKind, ticket: UInt64) async {

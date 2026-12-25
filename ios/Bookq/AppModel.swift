@@ -87,6 +87,11 @@ final class AppModel: ObservableObject {
         apiProvider: { [weak self] in self?.api },
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
         showAll: { [weak self] in self?.visibility.showAll ?? false })
+    /// Small pictures of every page of a volume, for the reader.
+    private(set) lazy var previews = PreviewStore(
+        apiProvider: { [weak self] in self?.api },
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
+        facts: bookFacts)
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -190,6 +195,7 @@ final class AppModel: ObservableObject {
         // spec §6 gate: a download may only START while online — deletion
         // stays a local operation in every state.
         offline.onlineProvider = { [weak self] in self?.online.isOnline ?? false }
+        previews.follow(offline)
     }
 
     /// `BOOKQ_SERVER_URL` env var or `-serverURL <url>` argv pair, or nil.
