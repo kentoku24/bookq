@@ -9,7 +9,8 @@ final class ExternalScreen {
 
     private weak var reader: ReaderController?
     private var onChange: (() -> Void)?
-    private weak var screen: ExternalController?
+    private weak var display: Display?
+    private var screen: ExternalController? { display?.screen }
     private var registration: AnyObject?
 
     var isConnected: Bool { screen != nil }
@@ -27,7 +28,7 @@ final class ExternalScreen {
         if #available(iOS 27.0, *) {
             registration = r.registerSceneAccessory(.externalNonInteractive(sceneConfiguration: Self.configuration()))
         }
-        screen?.show(r.session)
+        display?.show(r.session)
     }
 
     func end(_ r: ReaderController) {
@@ -38,7 +39,7 @@ final class ExternalScreen {
         registration = nil
         reader = nil
         onChange = nil
-        screen?.show(nil)
+        display?.show(nil)
     }
 
     func turned(forward: Bool) { screen?.pager?.follow(forward: forward) }
@@ -46,9 +47,9 @@ final class ExternalScreen {
     func follow(_ depth: Double) { screen?.pager?.current?.follow(depth) }
     func regroup() { screen?.pager?.regroup(now: true) }
 
-    fileprivate func connected(_ c: ExternalController) {
-        screen = c
-        c.show(reader?.session)
+    func connected(_ d: Display) {
+        display = d
+        d.show(reader?.session)
         onChange?()
     }
 
@@ -56,18 +57,53 @@ final class ExternalScreen {
         if screen === c { onChange?() }
     }
 
-    fileprivate func disconnected(_ c: ExternalController?) {
-        guard screen === c else { return }
-        screen = nil
+    func disconnected(_ d: Display) {
+        d.show(nil)
+        guard display === d else { return }
+        display = nil
         onChange?()
     }
 }
 
 final class ExternalSceneDelegate: UIResponder, UIWindowSceneDelegate {
-    var window: UIWindow?
+    private var display: Display?
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
+        let d = Display(scene)
+        display = d
+        ExternalScreen.shared.connected(d)
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        if let display { ExternalScreen.shared.disconnected(display) }
+        display = nil
+    }
+}
+
+/// A connected display. The system mirrors the device on it for as long as the
+/// app has no window there.
+@MainActor
+final class Display {
+    private let scene: UIWindowScene
+    private var window: UIWindow?
+    var screen: ExternalController? { window?.rootViewController as? ExternalController }
+
+    init(_ scene: UIWindowScene) { self.scene = scene }
+
+    func show(_ session: ReadingSession?) {
+        guard let session else {
+            screen?.show(nil)
+            window?.isHidden = true
+            window?.windowScene = nil
+            window = nil
+            return
+        }
+        if window == nil { raise() }
+        screen?.show(session)
+    }
+
+    private func raise() {
         let screen = scene.screen
         // Lettering needs every pixel the display has.
         if let best = screen.availableModes.max(by: { $0.size.width * $0.size.height < $1.size.width * $1.size.height }) {
@@ -75,16 +111,9 @@ final class ExternalSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         screen.overscanCompensation = .none
         let w = UIWindow(windowScene: scene)
-        let c = ExternalController()
-        w.rootViewController = c
+        w.rootViewController = ExternalController()
         w.isHidden = false
         window = w
-        ExternalScreen.shared.connected(c)
-    }
-
-    func sceneDidDisconnect(_ scene: UIScene) {
-        ExternalScreen.shared.disconnected(window?.rootViewController as? ExternalController)
-        window = nil
     }
 }
 

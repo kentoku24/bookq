@@ -118,4 +118,23 @@ import UIKit
         #expect(fingers.allSatisfy { !$0.isLost && $0.window != nil })
         #expect((0..<4).compactMap { table.cellForRow(at: IndexPath(row: $0, section: 0)) } == cells)
     }
+
+    // MARK: A connected display
+
+    /// The system mirrors the device where the app has no window of its own.
+    @Test func aDisplayMirrorsTheDeviceUnlessABookIsOpen() throws {
+        let scene = try scene, before = scene.windows
+        let screen = ExternalScreen(), display = Display(scene)
+        defer { account.close() }
+        func own() -> Int { scene.windows.filter { !before.contains($0) }.count }
+        screen.connected(display)
+        #expect(own() == 0 && !screen.isConnected)
+        let reader = ReaderController(session: ReadingSession(account: account, work: work(volume(one)), spot: Spot(book: one, page: 0)))
+        var changes = 0
+        screen.begin(reader) { changes += 1 }
+        #expect(own() == 1 && screen.isConnected && screen.size != nil)
+        screen.end(reader)
+        #expect(own() == 0 && !screen.isConnected)
+        screen.disconnected(display)
+    }
 }
