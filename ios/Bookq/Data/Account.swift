@@ -92,6 +92,13 @@ final class Account {
         keepOnDevice()
     }
 
+    /// The open book was closed. It fetched its own pages until now, and what
+    /// is being read may be another work than before.
+    func putDown() {
+        if var o = open { o.reading = false; open = o }
+        keepOnDevice()
+    }
+
     /// Bytes of every picture on the device, however small.
     func used() async -> Int {
         let store = store
@@ -138,6 +145,8 @@ final class Account {
             books[path] = await Task.detached { store.book(path).map { LoadedBook($0.book, trims: false) } }.value
         }
         tell()
+        // Some may have landed after their volume had changed.
+        for (path, _) in all where books[path] != nil { await originals.tidy(path) }
         var failed = false
         unmeasured = []
         for (path, _) in all {
@@ -154,7 +163,10 @@ final class Account {
                         return LoadedBook(b, trims: false)
                     }.value
                     let had = books.updateValue(fresh, forKey: path)
-                    if had?.stamp != fresh.stamp { tell() }
+                    if had?.stamp != fresh.stamp {
+                        tell()
+                        await originals.tidy(path)
+                    }
                     if !b.complete { unmeasured.append(path) }
                 }
             } catch Client.Failure.status(404) {

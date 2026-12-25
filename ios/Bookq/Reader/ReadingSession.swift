@@ -209,7 +209,9 @@ final class ReadingSession {
                     case .new(let book, let fresh):
                         guard !book.pages.isEmpty else { return }
                         account.store.keep(book, etag: fresh)
+                        let had = books[path]?.stamp
                         arrived(book)
+                        if books[path]?.stamp != had { await account.originals.tidy(path) }
                         if book.complete { return }
                         tag = fresh
                         isWhole = false

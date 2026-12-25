@@ -35,6 +35,8 @@ final class Originals {
         /// Volumes the reader asked to keep on the device.
         case kept
         static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+        /// Needed so soon that it may come over a line that costs money.
+        var isWorthPaying: Bool { self < .rest }
     }
 
     struct Want {
@@ -207,17 +209,17 @@ final class Originals {
         await withCheckedContinuation { waiters.append((u, $0)) }
     }
 
-    /// The most urgent thing still to come, leaving out what keeps failing.
+    /// The most urgent thing still to come, leaving out what keeps failing or
+    /// waits for another line.
     private var front: Urgency? {
-        reading.lazy.filter { !self.has($0.ref) && self.trouble[$0.ref.name] == nil }.map(\.urgency).min()
+        reading.lazy.filter { self.allows($0.urgency) && !self.has($0.ref) && self.trouble[$0.ref.name] == nil }.map(\.urgency).min()
     }
 
     private func allows(_ u: Urgency) -> Bool {
         switch u {
         case .now, .soon: true
-        case .rest: !isConstrained && !isCramped
+        case .rest, .kept: !isConstrained && !isExpensive && !isCramped
         case .next: !isConstrained && !isExpensive && !isCramped && !isFull
-        case .kept: !isConstrained && !isExpensive && !isCramped
         }
     }
 
@@ -406,7 +408,7 @@ final class Originals {
             guard t?.isGone != true, t?.isBroken != true, seen.insert(w.ref.name).inserted else { continue }
             var r = client.signed(client.original(w.ref.file, version: w.ref.version))
             r.allowsConstrainedNetworkAccess = false
-            r.allowsExpensiveNetworkAccess = w.urgency < .next
+            r.allowsExpensiveNetworkAccess = w.urgency.isWorthPaying
             parcels.append(.init(request: r, name: w.ref.name, book: w.ref.book))
         }
         guard !parcels.isEmpty else { return }
@@ -528,6 +530,27 @@ final class Originals {
             loose = await Task.detached { Self.loose(store, named) }.value
             makeRoom()
         }
+    }
+
+    /// Pages that the volume had in an earlier state are of no use to anyone:
+    /// nothing asks for them by that name again.
+    func tidy(_ book: LibraryPath) async {
+        let store = store, directory = directory
+        let old = await Task.detached { () -> [String] in
+            // The files first. What lands from here on is on the list below.
+            let files = store.fileNames(of: book)
+            guard !files.isEmpty, let now = store.book(book)?.book, !now.pages.isEmpty else { return [] }
+            let old = Set(files).subtracting(LoadedBook(now, trims: false).refs.compactMap { $0?.name })
+            for n in old {
+                store.dropFile(n)
+                try? FileManager.default.removeItem(at: directory.appending(path: n))
+            }
+            return Array(old)
+        }.value
+        guard !old.isEmpty else { return }
+        onDisk.subtract(old)
+        recount()
+        progress.send()
     }
 
     /// The reader does not want this volume here any longer.

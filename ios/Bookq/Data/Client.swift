@@ -192,8 +192,12 @@ final class Client: Sendable {
         try await data(request("/api/v1/book-previews", [("path", path.raw), ("wait", "25000")])).0
     }
 
+    /// Some archives have to be unpacked from the start to reach a page. Who
+    /// gives up on it early makes the server begin again.
     func original(_ file: LibraryPath, version: String) -> URLRequest {
-        request("/image/\(file.urlPath)", version.isEmpty ? [] : [("v", version)])
+        var r = request("/image/\(file.urlPath)", version.isEmpty ? [] : [("v", version)])
+        r.timeoutInterval = 300
+        return r
     }
 
     func thumb(_ file: LibraryPath, width: Int, version: String) async throws -> Data {

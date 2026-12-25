@@ -235,7 +235,7 @@ final class RootController: UIViewController, ReaderHost {
         vigil.reading(false)
         // A finger that is still tapping must not open whatever lies below.
         shelf?.view.isUserInteractionEnabled = false
-        if var o = account?.open { o.reading = false; account?.open = o }
+        account?.putDown()
         shelf?.reload()
         shelf?.view.accessibilityElementsHidden = false
         chromeChanged()
