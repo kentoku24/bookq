@@ -58,6 +58,15 @@ final class AppModel: ObservableObject {
         Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
     }
 
+    /// The order of every browse level, from the ⋯ menu.
+    func chooseSort(_ sort: BrowseSort) {
+        guard sort != config.sort else { return }
+        // AppConfig is not observed by the browse views.
+        objectWillChange.send()
+        config.sort = sort
+        if sort == .added { arrivals.chosen() }
+    }
+
     func browseAnchor(level: String) -> BrowseScrollAnchor? {
         browseScroll.anchor(level: level, scope: browseScope)
     }
@@ -91,7 +100,18 @@ final class AppModel: ObservableObject {
     private(set) lazy var bookFacts = BookFactsStore(
         apiProvider: { [weak self] in self?.api },
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
-        showAll: { [weak self] in self?.visibility.showAll ?? false })
+        showAll: { [weak self] in self?.visibility.showAll ?? false },
+        works: keptWorks)
+    /// The works list as last read, one copy for all who need it.
+    private lazy var keptWorks = KeptWorks(
+        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
+    /// When the books of a folder came into the library (届いた順).
+    private(set) lazy var arrivals = ArrivalDates(
+        apiProvider: { [weak self] in self?.api },
+        works: keptWorks,
+        isWanted: { [weak self] in self?.config.sort == .added },
+        isListed: { [weak self] in self?.library?.isListed($0) ?? false },
+        showAll: visibility.$showAll)
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -144,7 +164,11 @@ final class AppModel: ObservableObject {
     /// `boot()` has run in this process.
     private var hasBooted = false
 
-    init() {
+    /// What every API session is made from; tests answer for the server.
+    private let network: URLSessionConfiguration
+
+    init(network: URLSessionConfiguration = .default) {
+        self.network = network
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -248,7 +272,7 @@ final class AppModel: ObservableObject {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
-                || key == "originalImages" || key == "browseLayout" {
+                || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
                 defaults.removeObject(forKey: key)
             }
         }
@@ -301,7 +325,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Kept page facts and works lists (`Application Support/book-facts`).
+    /// Kept page facts, works lists and title readings
+    /// (`Application Support/book-facts`).
     static func wipeUITestBookFacts(root: URL = BookFactsStore.defaultRoot,
                                     fm: FileManager = .default) {
         try? fm.removeItem(at: root)
@@ -345,7 +370,7 @@ final class AppModel: ObservableObject {
         // replayed to later boots, and authed bodies stay off disk. Cookies
         // stay off too: native auth is Bearer-only, and a stray Set-Cookie
         // session would win over the Bearer header server-side.
-        let cfg = URLSessionConfiguration.default
+        let cfg = network
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
@@ -366,10 +391,13 @@ final class AppModel: ObservableObject {
                            lease: lease)
         self.api = api
         imageAPI.set(api)
-        let library = LibraryStore(api: api)
+        let library = LibraryStore(api: api, titles: TitleReadings(
+            files: ScopedFiles(root: BookFactsStore.defaultRoot), scope: browseScope))
         library.visibility = visibility
         library.offline = offline
         library.online = online
+        library.arrivals = arrivals
+        library.titles.changed = { [weak self] in self?.search.matchFoldersAgain() }
         library.pollingSuspended = isReaderPresented
         self.library = library
         syncImageScope()

@@ -241,7 +241,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Config/AppConfig.swift` | serverURL・原本/正規化切替（UserDefaults） |
 | `Auth/` | ASWebAuthenticationSession + Keychain |
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
-| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・進捗・フォルダ名検索 |
+| `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・階層の並べ替え・進捗・フォルダ名検索 |
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore` |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
@@ -609,9 +609,39 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
     出て、押せない。続きを読む棚のカードは、ページ数の代わりに同じ文を出す。ほかの
     入口から開いても `AppModel.openWork` が同じ文を知らせて止める（通常モードで隠れて
     いる作品なら何も出さない）。シリーズヘッダの冊数と主ボタンには数えない。
+- 並べ替え（⋯ メニューの「並べ替え」。全階層で共通、`AppConfig.browseSort` に残る）:
+  - 「題名（読み順）」（既定。五十音順、数字は大きさ、英字の題名はかなの読み）、
+    「届いた順」（配下の本の `added` の最大値）、「読んだ順」（配下の読書位置の時刻の最大値）。
+    時刻の無いフォルダは末尾で題名順、同じ時刻は題名順、題名も同じならパスのバイト順
+    （`BookqCore.BrowseSort`）。題名の空白と記号は数えないが、数字と数字の間では区切りに
+    なる（「1・2の三四郎」は 12 ではない）。
+  - 読みは端末に控え（`book-facts/<サーバーとアカウント>/readings.json`、`-uitestReset` で
+    消える）、起動した直後の画面から前回の読みで並べる。控えが無い初回は、読みができるまで
+    サーバーの順のまま。読みのまだ無い新しい名前は、できるまで末尾に置く。
+  - 並びは `LevelOrders` が階層ごとに控え、フォルダの一覧・時刻・読みのどれかが変わった
+    ときだけ並べ直す。描き直し（3 秒ごとの取得、読書位置の保存）では並べ直さない。
+  - 並べるのはその階層のフォルダだけで、「このフォルダを読む」のタイルは最後に残る。
+    検索結果と続きを読む棚の順は変えない。最上位以外で、画像だけのフォルダ（巻）が直下に
+    ある階層は、どれを選んでもサーバーの順（巻の順）のまま。
+  - `added` は `/api/v1/works` にしか無いので、「届いた順」を選んだときと、その間に新しい木
+    （304 以外）が届いたときに 1 回ずつ読む（`ArrivalDates`）。読めなかった分は次に木の取得が
+    成功したときに読み、それまでは前に読んだ時刻で並べる。一覧の控えは
+    `BookFactsStore` と 1 つを共有する（`KeptWorks`、サーバーとアカウントごと。読み書きと
+    集計は主スレッドの外）。`added` が 0 以下の本は時刻なしで、前の控えに時刻があれば
+    それを残す（サーバーは、蔵書のドライブが外れている間 0 を返す）。
+    全表示モードの間だけ `?hidden=only` も読む。こちらは端末に書かない。通常モードでは、
+    「隠す」を解いた作品が通常の一覧に載るまでの代わりにだけ使う。
 - 検索: サーバーのメタデータ検索（作品）に、ツリーのフォルダ名一致（NFC・大文字小文字
-  無視・最大 100 件、「フォルダ名で一致」節）を加える。フォルダ名一致はオフラインでも
-  使える（ダウンロード済みの枝のみ）。作者・タグのチップはフォルダ名一致にも当てる
+  無視・最大 100 件、「フォルダ名で一致」節）を加える。読みだけの一致は、書かれたとおりの
+  一致が使わなかった残りの枠に入れる。フォルダ名一致はオフラインでも
+  使える（ダウンロード済みの枝のみ）。名前は読みでも当たる: `しおかぜ`・`ｼｵｶｾﾞ`・
+  `shiokaze` のどれでも「潮風の町」が見つかり、濁点・空白・記号の有無は問わない
+  （`TitleIndex`。下層の「この階層を検索」も同じ規則で、パスの一部でも当たる）。
+  読みは `CFStringTokenizer` で作るので、辞書に無い読み（「夜汽車」の `よぎしゃ`）では
+  当たらない。読みは起動ごとに 1 回と、知らないフォルダ名が現れたときに、主スレッドの外で
+  作り直す（`TitleReadings`）。読みの無い名前は書かれたとおりの部分一致で答え、終わったら表示中の
+  検索のフォルダ名一致だけを照合し直す。サーバーへ送る検索語は打たれたままで、
+  サーバーの結果の順も変えない。作者・タグのチップはフォルダ名一致にも当てる
   （`BrowseModel.matchesFacets`、web の `nodeMatchesFilters` と同じ規則で `subtree_facets` を
   見る。キーの中は OR、キーの間は AND。facets の無いフォルダは、チップがあるときは外す）。
   作品の検索がどうなったか（`SearchModel.serverStatus`）
