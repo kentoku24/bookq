@@ -195,4 +195,37 @@ final class OnlineStatusTests: XCTestCase {
             URLQueryItem(name: "online_check", value: "1")) == true)
         XCTAssertEqual(req.value(forHTTPHeaderField: "X-Online-Check"), "1")
     }
+
+    /// Boot's `/version` probe can prove reachability before LibraryView's
+    /// first `.task`. Starting the view trigger in that state must not
+    /// throw away the verdict by demoting online into a redundant cycle.
+    func testStartDoesNotDemoteAlreadyOnline() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+        let s = makeStore(api: StubURLProtocol.api())
+        _ = await s.connect().value
+        XCTAssertEqual(s.state, .online)
+        let hits = healthHits()
+
+        s.start()
+        XCTAssertEqual(s.state, .online)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(s.state, .online)
+        XCTAssertEqual(healthHits(), hits)
+    }
+
+    /// Model-level recovery depends on transition notifications being
+    /// precise: repeated assignments to the same state are not a new
+    /// online recovery edge.
+    func testStateChangeCallbackFiresOnlyOnTransitions() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+        let s = makeStore(api: StubURLProtocol.api())
+        var states: [OnlineStatusStore.State] = []
+        s.onStateChange = { states.append($0) }
+
+        _ = await s.connect().value
+        s.reportSuccess()
+
+        XCTAssertEqual(states, [.connecting, .online])
+    }
+
 }

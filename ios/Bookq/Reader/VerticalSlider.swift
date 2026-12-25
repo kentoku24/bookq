@@ -10,7 +10,14 @@ struct VerticalSlider: View {
     /// Slider domain — the caller passes the chapter-local spread range.
     var range: ClosedRange<Double> = 0...1
     var enabled: Bool = true
+    /// Called at drag start/end so readers can defer page jumps until release.
+    var onEditingChanged: (Bool) -> Void = { _ in }
 
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var dragging = false
+    /// GestureState is guaranteed by SwiftUI to reset when the gesture is
+    /// cancelled (not only onEnded), so use it to unwind edit state too.
+    @GestureState private var gestureActive = false
     private let thumbDiameter: CGFloat = 26
     private let trackWidth: CGFloat = 4
     /// Hit-strip width centered on the track. The rail column is wider
@@ -36,14 +43,46 @@ struct VerticalSlider: View {
             }
             .frame(width: hitWidth, height: geo.size.height)
             .contentShape(Rectangle())
+            .onChange(of: geo.size) { _, _ in
+                if dragging {
+                    dragging = false
+                    onEditingChanged(false)
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { v in update(v.location.y, height: geo.size.height) }
-                    .onEnded { v in update(v.location.y, height: geo.size.height) }
+                    .updating($gestureActive) { _, active, _ in active = true }
+                    .onChanged { v in
+                        if !dragging {
+                            dragging = true
+                            onEditingChanged(true)
+                        }
+                        update(v.location.y, height: geo.size.height)
+                    }
+                    .onEnded { v in
+                        update(v.location.y, height: geo.size.height)
+                        if dragging {
+                            dragging = false
+                            onEditingChanged(false)
+                        }
+                    }
             )
+            .onChange(of: gestureActive) { _, active in
+                if !active, dragging {
+                    dragging = false
+                    onEditingChanged(false)
+                }
+            }
             .frame(maxWidth: .infinity)
         }
         .opacity(enabled ? 1 : 0.35)
+        .onDisappear { dragging = false }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, dragging {
+                dragging = false
+                onEditingChanged(false)
+            }
+        }
         .accessibilityElement()
         .accessibilityLabel("ページスライダー")
         .accessibilityValue("\(Int(value))")

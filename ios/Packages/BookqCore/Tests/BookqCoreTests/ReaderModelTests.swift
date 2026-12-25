@@ -57,6 +57,28 @@ final class ReaderModelTests: XCTestCase {
     }
 
 
+    /// Sibling autoload receives server paths as UTF-8 identities. A
+    /// precomposed sibling must not capture a decomposed path merely because
+    /// Swift String equality treats them as canonically equivalent.
+    func testSiblingLeavesUnicodeCanonicalEquivalentsAreByteExact() {
+        let precomposed = "\u{30AC}"
+        let decomposed = "\u{30AB}\u{3099}"
+        let tree = [
+            node("root", [
+                node(precomposed, [node("sub", [img("precomposed.png")])]),
+                node(decomposed, [node("sub", [img("decomposed.png")])]),
+            ]),
+        ]
+
+        let siblings = ReaderWork.siblingLeaves(
+            of: "root/\(decomposed)/sub", in: tree)
+
+        XCTAssertEqual(siblings?.count, 1)
+        XCTAssertEqual(siblings?.first?.path, "root/\(decomposed)/sub")
+        XCTAssertEqual(siblings?.first?.node.children?.first?.name,
+                       "decomposed.png")
+    }
+
     // MARK: - chapters + spacers
 
     func testCrossChapterBoundariesEvenNoSpacers() {
@@ -461,6 +483,27 @@ final class ReaderModelTests: XCTestCase {
                                                   viewWidth: 0))
     }
 
+    /// Measured reader baseline: the old terminal ease took ~470ms for one
+    /// spread, well past the web track's 300ms transition. The chase must
+    /// remain continuous for rapid taps but settle one tap inside the web
+    /// cadence rather than asymptoting for several extra frames.
+    func testChaseStepSettlesSingleSpreadNearWebTransition() {
+        var pos: CGFloat = 0
+        var elapsed: TimeInterval = 0
+        while pos != 1 && elapsed < 1 {
+            pos = PageTurnMath.chaseStep(pos: pos, target: 1, dt: 0.008)
+            elapsed += 0.008
+        }
+        XCTAssertEqual(pos, 1)
+        XCTAssertGreaterThan(elapsed, 0.24)
+        XCTAssertLessThan(elapsed, 0.34)
+    }
+
+    func testChaseStepNeverOvershootsEitherDirection() {
+        XCTAssertEqual(PageTurnMath.chaseStep(pos: 0.99, target: 1, dt: 1), 1)
+        XCTAssertEqual(PageTurnMath.chaseStep(pos: 0.01, target: 0, dt: 1), 0)
+    }
+
     // MARK: - landscape 1-page neighbour previews (#496)
 
     func testNeighborSpreadsAtRest() {
@@ -552,5 +595,33 @@ final class ReaderModelTests: XCTestCase {
                                                nextAR: 0.7, in: size)
         XCTAssertNil(frames.prev)
         XCTAssertNotNil(frames.next)
+    }
+
+    func testSliderScrubDefersPreviewUntilDragEnds() {
+        var scrub = ReaderSliderScrub()
+        XCTAssertFalse(scrub.isEditing)
+        XCTAssertNil(scrub.preview)
+
+        // VoiceOver / non-drag set commits immediately.
+        XCTAssertEqual(scrub.setValue(1), 1)
+        XCTAssertNil(scrub.preview)
+
+        scrub.beginEditing()
+        XCTAssertTrue(scrub.isEditing)
+        XCTAssertNil(scrub.setValue(2))
+        XCTAssertNil(scrub.setValue(3))
+        XCTAssertEqual(scrub.preview, 3)
+        XCTAssertNil(scrub.setValue(4))
+        XCTAssertEqual(scrub.endEditing(), 4)
+        XCTAssertNil(scrub.preview)
+        XCTAssertFalse(scrub.isEditing)
+
+        // A drag that ends twice / has no pending value returns nil.
+        XCTAssertNil(scrub.endEditing())
+
+        scrub.beginEditing()
+        XCTAssertNil(scrub.setValue(5))
+        XCTAssertEqual(scrub.endEditing(), 5)
+        XCTAssertEqual(scrub.setValue(6), 6)
     }
 }

@@ -48,6 +48,29 @@ enum UITestSupport {
         ]
         app.launch()
     }
+
+    /// Launch against the synthetic server in measurement mode. The session
+    /// directory is extracted by the perf report harness after the test run.
+    static func launchPerfApp(
+        serverURL: String,
+        token: String,
+        session: String,
+        fixture: String = "ios-perf-v1"
+    ) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-serverURL", serverURL,
+            "-testToken", token,
+            "-uitestReset",
+            "-perfSession", session,
+            "-perfFixture", fixture,
+            // Release perf builds require both the perf session and this
+            // explicit opt-in before accepting -testToken/-uitestReset.
+            "-perfTestUtilities",
+        ]
+        app.launch()
+        return app
+    }
 }
 
 extension XCUIApplication {

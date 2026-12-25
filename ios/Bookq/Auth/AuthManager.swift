@@ -142,11 +142,16 @@ final class AuthManager: ObservableObject {
         if let t = refreshTask { return await t.value }
         // An empty refresh can never succeed — exchanging it would earn a
         // 400 that reads as session death (e.g. -testToken seeds "").
-        guard let refreshToken, !refreshToken.isEmpty else { return nil }
+        guard let refreshToken, !refreshToken.isEmpty,
+              let base = baseURLProvider?() else { return nil }
         let epoch = credentialEpoch
         let t = Task { [weak self] () -> String? in
-            guard let self, let base = self.baseURLProvider?() else { return nil }
+            guard let self else { return nil }
             do {
+                // Bind host + refresh credential when the refresh is
+                // requested. A server repoint may happen before this task
+                // first runs; the old refresh token must never be sent to
+                // the replacement host.
                 let resp = try await self.exchange(baseURL: base, body: [
                     "grant_type": "refresh_token",
                     "refresh_token": refreshToken,

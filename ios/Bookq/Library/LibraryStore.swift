@@ -7,7 +7,9 @@ import UIKit
 /// `/api/v1/index/refresh` + generation tracking.
 @MainActor
 final class LibraryStore: ObservableObject {
-    @Published private(set) var tree: [TreeNode] = []
+    @Published private(set) var tree: [TreeNode] = [] {
+        didSet { invalidateDerived() }
+    }
     @Published private(set) var generation: Int = 0
     @Published private(set) var loading = false
     @Published private(set) var error: String?
@@ -24,8 +26,22 @@ final class LibraryStore: ObservableObject {
     /// the browse queries below apply the uniform download filter:
     /// intermediate folders appear only when they contain downloaded
     /// content, and leaf tiles appear greyed unless readable offline.
-    var offline: OfflineStore?
-    var online: OnlineStatusStore?
+    var offline: OfflineStore? {
+        didSet {
+            offlineRecordsCancellable = offline?.$records
+                .removeDuplicates()
+                .sink { [weak self] _ in self?.invalidateDerived() }
+            invalidateDerived()
+        }
+    }
+    var online: OnlineStatusStore? {
+        didSet {
+            onlineStateCancellable = online?.$state
+                .removeDuplicates()
+                .sink { [weak self] _ in self?.invalidateDerived() }
+            invalidateDerived()
+        }
+    }
 
     /// Connectivity gate for browse filtering — `connecting` shares the
     /// offline presentation (spec §6).
@@ -34,6 +50,20 @@ final class LibraryStore: ObservableObject {
     private let api: BookqAPI
     private var etag: String?
     private var loadedOnce = false
+
+    /// Lazily derived structural view of the tree. Offline record synthesis
+    /// and connectivity transitions make this input stateful, so it is
+    /// rebuilt only after an explicit invalidation — not once per tile.
+    private var derivedDirty = true
+    private var derivedTree: [TreeNode] = []
+    private var derivedIndex: BrowseIndex?
+    /// Monotonic counter bumped whenever tree/offline/online inputs change so
+    /// browse views can cache their per-cell models across unrelated SwiftUI
+    /// updates (e.g. scrolling, pair/status changes).
+    private(set) var contentRevision = 0
+    private var offlineRecordsCancellable: AnyCancellable?
+    private var onlineStateCancellable: AnyCancellable?
+    private(set) var derivedBuildCount = 0
 
     /// Snapshot of the last good tree — the web equivalent is the SW
     /// NetworkFirst cache of `/api/v1/tree`, which lets the PWA browse (and
@@ -56,8 +86,15 @@ final class LibraryStore: ObservableObject {
     /// Initial + incremental load. `force` bypasses the ETag/generation skip.
     func load(force: Bool = false) async {
         guard !loading else { return }
+        let perfToken = PerfMonitor.shared.begin(
+            "bookq.ux.libraryTreeLoad",
+            meta: ["force": String(force), "incremental": String(loadedOnce && !force)])
+        var perfOutcome = "error"
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            PerfMonitor.shared.end(perfToken, meta: ["outcome": perfOutcome])
+        }
         error = nil
         do {
             let result: TreeResult
@@ -74,8 +111,9 @@ final class LibraryStore: ObservableObject {
                 self.etag = etag
                 loadedOnce = true
                 treeChanged = true
+                perfOutcome = "loaded"
             case .notModified:
-                break
+                perfOutcome = "notModified"
             }
             republishTopLevel()
             Task { await visibility?.refresh() }
@@ -162,10 +200,10 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Queries
 
-    /// Browse surface — while offline this is `tree` plus synthesized
+    /// Browse surface builder — while offline this is `tree` plus synthesized
     /// nodes for download records missing from the snapshot (spec §8's
     /// works-record union; web `_mergeOfflineTree`). Online it is `tree`.
-    private var displayTree: [TreeNode] {
+    private func buildDisplayTree() -> [TreeNode] {
         guard offlineMode, let recs = offline?.records else { return tree }
         var merged = tree
         for (_, rec) in recs where rec.cachedCount > 0 && !rec.folder.isEmpty {
@@ -197,7 +235,8 @@ final class LibraryStore: ObservableObject {
             guard i < segs.count else { return }
             let full = acc.isEmpty ? segs[i] : acc + "/" + segs[i]
             var idx = level.firstIndex {
-                $0.isFolder && BrowseModel.fullPath(acc, $0.name) == full
+                $0.isFolder && BrowseModel.pathEquals(
+                    BrowseModel.fullPath(acc, $0.name), full)
             }
             if idx == nil {
                 var n = TreeNode(name: segs[i], type: "folder", children: [])
@@ -216,8 +255,27 @@ final class LibraryStore: ObservableObject {
         step(&nodes, 0, prefix)
     }
 
+    private func invalidateDerived() {
+        derivedDirty = true
+        contentRevision &+= 1
+    }
+
+    /// Cached structural snapshot + index. LibraryStore is MainActor-confined,
+    /// so the lazy rebuild cannot race; callers still pay it only once per
+    /// invalidation rather than once per rendered tile.
+    private func derived() -> (tree: [TreeNode], index: BrowseIndex) {
+        if derivedDirty || derivedIndex == nil {
+            let built = buildDisplayTree()
+            derivedTree = built
+            derivedIndex = BrowseIndex(roots: built)
+            derivedBuildCount += 1
+            derivedDirty = false
+        }
+        return (derivedTree, derivedIndex!)
+    }
+
     func node(at path: String) -> TreeNode? {
-        BrowseModel.node(at: path, in: displayTree)
+        derived().index.node(at: path)
     }
 
     // MARK: - Offline predicates (spec §6 — web app.js parity)
@@ -227,16 +285,21 @@ final class LibraryStore: ObservableObject {
         offline?.records.values.contains { $0.cachedCount > 0 } ?? false
     }
 
-    /// `path`'s subtree (incl. its own record) holds a download.
+    /// `path`'s subtree (incl. its own record) holds a download. Iterates the
+    /// records dictionary directly — `allRecords` sorts on every call, which
+    /// made offline browse/body updates O(items × records log records).
     func subtreeHasDownload(_ path: String) -> Bool {
-        guard let recs = offline?.records, !path.isEmpty else { return false }
-        return recs.contains { $0.value.cachedCount > 0
-            && ($0.key == path || $0.key.hasPrefix(path + "/")) }
+        guard let offline, !path.isEmpty else { return false }
+        return offline.records.values.contains { rec in
+            rec.cachedCount > 0
+                && (BrowseModel.pathEquals(rec.folder, path)
+                    || BrowseModel.pathHasPrefix(rec.folder, path + "/"))
+        }
     }
 
     /// A leaf's own record is present and non-empty (web `_isReadablePath`).
     func readable(_ leaf: String) -> Bool {
-        (offline?.records[leaf]?.cachedCount ?? 0) > 0
+        (offline?.record(for: leaf)?.cachedCount ?? 0) > 0
     }
 
     /// `_offlineWorkReadable`: EVERY leaf path of the work must carry a
@@ -260,7 +323,7 @@ final class LibraryStore: ObservableObject {
     /// the spec §6 uniform rule applies: intermediate folders only when
     /// their subtree holds downloads, episodes only when this level does.
     func levelFolders(path: String) -> [(path: String, node: TreeNode)] {
-        var entries = BrowseModel.folders(at: path, in: displayTree)
+        var entries = derived().index.folders(at: path)
         // spec §9 fail-open: offline with no visibility snapshot, the
         // fail-closed isVisible would hide even downloaded works — the
         // download filter below is already the stricter gate.
@@ -281,17 +344,28 @@ final class LibraryStore: ObservableObject {
     /// (subtree download); a `""` record can surface the root self tile
     /// even when the snapshot lost the loose images.
     func selfTiles(path: String) -> [(path: String, node: TreeNode)] {
-        var tiles = BrowseModel.selfTiles(at: path, in: displayTree)
+        let snapshot = derived()
+        var tiles: [(path: String, node: TreeNode)]
+        if path.isEmpty {
+            tiles = snapshot.tree.contains(where: { $0.isImage })
+                ? [("", TreeNode(name: "", type: "folder"))] : []
+        } else {
+            tiles = snapshot.index.folders(at: path).filter { BrowseModel.isMixed($0.node) }
+        }
         if let vis = visibility, !vis.showAll,
            !vis.failOpen(isOnline: !offlineMode) {
             tiles = tiles.filter { $0.path.isEmpty || vis.isVisible($0.path) }
         }
         guard offlineMode else { return tiles }
-        let keep = Set(levelFolders(path: path).map(\.path))
-        tiles = tiles.filter { $0.path.isEmpty || keep.contains($0.path) }
+        let keep = Set(levelFolders(path: path).map {
+            ServerPathEncoding.key(for: $0.path)
+        })
+        tiles = tiles.filter {
+            $0.path.isEmpty || keep.contains(ServerPathEncoding.key(for: $0.path))
+        }
         if path.isEmpty, readable(""),
            !tiles.contains(where: { $0.path.isEmpty }),
-           let rec = offline?.records[""] {
+           let rec = offline?.record(for: "") {
             tiles.append(("", TreeNode(name: "", type: "folder",
                 children: rec.names.map { TreeNode(name: $0, type: "image") })))
         }
@@ -300,22 +374,6 @@ final class LibraryStore: ObservableObject {
 
     /// All leaf folders (for future resume/offline enumeration).
     func leafPaths(under path: String = "") -> [String] {
-        var out: [String] = []
-        func walk(_ nodes: [TreeNode], _ parent: String) {
-            for n in nodes where n.isFolder {
-                let full = BrowseModel.fullPath(parent, n.name)
-                if BrowseModel.hasOnlyImages(n) { out.append(full) }
-                walk(n.children ?? [], full)
-            }
-        }
-        let start = path.isEmpty ? displayTree : (node(at: path)?.children ?? [])
-        if path.isEmpty {
-            // root itself may directly hold images
-            if displayTree.contains(where: { $0.isImage }) { out.append("") }
-        } else if let n = node(at: path), BrowseModel.hasImages(n) {
-            out.append(path)
-        }
-        walk(start, path)
-        return out
+        derived().index.leafPaths(under: path)
     }
 }

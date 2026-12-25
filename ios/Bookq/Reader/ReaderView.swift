@@ -56,10 +56,27 @@ struct ReaderView: View {
     /// True while `pos` is chasing `posTarget` — hit-testing/drag-lock
     /// wait because the on-screen slide is still in flight.
     @State private var posAnimating = false
-    /// Drives `pos` toward `posTarget` at a steady flip rate (see
-    /// `animatePos`). `pos` stays the honest visual position — written
-    /// per tick — so the pager simply renders whatever `pos` shows.
-    @State private var chaseTask: Task<Void, Never>?
+    /// Measurement-only signpost token for the currently accepted page turn.
+    /// A faster superseding turn cancels the previous span; paced turns end
+    /// when the chase actually settles, making repeated-turn latency visible
+    /// without changing production behavior when perf mode is off.
+    @State private var activePageTurnToken: String?
+    /// Tap/key → target page image loaded span (first paint proxy) for the
+    /// current turn. Kept separate from the settle span so input-to-first-
+    /// image latency is visible independently of the chase duration.
+    @State private var activePageTurnImageKey: String?
+    @State private var activePageTurnImagePage: Int?
+    /// Last accepted movement direction in spread-index space. The adaptive
+    /// preheater keeps this corridor biased until a reverse turn replaces it.
+    @State private var prefetchDirection = 1
+    /// Slider drags update only the preview; the single `snapTo` happens on
+    /// release so scrubbing does not load every intermediate spread.
+    @State private var sliderScrub = ReaderSliderScrub()
+    @State private var railSliderScrub = ReaderSliderScrub()
+    /// Drives `pos` toward `posTarget` on display vsync (see `animatePos`).
+    /// `pos` stays the honest visual position — written per tick — so the
+    /// pager simply renders whatever `pos` shows.
+    @State private var chaseLink = ChaseDisplayLink()
     /// Finger translation at the moment a drag locked its direction —
     /// deltas are measured from here so a late lock (post-animation)
     /// doesn't jump by the pre-lock travel.
@@ -80,6 +97,7 @@ struct ReaderView: View {
                 let wasLandscape = viewportSize.width >= viewportSize.height
                 let isLandscape = size.width >= size.height
                 viewportSize = size
+                resetSliderScrubState()
                 if wasLandscape != isLandscape { onOrientationChange() }
             }
             .task { await load(viewport: geo.size) }
@@ -93,7 +111,9 @@ struct ReaderView: View {
         .statusBarHidden(!showChrome)
         .overlay(alignment: .top) { if showChrome { chrome } }
         .onDisappear {
-            chaseTask?.cancel()
+            resetSliderScrubState()
+            chaseLink.stop()
+            cancelActivePageTurn(reason: "readerClosed")
             saveCurrentPosition()
             progress.sync?.flush()          // pagehide → flush pending PUT
             ext.endPresentation()           // external display → back to mirroring
@@ -106,6 +126,7 @@ struct ReaderView: View {
         .onChange(of: lastAR) { _, _ in publishExternal() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                resetSliderScrubState()
                 saveCurrentPosition()
                 progress.sync?.flush()
             }
@@ -166,7 +187,7 @@ struct ReaderView: View {
         // jumps straight to that spread ("what you see is what you get");
         // otherwise edge 30% zones follow tapForward (default left =
         // forward), center toggles chrome. SpatialTap is single-tap;
-        // zoom pan/pinch live inside ZoomableScrollView.
+        // zoom pan/pinch live inside ZoomableImageView.
         .gesture(SpatialTapGesture().onEnded { ev in
             if let s = neighborSpreadAt(ev.location, work: work, size: size),
                let first = work.spreads[safe: s]?.first {
@@ -203,6 +224,21 @@ struct ReaderView: View {
             return .handled
         }
         .onKeyPress(.end) { snapTo(chapterEdge(-1, in: work), in: work); return .handled }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("readerPager")
+        .accessibilityLabel("ページャー")
+        .accessibilityValue(counterText)
+        .accessibilityHint("上下スワイプで前後のページへ移動")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                turn(1, in: work)
+            case .decrement:
+                turn(-1, in: work)
+            @unknown default:
+                break
+            }
+        }
         .sheet(isPresented: $showOverview) {
             if let api = model.api {
                 OverviewView(
@@ -301,7 +337,7 @@ struct ReaderView: View {
             .environment(\.layoutDirection, .rightToLeft)
             .frame(width: fit.width, height: fit.height)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // Keeps the cell hittable while its ZoomableScrollView is
+            // Keeps the cell hittable while its ZoomableImageView is
             // suspended mid-turn — the pager's tap/drag gestures live on
             // the parent ZStack and need a hittable descendant.
             .contentShape(Rectangle())
@@ -321,20 +357,36 @@ struct ReaderView: View {
 
     private func pageView(work: ReaderWork, idx: Int, fast: Bool) -> some View {
         let url = imageURL(work: work, idx: idx, fast: fast)
-        return ZoomableScrollView(
+        return ZoomableImageView(
+            url: url,
+            fast: fast,
+            fullURL: imageURL(work: work, idx: idx, fast: false),
+            retryable: true,
+            onImageLoaded: { img, purpose in
+                let ar = img.size.width / max(img.size.height, 1)
+                if lastAR != ar { lastAR = ar }
+                if pageAR[idx] != ar { pageAR[idx] = ar }
+                PerfMonitor.shared.endDeferred(
+                    key: "reader|\(path)",
+                    meta: ["outcome": "firstImage", "page": String(idx)])
+                if idx == activePageTurnImagePage,
+                   let imageKey = activePageTurnImageKey {
+                    let tier = purpose == .pageFull ? "full" : "fast"
+                    if PerfMonitor.shared.endDeferred(
+                        key: imageKey,
+                        meta: ["outcome": "firstImage", "page": String(idx),
+                               "preloaded": "0", "tier": tier]) {
+                        activePageTurnImageKey = nil
+                        activePageTurnImagePage = nil
+                    }
+                }
+            },
             onZoomChange: { z in
                 if z { zoomedPages.insert(idx) } else { zoomedPages.remove(idx) }
             },
             onPinchOut: { showOverview = true },
             onPinchState: { active in pinchActive = active }
-        ) {
-            RemoteImageView(url: url, contentMode: .fit, retryable: true) { img in
-                let ar = img.size.width / max(img.size.height, 1)
-                if lastAR != ar { lastAR = ar }
-                if pageAR[idx] != ar { pageAR[idx] = ar }
-            }
-            .background(Color.black)
-        }
+        )
         // Scroll/zoom suspend only while the pager is mid-turn — taps
         // and the page-turn drag must stay live so rapid input keeps
         // counting (gating the whole PagerLayer killed the parent
@@ -343,6 +395,7 @@ struct ReaderView: View {
         // A destroyed cell (placeholder swap / window slide) must not
         // leave a stale zoom entry — its next mount starts at 1x.
         .onDisappear { zoomedPages.remove(idx) }
+        .id(idx)
     }
 
     // MARK: - Landscape 1-page neighbour previews (#496)
@@ -429,7 +482,8 @@ struct ReaderView: View {
         // URLs), fast tier mid-turn — same rule as the pager's tiers.
         RemoteImageView(url: imageURL(work: work, idx: preview.page,
                                       fast: !pagerSettled),
-                        contentMode: .fit)
+                        contentMode: .fit,
+                        purpose: pagerSettled ? .pageFull : .pageFast)
             .frame(width: preview.frame.width,
                    height: preview.frame.height)
             // Background BEFORE .position — afterwards it would fill the
@@ -766,6 +820,79 @@ struct ReaderView: View {
         }
     }
 
+    private func resetSliderScrubState() {
+        sliderScrub = ReaderSliderScrub()
+        railSliderScrub = ReaderSliderScrub()
+    }
+
+    private func commitSliderValue(_ v: Double, in work: ReaderWork) {
+        if let idx = work.chapterSliderToIdx(
+            Int(v.rounded()), at: currentIdx) {
+            // Land immediately: an animated chase would pass through
+            // intermediate spreads and request their fast renditions.
+            snapTo(idx, in: work, animated: false)
+        }
+    }
+
+    private func setSliderScrubValue(_ v: Double, rail: Bool, in work: ReaderWork) {
+        var scrub = rail ? railSliderScrub : sliderScrub
+        let committed = scrub.setValue(v)
+        if rail { railSliderScrub = scrub } else { sliderScrub = scrub }
+        if let committed { commitSliderValue(committed, in: work) }
+    }
+
+    private func beginSliderScrub(rail: Bool) {
+        if rail {
+            var scrub = railSliderScrub
+            scrub.beginEditing()
+            railSliderScrub = scrub
+        } else {
+            var scrub = sliderScrub
+            scrub.beginEditing()
+            sliderScrub = scrub
+        }
+    }
+
+    private func endSliderScrub(rail: Bool, in work: ReaderWork) {
+        let committed: Double?
+        if rail {
+            var scrub = railSliderScrub
+            committed = scrub.endEditing()
+            railSliderScrub = scrub
+        } else {
+            var scrub = sliderScrub
+            committed = scrub.endEditing()
+            sliderScrub = scrub
+        }
+        if let committed { commitSliderValue(committed, in: work) }
+    }
+
+    /// Page index shown in the counter while a slider preview is active.
+    /// The actual landing/turn still waits for release.
+    static func sliderPreviewPageIndex(work: ReaderWork,
+                                       preview: Double?,
+                                       currentIdx: Int) -> Int {
+        guard let preview,
+              let idx = work.chapterSliderToIdx(Int(preview.rounded()),
+                                                at: currentIdx) else {
+            return currentIdx
+        }
+        return min(max(idx, 0), max(work.images.count - 1, 0))
+    }
+
+    static func activeSliderPreview(rail: Double?, horizontal: Double?) -> Double? {
+        rail ?? horizontal
+    }
+
+    private func previewPageIndex(in work: ReaderWork) -> Int {
+        Self.sliderPreviewPageIndex(
+            work: work,
+            preview: Self.activeSliderPreview(
+                rail: railSliderScrub.preview,
+                horizontal: sliderScrub.preview),
+            currentIdx: currentIdx)
+    }
+
     /// Landscape chapter slider — same chapter-scoped value math as
     /// `sliderRow`, rendered vertically in the rail (top = chapter
     /// start, bottom = chapter end).
@@ -773,17 +900,24 @@ struct ReaderView: View {
         let span = work.chapterSliderMax(at: currentIdx)
         return VerticalSlider(
             value: Binding(
-                get: { Double(work.idxToChapterSlider(currentIdx)) },
-                set: { v in
-                    if let idx = work.chapterSliderToIdx(
-                        Int(v.rounded()), at: currentIdx) {
-                        snapTo(idx, in: work)
-                    }
-                }),
+                get: { railSliderScrub.preview
+                    ?? Double(work.idxToChapterSlider(currentIdx)) },
+                set: { v in setSliderScrubValue(v, rail: true, in: work) }),
             range: 0...Double(max(span, 1)),
-            enabled: span > 0
+            enabled: span > 0,
+            onEditingChanged: { editing in
+                if editing {
+                    beginSliderScrub(rail: true)
+                } else {
+                    endSliderScrub(rail: true, in: work)
+                }
+            }
         )
         .accessibilityIdentifier("readerSlider")
+        .onDisappear {
+            railSliderScrub = ReaderSliderScrub()
+        }
+        .id(viewportSize.height)
     }
 
     /// Chapter-local slider (web `syncChapterSlider` family): the range
@@ -796,15 +930,18 @@ struct ReaderView: View {
         let span = work.chapterSliderMax(at: currentIdx)
         return Slider(
             value: Binding(
-                get: { Double(work.idxToChapterSlider(currentIdx)) },
-                set: { v in
-                    if let idx = work.chapterSliderToIdx(
-                        Int(v.rounded()), at: currentIdx) {
-                        snapTo(idx, in: work)
-                    }
-                }),
+                get: { sliderScrub.preview
+                    ?? Double(work.idxToChapterSlider(currentIdx)) },
+                set: { v in setSliderScrubValue(v, rail: false, in: work) }),
             in: 0...Double(max(span, 1)),
-            step: 1
+            step: 1,
+            onEditingChanged: { editing in
+                if editing {
+                    beginSliderScrub(rail: false)
+                } else {
+                    endSliderScrub(rail: false, in: work)
+                }
+            }
         )
         .disabled(span <= 0)
         .environment(\.layoutDirection, .rightToLeft)
@@ -812,21 +949,108 @@ struct ReaderView: View {
         .padding(.bottom, 30)
         .tint(.white)
         .accessibilityIdentifier("readerSlider")
+        .onDisappear {
+            sliderScrub = ReaderSliderScrub()
+        }
+        .id(viewportSize.width)
     }
 
     /// `idx+1 / total` — real index, or chapter-local when cross-chapter.
-    private var counterText: String {
-        guard let work else { return "" }
-        let real = work.realIndex(at: currentIdx)
+    static func counterText(work: ReaderWork, displayIdx: Int) -> String {
+        let real = work.realIndex(at: displayIdx)
         if work.isCrossChapter {
-            let info = work.chapterInfo(at: currentIdx)
+            let info = work.chapterInfo(at: displayIdx)
             let total = work.chapters[info.chapterIdx].images.count
             return "\(info.localIdx + 1) / \(total)"
         }
         return "\(real + 1) / \(work.realCount)"
     }
 
+    private var counterText: String {
+        guard let work else { return "" }
+        return Self.counterText(
+            work: work, displayIdx: previewPageIndex(in: work))
+    }
+
     // MARK: - Navigation
+
+    private func beginPageTurn(direction: Int, targetSpread: Int,
+                               firstPage: Int? = nil,
+                               preloadedImageURL: URL? = nil,
+                               preloadedFastImageURL: URL? = nil) {
+        cancelActivePageTurn(reason: "superseded")
+        let directionLabel = direction > 0 ? "forward" : "backward"
+        activePageTurnToken = PerfMonitor.shared.begin(
+            "bookq.ux.readerPageTurn",
+            key: "\(path)#\(targetSpread)",
+            animation: true,
+            meta: [
+                "direction": directionLabel,
+                "targetSpread": String(targetSpread),
+            ])
+        if let firstPage, activePageTurnToken != nil {
+            let imageKey = "pageTurnFirstImage|\(path)#\(targetSpread)"
+            PerfMonitor.shared.deferEnd(
+                PerfMonitor.shared.begin(
+                    "bookq.ux.pageTurnFirstImage",
+                    key: "\(path)#\(targetSpread)",
+                    animation: true,
+                    meta: [
+                        "direction": directionLabel,
+                        "targetSpread": String(targetSpread),
+                        "targetPage": String(firstPage),
+                    ]),
+                key: imageKey)
+            activePageTurnImageKey = imageKey
+            activePageTurnImagePage = firstPage
+            // A preloaded neighbour already has its image in memory, so its
+            // ZoomableImageView will not emit another onImageLoaded callback.
+            // Close the span immediately instead of leaving it open until the
+            // next turn cancels it (which would bias the metric to slow paths).
+            let preloadedTier: String?
+            if let preloadedImageURL,
+               RemoteImageLoader.shared.image(
+                   for: preloadedImageURL, purpose: .pageFull) != nil {
+                preloadedTier = "full"
+            } else if let preloadedFastImageURL,
+                      RemoteImageLoader.shared.image(
+                          for: preloadedFastImageURL, purpose: .pageFast) != nil {
+                preloadedTier = "fast"
+            } else {
+                preloadedTier = nil
+            }
+            if let preloadedTier,
+               PerfMonitor.shared.endDeferred(
+                   key: imageKey,
+                   meta: [
+                       "outcome": "firstImage",
+                       "page": String(firstPage),
+                       "preloaded": "1",
+                       "tier": preloadedTier,
+                   ]) {
+                activePageTurnImageKey = nil
+                activePageTurnImagePage = nil
+            }
+        }
+    }
+
+    private func finishActivePageTurn() {
+        guard let token = activePageTurnToken else { return }
+        PerfMonitor.shared.end(token, meta: ["outcome": "settled"])
+        activePageTurnToken = nil
+    }
+
+    private func cancelActivePageTurn(reason: String) {
+        if let token = activePageTurnToken {
+            PerfMonitor.shared.cancel(token, reason: reason)
+            activePageTurnToken = nil
+        }
+        if let key = activePageTurnImageKey {
+            PerfMonitor.shared.cancelDeferred(key: key, reason: reason)
+            activePageTurnImageKey = nil
+            activePageTurnImagePage = nil
+        }
+    }
 
     /// Spread-granularity turn — web navTurn/goNext/goPrev. Every turn
     /// path crosses chapters at the edges (taps, arrow keys; swipes
@@ -846,14 +1070,16 @@ struct ReaderView: View {
         }
         guard work.spreads.indices.contains(t),
               let first = work.spreads[t].first else { return }
-        snapTo(first, in: work)
+        snapTo(first, in: work, measuredTurnDirection: dir)
     }
 
     /// Navigate to `idx` (any page — the spread it belongs to is the turn
     /// unit). `currentIdx` lands immediately; `pos` animates to the target
     /// spread unless `animated` is false (Home key, mode rebuilds).
-    private func snapTo(_ idx: Int, in work: ReaderWork, animated: Bool = true) {
+    private func snapTo(_ idx: Int, in work: ReaderWork, animated: Bool = true,
+                        measuredTurnDirection: Int? = nil) {
         guard idx >= 0 && idx < work.images.count else { return }
+        cancelActivePageTurn(reason: "superseded")
         // Programmatic navigation owns `pos` now — drop any in-flight
         // drag so chase ticks and finger deltas can't fight over it.
         dragBase = nil
@@ -863,13 +1089,26 @@ struct ReaderView: View {
             return
         }
         if target != posTarget {
+            if let direction = measuredTurnDirection {
+                let firstPage = work.spreads[safe: target]?.first
+                beginPageTurn(
+                    direction: direction, targetSpread: target,
+                    firstPage: firstPage,
+                    preloadedImageURL: firstPage.map {
+                        imageURL(work: work, idx: $0, fast: false)
+                    } ?? nil,
+                    preloadedFastImageURL: firstPage.map {
+                        imageURL(work: work, idx: $0, fast: true)
+                    } ?? nil)
+            }
             if animated {
                 animatePos(to: target)
             } else {
-                chaseTask?.cancel()
+                chaseLink.stop()
                 posAnimating = false
                 posTarget = target
                 pos = CGFloat(target)
+                finishActivePageTurn()
             }
         }
         applyLanding(idx, in: work)
@@ -884,53 +1123,50 @@ struct ReaderView: View {
     private func animatePos(to target: Int) {
         posTarget = target
         posAnimating = true
-        chaseTask?.cancel()
-        chaseTask = Task { @MainActor in
-            var last = Date()
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 8_000_000)
-                let now = Date()
-                // Cap dt so a hitch doesn't teleport `pos` — but the cap
-                // must stay well above worst-case tick jitter. At 0.05 a
-                // saturated main thread (ticks ~200ms apart) advanced pos
-                // by only 0.05s×speed per tick ≈ 2 spreads/s — the exact
-                // "2 pages per second" ceiling seen on device. 0.2s keeps
-                // the chase honest to real elapsed time under jitter.
-                stepPos(dt: min(now.timeIntervalSince(last), 0.2))
-                last = now
-                if pos == CGFloat(posTarget) {
-                    posAnimating = false
-                    return
+        chaseLink.start { dt in
+            guard posAnimating else {
+                chaseLink.stop()
+                return
+            }
+            // Cap dt so a hitch doesn't teleport `pos` — but the cap must
+            // stay well above worst-case vsync jitter. A saturated main
+            // thread (ticks ~200ms apart) must not be capped down to a
+            // few spreads/s.
+            stepPos(dt: min(dt, 0.2))
+            if pos == CGFloat(posTarget) {
+                posAnimating = false
+                chaseLink.stop()
+                finishActivePageTurn()
+                if let work {
+                    preheat(around: currentIdx, in: work,
+                            direction: prefetchDirection, settled: true)
                 }
             }
         }
     }
 
-    /// One chase tick. Speed scales with remaining distance (long
-    /// overview/slider jumps blur through quickly) and eases off inside
-    /// the last ~0.12 spread so single turns keep a soft landing.
+    /// One chase tick. The pure core math keeps long overview/slider
+    /// jumps fast while landing a single spread close to the web's 300ms
+    /// transition cadence.
     private func stepPos(dt: TimeInterval) {
-        let diff = CGFloat(posTarget) - pos
-        let dist = abs(diff)
-        if dist < 0.02 {
-            pos = CGFloat(posTarget)
-            return
-        }
-        let scaled = PageTurnMath.chaseSpreadsPerSecond
-            * min(max(dist / 3, 1), 10)
-        let speed = min(scaled, dist / 0.12)
-        // Clamp the step to the remaining distance: a stalled main thread
-        // (dt up to 0.2s) would otherwise overshoot posTarget and bounce
-        // around it for several ticks before the dist<0.02 snap.
-        pos += (diff > 0 ? 1 : -1) * min(speed * CGFloat(dt), dist)
+        pos = PageTurnMath.chaseStep(
+            pos: pos, target: CGFloat(posTarget), dt: dt)
     }
 
     /// Side effects of arriving at `idx` — runs at turn START so the
     /// counter/slider/external display move with the gesture (web parity).
     private func applyLanding(_ idx: Int, in work: ReaderWork) {
+        let previousSpread = work.spreadOf(currentIdx)
+        let landingSpread = work.spreadOf(idx)
+        if landingSpread != previousSpread {
+            prefetchDirection = landingSpread > previousSpread ? 1 : -1
+        }
         currentIdx = idx
         scheduleSave()
-        prefetch(around: idx, in: work)
+        let landingSettled = dragBase == nil && !posAnimating
+            && posTarget == landingSpread && pos == CGFloat(landingSpread)
+        preheat(around: idx, in: work,
+                direction: prefetchDirection, settled: landingSettled)
         publishExternal()
     }
 
@@ -1001,6 +1237,7 @@ struct ReaderView: View {
             target = min(max(t, 0), n - 1)
         }
         if target != posTarget, let landing = work.spreads[safe: target]?.first {
+            beginPageTurn(direction: target > posTarget ? 1 : -1, targetSpread: target)
             applyLanding(landing, in: work)
         }
         animatePos(to: target)
@@ -1019,17 +1256,20 @@ struct ReaderView: View {
             }))
     }
 
-    private func prefetch(around idx: Int, in work: ReaderWork) {
-        // spread.js: ahead=8, behind=3 (ensureWindow)
-        let lo = max(0, idx - 3)
-        let hi = min(work.images.count - 1, idx + 8)
-        for i in lo...hi where !work.images[i].isSpacer {
-            if let url = model.api?.pageURL(folder: work.images[i].folder,
-                                            name: work.images[i].name,
-                                            original: model.config.originalImages) {
-                Task { _ = await RemoteImageLoader.shared.load(url) }
-            }
-        }
+    private func preheat(around idx: Int, in work: ReaderWork,
+                         direction: Int, settled: Bool) {
+        guard let api = model.api else { return }
+        let plan = ReaderPreheater.plan(
+            work: work,
+            centerSpread: work.spreadOf(idx),
+            direction: direction,
+            settled: settled,
+            originalImages: model.config.originalImages,
+            api: api)
+        ImagePipeline.shared.prefetch(
+            plan.decode, namespace: ReaderPreheater.decodeNamespace, decode: true)
+        ImagePipeline.shared.prefetch(
+            plan.warm, namespace: ReaderPreheater.warmNamespace, decode: false)
     }
 
     /// Rebuild spreads on mode/offset/orientation change (no re-pad).
@@ -1050,7 +1290,9 @@ struct ReaderView: View {
         posTarget = s
         dragBase = nil
         posAnimating = false
-        chaseTask?.cancel()
+        chaseLink.stop()
+        preheat(around: currentIdx, in: w,
+                direction: prefetchDirection, settled: true)
         publishExternal()
     }
 
@@ -1124,17 +1366,20 @@ struct ReaderView: View {
                 let names = try await namesForLeaf(ch.fullPath)
                 chapters[i].images = names.map { PageRef(name: $0, folder: ch.fullPath) }
             }
-            // Leaf reads update LRU timestamps (web lastReadAt).
-            for ch in chapters { offline.touchRead(leaf: ch.fullPath) }
+            // Leaf reads update LRU timestamps (web lastReadAt) in one batch
+            // write rather than rewriting works-v2.json per chapter.
+            offline.touchRead(leaves: chapters.map(\.fullPath))
 
             let w = ReaderWork.assemble(clickedPath: path, chapters: chapters,
                                       pageMode: openMode, spreadOffset: spreadOffset)
             // Resume: saved.page is chapter-local (web semantics). The saved
             // entry lives on the LEAF path (chapter or folder).
-            let clickedChapterIdx = chapters.firstIndex(where: { $0.fullPath == path }) ?? 0
+            let clickedChapterIdx = chapters.firstIndex(where: {
+                BrowseModel.pathEquals($0.fullPath, path)
+            }) ?? 0
             let resumePath = chapters.indices.contains(clickedChapterIdx)
                 ? chapters[clickedChapterIdx].fullPath : path
-            let saved = progress.entries[resumePath] ?? progress.entries[path]
+            let saved = progress.entry(for: resumePath) ?? progress.entry(for: path)
             let local = saved?.page ?? 0
             let start = w.resumeGlobalIndex(chapterIdx: clickedChapterIdx, localIdx: local)
             currentIdx = start
@@ -1143,8 +1388,9 @@ struct ReaderView: View {
             pos = CGFloat(s)
             posTarget = s
             posAnimating = false
-            chaseTask?.cancel()
-            prefetch(around: start, in: w)
+            chaseLink.stop()
+            preheat(around: start, in: w,
+                    direction: prefetchDirection, settled: true)
             publishExternal()
         } catch APIError.status(let s) where [404, 401, 403].contains(s) {
             error = "フォルダが見つかりません (HTTP \(s))"
@@ -1201,11 +1447,6 @@ private struct PagerLayer<Content: View>: View {
     var fullRes: Bool = false
     var content: (PagerCellTier) -> Content
 
-    var animatableData: CGFloat {
-        get { pos }
-        set { pos = newValue }
-    }
-
     var body: some View {
         content(tier)
             .opacity(opacity)
@@ -1249,8 +1490,6 @@ private struct PagerLayer<Content: View>: View {
     }
 }
 
-
-extension PagerLayer: @preconcurrency Animatable {}
 
 extension Array {
     subscript(safe index: Int) -> Element? {
