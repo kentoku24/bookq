@@ -40,10 +40,6 @@ if [[ -x "$HOME/.local/bin/disk-guard" ]]; then
 fi
 RESULTS="${IOS_TEST_RESULTS:-ios/build/ios-test-results}"
 mkdir -p "$RESULTS"
-# xcodebuild refuses to reuse an existing -resultBundlePath, and the
-# results dir survives between local runs — clean last run's bundles.
-rm -rf "$RESULTS/build.xcresult" "$RESULTS/tests.xcresult" \
-  "$RESULTS"/tests.attempt*.log
 
 # Warm the Xcode build service in the background: the first real
 # xcodebuild invocation otherwise sits silent for minutes before printing
@@ -266,20 +262,30 @@ mkdir -p "${SIM_OWNER%/*}" && : >> "$SIM_OWNER.lock" \
   || { echo "ERROR: cannot write $SIM_OWNER.lock"; exit 1; }
 exec 9>> "$SIM_OWNER.lock"
 python3 - "$SIM_OWNER.json" "$$" "ios-ui-test.sh $PWD" <<'PY' || exit 1
-import fcntl, json, sys
+import fcntl, json, sys, time
 path, pid, label = sys.argv[1:]
-try:
-    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
+for _ in range(10):  # sim-teardown.sh has the claim only for a shutdown
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        time.sleep(1)
+else:
     try:
         owner = open(path).read()
     except OSError:
         owner = "unknown"
     sys.exit(f"ERROR: the simulator is in use by {owner}\n"
-             "  wait for that run, or set IOS_DEVICE_NAME to test on another device")
+             "  wait for that run, or set IOS_DEVICE_NAME in another checkout")
 with open(path, "w") as f:
     json.dump({"pid": int(pid), "label": label}, f)
 PY
+
+# xcodebuild refuses to reuse an existing -resultBundlePath, and the
+# results dir survives between local runs — clean last run's bundles.
+# Only now: a run that was refused above must not delete those of the other.
+rm -rf "$RESULTS/build.xcresult" "$RESULTS/tests.xcresult" \
+  "$RESULTS"/tests.attempt*.log
 
 xcrun simctl shutdown "$UDID" 2>/dev/null || true
 # Isolation without a full erase: `simctl erase` pays a cold first boot
@@ -445,11 +451,12 @@ fi
 # the 3 cores of the CI runner. In one job of six the app then failed to
 # launch or to answer (#688), and the tests took no less time.
 #
-# Retry ONCE, and only when the failure looks infrastructural — real
-# assertion failures must never get a second chance to pass. Two signals:
-# - What xcodebuild says about the session as a whole. The console also has
-#   the failure message and the steps of each test, and the app's own log;
-#   those lines are left out, one test must not speak for the others.
+# Retry ONCE, and only when the failure looks infrastructural — a real
+# assertion failure must not get a second chance to pass. Two signals:
+# - What xcodebuild says about the session as a whole: it broke off, so what
+#   the tests recorded until then does not count. The console also has the
+#   failure message and the steps of each test, and the app's own log; lines
+#   that begin like those are left out, one test must not speak for the others.
 # - The failures in the xcresult, when EVERY one is an app that did not
 #   launch or stopped answering. One that hangs again fails attempt 2.
 # Neither "CoreSimulator" nor "com.apple.CoreSimulator" is a signature by
@@ -462,7 +469,7 @@ infra_failure() {
   # Not a pipe: grep -q stops at the first match, and pipefail would turn the
   # SIGPIPE of the other grep into "no match".
   grep -qE "Failed to clone device|com\.apple\.CoreSimulator\.SimError|CoreSimulatorService|remained in Creating|Failed to install|Lost connection to (testmanagerd|the test runner|test process)|timed out waiting|test runner crashed|encountered an error|died unexpectedly" \
-    <(grep -vE ": error: -\[|^✘ |^ +t = +[0-9.nan]+s |^[0-9-]+ [0-9:.+-]+ Bookq[^ ]*\[[0-9]+:" "$log") && return 0
+    <(grep -avE ": error: -\[|^(✘|↳) |^ +t = +[0-9.nan]+s |Bookq[^ ]*\[[0-9]+:[0-9]+\] " "$log") && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
