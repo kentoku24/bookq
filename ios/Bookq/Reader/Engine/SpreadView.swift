@@ -49,7 +49,8 @@ final class SpreadView: UIView {
     func configure(_ content: Content, style: Style, pipeline: ImagePipeline,
                    priority: ImagePriority,
                    onAspectRatio: @escaping (_ page: Int, _ ratio: CGFloat,
-                                             _ laidOut: CGFloat?) -> Void) {
+                                             _ laidOut: CGFloat?) -> Void,
+                   onPixelSize: ((_ page: Int, _ size: CGSize) -> Void)? = nil) {
         if content.spread != spreadIndex || content.pages != pages {
             for view in pageViews { view.prepareForReuse() }
         }
@@ -73,8 +74,16 @@ final class SpreadView: UIView {
             // Report the ratio this cell is laid out with *now* (read at
             // callback time): the session compares the decode against it,
             // not against the store the decode itself just updated.
-            view.onAspectRatio = { [weak self] ratio in
-                onAspectRatio(page, ratio, self?.aspectRatios[safe: i])
+            if let onPixelSize {
+                // One report per decode: dimensions first let the session
+                // recognize a long strip before any ratio changes lastAR.
+                view.onAspectRatio = nil
+                view.onPixelSize = { size in onPixelSize(page, size) }
+            } else {
+                view.onPixelSize = nil
+                view.onAspectRatio = { [weak self] ratio in
+                    onAspectRatio(page, ratio, self?.aspectRatios[safe: i])
+                }
             }
             view.setRequest(content.requests[safe: i] ?? nil, pipeline: pipeline,
                             priority: priority)

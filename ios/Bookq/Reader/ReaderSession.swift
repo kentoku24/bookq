@@ -21,6 +21,14 @@ protocol ReaderEngine: AnyObject {
     /// A page's real aspect ratio became known: re-fit the materialized
     /// spreads while keeping the current one in place.
     func pageGeometryChanged()
+    /// A long-strip page moved to another depth (stage step, rotation or a
+    /// restore). The engine scrolls its vertical view to `position` points.
+    func scrollStrip(to position: CGFloat, animated: Bool)
+}
+
+extension ReaderEngine {
+    /// Most engines (and test doubles) have no vertical strip view.
+    func scrollStrip(to position: CGFloat, animated: Bool) {}
 }
 
 /// The reader's single source of truth: what is open, which page is being
@@ -44,6 +52,8 @@ final class ReaderSession {
         /// nil = no projection (tests).
         var external: ExternalDisplayStore?
         var pipeline: ImagePipeline = .shared
+        var facts: BookFactsStore? = nil
+        var stripDepth: StripDepthStore? = nil
     }
 
     // MARK: Tuning
@@ -117,6 +127,28 @@ final class ReaderSession {
     /// Web `lastAR`: the most recent measurement, assumed for pages that
     /// have none yet so an unmeasured spread looks like its neighbours.
     private(set) var lastAR: CGFloat = ReaderSession.defaultAspectRatio
+
+    /// Long-strip scroll position in points from the page's top.
+    private(set) var stripPosition: CGFloat = 0
+    /// Source pixel sizes and page facts learned from listings, `/api/v1/book`
+    /// and decodes, keyed by leaf path then page name (both byte-exact).
+    @ObservationIgnored private var knownSizes: [ServerPathKey: [ServerPathKey: CGSize]] = [:]
+    @ObservationIgnored private var knownFacts: [ServerPathKey: [ServerPathKey: PageFacts]] = [:]
+    /// The page whose strip position has been initialized/reset.
+    @ObservationIgnored private var stripPageKey: String?
+    @ObservationIgnored private var factsTasks: [Task<Void, Never>] = []
+
+    /// Geometry of a long-strip page at the current viewport.
+    struct StripGeometry: Equatable {
+        var pageIndex: Int
+        var sourceWidth: CGFloat
+        var sourceHeight: CGFloat
+        var displayWidth: CGFloat
+        var displayHeight: CGFloat
+        var window: CGFloat
+        var cuts: [Double]
+        var stops: [CGFloat]
+    }
 
     // MARK: Internals
 
@@ -289,6 +321,9 @@ final class ReaderSession {
     /// in for it.
     func knownAspectRatio(ofPage idx: Int) -> CGFloat? {
         if let ar = pageAR[idx] { return ar }
+        if let size = sourceSize(ofPage: idx), size.width > 0, size.height > 0 {
+            return size.width / size.height
+        }
         if let url = pageURL(idx), let ar = deps.pipeline.aspectRatio(for: url),
            ar.isFinite, ar > 0 {
             return ar
@@ -307,6 +342,9 @@ final class ReaderSession {
     /// page views must produce byte-identical requests or the page on
     /// screen misses the bitmap prefetch already decoded.
     func pageRequest(_ idx: Int) -> ImageRequest? {
+        // A known long-strip page is decoded in slices at full display width
+        // by the strip view; a single fit decode would leave it unreadable.
+        if isLongStripPage(idx) { return nil }
         guard let url = pageURL(idx), let target = pageDecodeTarget else { return nil }
         return ImageRequest(url: url, target: target)
     }
@@ -346,6 +384,373 @@ final class ReaderSession {
         return work.chapterInfo(at: idx).localIdx + 1
     }
 
+    // MARK: - Long strips (page facts, geometry, depth, slices)
+
+    private func setKnownSize(_ size: CGSize, folder: String, name: String) {
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else { return }
+        let fk = ServerPathKey(folder), nk = ServerPathKey(name)
+        if let old = knownSizes[fk]?[nk],
+           abs(old.width - size.width) < 0.5, abs(old.height - size.height) < 0.5 {
+            return
+        }
+        var inner = knownSizes[fk] ?? [:]
+        inner[nk] = size
+        knownSizes[fk] = inner
+    }
+
+    private func knownSize(folder: String, name: String) -> CGSize? {
+        if let s = knownSizes[ServerPathKey(folder)]?[ServerPathKey(name)] {
+            return s
+        }
+        if let f = knownFacts[ServerPathKey(folder)]?[ServerPathKey(name)],
+           f.width > 0, f.height > 0 {
+            return CGSize(width: f.width, height: f.height)
+        }
+        return nil
+    }
+
+    /// Source pixel dimensions of a page when known from a listing, facts, or
+    /// a decode.
+    func sourceSize(ofPage idx: Int) -> CGSize? {
+        guard let work, let page = work.images[safe: idx], !page.isSpacer else {
+            return nil
+        }
+        return knownSize(folder: page.folder, name: page.name)
+    }
+
+    func pageFacts(ofPage idx: Int) -> PageFacts? {
+        guard let work, let page = work.images[safe: idx], !page.isSpacer else {
+            return nil
+        }
+        return knownFacts[ServerPathKey(page.folder)]?[ServerPathKey(page.name)]
+    }
+
+    /// C1: only known dimensions with width > 0 and width ≤ height × 0.4
+    /// count as a long strip. Unknown pages are ordinary even beside one.
+    func isLongStripPage(_ idx: Int) -> Bool {
+        guard let size = sourceSize(ofPage: idx) else { return false }
+        return LongStrip.isLong(width: size.width, height: size.height)
+    }
+
+    var isLongStripCurrentPage: Bool { isLongStripPage(currentIdx) }
+
+    /// Long-strip geometry for `idx` at the current viewport, or nil when
+    /// the page is not a long strip (or its size is unknown).
+    func stripGeometry(forPage idx: Int) -> StripGeometry? {
+        guard isLongStripPage(idx), let size = sourceSize(ofPage: idx),
+              viewport.width > 0, viewport.height > 0,
+              viewport.width.isFinite, viewport.height.isFinite else { return nil }
+        let displayWidth = LongStrip.displayWidth(in: viewport)
+        let displayHeight = displayWidth * size.height / max(size.width, 1)
+        let cuts = pageFacts(ofPage: idx)?.cuts ?? []
+        let stops = LongStrip.stageStops(height: displayHeight, cuts: cuts,
+                                         window: viewport.height)
+        return StripGeometry(pageIndex: idx, sourceWidth: size.width,
+                             sourceHeight: size.height, displayWidth: displayWidth,
+                             displayHeight: displayHeight, window: viewport.height,
+                             cuts: cuts, stops: stops)
+    }
+
+    var currentStripGeometry: StripGeometry? { stripGeometry(forPage: currentIdx) }
+    var stripStops: [CGFloat] { currentStripGeometry?.stops ?? [] }
+
+    /// C18: percent text used by the accessibility value.
+    var stripPercent: Int? {
+        guard let g = currentStripGeometry else { return nil }
+        return LongStrip.percent(depth: LongStrip.depth(position: stripPosition,
+                                                        fullHeight: g.displayHeight))
+    }
+
+    var stripDepth: Double {
+        guard let g = currentStripGeometry else { return 0 }
+        return LongStrip.depth(position: stripPosition, fullHeight: g.displayHeight)
+    }
+
+    // MARK: Long-strip slices
+
+    /// One horizontal band of a long-strip page, at most one screen high.
+    struct StripSlice: Equatable {
+        var page: Int
+        var index: Int
+        /// Top in displayed points from the strip's top.
+        var top: CGFloat
+        var height: CGFloat
+        var target: ImageRequest.Target
+    }
+
+    private struct StripRequestKey: Hashable {
+        var page: Int
+        var target: ImageRequest.Target
+    }
+
+    /// All slices of a long-strip page: each is at most the viewport height
+    /// tall and decoded at the width the screen can show (C3).
+    func stripSlices(forPage idx: Int, geometry: StripGeometry? = nil) -> [StripSlice] {
+        guard let g = geometry ?? stripGeometry(forPage: idx),
+              g.displayHeight > 0, g.window > 0 else { return [] }
+        let scale = max(displayScale, 1)
+        let decodeWidth = Int(min(g.sourceWidth,
+                                  max((g.displayWidth * scale).rounded(.up), 1)))
+        let maxHeight = Int(max((g.window * scale).rounded(.up), 1))
+        let count = max(1, Int((g.displayHeight / g.window).rounded(.up)))
+        var out: [StripSlice] = []
+        for i in 0..<count {
+            let top = CGFloat(i) * g.window
+            let height = min(g.window, g.displayHeight - top)
+            guard height > 0 else { break }
+            let y = Double(top / g.displayHeight)
+            let h = Double(height / g.displayHeight)
+            let target = ImageRequest.Target.strip(width: decodeWidth, maxHeight: maxHeight,
+                                                   y: y, h: h)
+            out.append(StripSlice(page: idx, index: i, top: top, height: height,
+                                  target: target))
+        }
+        return out
+    }
+
+    func stripRequest(for slice: StripSlice) -> ImageRequest? {
+        guard let url = pageURL(slice.page) else { return nil }
+        return ImageRequest(url: url, target: slice.target)
+    }
+
+    /// Slices held for a strip at `position`: what is visible, the next
+    /// screen, and half a screen before it.
+    func heldStripSlices(forPage idx: Int, position: CGFloat,
+                         geometry: StripGeometry? = nil) -> [StripSlice] {
+        guard let g = geometry ?? stripGeometry(forPage: idx), g.displayHeight > 0 else {
+            return []
+        }
+        let lo = max(0, position - g.window * 0.5)
+        let hi = min(g.displayHeight, position + g.window * 2)
+        return stripSlices(forPage: idx, geometry: g).filter {
+            $0.height > 0 && $0.top + $0.height > lo && $0.top < hi
+        }
+    }
+
+    func stripRequests(forPage idx: Int, position: CGFloat,
+                       geometry: StripGeometry? = nil) -> [ImageRequest] {
+        heldStripSlices(forPage: idx, position: position, geometry: geometry)
+            .compactMap { stripRequest(for: $0) }
+    }
+
+    // MARK: Long-strip depth
+
+    private enum StripEntry {
+        case top
+        case last
+        case saved
+    }
+
+    private func chapterPath(forPage idx: Int, in work: ReaderWork) -> String {
+        let info = work.chapterInfo(at: idx)
+        return work.chapters[safe: info.chapterIdx]?.fullPath ?? path
+    }
+
+    private func stripPageKey(forPage idx: Int, in work: ReaderWork) -> String? {
+        guard let page = work.images[safe: idx], !page.isSpacer else { return nil }
+        return ServerPath.key(chapterPath(forPage: idx, in: work)) + "|"
+            + ServerPath.key(page.name)
+    }
+
+    private func enterStripPage(_ idx: Int, entry: StripEntry, in work: ReaderWork) {
+        guard let g = stripGeometry(forPage: idx) else {
+            stripPageKey = nil
+            stripPosition = 0
+            return
+        }
+        let key = stripPageKey(forPage: idx, in: work)
+        if stripPageKey == key { return }
+        stripPageKey = key
+        switch entry {
+        case .top:
+            stripPosition = 0
+        case .last:
+            stripPosition = g.stops.last ?? 0
+        case .saved:
+            let chapter = chapterPath(forPage: idx, in: work)
+            let pageName = work.images[safe: idx]?.name ?? ""
+            if !startFromBeginning,
+               let d = deps.stripDepth?.depth(path: chapter, page: pageName) {
+                stripPosition = LongStrip.position(depth: d, fullHeight: g.displayHeight,
+                                                   window: g.window)
+            } else {
+                stripPosition = 0
+            }
+        }
+    }
+
+    private func recordStripDepth() {
+        guard let g = currentStripGeometry, let work else { return }
+        let pageName = work.images[safe: g.pageIndex]?.name ?? ""
+        let depth = LongStrip.depth(position: stripPosition, fullHeight: g.displayHeight)
+        deps.stripDepth?.record(path: chapterPath(forPage: g.pageIndex, in: work),
+                                page: pageName, depth: depth)
+    }
+
+    private func clearStripDepth(forPage idx: Int, in work: ReaderWork) {
+        guard let store = deps.stripDepth else { return }
+        let chapter = chapterPath(forPage: idx, in: work)
+        guard let pageName = work.images[safe: idx]?.name else { return }
+        if let entry = store.entry(forPath: chapter), ServerPath.same(entry.page, pageName) {
+            store.clear(path: chapter)
+        }
+    }
+
+    /// Move within the current long-strip page (a stage step or a finger's
+    /// scroll). Does not change the page number or save reading progress.
+    private func moveStrip(to position: CGFloat, hidesChrome: Bool,
+                           fromEngine: Bool = false) {
+        guard let g = currentStripGeometry else { return }
+        let maxScroll = max(0, g.displayHeight - g.window)
+        let clamped = min(max(position, 0), maxScroll)
+        stripPosition = clamped
+        if hidesChrome { setChromeVisible(false) }
+        recordStripDepth()
+        if !fromEngine {
+            engine?.scrollStrip(to: clamped, animated: prefs.pageTurnAnimation)
+        }
+        // The external display follows the depth at once, before any motion
+        // finishes (C16).
+        publishExternal()
+        prefetchAround()
+    }
+
+    /// The engine's vertical strip scroll landed at `position` (user drag or
+    /// momentum).
+    func stripDidScroll(to position: CGFloat) {
+        guard !closed, currentStripGeometry != nil else { return }
+        let maxScroll = max(0, (currentStripGeometry?.displayHeight ?? 0) - viewport.height)
+        let clamped = min(max(position, 0), maxScroll)
+        guard abs(clamped - stripPosition) > 0.01 else { return }
+        stripPosition = clamped
+        recordStripDepth()
+        publishExternal()
+        prefetchAround()
+    }
+
+    // MARK: Page facts
+
+    private func ingestBookFacts(_ facts: BookFacts) {
+        if let parts = facts.parts, !parts.isEmpty {
+            var cursor = 0
+            for part in parts {
+                let count = max(part.pages, 0)
+                let end = min(cursor + count, facts.pages.count)
+                if cursor < end {
+                    for page in facts.pages[cursor..<end] {
+                        storePageFacts(page, folder: part.path)
+                    }
+                }
+                cursor += count
+            }
+        } else {
+            for page in facts.pages { storePageFacts(page, folder: facts.path) }
+        }
+    }
+
+    private func storePageFacts(_ page: PageFacts, folder: String) {
+        let fk = ServerPathKey(folder), nk = ServerPathKey(page.name)
+        var inner = knownFacts[fk] ?? [:]
+        inner[nk] = page
+        knownFacts[fk] = inner
+        if page.width > 0, page.height > 0 {
+            setKnownSize(CGSize(width: page.width, height: page.height),
+                         folder: folder, name: page.name)
+        }
+    }
+
+    private func adoptBookFacts(_ facts: BookFacts) {
+        ingestBookFacts(facts)
+        syncKnownRatios()
+        refreshLongLayout(geometryChanged: true)
+    }
+
+    private func syncKnownRatios() {
+        guard let work else { return }
+        for (i, page) in work.images.enumerated() where !page.isSpacer {
+            guard let s = knownSize(folder: page.folder, name: page.name),
+                  s.width > 0, s.height > 0 else { continue }
+            let ar = s.width / s.height
+            if pageAR[i] != ar { pageAR[i] = ar }
+        }
+    }
+
+    private func computeLongPages(in work: ReaderWork) -> ServerPathSet {
+        var set = ServerPathSet()
+        for page in work.images where !page.isSpacer {
+            guard let s = knownSize(folder: page.folder, name: page.name) else { continue }
+            if LongStrip.isLong(width: s.width, height: s.height) {
+                set.insert(ReaderWork.longPageKey(page))
+            }
+        }
+        return set
+    }
+
+    /// Rebuild spreads when a page's long-strip status changed, or tell the
+    /// engine geometry changed (a cut/size update) while keeping place.
+    private func refreshLongLayout(geometryChanged: Bool) {
+        guard let old = work, loadState == .ready, !closed else { return }
+        syncKnownRatios()
+        let newLong = computeLongPages(in: old)
+        if newLong != old.longPages {
+            var rebuilt = old
+            rebuilt.longPages = newLong
+            rebuilt = rebuilt.rebuildSpreads(offset: spreadOffset)
+            work = rebuilt
+            currentSpread = clampedSpread(rebuilt.spreadOf(currentIdx), in: rebuilt)
+            if isLongStripPage(currentIdx) {
+                enterStripPage(currentIdx, entry: .saved, in: rebuilt)
+            } else {
+                stripPosition = 0
+                stripPageKey = nil
+            }
+            engine?.reloadLayout(scrollTo: currentSpread)
+            publishExternal()
+            prefetchAround()
+            return
+        }
+        if geometryChanged {
+            if isLongStripCurrentPage, let g = currentStripGeometry {
+                let maxScroll = max(0, g.displayHeight - g.window)
+                stripPosition = min(max(stripPosition, 0), maxScroll)
+            }
+            engine?.pageGeometryChanged()
+            publishExternal()
+            prefetchAround()
+        }
+    }
+
+    /// Start (or keep) the background fetch of `/api/v1/book` facts for the
+    /// current chapter's leaf. The store keeps polling while incomplete.
+    private func requestBookFacts() {
+        guard !closed, loadState == .ready, let work, let store = deps.facts,
+              let chapter = work.chapters[safe: work.chapterInfo(at: currentIdx).chapterIdx]
+        else { return }
+        let leaf = chapter.fullPath
+        if requestedFactsLeaves.contains(leaf) { return }
+        requestedFactsLeaves.insert(leaf)
+        store.onFactsChanged = { [weak self] volume in
+            self?.factsStoreChanged(volume: volume)
+        }
+        // Apply what is already cached before touching the network.
+        if let cached = store.cachedVolumeFacts(forLeaf: leaf) {
+            adoptBookFacts(cached)
+        }
+        factsTasks.append(Task { [weak self, weak store] in
+            let facts = await store?.volumeFacts(forLeaf: leaf, shown: true)
+            guard let self, let facts else { return }
+            self.adoptBookFacts(facts)
+        })
+    }
+
+    private func factsStoreChanged(volume: String) {
+        guard !closed, let facts = deps.facts?.cachedFacts(forVolume: volume) else { return }
+        adoptBookFacts(facts)
+    }
+
+    @ObservationIgnored private var requestedFactsLeaves: ServerPathSet = []
+
     // MARK: - Loading
 
     /// Builds the work the way the previous reader did: chapters from the
@@ -364,6 +769,14 @@ final class ReaderSession {
         }
         var (chapters, _) = ReaderWork.chapters(for: path, in: deps.tree)
         let ratioGeneration = deps.pipeline.aspectRatioGeneration
+        requestedFactsLeaves = []
+        if let factsStore = deps.facts {
+            for ch in chapters {
+                if let facts = factsStore.cachedVolumeFacts(forLeaf: ch.fullPath) {
+                    ingestBookFacts(facts)
+                }
+            }
+        }
         do {
             for i in chapters.indices where chapters[i].images.isEmpty {
                 let leaf = chapters[i].fullPath
@@ -403,8 +816,17 @@ final class ReaderSession {
 
         let mode = pageMode
         if mode != .spread { spreadOffset = 0 }
-        let assembled = ReaderWork.assemble(clickedPath: path, chapters: chapters,
+        // Long-strip pages known from cached facts, listing sizes or an
+        // earlier session's measurements shape the very first layout.
+        let setupWork = ReaderWork.assemble(clickedPath: path, chapters: chapters,
                                             pageMode: mode, spreadOffset: spreadOffset)
+        let longKeys = computeLongPages(in: setupWork)
+        let longRefs = setupWork.images.filter {
+            !$0.isSpacer && longKeys.contains(ReaderWork.longPageKey($0))
+        }
+        let assembled = ReaderWork.assemble(clickedPath: path, chapters: chapters,
+                                            pageMode: mode, spreadOffset: spreadOffset,
+                                            longPages: longRefs)
         guard !assembled.spreads.isEmpty else {
             work = assembled
             loadState = .empty
@@ -416,6 +838,10 @@ final class ReaderSession {
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         endReached = false
         loadState = .ready
+        stripPageKey = nil
+        stripPosition = 0
+        enterStripPage(start, entry: .saved, in: assembled)
+        syncKnownRatios()
         if let position = position(in: assembled) { notePosition(position) }
         engine?.reloadLayout(scrollTo: currentSpread)
         prefetchAround()
@@ -424,6 +850,7 @@ final class ReaderSession {
         // later entry, not for this very call.
         sizeChapter = assembled.chapterInfo(at: start).chapterIdx
         requestPageSizes()
+        requestBookFacts()
     }
 
     /// Re-runs the load after a failure (error view's 再試行).
@@ -568,8 +995,8 @@ final class ReaderSession {
                 if listing.hasCompleteSizes { self.sizedLeaves.insert(leaf) }
                 guard self.adoptPageSizes(listing, leaf: leaf, ratioGeneration: ratioGeneration)
                 else { continue }
-                self.engine?.pageGeometryChanged()
-                self.publishExternal()
+                self.syncKnownRatios()
+                self.refreshLongLayout(geometryChanged: true)
             }
         })
     }
@@ -596,11 +1023,17 @@ final class ReaderSession {
                                 ratioGeneration: UInt64) -> Bool {
         guard let sizes = listing.sizes, sizes.count == listing.images.count,
               let api = deps.api else { return false }
+        // Ratios/known sizes cleared since the ask record nothing (logout,
+        // server switch, cache clear).
+        guard deps.pipeline.aspectRatioGeneration == ratioGeneration else { return false }
         var learned = false
         for (name, size) in zip(listing.images, sizes) {
             guard let size, size.w > 0, size.h > 0 else { continue }
             let url = api.pageURL(folder: leaf, name: name, original: deps.originalImages)
             let ratio = CGFloat(size.w) / CGFloat(size.h)
+            let hadSize = knownSize(folder: leaf, name: name) != nil
+            setKnownSize(CGSize(width: size.w, height: size.h), folder: leaf, name: name)
+            if !hadSize { learned = true }
             if let known = deps.pipeline.aspectRatio(for: url),
                abs(known - ratio) <= ratio * Self.ratioTolerance { continue }
             deps.pipeline.recordPixelSize(CGSize(width: size.w, height: size.h), for: url,
@@ -623,12 +1056,34 @@ final class ReaderSession {
     func viewportChanged(_ size: CGSize) {
         guard size.width > 0, size.height > 0,
               size.width.isFinite, size.height.isFinite, size != viewport else { return }
+        // C12: a rotation keeps the depth; the position is recomputed for
+        // the new display height and clamped to the new window.
+        let oldStripDepth = currentStripGeometry.map {
+            LongStrip.depth(position: stripPosition, fullHeight: $0.displayHeight)
+        }
         viewport = size
         guard let work, loadState == .ready else { return }
+        if let d = oldStripDepth, let g = currentStripGeometry {
+            stripPosition = LongStrip.position(depth: d, fullHeight: g.displayHeight,
+                                               window: g.window)
+        }
         if pageMode != work.pageMode {
             applyLayoutMode()
+            if oldStripDepth != nil {
+                // Re-laying out kept the page; publish the re-clamped depth.
+                if let d = oldStripDepth, let g = currentStripGeometry {
+                    stripPosition = LongStrip.position(depth: d, fullHeight: g.displayHeight,
+                                                       window: g.window)
+                }
+                engine?.reloadLayout(scrollTo: currentSpread)
+                publishExternal()
+            }
         } else {
             // Same grouping, new decode box: warm the new size.
+            if oldStripDepth != nil {
+                engine?.reloadLayout(scrollTo: currentSpread)
+                publishExternal()
+            }
             prefetchAround()
         }
     }
@@ -704,6 +1159,13 @@ final class ReaderSession {
             noted?.regrouped = true
         }
         currentSpread = clampedSpread(rebuilt.spreadOf(currentIdx), in: rebuilt)
+        if isLongStripPage(currentIdx) {
+            let key = stripPageKey(forPage: currentIdx, in: rebuilt)
+            if stripPageKey != key { enterStripPage(currentIdx, entry: .saved, in: rebuilt) }
+        } else {
+            stripPosition = 0
+            stripPageKey = nil
+        }
         guard !unchanged else {
             // The device's grouping did not change (portrait keeps single
             // pages), but the external display groups by the settings with
@@ -730,13 +1192,23 @@ final class ReaderSession {
     /// One spread forward/back from the session's target spread (not from
     /// wherever an in-flight slide currently is), so rapid taps never lose
     /// a turn. At the ends it gives feedback instead of moving.
-    func turn(_ intent: TapIntent) {
+    func turn(_ intent: TapIntent, pageOnly: Bool = false) {
         guard let work, loadState == .ready, !work.spreads.isEmpty else { return }
         // Opt-in measurement times the turn from here, the input.
         let perfStart = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
         let target: Int
         switch intent {
         case .next:
+            if !pageOnly, let g = currentStripGeometry,
+               let next = LongStrip.next(from: stripPosition, stops: g.stops,
+                                         window: viewport.height) {
+                moveStrip(to: next, hidesChrome: true)
+                if let perfStart {
+                    PerfMonitor.shared?.turnBegan(toSpread: currentSpread, at: perfStart,
+                                                  input: .command)
+                }
+                return
+            }
             guard !work.isLastSpread(currentSpread) else {
                 if !endReached {
                     withAnimation(.easeOut(duration: 0.2)) { endReached = true }
@@ -746,6 +1218,16 @@ final class ReaderSession {
             }
             target = currentSpread + 1
         case .previous:
+            if !pageOnly, let g = currentStripGeometry,
+               let prev = LongStrip.previous(from: stripPosition, stops: g.stops,
+                                             window: viewport.height) {
+                moveStrip(to: prev, hidesChrome: true)
+                if let perfStart {
+                    PerfMonitor.shared?.turnBegan(toSpread: currentSpread, at: perfStart,
+                                                  input: .command)
+                }
+                return
+            }
             guard currentSpread > 0 else {
                 edgeHaptic()
                 return
@@ -757,7 +1239,8 @@ final class ReaderSession {
         case .resetZoom, .none:
             return
         }
-        move(toSpread: target, animated: prefs.pageTurnAnimation, hidesChrome: true)
+        move(toSpread: target, animated: prefs.pageTurnAnimation, hidesChrome: true,
+             stripEntry: intent == .previous ? .last : .top)
         if let perfStart {
             PerfMonitor.shared?.turnBegan(toSpread: target, at: perfStart, input: .command)
         }
@@ -825,10 +1308,18 @@ final class ReaderSession {
     }
 
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
-                      isJump: Bool = false) {
+                      isJump: Bool = false, stripEntry: StripEntry = .top) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
-        applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
+        let targetPage = page ?? first
+        let previousPage = currentIdx
+        if previousPage != targetPage {
+            clearStripDepth(forPage: previousPage, in: work)
+        }
+        applyPosition(spread: s, page: targetPage, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
+        if previousPage != targetPage {
+            enterStripPage(targetPage, entry: stripEntry, in: work)
+        }
         // The resume point follows the counter from the turn's start, as the
         // web's snapTo does: waiting for the strip to settle let a process
         // ended mid-turn (a crash, a kill without a scene change) resume
@@ -930,7 +1421,11 @@ final class ReaderSession {
     func engineDidChangeSpread(_ s: Int, userInitiated: Bool) {
         guard let work, loadState == .ready, s != currentSpread,
               let first = work.spreads[safe: s]?.first else { return }
+        let entry: StripEntry = s > currentSpread ? .top : .last
+        let previousPage = currentIdx
+        if previousPage != first { clearStripDepth(forPage: previousPage, in: work) }
         applyPosition(spread: s, page: first, in: work, hidesChrome: userInitiated)
+        if previousPage != first { enterStripPage(first, entry: entry, in: work) }
         scheduleTurnStartEffects()
     }
 
@@ -939,7 +1434,11 @@ final class ReaderSession {
         guard let work, loadState == .ready,
               let first = work.spreads[safe: s]?.first else { return }
         if s != currentSpread {
+            let entry: StripEntry = s > currentSpread ? .top : .last
+            let previousPage = currentIdx
+            if previousPage != first { clearStripDepth(forPage: previousPage, in: work) }
             applyPosition(spread: s, page: first, in: work, hidesChrome: true)
+            if previousPage != first { enterStripPage(first, entry: entry, in: work) }
         }
         landed()
     }
@@ -953,8 +1452,24 @@ final class ReaderSession {
     /// `laidOutAs` is the ratio the engine's cell for the page was laid out
     /// with. It must come from the cell: the decode has already written its
     /// own ratio to the aspect-ratio store, so the store would always agree.
-    func pageDidLoad(_ idx: Int, aspectRatio ar: CGFloat, laidOutAs: CGFloat? = nil) {
+    func pageDidLoad(_ idx: Int, aspectRatio ar: CGFloat, laidOutAs: CGFloat? = nil,
+                     pixelSize: CGSize? = nil) {
         guard ar.isFinite, ar > 0 else { return }
+        let wasLong = isLongStripPage(idx)
+        if let pixelSize, pixelSize.width > 0, pixelSize.height > 0,
+           let page = work?.images[safe: idx], !page.isSpacer {
+            setKnownSize(pixelSize, folder: page.folder, name: page.name)
+        }
+        let nowLong = isLongStripPage(idx)
+        if nowLong {
+            // A long strip's ratio is known for this page, but never becomes
+            // the provisional ratio of its neighbours (C1).
+            if pageAR[idx] != ar { pageAR[idx] = ar }
+            if !wasLong {
+                refreshLongLayout(geometryChanged: true)
+            }
+            return
+        }
         // The shape the layout used for this page (server sizes, an
         // earlier decode, or the `lastAR` guess).
         let laidOut = laidOutAs ?? aspectRatio(ofPage: idx)
@@ -988,8 +1503,9 @@ final class ReaderSession {
         scheduleSave()
         prefetchAround()
         publishExternal()
-        // Entering a chapter asks for the next one's page sizes.
+        // Entering a chapter asks for the next one's page sizes and facts.
         requestPageSizes()
+        requestBookFacts()
     }
 
     /// A `scheduleTurnStartEffects` hop is queued.
@@ -999,6 +1515,13 @@ final class ReaderSession {
 
     private func prefetchAround() {
         guard !closed, work != nil else { return }
+        if let g = currentStripGeometry {
+            let requests = heldStripSlices(forPage: currentIdx, position: stripPosition,
+                                           geometry: g)
+                .compactMap { stripRequest(for: $0) }
+            submitPrefetch(requests)
+            return
+        }
         submitPrefetch(prefetchPages.compactMap { pageRequest($0) })
     }
 
@@ -1026,6 +1549,10 @@ final class ReaderSession {
         }
         let api = deps.api
         let original = deps.originalImages
+        let stripDepth: Double? = currentStripGeometry != nil
+            ? LongStrip.depth(position: stripPosition,
+                              fullHeight: currentStripGeometry!.displayHeight)
+            : nil
         external.updatePresentation(.init(
             work: work, currentIdx: currentIdx, pageAR: ratios, lastAR: lastAR,
             spreadOffset: spreadOffset, landscapeSpread: prefs.landscapeSpread,
@@ -1033,7 +1560,8 @@ final class ReaderSession {
                 api?.pageURL(folder: page.folder, name: page.name, original: original)
             },
             direction: prefs.direction,
-            landscapePeek: prefs.landscapePeek))
+            landscapePeek: prefs.landscapePeek,
+            stripDepth: stripDepth))
     }
 
     // MARK: - Progress
@@ -1145,6 +1673,9 @@ final class ReaderSession {
         bannerTask?.cancel()
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
+        for task in factsTasks { task.cancel() }
+        factsTasks = []
+        deps.facts?.close()
         deps.external?.endPresentation()
         if let before = idleTimerBefore {
             UIApplication.shared.isIdleTimerDisabled = before

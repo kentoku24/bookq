@@ -100,20 +100,49 @@ struct ExternalReaderView: View {
         landscapePeek && pageMode == .single && size.width >= size.height
     }
 
+    /// A long strip on the external screen: displayed width from `LongStrip`
+    /// (C2), the same depth as the device, clamped to the screen (C16).
+    static func stripLayout(aspect: CGFloat, depth: Double,
+                            in size: CGSize) -> (width: CGFloat, height: CGFloat, offset: CGFloat) {
+        let width = LongStrip.displayWidth(in: size)
+        let height = aspect > 0 ? width / aspect : 0
+        let offset = LongStrip.position(depth: depth, fullHeight: height, window: size.height)
+        return (width, height, offset)
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let ext = externalWork(in: geo.size)
-            let s = ext.spreadOf(p.currentIdx)
-            ZStack {
-                if Self.showsNeighbors(pageMode: ext.pageMode,
-                                       landscapePeek: p.landscapePeek, in: geo.size) {
-                    neighborCells(ext: ext, around: s, in: geo.size)
+            if let depth = p.stripDepth, p.work.images.indices.contains(p.currentIdx) {
+                longStripCell(depth: depth, in: geo.size)
+            } else {
+                let ext = externalWork(in: geo.size)
+                let s = ext.spreadOf(p.currentIdx)
+                ZStack {
+                    if Self.showsNeighbors(pageMode: ext.pageMode,
+                                           landscapePeek: p.landscapePeek, in: geo.size) {
+                        neighborCells(ext: ext, around: s, in: geo.size)
+                    }
+                    spreadCell(ext: ext, pages: ext.spreads[safe: s] ?? [],
+                               in: geo.size)
                 }
-                spreadCell(ext: ext, pages: ext.spreads[safe: s] ?? [],
-                           in: geo.size)
             }
         }
         .ignoresSafeArea()
+    }
+
+    private func longStripCell(depth: Double, in size: CGSize) -> some View {
+        let ar = p.pageAR[p.currentIdx] ?? p.lastAR
+        let layout = Self.stripLayout(aspect: ar, depth: depth, in: size)
+        let url = p.urlFor(p.work.images[p.currentIdx])
+        return ZStack(alignment: .topLeading) {
+            Color.black
+            RemoteImageView(url: url, contentMode: .fit)
+                .frame(width: layout.width, height: layout.height)
+                .background(Color.black)
+                .position(x: size.width / 2, y: layout.height / 2 - layout.offset)
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
     }
 
     /// Prev/next page previews in the side margins — same
@@ -126,10 +155,14 @@ struct ExternalReaderView: View {
         guard n > 0 else { return AnyView(EmptyView()) }
         let curAR = ext.spreads[safe: s]?.first
             .map { p.pageAR[$0] ?? p.lastAR } ?? p.lastAR
+        if LongStrip.isLong(width: curAR, height: 1) { return AnyView(EmptyView()) }
         func ar(_ spread: Int?) -> CGFloat? {
             guard let spread, let g = ext.spreads[safe: spread]?.first
             else { return nil }
-            return p.pageAR[g] ?? p.lastAR
+            let ratio = p.pageAR[g] ?? p.lastAR
+            // A long strip is never shown as a preview beside a page (C15).
+            if LongStrip.isLong(width: ratio, height: 1) { return nil }
+            return ratio
         }
         let prevAR = s > 0 ? ar(s - 1) : nil
         let nextAR = s + 1 < n ? ar(s + 1) : nil

@@ -78,6 +78,8 @@ final class ImageMemoryCache: @unchecked Sendable {
         switch target {
         case .fit(let width, let height): return "\(urlKey) fit:\(width)x\(height)" as NSString
         case .original: return "\(urlKey) original" as NSString
+        case .strip(let width, let maxHeight, let y, let h):
+            return "\(urlKey) strip:\(width)x\(maxHeight)@\(y):\(h)" as NSString
         }
     }
 
@@ -156,7 +158,12 @@ final class ImageMemoryCache: @unchecked Sendable {
             return exact.image
         }
         var best: DecodedImage?
+        // A strip band is a crop of one region: another rendition of the
+        // same URL (the full page, or a different band) must never stand in
+        // for it.
+        if request.target.isStripSlice { return nil }
         for target in targets where target != request.target {
+            if target.isStripSlice { continue }
             guard let entry = cache.object(forKey: Self.key(urlKey, target)),
                   entry.version == version,
                   entry.image.covers(request.target) else { continue }
@@ -197,6 +204,18 @@ final class ImageMemoryCache: @unchecked Sendable {
             best = image
         }
         return best
+    }
+
+    /// Drops one decode (a long-strip band leaving the keep window).
+    func remove(_ request: ImageRequest) {
+        let urlKey = request.url.absoluteString
+        let key = Self.key(urlKey, request.target)
+        let cache = cache(for: request.url)
+        let target = request.target
+        index.withLockUnchecked {
+            cache.removeObject(forKey: key)
+            $0.variants[urlKey]?.removeAll { $0 == target }
+        }
     }
 
     /// Drops every decode (memory warning, scope change). Versions stay.

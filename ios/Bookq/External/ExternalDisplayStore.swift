@@ -32,6 +32,10 @@ final class ExternalDisplayStore: ObservableObject {
         /// landscape projection shows its neighbours only while it is on,
         /// like the device.
         var landscapePeek: Bool = true
+        /// Depth (top of the window / full height) when the current page is a
+        /// long strip; nil for ordinary pages. Published at once on a stage
+        /// step, before any animation finishes (C16).
+        var stripDepth: Double? = nil
     }
 
     /// A display is attached and the accessory can present — drives

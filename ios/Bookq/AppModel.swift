@@ -71,6 +71,22 @@ final class AppModel: ObservableObject {
             let host = self?.config.baseURL?.host ?? "anon"
             return "\(host)|\(self?.auth.user?.email ?? "anon")"
         })
+    /// `/api/v1/works` and `/api/v1/book` facts — kept per server+account
+    /// so long-strip dimensions and cuts answer without the network.
+    private(set) lazy var facts = BookFactsStore(
+        apiProvider: { [weak self] in self?.api },
+        scopeProvider: { [weak self] in
+            let host = self?.config.baseURL?.host ?? "anon"
+            return "\(host)|\(self?.auth.user?.email ?? "anon")"
+        },
+        showAll: { [weak self] in self?.visibility.showAll ?? false })
+    /// Long-strip depth — local only (never sent to the server), one per
+    /// chapter, newest 30, per server+account.
+    private(set) lazy var stripDepth = StripDepthStore(
+        scopeProvider: { [weak self] in
+            let host = self?.config.baseURL?.host ?? "anon"
+            return "\(host)|\(self?.auth.user?.email ?? "anon")"
+        })
     /// Offline downloads — survives API rebuilds via provider closures.
     /// Records/files are namespaced by host+account so a server or user
     /// switch can never expose another scope's downloads.
@@ -231,6 +247,7 @@ final class AppModel: ObservableObject {
         for key in defaults.dictionaryRepresentation().keys {
             if key.hasPrefix(ReadingProgressStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
+                || key.hasPrefix(StripDepthStore.storagePrefix)
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
                 || key == "originalImages" || key == "browseLayout" {
                 defaults.removeObject(forKey: key)
@@ -352,6 +369,8 @@ final class AppModel: ObservableObject {
         self.library = library
         syncImageScope()
         progress.attach(ProgressSync(api: api))
+        facts.scopeChanged()
+        stripDepth.scopeChanged()
         configurePair()
     }
 
@@ -605,6 +624,8 @@ final class AppModel: ObservableObject {
             visibility.accountChanged(to: browseScope)
             offline.scopeChanged()
             progress.scopeChanged()
+            facts.scopeChanged()
+            stripDepth.scopeChanged()
             // A 401 during the probe refreshes the token, which can swap
             // the account the image cache is scoped to.
             syncImageScope()
@@ -715,6 +736,8 @@ final class AppModel: ObservableObject {
         visibility.signedIn(to: browseScope)
         offline.scopeChanged()
         progress.scopeChanged()
+        facts.scopeChanged()
+        stripDepth.scopeChanged()
         phase = .ready
     }
 

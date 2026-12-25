@@ -107,7 +107,14 @@ public struct ReaderWork: Equatable {
     public var spreads: [[Int]]              // per-spread page indices (non-spacer only)
     public var idxToSpread: [Int]            // global idx → spread index (-1 spacer)
     public var pageMode: ReaderPageMode
+    /// Long-strip pages (identical folder + name bytes) always stand alone.
+    public var longPages: ServerPathSet = []
     public var isCrossChapter: Bool { chapters.count > 1 }
+
+    /// Byte-exact key for one page's long-strip membership.
+    public static func longPageKey(_ page: PageRef) -> String {
+        page.folder + "\u{0}" + page.name
+    }
 
     /// Sibling leaf folders of `path` — `getSiblingLeafFolders` (app.js).
     /// Returns the parent node's children that are leaf folders
@@ -202,7 +209,8 @@ public struct ReaderWork: Equatable {
     /// + real-index maps + spreads. Spacer padding uses mode/offset AT LOAD —
     /// runtime toggles rebuild spreads only (web parity).
     public static func assemble(clickedPath: String, chapters: [ReaderChapter],
-                         pageMode: ReaderPageMode, spreadOffset: Int) -> ReaderWork {
+                         pageMode: ReaderPageMode, spreadOffset: Int,
+                         longPages: [PageRef] = []) -> ReaderWork {
         var images: [PageRef] = []
         var boundaries: [Int] = []
         if chapters.count > 1 {
@@ -239,7 +247,8 @@ public struct ReaderWork: Equatable {
             boundaries: boundaries, globalToReal: g2r,
             realCount: images.count - spacerCount,
             spreads: [], idxToSpread: [],
-            pageMode: pageMode)
+            pageMode: pageMode,
+            longPages: ServerPathSet(longPages.map(Self.longPageKey)))
         return work.rebuildSpreads(offset: spreadOffset)
     }
 
@@ -258,12 +267,68 @@ public struct ReaderWork: Equatable {
         return groups
     }
 
+    private func isLongPage(_ globalIdx: Int) -> Bool {
+        guard images.indices.contains(globalIdx), !images[globalIdx].isSpacer else { return false }
+        return longPages.contains(Self.longPageKey(images[globalIdx]))
+    }
+
+    private func chapterIndex(ofGlobal idx: Int) -> Int {
+        guard boundaries.count > 1 else { return 0 }
+        var c = 0
+        for i in 1..<boundaries.count where idx >= boundaries[i] { c = i }
+        return c
+    }
+
+    /// Spread grouping with long pages and chapter barriers. Without long
+    /// pages this produces the same groups as `spreadGroups(n:offset:)`: the
+    /// padding spacers already align chapter boundaries.
+    private func spreadGroupsWithLongPages(n: Int, offset: Int) -> [[Int]] {
+        var groups: [[Int]] = []
+        var i = 0
+        let lead = min(max(offset, 0), n)
+        while i < n {
+            if i < lead {
+                groups.append([i])
+                i += 1
+                continue
+            }
+            if images[i].isSpacer {
+                // A padded boundary spacer at the start of a group takes no
+                // slot: the next chapter starts a fresh spread.
+                i += 1
+                continue
+            }
+            if isLongPage(i) {
+                groups.append([i])
+                i += 1
+                continue
+            }
+            guard i + 1 < n else {
+                groups.append([i])
+                i += 1
+                continue
+            }
+            let next = i + 1
+            let nextIsRealOtherChapter = !images[next].isSpacer
+                && chapterIndex(ofGlobal: next) != chapterIndex(ofGlobal: i)
+            if isLongPage(next) || nextIsRealOtherChapter {
+                groups.append([i])
+                i += 1
+                continue
+            }
+            groups.append([i, next])
+            i += 2
+        }
+        return groups
+    }
+
     /// `rebuildSpreads` (spread.js) — groups pages into spreads, filters
-    /// spacers, marks chapter-start spreads.
+    /// spacers, marks chapter-start spreads. A long-strip page stands alone,
+    /// and a spread never mixes chapters.
     public func rebuildSpreads(offset: Int) -> ReaderWork {
         let n = images.count
         let groups = pageMode == .spread
-            ? Self.spreadGroups(n: n, offset: offset)
+            ? spreadGroupsWithLongPages(n: n, offset: offset)
             : (0..<n).map { [$0] }
         var spreads: [[Int]] = []
         var i2s = [Int](repeating: -1, count: n)

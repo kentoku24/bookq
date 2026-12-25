@@ -175,14 +175,27 @@ jobs:
       - name: Build synthetic library tree
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other /tmp/bookq-state
+          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Series/webtoon /tmp/dl/Other /tmp/bookq-state
           uv run --with pillow python - <<'PYEOF'
-          from PIL import Image
+          from PIL import Image, ImageDraw
           for i in range(3):
               Image.new("RGB", (80, 120), (i * 60, 0, 0)).save(f"/tmp/dl/Series/vol1/p{i:02d}.jpg")
           for i in range(2):
               Image.new("RGB", (80, 120), (0, i * 60, 0)).save(f"/tmp/dl/Series/vol2/p{i:02d}.jpg")
           Image.new("RGB", (80, 120), (0, 0, 120)).save("/tmp/dl/Other/p00.jpg")
+          # Long-strip (webtoon) fixture: 80×120, 400×6000 with ten panels
+          # (left half dark gray, right half light gray, 560 rows of panel +
+          # 40 white rows), then 80×120. Panels differ in brightness so the
+          # server finds the panel cuts.
+          Image.new("RGB", (80, 120), (90, 90, 90)).save("/tmp/dl/Series/webtoon/p00.jpg")
+          strip = Image.new("RGB", (400, 6000), (255, 255, 255))
+          draw = ImageDraw.Draw(strip)
+          for k in range(10):
+              y = k * 600
+              draw.rectangle([0, y, 199, y + 559], fill=(64, 64, 64))
+              draw.rectangle([200, y, 399, y + 559], fill=(192, 192, 192))
+          strip.save("/tmp/dl/Series/webtoon/p01.jpg")
+          Image.new("RGB", (80, 120), (140, 140, 140)).save("/tmp/dl/Series/webtoon/p02.jpg")
           PYEOF
 
       - name: Start bookq (test mode)
