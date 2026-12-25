@@ -243,9 +243,18 @@ import UIKit
         #expect(await says(root.view, "ペアで読書中  2 / 4"))
         #expect(root.front == nil)
         #expect(await exchange.heard("SET_ACTIVITY").isEmpty)
+        // The other one shifts the pages. That is no other book, whatever
+        // round it is, and the one that is read alone meanwhile stays.
+        root.open(account.library.works[0], Spot(book: volume, page: 0))
         await exchange.sendTable(epoch: 2, version: 2)
-        await exchange.say(Exchange.state(7, "reading", epoch: 2, version: 2))
-        #expect(await until(within: 5) { root.pairReader != nil })
+        await exchange.say(Exchange.state(7, "loading", epoch: 2, version: 2, offset: 0))
+        await exchange.say(Exchange.state(8, "reading", epoch: 2, version: 2, offset: 0))
+        #expect(await until(within: 5) { account.pair.state?.revision == 8 && account.pair.projection != nil })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(root.front is ReaderController)
+        await exchange.sendTable(epoch: 3, version: 3)
+        await exchange.say(Exchange.state(9, "reading", epoch: 3, version: 3, offset: 0))
+        #expect(await until(within: 5) { root.pairReader != nil && root.reader == nil })
         await exchange.say(["type": "END", "sessionId": "s1", "reason": "left"])
         #expect(await until(within: 5) { root.front == nil })
         #expect(await says(root.view, "相手がペアを解除しました"))
@@ -261,7 +270,7 @@ import UIKit
         root.pairReaderWantsToClose(try #require(root.pairReader))
         #expect(try await payload("SET_ACTIVITY")["state"] as? String == "selecting")
         await exchange.say(Exchange.state(6, "selecting", spread: nil))
-        #expect(await says(root.view, "ふたりで読む作品を選んでください"))
+        #expect(await says(root.view, "次の作品を選ぶか、ここから戻る"))
         // Back to the same one after all.
         let note = try #require(part("pairNote", in: root.view) as? UIButton)
         note.sendActions(for: .primaryActionTriggered)
@@ -270,7 +279,7 @@ import UIKit
         #expect(await until(within: 5) { root.pairReader != nil })
         root.pairReaderWantsToClose(try #require(root.pairReader))
         await exchange.say(Exchange.state(8, "selecting", spread: nil))
-        #expect(await says(root.view, "ふたりで読む作品を選んでください"))
+        #expect(await says(root.view, "次の作品を選ぶか、ここから戻る"))
         // Page 5 of the volume is the second one of its second part.
         root.open(account.library.works[0], Spot(book: volume, page: 4))
         let open = try await payload("OPEN_WORK")
@@ -283,6 +292,196 @@ import UIKit
         #expect(words(root.view).contains("ペア：参加者を待っています"))
         await exchange.refuse(["requestId": try #require(await exchange.heard("OPEN_WORK").last?["requestId"]), "type": "OPEN_WORK"], "broken_archive")
         #expect(await says(root.view, "作品のファイルを読み込めません"))
+    }
+
+    /// Before there is a book, the leader is on the shelf, and stays there.
+    @Test func theShelfIsNotCoveredWhenTheOtherOneStepsAway() async throws {
+        await bring()
+        let (root, w) = try root()
+        defer { w.isHidden = true; account.close() }
+        try await exchange.pair(account.pair, as: .leader)
+        await exchange.say(Exchange.state(2, "paused", epoch: 0, version: 0, spread: nil))
+        #expect(await says(root.view, "相手が離席しています"))
+        #expect(root.front == nil)
+        // One that cannot be opened comes up for a moment only. The reason
+        // stays.
+        await exchange.say(Exchange.state(3, "loading", epoch: 0, version: 0, spread: nil))
+        #expect(await until(within: 5) { root.pairReader != nil })
+        await exchange.say(["type": "ERROR", "sessionId": "s1", "code": "broken_archive"])
+        await exchange.say(Exchange.state(4, "selecting", epoch: 0, version: 0, spread: nil))
+        #expect(await until(within: 5) { root.pairReader == nil })
+        #expect(await says(root.view, "作品のファイルを読み込めません"))
+    }
+
+    @Test func theFollowerWaitsForTheFirstBook() async throws {
+        await bring()
+        try await exchange.pair(account.pair, as: .follower)
+        await exchange.say(Exchange.state(2, "paused", epoch: 0, version: 0, spread: nil))
+        #expect(await until(within: 5) { account.pair.phase == .paused })
+        let r = PairReaderController(account: account), w = try put(r)
+        defer { w.isHidden = true; r.willClose(); account.close() }
+        #expect(await says(r.view, "開始者が作品を選んでいます"))
+        #expect(await says(r.view, "相手が離席しています"))
+    }
+
+    /// The leader goes back to the book while nobody is there to see it.
+    @Test func whoeverReturnsToTheBookStaysInIt() async throws {
+        await bring()
+        let (root, w) = try root()
+        defer { w.isHidden = true; account.close() }
+        try await exchange.read(account.pair, as: .leader)
+        #expect(await until(within: 5) { root.pairReader != nil })
+        root.pairReaderWantsToClose(try #require(root.pairReader))
+        #expect(try await payload("SET_ACTIVITY")["state"] as? String == "selecting")
+        await exchange.say(Exchange.state(6, "paused"))
+        #expect(await says(root.view, "ペア：相手が離席しています"))
+        try #require(part("pairNote", in: root.view) as? UIButton).sendActions(for: .primaryActionTriggered)
+        #expect(root.pairReader != nil)
+        #expect(try await payload("SET_ACTIVITY")["state"] as? String == "active")
+    }
+
+    /// It takes a moment until the line stands again.
+    @Test func whatTheLeaderPicksMeanwhileIsForBothAllTheSame() async throws {
+        await bring()
+        let (root, w) = try root()
+        defer { w.isHidden = true; account.close() }
+        try await exchange.read(account.pair, as: .leader)
+        #expect(await until(within: 5) { root.pairReader != nil })
+        root.pairReaderWantsToClose(try #require(root.pairReader))
+        await exchange.say(Exchange.state(6, "selecting", spread: nil))
+        #expect(await until(within: 5) { account.pair.phase == .selecting })
+        await exchange.lines[0].cut()
+        #expect(await until(within: 5) { account.pair.isReconnecting })
+        // Only the last one counts.
+        for i in 0..<4 { root.open(account.library.works[1], Spot(book: night, page: i % 3)) }
+        root.open(account.library.works[0], Spot(book: volume, page: 4))
+        #expect(root.front == nil)
+        try await exchange.resume()
+        #expect(try await payload("OPEN_WORK")["folder"] as? String == parts[1].raw)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await exchange.heard("OPEN_WORK").count == 1 && root.front == nil)
+    }
+
+    /// The other one has left by the time the line stands again.
+    @Test func whoeverIsLeftAloneHearsWhy() async throws {
+        await bring()
+        let (root, w) = try root()
+        defer { w.isHidden = true; account.close() }
+        try await exchange.pair(account.pair, as: .leader)
+        await exchange.lines[0].cut()
+        #expect(await until(within: 5) { account.pair.isReconnecting })
+        root.open(account.library.works[0], Spot(book: volume, page: 4))
+        try await exchange.resume()
+        await exchange.say(Exchange.state(4, "waiting", epoch: 0, version: 0, spread: nil))
+        #expect(await says(root.view, "相手がペアから抜けました"))
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(words(root.view).contains { $0.contains("相手がペアから抜けました") })
+        #expect(await exchange.heard("OPEN_WORK").isEmpty)
+    }
+
+    /// The device is online, and the server is not there.
+    @Test func withoutTheServerTheLeaderReadsAlone() async throws {
+        await bring()
+        let (root, w) = try root()
+        defer { w.isHidden = true; account.close() }
+        try await exchange.pair(account.pair, as: .leader)
+        await account.library.refresh()
+        #expect(!account.library.isStale)
+        host.fail(true)
+        await exchange.lines[0].cut()
+        #expect(await until(within: 5) { account.pair.isReconnecting })
+        root.open(account.library.works[0], Spot(book: volume, page: 4))
+        #expect(await until(within: 4) { root.front is ReaderController })
+    }
+
+    @Test(arguments: [PairRole.leader, .follower]) func theBookCanBeReturnedToWithoutTheLine(_ role: PairRole) async throws {
+        await bring()
+        let (root, w) = try root()
+        defer { w.isHidden = true; account.close() }
+        try await exchange.read(account.pair, as: role)
+        #expect(await until(within: 5) { root.pairReader != nil })
+        await exchange.lines[0].cut()
+        #expect(await until(within: 5) { account.pair.isReconnecting })
+        root.pairReaderWantsToClose(try #require(root.pairReader))
+        #expect(root.pairReader == nil)
+        try #require(part("pairNote", in: root.view) as? UIButton).sendActions(for: .primaryActionTriggered)
+        #expect(root.pairReader != nil)
+    }
+
+    /// The leader has hidden works shown, opens one for both, and has them
+    /// hidden again.
+    @Test func aHiddenBookDoesNotComeBackForTheOtherOne() async throws {
+        await bring()
+        host.hide(night.root)
+        await account.library.refresh()
+        account.library.reveal(true)
+        #expect(await until(within: 10) { account.library.works.count == 2 })
+        let (root, w) = try root()
+        defer { w.isHidden = true; account.close() }
+        exchange.table = Exchange.table([(night.raw, ["p1.png", "p2.png", "p3.png"])])
+        try await exchange.read(account.pair, as: .leader)
+        #expect(await until(within: 5) { root.pairReader != nil })
+        root.pairReaderWantsToClose(try #require(root.pairReader))
+        #expect(try await payload("SET_ACTIVITY")["state"] as? String == "selecting")
+        await exchange.say(Exchange.state(6, "selecting", spread: nil))
+        #expect(await says(root.view, "ここから戻る"))
+        account.library.reveal(false)
+        #expect(await says(root.view, "ふたりで読む作品を選んでください"))
+        try #require(part("pairNote", in: root.view) as? UIButton).sendActions(for: .primaryActionTriggered)
+        try await exchange.isSettled()
+        #expect(await exchange.heard("SET_ACTIVITY").count == 1)
+        #expect(root.front == nil)
+        // Nor does it open for whoever still has a way to it.
+        root.open(account.library.works[0], Spot(book: night, page: 0))
+        try await exchange.isSettled()
+        #expect(await exchange.heard("OPEN_WORK").isEmpty && root.front == nil)
+        account.pair.leave()
+        root.open(account.library.works[0], Spot(book: night, page: 0))
+        #expect(root.front == nil)
+        root.open(account.library.works[0], Spot(book: volume, page: 0))
+        #expect(root.front is ReaderController)
+    }
+
+    /// The list of pages that is kept here may be older than the files.
+    @Test func whatIsPickedIsCalledWhatItIsCalledNow() async throws {
+        await bring()
+        defer { account.close() }
+        let old = Book(path: night, work: "夜汽車", label: "", parts: [Part(path: night, title: "", pages: 2)],
+                       pages: (1...2).map { Page(name: "old\($0).png", version: "v", width: 800, height: 1200) })
+        account.store.keep(old, etag: "old")
+        #expect(await account.reference(to: Spot(book: night, page: 2)) == PairPageRef(folder: night, name: "p3.png"))
+        // What is kept has to do when no answer comes, and soon.
+        host.hold(true)
+        let asked = Date()
+        #expect(await account.reference(to: Spot(book: night, page: 1)) == PairPageRef(folder: night, name: "old2.png"))
+        #expect(Date().timeIntervalSince(asked) < 10)
+        host.hold(false)
+        host.set([], [])
+        #expect(await account.reference(to: Spot(book: night, page: 1)) == PairPageRef(folder: night, name: "old2.png"))
+    }
+
+    /// Turned on its side, the device shows the same part of a long page.
+    @Test func aLongPageStaysWhereItWasRead() async throws {
+        await bring()
+        let long = LibraryPath("巻物/1.zip")
+        let b = Book(path: long, work: "巻物", label: "", parts: [Part(path: long, title: "", pages: 1)],
+                     pages: [Page(name: "p1.png", version: "v", width: 400, height: 12000)])
+        host.set([Work(id: "巻物", title: "巻物", roots: [long.root], books: [
+            BookSummary(path: long, label: "", pages: 1, cover: long.child("p1.png"), parts: b.parts)])], [b])
+        await account.library.refresh()
+        exchange.table = Exchange.table([(long.raw, ["p1.png"])])
+        try await exchange.read(account.pair, as: .leader)
+        let r = PairReaderController(account: account), w = try put(r)
+        defer { w.isHidden = true; r.willClose(); account.close() }
+        #expect(await until(within: 5) { shown(r) == 0 })
+        let face = try #require(find(FaceView.self, in: r.view).first { !$0.isHidden })
+        try #require(face.isStrip)
+        face.scroll.contentOffset.y = face.scroll.contentSize.height / 2
+        let size = r.view.bounds.size
+        r.view.autoresizingMask = []
+        r.view.frame.size = CGSize(width: size.height, height: size.width)
+        r.view.layoutIfNeeded()
+        #expect(shown(r) == 0 && abs((face.depth ?? 0) - 0.5) < 0.02)
     }
 
     @Test func theFollowerReadsAloneMeanwhile() async throws {

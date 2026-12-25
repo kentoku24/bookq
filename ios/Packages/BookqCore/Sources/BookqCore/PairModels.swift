@@ -126,10 +126,12 @@ public enum PairReaderGate {
     /// `loading` and `paused` pass (SET_OFFSET and OPEN_WORK load the
     /// manifest anew, a member steps away); the book stays and says so.
     /// `waiting` belongs to the pair sheet. While the leader looks for another
-    /// book, the follower waits here; the leader needs the shelf.
-    public static func presents(_ phase: PairPhase?, to role: PairRole?) -> Bool {
+    /// book, the follower waits here; the leader needs the shelf, also when
+    /// the other one steps away before there is a book at all.
+    public static func presents(_ phase: PairPhase?, to role: PairRole?, hasBook: Bool) -> Bool {
         switch phase {
-        case .reading, .loading, .paused: true
+        case .reading, .loading: true
+        case .paused: hasBook || role == .follower
         case .selecting: role == .follower
         case .waiting, nil: false
         }

@@ -32,6 +32,8 @@ final class PairStore: ObservableObject {
         var memberId: String
         var role: PairRole
         var resumeToken: String
+
+        fileprivate var credentials: [String: Any] { ["memberId": memberId, "resumeToken": resumeToken] }
     }
 
     /// Someone who waits to be found, when there are several.
@@ -68,6 +70,12 @@ final class PairStore: ObservableObject {
     var isReconnecting: Bool { member != nil && status == .connecting }
     /// Both are there.
     var isPaired: Bool { status == .paired }
+    /// One has been opened in this pair.
+    var hasBook: Bool { version > 0 }
+    /// The book that is open must not be shown on this device any more.
+    var isBarred: Bool { manifest?.spreadTable.first.map { isConcealed($0.chapterFolder) } == true }
+    /// The leader looks for another book, and may go on with the one before.
+    var canReturn: Bool { role == .leader && phase == .selecting && hasBook && !isBarred }
 
     /// The other one.
     var peer: (id: String, entry: PairPresenceEntry)? {
@@ -84,6 +92,9 @@ final class PairStore: ObservableObject {
 
     private let url: URL
     private let token: () async -> String?
+    /// The last one. Signing out takes it away before the server has heard
+    /// that this device leaves.
+    private var key: String?
     private let makeTransport: () -> any PairTransporting
     private let load: () -> Member?
     private let save: (Member?) -> Void
@@ -98,7 +109,7 @@ final class PairStore: ObservableObject {
     private var entryRequest: String?
     private var patience: Task<Void, Never>?
     private var silence: Task<Void, Never>?
-    private var heardAt = Date.distantPast
+    var heardAt = Date.distantPast
     private var retry: Task<Void, Never>?
     private var retries = 0
     private var brokeAt: Date?
@@ -173,18 +184,20 @@ final class PairStore: ObservableObject {
 
     private func resume() {
         guard let member else { return }
-        Task { try? await open("RESUME", ["memberId": member.memberId, "resumeToken": member.resumeToken]) }
+        Task { try? await open("RESUME", member.credentials) }
     }
 
     private func open(_ type: String, _ payload: [String: Any]) async throws {
         hangUp()
         trouble = nil
         status = .connecting
-        var payload = payload
-        payload["features"] = ["pair-lifecycle-v1"]
         try await withCheckedThrowingContinuation { done in
-            entry = (type, payload, done)
-            link = PairLink(makeTransport(), url: url, token: token) { [weak self] l, text in
+            entry = (type, payload.merging(PairLink.features) { a, _ in a }, done)
+            link = PairLink(makeTransport(), url: url, token: { [weak self, token] in
+                let new = await token()
+                if let new { self?.key = new }
+                return new
+            }) { [weak self] l, text in
                 guard let self, l === link else { return }
                 if let text { hear(text) } else { broken() }
             }
@@ -248,7 +261,7 @@ final class PairStore: ObservableObject {
         if let member, let id = f["sessionId"] as? String, id != member.sessionId { return }
         switch f["type"] as? String {
         case "HELLO": greet()
-        case "PING": send(["v": 1, "type": "PONG", "seq": f["seq"] ?? NSNull()])
+        case "PING": link?.send(["v": 1, "type": "PONG", "seq": f["seq"] ?? NSNull()])
         case "ACK": accepted(f)
         case "REJECT": refused(f)
         // Whoever has the code was given it.
@@ -258,6 +271,8 @@ final class PairStore: ObservableObject {
         case "INVITE": invited(f["invite"])
         case "MANIFEST": collect(f)
         case "END": finish(f["reason"] as? String ?? "session_lost")
+        // The other one left before the book was open. The next one gets it.
+        case "ERROR" where f["code"] as? String == "load_cancelled": hasStarted = false
         case "ERROR": fail(f["code"] as? String ?? "error")
         default: break
         }
@@ -272,8 +287,6 @@ final class PairStore: ObservableObject {
 
     // MARK: Asking
 
-    private func send(_ frame: [String: Any]) { link?.send(PairLink.text(frame)) }
-
     /// Those that move the book name the round they belong to.
     private static let moving: Set = ["TURN", "GOTO", "SET_OFFSET", "SWAP_SIDES", "OPEN_WORK", "READY"]
 
@@ -282,9 +295,8 @@ final class PairStore: ObservableObject {
         let id = UUID().uuidString
         var payload = payload
         if let relayEpoch, Self.moving.contains(type) { payload["relayEpoch"] = relayEpoch }
-        send(["v": 1, "requestId": id, "sessionId": member?.sessionId ?? NSNull(),
-              "workEpoch": epoch ?? state?.workEpoch ?? 0, "baseRevision": state?.revision ?? 0,
-              "type": type, "payload": payload])
+        link?.send(PairLink.request(type, payload, id: id, session: member?.sessionId,
+                                    epoch: epoch ?? state?.workEpoch ?? 0, revision: state?.revision ?? 0))
         return id
     }
 
@@ -308,7 +320,7 @@ final class PairStore: ObservableObject {
         if id == entryRequest {
             entryRequest = nil
             patience?.cancel()
-            bind(f["data"] as? [String: Any] ?? [:], pending: f["request"] as? String == "JOIN")
+            bind(f["data"] as? [String: Any] ?? [:])
         }
         done?.resume()
     }
@@ -335,7 +347,7 @@ final class PairStore: ObservableObject {
         done?.resume(throwing: PairError.refused(reason))
     }
 
-    private func bind(_ d: [String: Any], pending: Bool) {
+    private func bind(_ d: [String: Any]) {
         if d["ambiguous"] as? Bool == true {
             candidates = (d["candidates"] as? [[String: Any]] ?? []).compactMap { c in
                 guard let id = c["id"] as? String else { return nil }
@@ -359,7 +371,8 @@ final class PairStore: ObservableObject {
         invited(d["invite"])
         retries = 0
         brokeAt = nil
-        status = isBack ? .paired : role == .leader ? .waiting : pending ? .pending : .paired
+        // How things stand comes right after this.
+        status = isBack && state?.phase != .waiting ? .paired : role == .leader ? .waiting : .pending
         // The server takes whoever comes back for present.
         if isAway { post("SET_ACTIVITY", ["state": "suspended"]) }
         else if isBack, isBrowsing { post("SET_ACTIVITY", ["state": "selecting"]) }
@@ -378,8 +391,14 @@ final class PairStore: ObservableObject {
     /// afterwards carries a mark that only the others know.
     private func count(_ f: [String: Any]) {
         guard let n = f["memberEpoch"] as? Int, n >= memberEpoch else { return }
+        let isNew = n > memberEpoch
         memberEpoch = n
         relayEpoch = (f["relayEpoch"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        // What was said with the old mark may have come too late.
+        if isNew, relayEpoch != nil, let held {
+            saidReady = nil
+            ready(held.epoch, held.version)
+        }
     }
 
     private func follow(_ s: PairSnapshot) {
@@ -420,11 +439,13 @@ final class PairStore: ObservableObject {
     /// A new pair opens the book that the leader read last.
     private func start(_ s: PairSnapshot) {
         guard !hasStarted, role == .leader, s.phase == .selecting, s.manifestVersion == 0 else { return }
-        hasStarted = true
         let g = generation
         Task {
-            guard let page = await firstPage(), g == generation, !isConcealed(page.folder) else { return }
+            let page = await firstPage()
             // Something that was picked in the meantime goes first.
+            guard g == generation, !hasStarted else { return }
+            hasStarted = true
+            guard let page, !isConcealed(page.folder) else { return }
             try? await ask("OPEN_WORK", work(page, ["auto": true]))
         }
     }
@@ -562,22 +583,36 @@ final class PairStore: ObservableObject {
 
     // MARK: Going apart
 
-    /// For both. The server hears of it if it can.
+    /// For good. Unless the server hears of it, the other one waits for
+    /// somebody who is gone.
     func leave() {
         save(nil)
-        if let id = entryRequest {
-            // Until it has answered it does not know who leaves, and the other
-            // one would wait for somebody who is gone.
-            link?.close(after: id) { answer in
-                ["v": 1, "requestId": UUID().uuidString, "sessionId": (answer["data"] as? [String: Any])?["sessionId"] ?? NSNull(),
-                 "workEpoch": 0, "baseRevision": 0, "type": "LEAVE", "payload": [String: Any]()]
-            }
+        if isBound { post("LEAVE", [:]) }
+        // The server speaks every 5 seconds. The line may be dead without
+        // anybody knowing yet, so it is said on another one as well.
+        if let member, !isBound || Date().timeIntervalSince(heardAt) > 7 {
+            resign(member)
+        } else if !isBound, let id = entryRequest {
+            // Until it has answered it does not know who leaves.
+            link?.close(after: id) { PairLink.request("LEAVE", [:], session: ($0["data"] as? [String: Any])?["sessionId"] as? String) }
             link = nil
-        } else if isBound {
-            post("LEAVE", [:])
         }
         reset()
         status = .idle
+    }
+
+    /// The line is broken: come back on another one, only to leave. As long as
+    /// the server keeps the place.
+    private func resign(_ m: Member) {
+        let end = (brokeAt ?? Date()).addingTimeInterval(window)
+        Task { [token, key, makeTransport, url] in
+            var pause = 1.0
+            while Date() < end {
+                if await PairLink.resign(m, makeTransport(), url: url, key: await token() ?? key) { return }
+                try? await Task.sleep(for: .seconds(pause))
+                pause = min(pause * 2, 5)
+            }
+        }
     }
 
     /// The line only. The next launch may take it up again.
@@ -642,7 +677,9 @@ private final class PairLink {
         }
     }
 
-    func send(_ text: String) { out.yield(text) }
+    func send(_ frame: [String: Any]) {
+        out.yield(String(decoding: (try? JSONSerialization.data(withJSONObject: frame)) ?? Data(), as: UTF8.self))
+    }
 
     /// Once everything has been said, but not much later.
     func close() {
@@ -661,7 +698,7 @@ private final class PairLink {
         heard = { l, text in
             guard let f = text.flatMap(Self.frame) else { return l.close() }
             guard f["requestId"] as? String == id else { return }
-            if f["type"] as? String == "ACK" { l.send(Self.text(last(f))) }
+            if f["type"] as? String == "ACK" { l.send(last(f)) }
             l.close()
         }
         Task {
@@ -674,7 +711,40 @@ private final class PairLink {
         try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
     }
 
-    static func text(_ frame: [String: Any]) -> String {
-        String(decoding: (try? JSONSerialization.data(withJSONObject: frame)) ?? Data(), as: UTF8.self)
+    static var features: [String: Any] { ["features": ["pair-lifecycle-v1"]] }
+
+    static func request(_ type: String, _ payload: [String: Any], id: String = UUID().uuidString, session: String?,
+                        epoch: Int = 0, revision: Int = 0) -> [String: Any] {
+        ["v": 1, "requestId": id, "sessionId": session ?? NSNull(), "workEpoch": epoch, "baseRevision": revision,
+         "type": type, "payload": payload]
+    }
+
+    /// Take the place of `m` once more, and give it up. False when it is worth
+    /// another try.
+    static func resign(_ m: PairStore.Member, _ transport: any PairTransporting, url: URL, key: String?) async -> Bool {
+        let (answers, answer) = AsyncStream.makeStream(of: Bool.self)
+        let link = PairLink(transport, url: url, token: { key }) { l, text in
+            guard let text else { return _ = answer.yield(false) }
+            guard let f = frame(text) else { return }
+            switch f["type"] as? String {
+            case "HELLO": l.send(request("RESUME", m.credentials.merging(features) { a, _ in a }, session: m.sessionId))
+            case "ACK":
+                l.send(request("LEAVE", [:], session: m.sessionId))
+                answer.yield(true)
+            // The server may not have noticed yet that the old line is gone.
+            case "REJECT": answer.yield(f["reason"] as? String != "resume_in_use")
+            default: break
+            }
+        }
+        let patience = Task {
+            try? await Task.sleep(for: .seconds(10))
+            answer.yield(false)
+        }
+        defer {
+            patience.cancel()
+            link.close()
+        }
+        for await isOver in answers { return isOver }
+        return true
     }
 }

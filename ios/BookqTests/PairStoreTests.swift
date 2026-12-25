@@ -107,7 +107,10 @@ import Testing
         #expect(payload(p)["pick"] as? String == "b")
         await exchange.accept(p, Exchange.place(.follower))
         try await second.value
-        #expect(store.role == .follower && store.status == .paired && store.candidates.isEmpty)
+        // The other one has to let it in, as with a code.
+        #expect(store.role == .follower && store.status == .pending && store.candidates.isEmpty)
+        await exchange.say(Exchange.state(1, "selecting", epoch: 0, version: 0, spread: nil))
+        #expect(await until(within: 5) { store.isPaired })
     }
 
     /// Whoever tries something else is not told that the first thing failed.
@@ -245,6 +248,40 @@ import Testing
         await exchange.say(Exchange.state(2, "selecting", epoch: 0, version: 0, spread: nil))
         try await exchange.isSettled()
         #expect(await exchange.heard("OPEN_WORK").count == 1)
+        // The other one leaves before it is open. The next one gets it, too.
+        await exchange.say(["type": "ERROR", "sessionId": "s1", "code": "load_cancelled"])
+        await exchange.say(Exchange.state(3, "waiting", epoch: 0, version: 0, spread: nil))
+        try await exchange.isSettled()
+        #expect(store.trouble == nil && store.status == .waiting)
+        await exchange.say(Exchange.state(4, "selecting", epoch: 0, version: 0, spread: nil))
+        #expect(payload(try await exchange.next("OPEN_WORK"))["folder"] as? String == "作品A")
+    }
+
+    @Test func theFirstBookIsNotForgottenWhenTheLineBreaks() async throws {
+        var asked = 0
+        store.firstPage = {
+            asked += 1
+            if asked == 1 { try? await Task.sleep(for: .milliseconds(300)) }
+            return PairPageRef(folder: LibraryPath("作品A"), name: "p9.png")
+        }
+        try await pair()
+        await exchange.lines.last!.cut()
+        try await exchange.resume()
+        await exchange.say(Exchange.state(2, "selecting", epoch: 0, version: 0, spread: nil))
+        #expect(payload(try await exchange.next("OPEN_WORK"))["folder"] as? String == "作品A")
+        #expect(asked == 2)
+    }
+
+    /// The server did not take what was said with the old mark, and does not
+    /// ask again.
+    @Test func whoeverIsReadySaysSoAgainWithTheNewMark() async throws {
+        try await read()
+        await exchange.say(["type": "MEMBER_EPOCH", "sessionId": "s1", "memberEpoch": 1, "relayEpoch": "relay-1"])
+        let again = try await exchange.next("READY")
+        #expect(payload(again)["relayEpoch"] as? String == "relay-1" && again["workEpoch"] as? Int == 1)
+        await exchange.say(["type": "MEMBER_EPOCH", "sessionId": "s1", "memberEpoch": 1, "relayEpoch": "relay-1"])
+        try await exchange.isSettled()
+        #expect(await exchange.heard("READY").count == 2)
     }
 
     /// The server says what went wrong, and right after that how things stand.
@@ -333,6 +370,23 @@ import Testing
         #expect(await until(within: 5) { store.isPaired })
         try await exchange.isSettled()
         #expect(await activities() == ["suspended"])
+    }
+
+    /// Nobody has come in the meantime: the code must stay on screen.
+    @Test func whoeverWaitedWhenItBrokeGoesOnWaiting() async throws {
+        let entry = Task { try await store.create() }
+        #expect(await exchange.opened(1))
+        await exchange.say(["type": "HELLO"])
+        await exchange.accept(try await exchange.next("CREATE"), Exchange.place())
+        try await entry.value
+        await exchange.say(Exchange.state(1, "waiting", epoch: 0, version: 0, spread: nil))
+        #expect(await until(within: 5) { store.phase == .waiting })
+        await exchange.lines.last!.cut()
+        try await exchange.resume()
+        #expect(await until(within: 5) { !store.isReconnecting })
+        #expect(store.status == .waiting)
+        await exchange.say(Exchange.state(2, "selecting", epoch: 0, version: 0, spread: nil))
+        #expect(await until(within: 5) { store.isPaired })
     }
 
     @Test func whoeverWasLookingWhenItBrokeGoesOnLooking() async throws {
@@ -452,14 +506,60 @@ import Testing
         #expect(await !exchange.lines[1].isClosed)
     }
 
-    @Test func leavingWithoutALineIsFinal() async throws {
+    /// The other one would wait for five minutes. It is said on a line of its
+    /// own, whatever happens here in the meantime.
+    @Test func leavingWithoutALineIsSaidLater() async throws {
+        var key: String? = "tok"
+        let s = PairStore(url: URL(string: "ws://test/ws/reader-sync")!, token: { key }, transport: { [exchange] in exchange.open() },
+                          load: { nil }, save: { [drawer] in drawer.member = $0 })
+        try await read(s)
+        await exchange.lines.last!.cut()
+        #expect(await until(within: 5) { s.isReconnecting })
+        s.leave()
+        // Signed out.
+        key = nil
+        s.close()
+        #expect(s.status == .idle && drawer.member == nil)
+        try #require(await exchange.opened(2))
+        await exchange.say(["type": "HELLO"])
+        let r = try await exchange.next("RESUME")
+        #expect(payload(r)["resumeToken"] as? String == "key" && payload(r)["features"] as? [String] == ["pair-lifecycle-v1"])
+        await exchange.refuse(r, "resume_in_use")
+        try #require(await exchange.opened(3))
+        #expect(await until(within: 5) { await exchange.lines[2].token == "tok" })
+        await exchange.say(["type": "HELLO"])
+        await exchange.accept(try await exchange.next("RESUME"), Exchange.place())
+        #expect(try await exchange.next("LEAVE")["sessionId"] as? String == "s1")
+        #expect(await until(within: 5) { await exchange.lines[2].isClosed })
+        #expect(s.status == .idle && s.member == nil)
+        try await Task.sleep(for: .milliseconds(1300))
+        #expect(exchange.lines.count == 3)
+    }
+
+    /// The line is dead, and nobody has noticed yet.
+    @Test func leavingOnASilentLineIsSaidOnAnother() async throws {
+        try await read()
+        store.heardAt = Date(timeIntervalSinceNow: -10)
+        store.leave()
+        #expect(store.status == .idle)
+        try #require(await exchange.opened(2))
+        await exchange.say(["type": "HELLO"])
+        await exchange.accept(try await exchange.next("RESUME"), Exchange.place())
+        #expect(await until(within: 5) { await exchange.heard("LEAVE").count == 2 })
+    }
+
+    /// There is no place left to give up.
+    @Test func leavingAPairThatIsGoneEndsThere() async throws {
         try await read()
         await exchange.lines.last!.cut()
         #expect(await until(within: 5) { store.isReconnecting })
         store.leave()
-        #expect(store.status == .idle && drawer.member == nil)
-        try await Task.sleep(for: .milliseconds(1200))
-        #expect(exchange.lines.count == 1)
+        try #require(await exchange.opened(2))
+        await exchange.say(["type": "HELLO"])
+        await exchange.refuse(try await exchange.next("RESUME"), "bad_resume")
+        try await Task.sleep(for: .milliseconds(1300))
+        #expect(exchange.lines.count == 2)
+        #expect(await exchange.heard("LEAVE").isEmpty)
     }
 
     @Test func theOtherOneMayLeave() async throws {

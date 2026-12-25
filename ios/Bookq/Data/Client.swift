@@ -192,9 +192,12 @@ final class Client: Sendable {
         try decoded(Works.self, try await data(request("/api/v1/works", [("hidden", "only")])).0).works
     }
 
-    func book(_ path: LibraryPath, etag: String?, wait: Int) async throws -> Answer<Book> {
-        try await tagged(Book.self, request("/api/v1/book", [("path", path.raw), ("wait", "\(wait)")],
-                                            headers: etag.map { ["If-None-Match": $0] } ?? [:]))
+    /// `limit`: gives up after so many seconds without a word.
+    func book(_ path: LibraryPath, etag: String?, wait: Int, limit: Double? = nil) async throws -> Answer<Book> {
+        var r = request("/api/v1/book", [("path", path.raw), ("wait", "\(wait)")],
+                        headers: etag.map { ["If-None-Match": $0] } ?? [:])
+        if let limit { r.timeoutInterval = limit }
+        return try await tagged(Book.self, r)
     }
 
     func previews(_ path: LibraryPath) async throws -> Data {

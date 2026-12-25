@@ -52,11 +52,13 @@ final class Exchange {
     actor Line: PairTransporting {
         private(set) var heard: [String] = []
         private(set) var isClosed = false
+        private(set) var token: String?
         private var frames: AsyncStream<String>.Continuation?
         private var early: [String] = []
 
         func connect(url: URL, token: String?) -> AsyncStream<String> {
             let (stream, frames) = AsyncStream.makeStream(of: String.self)
+            self.token = token
             self.frames = frames
             for t in early { frames.yield(t) }
             return stream
@@ -114,10 +116,10 @@ extension Exchange {
     }
 
     static func state(_ revision: Int, _ phase: String, epoch: Int = 1, version: Int = 1, spread: String? = "s0",
-                      side: PairSide = .right) -> [String: Any] {
+                      side: PairSide = .right, offset: Int = 1) -> [String: Any] {
         var f: [String: Any] = [
             "type": "STATE", "sessionId": "s1", "revision": revision, "workEpoch": epoch, "manifestVersion": version,
-            "phase": phase, "offset": 1, "leaderSide": side.rawValue,
+            "phase": phase, "offset": offset, "leaderSide": side.rawValue,
             "presence": ["m1": ["role": "leader", "status": "active", "name": "iPhone", "ready": true],
                          "m2": ["role": "follower", "status": "active", "name": "iPad", "ready": true]],
         ]
@@ -134,6 +136,13 @@ extension Exchange {
                        "manifestVersion": version, "digest": digest ?? table["digest"]!,
                        "index": i, "count": 2, "data": String(part)])
         }
+    }
+
+    /// The line is taken up again.
+    func resume(_ role: PairRole = .leader) async throws {
+        #expect(await until(within: 10) { self.taken["RESUME", default: 0] + 2 <= self.lines.count })
+        await say(["type": "HELLO"])
+        await accept(try await next("RESUME"), Self.place(role))
     }
 
     /// In a pair, with nothing open.

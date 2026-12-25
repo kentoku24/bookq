@@ -32,9 +32,9 @@ struct PairSheet: View {
         }
         .preferredColorScheme(.dark)
         .tint(Color(.words))
-        .onChange(of: pair.status) { _, now in
+        .onChange(of: pair.status) { before, now in
             if now == .waiting || now == .pending { isStarting = true }
-            if now == .paired, isStarting { dismiss() }
+            if now == .paired, isStarting || before == .waiting || before == .pending { dismiss() }
         }
         .sheet(isPresented: $isScanning) {
             QRScannerSheet { text in

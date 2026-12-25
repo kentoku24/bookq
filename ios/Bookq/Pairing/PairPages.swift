@@ -151,8 +151,12 @@ extension Account {
     /// How a pair calls this page. Nothing if the server cannot say now.
     func reference(to spot: Spot) async -> PairPageRef? {
         let store = store, path = spot.book
-        var book = await Task.detached { store.book(path)?.book }.value
-        if book == nil, case .new(let b, _) = try? await client.book(path, etag: nil, wait: 0) { book = b }
+        let kept = await Task.detached { store.book(path) }.value
+        var book = kept?.book
+        // The files may have other names by now. Who shows the book looks
+        // after what is stored, and nobody waits long when there is a list.
+        if case .new(let b, _) = try? await client.book(path, etag: kept?.etag, wait: 0, limit: kept == nil ? nil : 3),
+           !b.pages.isEmpty { book = b }
         guard let book, !book.pages.isEmpty else { return nil }
         let page = min(max(spot.page, 0), book.pages.count - 1)
         return book.locate(page).map { PairPageRef(folder: $0.part.path, name: book.pages[page].name) }

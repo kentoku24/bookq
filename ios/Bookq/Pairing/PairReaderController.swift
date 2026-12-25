@@ -204,9 +204,11 @@ final class PairReaderController: UIViewController, UIGestureRecognizerDelegate 
                             aspect: b.book.pages[i].aspect, size: canvas.bounds.size)
             if faces[n]?.laid == laid { continue }
             let v = faces[n]?.view ?? face()
+            // Turned or resized, a long page stays where it was read.
+            let depth = faces[n]?.laid.leaf == laid.leaf ? v.depth : nil
             v.frame = canvas.bounds
             v.scroll.frame = v.bounds
-            v.show(laid.leaf, of: b)
+            v.show(laid.leaf, of: b, depth: depth)
             faces[n] = (v, laid)
         }
         for (n, f) in faces where !keep.contains(n) {
@@ -262,7 +264,7 @@ final class PairReaderController: UIViewController, UIGestureRecognizerDelegate 
     private func speak(_ now: PairProjection?) {
         let text: String? = if let now {
             now.ref == nil ? "空白" : isBarred ? "この端末では開けない作品です" : nil
-        } else if pair.phase == .selecting {
+        } else if pair.phase == .selecting || !pair.hasBook && pair.phase == .paused {
             "開始者が作品を選んでいます"
         } else {
             "作品を開いています…"
@@ -347,8 +349,12 @@ final class PairReaderController: UIViewController, UIGestureRecognizerDelegate 
 
     // MARK: Turning
 
+    /// By a screen, or by a page once there is no more of this one.
     private func advance(_ forward: Bool) {
-        if let v = current, v.step(forward ? 1 : -1) { return }
+        if current?.step(forward ? 1 : -1) != true { turn(forward) }
+    }
+
+    private func turn(_ forward: Bool) {
         guard let now = pair.projection, pair.isReading, !isBarred else { return }
         guard (0..<now.spreadTotal).contains(now.spreadIndex + (forward ? 1 : -1)) else {
             return say(forward ? "最後のページです" : "最初のページです", for: 1.6)
@@ -391,10 +397,16 @@ final class PairReaderController: UIViewController, UIGestureRecognizerDelegate 
         case .changed:
             if isAlong { host?.readerPulled(max(0, t.y)) }
         case .ended:
+            // A thumb that slid a little while tapping.
+            if hypot(t.x, t.y) < TapStream.slip + 4, pan.age.map({ $0 < 0.45 }) == true, hypot(v.x, v.y) < 400 {
+                if isAlong { host?.readerPulled(0) }
+                let p = pan.location(in: canvas)
+                return tapped(CGPoint(x: p.x - t.x, y: p.y - t.y))
+            }
             if isAlong {
                 if t.y > 90 || (t.y > 24 && v.y > 700) { host?.pairReaderWantsToClose(self) } else { host?.readerPulled(0) }
             } else if abs(t.x) > 40 || (abs(t.x) > 12 && abs(v.x) > 300) {
-                advance(t.x > 0)
+                turn(t.x > 0)
             }
         default: if isAlong { host?.readerPulled(0) }
         }

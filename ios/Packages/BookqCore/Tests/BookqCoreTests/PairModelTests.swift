@@ -92,18 +92,21 @@ final class PairModelTests: XCTestCase {
     /// (SET_OFFSET / OPEN_WORK load the manifest anew) and paused.
     func testReaderGatePresentsTransientPhases() {
         for role in [PairRole.leader, .follower] {
-            XCTAssertTrue(PairReaderGate.presents(.reading, to: role))
-            XCTAssertTrue(PairReaderGate.presents(.loading, to: role))
-            XCTAssertTrue(PairReaderGate.presents(.paused, to: role))
-            XCTAssertFalse(PairReaderGate.presents(.waiting, to: role))
-            XCTAssertFalse(PairReaderGate.presents(nil, to: role))
+            XCTAssertTrue(PairReaderGate.presents(.reading, to: role, hasBook: true))
+            XCTAssertTrue(PairReaderGate.presents(.loading, to: role, hasBook: false))
+            XCTAssertTrue(PairReaderGate.presents(.paused, to: role, hasBook: true))
+            XCTAssertFalse(PairReaderGate.presents(.waiting, to: role, hasBook: true))
+            XCTAssertFalse(PairReaderGate.presents(nil, to: role, hasBook: true))
         }
     }
 
     /// The leader needs the shelf to find another book.
     func testWhileSelectingOnlyTheFollowerWaitsInTheReader() {
-        XCTAssertTrue(PairReaderGate.presents(.selecting, to: .follower))
-        XCTAssertFalse(PairReaderGate.presents(.selecting, to: .leader))
+        XCTAssertTrue(PairReaderGate.presents(.selecting, to: .follower, hasBook: false))
+        XCTAssertFalse(PairReaderGate.presents(.selecting, to: .leader, hasBook: true))
+        // The other one steps away before there is a book.
+        XCTAssertTrue(PairReaderGate.presents(.paused, to: .follower, hasBook: false))
+        XCTAssertFalse(PairReaderGate.presents(.paused, to: .leader, hasBook: false))
     }
 
     /// Only a close while `reading` is the leader's browse intent; closing

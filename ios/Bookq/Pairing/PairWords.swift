@@ -68,7 +68,9 @@ enum PairWords {
         if pair.isReconnecting { return "ペア：つなぎ直しています" }
         switch pair.phase {
         case .waiting, nil: return role == .leader ? "ペア：参加者を待っています" : "ペア：開始者の応答を待っています"
-        case .selecting: return role == .leader ? "ペア：ふたりで読む作品を選んでください" : "ペア：開始者が作品を選んでいます"
+        case .selecting:
+            if pair.canReturn { return "ペア：次の作品を選ぶか、ここから戻る" }
+            return role == .leader ? "ペア：ふたりで読む作品を選んでください" : "ペア：開始者が作品を選んでいます"
         case .loading: return "ペア：作品を読み込んでいます"
         case .paused: return "ペア：相手が離席しています"
         case .reading: return pair.projection.map { "ペアで読書中  \($0.spreadIndex + 1) / \($0.spreadTotal)" } ?? "ペアで読書中"

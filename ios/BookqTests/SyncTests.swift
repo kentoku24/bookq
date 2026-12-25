@@ -137,7 +137,7 @@ private actor Desk {
         library.moved.listen(sync) { heard += $0 }
         await sync.pull()
         #expect(heard.filter { $0.part == part }.map(\.page) == [20])
-        #expect(store.seen()[part] == now + 5)
+        #expect(await until(within: 10) { store.seen()[part] == now + 5 })
 
         await desk.wait(Self.hour)
         sync.comeForward()
@@ -187,7 +187,8 @@ private actor Desk {
         if table == "notes" { note("mark/a", now) } else { store.write(reading("a/1", 7, now)) }
         outside("CREATE TRIGGER full BEFORE UPDATE ON \(table) BEGIN SELECT RAISE(ABORT,'full'); END")
         let first = Task { await sync.flush() }
-        try await Task.sleep(for: .seconds(2))
+        #expect(await until(within: 10) { await desk.brought.count == 1 })
+        try await Task.sleep(for: .seconds(1))
         #expect(await desk.brought.count == 1)
         outside("DROP TRIGGER full")
         // It comes back to it by itself.
@@ -203,6 +204,7 @@ private actor Desk {
         // Says that it was written when it was not.
         outside("CREATE TRIGGER deaf BEFORE UPDATE ON notes BEGIN SELECT RAISE(IGNORE); END")
         let first = Task { await sync.flush() }
+        #expect(await until(within: 10) { await desk.brought == [1] })
         try await Task.sleep(for: .seconds(1))
         #expect(await desk.brought == [1])
         sync.close()

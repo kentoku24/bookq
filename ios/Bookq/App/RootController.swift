@@ -101,6 +101,7 @@ final class RootController: UIViewController, ReaderHost, PairReaderHost {
     }
 
     private func leaveAccount() {
+        sharing?.cancel()
         if let reader { remove(reader) }
         reader = nil
         if let pairReader { remove(pairReader) }
@@ -178,8 +179,9 @@ final class RootController: UIViewController, ReaderHost, PairReaderHost {
     // MARK: The open book
 
     func open(_ work: Work, _ spot: Spot) {
-        guard let account, front == nil else { return }
-        if account.pair.role == .leader, account.pair.isPaired { return share(spot) }
+        guard let account, front == nil, !account.library.isConcealed(spot.book) else { return }
+        sharing?.cancel()
+        if picksForBoth { return share(work, spot) }
         show(ReadingSession(account: account, work: work, spot: spot), animated: true)
     }
 
@@ -224,15 +226,21 @@ final class RootController: UIViewController, ReaderHost, PairReaderHost {
     }
 
     func readerWantsToOpen(_ work: Work, _ spot: Spot) {
-        guard let old = reader else { return }
+        guard let old = reader, account?.library.isConcealed(spot.book) != true else { return }
         reader = nil
-        cover(old) { open(work, spot) }
+        old.willClose()
+        open(work, spot)
+        if reader != nil {
+            cover(old)
+        } else {
+            // It comes up here when the server has opened it for both.
+            account?.putDown()
+            putAway(old)
+        }
     }
 
     /// `old` stays under the new one until that has come up.
-    private func cover(_ old: ReaderController, _ bring: () -> Void) {
-        old.willClose()
-        bring()
+    private func cover(_ old: ReaderController) {
         Task {
             try? await Task.sleep(for: .milliseconds(400))
             remove(old)
@@ -285,9 +293,10 @@ final class RootController: UIViewController, ReaderHost, PairReaderHost {
 
     // MARK: A book for two
 
-    /// The round of the shared book that was put aside here. The next book
-    /// comes up again.
-    private var aside: Int?
+    /// The shared book that was put aside here. The next one comes up again.
+    private var aside: (round: Int, offset: Int)?
+    /// The leader's last pick, on its way. Only that one counts.
+    private var sharing: Task<Void, Never>?
     private var pairStatus = PairStore.Status.idle
     private var pairPhase: PairPhase?
 
@@ -297,19 +306,35 @@ final class RootController: UIViewController, ReaderHost, PairReaderHost {
         pairStatus = pair.status
         pairPhase = pair.phase
         if pair.member == nil { aside = nil }
-        if !PairReaderGate.presents(pair.phase, to: pair.role) {
-            if let r = pairReader { putAsideShared(r) }
-        } else if pairReader == nil, pair.state?.workEpoch != aside {
+        if let a = aside, let s = pair.state, s.workEpoch == a.round + 1, s.offset != a.offset {
+            // Still the same book, only its pages face each other differently.
+            aside = (s.workEpoch, s.offset)
+        }
+        if !presents(pair) {
+            if let r = pairReader {
+                putAsideShared(r)
+                // It was said on the page that has just gone.
+                if pair.phase == .selecting, let why = pair.trouble { tell(PairWords.reason(why)) }
+            }
+        } else if pairReader == nil, pair.state?.workEpoch != aside?.round {
             let r = PairReaderController(account: account!)
             r.host = self
             let old = reader
             reader = nil
             pairReader = r
             account?.putDown()
-            if let old { cover(old) { bring(r, animated: true) } } else { bring(r, animated: true) }
+            old?.willClose()
+            bring(r, animated: true)
+            if let old { cover(old) }
         }
+        // Is it only the line, or is the server gone?
+        if pair.isReconnecting, before != pair.status { Task { [account] in await account?.library.refresh() } }
         if case .ended(let why) = pair.status, before != pair.status { tell(PairWords.reason(why)) }
         if pair.phase == .waiting, pair.role == .leader, let phase, phase != .waiting { tell("相手がペアから抜けました") }
+    }
+
+    private func presents(_ pair: PairStore) -> Bool {
+        PairReaderGate.presents(pair.phase, to: pair.role, hasBook: pair.hasBook)
     }
 
     private func putAsideShared(_ r: PairReaderController) {
@@ -320,30 +345,47 @@ final class RootController: UIViewController, ReaderHost, PairReaderHost {
 
     /// The sheet says it itself.
     private func tell(_ words: String) {
-        guard presentedViewController == nil else { return }
+        if let sheet = presentedViewController, !sheet.isBeingDismissed { return }
         if let pairReader { pairReader.say(words) } else { shelf?.say(words) }
     }
 
+    /// What the leader picks is for both, also while the line is on its way
+    /// back. Out of reach of the server they read alone.
+    private var picksForBoth: Bool {
+        guard let account, account.pair.role == .leader else { return false }
+        let pair = account.pair
+        return pair.isPaired || pair.isReconnecting && pair.phase != nil && pair.phase != .waiting
+            && account.originals.isOnline && !account.library.isStale
+    }
+
     /// The leader has picked a book for both.
-    private func share(_ spot: Spot) {
+    private func share(_ work: Work, _ spot: Spot) {
         guard let account else { return }
+        let pair = account.pair
         let slow = Task {
             try? await Task.sleep(for: .milliseconds(600))
-            if !Task.isCancelled, pairReader == nil { shelf?.say("作品を開いています…") }
+            if !Task.isCancelled, pairReader == nil, pair.isPaired || pair.isReconnecting { shelf?.say("作品を開いています…") }
         }
-        Task {
+        sharing = Task {
+            defer { slow.cancel() }
+            let patience = "ペアをつなぎ直しています。つながってから選んでください"
+            for _ in 0..<50 where pair.isReconnecting && picksForBoth { try? await Task.sleep(for: .milliseconds(100)) }
+            guard !Task.isCancelled else { return }
+            if pair.isReconnecting { return picksForBoth ? tell(patience) : open(work, spot) }
             let page = await account.reference(to: spot)
-            slow.cancel()
-            guard account === self.account else { return }
+            guard !Task.isCancelled else { return }
+            if pair.isReconnecting { return tell(patience) }
+            // The other one may have left. That has been said.
+            guard pair.isPaired else { return }
             guard let page else { return tell(PairWords.reason("manifest_error")) }
             // It opens here when the server has opened it for both.
-            if !account.pair.open(page) { tell(PairWords.reason("forbidden")) }
+            if !pair.open(page) { tell(PairWords.reason("forbidden")) }
         }
     }
 
     func pairReaderWantsToClose(_ r: PairReaderController) {
         guard r === pairReader, let pair = account?.pair else { return }
-        aside = pair.state?.workEpoch
+        aside = pair.state.map { ($0.workEpoch, $0.offset) }
         if pair.role == .leader, PairReaderGate.closeSignalsSelecting(pair.phase) { pair.browse(true) }
         putAsideShared(r)
     }
@@ -352,15 +394,12 @@ final class RootController: UIViewController, ReaderHost, PairReaderHost {
 
     private func returnToPair() {
         guard let pair = account?.pair else { return }
-        if PairReaderGate.presents(pair.phase, to: pair.role) {
-            aside = nil
-            followPair()
-        } else if pair.isBound, pair.role == .leader, pair.phase == .selecting, (pair.state?.manifestVersion ?? 0) > 0 {
-            aside = nil
-            pair.browse(false)
-        } else {
-            showPairing()
-        }
+        // The leader does not bring a book back that is hidden here by now.
+        guard presents(pair) || pair.isBound && pair.canReturn, pair.role == .follower || !pair.isBarred else { return showPairing() }
+        sharing?.cancel()
+        aside = nil
+        pair.browse(false)
+        followPair()
     }
 
     private func showPairing() {

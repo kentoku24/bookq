@@ -137,11 +137,27 @@ final class ReadingUITests: XCTestCase {
 
         // The leader looks for another book, and stays with this one.
         press("棚")
-        expectNote("作品を選んでください")
+        expectNote("ここから戻る")
         let isWaiting = await other.sees { $0.phase == "selecting" }
         XCTAssertTrue(isWaiting)
         note.tap()
         expectSpread(1)
+
+        // Then for one with a long page. A tap goes down on it, a finger turns
+        // it sideways wherever it is.
+        app.tap(at: 0.5)
+        press("棚")
+        expectNote("ここから戻る")
+        let strips = app.descendants(matching: .any)["work:Strips"].firstMatch
+        XCTAssertTrue(strips.waitForExistence(timeout: 5))
+        strips.tap()
+        let isOther = await other.sees { $0.phase == "reading" && $0.state["workEpoch"] as? Int == 2 }
+        XCTAssertTrue(isOther)
+        expectSpread(1)
+        app.tap(at: 0.15)
+        app.swipeRight()
+        expectSpread(2)
+        keep("pair-6-long")
         other.leave()
         expectNote("参加者を待っています")
         note.tap()
