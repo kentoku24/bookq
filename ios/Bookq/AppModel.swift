@@ -510,6 +510,7 @@ final class AppModel: ObservableObject {
         Task {
             await library?.load()
             library?.startPolling()
+            ImageRetry.shared.networkReturned()
             await visibility.refresh()
             await search.loadFacets()
             if search.active { await search.search() }

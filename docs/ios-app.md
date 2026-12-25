@@ -149,6 +149,10 @@ foreground 復帰時は `AppModel.foregrounded()` が refresh を事前行使し
 再起動で死んだセッションをページをめくる前に検知する。
 リーダー/ペアリーダーのページ画像は失敗時に目立つ ⚠️ +「再読み込み」ボタンを
 表示し、タップでそのページだけ再取得する（グリッドのカバー類はバッジのみ）。
+失敗した画像は、アプリがオンラインに戻ったとき（`AppModel.onlineRecovered` →
+`ImageRetry.networkReturned`。通信が 1 つ通るか、アプリを前面に戻すと戻る。回線の
+監視はしない）に自分で読み直す。リーダーのページは、画面外で失敗した
+あと現在ページになったときにも読み直す（`PageImageView.setPriority`）。
 DEBUG 起動では `-testToken` と併用する `-testRefreshToken <rt>` で refresh
 経路を再現できる — TEST_MODE サーバーが発行していない値を渡すと refresh が
 401 で拒否され、上記の sessionExpired → Login 遷移をそのまま検証できる。

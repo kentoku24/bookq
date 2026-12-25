@@ -59,6 +59,9 @@ struct RemoteImageView: View {
         var url: URL?
         var request: ImageRequest?
         var tick: Int
+        /// `ImageRetry.epoch`: a cover that failed loads again once the
+        /// network is back; one that is showing returns at once.
+        var networkEpoch: Int
     }
 
     /// nonisolated: read inside the keyframe builder closure.
@@ -125,7 +128,8 @@ struct RemoteImageView: View {
             } action: { newSize in
                 size = newSize
             }
-            .task(id: LoadKey(url: url, request: request, tick: retryTick)) {
+            .task(id: LoadKey(url: url, request: request, tick: retryTick,
+                              networkEpoch: ImageRetry.shared.epoch)) {
                 await load(url: url, request: request)
             }
     }
