@@ -57,6 +57,7 @@ BROWSER=safari uv run --with pytest --with playwright --with-requirements requir
 - 対象: `Service Worker` / `Cache API` / `storage.estimate()` 0/0 / 回転・spread / PWA offline（7日 touch は存在確認のみ）
 - 手順: `references/quickstart.md` の 3ステップ（`./dev.sh up demo --fixture` → `./scripts/open-simulator.sh $(./dev.sh url demo)` → `screenshot`）
 - 棲み分け: `references/tier-strategy.md` の Tier1 WebKit(CI) / Tier2 Simulator(手動) / Tier3 Appium(将来)
+- テスト端末の標準（既定 iPhone 18 Pro）とランタイムのルール: `references/devices.md`
 - 運用詳細（到達性, `SIMULATOR_DEVICE`, `check`/`list`/`verify`/`tap`）は `references/` を参照
 
 ### Tier 対応表（使い分け）

@@ -89,67 +89,10 @@ done
 DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
-# Locate our device by name across all runtimes.
-UDID=""
-DEVNAME="$DEVICE_NAME"
-UDID="$(xcrun simctl list devices -j | python3 - "$DEVICE_NAME" <<'PY'
-import json, subprocess, sys
-name = sys.argv[1]
-devs = json.loads(subprocess.check_output(
-    ["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
-for ds in devs.values():
-    for d in ds:
-        if d["name"] == name:
-            print(d["udid"])
-            sys.exit(0)
-PY
-)"
-
-if [ -z "$UDID" ]; then
-  # Create on the newest iOS runtime with the first available modern
-  # iPhone type (iPhone 17 preferred — closest to the iPhone 13/18
-  # class the suite was validated on; layout tests use identifiers and
-  # proportional tap zones, so the exact model is not load-bearing).
-  # Command substitution (not `read < <(...)`): process-substitution +
-  # heredoc mis-parses `{` in the body as an unterminated substitution
-  # on bash — "bad substitution: no closing ')'" — and swallows the
-  # python exit status. $( ) propagates it instead.
-  SIMINFO="$(python3 - "$DEVICE_NAME" <<'PY'
-import json, re, subprocess, sys
-name = sys.argv[1]
-runtimes = json.loads(subprocess.check_output(
-    ["xcrun", "simctl", "list", "runtimes", "-j"]))["runtimes"]
-def rt_key(r):
-    m = re.search(r"(\d+)\.(\d+)", r.get("version", ""))
-    return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
-# Xcode 27 images also ship per-device runtime variants
-# (…SimRuntime.iOS-27-2-iPhone19-4) which only accept their paired
-# device model — prefer the generic iOS-N-N runtime; fall back to any.
-generic = [r for r in runtimes
-           if re.match(r".*SimRuntime\.iOS-\d+-\d+$",
-                       r.get("identifier", ""))]
-ios = generic or [r for r in runtimes if "iOS" in r.get("name", "")]
-runtime = sorted(ios, key=rt_key, reverse=True)[0]
-types = json.loads(subprocess.check_output(
-    ["xcrun", "simctl", "list", "devicetypes", "-j"]))["devicetypes"]
-supported = {d["identifier"]
-             for d in runtime.get("supportedDeviceTypes", [])}
-iphones = [t for t in types if t["name"].startswith("iPhone")
-           and (not supported or t["identifier"] in supported)]
-iphones.sort(key=lambda t: t["name"], reverse=True)
-# Prefer a 15+ generation device for a modern screen; fall back to any.
-pick = next((t for t in iphones
-             if re.match(r"iPhone (1[5-9]|2\d)", t["name"])), iphones[0])
-udid = subprocess.check_output(
-    ["xcrun", "simctl", "create", name, pick["identifier"],
-     runtime["identifier"]],
-    text=True).strip()
-print(udid, pick["name"])
-PY
-)" || { echo "ERROR: could not create simulator"; exit 1; }
-  read -r UDID DEVNAME <<<"$SIMINFO"
-  DEVNAME="$DEVICE_NAME ($DEVNAME)"
-fi
+# Model and runtime come from the repo standard (scripts/ios_sim.py):
+# iPhone 18 Pro on the runtime matching the active Xcode. The device is
+# created when missing; a runtime is never downloaded here.
+UDID="$(python3 scripts/ios_sim.py udid iphone --name "$DEVICE_NAME")" || exit 1
 
 # XCUITest `typeText` can only target a field whose keyboard focus is
 # visible to XCTest. Hardware-keyboard mode suppresses the software
@@ -272,8 +215,7 @@ xcrun simctl boot "$UDID" 2>/dev/null || true
 xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 &
 BSPID=$!
 
-[ -z "$DEVNAME" ] && DEVNAME="$DEVICE_NAME"
-echo "simulator: $DEVNAME ($UDID)"
+echo "simulator: $DEVICE_NAME ($UDID)"
 DEST="platform=iOS Simulator,id=$UDID"
 
 # Leave no running simulator behind (AGENTS.md iOS Simulator rule).

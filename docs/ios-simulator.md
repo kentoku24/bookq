@@ -12,8 +12,8 @@
 ## 起動から確認まで
 
 ```bash
-# 1. シミュレータを起動
-xcrun simctl boot "iPhone 13" 2>/dev/null; open -a Simulator
+# 1. 標準端末 (iPhone 18 Pro) を起動
+xcrun simctl boot "$(./scripts/ios_sim.py udid iphone)" 2>/dev/null; open -a Simulator
 # 2. dev 環境を立てる（fixture 推奨）
 ./dev.sh up demo --fixture
 # 3. Safari で開く
@@ -32,7 +32,7 @@ Tailscale の無い Mac（`.env` 無し）では step 2-3 をローカルモー�
 初回表示が「0 folders」なら初回スキャン待ちなので reload する。詳細は `references/overview.md: Local mode`。
 
 ヘルパー: `./scripts/open-simulator.sh https://dev-demo.<your-tailnet>.ts.net`（`SIMULATOR_DEVICE` で変更可。`https://` と loopback `http://` のみ受け付ける）  
-別デバイス例: `SIMULATOR_DEVICE="iPad Pro 13-inch (M4) (16GB)" ./scripts/open-simulator.sh <url>`  
+別デバイス: `SIMULATOR_DEVICE=ipad ./scripts/open-simulator.sh <url>`（`iphone` / `ipad` / `duo`。標準と、ランタイムを増やさないためのルールは `references/devices.md`）  
 次の検証端末: Android 15 1920x1200 Unisoc T620 2.2GHz / Mali-G57（実機）
 
 詳細: `references/quickstart.md`, `references/devices.md`, `references/troubleshooting.md`, `references/tier-strategy.md`  
@@ -54,7 +54,7 @@ URL は `?perf=1#` の形 (`#` の前) — ビューア内蔵 HUD がタップ�
 
 GHA の macOS ランナーは tailnet に参加していないため dev-XX に到達できない。手元で次を実行する。
 
-    xcrun simctl boot "iPhone 15"
+    xcrun simctl boot "$(./scripts/ios_sim.py udid iphone)"
     BOOKQ_TEST_MODE=true BROWSER=webkit uv run --with pytest --with playwright --with-requirements requirements-dev.txt pytest -k "not offline" -q
 
 No TS_AUTHKEY auto — GHA runners not tailnet-authenticated without TS_AUTHKEY, so macos must be manual.

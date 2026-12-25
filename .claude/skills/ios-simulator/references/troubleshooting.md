@@ -3,7 +3,8 @@
 | Symptom | Cause | Fix |
 |---|---|---|
 | `xcrun not found` | Xcode 未導入 / 未選択 | `xcode-select --install`; `xcode-select -p` で `/Applications/Xcode.app/...` を確認 |
-| `No iOS Runtime` | Runtime 未ダウンロード | Xcode > Settings > Platforms > iOS |
+| `標準ランタイム iOS X がありません` | 標準の版（`ios_sim.py` の `IOS`）の Runtime が無い | ユーザーに確認して、表示されたコマンドで取得（約 8GB）。古い版の消し方は `devices.md` |
+| 起動中の Simulator が突然すべて `Shutdown` になる | 誰かが Runtime を削除した。1 つ消すと別の Runtime の端末も止まる | 端末のデータは残るので boot し直す。Runtime の消し方は `devices.md` |
 | `https://dev-*.ts.net` が解決しない | Host が Tailnet 未参加 / dev 環境未起動 | `tailscale status` → `open -a Tailscale`（`tailscale up` は対話でハングするので GUI で）；`./dev.sh list` → `./dev.sh up demo --fixture` |
 | `dev.sh up` が「tailnet ドメインを導出できません」で止まる | Host に Tailscale アプリ / `.env` が無い（`/usr/local/bin/tailscale` が `Tailscale.app` 不在で失敗する等） | tailnet を諦めて `./dev.sh up demo --local --fixture` → `./scripts/open-simulator.sh http://127.0.0.1:8080`（`overview.md: Local mode`） |
 | helper が `URL must be https://... or http://127.0.0.1[:port]` | `http://<lan-ip>` は Secure Context でないので拒否 | loopback `http://127.0.0.1:<port>` か tailnet `https://` を使う |

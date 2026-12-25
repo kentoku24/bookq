@@ -43,6 +43,7 @@ jobs:
               - "api/**"
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
+              - "scripts/ios_sim.py"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
@@ -89,11 +90,11 @@ jobs:
 
       - name: Ensure iOS simulator runtime
         run: |
-          if ! xcrun simctl list runtimes | grep -q "iOS"; then
-            echo "no iOS runtime — downloading platform"
-            xcodebuild -downloadPlatform iOS
-          fi
-          xcrun simctl list devices available | grep -i iphone | head -10
+          # The iOS version is pinned in ios_sim.py to one the image ships,
+          # so this downloads (~8GB) only after the image drops it.
+          python3 scripts/ios_sim.py runtime ||
+            xcodebuild -downloadPlatform iOS -buildVersion "$(python3 scripts/ios_sim.py version)"
+          python3 scripts/ios_sim.py check
 
       # The app compiles against iOS 27 SDK symbols
       # (ExternalNonInteractiveAccessory / sceneAccessory in

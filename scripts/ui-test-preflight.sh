@@ -16,6 +16,8 @@
 #      (`simctl delete unavailable`) は自動実行し、他 worktree の
 #      シミュレータや実行中テストに影響する対処 (sim-teardown.sh,
 #      DerivedData 削除等) は WARN に留める。
+#   4. 標準シミュレータ (scripts/ios_sim.py) を確認。標準ランタイムが
+#      無ければ問題として扱い、標準外の iOS ランタイムは一覧だけ出す。
 #
 # 終了コード: 0 = 実行可 / 1 = 未解決の問題あり (詳細は stdout)
 #
@@ -131,6 +133,10 @@ if [ -n "$avail" ] && [ "$avail" -lt "$DISK_FREE_MIN_GIB" ]; then
 else
   say "  disk free: ${avail:-unknown}GiB"
 fi
+
+# --- 4. standard simulator -------------------------------------------------
+say "== simulator"
+python3 "$(dirname "$0")/ios_sim.py" check 2>&1 | sed 's/^/  /' || fail=1
 
 if [ "$fail" = 0 ]; then
   say "== preflight OK"
