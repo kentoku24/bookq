@@ -36,6 +36,15 @@ public struct LibraryPath: Hashable, Comparable, Sendable, Codable, CustomString
 
     public func child(_ name: String) -> LibraryPath { LibraryPath("\(raw)/\(name)") }
 
+    /// The folders and files it lies in, the nearest first.
+    public var ancestors: some Sequence<LibraryPath> {
+        sequence(state: raw.utf8[...]) { rest -> LibraryPath? in
+            guard let i = rest.lastIndex(of: UInt8(ascii: "/")) else { return nil }
+            rest = rest[..<i]
+            return LibraryPath(String(rest) ?? "")
+        }
+    }
+
     /// Percent-encoded per segment, byte for byte what `encodeURIComponent`
     /// gives the web client: the server and every cache match on the URL.
     public var urlPath: String {

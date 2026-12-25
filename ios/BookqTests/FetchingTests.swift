@@ -104,6 +104,93 @@ import Testing
         #expect(isOnDisk(page, a) && a.originals.has(page))
     }
 
+    // MARK: Pages that could not be read when the server looked
+
+    @Test func sizesThatWereMissingAreAskedForAgain() async throws {
+        let whole = volume(one, ["v", "v"])
+        var old = whole
+        old.pages[1].width = 0
+        old.pages[1].height = 0
+        host.set([work(old)], [old])
+        let a = account()
+        defer { a.close() }
+        await a.library.refresh()
+        a.store.keep(old, etag: Host.tag(old))
+        // The server has nothing new yet.
+        await a.keep([one], true)
+        #expect(await until(within: 10) { server.heard.contains { $0.contains("/api/v1/book?") } })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(a.store.book(one)?.book == old)
+        host.set([work(whole)], [whole])
+        await a.keep([one], true)
+        #expect(await until(within: 10) { a.store.book(one)?.book == whole })
+        // And no more once they are here.
+        try await Task.sleep(for: .milliseconds(300))
+        let asked = server.heard.count { $0.contains("/api/v1/book?") }
+        await a.keep([one], true)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(server.heard.count { $0.contains("/api/v1/book?") } == asked)
+    }
+
+    /// It looks at such a volume anew, and has nothing to say until then.
+    @Test func whatIsKnownAboutTheOtherPagesStays() async throws {
+        let whole = volume(one, ["v", "v"])
+        func without(_ pages: Int..., complete: Bool = true) -> Book {
+            var b = whole
+            b.complete = complete
+            for i in pages { b.pages[i].width = 0; b.pages[i].height = 0 }
+            return b
+        }
+        let old = without(1), a = account()
+        defer { a.close() }
+        host.set([work(old)], [without(0, 1, complete: false)])
+        await a.library.refresh()
+        a.store.keep(old, etag: "old")
+        await a.keep([one], true)
+        #expect(await until(within: 10) { server.heard.contains { $0.contains("/api/v1/book?") } })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(a.store.book(one)?.book == old && a.store.book(one)?.etag == "old")
+        // Now it cannot read the other one, either.
+        host.set([work(old)], [without(0, 1)])
+        await a.keep([one], true)
+        #expect(await until(within: 10) { a.store.book(one)?.etag == Host.tag(without(0, 1)) })
+        #expect(a.store.book(one)?.book == old)
+        host.set([work(old)], [without(0)])
+        await a.keep([one], true)
+        #expect(await until(within: 10) { a.store.book(one)?.book == whole })
+    }
+
+    /// The pairs on screen go by what is known about the pages.
+    @Test func anOpenBookDoesNotPairAnewWhenTheServerLooksAgain() async throws {
+        var b = volume(one, Array(repeating: "v", count: 9))
+        for i in 0..<8 { b.pages[i].join = i % 2 == 0 ? 1 : -1 }
+        b.pages[8].width = 0
+        b.pages[8].height = 0
+        var bare = b
+        bare.complete = false
+        for i in 0..<9 { bare.pages[i] = Page(name: b.pages[i].name, version: "v") }
+        func faces(_ b: Book) -> [Face] { var l = LoadedBook(b, trims: false); l.group(paired: true, pins: [:]); return l.faces }
+        try #require(faces(b).contains { $0.pages == 4..<6 } && !faces(bare).contains { $0.pages == 4..<6 })
+        host.set([work(b)], [bare])
+        let a = account()
+        defer { a.close() }
+        a.store.keep(b, etag: "old")
+        let s = ReadingSession(account: a, work: work(b), spot: Spot(book: one, page: 4))
+        defer { s.close() }
+        s.setPaired(true)
+        #expect(s.leaf.face.pages == 4..<6)
+        #expect(await until(within: 10) { server.heard.count { $0.contains("/api/v1/book?") } > 1 })
+        #expect(s.leaf.face.pages == 4..<6 && s.current.book == b && a.store.book(one)?.book == b)
+        // Everything but the first page can be read.
+        var now = b
+        now.pages[8] = Page(name: "9.jpg", version: "v", width: 800, height: 1200)
+        let last = now
+        now.pages[0] = bare.pages[0]
+        host.set([work(b)], [now])
+        #expect(await until(within: 10) { s.current.book == last })
+        #expect(s.leaf.face.pages == 4..<6 && a.store.book(one)?.book == last)
+    }
+
     // MARK: A book that was closed
 
     @Test func whatWasBeingReadGoesOnToTheDeviceWhenTheBookIsClosed() async throws {

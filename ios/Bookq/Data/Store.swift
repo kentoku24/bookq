@@ -154,12 +154,13 @@ final class Store: @unchecked Sendable {
 
     /// The works and the tag the server gave them. With the tag of another
     /// list, the server would say for ever that nothing has changed.
-    func keepWorks(_ works: [Work], tag: String?) {
-        guard let list = try? JSONEncoder().encode(works) else { return }
+    func keepWorks(_ works: [Work], tag: String?, closed: ClosedFiles = ClosedFiles()) {
+        guard let list = try? JSONEncoder().encode(works), let files = try? JSONEncoder().encode(closed) else { return }
         let tag = tag.flatMap { try? JSONEncoder().encode($0) }
         transaction {
             execute("INSERT OR REPLACE INTO kv VALUES('works',?)", [.blob(list)])
                 && execute("INSERT OR REPLACE INTO kv VALUES('worksTag',?)", [tag.map(Value.blob) ?? .null])
+                && execute("INSERT OR REPLACE INTO kv VALUES('closedFiles',?)", [.blob(files)])
         }
     }
 
@@ -292,6 +293,22 @@ final class Store: @unchecked Sendable {
             INSERT INTO books(path,json,etag,used) VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE
               SET json=?2,etag=?3
             """, [.text(book.path.raw), .blob(json), etag.map(Value.text) ?? .null, .int(Clock.seconds)])
+    }
+
+    /// The server gave `book`. When it looks at a volume anew, it says at
+    /// first nothing about any page, and later nothing about those that it
+    /// cannot read just then. What is known here stays. Returns what is on the
+    /// device now.
+    @discardableResult
+    func take(_ book: Book, etag: String?) -> Book {
+        guard let old = self.book(book.path)?.book else {
+            keep(book, etag: etag)
+            return book
+        }
+        if old.complete, !book.complete, old.hasPages(of: book) { return old }
+        let all = book.keeping(factsOf: old)
+        keep(all, etag: etag)
+        return all
     }
 
     /// The volume was opened, or is about to be: evict it last.

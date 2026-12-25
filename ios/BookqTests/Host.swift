@@ -12,6 +12,7 @@ final class Host: @unchecked Sendable {
     private var isSlow = false
     private var isDown = false
     private var hasPages = false
+    private var closed: Set<LibraryPath> = []
 
     func set(_ new: [Work], _ b: [Book]) {
         lock.withLock { works = new; books = Dictionary(b.map { ($0.path, $0) }) { $1 } }
@@ -22,6 +23,8 @@ final class Host: @unchecked Sendable {
     /// Lists of pages are held back. They are what they were when somebody
     /// asked for them.
     func hold(_ on: Bool) { lock.withLock { isSlow = on } }
+    /// The server cannot read these files just now.
+    func close(_ files: LibraryPath...) { lock.withLock { closed = Set(files) } }
     /// Every page can be had. Otherwise there is only an error.
     func bringPages() { lock.withLock { hasPages = true } }
 
@@ -55,6 +58,7 @@ final class Host: @unchecked Sendable {
         guard url.path.hasSuffix("/api/v1/book"), let path = url.queryItems?.first(where: { $0.name == "path" })?.value else { return Parrot.http(500) }
         let book = lock.withLock { books[LibraryPath(path)] }
         while lock.withLock({ isSlow }) { try? await Task.sleep(for: .milliseconds(10)) }
+        if lock.withLock({ closed.contains(LibraryPath(path)) }) { return Parrot.http(503, Data(), ["Retry-After": "2"]) }
         guard let b = book else { return Parrot.http(404) }
         return tagged(b)
     }

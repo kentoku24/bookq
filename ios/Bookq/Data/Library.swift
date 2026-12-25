@@ -4,7 +4,14 @@ import Foundation
 /// The works on the server and how far this reader is in them.
 @MainActor
 final class Library {
+    /// As far as the reader goes: with what is known already of volumes that
+    /// the server cannot read just now.
     private(set) var works: [Work] = []
+    /// What the server says.
+    private var listed: [Work] = []
+    private var closedFiles = ClosedFiles()
+    /// The volumes whose pages were known on the device when the list came.
+    private var here: Set<LibraryPath> = []
     /// The list has been read from disk or from the server at least once.
     private(set) var isLoaded = false
     /// The last attempt to reach the server failed.
@@ -22,13 +29,15 @@ final class Library {
     private var places: [LibraryPath: Int] = [:]
     private var cached: Shelf?
     private var refreshing: Task<Void, Never>?
-    /// What the server called the list in `works`. The one on disk may lag
+    /// What the server called the list in `listed`. The one on disk may lag
     /// behind, and must not speak for it.
     private var tag: String?
     private var again: Task<Void, Never>?
     private var failures = 0
     private var closed = false
     private var restoring: Task<Void, Never>?
+    /// Asks whether files that could not be read are damaged for good.
+    private var asking: Task<Void, Never>?
     /// The server answers again after it did not.
     var onReturn: (() -> Void)?
 
@@ -38,21 +47,32 @@ final class Library {
         readings = store.readings()
         seen = store.seen()
         restoring = Task {
-            let (saved, tag) = await Task.detached {
-                (store.value("works", as: [Work].self), store.value("worksTag", as: String.self))
+            let (saved, tag, files, here) = await Task.detached {
+                (store.value("works", as: [Work].self), store.value("worksTag", as: String.self),
+                 store.value("closedFiles", as: ClosedFiles.self), Set(store.knownBooks()))
             }.value
-            if !isLoaded, let saved { adopt(saved, tag) }
+            guard let saved else { return }
+            closedFiles = files ?? ClosedFiles()
+            self.here = here
+            adopt(saved, tag)
         }
     }
 
     private func adopt(_ new: [Work], _ tag: String?) {
-        works = new
+        listed = new
         self.tag = tag
-        places = [:]
-        for (i, w) in new.enumerated() { for b in w.books { places[b.path] = i } }
-        cached = nil
+        fill()
         isLoaded = true
         changed.send()
+    }
+
+    private func fill() {
+        works = closedFiles.fill(listed) { b in
+            here.contains(b.path) || b.parts.contains { readings[$0.path] != nil }
+        }
+        places = [:]
+        for (i, w) in works.enumerated() { for b in w.books { places[b.path] = i } }
+        cached = nil
     }
 
     /// Returns once the list on disk has been read.
@@ -67,12 +87,19 @@ final class Library {
                 switch try await client.works(etag: tag) {
                 case .same: break
                 case .new(let fresh, let tag):
-                    adopt(fresh, tag)
+                    // The one on disk may say more about some files.
+                    await restored()
                     let store = store
-                    Task.detached { store.keepWorks(fresh, tag: tag) }
+                    here = await Task.detached { Set(store.knownBooks()) }.value
+                    guard !closed else { return }
+                    closedFiles.learn(from: listed, to: fresh)
+                    adopt(fresh, tag)
+                    let files = closedFiles
+                    Task.detached { store.keepWorks(fresh, tag: tag, closed: files) }
                 }
                 failures = 0
                 if isStale { isStale = false; changed.send(); onReturn?() }
+                askAboutClosed()
             } catch {
                 guard !closed else { return }
                 if !isStale { isStale = true; changed.send() }
@@ -81,6 +108,37 @@ final class Library {
         }
         refreshing = task
         await task.value
+    }
+
+    /// On the list a file that is damaged for good looks the same as one that
+    /// is only out of reach. Asked for its pages, the server tells them apart.
+    private func askAboutClosed() {
+        let files = Set(works.lazy.flatMap(\.books).compactMap(\.closed))
+        guard asking == nil, !files.isEmpty else { return }
+        asking = Task {
+            defer { asking = nil }
+            let before = closedFiles
+            var isOpen = false
+            for f in files.sorted() where !Task.isCancelled {
+                do {
+                    guard case .new(let book, _) = try await client.book(f, etag: nil, wait: 0) else { continue }
+                    // The list may lag behind.
+                    isOpen = true
+                    closedFiles.opened(book, in: listed)
+                } catch Client.Failure.status(404) {
+                    closedFiles.giveUp(f)
+                } catch {
+                    // It still cannot say.
+                }
+            }
+            guard !closed else { return }
+            if closedFiles != before {
+                store.set("closedFiles", closedFiles)
+                fill()
+                changed.send()
+            }
+            if isOpen { await refreshAfterChange() }
+        }
     }
 
     /// For whoever has just changed what the list shows. The fetch under way
@@ -114,6 +172,7 @@ final class Library {
         closed = true
         again?.cancel()
         refreshing?.cancel()
+        asking?.cancel()
     }
 
     func work(with book: LibraryPath) -> Work? { places[book].map { works[$0] } }
@@ -173,6 +232,8 @@ final class Library {
         let store = store
         Task.detached { store.adopt(news) }
         cached = nil
+        // One of them may be in a volume that nobody had begun here.
+        if !closedFiles.isEmpty { fill() }
         moved.send(news)
         changed.send()
     }

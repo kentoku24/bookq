@@ -152,15 +152,19 @@ final class Account {
         for (path, _) in all {
             guard !Task.isCancelled else { return true }
             let pages = library.work(with: path)?.books.first { $0.path == path }?.pages
+            var etag: String?
             if let b = books[path], b.book.complete, pages == nil || pages == b.count {
-                previews.fetch(b)
-                continue
+                guard b.book.lacksSizes else {
+                    previews.fetch(b)
+                    continue
+                }
+                // The server could not read some of them. Perhaps it can now.
+                etag = await Task.detached { store.book(path)?.etag }.value
             }
             do {
-                if case .new(let b, let tag) = try await client.book(path, etag: nil, wait: 0) {
+                if case .new(let b, let tag) = try await client.book(path, etag: etag, wait: 0) {
                     let fresh = await Task.detached {
-                        store.keep(b, etag: b.complete ? tag : nil)
-                        return LoadedBook(b, trims: false)
+                        LoadedBook(store.take(b, etag: b.complete ? tag : nil), trims: false)
                     }.value
                     let had = books.updateValue(fresh, forKey: path)
                     if had?.stamp != fresh.stamp {
@@ -172,7 +176,8 @@ final class Account {
             } catch Client.Failure.status(404) {
                 // It is not in the library any more; what is here stays.
             } catch {
-                failed = true
+                // Nothing is missing of one that was only asked about again.
+                if etag == nil { failed = true }
             }
             if let b = books[path] { previews.fetch(b) }
         }
@@ -187,8 +192,7 @@ final class Account {
             for _ in 0..<(isAway ? 3 : 10) where !Task.isCancelled && app.backgroundTimeRemaining > 12 {
                 guard case .new(let b, let tag) = try? await client.book(path, etag: nil, wait: isAway ? 5000 : 25000) else { break }
                 let fresh = await Task.detached {
-                    store.keep(b, etag: b.complete ? tag : nil)
-                    return LoadedBook(b, trims: false)
+                    LoadedBook(store.take(b, etag: b.complete ? tag : nil), trims: false)
                 }.value
                 guard b.complete else { continue }
                 unmeasured.removeAll { $0 == path }

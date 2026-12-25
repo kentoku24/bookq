@@ -44,6 +44,9 @@ public struct BookSummary: Hashable, Sendable, Codable {
     /// When it arrived in the library, in seconds.
     public var added: Int
     private var partList: [Part]?
+    /// The file that the server cannot read just now. All the rest is what it
+    /// said while it could (`ClosedFiles`). It never says this itself.
+    public internal(set) var closed: LibraryPath?
 
     enum CodingKeys: String, CodingKey {
         case path, label, kind, of, pages, cover, v, added
@@ -81,6 +84,23 @@ public struct BookSummary: Hashable, Sendable, Codable {
             start += p.pages
         }
         return nil
+    }
+
+    /// It is listed without the pages of a file that is damaged, or that the
+    /// server cannot read just now.
+    var hasHoles: Bool { pages == 0 || partList?.contains { $0.pages == 0 } == true }
+
+    /// The pages are what `old` has. What it stands for among the others is
+    /// what the server says now.
+    func with(contentsOf old: BookSummary) -> BookSummary {
+        var b = self
+        b.pages = old.pages
+        b.partList = old.partList
+        b.cover = old.cover
+        b.v = old.v
+        b.added = old.added
+        b.closed = path
+        return b
     }
 }
 
@@ -272,6 +292,52 @@ public struct Book: Hashable, Sendable, Codable {
         self.complete = complete
         self.parts = parts
         self.pages = pages
+    }
+
+    /// Some pages are without a size. Even one that has looked at every page
+    /// may not have been able to read these just then.
+    public var lacksSizes: Bool { pages.contains { $0.width == 0 } }
+
+    /// The same pages in the same order, whatever is known about them.
+    public func hasPages(of other: Book) -> Bool {
+        parts.elementsEqual(other.parts) { $0.path == $1.path && $0.pages == $1.pages }
+            && pages.elementsEqual(other.pages) { $0.version == $1.version && LibraryPath($0.name) == LibraryPath($1.name) }
+    }
+
+    /// This, with what `old` knows about pages that this one says nothing
+    /// about, as long as they are the same.
+    public func keeping(factsOf old: Book) -> Book {
+        guard lacksSizes else { return self }
+        let files = files, before = old.files
+        var known: [LibraryPath: Int] = [:]
+        for (i, f) in before.enumerated() where old.pages[i].width > 0 { known[f] = i }
+        guard !known.isEmpty else { return self }
+        /// Page `i` here is page `k` there.
+        func isSame(_ i: Int, _ k: Int) -> Bool {
+            files.indices.contains(i) && before.indices.contains(k) && files[i] == before[k] && pages[i].version == old.pages[k].version
+        }
+        var b = self
+        for i in files.indices {
+            let isBare = pages[i].width == 0
+            guard isBare || (files.indices.contains(i + 1) && pages[i + 1].width == 0),
+                  let k = known[files[i]], isSame(i, k) else { continue }
+            if isBare {
+                b.pages[i] = old.pages[k]
+                // Its folder may count for a part now.
+                b.pages[i].name = pages[i].name
+            }
+            // This is about two pages.
+            b.pages[i].join = isSame(i + 1, k + 1) ? old.pages[k].join : 0
+        }
+        return b
+    }
+
+    private var files: [LibraryPath] {
+        var start = 0
+        return parts.flatMap { p in
+            defer { start += p.pages }
+            return pages[min(start, pages.count)..<min(start + p.pages, pages.count)].map { p.path.child($0.name) }
+        }
     }
 
     /// The part `page` lies in and its index there.

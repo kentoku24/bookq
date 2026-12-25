@@ -118,7 +118,7 @@ final class ReadingSession {
         if let kept = account.store.book(path) {
             install(LoadedBook(kept.book, trims: trims), at: path)
             tag = Self.tag(kept)
-            if !kept.book.complete { measure(path) }
+            measure(path)
         } else if let s = work.books.first(where: { $0.path == path }) {
             install(LoadedBook(guessing: s, work: work.title), at: path)
         } else {
@@ -225,11 +225,12 @@ final class ReadingSession {
     // MARK: Sizes
 
     // The server looks at a volume when it is opened for the first time, and
-    // pages come faster than it says how large they are. A page drawn in the
-    // wrong shape is seen at once; the files say it, too.
+    // pages come faster than it says how large they are. Some it may not have
+    // been able to read when it did. A page drawn in the wrong shape is seen
+    // at once; the files say it, too.
 
     private func sized(_ b: LoadedBook) -> LoadedBook {
-        guard !b.isGuess, !b.book.complete, !sizes.isEmpty else { return b }
+        guard !b.isGuess, !sizes.isEmpty else { return b }
         var book = b.book
         for (i, r) in b.refs.enumerated() where book.pages[i].width == 0 {
             guard let r, let s = sizes[r.name] else { continue }
@@ -241,7 +242,7 @@ final class ReadingSession {
 
     /// Pages of `b` that are here without anyone knowing their size.
     private func unsized(_ b: LoadedBook, _ pages: Range<Int>) -> [(name: String, url: URL)] {
-        guard !b.isGuess, !b.book.complete else { return [] }
+        guard !b.isGuess else { return [] }
         return pages.clamped(to: 0..<b.count).compactMap { i in
             guard b.book.pages[i].width == 0, let r = b.refs[i], sizes[r.name] == nil, account.originals.has(r) else { return nil }
             return (r.name, account.originals.url(r))
@@ -267,13 +268,13 @@ final class ReadingSession {
     }
 
     private func reshape(_ path: LibraryPath) {
-        guard let b = books[path], !b.book.complete else { return }
+        guard let b = books[path], b.book.lacksSizes else { return }
         install(b, at: path)
         path == leaf.book ? regroup() : onRegroup?(false)
     }
 
     private func landed(_ ref: PageRef) {
-        guard !closed, let b = books[ref.book], !b.isGuess, !b.book.complete else { return }
+        guard !closed, let b = books[ref.book], !b.isGuess, b.book.lacksSizes else { return }
         if ref.book == leaf.book, leaf.face.pages.contains(where: { b.refs.indices.contains($0) && b.refs[$0] == ref }) {
             let known = sizes.count
             peek(b)
@@ -286,7 +287,7 @@ final class ReadingSession {
     /// The pages that come next, a few at a time. The server knows the rest
     /// before anyone gets there.
     private func measureNearby() {
-        guard resizing == nil, !current.isGuess, !current.book.complete else { return }
+        guard resizing == nil, !current.isGuess, current.book.lacksSizes else { return }
         resizing = Task {
             try? await Task.sleep(for: .milliseconds(150))
             resizing = nil
@@ -320,10 +321,15 @@ final class ReadingSession {
                     case .new(let book, let fresh):
                         // It may have some again later. Nothing is decided.
                         guard !book.pages.isEmpty else { return }
-                        account.store.keep(book, etag: fresh)
-                        let had = books[path]?.stamp
-                        arrived(book)
-                        if books[path]?.stamp != had { await account.originals.tidy(path) }
+                        let all = account.store.take(book, etag: fresh)
+                        if all.complete, !book.complete, let b = books[path], !b.isGuess, b.book.complete, b.book.hasPages(of: all) {
+                            // It looks at them anew, and knows less than is known here.
+                            confirm(path)
+                        } else {
+                            let had = books[path]?.stamp
+                            arrived(all)
+                            if books[path]?.stamp != had { await account.originals.tidy(path) }
+                        }
                         if book.complete { return }
                         tag = fresh
                         isWhole = false

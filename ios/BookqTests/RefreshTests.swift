@@ -82,6 +82,142 @@ private actor Shelves {
         l.close()
     }
 
+    // MARK: Files that cannot be read just now
+
+    private let two = LibraryPath("潮風/2.zip")
+
+    private func volume(_ n: Int, pages: Int = 180) -> BookSummary {
+        BookSummary(path: LibraryPath("潮風/\(n).zip"), label: "第\(n)巻", pages: pages, cover: LibraryPath(pages == 0 ? "" : "潮風/\(n).zip/1.jpg"))
+    }
+    private func shelf(_ books: BookSummary...) -> [Work] { [Work(id: "潮風", title: "潮風", books: books)] }
+
+    private func library(_ h: Host) throws -> (Library, Store, Parrot) {
+        let server = try Parrot { await h.answer($0) }, store = Store(directory: home)
+        return (Library(store: store, client: Client(server: server.url, bearer: Bearer()) { nil }), store, server)
+    }
+
+    private func place(_ l: Library) -> Spot? { l.shelf.reading.first?.spot }
+
+    @Test func thePlaceStaysWhileItsFileCannotBeRead() async throws {
+        let host = Host(), server = try Parrot { await host.answer($0) }, store = Store(directory: home)
+        func launch() -> Library { Library(store: store, client: Client(server: server.url, bearer: Bearer()) { nil }) }
+        let here = Spot(book: two, page: 57), next = Spot(book: LibraryPath("潮風/3.zip"), page: 0)
+        store.write(Reading(part: two, page: 57, total: 180, ts: 9))
+        host.set(shelf(volume(1), volume(2), volume(3)), [])
+        host.close(two)
+        let first = launch()
+        await first.refresh()
+        #expect(place(first) == here && first.work(with: two)?.books[1].closed == nil)
+        #expect(await until(within: 10) { store.value("worksTag") as String? != nil })
+        first.close()
+
+        // The app starts anew, and this is the first it hears.
+        let l = launch()
+        host.set(shelf(volume(1), volume(2, pages: 0), volume(3)), [])
+        await l.refresh()
+        #expect(place(l) == here && l.work(with: two)?.books[1].closed == two)
+        // Asked about it, the server cannot say more. Neither does the list.
+        #expect(await until(within: 10) { server.heard.contains { $0.contains("/api/v1/book?") } })
+        try await Task.sleep(for: .milliseconds(300))
+        await l.refresh()
+        #expect(place(l) == here)
+        #expect(server.heard.count { $0.contains("/api/v1/works") } == 3)
+        // Out of reach of the server, too.
+        let away = Library(store: store, client: Client(server: URL(string: "http://127.0.0.1:9")!, bearer: Bearer()) { nil })
+        await away.restored()
+        #expect(place(away) == here)
+        away.close()
+
+        // It is damaged after all.
+        host.close()
+        await l.refresh()
+        #expect(await until(within: 10) { place(l) == next })
+        try await Task.sleep(for: .milliseconds(300))
+        let asked = server.heard.count
+        await l.refresh()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(place(l) == next && server.heard.count == asked + 1)
+
+        // Someone put in a new one.
+        host.set(shelf(volume(1), volume(2, pages: 181), volume(3)), [])
+        await l.refresh()
+        #expect(place(l) == here && l.work(with: two)?.books[1].pages == 181)
+        l.close()
+    }
+
+    @Test func aFileThatCanBeReadAgainIsTakenAsItIs() async throws {
+        let host = Host(), (l, _, server) = try library(host)
+        defer { withExtendedLifetime(server) {} }
+        host.set(shelf(volume(1), volume(2)), [])
+        await l.refresh()
+        l.record(Part(path: two, title: "", pages: 180), page: 57)
+        host.set(shelf(volume(1), volume(2, pages: 0)), [])
+        host.close(two)
+        await l.refresh()
+        #expect(l.work(with: two)?.books[1].closed == two)
+        // The server has read it, and says so when it is asked about it.
+        let now = Book(path: two, work: "潮風", label: "第2巻", parts: [Part(path: two, title: "", pages: 1)], pages: [Page(name: "1.jpg")])
+        host.set(shelf(volume(1), volume(2, pages: 179)), [now])
+        host.close()
+        await l.refresh()
+        #expect(l.work(with: two)?.books[1].closed == nil && l.work(with: two)?.books[1].pages == 179)
+        l.close()
+    }
+
+    /// A server that has just started has the list of the last time.
+    @Test func theListMayLagBehindAFileThatCanBeReadAgain() async throws {
+        let host = Host(), (l, _, server) = try library(host)
+        host.set(shelf(volume(1), volume(2), volume(3)), [])
+        await l.refresh()
+        l.record(Part(path: two, title: "", pages: 180), page: 57)
+        let now = Book(path: two, work: "潮風", label: "第2巻", parts: [Part(path: two, title: "", pages: 1)], pages: [Page(name: "1.jpg")])
+        host.set(shelf(volume(1), volume(2, pages: 0), volume(3)), [now])
+        await l.refresh()
+        #expect(await until(within: 10) { server.heard.count { $0.contains("/api/v1/works") } == 3 })
+        try await Task.sleep(for: .milliseconds(300))
+        // Asked once more, and not again and again.
+        #expect(server.heard.count { $0.contains("/api/v1/works") } == 3)
+        #expect(place(l) == Spot(book: two, page: 57) && l.work(with: two)?.books[1].closed == two)
+        host.set(shelf(volume(1), volume(2), volume(3)), [now])
+        await l.refresh()
+        #expect(place(l) == Spot(book: two, page: 57) && l.work(with: two)?.books[1].closed == nil)
+        l.close()
+    }
+
+    @Test func aVolumeThatWasPassedOverIsThereWhenAnotherDeviceHasBegunIt() async throws {
+        let host = Host(), (l, _, server) = try library(host)
+        defer { withExtendedLifetime(server) {} }
+        host.set(shelf(volume(1), volume(2), volume(3)), [])
+        await l.refresh()
+        l.record(Part(path: LibraryPath("潮風/1.zip"), title: "", pages: 180), page: 179)
+        host.set(shelf(volume(1), volume(2, pages: 0), volume(3)), [])
+        host.close(two)
+        await l.refresh()
+        #expect(place(l) == Spot(book: LibraryPath("潮風/3.zip"), page: 0))
+        var heard: Spot?
+        l.moved.listen(server) { [unowned l] _ in heard = l.shelf.reading.first?.spot }
+        l.adopt([Reading(part: two, page: 57, total: 180, ts: Clock.stamp() + 1000)])
+        #expect(place(l) == Spot(book: two, page: 57) && heard == place(l))
+        l.close()
+    }
+
+    /// Its pages may all be on the device.
+    @Test(arguments: [false, true])
+    func aVolumeThatWasNotBegunIsPassedOverUnlessItIsHere(isHere: Bool) async throws {
+        let host = Host(), (l, store, server) = try library(host)
+        defer { withExtendedLifetime(server) {} }
+        host.set(shelf(volume(1), volume(2), volume(3)), [])
+        await l.refresh()
+        if isHere {
+            store.keep(Book(path: two, work: "潮風", label: "第2巻", parts: [Part(path: two, title: "", pages: 1)], pages: [Page(name: "1.jpg")]), etag: "1")
+        }
+        host.set(shelf(volume(1), volume(2, pages: 0), volume(3)), [])
+        host.close(two)
+        await l.refresh()
+        #expect(l.works[0].book(after: LibraryPath("潮風/1.zip"))?.label == (isHere ? "第2巻" : "第3巻"))
+        l.close()
+    }
+
     @Test func aLongListOfWorksIsCutShort() {
         let works = ["潮風", "夜汽車", "灯台", "岬", "港"].map { Work(id: $0, title: $0, books: []) }
         #expect(Array(works.prefix(1)).names == "「潮風」")

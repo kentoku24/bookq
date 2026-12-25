@@ -31,6 +31,24 @@ final class Previews {
             self.data = data
             self.ranges = ranges
         }
+
+        var hasGaps: Bool { ranges.contains(where: \.isEmpty) }
+
+        subscript(page: Int) -> Data? {
+            guard ranges.indices.contains(page), !ranges[page].isEmpty else { return nil }
+            let r = ranges[page]
+            return data.subdata(in: (data.startIndex + r.lowerBound)..<(data.startIndex + r.upperBound))
+        }
+
+        /// With the pictures of `new` that are missing here. nil when there are
+        /// none: the server may know even less now.
+        func filled(from new: Pack) -> Data? {
+            guard new.ranges.count == ranges.count,
+                  zip(ranges, new.ranges).contains(where: { $0.isEmpty && !$1.isEmpty }) else { return nil }
+            let all = ranges.indices.map { self[$0] ?? new[$0] ?? Data() }
+            let words = [all.count] + all.map(\.count)
+            return Data(words.flatMap { n in [0, 8, 16, 24].map { UInt8(truncatingIfNeeded: n >> $0) } }) + all.joined()
+        }
     }
 
     /// The pictures of a volume arrived.
@@ -57,6 +75,9 @@ final class Previews {
     private var making: Task<Void, Never>?
     private var loading: [String: Task<Void, Never>] = [:]
     private var fetching: [LibraryPath: Task<Void, Never>] = [:]
+    /// Those on the device in which pages are missing, once they were asked
+    /// for anew. A page that is damaged will be missing again.
+    private var renewed: Set<String> = []
     private let tidying: Task<Void, Never>
     private var closed = false
 
@@ -109,7 +130,8 @@ final class Previews {
         let file = directory.appending(path: name), client = client, path = book.book.path
         loading[name] = Task {
             var data = await Task.detached { try? Data(contentsOf: file, options: .alwaysMapped) }.value
-            if data == nil { await originals.quiet(soon ? .soon : .rest) }
+            let isOld = data != nil
+            if !isOld { await originals.quiet(soon ? .soon : .rest) }
             var wait = 1.0
             while data == nil, recent.contains(name) {
                 data = try? await client.previews(path)
@@ -123,6 +145,15 @@ final class Previews {
             loading[name] = nil
             guard recent.contains(name), let data, let pack = Pack(data) else { return }
             packs[name] = pack
+            changed.send()
+            // The server may only not have been able to read them that time.
+            guard isOld, pack.hasGaps, !renewed.contains(name) else { return }
+            await originals.quiet(.rest)
+            guard recent.contains(name), let fresh = try? await client.previews(path), recent.contains(name) else { return }
+            renewed.insert(name)
+            guard let all = Pack(fresh).flatMap({ pack.filled(from: $0) }), let new = Pack(await save(all, name, path) ?? all),
+                  recent.contains(name) else { return }
+            packs[name] = new
             changed.send()
         }
     }
@@ -196,14 +227,18 @@ final class Previews {
         // A volume that has left the library keeps what goes with its pages.
         let alone = store.previewsAlone()
         guard !alone.isEmpty, let works = store.value("works", as: [Work].self), !works.isEmpty else { return }
-        let there = Set(works.flatMap { $0.books.map(\.path) })
+        let closed = store.value("closedFiles", as: ClosedFiles.self)?.books ?? []
+        let there = Set(works.flatMap { $0.books.map(\.path) } + closed)
         for path in alone where !there.contains(path) { store.dropPreview(of: path).map(remove) }
     }
 
     func jpeg(_ book: LoadedBook, _ page: Int) -> Data? {
-        guard let p = packs[name(book)], p.ranges.indices.contains(page), !p.ranges[page].isEmpty else { return nil }
-        let r = p.ranges[page]
-        return p.data.subdata(in: (p.data.startIndex + r.lowerBound)..<(p.data.startIndex + r.upperBound))
+        packs[name(book)]?[page]
+    }
+
+    /// The server could not make one of this page.
+    func lacks(_ book: LoadedBook, _ page: Int) -> Bool {
+        packs[name(book)].map { $0[page] == nil } ?? false
     }
 
     /// Unpack these before they are asked for, away from the reader's finger.

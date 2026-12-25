@@ -271,7 +271,9 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
         cell.isHidden = sections[i.section].pages[i.item] == nil
         guard let p = sections[i.section].pages[i.item] else { return cell }
         let one = b.book.pages[p]
-        cell.show(page: p, aspect: one.isStrip ? 0.703 : one.aspect, isLost: b.book.complete && one.width == 0,
+        cell.show(page: p, aspect: one.isStrip ? 0.703 : one.aspect,
+                  isLost: b.book.complete && one.width == 0 || b.refs[p].map(account.originals.isUnreadable) == true,
+                  isBare: account.previews.lacks(b, p),
                   here: volume == session.leaf.book && session.leaf.face.pages.contains(p),
                   marked: marks.contains(p), lean: leans[p] ?? 0, tone: tone)
         if let s = small.object(forKey: p as NSNumber) {
@@ -351,13 +353,13 @@ final class OverviewController: UIViewController, UICollectionViewDataSource, UI
 
         required init?(coder: NSCoder) { fatalError() }
 
-        /// `isLost`: its file cannot be opened. White paper would look like an
-        /// empty page of the book.
-        func show(page: Int, aspect: CGFloat, isLost: Bool, here: Bool, marked: Bool, lean: CGFloat, tone: Tone) {
+        /// `isLost`: its file cannot be opened. `isBare`: there is no small
+        /// picture of it. White paper would look like an empty page of the book.
+        func show(page: Int, aspect: CGFloat, isLost: Bool, isBare: Bool, here: Bool, marked: Bool, lean: CGFloat, tone: Tone) {
             self.page = page
             self.aspect = aspect
             picture = nil
-            image.backgroundColor = isLost ? .faint : tone.paper
+            image.backgroundColor = isLost || isBare ? .faint : tone.paper
             self.lean = lean
             CATransaction.begin()
             CATransaction.setDisableActions(true)

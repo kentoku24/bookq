@@ -122,6 +122,44 @@ import UIKit
         #expect(store.sizes() == [new.book.path: Self.pack.count])
     }
 
+    /// The server could not read the page when it made them.
+    @Test func aSmallPictureThatIsMissingIsAskedForAgain() async throws {
+        let b = book("a/1")
+        try have(b)
+        try Data([1, 0, 0, 0, 0, 0, 0, 0]).write(to: home.appending(path: "previews/\(b.stamp)"))
+        let a = account()
+        defer { a.close() }
+        a.previews.load(b)
+        #expect(await until(within: 10) { a.previews.jpeg(b, 0) != nil })
+        #expect(isHere(b) && store.sizes() == [b.book.path: Self.pack.count])
+    }
+
+    /// By now the server may be able to read even less.
+    @Test func smallPicturesThatAreHereAreNotLostToOnesThatAreNot() async throws {
+        let p = LibraryPath("a/1"), pages = (1...3).map { Page(name: "\($0).jpg", version: "v", width: 800, height: 1200) }
+        let b = LoadedBook(Book(path: p, work: "a", label: "", parts: [Part(path: p, title: "", pages: 3)], pages: pages), trims: false)
+        func pack(_ pages: [UInt8]...) -> Data {
+            Data(([pages.count] + pages.map(\.count)).flatMap { [UInt8($0), 0, 0, 0] } + pages.joined())
+        }
+        let old = pack([1, 1], [], []), file = home.appending(path: "previews/\(b.stamp)")
+        for (fresh, all) in [(pack([], [], []), old), (pack([2], [2]), old), (Data([9]), old), (pack([], [3, 3, 3], []), pack([1, 1], [3, 3, 3], []))] {
+            try have(b)
+            try old.write(to: file)
+            let server = try Parrot(status: 200, fresh)
+            let client = Client(server: server.url, bearer: Bearer()) { nil }
+            let originals = Originals(directory: home.appending(path: "pages"), previews: home.appending(path: "previews"), store: store, client: client)
+            let covers = Covers(directory: home.appending(path: "covers"), client: client, originals: originals)
+            let previews = Previews(directory: home.appending(path: "previews"), store: store, client: client, originals: originals, covers: covers)
+            defer { previews.close(); covers.close(); originals.close() }
+            previews.load(b)
+            #expect(await until(within: 10) { !server.heard.isEmpty })
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(try Data(contentsOf: file) == all)
+            #expect(previews.jpeg(b, 0) == Data([1, 1]) && previews.lacks(b, 2))
+            #expect(previews.lacks(b, 1) == (all == old))
+        }
+    }
+
     @Test func smallPicturesOfAnEarlierStateThatComeLateAreNotKept() async throws {
         let old = book("a/1"), new = book("a/1", version: "w")
         try have(new)
@@ -143,14 +181,21 @@ import UIKit
         store.keep(book("a/3", version: "w").book, etag: "2")
         for b in [uncounted, changed] { try write(b.stamp, in: "previews", 20) }
         try write("nobody knows", in: "previews")
-        let work = Work(id: "a", title: "a", books: [counted, uncounted, changed].map {
+        // The server cannot read an archive with volumes in it just now.
+        let inside = book("a/all.zip/1")
+        try have(inside)
+        let before = Work(id: "a", title: "a", books: [counted, uncounted, changed, inside].map {
             BookSummary(path: $0.book.path, label: "", pages: 1, cover: $0.book.path.child("1.jpg"))
         })
-        store.set("works", [work])
+        var work = before
+        work.books[3] = BookSummary(path: LibraryPath("a/all.zip"), label: "", pages: 0, cover: LibraryPath(""))
+        var closed = ClosedFiles()
+        closed.learn(from: [before], to: [work])
+        store.keepWorks([work], tag: nil, closed: closed)
 
         Previews.tidy(home.appending(path: "previews"), store)
         let left = try FileManager.default.contentsOfDirectory(atPath: home.appending(path: "previews").path(percentEncoded: false))
-        #expect(Set(left) == Set([counted, uncounted, goneWithPages, goneButNamed].map(\.stamp)))
+        #expect(Set(left) == Set([counted, uncounted, inside, goneWithPages, goneButNamed].map(\.stamp)))
         #expect(Set(store.previewNames()) == Set(left))
         #expect(store.sizes()[uncounted.book.path] == 20)
     }

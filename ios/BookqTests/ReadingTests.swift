@@ -50,6 +50,33 @@ import UIKit
         #expect(ends.allSatisfy { $0 > 0.9995 })
     }
 
+    /// The server has looked at every page, and could not read these just then.
+    @Test func aPageWithoutASizeHasTheOneOfItsFile() async throws {
+        var b = book([1200, 1200, 1200, 1200])
+        for i in 1...2 { b.pages[i].width = 0; b.pages[i].height = 0 }
+        let refs = LoadedBook(b, trims: false).refs
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        func land(_ page: Int) async throws {
+            let size = CGSize(width: 90, height: 60)
+            let wide = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.8) { $0.fill(CGRect(origin: .zero, size: size)) }
+            try wide.write(to: account.originals.url(refs[page]!))
+            account.store.addFile(refs[page]!.name, book: b.path, bytes: wide.count)
+            await account.originals.look()
+        }
+        try await land(1)
+        let s = session(b, at: 0)
+        defer { s.close(); account.close() }
+        #expect(await until(within: 10) { s.current.book.pages[1].isWide })
+        #expect(s.current.book.pages[2].width == 0)
+        // This one comes while the book is open.
+        try await land(2)
+        account.originals.arrived.send(refs[2]!)
+        #expect(await until(within: 10) { s.current.book.pages[2].isWide })
+        s.setPaired(true)
+        #expect(s.current.face(with: 1).count == 1 && s.current.face(with: 2).count == 1)
+    }
+
     @Test func comingBackToAStripComesBackToTheSameLines() {
         let s = session(book([1200, 20_000, 1200, 20_000, 1200]), at: 1)
         s.sank(to: 0.4, in: s.leaf)
