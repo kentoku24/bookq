@@ -1,15 +1,20 @@
 import BookqCore
 import SwiftUI
+import UIKit
 
-/// Reader chrome (spec 2026-12-15 §6.4): floating controls over the UIKit
-/// pager. Portrait gets a top bar (close / title / overview / settings) and
-/// a bottom panel (counter, chapter scrubber, chapter jumps); landscape
-/// moves everything to side rails so the spread keeps the full height.
+/// Reader chrome (#744, #778): one panel at the bottom of the screen holds
+/// every reading control — close, overview, spread/cover toggles, external
+/// display, settings, chapter jumps, the scrubber, page count and title.
+/// Portrait and landscape use the same panel; a screen shorter than 500 pt
+/// folds title/chapters/scrubber/counter onto one line with the buttons on
+/// the next row.
 ///
-/// Hidden chrome is not rendered at all — an opacity-0 control would still
-/// `exist` for XCUITest and still be reachable by VoiceOver. Only the
-/// controls themselves are hit-testable; every transparent gap passes the
-/// touch through to the pager below.
+/// The panel's geometry is computed by `ReaderPanelLayout` in BookqCore
+/// (the same pure rules unit-tested for every screen size) and the views
+/// here are placed at those frames. Hidden chrome is not rendered at all —
+/// an opacity-0 control would still `exist` for XCUITest and VoiceOver.
+/// Only the panel itself takes touches; every transparent area outside it
+/// passes the touch through to the pager below.
 struct ReaderChrome: View {
     let session: ReaderSession
     let onClose: () -> Void
@@ -20,346 +25,338 @@ struct ReaderChrome: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @EnvironmentObject private var external: ExternalDisplayStore
 
     var body: some View {
-        let visible = session.chromeVisible
-        let landscape = session.isLandscape
-        // One `if` per inserted piece: each one slides from its own edge.
-        ZStack {
-            if visible && !landscape {
-                topBar
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .transition(slide(from: .top))
+        GeometryReader { proxy in
+            let size = proxy.size
+            ZStack(alignment: .topLeading) {
+                if session.chromeVisible {
+                    panel(size: size)
+                        .transition(slideFromBottom)
+                }
             }
-            // Nothing to count or scrub before the work has loaded; the
-            // top bar (✕) is what a loading or failed reader needs.
-            if visible && !landscape && session.work != nil {
-                bottomPanel
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .transition(slide(from: .bottom))
-            }
-            if visible && landscape {
-                railScrim(.leading)
-                    .transition(.opacity)
-            }
-            if visible && landscape {
-                railScrim(.trailing)
-                    .transition(.opacity)
-            }
-            if visible && landscape {
-                leftRail
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .transition(slide(from: .leading))
-            }
-            if visible && landscape {
-                rightRail
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .transition(slide(from: .trailing))
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .ignoresSafeArea()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.26),
-                   value: visible)
+                   value: session.chromeVisible)
         .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
         .tint(Theme.accent)
     }
 
-    /// Opacity plus a short drift from the owning edge — enough to say
-    /// "this came from the edge" without sweeping across the page.
-    /// Reduce Motion keeps only the fade.
-    private func slide(from edge: Edge) -> AnyTransition {
+    /// Opacity plus a short drift from the bottom edge. Reduce Motion
+    /// keeps only the fade.
+    private var slideFromBottom: AnyTransition {
         guard !reduceMotion else { return .opacity }
-        let d: CGFloat = 14
-        let offset: CGSize
-        switch edge {
-        case .top: offset = CGSize(width: 0, height: -d)
-        case .bottom: offset = CGSize(width: 0, height: d)
-        case .leading: offset = CGSize(width: -d, height: 0)
-        case .trailing: offset = CGSize(width: d, height: 0)
-        }
-        return .opacity.combined(with: .offset(offset))
+        return .opacity.combined(with: .offset(y: 14))
     }
 
-    /// The overview needs pages; the engine's G key applies the same gate.
-    private var isReady: Bool {
-        session.loadState == .ready
-    }
+    // MARK: - Panel
 
-    private var isMultiChapter: Bool {
-        (session.work?.chapters.count ?? 0) > 1
-    }
-
-    private var isRTL: Bool {
-        session.prefs.direction == .rightToLeft
-    }
-
-    // MARK: - Portrait
-
-    private static let barSpacing: CGFloat = 8
-    private static let railSpacing: CGFloat = 10
-
-    private var topBar: some View {
-        ReaderChromeGlassGroup(spacing: Self.barSpacing) {
-            HStack(spacing: Self.barSpacing) {
-                closeButton
-                titleCapsule
-                Spacer(minLength: 0)
-                HStack(spacing: 0) {
-                    ReaderExternalDisplayButton(standalone: false)
-                    if isReady { overviewButton(standalone: false) }
-                    settingsButton(standalone: false)
-                }
-                .padding(.horizontal, 2)
-                .readerChromeSurface(Capsule(), interactive: true)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-    }
-
-    /// Work name over the chapter name, leading-aligned next to ✕ the way
-    /// a navigation bar title sits beside its back button.
-    @ViewBuilder
-    private var titleCapsule: some View {
-        if !session.workTitle.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(session.workTitle)
-                    .font(.subheadline.weight(.semibold))
-                if let chapter = session.chapterTitle, !chapter.isEmpty {
-                    Text(chapter)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+    private func panel(size: CGSize) -> some View {
+        let controls = shownControls
+        let metrics = metrics(size: size)
+        let layout = ReaderPanelLayout(
+            size: size,
+            safeArea: screenInsets,
+            controls: Set(controls),
+            direction: session.prefs.direction,
+            titleHeight: metrics.titleHeight,
+            counterWidth: metrics.counterWidth,
+            chapterButtonWidth: metrics.chapterButtonWidth)
+        let result = layout.layout()
+        let panel = result.panel
+        return ZStack(alignment: .topLeading) {
+            // The panel catches every touch inside it: an empty spot must
+            // neither turn the page underneath nor dismiss the chrome.
+            Color.clear
+                .frame(width: panel.width, height: panel.height)
+                .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .onTapGesture {}
+                .accessibilityHidden(true)
+            ForEach(controls, id: \.self) { control in
+                if let frame = result.frames[control] {
+                    controlView(control, frame: frame, metrics: metrics)
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX - panel.minX,
+                                  y: frame.midY - panel.minY)
                 }
             }
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 4)
-            .frame(minHeight: 44)
-            .readerChromeSurface(Capsule())
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
         }
-    }
-
-    private var bottomPanel: some View {
-        VStack(spacing: 2) {
-            HStack(spacing: 4) {
-                if isMultiChapter {
-                    // The chapter that comes next sits on the side the
-                    // book advances toward (left in manga), matching the
-                    // scrubber whose chapter end is on that side too.
-                    if isRTL { nextChapterButton(pointing: .left) } else { previousChapterButton(pointing: .left) }
-                }
-                Spacer(minLength: 0)
-                counter(font: .footnote)
-                Spacer(minLength: 0)
-                if isMultiChapter {
-                    if isRTL { previousChapterButton(pointing: .right) } else { nextChapterButton(pointing: .right) }
-                }
-            }
-            .frame(minHeight: 44)
-            ReaderScrubber(session: session, axis: .horizontal)
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
-        .padding(.bottom, 4)
-        .frame(maxWidth: 640)
+        .frame(width: panel.width, height: panel.height, alignment: .topLeading)
         .readerChromeSurface(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        // A near-miss on the panel must not fall through and turn a page.
         .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 6)
+        // .contain must precede the identifier: applying it later would
+        // overwrite the identifiers of the controls inside.
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("readerPanel")
+        .position(x: panel.midX, y: panel.midY)
     }
 
-    // MARK: - Landscape
-
-    /// Left rail: what changes how the book is laid out.
-    private var leftRail: some View {
-        ReaderChromeGlassGroup(spacing: Self.railSpacing) {
-            VStack(spacing: Self.railSpacing) {
-                closeButton
-                spreadToggle
-                if session.pageMode == .spread {
-                    offsetToggle
-                }
-                ReaderExternalDisplayButton(standalone: true)
-            }
+    private var shownControls: [ReaderControl] {
+        let load: ReaderControlState.Load
+        switch session.loadState {
+        case .loading: load = .loading
+        case .ready: load = .ready
+        case .empty: load = .empty
+        case .failed: load = .failed
         }
-        .padding(.leading, 8)
-        .padding(.vertical, 8)
+        return ReaderControl.shown(ReaderControlState(
+            load: load,
+            isLandscape: session.isLandscape,
+            isSpread: session.pageMode == .spread,
+            externalAvailable: external.accessoryAvailable || external.connected
+                || !external.userEnabled,
+            chapterCount: session.work?.chapters.count ?? 0,
+            sliderMax: session.sliderMax,
+            title: session.workTitle))
     }
 
-    /// Right rail: where you are and how to move — counter, overview,
-    /// settings, then the chapter scrubber taking the remaining height
-    /// (top = chapter start).
-    private var rightRail: some View {
-        ReaderChromeGlassGroup(spacing: Self.railSpacing) {
-            VStack(spacing: Self.railSpacing) {
-                if !session.counterText.isEmpty {
-                    counter(font: .caption)
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: 44, minHeight: 32)
-                        .readerChromeSurface(Capsule())
-                }
-                if isReady { overviewButton(standalone: true) }
-                settingsButton(standalone: true)
-                if session.sliderMax > 0 || railChapterButtons {
-                    VStack(spacing: 0) {
-                        if railChapterButtons { previousChapterButton(pointing: .up) }
-                        if session.sliderMax > 0 {
-                            ReaderScrubber(session: session, axis: .vertical)
-                                .frame(maxHeight: .infinity)
-                        } else {
-                            Spacer(minLength: 0)
-                        }
-                        if railChapterButtons { nextChapterButton(pointing: .down) }
-                    }
-                    .padding(.vertical, 6)
-                    .frame(width: 44)
-                    .readerChromeSurface(Capsule())
-                    .contentShape(Capsule())
-                } else {
-                    Spacer(minLength: 0)
-                }
-            }
+    /// Safe-area insets in screen points. The geometry reader ignores the
+    /// safe area so the panel can be positioned in full-screen coordinates;
+    /// the window still carries the current insets.
+    private var screenInsets: ReaderPanelInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let window = scene?.windows.first(where: { $0.isKeyWindow }) ?? scene?.windows.first
+        let insets = window?.safeAreaInsets ?? .zero
+        return ReaderPanelInsets(top: insets.top, left: insets.left,
+                                 bottom: insets.bottom, right: insets.right)
+    }
+
+    // MARK: - Measured input for the pure layout
+
+    private struct PanelMetrics {
+        let isLow: Bool
+        let arrowOnlyChapters: Bool
+        let titleHeight: CGFloat
+        let counterWidth: CGFloat
+        let chapterButtonWidth: CGFloat
+        let titleLabel: String
+    }
+
+    private func metrics(size: CGSize) -> PanelMetrics {
+        let isLow = size.height < ReaderPanelLayout.lowScreenHeight
+        let arrowOnly = dynamicTypeSize.isAccessibilitySize || isLow
+        let capped = dynamicTypeSize > .accessibility1 ? .accessibility1 : dynamicTypeSize
+        let trait = UITraitCollection(
+            preferredContentSizeCategory: Self.uiCategory(capped))
+        let titleFont = Self.scaledFont(.subheadline, weight: .semibold, trait: trait)
+        let captionFont = Self.scaledFont(.caption1, weight: .regular, trait: trait)
+        let counterFont = Self.monospacedFont(.footnote, weight: .semibold, trait: trait)
+        let chapterFont = Self.scaledFont(.footnote, weight: .semibold, trait: trait)
+
+        let chapter = session.chapterTitle ?? ""
+        let titleLines = (!isLow && !chapter.isEmpty) ? 2 : 1
+        let titleHeight = max(ReaderPanelLayout.rowHeight,
+                              ceil(titleFont.lineHeight)
+                              + (titleLines == 2 ? ceil(captionFont.lineHeight) : 0) + 2)
+        let counterWidth = ceil(Self.textWidth(session.counterText, font: counterFont)) + 4
+        let chapterTextWidth = max(Self.textWidth(ReaderControl.previousChapter.label,
+                                                  font: chapterFont),
+                                   Self.textWidth(ReaderControl.nextChapter.label,
+                                                  font: chapterFont))
+        // Horizontal padding 10+10, chevron ~10, spacing 3.
+        let chapterButtonWidth = arrowOnly
+            ? ReaderPanelLayout.buttonSize
+            : max(ReaderPanelLayout.buttonSize, ceil(chapterTextWidth) + 33)
+        let titleLabel = chapter.isEmpty ? session.workTitle
+            : "\(session.workTitle) \(chapter)"
+        return PanelMetrics(isLow: isLow, arrowOnlyChapters: arrowOnly,
+                            titleHeight: titleHeight, counterWidth: counterWidth,
+                            chapterButtonWidth: chapterButtonWidth,
+                            titleLabel: titleLabel)
+    }
+
+    private static func uiCategory(_ size: DynamicTypeSize) -> UIContentSizeCategory {
+        switch size {
+        case .xSmall: return .extraSmall
+        case .small: return .small
+        case .medium: return .medium
+        case .large: return .large
+        case .xLarge: return .extraLarge
+        case .xxLarge: return .extraExtraLarge
+        case .xxxLarge: return .extraExtraExtraLarge
+        case .accessibility1: return .accessibilityMedium
+        case .accessibility2: return .accessibilityLarge
+        case .accessibility3: return .accessibilityExtraLarge
+        case .accessibility4: return .accessibilityExtraExtraLarge
+        case .accessibility5: return .accessibilityExtraExtraExtraLarge
+        @unknown default: return .large
         }
-        .padding(.trailing, 8)
-        .padding(.vertical, 8)
     }
 
-    /// Chapter jumps bracket the rail scrubber (▲ previous at its start,
-    /// ▼ next at its end) only where the rail is tall enough: on a phone
-    /// in landscape they would leave the scrubber too short to aim with,
-    /// and the overview covers chapter jumps there.
-    private var railChapterButtons: Bool {
-        isMultiChapter && session.viewport.height >= 560
+    private static func scaledFont(_ style: UIFont.TextStyle, weight: UIFont.Weight,
+                                   trait: UITraitCollection) -> UIFont {
+        let base = UIFont.preferredFont(
+            forTextStyle: style,
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .large))
+        let font = UIFont.systemFont(ofSize: base.pointSize, weight: weight)
+        return UIFontMetrics(forTextStyle: style).scaledFont(for: font, compatibleWith: trait)
     }
 
-    /// Soft fade from the screen edge behind a rail (#479): a wide spread
-    /// reaches under the rails, and the fade keeps the controls legible
-    /// over busy art. Never hit-testable — margin taps still turn pages.
-    private func railScrim(_ edge: HorizontalEdge) -> some View {
-        let tone = session.prefs.background.scrimColor
-        let colors = edge == .leading
-            ? [tone.opacity(0.45), tone.opacity(0)]
-            : [tone.opacity(0), tone.opacity(0.45)]
-        return LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
-            .frame(width: 120)
-            .frame(maxWidth: .infinity, maxHeight: .infinity,
-                   alignment: edge == .leading ? .leading : .trailing)
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+    private static func monospacedFont(_ style: UIFont.TextStyle, weight: UIFont.Weight,
+                                       trait: UITraitCollection) -> UIFont {
+        let base = UIFont.preferredFont(
+            forTextStyle: style,
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .large))
+        let font = UIFont.monospacedDigitSystemFont(ofSize: base.pointSize, weight: weight)
+        return UIFontMetrics(forTextStyle: style).scaledFont(for: font, compatibleWith: trait)
+    }
+
+    private static func textWidth(_ text: String, font: UIFont) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: font]).width
     }
 
     // MARK: - Controls
 
-    private var closeButton: some View {
-        ReaderChromeIconButton(systemName: "xmark", label: "閉じる", action: onClose)
-            .accessibilityIdentifier("readerClose")
-    }
-
-    private func overviewButton(standalone: Bool) -> some View {
-        ReaderChromeIconButton(systemName: "square.grid.3x3", label: "ページ一覧",
-                               standalone: standalone) {
-            // OverviewView animates its own entrance (Reduce Motion aware).
-            session.overviewPresented = true
-        }
-        .accessibilityIdentifier("readerOverviewBtn")
-    }
-
-    private func settingsButton(standalone: Bool) -> some View {
-        ReaderChromeIconButton(systemName: "textformat.size", label: "読書設定",
-                               standalone: standalone) {
-            session.settingsPresented = true
-        }
-        .accessibilityIdentifier("readerSettingsBtn")
-    }
-
-    private var spreadToggle: some View {
-        let on = session.prefs.landscapeSpread
-        // Constant glyph; the accent tint carries the on/off state.
-        return ReaderChromeIconButton(systemName: "book.pages", label: "見開き表示", isOn: on) {
-            session.setLandscapeSpread(!on)
-        }
-        .accessibilityValue(on ? "オン" : "オフ")
-        .accessibilityIdentifier("readerSpreadToggle")
-    }
-
-    /// Cover-solo pairing (web `o=1`): shifts the pairing by one page so a
-    /// two-page illustration that straddles the default pairs lines up.
-    private var offsetToggle: some View {
-        let on = session.spreadOffset == 1
-        return ReaderChromeIconButton(systemName: "book.closed", label: "表紙を単独で表示",
-                                      isOn: on) {
-            session.toggleSpreadOffset()
-        }
-        .accessibilityValue(on ? "オン" : "オフ")
-        .accessibilityIdentifier("readerOffsetToggle")
-    }
-
-    /// `N / M` exactly as the session formats it — UI tests compare the
-    /// label verbatim, so no accessibility label override here.
-    private func counter(font: Font) -> some View {
-        Text(session.counterText)
-            .font(font.monospacedDigit().weight(.semibold))
-            .lineLimit(1)
-            .fixedSize()
-            .accessibilityIdentifier("readerCounter")
-    }
-
-    private enum Pointing { case left, right, up, down }
-
-    private func chevron(_ p: Pointing) -> String {
-        switch p {
-        case .left: return "chevron.left"
-        case .right: return "chevron.right"
-        case .up: return "chevron.up"
-        case .down: return "chevron.down"
+    @ViewBuilder
+    private func controlView(_ control: ReaderControl, frame: CGRect,
+                             metrics: PanelMetrics) -> some View {
+        switch control {
+        case .close:
+            iconButton("xmark", control: control) { onClose() }
+        case .overview:
+            iconButton("square.grid.3x3", control: control) {
+                // OverviewView animates its own entrance (Reduce Motion aware).
+                session.overviewPresented = true
+            }
+        case .spreadToggle:
+            let on = session.prefs.landscapeSpread
+            iconButton("book.pages", control: control, isOn: on) {
+                session.setLandscapeSpread(!on)
+            }
+            .accessibilityValue(on ? "オン" : "オフ")
+        case .offsetToggle:
+            let on = session.spreadOffset == 1
+            iconButton("book.closed", control: control, isOn: on) {
+                session.toggleSpreadOffset()
+            }
+            .accessibilityValue(on ? "オン" : "オフ")
+        case .external:
+            ReaderExternalDisplayButton(standalone: false)
+        case .settings:
+            iconButton("textformat.size", control: control) {
+                session.settingsPresented = true
+            }
+        case .previousChapter:
+            chapterButton(control, frame: frame, metrics: metrics,
+                          enabled: session.hasPreviousChapter) {
+                session.goToPreviousChapter()
+            }
+        case .nextChapter:
+            chapterButton(control, frame: frame, metrics: metrics,
+                          enabled: session.hasNextChapter) {
+                session.goToNextChapter()
+            }
+        case .slider:
+            ReaderScrubber(session: session)
+        case .counter:
+            Text(session.counterText)
+                .font(.footnote.monospacedDigit().weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .accessibilityIdentifier(control.identifier)
+        case .title:
+            titleView(control, frame: frame, metrics: metrics)
         }
     }
 
-    private func previousChapterButton(pointing: Pointing) -> some View {
-        chapterButton(title: "前の章", pointing: pointing,
-                      enabled: session.hasPreviousChapter) {
-            session.goToPreviousChapter()
-        }
-        .accessibilityIdentifier("readerPrevChapterBtn")
+    private func iconButton(_ systemName: String, control: ReaderControl,
+                            isOn: Bool = false,
+                            action: @escaping () -> Void) -> some View {
+        ReaderChromeIconButton(systemName: systemName, label: control.label,
+                               isOn: isOn, standalone: false, action: action)
+            .accessibilityIdentifier(control.identifier)
     }
 
-    private func nextChapterButton(pointing: Pointing) -> some View {
-        chapterButton(title: "次の章", pointing: pointing,
-                      enabled: session.hasNextChapter) {
-            session.goToNextChapter()
+    private enum Pointing {
+        case left, right
+
+        var chevron: String {
+            self == .left ? "chevron.left" : "chevron.right"
         }
-        .accessibilityIdentifier("readerNextChapterBtn")
     }
 
-    /// Text + chevron in portrait; chevron only on the narrow rail.
-    private func chapterButton(title: String, pointing: Pointing, enabled: Bool,
+    private func pointing(for control: ReaderControl) -> Pointing {
+        let rtl = session.prefs.direction == .rightToLeft
+        switch control {
+        case .nextChapter: return rtl ? .left : .right
+        case .previousChapter: return rtl ? .right : .left
+        default: return .left
+        }
+    }
+
+    private func chapterButton(_ control: ReaderControl, frame: CGRect,
+                               metrics: PanelMetrics, enabled: Bool,
                                action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let point = pointing(for: control)
+        return Button(action: action) {
             Group {
-                switch pointing {
-                case .left:
-                    HStack(spacing: 3) { Image(systemName: chevron(pointing)); Text(title) }
+                if metrics.arrowOnlyChapters {
+                    Image(systemName: point.chevron)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    switch point {
+                    case .left:
+                        HStack(spacing: 3) {
+                            Image(systemName: point.chevron)
+                            Text(control.label)
+                        }
                         .padding(.horizontal, 10)
-                case .right:
-                    HStack(spacing: 3) { Text(title); Image(systemName: chevron(pointing)) }
+                    case .right:
+                        HStack(spacing: 3) {
+                            Text(control.label)
+                            Image(systemName: point.chevron)
+                        }
                         .padding(.horizontal, 10)
-                case .up, .down:
-                    Image(systemName: chevron(pointing))
-                        .frame(width: 44)
+                    }
                 }
             }
             .font(.footnote.weight(.semibold))
-            .frame(minHeight: 44)
+            .frame(width: frame.width, height: frame.height)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(enabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
         .disabled(!enabled)
-        .accessibilityLabel(title)
+        .accessibilityLabel(control.label)
+        .accessibilityIdentifier(control.identifier)
+    }
+
+    @ViewBuilder
+    private func titleView(_ control: ReaderControl, frame: CGRect,
+                           metrics: PanelMetrics) -> some View {
+        let chapter = session.chapterTitle ?? ""
+        Group {
+            if metrics.isLow {
+                Text(chapter.isEmpty ? session.workTitle
+                     : "\(session.workTitle)　\(chapter)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(session.workTitle)
+                        .font(.subheadline.weight(.semibold))
+                    if !chapter.isEmpty {
+                        Text(chapter)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+        }
+        .frame(width: frame.width, height: frame.height, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(metrics.titleLabel)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier(control.identifier)
     }
 }
 
@@ -371,9 +368,9 @@ struct ReaderChrome: View {
 /// reader's rule: shown while a display can present or is presenting, and
 /// kept while the user has projection off so it can be turned back on.
 struct ReaderExternalDisplayButton: View {
-    /// true → its own glass circle (rail); false → bare glyph inside a
-    /// shared capsule (portrait top bar).
-    var standalone: Bool
+    /// Kept for call-site compatibility; the bottom panel uses the shared
+    /// surface (`false`).
+    var standalone: Bool = false
 
     @EnvironmentObject private var external: ExternalDisplayStore
 
@@ -382,14 +379,14 @@ struct ReaderExternalDisplayButton: View {
             let projecting = external.connected && external.userEnabled
             ReaderChromeIconButton(
                 systemName: projecting ? "tv.fill" : "tv",
-                label: "外部ディスプレイに表示",
+                label: ReaderControl.external.label,
                 isOn: external.userEnabled,
                 standalone: standalone
             ) {
                 external.userEnabled.toggle()
             }
             .accessibilityValue(external.userEnabled ? "オン" : "オフ")
-            .accessibilityIdentifier("readerExternalBtn")
+            .accessibilityIdentifier(ReaderControl.external.identifier)
         }
     }
 }
@@ -434,7 +431,7 @@ struct ReaderChromeIconButton: View {
 
 /// Groups neighbouring glass shapes so iOS 26 renders them as one glass
 /// layer (shared sampling, morphing). `spacing` must not exceed the gap
-/// the content lays its shapes out with: glass closer than it blends into
+/// the content lays its shapes out with: glass closer than that blends into
 /// one blob, and these are separate controls. A plain passthrough before
 /// iOS 26.
 struct ReaderChromeGlassGroup<Content: View>: View {

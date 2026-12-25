@@ -37,18 +37,48 @@ enum UITestSupport {
     }()
 
     /// Launch the app pre-configured for the TEST_MODE fixture server.
-    /// `extraArguments` follow the standard ones (`-perfMonitor`).
+    /// `reset` wipes local persisted state (and, through boot, the server
+    /// reading positions); pass `false` to simulate a relaunch. The
+    /// standard arguments come first and `extraArguments` follow.
     @MainActor
-    static func launch(_ app: XCUIApplication, extraArguments: [String] = []) {
+    static func launch(_ app: XCUIApplication, reset: Bool = true,
+                       extraArguments: [String] = []) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
+        ] + (reset ? [
             // Every test method starts from clean persisted state —
             // positions/pair-sync/layout prefs would otherwise leak
             // between tests sharing one app install.
             "-uitestReset",
-        ] + extraArguments
+        ] : []) + extraArguments
         app.launch()
+    }
+}
+
+/// The TEST_MODE server, seen from the test runner instead of the app.
+enum Server {
+    private static func ask(_ method: String, _ path: String,
+                            _ query: [URLQueryItem] = [],
+                            at server: String? = nil) async throws -> Data {
+        let base = server ?? UITestSupport.serverURL
+        var components = URLComponents(string: base)!
+        // Nothing here may ever point at a real library.
+        precondition(components.host == "127.0.0.1" || components.host == "localhost")
+        components.path = path
+        components.queryItems = query.isEmpty ? nil : query
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    /// As if nobody had read anything yet (the TEST_MODE-only reset route).
+    static func forget(at server: String? = nil) async throws {
+        _ = try await ask("DELETE", "/api/v1/test-positions-reset", at: server)
     }
 }
 

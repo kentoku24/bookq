@@ -312,4 +312,219 @@ final class ReaderUITests: XCTestCase {
         app.typeKey("g", modifierFlags: .shift)
         app.assertGone(overview, within: 10, "Shift+G did not close the overview")
     }
+
+    // MARK: - Bottom panel (#778)
+
+    private var panel: XCUIElement { element("readerPanel") }
+
+    /// New-panel tests start after a clean relaunch: terminate, wipe the
+    /// server's reading positions, launch again. Teardown resets the
+    /// orientation to portrait and wipes the server positions once more.
+    private func launchFresh(extraArguments: [String] = []) async throws {
+        app.terminate()
+        try await Server.forget()
+        UITestSupport.launch(app, extraArguments: extraArguments)
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        addTeardownBlock { try await Server.forget() }
+    }
+
+    private func waitForOrientation(landscape: Bool, timeout: TimeInterval = 10,
+                                    file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let frame = app.frame
+            if (frame.width > frame.height) == landscape { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        let frame = app.frame
+        XCTAssertEqual(frame.width > frame.height, landscape,
+                       "orientation did not change", file: file, line: line)
+        // Let the first layout pass after the rotation settle.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+    }
+
+    private func readerButtons() -> [XCUIElement] {
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "reader"))
+            .allElementsBoundByIndex
+    }
+
+    private func frame(_ inner: CGRect, isInside outer: CGRect,
+                       tolerance: CGFloat = 1) -> Bool {
+        inner.minX >= outer.minX - tolerance && inner.maxX <= outer.maxX + tolerance
+            && inner.minY >= outer.minY - tolerance && inner.maxY <= outer.maxY + tolerance
+    }
+
+    private func assertNoOverlap(_ elements: [XCUIElement], tolerance: CGFloat = 1,
+                                 file: StaticString = #filePath, line: UInt = #line) {
+        for i in elements.indices {
+            for j in elements.indices where j > i {
+                let width = min(elements[i].frame.maxX, elements[j].frame.maxX)
+                    - max(elements[i].frame.minX, elements[j].frame.minX)
+                let height = min(elements[i].frame.maxY, elements[j].frame.maxY)
+                    - max(elements[i].frame.minY, elements[j].frame.minY)
+                XCTAssertFalse(width > tolerance && height > tolerance,
+                               "\(elements[i].identifier) overlaps \(elements[j].identifier)",
+                               file: file, line: line)
+            }
+        }
+    }
+
+    private func assertPanelLayout(landscape: Bool, required: [String],
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        let panelElement = panel
+        app.assertExists(panelElement, within: 10, "readerPanel missing",
+                         file: file, line: line)
+        let screenFrame = app.frame
+        let panelFrame = panelElement.frame
+        let buttons = readerButtons()
+        let identifiers = Set(buttons.map(\.identifier))
+        for id in required {
+            XCTAssertTrue(identifiers.contains(id),
+                          "required button \(id) missing (have \(identifiers.sorted()))",
+                          file: file, line: line)
+        }
+        XCTAssertFalse(buttons.isEmpty, "no reader buttons found", file: file, line: line)
+        for button in buttons {
+            let id = button.identifier
+            let f = button.frame
+            XCTAssertTrue(button.isHittable, "\(id) is not hittable", file: file, line: line)
+            XCTAssertGreaterThanOrEqual(f.width, 44, "\(id) too narrow: \(f)", file: file, line: line)
+            XCTAssertGreaterThanOrEqual(f.height, 44, "\(id) too short: \(f)", file: file, line: line)
+            XCTAssertTrue(frame(f, isInside: screenFrame), "\(id) \(f) is outside the screen",
+                          file: file, line: line)
+            XCTAssertTrue(frame(f, isInside: panelFrame),
+                          "\(id) \(f) is outside readerPanel \(panelFrame)",
+                          file: file, line: line)
+            let limit = (landscape ? 0.5 : 0.6) * screenFrame.height
+            XCTAssertGreaterThanOrEqual(f.midY, limit,
+                                        "\(id) midY \(f.midY) is above \(limit)",
+                                        file: file, line: line)
+        }
+        assertNoOverlap(buttons, file: file, line: line)
+        for id in ["readerCounter", "readerSlider", "readerTitle"] {
+            let matches = app.descendants(matching: .any).matching(identifier: id)
+            XCTAssertEqual(matches.count, 1, "\(id) count", file: file, line: line)
+            let item = matches.firstMatch
+            XCTAssertTrue(item.exists, "\(id) missing", file: file, line: line)
+            XCTAssertTrue(frame(item.frame, isInside: panelFrame),
+                          "\(id) \(item.frame) is outside readerPanel \(panelFrame)",
+                          file: file, line: line)
+        }
+        let limit = (landscape ? 0.6 : 0.65) * screenFrame.height
+        XCTAssertGreaterThanOrEqual(panelFrame.minY, limit,
+                                    "readerPanel top \(panelFrame.minY) is above \(limit)",
+                                    file: file, line: line)
+    }
+
+    func testControlsStayAtBottomInPortraitAndLandscape() async throws {
+        try await launchFresh()
+        openVol1Reader()
+        expectCounter("1 / 3")
+
+        let portraitRequired = ["readerClose", "readerOverviewBtn", "readerSettingsBtn"]
+        let landscapeRequired = portraitRequired + ["readerSpreadToggle", "readerOffsetToggle"]
+        assertPanelLayout(landscape: false, required: portraitRequired)
+        XCTAssertFalse(element("readerSpreadToggle").exists,
+                       "portrait panel should not show the spread toggle")
+        XCTAssertFalse(element("readerOffsetToggle").exists,
+                       "portrait panel should not show the cover-solo toggle")
+
+        // Tapping an empty spot inside the panel — 4 pt from its left edge,
+        // at the button row's height — must do nothing. Falling through
+        // would hit the pager's left 30% turn zone and show "2 / 3".
+        let screenFrame = app.frame
+        let panelFrame = panel.frame
+        let closeFrame = app.buttons["readerClose"].frame
+        app.coordinate(withNormalizedOffset: CGVector(
+            dx: (panelFrame.minX + 4) / screenFrame.width,
+            dy: closeFrame.midY / screenFrame.height)).tap()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertTrue(panel.exists, "panel disappeared after tapping an empty spot")
+        let stillFirst = app.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "readerCounter", "1 / 3")).firstMatch
+        app.assertExists(stillFirst, within: 2, "tap on empty panel spot turned the page")
+
+        // Turn to the last page, then repeat the layout checks in portrait,
+        // landscape and portrait again.
+        tap(atX: 0.15)
+        tap(atX: 0.15)
+        tap(atX: 0.5)
+        expectCounter("3 / 3")
+        assertPanelLayout(landscape: false, required: portraitRequired)
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForOrientation(landscape: true)
+        expectCounter("3 / 3")
+        assertPanelLayout(landscape: true, required: landscapeRequired)
+
+        XCUIDevice.shared.orientation = .portrait
+        waitForOrientation(landscape: false)
+        expectCounter("3 / 3")
+        assertPanelLayout(landscape: false, required: portraitRequired)
+    }
+
+    func testChapterButtonsAndCoverToggleWorkFromThePanel() async throws {
+        try await launchFresh()
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        let xChapters = tile("Series/x-chapters")
+        app.assertExists(xChapters, within: 30)
+        xChapters.tap()
+        let a = tile("Series/x-chapters/a")
+        app.assertExists(a, within: 30)
+        a.tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 4")
+
+        let next = app.buttons["readerNextChapterBtn"]
+        let previous = app.buttons["readerPrevChapterBtn"]
+        app.assertExists(next, within: 10, "next chapter button missing")
+        app.assertExists(previous, within: 10, "previous chapter button missing")
+        next.tap()
+        expectCounter("1 / 2")
+        previous.tap()
+        expectCounter("1 / 4")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForOrientation(landscape: true)
+        expectCounter("1 / 4")
+        app.assertExists(next, within: 10, "next chapter button missing in landscape")
+        app.assertExists(previous, within: 10, "previous chapter button missing in landscape")
+        XCTAssertTrue(next.isHittable, "next chapter button not hittable in landscape")
+        XCTAssertTrue(previous.isHittable, "previous chapter button not hittable in landscape")
+        next.tap()
+        expectCounter("1 / 2")
+        previous.tap()
+        expectCounter("1 / 4")
+
+        let offset = app.buttons["readerOffsetToggle"]
+        app.assertExists(offset, within: 10, "cover-solo toggle missing in landscape")
+        XCTAssertEqual(offset.value as? String, "オフ")
+        offset.tap()
+        let on = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "readerOffsetToggle", "オン")).firstMatch
+        app.assertExists(on, within: 10, "cover-solo toggle did not switch on")
+    }
+
+    func testControlsFitAtTheLargestTextSize() async throws {
+        try await launchFresh(extraArguments: [
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ])
+        openVol1Reader()
+        expectCounter("1 / 3")
+
+        let portraitRequired = ["readerClose", "readerOverviewBtn", "readerSettingsBtn"]
+        let landscapeRequired = portraitRequired + ["readerSpreadToggle", "readerOffsetToggle"]
+        assertPanelLayout(landscape: false, required: portraitRequired)
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForOrientation(landscape: true)
+        expectCounter("1 / 3")
+        assertPanelLayout(landscape: true, required: landscapeRequired)
+
+        XCUIDevice.shared.orientation = .portrait
+        waitForOrientation(landscape: false)
+        expectCounter("1 / 3")
+        assertPanelLayout(landscape: false, required: portraitRequired)
+    }
 }

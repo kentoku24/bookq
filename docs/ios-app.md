@@ -253,7 +253,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 ```
 ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
  ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
- ├ ReaderChrome     SwiftUI クローム (縦: 上バー+下スクラバー / 横: 左右レール)
+ ├ ReaderChrome     SwiftUI クローム (画面下端の 1 枚のパネル: 題名・前後の章・スクラバー・ページ数・各ボタン)
  ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
  └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
 ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主。

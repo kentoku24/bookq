@@ -12,14 +12,12 @@ import SwiftUI
 ///   (thumbnail + page number) and commits ONCE via `session.scrub(to:)`,
 ///   instead of paging through every intermediate spread.
 /// - Direction follows the book: in manga order the chapter starts at the
-///   RIGHT end. The vertical rail variant always starts at the top.
+///   RIGHT end.
 struct ReaderScrubber: View {
     let session: ReaderSession
-    var axis: Axis = .horizontal
 
-    init(session: ReaderSession, axis: Axis = .horizontal) {
+    init(session: ReaderSession) {
         self.session = session
-        self.axis = axis
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -46,7 +44,7 @@ struct ReaderScrubber: View {
     private var scrubber: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            let span = max(length(of: size) - Self.hitSize, 1)
+            let span = max(size.width - Self.hitSize, 1)
             let shown = min(max(dragValue ?? session.sliderValue, 0), maxValue)
             let knobAt = along(progress: CGFloat(shown) / CGFloat(maxValue), span: span)
             let startAt = along(progress: 0, span: span)
@@ -54,28 +52,26 @@ struct ReaderScrubber: View {
             ZStack {
                 Capsule()
                     .fill(Color.primary.opacity(0.2))
-                    .frame(width: extent(abs(endAt - startAt), size: size).width,
-                           height: extent(abs(endAt - startAt), size: size).height)
-                    .position(point((startAt + endAt) / 2, size: size))
+                    .frame(width: abs(endAt - startAt), height: Self.trackThickness)
+                    .position(x: (startAt + endAt) / 2, y: size.height / 2)
                 // Read part of the chapter: from its start to the knob.
                 Capsule()
                     .fill(Color.primary)
-                    .frame(width: extent(abs(knobAt - startAt), size: size).width,
-                           height: extent(abs(knobAt - startAt), size: size).height)
-                    .position(point((startAt + knobAt) / 2, size: size))
+                    .frame(width: abs(knobAt - startAt), height: Self.trackThickness)
+                    .position(x: (startAt + knobAt) / 2, y: size.height / 2)
                 knob(span: span)
-                    .position(point(knobAt, size: size))
+                    .position(x: knobAt, y: size.height / 2)
                 if let dragValue {
                     let bubbleSize = bubbleSize(for: dragValue)
                     bubble(for: dragValue)
-                        .position(bubbleCenter(knobAt: knobAt, bubble: bubbleSize, track: size))
+                        .position(bubbleCenter(knobAt: knobAt, bubble: bubbleSize,
+                                               track: size))
                         .transition(.opacity)
                 }
             }
             .coordinateSpace(.named(Self.coordinateSpaceName))
         }
-        .frame(width: axis == .vertical ? Self.hitSize : nil,
-               height: axis == .horizontal ? Self.hitSize : nil)
+        .frame(height: Self.hitSize)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: dragValue == nil)
         .sensoryFeedback(.selection, trigger: dragValue) { old, new in
             session.prefs.haptics && old != nil && new != nil && old != new
@@ -84,10 +80,10 @@ struct ReaderScrubber: View {
             Slider(value: Binding(get: { Double(session.sliderValue) },
                                   set: { commit(Int($0.rounded())) }),
                    in: 0...Double(maxValue), step: 1) {
-                Text("ページ位置")
+                Text(ReaderControl.slider.label)
             }
             .accessibilityValue(accessibilityValueText)
-            .accessibilityIdentifier("readerSlider")
+            .accessibilityIdentifier(ReaderControl.slider.identifier)
         }
     }
 
@@ -120,10 +116,9 @@ struct ReaderScrubber: View {
     /// space, so the moving knob never feeds back into its own drag.
     private func value(forTranslation t: CGSize, span: CGFloat) -> Int {
         let origin = CGFloat(min(max(session.sliderValue, 0), maxValue)) / CGFloat(maxValue)
-        let travel = axis == .horizontal ? t.width : t.height
         // RTL: dragging LEFT advances into the chapter.
-        let sign: CGFloat = axis == .horizontal && isRTL ? -1 : 1
-        let progress = min(max(origin + sign * travel / span, 0), 1)
+        let sign: CGFloat = isRTL ? -1 : 1
+        let progress = min(max(origin + sign * t.width / span, 0), 1)
         return Int((progress * CGFloat(maxValue)).rounded())
     }
 
@@ -189,22 +184,12 @@ struct ReaderScrubber: View {
         return "p.\(a)–\(session.chapterLocalPageNumber(ofPage: last))"
     }
 
-    /// Above the knob on the horizontal track; to the left of it on the
-    /// right-hand rail. Clamped along the track so it never leaves the
-    /// panel's span.
+    /// Above the knob on the horizontal track, clamped along the track so
+    /// it never leaves the panel's span.
     private func bubbleCenter(knobAt: CGFloat, bubble: CGSize, track: CGSize) -> CGPoint {
-        switch axis {
-        case .horizontal:
-            let half = bubble.width / 2
-            let x = track.width > bubble.width ? min(max(knobAt, half), track.width - half) : track.width / 2
-            return CGPoint(x: x, y: -bubble.height / 2 - 6)
-        case .vertical:
-            let half = bubble.height / 2
-            let y = track.height > bubble.height ? min(max(knobAt, half), track.height - half) : track.height / 2
-            // Clear of the rail's glass: inside a GlassEffectContainer,
-            // shapes closer than its spacing blend together.
-            return CGPoint(x: -bubble.width / 2 - 16, y: y)
-        }
+        let half = bubble.width / 2
+        let x = track.width > bubble.width ? min(max(knobAt, half), track.width - half) : track.width / 2
+        return CGPoint(x: x, y: -bubble.height / 2 - 6)
     }
 
     // MARK: - Accessibility
@@ -222,26 +207,9 @@ struct ReaderScrubber: View {
 
     private var isRTL: Bool { session.prefs.direction == .rightToLeft }
 
-    private func length(of size: CGSize) -> CGFloat {
-        axis == .horizontal ? size.width : size.height
-    }
-
     /// Coordinate along the axis for a chapter progress (0 = start).
     private func along(progress: CGFloat, span: CGFloat) -> CGFloat {
-        let p = axis == .horizontal && isRTL ? 1 - progress : progress
+        let p = isRTL ? 1 - progress : progress
         return Self.hitSize / 2 + p * span
-    }
-
-    private func point(_ along: CGFloat, size: CGSize) -> CGPoint {
-        axis == .horizontal
-            ? CGPoint(x: along, y: size.height / 2)
-            : CGPoint(x: size.width / 2, y: along)
-    }
-
-    /// A track segment of `length` along the axis, `trackThickness` across.
-    private func extent(_ length: CGFloat, size: CGSize) -> CGSize {
-        axis == .horizontal
-            ? CGSize(width: length, height: Self.trackThickness)
-            : CGSize(width: Self.trackThickness, height: length)
     }
 }
