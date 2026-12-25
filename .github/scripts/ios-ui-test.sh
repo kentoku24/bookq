@@ -84,8 +84,7 @@ done
 # available via IOS_SIM_ERASE=1). Reusing a
 # daily-driver sim lets leftovers fail stateful unit tests —
 # ProgressSyncTests read UserDefaults.standard and break on progress
-# entries the UI tests wrote on an earlier run (clones inherit device
-# app data).
+# entries the UI tests wrote on an earlier run.
 DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
@@ -154,9 +153,9 @@ fi
 # XCUITest `typeText` can only target a field whose keyboard focus is
 # visible to XCTest. Hardware-keyboard mode suppresses the software
 # keyboard; iOS 27's bottom `.searchable` can then show a caret while
-# XCTest still reports no focused input (#621). Parallel test clones do
-# not inherit per-device DevicePreferences, so the legacy global key is
-# still the only public mechanism that covers them.
+# XCTest still reports no focused input (#621). The legacy global key
+# covers every device, also parallel test clones, which do not inherit
+# per-device DevicePreferences.
 #
 # The key is shared by every simulator for this macOS user. Keep a small
 # reference count while cooperating test runs overlap: the first run
@@ -360,9 +359,10 @@ fi
 
 # Drop the app + test-bundle containers so the run starts clean —
 # replaces the old full-device erase (a no-op when IOS_SIM_ERASE=1 ran).
-# The .xctrunner id covers the auto-generated UI-test runner. On a Booted device uninstall is a silent no-op
-# when the bundle is absent; the only realistic failure is the device
-# not being Booted — surface that instead of swallowing it silently.
+# The .xctrunner id covers the auto-generated UI-test runner. On a
+# Booted device uninstall is a silent no-op when the bundle is absent;
+# the only realistic failure is the device not being Booted — surface
+# that instead of swallowing it silently.
 for bid in dev.bookq.reader dev.bookq.reader.tests dev.bookq.reader.uitests \
            dev.bookq.reader.uitests.xctrunner; do
   if ! out="$(xcrun simctl uninstall "$UDID" "$bid" 2>&1)"; then
@@ -420,13 +420,14 @@ fi
 # "does not have a process ID" / "Failed to terminate" are recorded
 # only inside the xcresult, so failure messages there are inspected as
 # a second signal: retry only when EVERY recorded failure is
-# launch/transport-class. The bare word "CoreSimulator" is no signature:
-# it is in the path of every simulator runtime, which any run may print.
+# launch/transport-class. Neither "CoreSimulator" nor
+# "com.apple.CoreSimulator" is a signature by itself: they are in the
+# paths and identifiers of runtimes and devices, which any run may print.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|com\.apple\.CoreSimulator|CoreSimulatorService|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  grep -qE "Failed to clone device|com\.apple\.CoreSimulator\.SimError|CoreSimulatorService|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
