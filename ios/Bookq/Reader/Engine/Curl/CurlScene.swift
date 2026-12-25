@@ -37,13 +37,14 @@ struct CurlScene {
     /// From the one furthest over to the one that left last.
     var leaves: [Leaf] = []
 
-    /// The sheets of `run` in the air over the pages on either side of them.
-    init(run: [(layout: LeafLayout, leaf: CurlLeaf)], size: CGSize, direction: ReadingDirection,
-         background: CurlColour, print: (_ page: Int) -> Print) {
+    /// The sheets of `run` in the air over the pages on either side of them,
+    /// the whole book `shift` out of its place (along the turn).
+    init(run: [(layout: LeafLayout, leaf: CurlLeaf)], shift: Double = 0, size: CGSize,
+         direction: ReadingDirection, background: CurlColour, print: (_ page: Int) -> Print) {
         self.size = size
         self.direction = direction
         self.background = background
-        spine = LeafLayout.spine(of: run)
+        spine = LeafLayout.spine(of: run) + shift
         leaves = run.map { layout, leaf in
             Leaf(layout: layout, pose: layout.pose(of: leaf), front: print(layout.front.page),
                  back: layout.back.map { print($0.page) })

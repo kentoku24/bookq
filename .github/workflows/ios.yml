@@ -121,6 +121,14 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # The reader's page curl (ios/Bookq/Reader/Engine/Curl/PageCurl.metal)
+      # needs the shader compiler, which Xcode no longer contains: it is a
+      # download of its own. The image has it; should that change, fetch it
+      # instead of failing the whole build on one file.
+      - name: Ensure Metal toolchain
+        if: steps.sdk.outputs.ok == 'true'
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
       - uses: astral-sh/setup-uv@v7
         if: steps.sdk.outputs.ok == 'true'
 

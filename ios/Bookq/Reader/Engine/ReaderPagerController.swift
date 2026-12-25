@@ -593,6 +593,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(appWillResignActive),
                            name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(appDidBecomeActive),
+                           name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(memoryIsShort),
                            name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         center.addObserver(self, selector: #selector(reduceMotionChanged),
@@ -602,6 +604,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// The GPU must not be used in the background, and what the app
     /// switcher shows should be a page, not half a turn.
     @objc private func appWillResignActive() { finishTurn() }
+
+    /// Pages that arrived in the meantime have no texture yet: the GPU does
+    /// no work for an app in the background.
+    @objc private func appDidBecomeActive() {
+        if curlsPages { curl?.rest(at: reportedSpread) }
+    }
 
     @objc private func memoryIsShort() { curl?.releaseTextures() }
 
@@ -1016,6 +1024,8 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         if gestureRecognizer === tapRecognizer {
             touchPannedContent = false
         }
+        // A drag turns the page wherever it begins.
+        if gestureRecognizer === curl?.pan { return true }
         // Controls (a page's 再読み込み) handle their own taps.
         var view = touch.view
         while let current = view, current !== rootView {
@@ -1077,6 +1087,7 @@ extension ReaderPagerController: PageCurlHost {
         if curlCommanded { slidTurns += 1 }
         curlCommanded = false
         #endif
+        spreadViews[spread]?.finishFades()
         session.engineDidSettle(on: spread)
         didSettleLocally()
     }

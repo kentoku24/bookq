@@ -15,6 +15,7 @@ final class CurlRendererTests: XCTestCase {
     private var renderer: CurlRenderer!
 
     override func setUp() async throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no GPU on this machine")
         renderer = CurlRenderer(pipelines: try XCTUnwrap(CurlPipelines.shared,
                                                          "the shaders do not build"))
     }

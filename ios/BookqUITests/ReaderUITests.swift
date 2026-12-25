@@ -190,6 +190,31 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    /// Landscape: two pages side by side, and the sheet between two spreads
+    /// has a page on either face. Tap, tap back, and a finger all turn it.
+    func testSpreadTurnsInLandscape() throws {
+        openVol1Reader()
+        expectCounter("1 / 3")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        let spread = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "readerSpreadToggle", "オン")).firstMatch
+        app.assertExists(spread, within: 10, "landscape did not open the spread view")
+        tap(atX: 0.15)
+        expectCounter("3 / 3")
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
+        let pager = element("readerPager")
+        pager.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.6))
+            .press(forDuration: 0.05,
+                   thenDragTo: pager.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.55)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        expectCounter("3 / 3")
+        // Back on page 1, where the next test resumes.
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
+    }
+
     func testReaderCloseReturnsToBrowse() throws {
         openVol1Reader()
         app.buttons["readerClose"].tap()

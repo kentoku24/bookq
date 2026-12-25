@@ -38,6 +38,10 @@ xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
 プロジェクトは PBXFileSystemSynchronizedRootGroup（フォルダ自動同期）なので
 `Bookq/` 配下にファイルを置くだけでビルド対象になる。
 
+紙のめくりのシェーダ（`PageCurl.metal`）のビルドには Metal のコンパイラが要る。Xcode には
+入っていないので、`missing Metal Toolchain` で止まったら 1 回だけ
+`xcodebuild -downloadComponent MetalToolchain` を実行する（CI は無ければ自分で取得する）。
+
 実機へは `scripts/ios-device-deploy.sh`（既定は開発版 `dev.bookq.reader.dev`、
 `--prd` で通常版）。ビルドした .app の `CFBundleIdentifier` を読み、狙った
 variant と違えば install・launch をせずに止める — override の取り違えで開発版の

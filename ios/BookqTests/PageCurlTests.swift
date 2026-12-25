@@ -1,4 +1,6 @@
 import BookqCore
+import Metal
+import os
 import UIKit
 import XCTest
 @testable import Bookq
@@ -21,9 +23,13 @@ final class PageCurlTests: XCTestCase {
     private var pipeline: ImagePipeline!
     private var root: URL!
     private var window: UIWindow!
+    /// Pages whose bytes do not come yet.
+    private let heldBack = OSAllocatedUnfairLock(initialState: Set<String>())
     private var opened: [(ReaderSession, ReaderPagerController)] = []
 
     override func setUp() async throws {
+        // Without one the pages slide, which other tests cover.
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no GPU on this machine")
         StubURLProtocol.reset()
         suiteName = "PageCurlTests-\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -36,14 +42,19 @@ final class PageCurlTests: XCTestCase {
         pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("images"),
                                  memoryLimitBytes: 64 * 1024 * 1024, aspectRatioFile: nil)
         // Every page loads at once, each in its own shade.
+        let heldBack = self.heldBack
         pipeline.configure(ImagePipeline.Configuration(scope: Self.scope, fetch: { url, _ in
-            .data(Self.makePNG(shade: CGFloat(url.path.hashValue & 0xff) / 255), etag: nil)
+            while heldBack.withLock({ $0.contains(url.lastPathComponent) }) {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return .data(Self.makePNG(shade: CGFloat(url.path.hashValue & 0xff) / 255), etag: nil)
         }))
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         window = UIWindow(windowScene: try XCTUnwrap(scene))
     }
 
     override func tearDown() async throws {
+        guard window != nil else { return }   // skipped
         for (session, controller) in opened {
             controller.teardown()
             session.close()
@@ -105,7 +116,9 @@ final class PageCurlTests: XCTestCase {
         controller.view.layoutIfNeeded()
     }
 
-    private func wait(_ what: String, upTo limit: Duration = .seconds(5),
+    /// The limit is for a loaded CI Mac: the shaders may still have to be
+    /// compiled, and a turn takes at least 17 frames, however long those are.
+    private func wait(_ what: String, upTo limit: Duration = .seconds(20),
                       file: StaticString = #filePath, line: UInt = #line,
                       until condition: () -> Bool) async {
         let clock = ContinuousClock(), start = clock.now
@@ -141,12 +154,15 @@ final class PageCurlTests: XCTestCase {
         XCTAssertTrue(controller.swipesTurnPages)
         XCTAssertFalse(controller.pagerScrollView.isScrollEnabled, "the paper has the swipes")
         for (intent, target) in [(TapIntent.next, 4), (.next, 5), (.previous, 4)] {
+            let landings = session.landings
             session.turn(intent)
             XCTAssertTrue(curl.isActive)
             XCTAssertFalse(curl.view.isHidden, "up on the frame that answers the tap")
             XCTAssertEqual(stripSpread(controller), target, "the strip waits underneath")
+            XCTAssertEqual(session.landings, landings, "not down yet")
             await wait("turn") { !curl.isActive }
             assertAtRest(session, controller, on: target)
+            XCTAssertEqual(session.landings, landings + 1, "the engine says once that it is")
         }
     }
 
@@ -173,9 +189,11 @@ final class PageCurlTests: XCTestCase {
 
     func testAnimatedScrollToWhereItIsStillSettles() async throws {
         let (session, controller, curl) = try await openReader()
+        let landings = session.landings
         controller.scroll(to: 3, animated: true)
         XCTAssertFalse(curl.isActive)
         assertAtRest(session, controller, on: 3)
+        XCTAssertEqual(session.landings, landings + 1)
     }
 
     // MARK: - The finger
@@ -235,6 +253,46 @@ final class PageCurlTests: XCTestCase {
         assertAtRest(session, controller, on: 3)
     }
 
+    /// Which way a page goes when it is let go: the swipe rule of the strip
+    /// and the web, and where that leaves it open, any flick.
+    func testReleaseRule() {
+        func commit(_ travel: Double, _ speed: Double) -> Int? {
+            PageCurl.commit(travel: travel, speed: speed, width: 400)
+        }
+        XCTAssertEqual(commit(45, 0), 1, "more than a tenth of the page")
+        XCTAssertEqual(commit(-45, 0), -1)
+        XCTAssertNil(commit(30, 0))
+        XCTAssertNil(commit(30, 150), "slower than a flick")
+        XCTAssertEqual(commit(15, 250), 1, "a light flick")
+        XCTAssertEqual(commit(-15, -250), -1)
+        XCTAssertEqual(commit(120, -900), -1, "thrown back")
+    }
+
+    func testLightFlickTurnsThePage() async throws {
+        let (session, controller, curl) = try await openReader()
+        curl.dragBegan(at: CGPoint(x: 100, y: 400))
+        curl.dragMoved(to: CGPoint(x: 118, y: 402))
+        curl.dragEnded(at: CGPoint(x: 118, y: 402), velocity: CGPoint(x: 260, y: 20))
+        XCTAssertEqual(session.currentSpread, 4)
+        await wait("flick") { !curl.isActive }
+        assertAtRest(session, controller, on: 4)
+    }
+
+    /// The finger was gone before the recognizer had reported a movement.
+    func testFlickWithoutAMoveTurnsThePage() async throws {
+        let (session, controller, curl) = try await openReader()
+        for (speed, target) in [(1400.0, 4), (-1400, 3)] {
+            curl.dragBegan(at: CGPoint(x: 150, y: 400))
+            curl.dragEnded(at: CGPoint(x: 150, y: 400), velocity: CGPoint(x: speed, y: 100))
+            XCTAssertTrue(curl.isActive)
+            await wait("flick") { !curl.isActive }
+            assertAtRest(session, controller, on: target)
+        }
+        curl.dragBegan(at: CGPoint(x: 150, y: 400))
+        curl.dragEnded(at: CGPoint(x: 150, y: 400), velocity: CGPoint(x: 400, y: 1400))
+        XCTAssertFalse(curl.isActive, "that one went down the page")
+    }
+
     func testVerticalDragLiftsNothing() async throws {
         let (session, controller, curl) = try await openReader()
         curl.dragBegan(at: CGPoint(x: 200, y: 200))
@@ -264,6 +322,42 @@ final class PageCurlTests: XCTestCase {
         curl.dragEnded(at: CGPoint(x: 300, y: 400), velocity: .zero)
         await wait("turn") { !curl.isActive }
         assertAtRest(session, controller, on: 1)
+    }
+
+    /// Pulled again while it is still coming back, or pulled on while the
+    /// last page is still coming down, the book moves on from where it is.
+    func testPullAtTheEndNeverJumps() async throws {
+        let (session, controller, curl) = try await openReader(spread: 0)
+        let rest = try XCTUnwrap(controller.curlSpread(0)).frames[0].minX
+        func shift() throws -> CGFloat {
+            try XCTUnwrap(curl.scene()).pages[0].frame.minX - rest
+        }
+        curl.dragBegan(at: CGPoint(x: 300, y: 400))
+        curl.dragMoved(to: CGPoint(x: 100, y: 400))
+        curl.dragEnded(at: CGPoint(x: 100, y: 400), velocity: .zero)
+        let released = try shift()
+        XCTAssertLessThan(released, -30)
+        curl.dragBegan(at: CGPoint(x: 300, y: 400))
+        curl.dragMoved(to: CGPoint(x: 298, y: 400))
+        XCTAssertEqual(try shift(), released, accuracy: 3)
+        curl.dragMoved(to: CGPoint(x: 280, y: 400))
+        XCTAssertLessThan(try shift(), released - 3, "and on from there")
+        curl.dragEnded(at: CGPoint(x: 280, y: 400), velocity: .zero)
+        await wait("bounce") { !curl.isActive }
+
+        session.goTo(page: 10, animated: false)
+        session.turn(.next)
+        let end = try XCTUnwrap(controller.curlSpread(11)).frames[0].minX
+        curl.dragBegan(at: CGPoint(x: 100, y: 400))
+        curl.dragMoved(to: CGPoint(x: 300, y: 400))
+        XCTAssertFalse(curl.isDragging, "the last page is still on its way")
+        await wait("last page") { !curl.isActive }
+        curl.dragMoved(to: CGPoint(x: 302, y: 400))
+        XCTAssertTrue(curl.isDragging)
+        XCTAssertEqual(try XCTUnwrap(curl.scene()).pages[0].frame.minX, end, accuracy: 3)
+        curl.dragCancelled()
+        await wait("bounce") { !curl.isActive }
+        assertAtRest(session, controller, on: 11)
     }
 
     func testFingerCatchesAFlyingPage() async throws {
@@ -319,10 +413,12 @@ final class PageCurlTests: XCTestCase {
             }),
         ]
         for (i, (what, interrupt)) in interruptions.enumerated() {
+            let landings = session.landings
             session.turn(.next)
             XCTAssertTrue(curl.isActive, what)
             interrupt()
             assertAtRest(session, controller, on: 4 + i)
+            XCTAssertEqual(session.landings, landings + 1, what)
         }
         // The same with a page under the finger: it lands where it shows.
         curl.dragBegan(at: CGPoint(x: 5, y: 400))
@@ -353,8 +449,10 @@ final class PageCurlTests: XCTestCase {
         let (session, controller, curl) = try await openReader()
         curl.dragBegan(at: CGPoint(x: 5, y: 400))
         curl.dragMoved(to: CGPoint(x: 120, y: 400))
+        let landings = session.landings
         session.turn(.next)
         assertAtRest(session, controller, on: 4)
+        XCTAssertEqual(session.landings, landings + 1)
     }
 
     func testZoomedPageKeepsTheFinger() async throws {
@@ -421,6 +519,27 @@ final class PageCurlTests: XCTestCase {
         XCTAssertTrue(curl.shows(4))
         XCTAssertFalse(curl.shows(7))
         await wait("turn") { !curl.isActive }
+    }
+
+    /// A page that arrives while the paper turns is on the paper at once: the
+    /// strip must not still be fading it in when the paper is gone.
+    func testPageThatArrivedMidTurnIsThereWhenItLands() async throws {
+        heldBack.withLock { $0 = ["p04.jpg"] }
+        let (session, controller, curl) = try await openReader()
+        session.turn(.next)
+        XCTAssertNil(controller.curlImage(ofPage: 4))
+        XCTAssertFalse(curl.shows(4), "an empty page is not the page")
+        heldBack.withLock { $0 = [] }
+        await wait("page") { controller.curlImage(ofPage: 4) != nil }
+        controller.scrollViewWillBeginZooming(controller.zoomScrollView, with: nil)
+        assertAtRest(session, controller, on: 4)
+        let page = try XCTUnwrap(controller.pagerScrollView.subviews
+            .compactMap { $0 as? SpreadView }.first { $0.spreadIndex == 4 }?
+            .subviews.compactMap { $0 as? PageImageView }.first)
+        let bitmap = try XCTUnwrap(page.subviews.compactMap { $0 as? UIImageView }.first)
+        XCTAssertNotNil(bitmap.image)
+        XCTAssertNil(bitmap.layer.animation(forKey: "opacity"))
+        XCTAssertEqual(bitmap.alpha, 1)
     }
 
     /// Nothing runs and nothing is on screen once the pages are down.

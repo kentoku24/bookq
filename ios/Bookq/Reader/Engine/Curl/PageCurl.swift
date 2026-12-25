@@ -92,24 +92,34 @@ final class PageCurl: NSObject {
             var hold: Double
             var lean: Double
         }
+        /// Nothing to turn that way: the whole book gives a little.
+        struct Pull {
+            var forward: Bool
+            /// Where the finger was when the book began to give, and how far
+            /// it was out of place then (still coming back from the last pull).
+            var origin: Double
+            var base: Double
+        }
         var origin: Double
         var originY: Double
         var held: Held?
-        /// Nothing to turn that way: the whole book gives a little.
-        var pulls = false
+        var pull: Pull?
+        /// Where a pull would begin: where the finger came down, or how far it
+        /// has got while the last page was still on its way.
+        var pullsFrom: Double
         /// Spread that was open when the finger came down.
         var from: Int
     }
     private var drag: Drag?
-    /// How far the book is pulled past its first or last page, and how fast
-    /// it moves (along the turn).
+    /// How far the book is out of place, pulled past its first or last page,
+    /// and how fast it moves (along the turn).
     private var pull = PagerSpring.State(displacement: 0, velocity: 0)
 
     /// Pages are moving, or the finger holds one.
     private(set) var isActive = false
     /// Frames shown so far.
     private(set) var framesDrawn = 0
-    var isDragging: Bool { drag?.held != nil || drag?.pulls == true }
+    var isDragging: Bool { drag?.held != nil || drag?.pull != nil }
 
     init(renderer: CurlRenderer, host: any PageCurlHost) {
         self.host = host
@@ -119,7 +129,8 @@ final class PageCurl: NSObject {
         textures.onReady = { [weak self] _ in self?.needsFrame = true }
         pan.maximumNumberOfTouches = 1
         pan.allowedScrollTypesMask = .continuous
-        pan.cancelsTouchesInView = false
+        // A drag that begins on a page's 再読み込み button is not a press of it.
+        pan.cancelsTouchesInView = true
         pan.addTarget(self, action: #selector(handlePan))
         pan.isEnabled = false
     }
@@ -159,7 +170,6 @@ final class PageCurl: NSObject {
                 .map { (Double(y) - $0.front.minY) / $0.front.height }
         }
         drag = nil   // its touch has become a command
-        pull = .init(displacement: 0, velocity: 0)
         book.turn(to: spread, hold: min(max(hold ?? Self.defaultHold, 0), 1))
         faced = spread
         guard !book.isResting else { return false }
@@ -259,7 +269,8 @@ final class PageCurl: NSObject {
     private var panOffset = CGPoint.zero
 
     func dragBegan(at point: CGPoint) {
-        drag = Drag(origin: along(point.x), originY: Double(point.y), from: book.target)
+        let x = along(point.x)
+        drag = Drag(origin: x, originY: Double(point.y), pullsFrom: x, from: book.target)
     }
 
     func dragMoved(to point: CGPoint) {
@@ -274,11 +285,10 @@ final class PageCurl: NSObject {
         }
         if drag.held == nil {
             let dx = x - drag.origin, dy = y - drag.originY
-            if drag.pulls, dx * pull.displacement > 0 {
-                pull = .init(displacement: Self.give(dx, width: Double(setting.size.width)), velocity: 0)
+            if let start = drag.pull, start.forward ? x > start.origin : x < start.origin {
+                give(to: x, from: start)
             } else if abs(dx) >= 1, abs(dy) <= abs(dx) * Self.steepestDrag {
-                drag.pulls = false
-                pull = .init(displacement: 0, velocity: 0)
+                drag.pull = nil
                 take(forward: dx > 0, x: x, y: y, for: &drag)
             }
         }
@@ -291,17 +301,20 @@ final class PageCurl: NSObject {
     }
 
     func dragEnded(at point: CGPoint, velocity: CGPoint) {
-        guard let drag else { return }
+        dragMoved(to: point)
+        guard var drag else { return }
         let x = along(point.x)
         let speed = setting.direction == .rightToLeft ? Double(velocity.x) : -Double(velocity.x)
-        let width = setting.size.width
-        // The rule the strip and the web use for a released swipe.
-        let travel = CGFloat(x - drag.origin)
-        let commit = PageTurnMath.commitDirection(
-            translation: travel,
-            predicted: travel + PageTurnMath.projectedDistance(velocity: CGFloat(speed)),
-            viewWidth: width)
-        if drag.pulls { pull.velocity = speed * PageTurnMath.edgeRubber }
+        let commit = Self.commit(travel: x - drag.origin, speed: speed,
+                                 width: Double(setting.size.width))
+        if !isDragging, let commit, abs(velocity.y) <= abs(velocity.x) * Self.steepestDrag {
+            // Flicked so quickly that the finger was gone before it had moved
+            // the page.
+            take(forward: commit > 0, x: x, y: Double(point.y), for: &drag)
+            self.drag = drag
+            if isDragging, !isActive { begin() }
+        }
+        if drag.pull != nil { pull.velocity = speed * PageTurnMath.edgeRubber }
         endDrag(speed: drag.held?.grab.speed(finger: x, speed: speed) ?? 0) { _ in commit }
         if book.target != drag.from {
             PerfMonitor.shared?.turnBegan(toSpread: book.target, at: CACurrentMediaTime(),
@@ -309,6 +322,20 @@ final class PageCurl: NSObject {
         }
         tellFacing()
         prepare()
+    }
+
+    /// Which way a released page goes: +1 over, −1 back, nil to where it was
+    /// going anyway. The rule the strip and the web use for a swipe; where
+    /// that leaves it open, any flick decides, as it does for a paging
+    /// scroll view.
+    static func commit(travel: Double, speed: Double, width: Double) -> Int? {
+        let travel = CGFloat(travel), velocity = CGFloat(speed)
+        if let commit = PageTurnMath.commitDirection(
+            translation: travel,
+            predicted: travel + PageTurnMath.projectedDistance(velocity: velocity),
+            viewWidth: CGFloat(width)) { return commit }
+        guard abs(velocity) > ReaderPagerController.flickVelocity else { return nil }
+        return velocity > 0 ? 1 : -1
     }
 
     func dragCancelled() {
@@ -325,10 +352,13 @@ final class PageCurl: NSObject {
         guard let leaf = book.grab(forward: forward, hold: min(max(hold, 0), 1)),
               let layout = layout(leaf.low...leaf.high) else {
             book.release(commit: nil, speed: 0)   // no size known for it
-            guard book.isResting else { return }
-            drag.pulls = true
-            pull = .init(displacement: Self.give(x - drag.origin, width: Double(setting.size.width)),
-                         velocity: 0)
+            guard book.isResting else {
+                drag.pullsFrom = x
+                return
+            }
+            let start = Drag.Pull(forward: forward, origin: drag.pullsFrom, base: pull.displacement)
+            drag.pull = start
+            give(to: x, from: start)
             return
         }
         drag.held = .init(span: leaf.low...leaf.high, forward: forward,
@@ -370,6 +400,12 @@ final class PageCurl: NSObject {
         guard book.facing != faced else { return }
         faced = book.facing
         host?.curlTurned(to: faced)
+    }
+
+    private func give(to x: Double, from start: Drag.Pull) {
+        pull = .init(displacement: start.base + Self.give(x - start.origin,
+                                                          width: Double(setting.size.width)),
+                     velocity: 0)
     }
 
     /// How far the book gives when it is pulled past its end: like a scroll
@@ -419,12 +455,12 @@ final class PageCurl: NSObject {
             _ = book.step(elapsed)
             needsFrame = true
         }
-        if drag == nil, pull != .init(displacement: 0, velocity: 0) {
+        if drag?.pull == nil, pull != .init(displacement: 0, velocity: 0) {
             pull = PagerSpring.step(pull, dt: elapsed, omega: Self.pullOmega)
             if pull.isAtRest { pull = .init(displacement: 0, velocity: 0) }
             needsFrame = true
         }
-        if drag == nil || !isDragging, book.isResting, pull.displacement == 0 {
+        if !isDragging, book.isResting, pull == .init(displacement: 0, velocity: 0) {
             end()
             host?.curlRested(on: book.target)
         } else if needsFrame {
@@ -487,8 +523,9 @@ final class PageCurl: NSObject {
             run.append((layout, leaf))
         }
         if !run.isEmpty {
-            return CurlScene(run: run, size: setting.size, direction: setting.direction,
-                             background: setting.background, print: print(ofPage:))
+            return CurlScene(run: run, shift: pull.displacement, size: setting.size,
+                             direction: setting.direction, background: setting.background,
+                             print: print(ofPage:))
         }
         guard let spread = host?.curlSpread(book.target) else { return nil }
         let shift = setting.direction == .rightToLeft ? pull.displacement : -pull.displacement

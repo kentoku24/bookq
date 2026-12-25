@@ -10,7 +10,12 @@ enum CurlTexture {
     /// The bitmap with its mip levels, ready for any command committed to
     /// `queue` after this returns. Copies every pixel: call it off the main
     /// thread unless a frame is waiting for it.
-    static func make(from image: CGImage, queue: any MTLCommandQueue) -> (any MTLTexture)? {
+    ///
+    /// `verified` waits for the GPU and returns nil if it did not do the
+    /// copy: it refuses work while the app is in the background, and the
+    /// texture would hold whatever was in that memory.
+    static func make(from image: CGImage, queue: any MTLCommandQueue,
+                     verified: Bool = false) -> (any MTLTexture)? {
         let device = queue.device
         let width = image.width, height = image.height
         guard width > 0, height > 0, width <= 16384, height <= 16384 else { return nil }
@@ -41,6 +46,10 @@ enum CurlTexture {
         if texture.mipmapLevelCount > 1 { blit.generateMipmaps(for: texture) }
         blit.endEncoding()
         commands.commit()
+        if verified {
+            commands.waitUntilCompleted()
+            guard commands.status == .completed else { return nil }
+        }
         return texture
     }
 }

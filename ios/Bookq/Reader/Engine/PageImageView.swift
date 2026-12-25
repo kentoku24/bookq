@@ -312,6 +312,12 @@ final class PageImageView: UIView {
         onDisplay?()
     }
 
+    /// The page has been on screen at full strength already, on the turning
+    /// paper: whatever is still fading in is there now.
+    func finishFade() {
+        imageView.layer.removeAllAnimations()
+    }
+
     private func showFailure() {
         // A thumbnail is not the page: the frame empties and gets the ⚠ +
         // 再読み込み, or the reader could not tell a failed page from a

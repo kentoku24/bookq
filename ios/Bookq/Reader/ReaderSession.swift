@@ -972,8 +972,9 @@ final class ReaderSession {
 
     /// A `scheduleTurnStartEffects` hop is queued.
     @ObservationIgnored private var turnStartPending = false
-    /// Counts `landed()` (`move` tells whether `scroll` already settled).
-    @ObservationIgnored private var landings = 0
+    /// Counts `landed()` (`move` tells whether `scroll` already settled, and
+    /// the engine's tests that it answers).
+    @ObservationIgnored private(set) var landings = 0
 
     private func prefetchAround() {
         guard !closed, work != nil else { return }

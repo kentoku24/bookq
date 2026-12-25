@@ -34,7 +34,7 @@ final class CurlTextureStore {
         pending[page] = image
         let queue = queue
         worker.async { [weak self] in
-            let made = Made(texture: Self.make(from: image, queue: queue))
+            let made = Made(texture: Self.make(from: image, queue: queue, verified: true))
             Task { @MainActor in
                 // Another bitmap of the page may have come, or the page may
                 // no longer be wanted.
@@ -67,9 +67,9 @@ final class CurlTextureStore {
         for page in pending.keys where !pages.contains(page) { pending[page] = nil }
     }
 
-    private nonisolated static func make(from image: UIImage, queue: any MTLCommandQueue)
-        -> (any MTLTexture)? {
+    private nonisolated static func make(from image: UIImage, queue: any MTLCommandQueue,
+                                         verified: Bool = false) -> (any MTLTexture)? {
         guard let bitmap = image.cgImage else { return nil }
-        return CurlTexture.make(from: bitmap, queue: queue)
+        return CurlTexture.make(from: bitmap, queue: queue, verified: verified)
     }
 }

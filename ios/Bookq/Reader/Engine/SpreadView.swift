@@ -115,6 +115,10 @@ final class SpreadView: UIView {
         pages.firstIndex(of: page).flatMap { pageViews[safe: $0]?.displayedImage }
     }
 
+    func finishFades() {
+        for view in pageViews { view.finishFade() }
+    }
+
     /// Some page lies at least partly inside `rect` of `view` — on screen
     /// when `rect` is the viewport (the perf monitor's "visible").
     func hasPage(inside rect: CGRect, of view: UIView) -> Bool {
