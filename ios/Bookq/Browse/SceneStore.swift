@@ -39,8 +39,23 @@ final class SceneStore {
     private let scopeProvider: () -> String
     private let pipeline: ImagePipeline
     private let pictures = NSCache<NSString, UIImage>()
-    /// Pictures being made, so that two cards never make the same one.
-    private var making: [String: Task<UIImage?, Never>] = [:]
+
+    /// A picture being made, once for all cards that wait for it and only as
+    /// long as one does.
+    @MainActor
+    private final class Job {
+        /// From the page as the device has it.
+        let local: Task<UIImage?, Never>
+        /// From there, else from the server's `/thumb`.
+        let picture: Task<UIImage?, Never>
+        var cards = 0
+
+        init(local: Task<UIImage?, Never>, picture: Task<UIImage?, Never>) {
+            self.local = local
+            self.picture = picture
+        }
+    }
+    private var making: [String: Job] = [:]
 
     /// `facts` must answer from the device alone (`BookFactsStore.facts`).
     init(apiProvider: @escaping () -> BookqAPI?, facts: @escaping (String) -> LeafFacts?,
@@ -78,27 +93,75 @@ final class SceneStore {
         pictures.object(forKey: request.id as NSString)
     }
 
-    func outcome(for request: Request?) async -> Outcome {
+    /// Makes the picture unless it is there. A server that does not answer
+    /// takes minutes to fail: once it has to be asked, `waiting` gets the
+    /// `cover` as the device has it. A copy, never a request.
+    ///
+    /// Cancelling the caller — its card is gone — stops the work and the
+    /// request, unless another card waits for the same picture.
+    func outcome(for request: Request?, cover: URL? = nil,
+                 waiting: (UIImage) -> Void = { _ in }) async -> Outcome {
         guard let request else { return .cover }
         if let hit = kept(request) { return .scene(hit) }
-        let id = request.id
-        let task = making[id] ?? Task {
-            let made = await make(request)
-            if let made { pictures.setObject(made, forKey: id as NSString) }
-            making[id] = nil
-            return made
+        let job = making[request.id] ?? start(request)
+        job.cards += 1
+        let made = await withTaskCancellationHandler { () -> UIImage? in
+            if let made = await job.local.value { return made }
+            if let cover, let copy = await keptCover(cover, instead: request), !Task.isCancelled {
+                waiting(copy)
+            }
+            return await job.picture.value
+        } onCancel: {
+            Task { @MainActor in self.leave(job, making: request.id) }
         }
-        making[id] = task
-        return await task.value.map(Outcome.scene) ?? .cover
+        return made.map(Outcome.scene) ?? .cover
+    }
+
+    private func start(_ request: Request) -> Job {
+        let local = Task { await cutLocalPage(request) }
+        let job = Job(local: local, picture: Task {
+            var made = await local.value
+            if made == nil { made = await cutThumb(request) }
+            if let made { pictures.setObject(made, forKey: request.id as NSString) }
+            // A cancelled job has made room for the next one already.
+            if !Task.isCancelled { making[request.id] = nil }
+            return made
+        })
+        making[request.id] = job
+        return job
+    }
+
+    /// One card less waits for `job`.
+    private func leave(_ job: Job, making id: String) {
+        job.cards -= 1
+        guard job.cards == 0, making[id] === job else { return }
+        making[id] = nil
+        job.local.cancel()
+        job.picture.cancel()
     }
 
     // MARK: - Making
 
-    private func make(_ request: Request) async -> UIImage? {
+    private func thumbURL(_ request: Request) -> URL? {
+        apiProvider()?.thumbURL(folder: request.leaf, name: request.name, w: Self.thumbWidth)
+    }
+
+    /// The device's copy of the cover at `url`. nil also when the page's
+    /// `/thumb` is here: then the picture is moments away.
+    private func keptCover(_ url: URL, instead request: Request) async -> UIImage? {
+        guard let thumb = thumbURL(request), await pipeline.localBytes(for: thumb) == nil,
+              let bytes = await pipeline.localBytes(for: url) else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            let target = ImageRequest.Target.fit(width: request.width, height: request.height)
+            return (try? ImageDecoder.decode(bytes, target: target, onSourceSize: { _ in }))?.image
+        }.value
+    }
+
+    private func cutLocalPage(_ request: Request) async -> UIImage? {
         guard let api = apiProvider() else { return nil }
         for original in [false, true] {
             let url = api.pageURL(folder: request.leaf, name: request.name, original: original)
-            guard let bytes = await pipeline.localBytes(for: url) else { continue }
+            guard let bytes = await pipeline.localBytes(for: url), !Task.isCancelled else { continue }
             let made = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 // The strip is at least half as wide as an upright page.
                 let target = ImageRequest.Target.fit(width: request.width * 2, height: Int(Int32.max))
@@ -107,13 +170,16 @@ final class SceneStore {
             }.value
             if let made { return made }
         }
-        // The account can have changed meanwhile; its successor must not be
-        // the one who asks for this page.
-        guard scopeProvider() == request.scope else { return nil }
-        let thumb = ImageRequest(
-            url: api.thumbURL(folder: request.leaf, name: request.name, w: Self.thumbWidth),
-            target: .original)
-        guard let picture = try? await pipeline.image(thumb) else { return nil }
+        return nil
+    }
+
+    private func cutThumb(_ request: Request) async -> UIImage? {
+        // The card can be gone by now, its work hidden again. And the account
+        // can have changed; its successor must not ask for this page.
+        guard !Task.isCancelled, scopeProvider() == request.scope,
+              let url = thumbURL(request),
+              let picture = try? await pipeline.image(ImageRequest(url: url, target: .original))
+        else { return nil }
         return await Task.detached(priority: .userInitiated) {
             Self.scene(in: picture, for: request)
         }.value

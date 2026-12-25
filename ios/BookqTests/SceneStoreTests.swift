@@ -1,4 +1,5 @@
 import BookqCore
+import os
 import SwiftUI
 import XCTest
 @testable import Bookq
@@ -8,6 +9,7 @@ import XCTest
 @MainActor
 final class SceneStoreTests: XCTestCase {
     private var root: URL!
+    private var window: UIWindow?
     private let scope = "scene.test|a@b"
     private let api = StubURLProtocol.api(host: "scene.test")
     private let progressScope = "scene-store.test|anon"
@@ -19,6 +21,8 @@ final class SceneStoreTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        window?.isHidden = true
+        window = nil
         try? FileManager.default.removeItem(at: root)
         UserDefaults.standard.removeObject(
             forKey: ReadingProgressStore.storageKey(scope: progressScope))
@@ -38,6 +42,7 @@ final class SceneStoreTests: XCTestCase {
     /// One device: its own disk, downloads and memory.
     private struct Device {
         let scenes: SceneStore
+        let pipeline: ImagePipeline
         let disk: ImageDiskCache
         let downloads: OfflineFileIndex
     }
@@ -59,7 +64,7 @@ final class SceneStoreTests: XCTestCase {
             scenes: SceneStore(apiProvider: { api },
                                facts: { leaf in facts.flatMap { LeafFacts(leaf: leaf, book: $0) } },
                                scopeProvider: { scope }, pipeline: pipeline),
-            disk: ImageDiskCache(root: diskRoot, scope: scope), downloads: downloads)
+            pipeline: pipeline, disk: ImageDiskCache(root: diskRoot, scope: scope), downloads: downloads)
     }
 
     /// Bytes an earlier launch left, long due to be checked again.
@@ -69,12 +74,50 @@ final class SceneStoreTests: XCTestCase {
                                         generation: gate.current, gate: gate))
     }
 
+    private func request(_ device: Device, leaf: String = SceneStoreTests.leaf, page: Int,
+                         of pages: Int = 5) -> SceneStore.Request? {
+        device.scenes.request(leaf: leaf, page: page, node: node(pages),
+                              size: ContinueShelf.cardSize(.compact), scale: 3)
+    }
+
     /// The picture for page `page` (from 0) on a phone's card, nil for the cover.
-    private func scene(_ device: Device, page: Int, of pages: Int = 5) async -> UIImage? {
-        let request = device.scenes.request(leaf: Self.leaf, page: page, node: node(pages),
-                                            size: ContinueShelf.cardSize(.compact), scale: 3)
+    private func scene(_ device: Device, leaf: String = SceneStoreTests.leaf, page: Int,
+                       of pages: Int = 5) async -> UIImage? {
+        let request = request(device, leaf: leaf, page: page, of: pages)
         guard case .scene(let image) = await device.scenes.outcome(for: request) else { return nil }
         return image
+    }
+
+    /// Every request gets `body`, but only once the returned switch is on.
+    private func silentServer(_ body: Data) -> OSAllocatedUnfairLock<Bool> {
+        let answers = OSAllocatedUnfairLock(initialState: false)
+        StubURLProtocol.asyncHandler = { _ in
+            while !answers.withLock({ $0 }) { try? await Task.sleep(nanoseconds: 5_000_000) }
+            return .init(status: 200, body: body)
+        }
+        return answers
+    }
+
+    /// Puts `view` on the screen. A window without the app's scene never
+    /// commits SwiftUI's view removals.
+    private func show(_ view: some View) throws -> UIView {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let host = UIHostingController(rootView: view)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        self.window = window
+        return host.view
+    }
+
+    private func look(_ view: UIView) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { _ in
+            _ = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        }
     }
 
     private var asked: [String] {
@@ -86,18 +129,21 @@ final class SceneStoreTests: XCTestCase {
 
     // MARK: - Pictures
 
-    /// Bands of one colour, each as many rows as told.
-    private static func picture(width: Int, _ bands: [(color: UIColor, rows: Int)]) -> Data {
+    /// Bands of one colour, each as many rows as told, between white margins.
+    private static func picture(width: Int, margin: Int = 0,
+                                _ bands: [(color: UIColor, rows: Int)]) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
         format.preferredRange = .standard
         let size = CGSize(width: width, height: bands.reduce(0) { $0 + $1.rows })
         return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
             var y = 0
             for band in bands {
                 band.color.setFill()
-                context.fill(CGRect(x: 0, y: y, width: width, height: band.rows))
+                context.fill(CGRect(x: margin, y: y, width: width - 2 * margin, height: band.rows))
                 y += band.rows
             }
         }
@@ -105,11 +151,13 @@ final class SceneStoreTests: XCTestCase {
 
     private static func plain(_ color: UIColor) -> Data { picture(width: 80, [(color, 120)]) }
 
+    /// Green with dark lines in it, the only band here that has much change.
+    private static func lively(_ rows: Int) -> [(color: UIColor, rows: Int)] {
+        (0..<rows / 10).map { ($0 % 2 == 0 ? .green : UIColor(red: 0, green: 0.4, blue: 0, alpha: 1), 10) }
+    }
+
     /// Three tiers, red, green and blue; only the green one has lines in it.
-    private static let page = picture(
-        width: 600,
-        [(.red, 300)] + (0..<30).map { ($0 % 2 == 0 ? .green : UIColor(red: 0, green: 0.4, blue: 0, alpha: 1), 10) }
-            + [(.blue, 300)])
+    private static let page = picture(width: 600, [(.red, 300)] + lively(300) + [(.blue, 300)])
 
     private func pixel(_ image: UIImage?, x: Double = 0.5, y: Double = 0.5,
                        line: UInt = #line) throws -> (r: Int, g: Int, b: Int) {
@@ -128,9 +176,9 @@ final class SceneStoreTests: XCTestCase {
     }
 
     private func assertColor(_ image: UIImage?, _ wanted: (r: Bool, g: Bool, b: Bool),
-                             y: Double = 0.5, _ message: String = "",
+                             x: Double = 0.5, y: Double = 0.5, _ message: String = "",
                              line: UInt = #line) throws {
-        let got = try pixel(image, y: y, line: line)
+        let got = try pixel(image, x: x, y: y, line: line)
         for (value, isLit) in [(got.r, wanted.r), (got.g, wanted.g), (got.b, wanted.b)] {
             XCTAssertEqual(value > 80, isLit, "\(got) \(message)", line: line)
         }
@@ -183,6 +231,70 @@ final class SceneStoreTests: XCTestCase {
         XCTAssertEqual(crop(240, 960).crop,
                        SceneCrop(pageWidth: 240, pageHeight: 2400, cuts: strip.cuts, visible: 0.4))
         XCTAssertEqual(crop(800, 1200).crop, SceneCrop(pageWidth: 800, pageHeight: 1200))
+    }
+
+    /// What the server measured reaches the picture: its margins, its tiers.
+    func testTheFactsPickTheStrip() async throws {
+        // The second tier starts at 0.15 of the page, and the lively band is
+        // just as high as the strip, 0.3. Cut evenly, at 0, 0.3 and 0.6, no
+        // strip is without red or blue: two have half of the band each.
+        let thumb = Self.picture(width: 600, margin: 60,
+                                 [(.red, 135)] + Self.lively(270) + [(.blue, 495)])
+        StubURLProtocol.handler = { _ in .init(status: 200, body: thumb) }
+        func facts(_ version: String) -> BookFacts {
+            BookFacts(path: Self.leaf, pages: ["1.jpg", "2.jpg"].map {
+                PageFacts(name: $0, version: version, width: 1000, height: 1500,
+                          trim: PageMargins(left: 0.1, top: 0, right: 0.1, bottom: 0),
+                          cuts: [0.15, 0.55])
+            })
+        }
+        let measured = device(facts: facts("1"))
+        let made = await scene(measured, page: 1)
+        for (x, y) in [(0.5, 0.02), (0.5, 0.98), (0.01, 0.5), (0.99, 0.5)] {
+            try assertColor(made, green, x: x, y: y, "at \(x), \(y)")
+        }
+        let unmeasured = await scene(device(), page: 1)
+        try assertColor(unmeasured, red, y: 0.02)
+
+        // A picture is made anew for a new version of the page.
+        let ids = [measured, device(facts: facts("2")), device()].map { request($0, page: 1)?.id }
+        XCTAssertEqual(Set(ids).count, 3)
+    }
+
+    /// Only the first page of the volume is a cover, not that of a later
+    /// chapter.
+    func testTheFirstPageOfTheVolumeIsCutAsACover() async throws {
+        // A cover's strip is rows 158 to 495, the first tier's 0 to 337.
+        let thumb = Self.picture(width: 600, [(.red, 150), (.blue, 355), (.red, 395)])
+        StubURLProtocol.handler = { _ in .init(status: 200, body: thumb) }
+        let page = PageFacts(name: "1.jpg", width: 600, height: 900, cuts: [0.5])
+        let volume = BookFacts(path: "S", parts: [.init(path: "S/1", title: "1", pages: 1),
+                                                  .init(path: "S/2", title: "2", pages: 1)],
+                               pages: [page, page])
+        let measured = device(facts: volume)
+        for (name, made) in [("measured", await scene(measured, leaf: "S/1", page: 0)),
+                             ("not measured", await scene(device(), page: 0))] {
+            try assertColor(made, blue, y: 0.01, name)
+            try assertColor(made, blue, y: 0.99, name)
+        }
+        let secondChapter = await scene(measured, leaf: "S/2", page: 0)
+        try assertColor(secondChapter, red, y: 0.01)
+        try assertColor(secondChapter, blue, y: 0.99)
+    }
+
+    /// `/thumb` shows only the top of a long page: 0.4 of this one.
+    func testAStripIsFoundInACutOffThumbnail() async throws {
+        // The second tier starts at 0.2 of the page, row 480 of the picture,
+        // and its strip is 135 rows high.
+        let thumb = Self.picture(width: 240, [(.red, 480)] + Self.lively(80) + [(.blue, 400)])
+        StubURLProtocol.handler = { _ in .init(status: 200, body: thumb) }
+        let facts = BookFacts(path: Self.leaf, pages: ["1.jpg", "2.jpg"].map {
+            PageFacts(name: $0, width: 240, height: 2400, cuts: [0.2, 0.5, 0.8])
+        })
+        let made = await scene(device(facts: facts), page: 1)
+        try assertColor(made, green, y: 0.02)
+        try assertColor(made, green, y: 0.5)
+        try assertColor(made, blue, y: 0.75)
     }
 
     // MARK: - Where the page comes from
@@ -249,19 +361,24 @@ final class SceneStoreTests: XCTestCase {
     func testFailuresShowTheWholeCover() async throws {
         let notFound = StubURLProtocol.Response(status: 404, body: Data("{}".utf8))
         let noPicture = StubURLProtocol.Response(status: 200, body: Data("not a picture".utf8))
-        let cases: [(name: String, answer: StubURLProtocol.Response, page: Int, pages: Int)] = [
-            ("404", notFound, 1, 3), ("no picture", noPicture, 1, 3),
-            ("page 99 of 3", noPicture, 99, 3), ("no pages", noPicture, 0, 0),
+        // Where there is no such page, no other one may stand in for it: the
+        // server would have a picture of any.
+        let picture = StubURLProtocol.Response(status: 200, body: Self.plain(.red))
+        let cases: [(name: String, answer: StubURLProtocol.Response, page: Int, pages: Int,
+                     asked: [String])] = [
+            ("404", notFound, 1, 3, ["/thumb/S/1/2.jpg?w=800"]),
+            ("no picture", noPicture, 1, 3, ["/thumb/S/1/2.jpg?w=800"]),
+            ("page 99 of 3", picture, 99, 3, []), ("page 4 of 3", picture, 3, 3, []),
+            ("page before the first", picture, -1, 3, []), ("no pages", picture, 0, 0, []),
         ]
         for one in cases {
+            StubURLProtocol.requests = []
             let answer = one.answer
             StubURLProtocol.handler = { _ in answer }
             let made = await scene(device(), page: one.page, of: one.pages)
             XCTAssertNil(made, one.name)
+            XCTAssertEqual(asked, one.asked, one.name)
         }
-        let before = device().scenes.request(leaf: Self.leaf, page: -1, node: node(3),
-                                             size: ContinueShelf.cardSize(nil), scale: 3)
-        XCTAssertNil(before, "a page before the first")
 
         func cover(_ node: TreeNode?, _ widthClass: UserInterfaceSizeClass?, _ scale: CGFloat) -> URL? {
             ContinueShelf.coverURL(Self.leaf, node: node, api: api, widthClass: widthClass, scale: scale)
@@ -286,9 +403,64 @@ final class SceneStoreTests: XCTestCase {
         XCTAssertNil(neither)
     }
 
+    /// A server that says nothing, not even no: the card shows the copy of
+    /// the cover until the page comes.
+    func testTheCoverStandsInWhileTheServerIsSilent() async throws {
+        let device = device()
+        let answers = silentServer(Self.plain(.blue))
+        let cover = api.thumbURL(folder: Self.leaf, name: "1.jpg", w: 800)
+        keep(Self.plain(.red), for: cover, on: device)
+        let card = try show(SceneView(scenes: device.scenes, request: request(device, page: 1),
+                                      coverURL: cover))
+        let coverIsUp = await eventually(within: 20) {
+            (try? pixel(look(card))).map { $0.r > $0.b + 60 } ?? false
+        }
+        XCTAssertTrue(coverIsUp)
+        XCTAssertEqual(asked, ["/thumb/S/1/2.jpg?w=800"], "the cover is a copy, not a request")
+
+        answers.withLock { $0 = true }
+        let pageIsUp = await eventually(within: 20) {
+            (try? pixel(look(card))).map { $0.b > $0.r + 60 } ?? false
+        }
+        XCTAssertTrue(pageIsUp)
+        XCTAssertEqual(asked, ["/thumb/S/1/2.jpg?w=800"])
+    }
+
+    /// One of two cards with the same picture goes: the other still gets it.
+    func testAPictureIsMadeAsLongAsACardWaits() async throws {
+        let answers = silentServer(Self.plain(.blue))
+        let device = device()
+        let gone = Task { await scene(device, page: 1) }, stays = Task { await scene(device, page: 1) }
+        let isAsked = await eventually { asked.count == 1 }
+        XCTAssertTrue(isAsked)
+        gone.cancel()
+        await settle()
+        answers.withLock { $0 = true }
+        try assertColor(await stays.value, blue)
+        XCTAssertEqual(asked, ["/thumb/S/1/2.jpg?w=800"])
+    }
+
     // MARK: - Hidden works
 
-    func testAHiddenWorkHasNoCardAndNoRequest() async throws {
+    /// A library with the works Secret, hidden and read last, and Shown.
+    private struct Shelf {
+        let library: LibraryStore
+        let visibility: VisibilityStore
+        let progress: ReadingProgressStore
+
+        @MainActor var items: [ContinueShelf.Item] {
+            ContinueShelf.items(progress: progress, library: library, visibility: visibility,
+                                isOnline: true)
+        }
+
+        @MainActor func request(_ item: ContinueShelf.Item, _ device: Device) -> SceneStore.Request? {
+            device.scenes.request(leaf: item.path, page: item.entry.page,
+                                  node: library.node(at: item.path),
+                                  size: ContinueShelf.cardSize(.compact), scale: 3)
+        }
+    }
+
+    private func shelf() async -> Shelf {
         let page = Self.plain(.red)
         let tree = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes":
             ["Secret", "Shown"].map { name in
@@ -301,26 +473,24 @@ final class SceneStoreTests: XCTestCase {
         }
         let library = LibraryStore(api: api)
         await library.load()
-        defer {
-            try? FileManager.default.removeItem(at: FileManager.default
-                .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent(LibraryStore.snapshotFileName(host: "scene.test")))
-        }
+        try? FileManager.default.removeItem(at: FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(LibraryStore.snapshotFileName(host: "scene.test")))
         let visibility = VisibilityStore(apiProvider: { nil },
                                          cacheDir: root.appendingPathComponent("visibility"))
         visibility.testApply(owner: "o", revision: 1, roots: ["Secret"])
         let progress = ReadingProgressStore(scopeProvider: { [progressScope] in progressScope })
         progress.mergeRemote(path: "Secret", page: 1, total: 3, ts: 2)
         progress.mergeRemote(path: "Shown", page: 1, total: 3, ts: 1)
-        let device = device()
+        return Shelf(library: library, visibility: visibility, progress: progress)
+    }
 
+    func testAHiddenWorkHasNoCardAndNoRequest() async throws {
+        let shelf = await shelf(), device = device()
         func show() async -> [String] {
-            let items = ContinueShelf.items(progress: progress, library: library,
-                                            visibility: visibility, isOnline: true)
+            let items = shelf.items
             for item in items {
-                _ = await device.scenes.outcome(for: device.scenes.request(
-                    leaf: item.path, page: item.entry.page, node: library.node(at: item.path),
-                    size: ContinueShelf.cardSize(.compact), scale: 3))
+                _ = await device.scenes.outcome(for: shelf.request(item, device))
             }
             return items.map(\.path)
         }
@@ -329,9 +499,54 @@ final class SceneStoreTests: XCTestCase {
         XCTAssertEqual(asked.filter { $0.contains("Secret") }, [])
         XCTAssertEqual(asked.filter { $0.contains("Shown") }, ["/thumb/Shown/2.jpg?w=800"])
 
-        visibility.showAll = true
+        shelf.visibility.showAll = true
         let all = await show()
         XCTAssertEqual(all, ["Secret", "Shown"])
         XCTAssertEqual(asked.filter { $0.contains("Secret") }, ["/thumb/Secret/2.jpg?w=800"])
+    }
+
+    /// The cards of a shelf, as SwiftUI adds and removes them.
+    private struct Cards: View {
+        let shelf: Shelf
+        let device: Device
+        @ObservedObject var visibility: VisibilityStore
+
+        var body: some View {
+            VStack {
+                ForEach(shelf.items) { item in
+                    SceneView(scenes: device.scenes, request: shelf.request(item, device),
+                              coverURL: nil)
+                        .frame(width: 260, height: 146.25)
+                }
+            }
+        }
+    }
+
+    /// The hidden work's card asked for its picture and waits in line when
+    /// 全表示 is turned off: the request must not go out any more.
+    func testTurningShowAllOffStopsTheRequestInLine() async throws {
+        let shelf = await shelf(), device = device()
+        let answers = silentServer(Self.plain(.red))
+        StubURLProtocol.requests = []
+        let slots = ImagePipeline.networkConcurrency
+        for i in 0..<slots {
+            let url = api.thumbURL(folder: "Busy", name: "\(i).jpg", w: 400)
+            Task { _ = try? await device.pipeline.image(ImageRequest(url: url, target: .original)) }
+        }
+        let isBusy = await eventually { asked.count == slots }
+        XCTAssertTrue(isBusy)
+
+        shelf.visibility.showAll = true
+        _ = try show(Cards(shelf: shelf, device: device, visibility: shelf.visibility))
+        await settle(0.5)
+        XCTAssertEqual(asked.count, slots, "the cards wait for a free slot")
+        shelf.visibility.showAll = false
+        await settle(0.5)
+
+        answers.withLock { $0 = true }
+        let isShownAsked = await eventually { asked.contains("/thumb/Shown/2.jpg?w=800") }
+        XCTAssertTrue(isShownAsked, "the card that stays gets its picture")
+        await settle()
+        XCTAssertEqual(asked.filter { $0.contains("Secret") }, [])
     }
 }

@@ -8,8 +8,11 @@ struct SceneView: View {
     let request: SceneStore.Request?
     let coverURL: URL?
 
-    /// What came last. It stays up while the next page's picture is made.
+    /// What came last. It stays up while the next page's picture is made
+    /// from what is on the device.
     @State private var outcome: SceneStore.Outcome?
+    /// The device's copy of the cover, for as long as the server is asked.
+    @State private var waitingCover: UIImage?
 
     private struct LoadKey: Hashable {
         var id: String?
@@ -28,11 +31,19 @@ struct SceneView: View {
                 Theme.surface
                 RemoteImageView(url: coverURL, contentMode: .fit)
             case nil:
-                RemoteImageView(url: nil, contentMode: .fill)
+                if let waitingCover {
+                    Theme.surface
+                    Image(uiImage: waitingCover).resizable().aspectRatio(contentMode: .fit)
+                } else {
+                    RemoteImageView(url: nil, contentMode: .fill)
+                }
             }
         }
         .task(id: LoadKey(id: request?.id, networkEpoch: ImageRetry.shared.epoch)) {
-            let made = await scenes.outcome(for: request)
+            let made = await scenes.outcome(for: request, cover: coverURL) { cover in
+                waitingCover = cover
+                outcome = nil
+            }
             if !Task.isCancelled { outcome = made }
         }
     }
