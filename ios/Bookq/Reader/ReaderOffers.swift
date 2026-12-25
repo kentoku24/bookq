@@ -54,8 +54,12 @@ final class ReaderOffers {
         withheld = []
     }
 
-    /// Keeps `news` to be judged again.
-    func withhold(_ news: [ProgressSync.Record]) { withheld = news }
+    /// Keeps `news` to be judged again. An offer that is out of sight by now
+    /// is older than it, and does not come back in its place.
+    func withhold(_ news: [ProgressSync.Record]) {
+        withheld = news
+        if offered?.isOtherWork == true { offered = nil }
+    }
 
     /// Whether other books may be named by now.
     func nameOthers(_ may: Bool) {

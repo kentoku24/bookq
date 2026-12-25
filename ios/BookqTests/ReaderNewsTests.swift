@@ -141,6 +141,7 @@ final class ReaderNewsTests: XCTestCase {
             XCTAssertTrue(arrived)
             XCTAssertNil(session.elsewhere)
             serve(hidden: hidden, otherReadAt: ts)
+            StubURLProtocol.requests = []
             model.foregrounded()
             let isKnown = await eventually { self.model.visibility.isCurrent }
             XCTAssertTrue(isKnown)
@@ -148,6 +149,13 @@ final class ReaderNewsTests: XCTestCase {
             session.recheckOffers()
             XCTAssertEqual(session.elsewhere?.text,
                            isNamed ? "別の端末の続き: Other 2ページへ" : nil, "\(hidden)")
+            // The positions are asked for after the list. The next round's
+            // must not come as the answer to that, while the list is known.
+            let isAsked = await eventually {
+                StubURLProtocol.requests.contains { $0.request.url?.path == Self.positionsPath }
+            }
+            XCTAssertTrue(isAsked)
+            await model.progress.syncWithServer()   // joins the one that asked
             session.close()
         }
     }

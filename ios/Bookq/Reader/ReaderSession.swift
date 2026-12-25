@@ -931,8 +931,8 @@ final class ReaderSession {
 
     /// Tells the offers of a turn. A tap, a key or a jump is one at once; a
     /// finger can take the strip past the midpoint and back, so a swipe
-    /// counts where it lands — or where it is when the next move, a further
-    /// swipe or a new layout overtakes it. `isTurn` false: an offer led
+    /// counts where it lands — or where it is when the next move, the next
+    /// finger or a new layout overtakes it. `isTurn` false: an offer led
     /// there.
     private func rest(on s: Int, isTurn: Bool = true) {
         if isTurn, s != restingSpread { offers.turned(forward: s > restingSpread) }
@@ -987,12 +987,17 @@ final class ReaderSession {
 
     // MARK: - Engine callbacks
 
+    /// A finger takes hold of the strip. A swipe that is still sliding is
+    /// over: this is another one.
+    func engineWillBeginDragging() {
+        guard loadState == .ready else { return }
+        rest(on: currentSpread)
+    }
+
     /// The finger dragged the strip past the midpoint to spread `s`.
     func engineDidChangeSpread(_ s: Int, userInitiated: Bool) {
         guard let work, loadState == .ready, s != currentSpread,
               let first = work.spreads[safe: s]?.first else { return }
-        // One finger takes the strip no further than to the next spread.
-        if s != restingSpread { rest(on: currentSpread) }
         applyPosition(spread: s, page: first, in: work, hidesChrome: userInitiated)
         scheduleTurnStartEffects()
     }
