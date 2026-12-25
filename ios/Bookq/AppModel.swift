@@ -127,9 +127,17 @@ final class AppModel: ObservableObject {
     private(set) lazy var notes = ReaderNotesStore(
         scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
     /// Hidden-root state machine (browse/visibility.js equivalent).
-    private(set) lazy var visibility = VisibilityStore(
-        apiProvider: { [weak self] in self?.api },
-        scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" })
+    private(set) lazy var visibility: VisibilityStore = {
+        let store = VisibilityStore(
+            apiProvider: { [weak self] in self?.api },
+            scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
+            cacheDir: visibilityCache)
+        store.onJudged = { [weak self] in self?.closeWhatIsHidden() }
+        return store
+    }()
+    /// Asks before a folder is hidden or shown again.
+    private(set) lazy var visibilityPrompt = VisibilityPrompt(
+        visibility: visibility, apiProvider: { [weak self] in self?.api })
     /// Global search (search/facets.js equivalent) + local folder names.
     private(set) lazy var search = SearchModel(
         apiProvider: { [weak self] in self?.api },
@@ -179,9 +187,13 @@ final class AppModel: ObservableObject {
 
     /// What every API session is made from; tests answer for the server.
     private let network: URLSessionConfiguration
+    /// Where the hidden list is kept; nil = the app's own place.
+    private let visibilityCache: URL?
 
-    init(network: URLSessionConfiguration = .default) {
+    /// Both injectable for tests.
+    init(network: URLSessionConfiguration = .default, visibilityCache: URL? = nil) {
         self.network = network
+        self.visibilityCache = visibilityCache
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls

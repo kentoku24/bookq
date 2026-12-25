@@ -9,8 +9,9 @@ import Observation
 /// Read from `/api/v1/works` only while that order is chosen: once when it
 /// is chosen, and once for every tree that is new (`treeLoaded`). What
 /// could not be read is read when the tree is next answered; until then the
-/// dates read before stay in use, from the device after a relaunch. The
-/// lists are large: they are read, added up and written off the main actor.
+/// dates read before stay in use, from the device after a relaunch
+/// (`KeptWorks.arrivals`, there from the first screen on). The lists
+/// themselves are large and stay off the main actor.
 ///
 /// The dates of hidden works come from `?hidden=only`, which is read in
 /// 全表示モード only and never written to the device.
@@ -28,8 +29,7 @@ final class ArrivalDates {
 
     private struct Dates {
         var scope: String
-        /// nil until a list was read, from the device or the server.
-        var regular: ServerPathMap<Int>?
+        var regular: ServerPathMap<Int>
         var hidden: ServerPathMap<Int> = [:]
     }
     @ObservationIgnored private var dates: Dates?
@@ -57,8 +57,6 @@ final class ArrivalDates {
             self?.owed.insert(.hidden)
             self?.ask(.hidden)
         }
-        // Ahead of the first screen.
-        if isWanted() { _ = current() }
     }
 
     // MARK: - Dates
@@ -72,7 +70,7 @@ final class ArrivalDates {
         _ = revision
         let dates = current(), isListed = isListed, showAll = showAll
         return { path in
-            let regular = dates.regular?[path]
+            let regular = dates.regular[path]
             guard showAll || regular == nil, let hidden = dates.hidden[path], isListed(path)
             else { return regular }
             return max(hidden, regular ?? hidden)
@@ -83,22 +81,9 @@ final class ArrivalDates {
         let scope = works.scope
         if let dates, dates.scope == scope { return dates }
         if dates != nil { owed = Set(List.allCases) }
-        let unread = Dates(scope: scope)
-        dates = unread
-        Task { [weak self, works] in
-            let listing = await works.listing()
-            let arrivals = await Self.arrivals(of: listing)
-            // The server may have been faster.
-            guard let self, let arrivals, self.dates?.scope == scope, self.dates?.regular == nil
-            else { return }
-            self.dates?.regular = arrivals
-            self.revision += 1
-        }
-        return unread
-    }
-
-    private nonisolated static func arrivals(of listing: WorksListing?) async -> ServerPathMap<Int>? {
-        await Task.detached(priority: .userInitiated) { listing?.arrivals }.value
+        let kept = Dates(scope: scope, regular: works.arrivals)
+        dates = kept
+        return kept
     }
 
     // MARK: - Asking
@@ -129,11 +114,13 @@ final class ArrivalDates {
         owed.remove(list)
         asking[list] = (api, scope)
         Task { [weak self, works] in
-            var listing = try? await api.works(hiddenOnly: list == .hidden)
-            if list == .regular, let read = listing, self?.isCurrent(api, scope) == true {
-                listing = await works.keep(read, tag: api.worksETag())
+            let listing = try? await api.works(hiddenOnly: list == .hidden)
+            var arrivals: ServerPathMap<Int>?
+            if list == .hidden {
+                arrivals = await Task.detached { listing?.arrivals }.value
+            } else if let listing, self?.isCurrent(api, scope) == true {
+                arrivals = await works.keep(listing, tag: api.worksETag())
             }
-            let arrivals = await Self.arrivals(of: listing)
             self?.take(listing, arrivals, as: list, from: api, scope)
         }
     }
