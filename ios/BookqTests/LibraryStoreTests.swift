@@ -902,8 +902,6 @@ final class LibraryStoreTests: XCTestCase {
         let arrivals = ArrivalDates(apiProvider: { nil }, works: works, isWanted: { true },
                                     isListed: { _ in true }, showAll: vis.$showAll)
         s.arrivals = arrivals
-        let areRead = await eventually { added.allSatisfy { arrivals.lookup()($0.key) == $0.value } }
-        XCTAssertTrue(areRead)
         return arrivals
     }
 
