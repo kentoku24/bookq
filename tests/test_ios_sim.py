@@ -212,7 +212,7 @@ def test_prune_apply_prepares_the_standard_devices_before_deleting(simctl, capsy
     assert ios_sim.main(["prune", "--apply"]) == 0
     assert [c[:2] for c in simctl.changes] == [
         ("create", "iPad Pro 13-inch (M5)"), ("create", "iPhone Duo"),
-        ("delete", "OLD"), ("runtime", "delete")]
+        ("runtime", "delete"), ("delete", "OLD")]
     assert "iPhone 18 Pro (STD)" in capsys.readouterr().out
 
 
@@ -252,13 +252,21 @@ def test_prune_apply_refuses_while_parallel_test_clones_run(simctl, capsys, monk
     assert simctl.changes == []
 
 
-@pytest.mark.parametrize("boots_after, left", [("delete", 2), ("runtime", 1)])
-def test_prune_stops_when_a_simulator_boots_midway(simctl, monkeypatch, boots_after, left):
-    """端末を消した後と、ランタイムを 1 つ消した後のどちらで起動されても、次を消さない。"""
+def two_extra_runtimes(simctl):
     simctl.add_runtime("IMG-270", "iOS-27-0", "27.0", "24A434")
     simctl.add_runtime("IMG-271", "iOS-27-1", "27.1", "24A900")
-    simctl.add_device("iOS-27-0", "OLD", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-0", "OLD-270", "iPhone 18 Pro", IPHONE)
+    simctl.add_device("iOS-27-1", "OLD-271", "iPhone 18 Pro", IPHONE)
     simctl.add_device("iOS-27-2", "STD", "iPhone 18 Pro", IPHONE)
+
+
+@pytest.mark.parametrize("boots_after, kept", [
+    ("create", {"IMG-270", "OLD-270", "IMG-271", "OLD-271"}),  # 標準端末を用意した直後
+    ("runtime", {"IMG-271", "OLD-271"}),                       # 1 つ目のランタイムを消した直後
+])
+def test_prune_keeps_the_rest_when_a_simulator_boots_midway(simctl, monkeypatch, boots_after, kept):
+    """中止したときに、ランタイムだけ残って端末のデータが消えていることがないようにする。"""
+    two_extra_runtimes(simctl)
 
     def boot_midway(*args):
         out = simctl(*args)
@@ -268,7 +276,21 @@ def test_prune_stops_when_a_simulator_boots_midway(simctl, monkeypatch, boots_af
 
     monkeypatch.setattr(ios_sim, "simctl", boot_midway)
     assert ios_sim.main(["prune", "--apply"]) == 1
-    assert len({"IMG-270", "IMG-271"} & set(simctl.images)) == left
+    left = set(simctl.images) | {d["udid"] for devs in simctl.devices.values() for d in devs}
+    assert {x for x in left if x.endswith(("270", "271"))} == kept
+
+
+def test_prune_keeps_the_devices_when_the_runtime_cannot_be_deleted(simctl, monkeypatch):
+    two_extra_runtimes(simctl)
+
+    def refuse_runtime_delete(*args):
+        if args[:2] == ("runtime", "delete"):
+            raise subprocess.CalledProcessError(1, ["xcrun", "simctl", *args])
+        return simctl(*args)
+
+    monkeypatch.setattr(ios_sim, "simctl", refuse_runtime_delete)
+    assert ios_sim.main(["prune", "--apply"]) == 3
+    assert [c for c in simctl.changes if c[0] == "delete"] == []
 
 
 def test_prune_with_nothing_extra(simctl, capsys):

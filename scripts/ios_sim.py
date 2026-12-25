@@ -146,10 +146,10 @@ def prune(apply):
             print("  端末 %s (%s)" % (device["name"], device["udid"]))
         if apply:
             refuse_if_running()
+            # 端末は後で消す。先に消すと、ここで止まったときに端末のデータだけが失われる。
+            simctl("runtime", "delete", image["identifier"])
             for device in devices:
                 simctl("delete", device["udid"])
-            refuse_if_running()
-            simctl("runtime", "delete", image["identifier"])
     if not apply:
         print("端末のデータも消え、元に戻せません。消すとき: ./scripts/ios_sim.py prune --apply")
 
