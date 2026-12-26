@@ -80,6 +80,13 @@ final class AppModel: ObservableObject {
         if sort == .added { arrivals.chosen() }
     }
 
+    /// How much the volumes may take that the app keeps by itself; what is
+    /// too much now goes at once.
+    func chooseKeptGigabytes(_ gigabytes: Int) {
+        config.keptGigabytes = gigabytes
+        autoKeeper?.replan(atOnce: true)
+    }
+
     func browseAnchor(level: String) -> BrowseScrollAnchor? {
         browseScroll.anchor(level: level, scope: browseScope)
     }
@@ -149,7 +156,11 @@ final class AppModel: ObservableObject {
             apiProvider: { [weak self] in self?.api },
             scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
             cacheDir: visibilityCache)
-        store.onJudged = { [weak self] in self?.closeWhatIsHidden() }
+        store.onJudged = { [weak self] in
+            self?.closeWhatIsHidden()
+            self?.autoKeeper?.judged()
+            self?.courier?.resumeDownloads()
+        }
         return store
     }()
     /// Asks before a folder is hidden or shown again.
@@ -193,6 +204,14 @@ final class AppModel: ObservableObject {
     private var pairWatch: AnyCancellable?
     private let pairTransport: () -> PairTransporting
     private let clock: PairClock
+    /// The volumes the device keeps without being asked, and what fetches on
+    /// after the app has left the screen. From the first server on.
+    private(set) var autoKeeper: AutoKeeper?
+    private(set) var courier: Courier?
+    /// The app, all its windows together, is or was on the screen.
+    private var hasBeenOnScreen: Bool
+    /// The chapters the shared reader has been in since it opened.
+    private var pairedLeaves: ServerPathSet = []
     private(set) var api: BookqAPI?
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
@@ -231,18 +250,35 @@ final class AppModel: ObservableObject {
     private let network: URLSessionConfiguration
     /// Where the hidden list is kept; nil = the app's own place.
     private let visibilityCache: URL?
+    private let device: any DeviceState
+    private let transfers: (any PageTransfers)?
 
-    /// All injectable for tests.
+    /// The app's own, with the system's transfers. The system can start the
+    /// app only to tell about those, before there is a window.
+    static let shared = AppModel(device: SystemDevice(), transfers: BackgroundTransfers(),
+                                 isOnScreen: false)
+
+    /// All injectable for tests. Without a `device` nothing is fetched
+    /// unasked, without `transfers` nothing while the app is away.
+    /// `isOnScreen`: false until `appPhaseChanged` says so.
     init(network: URLSessionConfiguration = .default,
          visibilityCache: URL? = nil,
          auth: AuthManager = AuthManager(),
          pairTransport: @escaping () -> PairTransporting = { PairSocket() },
-         clock: PairClock = .live) {
+         clock: PairClock = .live,
+         device: (any DeviceState)? = nil,
+         transfers: (any PageTransfers)? = nil,
+         isOnScreen: Bool = true) {
         self.network = network
         self.visibilityCache = visibilityCache
         self.auth = auth
         self.pairTransport = pairTransport
         self.clock = clock
+        self.device = device ?? UnknownDevice()
+        self.transfers = transfers
+        hasBeenOnScreen = isOnScreen
+        // Nobody reads without a window, so a saved seat waits for one.
+        if !isOnScreen { pair.scenePhase(.background) }
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -297,7 +333,38 @@ final class AppModel: ObservableObject {
         // spec §6 gate: a download may only START while online — deletion
         // stays a local operation in every state.
         offline.onlineProvider = { [weak self] in self?.online.isOnline ?? false }
+        offline.mayTell = { [weak self] path in
+            guard let visibility = self?.visibility else { return false }
+            return visibility.showAll || !visibility.isHidden(path)
+        }
         previews.follow(offline)
+    }
+
+    private func startKeeping() {
+        guard autoKeeper == nil else { return }
+        let keeper = AutoKeeper(.init(
+            api: { [weak self] in self?.api },
+            library: { [weak self] in self?.library },
+            offline: offline, progress: progress, visibility: visibility,
+            facts: bookFacts, previews: previews, device: device,
+            isReady: { [weak self] in self?.phase == .ready },
+            isOnline: { [weak self] in self?.online.isOnline ?? false },
+            limit: { [weak self] in self?.config.keptBytes ?? 0 },
+            originalImages: { [weak self] in self?.config.originalImages ?? false }))
+        autoKeeper = keeper
+        offline.watcher = keeper
+        courier = Courier(.init(
+            api: { [weak self] in self?.api },
+            offline: offline, keeper: keeper, device: device, transfers: transfers,
+            time: BackgroundTime(),
+            isReady: { [weak self] in self?.phase == .ready },
+            isOnline: { [weak self] in self?.online.isOnline ?? false },
+            isShown: { [weak self] in self?.visibility.guardPath($0) == .allow },
+            refresh: { [weak self] in _ = await self?.auth.refreshAccessToken() },
+            isRefreshing: { [weak self] in self?.auth.isRefreshing ?? false },
+            originalImages: { [weak self] in self?.config.originalImages ?? false }))
+        if hasBeenOnScreen { courier?.comeForward() }
+        courier?.follow(online)
     }
 
     /// `BOOKQ_SERVER_URL` env var or `-serverURL <url>` argv pair, or nil.
@@ -349,7 +416,8 @@ final class AppModel: ObservableObject {
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
                 || key.hasPrefix(StripDepthStore.storagePrefix)
-                || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
+                || key == "originalImages" || key == "browseLayout" || key == "browseSort"
+                || key == AppConfig.keptGigabytesKey {
                 defaults.removeObject(forKey: key)
             }
         }
@@ -474,9 +542,11 @@ final class AppModel: ObservableObject {
         library.offline = offline
         library.online = online
         library.arrivals = arrivals
+        library.onTreeChanged = { [weak self] in self?.autoKeeper?.treeChanged() }
         library.titles.changed = { [weak self] in self?.search.matchFoldersAgain() }
         library.pollingSuspended = isReaderPresented
         self.library = library
+        startKeeping()
         syncImageScope()
         progress.attach(ProgressSync(api: api))
         notes.attach(ReaderStateSync(api: api))
@@ -680,12 +750,28 @@ final class AppModel: ObservableObject {
         pair.scenePhase(phase)
     }
 
+    /// The app came or went: the phase of all its windows together, which a
+    /// launch without one never reports.
+    func appPhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            hasBeenOnScreen = true
+            pair.scenePhase(.active)
+            courier?.comeForward()
+        case .background:
+            courier?.leave()
+        default:
+            break
+        }
+    }
+
     /// The presentation host reports cover on/off — the tree poll pauses
     /// while someone reads and resumes on dismiss (spec 7.1).
     func setReaderPresented(_ presented: Bool) {
         isReaderPresented = presented
         library?.pollingSuspended = presented
         readerPresentedChanges.send(presented)
+        if !presented { autoKeeper?.replan(atOnce: true) }
     }
 
     /// One-line toast; a newer notice replaces the older one and restarts
@@ -721,6 +807,7 @@ final class AppModel: ObservableObject {
             await search.loadFacets()
             if search.active { await search.search() }
             await progress.syncWithServer()
+            autoKeeper?.replan()
         }
         Task { await notes.syncWithServer() }
     }
@@ -779,7 +866,22 @@ final class AppModel: ObservableObject {
         return visibility.guardPath(path) == .allow
     }
 
+    /// Tells the keeper what is read in the shared reader: it saves no
+    /// position and is no `ReaderSession`, but its book is being read.
+    private func followPairedReader() {
+        guard pair.readerIsOpen else {
+            let left = Array(pairedLeaves)
+            pairedLeaves = []
+            if !left.isEmpty { autoKeeper?.readerLeft(left) }
+            return
+        }
+        guard pairWork == .shown, let page = pair.projection else { return }
+        let leaf = page.ref?.folder ?? page.chapterFolder
+        if pairedLeaves.insert(leaf) { autoKeeper?.readerEntered(leaf) }
+    }
+
     private func followPair() {
+        followPairedReader()
         visibilityPrompt.isSilenced = pair.isBlackedOut
         // Another page, or the same one once it comes back, is asked for.
         if missingPairPage != nil, pair.projection?.ref?.key != missingPairPage {
@@ -945,6 +1047,7 @@ final class AppModel: ObservableObject {
     /// hidden-root set.
     func serverURLChanged() {
         leavePair()
+        courier?.signedOut()
         auth.logout()
         closeReaderOfAnotherOwner()
         browseScroll.clear()
@@ -962,6 +1065,7 @@ final class AppModel: ObservableObject {
     /// `navPath` are kept: re-login returns `phase` to `.ready` and the
     /// still-set `openReader` re-presents the reader at its saved page.
     func sessionDidExpire() {
+        courier?.signedOut()
         guard phase == .ready else { return }
         askToSignIn()
     }
@@ -1011,6 +1115,7 @@ final class AppModel: ObservableObject {
         // off the screen still saves, to the account it was opened under.
         guard phase == .ready else { return }
         await progress.syncWithServer()
+        autoKeeper?.replan()
     }
 
     func didLogin() {
@@ -1043,6 +1148,7 @@ final class AppModel: ObservableObject {
 
     func logout() {
         leavePair()
+        courier?.signedOut()
         auth.logout()
         browseScroll.clear()
         // Drop decoded images and abort in-flight fetches — nothing

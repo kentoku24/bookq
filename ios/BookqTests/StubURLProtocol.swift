@@ -52,7 +52,7 @@ final class StubURLProtocol: URLProtocol {
         if let h = Self.asyncHandler {
             let req = request
             nonisolated(unsafe) let proto = self
-            Task {
+            answering = Task {
                 let r = await h(req)
                 proto.deliver(r, for: req)
             }
@@ -62,7 +62,9 @@ final class StubURLProtocol: URLProtocol {
             ?? Response(status: 500, body: Data("no stub".utf8)),
                 for: request)
     }
-    override func stopLoading() {}
+    /// Tells `asyncHandler` that nobody waits for its answer any more.
+    override func stopLoading() { answering?.cancel() }
+    private var answering: Task<Void, Never>?
 
     /// URLProtocolClient callbacks are thread-safe off the loading thread.
     private func deliver(_ r: Response, for req: URLRequest) {
@@ -130,7 +132,7 @@ final class StubURLProtocol: URLProtocol {
 /// the stub task and the test get there does not matter.
 final class AsyncGate: @unchecked Sendable {
     private let lock = NSLock()
-    private var cont: CheckedContinuation<Void, Never>?
+    private var waiting: [CheckedContinuation<Void, Never>] = []
     private var opened = false
 
     func wait() async {
@@ -141,7 +143,7 @@ final class AsyncGate: @unchecked Sendable {
                 c.resume()
                 return
             }
-            cont = c
+            waiting.append(c)
             lock.unlock()
         }
     }
@@ -149,9 +151,9 @@ final class AsyncGate: @unchecked Sendable {
     func resume() {
         lock.lock()
         opened = true
-        let c = cont
-        cont = nil
+        let all = waiting
+        waiting = []
         lock.unlock()
-        c?.resume()
+        for c in all { c.resume() }
     }
 }
