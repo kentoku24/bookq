@@ -258,7 +258,7 @@ struct OverviewView: View {
 
     /// A broken ratio would make `aspectRatio` collapse or explode the
     /// cell; fall back to the session's own default page shape.
-    private static func usableAspectRatio(_ ar: CGFloat) -> CGFloat {
+    static func usableAspectRatio(_ ar: CGFloat) -> CGFloat {
         guard ar.isFinite, ar > 0 else { return 0.7 }
         return min(max(ar, 0.2), 5)
     }

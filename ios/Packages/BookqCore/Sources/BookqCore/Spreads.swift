@@ -29,7 +29,8 @@ public enum Spreads {
 
     /// What counts about a page here.
     public struct Page: Equatable, Sendable {
-        /// `PageFacts.lean` and `PageFacts.join`.
+        /// `PageFacts.lean` and `PageFacts.join`, positive for the first
+        /// page of a pair (`PairEvidence.direction`).
         public var lean: Double
         public var join: Double
         /// Shares a face with no other page.
@@ -100,7 +101,8 @@ public enum Spreads {
                                   pageCount: Int) -> (set: [Int: PagePin], clear: [Int]) {
         let first = face.lowerBound
         if face.count == 2 {
-            return ([first: .together], [first - 1, first + 1].filter { $0 >= 0 })
+            return ([first: .together],
+                    [first - 1, first + 1].filter { $0 >= 0 && $0 < pageCount })
         }
         var set: [Int: PagePin] = [:]
         if first > 0 { set[first - 1] = .apart }

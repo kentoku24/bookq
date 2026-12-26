@@ -1,6 +1,9 @@
 /// What is known about the pages of a work that tells how they pair up, by
 /// global index. The long strips are known to `ReaderWork` by themselves.
 public struct PairEvidence: Equatable, Sendable {
+    /// How the book is read. The server measures every page as one of a book
+    /// that opens to the right.
+    public var direction: ReadingDirection
     /// Lean and join (`PageFacts`) where the server measured any.
     private var measured: [Int: Spreads.Page] = [:]
     /// First pages of volumes. A cover stands alone; the first page of a
@@ -11,7 +14,9 @@ public struct PairEvidence: Equatable, Sendable {
     /// The reader's corrections; each speaks about its page and the next.
     public var pins: [Int: PagePin] = [:]
 
-    public init() {}
+    public init(direction: ReadingDirection = .rightToLeft) {
+        self.direction = direction
+    }
 
     /// What `/api/v1/book` says about how chapter `c` of `work` pairs up. The
     /// shapes of the pages are not taken from it: the app may know them
@@ -43,6 +48,12 @@ public struct PairEvidence: Equatable, Sendable {
 
     func page(_ page: Int) -> Spreads.Page {
         var known = measured[page] ?? .init()
+        if direction == .leftToRight {
+            // The first page of a pair is the left-hand one there. The join
+            // compares the edges that then lie outside: it says nothing.
+            known.lean = -known.lean
+            known.join = 0
+        }
         known.isLone = doublePages.contains(page)
         return known
     }

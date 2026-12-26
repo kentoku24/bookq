@@ -24,6 +24,28 @@ final class SpreadsTests: XCTestCase {
         }
     }
 
+    private func drawnVolumes() throws -> [Drawn] {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures/spreads", withExtension: "json"))
+        let books = try JSONDecoder().decode([Drawn].self, from: Data(contentsOf: url))
+        XCTAssertEqual(books.count, 77)
+        return books
+    }
+
+    /// The pairs of a volume as the reader has them, from the answer of
+    /// `/api/v1/book` on.
+    private func pairsInReader(_ facts: [PageFacts], read direction: ReadingDirection) -> [[Int]] {
+        let work = ReaderWork.assemble(
+            clickedPath: "V",
+            chapters: [ReaderChapter(name: "V", fullPath: "V",
+                                     images: facts.map { PageRef(name: $0.name, folder: "V") })],
+            pageMode: .spread)
+        var evidence = PairEvidence(direction: direction)
+        evidence.learn(from: BookFacts(path: "V", pages: facts), chapter: 0, of: work)
+        evidence.doublePages = Set(facts.indices.filter { facts[$0].isDoublePage })
+        return work.regrouped(longStrips: Set(facts.indices.filter { facts[$0].isLongStrip }),
+                              evidence: evidence).spreads
+    }
+
     private func pages(_ facts: [PageFacts]) -> [Spreads.Page] {
         facts.map { .init(lean: $0.lean, join: $0.join, isLone: $0.isDoublePage || $0.isLongStrip) }
     }
@@ -41,15 +63,47 @@ final class SpreadsTests: XCTestCase {
     }
 
     func testVolumesPairTheWayTheyWereDrawn() throws {
-        let url = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures/spreads", withExtension: "json"))
-        let books = try JSONDecoder().decode([Drawn].self, from: Data(contentsOf: url))
-        XCTAssertEqual(books.count, 77)
-        for book in books {
+        for book in try drawnVolumes() {
             XCTAssertEqual(book.pages.count, book.sides.count, book.book)
-            let facts = book.pages.map {
-                PageFacts(name: "", width: $0.w, height: $0.h, lean: $0.lean ?? 0, join: $0.join ?? 0)
+            let facts = book.pages.enumerated().map { i, page in
+                PageFacts(name: "\(i)", width: page.w, height: page.h,
+                          lean: page.lean ?? 0, join: page.join ?? 0)
             }
             XCTAssertEqual(pairs(pages(facts)), book.pairs, book.book)
+            XCTAssertEqual(pairsInReader(facts, read: .rightToLeft), book.pairs, book.book)
+        }
+    }
+
+    /// Read from left to right the first page of a pair is the left-hand one.
+    func testABookThatOpensToTheLeftPairsByItsOwnHands() throws {
+        // The cover, then left, right, left, right … with a numbered corner.
+        func leaning(_ first: Double, join: Double) -> [PageFacts] {
+            (0..<9).map {
+                PageFacts(name: "\($0)", width: 1000, height: 1422,
+                          lean: $0 == 0 ? 0 : $0.isMultiple(of: 2) ? -first : first, join: join)
+            }
+        }
+        let drawn = [[0], [1, 2], [3, 4], [5, 6], [7, 8]]
+        XCTAssertEqual(pairsInReader(leaning(-1.5, join: 0), read: .leftToRight), drawn)
+        XCTAssertEqual(pairsInReader(leaning(1.5, join: 0), read: .rightToLeft), drawn)
+        XCTAssertEqual(pairsInReader(leaning(-1.5, join: 0), read: .rightToLeft),
+                       [[0], [1], [2, 3], [4, 5], [6, 7], [8]])
+        // The edges that the server compared lie outside: chance.
+        var chance = leaning(-1.5, join: 0)
+        for i in stride(from: 2, to: 9, by: 2) { chance[i].join = 4 }
+        XCTAssertEqual(pairsInReader(chance, read: .leftToRight), drawn)
+
+        // Any volume, drawn for the other hand.
+        for book in try drawnVolumes() {
+            func facts(isMirrored: Bool) -> [PageFacts] {
+                book.pages.enumerated().map { i, page in
+                    PageFacts(name: "\(i)", width: page.w, height: page.h,
+                              lean: (page.lean ?? 0) * (isMirrored ? -1 : 1),
+                              join: isMirrored ? page.join ?? 0 : 0)
+                }
+            }
+            XCTAssertEqual(pairsInReader(facts(isMirrored: true), read: .leftToRight),
+                           pairsInReader(facts(isMirrored: false), read: .rightToLeft), book.book)
         }
     }
 

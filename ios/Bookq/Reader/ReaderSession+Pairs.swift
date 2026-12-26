@@ -104,8 +104,9 @@ extension ReaderSession {
         var edits: [(key: String, value: JSONValue?)] = fix.set.map {
             (PageNote.pin.key(for: page($0)), .string($1.rawValue))
         }
-        edits += fix.clear.filter { $0 < chapter.count && notes.value(.pin, of: page($0)) != nil }
-            .map { (PageNote.pin.key(for: page($0)), nil) }
+        // Also where this device knows of none: an older one that another
+        // device made would arrive later and contradict this choice.
+        edits += fix.clear.map { (PageNote.pin.key(for: page($0)), nil) }
         for (i, pin) in fix.set { evidence.pins[chapter.lowerBound + i] = pin }
         for i in fix.clear { evidence.pins[chapter.lowerBound + i] = nil }
         engine?.resetZoom(animated: false)

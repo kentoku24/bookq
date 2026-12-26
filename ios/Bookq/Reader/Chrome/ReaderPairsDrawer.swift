@@ -45,7 +45,10 @@ struct ReaderPairsDrawer: View {
         return VStack(spacing: Self.spacing) {
             GeometryReader { proxy in
                 let gap = ReaderSession.pageGap(scale: displayScale)
-                let ratios = pages.map(ratio(ofPage:))
+                // A long strip would be a line one point wide.
+                let ratios = pages.map {
+                    OverviewView.usableAspectRatio(session.aspectRatio(ofPage: $0))
+                }
                 let fit = ReaderWork.spreadFit(ars: ratios, gap: gap, in: proxy.size)
                 HStack(spacing: gap) {
                     ForEach(Array(zip(pages, ratios)), id: \.0) { page, ratio in
@@ -69,10 +72,5 @@ struct ReaderPairsDrawer: View {
         .frame(maxWidth: .infinity)
         .opacity(choice.isCurrent ? 1 : 0.75)
         .contentShape(Rectangle())
-    }
-
-    private func ratio(ofPage page: Int) -> CGFloat {
-        let ratio = session.aspectRatio(ofPage: page)
-        return ratio.isFinite && ratio > 0 ? ratio : ReaderSession.defaultAspectRatio
     }
 }

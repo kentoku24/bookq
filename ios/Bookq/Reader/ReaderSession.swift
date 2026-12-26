@@ -520,7 +520,7 @@ final class ReaderSession {
 
         strips.reset()
         strips.screen = viewport
-        evidence = PairEvidence()
+        evidence = PairEvidence(direction: prefs.direction)
         var assembled = ReaderWork.assemble(clickedPath: path, chapters: chapters,
                                             pageMode: pageMode)
         guard !assembled.spreads.isEmpty else {
@@ -825,13 +825,12 @@ final class ReaderSession {
     }
 
     /// Direction lives in preferences (`applyDirection` also flips the tap
-    /// side); the strip is rebuilt because spread 0 changes ends.
+    /// side); the strip is rebuilt because spread 0 changes ends, and the
+    /// pages pair up anew because left-hand ones come first now, or last.
     func setDirection(_ direction: ReadingDirection) {
         prefs.applyDirection(direction)
-        guard loadState == .ready else { return }
-        engine?.reloadLayout(scrollTo: currentSpread)
-        prefetchAround()
-        publishExternal()
+        evidence.direction = direction
+        regroup(atOnce: true)
     }
 
     func setLandscapePeek(_ on: Bool) {
@@ -919,7 +918,8 @@ final class ReaderSession {
     }
 
     /// Something was learned that tells which pages stand alone or together:
-    /// groups the spreads anew around the page being read, or around `page`.
+    /// groups the spreads anew around the page being read, or around `page`,
+    /// the first of a pair that the reader chose.
     /// Under a finger, a running turn or a zoom that waits for the landing,
     /// unless it has to be `atOnce`.
     func regroup(around page: Int? = nil, atOnce: Bool = false) {
@@ -927,8 +927,10 @@ final class ReaderSession {
               atOnce || engine?.isMoving != true else { return }
         let rebuilt = regrouped(old)
         show(rebuilt, at: page ?? currentIdx)
+        if page != nil { noted?.isChosen = true }
         if endReached, !rebuilt.isLastSpread(currentSpread) { dismissEndCard() }
-        if rebuilt.spreads != old.spreads {
+        if rebuilt.spreads != old.spreads
+            || rebuilt.evidence.direction != old.evidence.direction {
             engine?.reloadLayout(scrollTo: currentSpread)
         } else if rebuilt.longStrips != old.longStrips {
             engine?.pageGeometryChanged()
@@ -958,6 +960,8 @@ final class ReaderSession {
             guard !work.isLastSpread(currentSpread) else {
                 if !endReached {
                     withAnimation(.easeOut(duration: 0.2)) { endReached = true }
+                    // Also when the last page came up without a turn.
+                    saveNow()
                 }
                 edgeHaptic()
                 return
@@ -1050,7 +1054,7 @@ final class ReaderSession {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
         rest(on: currentSpread)
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
-                      isJump: isJump)
+                      isJump: isJump, isTurn: isTurn)
         rest(on: s, isTurn: isTurn)
         // The resume point follows the counter from the turn's start, as the
         // web's snapTo does: waiting for the strip to settle let a process
@@ -1082,8 +1086,11 @@ final class ReaderSession {
     /// (tap, key, swipe) points the heading the way it went; a jump reads
     /// on forward.
     private func applyPosition(spread s: Int, page idx: Int, in work: ReaderWork,
-                               hidesChrome: Bool, isJump: Bool = false) {
+                               hidesChrome: Bool, isJump: Bool = false, isTurn: Bool = true) {
         let previousChapter = work.chapterInfo(at: currentIdx).chapterIdx
+        let chapter = work.chapterInfo(at: idx).chapterIdx
+        // The chapter may have ended with a chosen pair, which saved nothing.
+        if isTurn, chapter != previousChapter, noted?.isChosen == true { saveNow() }
         strips.turn(to: idx, place: !isJump && s < currentSpread ? .end : .start)
         if isJump {
             prefetchHeading = .forward
@@ -1094,7 +1101,6 @@ final class ReaderSession {
         currentIdx = idx
         dismissEndCard()
         if hidesChrome { setChromeVisible(false) }
-        let chapter = work.chapterInfo(at: idx).chapterIdx
         if work.isCrossChapter, chapter != previousChapter,
            let name = work.chapters[safe: chapter]?.name {
             announceChapter(name)
@@ -1403,10 +1409,11 @@ final class ReaderSession {
     /// The position the reader opened at, followed another device to or last
     /// saved, and the stored entry's time then. `regrouped`: a layout change
     /// alone has moved it to the first page of its spread since, so it is not
-    /// the saved page. nil: 「戻る」 was tapped, and the page it leads to is
+    /// the saved page. `isChosen`: that spread is a pair of the reader's own
+    /// choice. nil: 「戻る」 was tapped, and the page it leads to is
     /// saved whatever is stored.
     @ObservationIgnored
-    private var noted: (position: Position, storedAt: Int?, regrouped: Bool)?
+    private var noted: (position: Position, storedAt: Int?, regrouped: Bool, isChosen: Bool)?
 
     private func position(in work: ReaderWork) -> Position? {
         guard work.isCrossChapter else {
@@ -1418,8 +1425,13 @@ final class ReaderSession {
         }
     }
 
+    private var isChapterEndOnScreen: Bool {
+        guard let work, let last = work.spreads[safe: work.spreadOf(currentIdx)]?.last else { return false }
+        return work.pages(ofChapter: work.chapterInfo(at: last).chapterIdx).last == last
+    }
+
     private func notePosition(_ position: Position) {
-        noted = (position, deps.progress.entries[position.path]?.ts, false)
+        noted = (position, deps.progress.entries[position.path]?.ts, false, false)
     }
 
     /// The reader has not moved since `noted`, and saving would still write
@@ -1428,12 +1440,14 @@ final class ReaderSession {
     /// or — in a book that gained or lost pages since, or has others on the
     /// device it followed — over the position it was opened from. The page
     /// that merely stayed open must not become the newest. (A book opened
-    /// from its start is meant to lose its position.)
+    /// from its start is meant to lose its position.) Choosing a pair is no
+    /// move either, unless it brought up the last page: then the chapter is
+    /// read to its end, as after a turn.
     private func isUnmoved(at position: Position) -> Bool {
         guard let noted, noted.position == position else { return false }
         let stored = deps.progress.entries[position.path]
         if stored?.ts != noted.storedAt { return true }
-        guard let stored else { return false }
+        guard let stored, !(noted.isChosen && isChapterEndOnScreen) else { return false }
         return noted.regrouped || (!startFromBeginning
             && (stored.page != position.page || stored.total != position.total))
     }

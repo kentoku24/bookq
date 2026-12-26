@@ -123,6 +123,8 @@ final class PreviewServer: Sendable {
         var chapters: [(leaf: String, pages: Int)]
         /// Pages that are not `pageSize`, by number inside their chapter.
         var sizes: [Int: CGSize] = [:]
+        /// `lean` of the pages, by number in the volume.
+        var leans: [Int: Double] = [:]
 
         init(_ path: String, chapters: [(leaf: String, pages: Int)]) {
             self.path = path
@@ -209,6 +211,8 @@ final class PreviewServer: Sendable {
                         return ["n": Self.name(page), "v": "1", "w": Int(size.width),
                                 "h": Int(size.height)] as [String: Any]
                     }
+                }.enumerated().map { number, page in
+                    page.merging(["lean": volume.leans[number] ?? 0]) { $1 }
                 }])
         case "/api/v1/book-previews":
             guard let book else { return missing }
