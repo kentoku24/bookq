@@ -55,6 +55,8 @@ final class Courier {
         var isShown: (String) -> Bool
         /// Renews the sign-in, which lasts an hour.
         var refresh: () async -> Void
+        /// Somebody has asked for that, and there is no answer yet.
+        var isRefreshing: () -> Bool
         var originalImages: () -> Bool
         var sleep: (TimeInterval) async -> Void = {
             try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
@@ -65,8 +67,14 @@ final class Courier {
     static let handOverAt: TimeInterval = 10
     /// … with this much it no longer waits for the one under way, …
     private static let lastCall: TimeInterval = 5
-    /// … and with this much not for the sign-in either.
+    /// … and with this much for nothing at all before it hands over.
     private static let last: TimeInterval = 3
+    /// With less time left it does not ask for a new sign-in: the server
+    /// forgets the old one at once, so an answer that comes too late leaves
+    /// nobody signed in.
+    static let renewAt: TimeInterval = 15
+    /// It waits for that answer until this much is left.
+    private static let atTheEnd: TimeInterval = 1
     /// How often it looks whether what it waits for is over.
     private static let look: TimeInterval = 0.1
 
@@ -117,8 +125,16 @@ final class Courier {
     /// Changes when the app comes, goes or is signed out: what began before
     /// must not go on.
     private var turn = 0
-    /// The turn in which the sign-in was last renewed.
-    private var renewed = 0
+    /// Renewals of the sign-in that were asked for here.
+    private var renewals = 0
+    /// How often requests of downloads are being taken back.
+    private var takeBacks = 0
+    /// How often each download was taken up since the app is back and the
+    /// server in reach.
+    private var resumes: ServerPathMap<Int> = [:]
+    /// A server that is well but never gives what a download asks for is not
+    /// asked forever.
+    private static let mostResumes = 3
     private var recall: Task<Void, Never>?
     /// Downloads held back before their next page.
     private var parked: [CheckedContinuation<Void, Never>] = []
@@ -149,6 +165,8 @@ final class Courier {
             wasOffline = false
             // Told before the state is set.
             Task {
+                // What failed since then failed because nobody answered.
+                if isBack { self.resumes = [:] }
                 self.deps.keeper.replan(atOnce: isBack)
                 self.resumeDownloads()
             }
@@ -178,14 +196,19 @@ final class Courier {
         let turn = turn
         note()
         deps.time.begin()
+        renewSignIn()
         Task {
             await recall?.value
-            while self.turn == turn, isFetching, deps.time.left > Self.lastCall {
-                await deps.sleep(Self.look)
-            }
+            await wait(turn, until: Self.lastCall) { isFetching }
             if self.turn == turn { await handOver(turn) }
+            await wait(turn, until: Self.atTheEnd) { isRenewing }
             if self.turn == turn { deps.time.end() }
         }
+    }
+
+    /// Waits while `isOpen`, and until only `last` seconds are left.
+    private func wait(_ turn: Int, until last: TimeInterval, while isOpen: () -> Bool) async {
+        while self.turn == turn, isOpen(), deps.time.left > last { await deps.sleep(Self.look) }
     }
 
     /// Notes what is under way, before anything that takes time: the line can
@@ -227,16 +250,21 @@ final class Courier {
         return ((mine + kept.volumes).filter { leaves.insert($0.leaf) }, kept.pages)
     }
 
-    /// Renews the sign-in if the server answers in time. If not, the one at
-    /// hand goes along: the transfers wait for the line, and it may still
-    /// hold by then. When it does not, they end like any that are refused.
-    private func renewSignIn(_ turn: Int) async {
+    /// An answer is out that must not be missed, whoever asked.
+    var isRenewing: Bool { renewals > 0 || deps.isRefreshing() }
+
+    /// Renews the sign-in for the transfers, as soon as the app has left: the
+    /// answer must get here before the system stops the app. Without one, the
+    /// sign-in at hand goes along: the transfers wait for the line, and it may
+    /// still hold by then. When it does not, they end like any that are
+    /// refused.
+    private func renewSignIn() {
+        guard deps.transfers != nil, mayHandOver(turn), deps.time.left >= Self.renewAt,
+              !offline.downloading.isEmpty || !load().volumes.isEmpty else { return }
+        renewals += 1
         Task {
             await deps.refresh()
-            renewed = max(renewed, turn)
-        }
-        while renewed != turn, self.turn == turn, deps.time.left > Self.last {
-            await deps.sleep(Self.look)
+            renewals -= 1
         }
     }
 
@@ -244,11 +272,17 @@ final class Courier {
         guard let transfers = deps.transfers, mayHandOver(turn) else { return }
         isHandingOver = true
         // No page is fetched twice, and none fails when the app is stopped
-        // with its request out.
+        // with its request out. One that does not end, because it waits for
+        // the sign-in itself, must not keep the rest from going.
         deps.keeper.takeBackRequest()
-        await offline.takeBackRequests()
+        takeBacks += 1
+        Task {
+            await offline.takeBackRequests()
+            takeBacks -= 1
+        }
+        await wait(turn, until: Self.last) { takeBacks > 0 }
         guard mayHandOver(turn), !load().volumes.isEmpty else { return }
-        await renewSignIn(turn)
+        await wait(turn, until: Self.last) { isRenewing }
         let free = await deps.device.freeSpace()
         guard mayHandOver(turn) else { return }
 
@@ -312,6 +346,7 @@ final class Courier {
         isAway = false
         isHandingOver = false
         isRefused = false
+        resumes = [:]
         turn += 1
         let turn = turn
         let recall = callOff()
@@ -332,12 +367,27 @@ final class Courier {
         else { return }
         for owed in order?.downloads ?? []
         where !offline.downloading.contains(owed.path) && deps.isShown(owed.path) {
-            // Once only: what fails from here on has failed.
-            settle(owed.path)
             let leaves = owed.leaves.filter { !deps.keeper.isDeleted($0) }
-            guard leaves.contains(where: { !offline.isFullyDownloaded(leaf: $0) }) else { continue }
+            guard leaves.contains(where: { !offline.isFullyDownloaded(leaf: $0) }) else {
+                settle(owed.path)
+                continue
+            }
+            guard resumes[owed.path, default: 0] < Self.mostResumes else {
+                giveUp(owed.path)
+                continue
+            }
+            // It stays noted until the server has answered it: that the app
+            // is online can be what it was before it left.
             offline.download(path: owed.path, leaves: leaves)
+            if offline.downloading.contains(owed.path) { resumes[owed.path, default: 0] += 1 }
         }
+    }
+
+    /// The download is not taken up again.
+    private func giveUp(_ path: String) {
+        guard isOwed(path) else { return }
+        settle(path)
+        offline.tellFailure(of: path)
     }
 
     /// The download no longer needs to be taken up.
@@ -424,7 +474,12 @@ extension Courier: OfflineStoreCarrier {
     func downloadStopped(_ path: String) { settle(path) }
 
     func downloadEnded(_ path: String, hasFailed: Bool) {
-        if !hasFailed { settle(path) }
+        if !hasFailed {
+            settle(path)
+        } else if isOnScreen, deps.isOnline(), resumes[path] != nil {
+            // It was taken up again, and the server is there and refuses.
+            giveUp(path)
+        }
         resumeDownloads()
     }
 

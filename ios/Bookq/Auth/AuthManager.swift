@@ -185,6 +185,9 @@ final class AuthManager: ObservableObject {
     /// server can hold it for the full request timeout) must not stall or
     /// fail the new session's refresh.
     private var refreshTask: (epoch: Int, task: Task<String?, Never>)?
+    /// An exchange is out. Its answer holds the only refresh token there is:
+    /// the server forgot the old one when it was asked.
+    var isRefreshing: Bool { refreshTask != nil }
 
     /// Bumped on every credential replace/clear (logout, login, testSeed).
     /// An exchange suspended across one of those must not write the old

@@ -10,7 +10,8 @@ final class DownloadWalkTests: XCTestCase {
     override func setUp() async throws { StubURLProtocol.reset() }
     override func tearDown() async throws { StubURLProtocol.reset() }
 
-    /// A download the user started is never lost, never begins by itself
+    /// A download the user started is never lost, but for a failure on the
+    /// screen after the server has answered there; it never begins by itself
     /// once it was stopped or deleted, and no page is fetched twice at once.
     func testTheUsersDownloadInEveryOrder() async throws {
         // Six reach: leave, time is up, two pages arrive, back, the first
@@ -81,6 +82,8 @@ private final class Walk {
     private var harness: KeepingHarness
     private var past: [KeepingHarness] = []
     private var isAway = false
+    /// What the server had answered when the app last came to the screen.
+    private var answeredBefore = 0
     /// The user does not want it any more, since so many requests.
     private var given: (up: String, requests: Int)?
     private var told: [String?] = []
@@ -115,9 +118,13 @@ private final class Walk {
         }
         await rest()
         for move in moves where canCome(move) {
-            make(move)
+            let mayFail = isFailure(move), before = failures
+            await make(move)
             await rest()
             await look(after: move)
+            if failures > before, !mayFail {
+                problems.append("\(move.rawValue) ended it, and it must go on")
+            }
         }
         let next = Move.allCases.filter(canCome)
         await finish()
@@ -126,6 +133,16 @@ private final class Walk {
         server.close()
         return (next, problems)
     }
+
+    /// Whether this may end a download: a request fails while somebody looks
+    /// at the app, and the server has answered since they do. What fails
+    /// while the app is away, or before the first answer after that, comes
+    /// from the app having been away.
+    private func isFailure(_ move: Move) -> Bool {
+        (move == .fail || move == .lineBreaks) && !isAway && server.answered > answeredBefore
+    }
+
+    private var failures: Int { told.filter { $0 == "DL失敗" }.count }
 
     private func canCome(_ move: Move) -> Bool {
         let offline = harness.offline
@@ -143,7 +160,7 @@ private final class Walk {
         }
     }
 
-    private func make(_ move: Move) {
+    private func make(_ move: Move) async {
         switch move {
         case .leave:
             isAway = true
@@ -153,7 +170,11 @@ private final class Walk {
             harness.time.left = 4
         case .back:
             isAway = false
+            answeredBefore = server.answered
             harness.courier.comeForward()
+            // Whether the server is still there takes the app a while to
+            // find out: until then it believes what was so when it left.
+            await rest()
             harness.online.foregrounded()
         case .lineBreaks:
             server.isReachable = false
@@ -226,9 +247,9 @@ private final class Walk {
     }
 
     private func finish() async {
+        let before = failures
         server.open()
-        if isAway { make(.back) } else { harness.online.retry() }
-        let failures = { self.told.filter { $0 == "DL失敗" }.count }
+        if isAway { await make(.back) } else { harness.online.retry() }
         if let given {
             await rest()
             if requests > given.requests { problems.append("\(given.up), it began by itself") }
@@ -240,13 +261,14 @@ private final class Walk {
                 // Nobody is told that the volume waits after a failure.
                 if self.kind == .unasked { self.harness.clock.advance(by: 60) }
                 return self.harness.offline.downloading.isEmpty
-                    && (self.harness.isWhole(Self.leaf) || failures() > 0)
+                    && (self.harness.isWhole(Self.leaf) || self.failures > 0)
             }
             await rest()
+            // `go` has looked at whether it may have failed until now.
             let isWhole = harness.isWhole(Self.leaf)
-            if failures() != (isWhole ? 0 : 1) {
+            if failures != (isWhole ? 0 : 1) || failures > before {
                 problems.append("\(harness.files(Self.leaf).count) of 3 pages are here,"
-                                + " and a failure was told \(failures()) times")
+                                + " and a failure was told \(failures) times")
             }
         }
         if !transfers.active.isEmpty { problems.append("the system still fetches") }
@@ -264,6 +286,7 @@ private final class WalkServer: Sendable {
         var isReachable = true
         var isOpen = false
         var asked = 0
+        var answered = 0
         var held: [Held] = []
     }
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
@@ -287,6 +310,8 @@ private final class WalkServer: Sendable {
     var held: [String] { state.withLockUnchecked { $0.held.map(\.page) } }
     /// How many pages the app has asked for.
     var asked: Int { state.withLockUnchecked { $0.asked } }
+    /// How many lists and pages it was given.
+    var answered: Int { state.withLockUnchecked { $0.answered } }
 
     /// Out of reach, whatever is out fails at once.
     var isReachable: Bool {
@@ -326,11 +351,12 @@ private final class WalkServer: Sendable {
 
     private func answer(_ request: URLRequest) async -> StubURLProtocol.Response {
         let path = request.url!.path
-        guard path.hasPrefix("/view/") else {
-            return isReachable ? answers(request) : .init(status: 503, body: Data())
-        }
-        let status = await wait(String(path.dropFirst("/view/".count)))
-        return status == 200 ? answers(request) : .init(status: status, body: Data())
+        let isPage = path.hasPrefix("/view/")
+        let status = isPage ? await wait(String(path.dropFirst("/view/".count)))
+            : isReachable ? 200 : 503
+        guard status == 200 else { return .init(status: status, body: Data()) }
+        if isPage || path == "/api/v1/images" { state.withLockUnchecked { $0.answered += 1 } }
+        return answers(request)
     }
 
     private func wait(_ page: String) async -> Int {

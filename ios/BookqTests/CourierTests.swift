@@ -325,15 +325,20 @@ final class CourierTests: XCTestCase {
                 harness.offline.download(path: "mine", leaves: ["mine"])
                 let isUnderway = await eventually { harness.hits("mine", "p1") == 1 }
                 XCTAssertTrue(isUnderway, what)
+                if ending == "nothing answers" { harness.refresh = { await renewal.wait() } }
                 harness.courier.leave()
                 XCTAssertEqual(noted(harness), ["mine"], "\(what): before anything can happen")
                 switch ending {
                 case "nothing answers":
-                    harness.refresh = { await renewal.wait() }
                     harness.time.left = 4
                     await settle(0.05)
                     XCTAssertEqual(harness.transfers.all.count, 0, "\(what): it waits for the sign-in")
                     harness.time.left = 2
+                    let isHandedOver = await eventually { harness.transfers.pages == missing }
+                    XCTAssertTrue(isHandedOver, what)
+                    await settle(0.05)
+                    XCTAssertTrue(harness.time.isRunning, "\(what): the answer can still come")
+                    harness.time.left = 1
                 case "the page fails":
                     out.resume()
                 default:
@@ -414,6 +419,272 @@ final class CourierTests: XCTestCase {
         XCTAssertTrue(isOver)
         XCTAssertEqual(harness.transfers.pages, ["mine/p0.jpg", "mine/p1.jpg"])
         out.resume()
+    }
+
+    /// The server forgets the old sign-in when it is asked for a new one. So
+    /// it is asked while an answer can be expected, and the app stays until
+    /// it has it.
+    func testTheAnswerToARenewalIsNotMissed() async throws {
+        let harness = try await waiting(pages: 3)
+        let answer = AsyncGate()
+        harness.refresh = { await answer.wait() }
+        harness.courier.leave()
+        await settle(0.05)
+        XCTAssertEqual(harness.renewals, 1, "at once, not when the time is up")
+        XCTAssertEqual(harness.transfers.all.count, 0)
+        harness.time.left = 2
+        let isHandedOver = await eventually { harness.transfers.all.count == 3 }
+        XCTAssertTrue(isHandedOver)
+        await settle(0.05)
+        XCTAssertTrue(harness.time.isRunning, "stopped now, nobody would be signed in")
+        answer.resume()
+        let isOver = await eventually { !harness.time.isRunning }
+        XCTAssertTrue(isOver)
+        XCTAssertEqual(harness.renewals, 1)
+
+        // Too late to hear of it: the sign-in at hand has to do.
+        for (left, renewals) in [(14.9, 0), (15, 1)] {
+            let late = try await waiting(pages: 3)
+            late.time.left = left
+            await leave(late)
+            XCTAssertEqual(late.renewals, renewals, "\(left) s left")
+            XCTAssertEqual(late.transfers.all.count, 3, "\(left) s left")
+        }
+        // Nothing is to be handed over.
+        let idle = device([(path: "book", pages: 3)])
+        idle.showEverything()
+        await idle.library.load()
+        await leave(idle)
+        XCTAssertEqual(idle.renewals, 0)
+    }
+
+    /// A page can wait for a new sign-in itself, and then it does not end
+    /// when it is taken back. The others go all the same.
+    func testARequestThatDoesNotEndKeepsNothingBack() async throws {
+        let volumes = [(path: "mine", pages: 3), (path: "slow", pages: 2)]
+        let harness = device(volumes)
+        harness.showEverything()
+        let answer = AsyncGate(), refusals = OSAllocatedUnfairLock(initialState: 0)
+        harness.refresh = { await answer.wait() }
+        KeepingHarness.serve(volumes, status: { page in
+            guard page == "mine/p1.jpg" else { return 200 }
+            return refusals.withLock { $0 += 1; return $0 } == 1 ? 401 : 200
+        })
+        await harness.library.load()
+        harness.offline.download(path: "mine", leaves: ["mine"])
+        let isWaiting = await eventually { harness.renewals == 1 }
+        XCTAssertTrue(isWaiting)
+        // Too late for a renewal of its own.
+        harness.time.left = 4
+        harness.courier.leave()
+        await settle(0.05)
+        XCTAssertEqual(harness.transfers.all.count, 0)
+        harness.time.left = 2
+        let isHandedOver = await eventually {
+            harness.transfers.pages == ["mine/p1.jpg", "mine/p2.jpg"]
+        }
+        XCTAssertTrue(isHandedOver, "\(harness.transfers.pages)")
+        await settle(0.05)
+        XCTAssertTrue(harness.time.isRunning, "that answer must not be missed either")
+        XCTAssertEqual(harness.renewals, 1)
+        answer.resume()
+        let isOver = await eventually { !harness.time.isRunning }
+        XCTAssertTrue(isOver)
+        await settle(0.05)
+        XCTAssertEqual(harness.hits("mine"), 2, "the transfers have the rest")
+        XCTAssertEqual(harness.offline.downloading.count, 1, "it waits, and has not failed")
+        XCTAssertNil(harness.offline.toast)
+
+        harness.courier.comeForward()
+        let isThere = await eventually { harness.isWhole("mine") }
+        XCTAssertTrue(isThere)
+        XCTAssertEqual(harness.offline.toast, "DL完了")
+    }
+
+    /// The line broke in the middle of a volume, before the app was ever
+    /// left: the rest of that one is handed over, but none of one that had
+    /// not been begun.
+    func testAVolumeCutOffBeforeLeavingIsHandedOver() async throws {
+        let volumes = [(path: "book", pages: 4), (path: "other", pages: 3)]
+        for change in ["", "hidden", "deleted"] {
+            let harness = device(volumes)
+            let out = AsyncGate()
+            KeepingHarness.serve(volumes, hold: { if $0 == "book/p2.jpg" { await out.wait() } })
+            harness.read("book", of: 4, at: 2000)
+            harness.read("other", of: 3, at: 1000)
+            harness.showEverything()
+            await harness.library.load()
+            let isUnderway = await eventually { harness.hits("book", "p2") == 1 }
+            XCTAssertTrue(isUnderway, change)
+            XCTAssertEqual(harness.keeper.targets, ["book", "other"])
+
+            KeepingHarness.serve(volumes, isReachable: false)
+            // Something the user asked for has failed.
+            await harness.online.reportFail()?.value
+            XCTAssertEqual(harness.online.state, .offline)
+            if change == "hidden" {
+                harness.visibility.testApply(owner: "o", revision: 2, roots: ["book"])
+            } else if change == "deleted" {
+                harness.offline.delete(path: "book", leaves: ["book"])
+            }
+            harness.time.left = 4
+            await leave(harness)
+            XCTAssertEqual(harness.transfers.pages,
+                           change == "" ? ["book/p2.jpg", "book/p3.jpg"] : [], change)
+            out.resume()
+        }
+    }
+
+    /// Handed over before its first page was here, and called off again by a
+    /// look out of reach: that volume was begun as well.
+    func testAVolumeWithoutPagesIsHandedOverAgain() async throws {
+        let harness = try await waiting(pages: 3)
+        await leave(harness)
+        let pages = harness.transfers.pages
+        XCTAssertEqual(pages.count, 3)
+        KeepingHarness.serve([(path: "book", pages: 3)], isReachable: false)
+        await harness.online.reportFail()?.value
+        XCTAssertEqual(harness.online.state, .offline)
+        harness.courier.comeForward()
+        let isCalledOff = await eventually { harness.transfers.active.isEmpty }
+        XCTAssertTrue(isCalledOff)
+        await leave(harness)
+        XCTAssertEqual(harness.transfers.active.map(\.page), pages)
+        XCTAssertNil(harness.offline.records["book"])
+    }
+
+    /// Each time the server is gone and found again is another chance for a
+    /// download that is owed, however often that is.
+    func testEveryOutageIsAnotherChance() async throws {
+        let volumes = [(path: "mine", pages: 2)]
+        let gone = device(volumes)
+        gone.showEverything()
+        await gone.library.load()
+        let listing = AsyncGate()
+        KeepingHarness.serve(volumes, holdListing: { await listing.wait() })
+        gone.offline.download(path: "mine", leaves: ["mine"])
+        let isUnderway = await eventually { StubURLProtocol.hits(path: "api/v1/images") == 1 }
+        XCTAssertTrue(isUnderway)
+        gone.time.left = 4
+        await leave(gone)
+
+        // It goes down with the first thing it is asked for.
+        let harness = device(volumes, like: gone, isOnScreen: false)
+        let isUp = OSAllocatedUnfairLock(initialState: true)
+        let answer = KeepingHarness.answers(volumes)
+        StubURLProtocol.asyncHandler = { request in
+            let isDown = isUp.withLock { up in
+                if request.url!.path == "/api/v1/images" { up = false }
+                return !up
+            }
+            return isDown ? .init(status: 503, body: Data()) : answer(request)
+        }
+        harness.showEverything()
+        harness.courier.comeForward()
+        for outage in 1...5 {
+            isUp.withLock { $0 = true }
+            if outage > 1 { harness.online.retry() }
+            let isGone = await eventually {
+                StubURLProtocol.hits(path: "api/v1/images") == outage
+                    && harness.online.state == .offline
+            }
+            XCTAssertTrue(isGone, "outage \(outage)")
+            XCTAssertEqual(noted(harness), ["mine"], "outage \(outage)")
+            XCTAssertNil(harness.offline.toast, "outage \(outage)")
+        }
+        KeepingHarness.serve(volumes)
+        harness.online.retry()
+        let isThere = await eventually { harness.isWhole("mine") }
+        XCTAssertTrue(isThere)
+        listing.resume()
+    }
+
+    /// So is each time the app comes back: what fails then is from the time
+    /// before, although the download was taken up already the last time.
+    func testEveryTimeAwayIsAnotherChance() async throws {
+        let volumes = [(path: "mine", pages: 3)]
+        let harness = device(volumes)
+        harness.showEverything()
+        // An error, but no sign that the server is out of reach.
+        let answers = [AsyncGate(), AsyncGate()], asked = OSAllocatedUnfairLock(initialState: 0)
+        let failed = OSAllocatedUnfairLock(initialState: 0)
+        KeepingHarness.serve(volumes, status: { page in
+            guard page == "mine/p1.jpg" else { return 200 }
+            return failed.withLock { $0 += 1; return $0 } <= answers.count ? 500 : 200
+        }, hold: { page in
+            guard page == "mine/p1.jpg" else { return }
+            let turn = asked.withLock { $0 += 1; return $0 }
+            if turn <= answers.count { await answers[turn - 1].wait() }
+        })
+        await harness.library.load()
+        harness.offline.download(path: "mine", leaves: ["mine"])
+        for (i, answer) in answers.enumerated() {
+            let isAsked = await eventually { harness.hits("mine", "p1") == i + 1 }
+            XCTAssertTrue(isAsked, "\(i)")
+            harness.courier.leave()
+            if i == 0 {
+                // It fails while the app is away, …
+                answer.resume()
+                let isOver = await eventually { !harness.time.isRunning }
+                XCTAssertTrue(isOver)
+                harness.courier.comeForward()
+            } else {
+                // … and right after it is back.
+                harness.courier.comeForward()
+                await settle(0.05)
+                answer.resume()
+            }
+        }
+        let isThere = await eventually { harness.isWhole("mine") }
+        XCTAssertTrue(isThere)
+        XCTAssertEqual(harness.offline.toast, "DL完了")
+        XCTAssertEqual(harness.hits("mine", "p1"), 3)
+    }
+
+    /// The app believes it is online when it comes back, and is not. What
+    /// failed while it was away is taken up, fails again and is still owed.
+    func testADownloadTakenUpOutOfReachIsStillOwed() async throws {
+        let volumes = [(path: "mine", pages: 3)]
+        let missing = ["mine/p1.jpg", "mine/p2.jpg"]
+        let harness = device(volumes)
+        harness.showEverything()
+        let out = AsyncGate()
+        KeepingHarness.serve(volumes, status: { $0 == "mine/p1.jpg" ? 503 : 200 },
+                             hold: { if $0 == "mine/p1.jpg" { await out.wait() } })
+        await harness.library.load()
+        harness.offline.download(path: "mine", leaves: ["mine"])
+        let isUnderway = await eventually { harness.hits("mine", "p1") == 1 }
+        XCTAssertTrue(isUnderway)
+        harness.courier.leave()
+        out.resume()
+        let isOver = await eventually { !harness.time.isRunning }
+        XCTAssertTrue(isOver)
+        XCTAssertEqual(harness.transfers.pages, missing)
+        XCTAssertTrue(harness.offline.downloading.isEmpty, "it failed in the app")
+        let isOnline = await eventually { harness.online.isOnline }
+        XCTAssertTrue(isOnline)
+
+        KeepingHarness.serve(volumes, isReachable: false)
+        let lists = StubURLProtocol.hits(path: "api/v1/images")
+        harness.courier.comeForward()
+        let isOffline = await eventually { harness.online.state == .offline }
+        XCTAssertTrue(isOffline)
+        await settle()
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/images"), lists + 1)
+        XCTAssertTrue(harness.offline.downloading.isEmpty)
+        XCTAssertNil(harness.offline.toast, "it waits for the line")
+        XCTAssertEqual(noted(harness), ["mine"])
+        // Left again, the system waits for the line.
+        await leave(harness)
+        XCTAssertEqual(harness.transfers.active.map(\.page), missing)
+
+        harness.courier.comeForward()
+        KeepingHarness.serve(volumes)
+        await harness.online.retry().value
+        let isThere = await eventually { harness.isWhole("mine") }
+        XCTAssertTrue(isThere)
+        XCTAssertEqual(harness.offline.toast, "DL完了")
+        XCTAssertEqual(noted(harness), [])
     }
 
     /// The app fetches nothing the transfers have: neither after it handed

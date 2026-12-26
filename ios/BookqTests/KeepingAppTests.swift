@@ -42,7 +42,8 @@ final class KeepingApp {
         for key in ["serverURL", AppConfig.keptGigabytesKey] {
             UserDefaults.standard.removeObject(forKey: key)
         }
-        model = AppModel(network: network, visibilityCache: hiddenLists, device: device,
+        model = AppModel(network: network, visibilityCache: hiddenLists,
+                         auth: AuthManager(session: StubURLProtocol.session()), device: device,
                          transfers: transfers, isOnScreen: isOnScreen)
         model.config.serverURLString = Self.server
         seedSignIn()
@@ -192,6 +193,51 @@ final class KeepingAppTests: XCTestCase {
             $0.request.url?.path == "/api/v1/images"
         }.count, 1)
         XCTAssertEqual(app.owed, [])
+    }
+
+    /// The server is well, but answers this with 503 whenever it is asked.
+    /// That looks like a line that broke, but not forever.
+    func testADownloadTheServerNeverAnswersIsGivenUp() async throws {
+        let app = try await start(owed: ["mine"])
+        let answer = KeepingHarness.answers(Self.volumes)
+        StubURLProtocol.asyncHandler = { request in
+            request.url!.path == "/api/v1/images" ? .init(status: 503, body: Data()) : answer(request)
+        }
+        var told = 0
+        app.model.offline.mayTell = { _ in
+            told += 1
+            return true
+        }
+        app.model.online.reportSuccess()
+        let isTold = await eventually { told > 0 }
+        XCTAssertTrue(isTold)
+        await settle()
+        XCTAssertEqual(told, 1)
+        XCTAssertEqual(app.model.offline.toast, "DL失敗")
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/images"), 3)
+        XCTAssertEqual(app.owed, [])
+        XCTAssertTrue(app.model.online.isOnline)
+    }
+
+    /// The courier waits for the answer to any renewal, whoever asked.
+    func testTheCourierKnowsOfEveryRenewal() async throws {
+        let app = try await start()
+        app.model.auth.testSeed(TokenPair(.init(
+            access_token: "e30.e30.sig", token_type: "Bearer", expires_in: 3600,
+            refresh_token: "r1")), origin: app.model.config.baseURL)
+        let answer = AsyncGate(), others = KeepingHarness.answers(Self.volumes)
+        StubURLProtocol.asyncHandler = { request in
+            if request.url!.path == "/api/v1/auth/token" { await answer.wait() }
+            return others(request)
+        }
+        XCTAssertEqual(app.model.courier?.isRenewing, false)
+        async let renewed = app.model.auth.refreshAccessToken()
+        let isOut = await eventually { StubURLProtocol.hits(path: "api/v1/auth/token") == 1 }
+        XCTAssertTrue(isOut)
+        XCTAssertEqual(app.model.courier?.isRenewing, true)
+        answer.resume()
+        _ = await renewed
+        XCTAssertEqual(app.model.courier?.isRenewing, false)
     }
 
     func testAHiddenDownloadWaitsUntilItIsShown() async throws {

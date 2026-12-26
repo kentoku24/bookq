@@ -659,8 +659,9 @@ final class OfflineStore {
                     try await request.value
                 } onCancel: { request.cancel() }
             } catch {
-                guard isAbort(error), isCurrent(job),
-                      tasks[job.path]?.request?.isTakenBack == true else { throw error }
+                // However one ends that was taken back, it says nothing.
+                guard isCurrent(job), tasks[job.path]?.request?.isTakenBack == true
+                else { throw error }
             }
         }
     }
@@ -668,12 +669,11 @@ final class OfflineStore {
     /// Takes back the requests that are out, and returns when they are: their
     /// pages are to come another way. Each download asks again once it may.
     func takeBackRequests() async {
-        for path in Array(tasks.keys) {
-            guard let request = tasks[path]?.request else { continue }
-            tasks[path]?.request?.isTakenBack = true
-            request.cancel()
-            await request.end()
-        }
+        let paths = tasks.keys.filter { tasks[$0]?.request != nil }
+        let requests = paths.compactMap { tasks[$0]?.request }
+        for path in paths { tasks[path]?.request?.isTakenBack = true }
+        for request in requests { request.cancel() }
+        for request in requests { await request.end() }
     }
 
     /// Task.cancel() mid-`URLSession.data(for:)` surfaces as
@@ -1057,6 +1057,9 @@ final class OfflineStore {
             _ = await MainActor.run { self?.confirming.remove(path) }
         }
     }
+
+    /// The download of `path` is not taken up again (`carrier`).
+    func tellFailure(of path: String) { tell("DL失敗", about: path) }
 
     private func tell(_ msg: String, about path: String) {
         if mayTell(path) { showToast(msg) }

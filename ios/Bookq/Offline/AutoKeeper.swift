@@ -531,14 +531,15 @@ final class AutoKeeper {
     /// The targets that lack pages, and for how many pages there is room,
     /// or will be: what may give way does when they arrive. Which line they
     /// may take is for the system to follow, page by page. Out of the
-    /// server's reach only those `begun` before.
+    /// server's reach only those that were begun: some of their pages are
+    /// here, or they were handed over before (`begun`).
     func unfinished(begun: [OfflineVolume] = []) -> (volumes: [OfflineVolume], pages: Int) {
         guard deps.isReady(), offline.isInScope, !deps.device.isLowPower,
               !policy.isShortOfSpace else { return ([], 0) }
         var volumes = unfinishedTargets()
         if !deps.isOnline() {
             let begun = ServerPathSet(begun.lazy.filter(\.isAutomatic).map(\.leaf))
-            volumes.removeAll { !begun.contains($0.leaf) }
+            volumes.removeAll { !begun.contains($0.leaf) && offline.records[$0.leaf] == nil }
         }
         return (volumes,
                 AutoKeepPolicy.pages(in: measure().spare(targets: targets, reading: openLeaves)))

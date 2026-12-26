@@ -91,12 +91,23 @@ final class KeepingHarness {
     nonisolated static let limit: Int64 = 4_000_000_000
 
     /// What the closures the stores hold on to read.
-    private final class State {
+    @MainActor private final class State {
         var scope = ""
         var api: BookqAPI?
         var isReady = true
         var limit = KeepingHarness.limit
         var refresh: () async -> Void = {}
+        var asked = 0
+        var refreshing = 0
+
+        func renew() async {
+            asked += 1
+            // It is a moment until the request is out.
+            try? await Task.sleep(nanoseconds: 2_000_000)
+            refreshing += 1
+            await refresh()
+            refreshing -= 1
+        }
     }
     private let state = State()
 
@@ -123,7 +134,10 @@ final class KeepingHarness {
         get { state.isReady }
         set { state.isReady = newValue }
     }
-    /// Renews the sign-in.
+    /// How often a new sign-in was asked for.
+    var renewals: Int { state.asked }
+    /// Renews the sign-in: before pages are handed over, and for a request
+    /// that is answered with 401, which fails all the same.
     var refresh: () async -> Void {
         get { state.refresh }
         set { state.refresh = newValue }
@@ -155,6 +169,10 @@ final class KeepingHarness {
         let api = BookqAPI(
             baseURL: URL(string: "http://\(host)")!, session: StubURLProtocol.session(),
             tokenProvider: { nil },
+            tokenRefresher: { @MainActor in
+                await state.renew()
+                return nil
+            },
             reporter: ConnectivityReporter(
                 success: { Task { @MainActor in online.reportSuccess() } },
                 unreachable: { Task { @MainActor in online.reportFail() } }))
@@ -190,7 +208,8 @@ final class KeepingHarness {
             api: { api }, offline: offline, keeper: keeper, device: device,
             transfers: transfers, time: time, isReady: { state.isReady },
             isOnline: { online.isOnline }, isShown: { visibility.guardPath($0) == .allow },
-            refresh: { await state.refresh() }, originalImages: { false },
+            refresh: { await state.renew() }, isRefreshing: { state.refreshing > 0 },
+            originalImages: { false },
             sleep: { _ in try? await Task.sleep(nanoseconds: 1_000_000) }))
         courier.follow(online)
         previews.follow(offline)

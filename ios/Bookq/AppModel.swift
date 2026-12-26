@@ -357,6 +357,7 @@ final class AppModel: ObservableObject {
             isOnline: { [weak self] in self?.online.isOnline ?? false },
             isShown: { [weak self] in self?.visibility.guardPath($0) == .allow },
             refresh: { [weak self] in _ = await self?.auth.refreshAccessToken() },
+            isRefreshing: { [weak self] in self?.auth.isRefreshing ?? false },
             originalImages: { [weak self] in self?.config.originalImages ?? false }))
         if hasBeenOnScreen { courier?.comeForward() }
         courier?.follow(online)
