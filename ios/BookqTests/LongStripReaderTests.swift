@@ -890,15 +890,6 @@ final class LongStripReaderTests: XCTestCase {
 
     // MARK: - Touches
 
-    private final class Tap: UITapGestureRecognizer {
-        var point = CGPoint.zero
-        override var state: UIGestureRecognizer.State {
-            get { .ended }
-            set {}
-        }
-        override func location(in view: UIView?) -> CGPoint { point }
-    }
-
     private final class Pinch: UIPinchGestureRecognizer {
         var phase = UIGestureRecognizer.State.began
         override var state: UIGestureRecognizer.State {
@@ -907,37 +898,159 @@ final class LongStripReaderTests: XCTestCase {
         }
     }
 
-    /// A finger down and up again, `x` being a share of the width.
-    private func tap(_ controller: ReaderPagerController, x: CGFloat) throws {
-        let own = try XCTUnwrap(controller.view.gestureRecognizers?
-            .first { $0 is UITapGestureRecognizer })
-        XCTAssertTrue(controller.gestureRecognizer(own, shouldReceive: UITouch()))
-        let tap = Tap()
-        tap.point = CGPoint(x: controller.view.bounds.width * x, y: 400)
-        controller.handleTap(tap)
+    /// A finger on the reader, `x` being a share of the width.
+    private func finger(_ controller: ReaderPagerController, x: CGFloat, y: CGFloat = 400) -> HandTouch {
+        HandTouch(CGPoint(x: controller.view.bounds.width * x, y: y))
+    }
+
+    private func land(_ finger: HandTouch, on controller: ReaderPagerController,
+                      beside others: HandTouch...) {
+        controller.tapRecognizer.touchesBegan([finger], with: HandEvent(Set(others + [finger])))
+    }
+
+    private func lift(_ finger: HandTouch, from controller: ReaderPagerController,
+                      beside others: HandTouch...) {
+        (finger.time, finger.now) = (0.05, .ended)
+        controller.tapRecognizer.touchesEnded([finger], with: HandEvent(Set(others + [finger])))
+    }
+
+    /// A finger down and up again.
+    private func tap(_ controller: ReaderPagerController, x: CGFloat) {
+        let finger = finger(controller, x: x)
+        land(finger, on: controller)
+        lift(finger, from: controller)
+    }
+
+    /// A finger has let go of `view`, which glides on.
+    private func fling(_ view: LongStripView) {
+        view.isGliding = { true }
+        view.scrollViewDidEndDragging(view.scrollView, willDecelerate: true)
     }
 
     func testATapOnAMovingStripOnlyStopsIt() async throws {
         let (session, controller) = try await open([Self.strip, Self.plain])
         let view = try XCTUnwrap(controller.currentStripView)
-        view.isGliding = { true }
-        try tap(controller, x: 0.15)
+        fling(view)
+        tap(controller, x: 0.15)
         XCTAssertEqual(position(controller), 0)
         XCTAssertEqual(session.counterText, "1 / 2")
 
         view.isGliding = { false }
-        try tap(controller, x: 0.15)
+        tap(controller, x: 0.15)
         XCTAssertEqual(position(controller), 743)
 
         // On the last step the page must not turn either.
         while session.stepInStrip(.next) {}
         XCTAssertEqual(position(controller), 5156)
-        view.isGliding = { true }
-        try tap(controller, x: 0.15)
+        fling(view)
+        tap(controller, x: 0.15)
         XCTAssertEqual(session.counterText, "1 / 2")
         view.isGliding = { false }
-        try tap(controller, x: 0.15)
+        tap(controller, x: 0.15)
         XCTAssertEqual(session.counterText, "2 / 2")
+    }
+
+    /// Two thumbs in turn, each landing before the other lifts: a step at
+    /// every lift, but for the thumb that stopped the page. UIKit calls the
+    /// page decelerating until that one lifts.
+    func testDrummingThumbsStepOnceTheStripIsStopped() async throws {
+        let (session, controller) = try await open([Self.strip, Self.plain])
+        let view = try XCTUnwrap(controller.currentStripView)
+        for _ in 0..<2 {
+            fling(view)
+            let thumbs: [HandTouch] = [380, 460, 380, 460].map { finger(controller, x: 0.15, y: $0) }
+            land(thumbs[0], on: controller)
+            land(thumbs[1], on: controller, beside: thumbs[0])
+            lift(thumbs[0], from: controller, beside: thumbs[1])
+            XCTAssertEqual(position(controller), 0, "that one stopped it")
+            for next in 2...3 {
+                land(thumbs[next], on: controller, beside: thumbs[next - 1])
+                lift(thumbs[next - 1], from: controller, beside: thumbs[next])
+                XCTAssertEqual(position(controller), Self.steps[next - 2])
+            }
+            lift(thumbs[3], from: controller)
+            XCTAssertEqual(position(controller), Self.steps[2])
+            while session.stepInStrip(.previous) {}
+        }
+        XCTAssertEqual(session.counterText, "1 / 2")
+    }
+
+    /// The thumb that stopped the page lifts last: the one beside it still
+    /// taps.
+    func testAThumbBesideTheOneThatStoppedTheStripTaps() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        fling(try XCTUnwrap(controller.currentStripView))
+        let holding = finger(controller, x: 0.15, y: 380)
+        let tapping = finger(controller, x: 0.15, y: 460)
+        land(holding, on: controller)
+        land(tapping, on: controller, beside: holding)
+        lift(tapping, from: controller, beside: holding)
+        XCTAssertEqual(position(controller), 743)
+        lift(holding, from: controller)
+        XCTAssertEqual(position(controller), 743)
+    }
+
+    /// UIKit takes a finger that slips a little as it taps for a drag, and
+    /// one that stopped the page, and tells of both only as they lift. The
+    /// step has set out by then, and goes on.
+    func testAStepOutlastsTheFingersThatLift() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let view = try XCTUnwrap(controller.currentStripView)
+        /// A drag that begins and ends here. Where the page goes on to when
+        /// the finger's speed is good for `further` points.
+        func drag(further: CGFloat) -> CGFloat {
+            view.scrollViewWillBeginDragging(view.scrollView)
+            var target = CGPoint(x: 0, y: view.offset + further)
+            view.scrollViewWillEndDragging(view.scrollView, withVelocity: CGPoint(x: 0, y: further / 500),
+                                           targetContentOffset: &target)
+            view.scrollViewDidEndDragging(view.scrollView, willDecelerate: true)
+            return target.y
+        }
+
+        tap(controller, x: 0.15)
+        XCTAssertEqual(drag(further: 70), 743)
+        XCTAssertEqual(view.offset, 743)
+        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "the step was cut short")
+
+        fling(view)
+        let holding = finger(controller, x: 0.15, y: 380)
+        let tapping = finger(controller, x: 0.15, y: 460)
+        land(holding, on: controller)
+        land(tapping, on: controller, beside: holding)
+        lift(tapping, from: controller, beside: holding)
+        lift(holding, from: controller)
+        XCTAssertEqual(drag(further: 70), 1486)
+        XCTAssertEqual(view.offset, 1486)
+        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "the step was cut short")
+
+        // A finger that is there takes the page over, and flings it.
+        controller.tapRecognizer.reset()
+        land(finger(controller, x: 0.5), on: controller)
+        XCTAssertEqual(drag(further: 900), view.offset + 900)
+        XCTAssertNil(view.scrollView.layer.animationKeys(), "the step went on under the finger")
+    }
+
+    /// A flick up or down can be over before the page has moved: only its
+    /// speed tells it from a tap. A tap beside it counts.
+    func testAShortFlickOnAStripIsNoTap() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        let pan = try XCTUnwrap(controller.currentStripView).scrollView.panGestureRecognizer
+        let own = finger(controller, x: 0.15)
+        try steer(pan, at: own.point, velocity: CGPoint(x: 0, y: -600)) {
+            land(own, on: controller)
+            lift(own, from: controller)
+            XCTAssertEqual(position(controller), 0)
+
+            let other = finger(controller, x: 0.15, y: 600)
+            land(other, on: controller)
+            lift(other, from: controller)
+            XCTAssertEqual(position(controller), 743)
+        }
     }
 
     func testALongStripIsNotMagnified() async throws {
@@ -947,7 +1060,7 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(position(controller), 743)
 
         let chrome = session.chromeVisible
-        try tap(controller, x: 0.5)
+        tap(controller, x: 0.5)
         XCTAssertEqual(session.chromeVisible, !chrome)
         XCTAssertEqual(position(controller), 743)
 

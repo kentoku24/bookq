@@ -289,7 +289,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   以上なら、その向きで離した位置の次の spread へ進む（スロットの半分まで引かなくても
   短いドラッグでめくれる）。`isPagingEnabled` のまま `scrollViewWillEndDragging` で
   `targetContentOffset` だけを差し替え、規則が確定しないときは UIKit のページングに
-  任せる。
+  任せる。行き先は指を離した時点で `ReaderSession` に伝える（`landing`）。帯が
+  止まる前に叩いた 1 回は、画面の中央にまだ残っている面からではなく、行き先から数える。
+  動いている帯を指で止めただけのとき（引かずに離したとき）は、同じ行き先へ進む。
 - タップ・キー・VoiceOver のめくりは CADisplayLink 上の臨界減衰スプリング
   （`PagerSpring`、ω = 24。1 見開きが約 0.25 秒で見た目上着地し、約 0.35〜0.45 秒で
   止まる）で動かす。1 ステップは厳密解で、表示リンクが詰まっても 1 回に進めるのは
@@ -310,6 +312,12 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   横速度が 200pt/s を超えるタッチはスワイプとみなし、タップとしては数えない
   （短いフリックでスワイプとタップが二重に、時に逆方向へめくれるのを防ぐ）。
   減速中の帯を止めるだけのタップは数える。
+  タップは指ごとに数える（`TapTracker`。触れをそのまま渡す認識器は
+  `FingerTapRecognizer`）。2 本の親指で交互に叩くと、1 本目が離れる前に 2 本目が
+  触れる。`UITapGestureRecognizer` はこれを 2 本指の触れとみなしてどちらも数えない。
+  触れてから 0.6 秒以上たって離れた指、20pt（拡大中は 12pt）を超えて動いた指、
+  取り消された触れ、ピンチが始まった時に触れていた指、iPad の副ボタンのクリックは
+  数えない。
 - 最後の spread での「次へ」で読了カード（`readerEndCard`、閉じる / 最初から読む）、
   最初の spread での「前へ」はハプティクスのみ。カードはめくっている親指の下に出るので、
   0.5 秒の間が空くまでは続きのタップとみなして受け付けない（`TapBurstGuard`）。章をまたぐと章名バナーを 1.5 秒出す。
@@ -361,7 +369,12 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   動かない段は飛ばす（最後の段だけは残りが 2pt を超えれば飛ばさない）。
 - 段の動きは 0.32 秒（`pageTurnAnimation=false` と Reduce Motion では動かさない。外部の画面も
   同じ設定に従う）。
-  惰性で動いている間のタップは止めるだけ。拡大はできず、ピンチインの一覧は開く。
+  惰性で動いているページに触れた最初の指は、止めるだけでタップには数えない
+  （`FingerTapRecognizer.stopsContent`）。その指が離れる前に触れた 2 本目は数える。
+  UIKit は、少し滑ったタップや、ページを止めた指を、離れる時になってからドラッグとして
+  知らせる。その時にはもう段が動き始めているので、段の動きを優先する。別の指が引いている
+  ページをタップで送ったときは、引いている指からページを離す（`takeFromFinger`）。
+  拡大はできず、ピンチインの一覧は開く。
 - 計算は `BookqCore/LongStrip.swift`（`swift test`）。見つけた縦長のページ・深さ・段の状態は
   `LongStripReading`、画面は `LongStripView`（`SpreadView` の中に 1 枚分を置く）。
 - 見開きでは 1 枚で出し、その次のページから組み直す。組は章の境目をまたがない
@@ -955,7 +968,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
 | めくり（`turn`）— 入力への応答 | タップ・キー・VoiceOver は `ReaderSession.turn` に入った時刻。スワイプは指を離した時刻（`scrollViewWillEndDragging`、着地が別の spread のときだけ） | 行き先の spread の全ページのビットマップ（仮のサムネイルは数えない）がビューにあり、そのどれかが画面内に入った最初のフレーム。着地は含まない（タップ・キー・VoiceOver ではばねの着地、約 0.25 秒。上の「めくり」の節。スワイプではページングの減速の着地） |
 | 開く（`open`） | 作品を開くタップ（`AppModel.openWork` の入口。オフライン・非表示の判定を含む） | 開いた spread の全ページが画面に出た最初のフレーム |
 | 表紙（`cover`） | ブラウズのセルが現れる（`collectionView(_:willDisplay:)`） | そのセルの表紙が画面に出た最初のフレーム（`RemoteImageView` が画像を置いたあと） |
-| hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す |
+| hitch（`hitch`） | — | 表示リンクの 1 フレームが、ディスプレイが約束したフレーム長の 1.5 倍以上かかったもの。標本はそのフレームの長さ。合計の遅れをフレームの時間で割った ms/s も出す。件数は起動からの累計で、棚の表示や本を開く間も含む。めくりの間だけの件数は `turning`、その間に数えたフレームの数は `turnFrames`（めくる入力から帯の着地まで、指で帯を動かしてから着地まで） |
 
 - 「最初のフレーム」の時刻は、変化を置いたあとの最初の表示リンクのコールバックが
   準備するフレームの提示時刻（`targetTimestamp`）。めくりのばねの中で行き先が画面に
@@ -996,7 +1009,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   p50、p95（ms）、warm / cold、捨てた数と、環境（リフレッシュレート・発熱・
   低電力モード）。0.5 秒ごとに、変わったときだけ書き換える。アクセシビリティ
   識別子は `perfHUD`、value は機械可読の要約
-  （`turn:n=…,p50=…,p95=…,warm=…,warmP95=…,cold=…,coldP95=…,drop=…,drop.<理由>=…;open:…;cover:…;hitch:…,msPerS=…;env:hz=…,thermal=…,lowPower=…`）。
+  （`turn:n=…,p50=…,p95=…,warm=…,warmP95=…,cold=…,coldP95=…,drop=…,drop.<理由>=…;open:…;cover:…;hitch:…,msPerS=…,turning=…,turnFrames=…;env:hz=…,thermal=…,lowPower=…`）。
 - ログ: 5 秒ごと（変わったとき）と前面を離れるときに、同じ要約を
   subsystem `dev.bookq.reader`・category `perf` の notice で出す。
   ```bash
@@ -1032,6 +1045,14 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
       -destination 'platform=iOS Simulator,name=iPhone 17' \
       -only-testing:BookqUITests/PerfUITests
   ```
+- めくりのコマ落ち: `scripts/ios-perf-turns.sh <蔵書> <シミュレータの UDID>`。
+  蔵書は下の fixture。Release の最適化のままビルドし、`長編/第1巻` を 1 ページ目から
+  開いて左端を 14 回・右端を 7 回、0.5 秒間隔で叩く計測を 3 回行う
+  （`PerfUITests/testFrameDropsWhileTurning`）。3 回とも 21 回のめくりを数え、
+  `8 / 24` で終わり、`turning` が 0、`turnFrames` が 210 以上なら終了コード 0。
+  蔵書が違えば 2、Mac の 1 分平均の負荷が 5 分待ってもコア数以下に下がらなければ
+  測らずに 3、それ以外は 1。サーバーは自分で起動して止め、シミュレータは作りも
+  消しもしない。
 - 決定的な fixture: `scripts/ios-perf-fixture.py`（依存は `uv` のスクリプト
   メタデータで Python 3.12・Pillow 13.0.0 に固定）。1200×1700 のグレースケール JPEG
   で、コマ枠・スクリーントーン・集中線・吹き出しを、パスの sha256 から作った種で
