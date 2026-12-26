@@ -166,6 +166,16 @@ final class PairStore: ObservableObject {
     private var resignTask: Task<Void, Never>?
     private var savedCredentialKey: String?
     private var entryToken = 0
+    /// Ownership fence for a pair/entry generation. A detached LEAVE may
+    /// finish its socket work after accountChanged() or a replacement entry;
+    /// only a task whose captured generation is still current may mutate
+    /// the store afterwards.
+    private var pairStateGeneration = 0
+    /// Entry ACK/REJECT frames watched for a detached in-flight-entry LEAVE.
+    /// They are observed even after the link generation is invalidated, but
+    /// never rebind a newer store generation.
+    private var detachedEntryWatches: Set<String> = []
+    private var detachedEntryResults: [String: [String: Any]] = [:]
 
     private var credStore: Member? {
         readCredStore()
@@ -344,6 +354,20 @@ final class PairStore: ObservableObject {
     }
 
     private func handle(_ ev: PairSocket.Event, gen: Int) {
+        // A detached in-flight-entry LEAVE still needs the one entry outcome
+        // it is waiting for. Capture that frame before the generation fence;
+        // when the link is stale it is used only to address the LEAVE and is
+        // never dispatched into the replacement pair state.
+        if case .frame(let text) = ev,
+           let data = text.data(using: .utf8),
+           let f = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let rid = f["requestId"] as? String,
+           detachedEntryWatches.contains(rid),
+           let type = f["type"] as? String,
+           type == "ACK" || type == "REJECT" {
+            detachedEntryResults[rid] = f
+            if gen != linkGen { return }
+        }
         guard gen == linkGen else { return }
         switch ev {
         case .open:
@@ -504,6 +528,7 @@ final class PairStore: ObservableObject {
     /// Clears the pair in hand (member, state, manifest, projection) —
     /// not the link or the save. Used by ended/account switch.
     private func clearPairState() {
+        pairStateGeneration += 1
         member = nil; code = nil; joinRequest = nil
         guestToken = nil; invite = nil
         memberEpoch = 0; relayEpoch = nil; memberEpochSeen = false
@@ -664,7 +689,8 @@ final class PairStore: ObservableObject {
         if isEntry { entryRequestId = nil }
         if isEntry || (data["sessionId"] != nil && data["resumeToken"] != nil
                        && member == nil) {
-            bindFromAck(data, requestType: requestType)
+            bindFromAck(data, requestType: requestType,
+                        persist: !detachedEntryWatches.contains(rid))
         }
         cont.resume(returning: ())
     }
@@ -706,7 +732,8 @@ final class PairStore: ObservableObject {
         }
     }
 
-    private func bindFromAck(_ d: [String: Any], requestType: String?) {
+    private func bindFromAck(_ d: [String: Any], requestType: String?,
+                             persist: Bool = true) {
         guard let sid = d["sessionId"] as? String,
               let mid = d["memberId"] as? String,
               let role = d["role"] as? String,
@@ -716,7 +743,7 @@ final class PairStore: ObservableObject {
         let m = Member(sessionId: sid, memberId: mid, role: role,
                        resumeToken: tok, trust: d["trust"] as? String)
         member = m
-        storeCred(m)
+        if persist { storeCred(m) }
         if let c = d["code"] as? String { code = c }
         if let gt = d["guestToken"] as? String { guestToken = gt }
         if let inv = d["invite"] as? [String: Any],
@@ -1089,7 +1116,8 @@ final class PairStore: ObservableObject {
 
     /// Polite leave — the server ENDs the session for both sides.
     ///
-    /// Connected: detach the transport, send LEAVE, close, then end.
+    /// Connected: detach the transport, end local state synchronously,
+    /// then send LEAVE and close only that already-detached socket.
     /// Reconnecting (C19): the local pair ends at once; a separate line
     /// RESUMEs with the seat and sends LEAVE until the resume window ends
     /// (C20). Signed-out/server-switched by AppModel before credentials
@@ -1117,27 +1145,62 @@ final class PairStore: ObservableObject {
         }
         if let t = currentTransport {
             if member == nil {
-                // Waits for the in-flight entry ACK so LEAVE is bound.
+                // An entry request may already be on the wire while its ACK
+                // is still outstanding. Detach the whole link but keep its
+                // reader alive long enough to learn the session id, so the
+                // LEAVE is correctly addressed; no ACK rebinds this store.
+                let requestId = entryRequestId
+                let ownerGeneration = pairStateGeneration
+                let watchTask = eventTask
+                eventTask = nil
+                livenessTask?.cancel(); livenessTask = nil
+                retryTask?.cancel(); retryTask = nil
+                deadlineTask?.cancel(); deadlineTask = nil
                 transport = nil
-                let req = envelope(type: "LEAVE", payload: [:])
+                if let requestId { detachedEntryWatches.insert(requestId) }
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let deadline = self.clock.now().addingTimeInterval(3)
-                    while self.entryAwaitingAck && self.clock.now() < deadline {
-                        try? await self.clock.sleep(seconds: 0.05)
+                    guard let self else {
+                        watchTask?.cancel()
+                        await t.closeSocket()
+                        return
                     }
-                    // Stop listening before closing so the socket's own
-                    // close event cannot resurrect the session.
-                    self.eventTask?.cancel(); self.eventTask = nil
-                    self.linkGen += 1
-                    try? await t.send(req.text)
+                    var outcome: [String: Any]?
+                    if let requestId {
+                        let deadline = self.clock.now().addingTimeInterval(3)
+                        while outcome == nil && self.clock.now() < deadline {
+                            outcome = self.detachedEntryResults[requestId]
+                            if outcome == nil {
+                                try? await self.clock.sleep(seconds: 0.05)
+                            }
+                        }
+                        self.detachedEntryWatches.remove(requestId)
+                        self.detachedEntryResults.removeValue(forKey: requestId)
+                    }
+                    watchTask?.cancel()
+
+                    var leaveText: String?
+                    if outcome?["type"] as? String == "ACK",
+                       let data = outcome?["data"] as? [String: Any],
+                       let sessionId = data["sessionId"] as? String {
+                        leaveText = self.resignFrame(
+                            type: "LEAVE", payload: [:],
+                            sessionId: sessionId, id: self.rid())
+                    }
+                    if let leaveText { try? await t.send(leaveText) }
                     await t.closeSocket()
+                    // The socket ritual above is independent, but local state
+                    // is not: accountChanged()/a replacement entry advances
+                    // the generation, and then this old task must not finish
+                    // (or clear) the pair currently in hand.
+                    guard self.pairStateGeneration == ownerGeneration else { return }
                     self.finishEnded(reason: "left")
                 }
                 return
             }
             // Connected leave — detach the transport so teardown cannot
-            // close it first; old stream events are cancelled.
+            // close it first; old stream events are cancelled. Local state
+            // and the save end synchronously: the task below owns only the
+            // already-detached socket and never touches the store again.
             eventTask?.cancel(); eventTask = nil
             livenessTask?.cancel(); livenessTask = nil
             retryTask?.cancel(); retryTask = nil
@@ -1145,21 +1208,17 @@ final class PairStore: ObservableObject {
             linkGen += 1
             transport = nil
             let req = envelope(type: "LEAVE", payload: [:])
-            Task { @MainActor [weak self] in
+            let priorSend = sendChain
+            finishEnded(reason: "left")
+            Task {
+                await priorSend?.value
                 try? await t.send(req.text)
                 await t.closeSocket()
-                self?.finishEnded(reason: "left")
             }
             return
         }
         finishEnded(reason: "left")
         _ = savedMember
-    }
-
-    /// Entry frame sent but its ACK not yet arrived — the server has not
-    /// bound member→link, so LEAVE would be rejected NO_SESSION.
-    private var entryAwaitingAck: Bool {
-        status == .connecting && entryCont == nil && offlineSince == nil
     }
 
     // MARK: - Leaving a broken line (C19, C20)

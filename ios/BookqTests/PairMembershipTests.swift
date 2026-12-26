@@ -233,6 +233,100 @@ final class PairMembershipTests: XCTestCase {
         }
     }
 
+    /// Review regression (#777): a detached connected-leave send may finish
+    /// after logout/server-switch, but it owns only its socket. It must not
+    /// finish or clear the replacement pair created on the same store.
+    func testAReplacedPairSurvivesTheOldConnectedLeave() async throws {
+        let h = PairHarness(email: "a@x")
+        defer { h.cleanup() }
+        _ = try await h.establishReading(
+            role: .leader, folder: "Works/Vol1",
+            pages: ["p1.png", "p2.png"], stateRev: 10)
+
+        h.wire.holdNextSends(1)
+        h.model.pair.leave()
+        guard case .ended(let reason) = h.model.pair.status else {
+            XCTFail("connected leave must end local state synchronously")
+            return
+        }
+        XCTAssertEqual(reason, "left")
+        let held = await h.waitUntil { h.wire.heldSendCount == 1 }
+        XCTAssertTrue(held, "old LEAVE did not reach the held transport send")
+
+        h.model.pair.accountChanged()
+        let replacement = Task { @MainActor in
+            try await h.model.pair.create()
+        }
+        let create = await h.waitForSent("CREATE", count: 2)
+        h.emitAck(create, request: "CREATE",
+                  data: h.bindData(role: .leader, sessionId: "s2"))
+        try await replacement.value
+        XCTAssertEqual(h.model.pair.member?.sessionId, "s2")
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: h.persistKey))
+
+        h.wire.releaseHeldSends()
+        _ = await h.waitUntil { h.frames("LEAVE").count == 1 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(h.model.pair.member?.sessionId, "s2",
+                       "old leave completion ended the replacement pair")
+        XCTAssertEqual(h.model.pair.status, .paired)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: h.persistKey),
+                        "old leave completion cleared the replacement save")
+    }
+
+    /// Same ownership fence for the slower path: CREATE was on the wire but
+    /// unACKed when leave began. The detached watcher may use that ACK to
+    /// address LEAVE, yet its completion still must not mutate a new pair.
+    func testAReplacedPairSurvivesTheOldEntryLeave() async throws {
+        let h = PairHarness(email: "a@x")
+        defer { h.cleanup() }
+        let firstEntry = Task { @MainActor in
+            try await h.model.pair.create()
+        }
+        let firstCreate = await h.waitForSent("CREATE")
+
+        h.wire.holdNextSends(1)
+        h.model.pair.leave()
+        h.model.pair.accountChanged()
+        do {
+            try await firstEntry.value
+            XCTFail("the superseded first entry should have been cancelled")
+        } catch { /* expected */ }
+
+        // Even after accountChanged invalidated the link generation, the
+        // detached watcher can still use the old ACK solely to address LEAVE.
+        h.emitAck(firstCreate, request: "CREATE",
+                  data: h.bindData(role: .leader, sessionId: "s1"))
+        var polls = 0
+        while h.wire.heldSendCount == 0 && polls < 20 {
+            await h.clock.advance(by: 0.05)
+            try await Task.sleep(nanoseconds: 5_000_000)
+            polls += 1
+        }
+        XCTAssertEqual(h.wire.heldSendCount, 1,
+                       "old entry LEAVE did not reach the held transport send")
+
+        let replacement = Task { @MainActor in
+            try await h.model.pair.create()
+        }
+        let secondCreate = await h.waitForSent("CREATE", count: 2)
+        h.emitAck(secondCreate, request: "CREATE",
+                  data: h.bindData(role: .leader, sessionId: "s2"))
+        try await replacement.value
+        XCTAssertEqual(h.model.pair.member?.sessionId, "s2")
+
+        h.wire.releaseHeldSends()
+        _ = await h.waitUntil { h.frames("LEAVE").count == 1 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(h.frames("LEAVE").first?["sessionId"] as? String, "s1",
+                       "detached entry LEAVE used the old session id")
+        XCTAssertEqual(h.model.pair.member?.sessionId, "s2",
+                       "old entry-leave completion ended the replacement pair")
+        XCTAssertEqual(h.model.pair.status, .paired)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: h.persistKey),
+                        "old entry-leave completion cleared the replacement save")
+    }
+
     // MARK: - C18
 
     func testThePairCanBeLeftWhileReconnecting() async throws {
