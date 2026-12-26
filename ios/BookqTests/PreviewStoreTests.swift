@@ -86,6 +86,39 @@ final class PreviewStoreTests: XCTestCase {
         }
     }
 
+    /// The facts of the volume before are here for the size of its pages. Its
+    /// previews are asked for only once it is read, or comes next.
+    func testTheVolumeBeforeIsNotAskedForPreviews() async throws {
+        let server = series()
+        server.set("/view/Lib/Series", .image(Self.page))
+        let names = ["Lib/Series/v1", "Lib/Series/v2", "Lib/Series/v3"]
+        for (opened, before) in [(1, 0), (2, 1)] {
+            let app = launch(server)
+            let earlier = names.map { server.previewRequests($0).count }
+            func asked() -> [Int] {
+                zip(names, earlier).map { server.previewRequests($0).count - $1 }
+            }
+            let (session, _) = try await app.openReader(names[opened])
+            XCTAssertEqual(session.work?.chapters.count, 3)
+            let isThere = await eventually { app.facts.facts(for: names[before]) != nil }
+            XCTAssertTrue(isThere, "nobody asked about \(names[before])")
+            await settle()
+            XCTAssertEqual(asked(), opened == 1 ? [0, 1, 1] : [0, 0, 1], names[opened])
+
+            // Back into it, or so far back that it comes next.
+            session.goTo(page: 0, animated: false)
+            XCTAssertEqual(session.chapterTitle, "v1")
+            let areAsked = await eventually { asked() == [1, 1, 1] }
+            XCTAssertTrue(areAsked, "\(names[opened]): \(asked())")
+            await settle()
+            XCTAssertEqual(asked(), [1, 1, 1], names[opened])
+            app.end()
+            // The next one finds nothing on the device.
+            try? FileManager.default.removeItem(at: device)
+            device = PreviewHarness.makeDevice()
+        }
+    }
+
     // MARK: - Asking again
 
     func testWaitsWhileTheServerMakesThem() async throws {

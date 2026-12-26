@@ -158,6 +158,9 @@ final class PageImageView: UIView {
     }
     /// What 再読み込み does, if not to load this view again.
     var onRetry: (() -> Void)?
+    /// Whether something lies over this view that goes as soon as the page
+    /// is there. Fading in, the page would not be there yet.
+    var isCovered: (() -> Bool)?
     /// What an empty frame shows: `part` (0 to 1) of the page's preview. The
     /// piece replaces it in place.
     struct Backdrop: Equatable {
@@ -324,12 +327,13 @@ final class PageImageView: UIView {
 
     /// Zoom ≥ 1.5× re-decodes the page at a larger box so detail holds up;
     /// back at 1× the normal box returns. The current bitmap stays up
-    /// until the new one is ready.
+    /// until the new one is ready. A page that shows ⚠ is not asked for
+    /// again for that, as in `setRequest`.
     func setResolutionFactor(_ factor: CGFloat) {
         let clamped = min(max(factor, 1), Self.maxResolutionFactor)
         guard clamped != resolutionFactor else { return }
         resolutionFactor = clamped
-        load()
+        if !isShowingFailure { load() }
     }
 
     func prepareForReuse() {
@@ -437,6 +441,7 @@ final class PageImageView: UIView {
                     let image = try await pipeline.image(target, priority: priority)
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
                     let fade = self.shownURL != target.url && self.backdrop == nil
+                        && self.isCovered?() != true
                     self.loadTask = nil
                     self.present(image, as: target, url: target.url, fade: fade)
                     self.onLoading?()
