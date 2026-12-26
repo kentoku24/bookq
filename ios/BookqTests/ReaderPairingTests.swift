@@ -66,16 +66,22 @@ final class ReaderPairingTests: XCTestCase {
         sessions = []
     }
 
+    /// `isThere`: which chapters the shelf has by now, to read on into.
     private func open(_ path: String, in app: PreviewHarness, engine: Engine? = nil,
-                      external: ExternalDisplayStore? = nil,
+                      external: ExternalDisplayStore? = nil, isFromStart: Bool = false,
+                      isThere: ((String) -> Bool)? = nil,
                       on screen: CGSize = landscape) async -> ReaderSession {
+        let tree = app.tree()
         let session = ReaderSession(
             path: path,
-            deps: .init(api: app.api, tree: app.tree(), progress: app.progress,
+            deps: .init(api: app.api, tree: tree, progress: app.progress,
                         offline: app.offline, originalImages: false, external: external,
                         pipeline: app.pipeline,
-                        bookFacts: app.facts, notes: notes),
-            prefs: prefs)
+                        bookFacts: app.facts, notes: notes,
+                        readingOrder: { path in
+                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
+                        }),
+            prefs: prefs, startFromBeginning: isFromStart)
         session.engine = engine
         sessions.append(session)
         await session.load(viewport: screen)
@@ -367,6 +373,17 @@ final class ReaderPairingTests: XCTestCase {
         session.toggleDrawer(.pairs)
         XCTAssertNil(session.openDrawer)
 
+        // One drawer at a time, straight from the one to the other.
+        session.toggleDrawer(.light)
+        session.toggleDrawer(.pairs)
+        XCTAssertEqual(session.openDrawer, .pairs)
+        session.toggleDrawer(.light)
+        XCTAssertEqual(session.openDrawer, .light)
+        session.viewportChanged(Self.portrait)
+        XCTAssertEqual(session.openDrawer, .light, "it has a place upright, too")
+        session.viewportChanged(Self.landscape)
+        session.toggleDrawer(.light)
+
         // Shown again, the panel starts closed.
         session.toggleDrawer(.pairs)
         session.toggleChrome()
@@ -438,94 +455,240 @@ final class ReaderPairingTests: XCTestCase {
         XCTAssertEqual(pins("S/V/2/p00"), .string("apart"))
         XCTAssertEqual(notes.notes.map(\.key).filter { $0.hasPrefix("pin/S/V/1/") }, [])
 
-        // The chapters of a volume right below the root open one at a time.
-        // Only the facts say that this one is not the first.
-        let alone = await open("V/2", in: app)
+        // The one before is not on the shelf. Only the facts say that this one
+        // is not the first.
+        let alone = await open("V/2", in: app, isThere: { $0 == "V/2" })
         XCTAssertEqual(alone.work?.chapters.map(\.fullPath), ["V/2"])
         XCTAssertEqual(pairs(alone), [[0, 1], [2, 3]])
         try choose("1ページだけ", in: alone)
         XCTAssertEqual(pairs(alone), [[0], [1, 2], [3]])
         XCTAssertEqual(pins("V/2/p00"), .string("apart"))
-        let first = await open("V/1", in: app)
-        XCTAssertEqual(pairs(first), [[0], [1, 2]])
+        let both = await open("V/1", in: app)
+        XCTAssertEqual(pairs(both), [[0], [1, 2], [3], [4, 5], [6]])
+    }
+
+    // MARK: - What is saved
+
+    private func entry(_ path: String, in app: PreviewHarness) throws -> ReadingProgressStore.Entry {
+        try XCTUnwrap(app.progress.entries[path])
+    }
+
+    /// On [2, 3] of [0, 1][2, 3][4], saved, by somebody who has read on: news
+    /// from another device moves nothing any more.
+    private func inTheMiddle(of path: String = "Book", in app: PreviewHarness) async throws
+        -> (ReaderSession, ReadingProgressStore.Entry) {
+        closeAll()
+        notes.set(notes.notes.map { ($0.key, nil) })
+        let session = await open(path, in: app)
+        for page in [0, 2] { session.goTo(page: page, animated: false) }
+        session.flush()
+        XCTAssertEqual(current(session), [2, 3])
+        let saved = try entry(path, in: app)
+        XCTAssertEqual(saved.page, 2)
+        XCTAssertFalse(saved.isFinished)
+        return (session, saved)
     }
 
     /// Up to the last page by way of a chosen pair: the book is read once the
     /// reader goes on or leaves. Choosing by itself saves nothing.
     func testAChosenPairWithTheLastPageFinishesTheBook() async throws {
-        let server = PreviewServer([.init("Book", pages: 5),
-                                    .init("S/V", chapters: [("S/V/1", 3), ("S/V/2", 2)])])
+        let server = PreviewServer([.init("Book", pages: 5)])
         server.start()
         withoutFacts()
         let app = launch(server)
-        func entry(_ path: String) throws -> ReadingProgressStore.Entry {
-            try XCTUnwrap(app.progress.entries[path])
-        }
-        /// On [2, 3] of [0, 1][2, 3][4], saved.
-        func reading() async throws -> (ReaderSession, ReadingProgressStore.Entry) {
-            closeAll()
-            notes.set(notes.notes.map { ($0.key, nil) })
-            let session = await open("Book", in: app)
-            session.goTo(page: 2, animated: false)
-            session.flush()
-            XCTAssertEqual(current(session), [2, 3])
-            let saved = try entry("Book")
-            XCTAssertEqual(saved.page, 2)
-            XCTAssertFalse(saved.isFinished)
-            return (session, saved)
-        }
 
         for goesOn in [true, false] {
-            let (session, saved) = try await reading()
+            let (session, saved) = try await inTheMiddle(in: app)
             try choose("4ページと5ページを組む", in: session)
             XCTAssertEqual(current(session), [3, 4])
             await settle(0.7)
-            XCTAssertEqual(try entry("Book"), saved, "saved by the choice alone")
+            XCTAssertEqual(try entry("Book", in: app), saved, "saved by the choice alone")
             if goesOn {
                 session.turn(.next)
                 XCTAssertTrue(session.endReached)
+                let isSaved = await eventually { app.progress.entries["Book"] != saved }
+                XCTAssertTrue(isSaved)
             } else {
                 session.close()
             }
-            XCTAssertTrue(try entry("Book").isFinished, "goes on: \(goesOn)")
-            XCTAssertEqual(try entry("Book").page, 3)
+            XCTAssertTrue(try entry("Book", in: app).isFinished, "goes on: \(goesOn)")
+            XCTAssertEqual(try entry("Book", in: app).page, 3)
         }
 
         // The choice was taken back: the last page is not on screen.
-        let (undone, before) = try await reading()
+        let (undone, before) = try await inTheMiddle(in: app)
         try choose("4ページと5ページを組む", in: undone)
         undone.undoPairCorrections()
         XCTAssertEqual(current(undone), [2, 3])
         undone.close()
-        XCTAssertEqual(try entry("Book"), before)
+        XCTAssertEqual(try entry("Book", in: app), before)
 
-        // Another device has read on since.
-        let (overtaken, mine) = try await reading()
-        try choose("4ページと5ページを組む", in: overtaken)
-        app.progress.mergeRemote(path: "Book", page: 1, total: 5, ts: mine.ts + 1)
-        overtaken.close()
-        XCTAssertEqual(try entry("Book").page, 1)
+        // Another device has read on. Whoever chooses knows of the page it
+        // was at then, and not of what comes later.
+        for isLater in [false, true] {
+            let (session, mine) = try await inTheMiddle(in: app)
+            func news() {
+                app.progress.mergeRemote(path: "Book", page: 1, total: 5, ts: mine.ts + 1)
+            }
+            if !isLater { news() }
+            XCTAssertEqual(current(session), [2, 3])
+            try choose("4ページと5ページを組む", in: session)
+            if isLater { news() }
+            XCTAssertEqual(current(session), [3, 4])
+            session.close()
+            XCTAssertEqual(try entry("Book", in: app).page, isLater ? 1 : 3, "later: \(isLater)")
+            XCTAssertEqual(try entry("Book", in: app).isFinished, !isLater, "later: \(isLater)")
+        }
 
-        // Any other pair.
-        notes.set(notes.notes.map { ($0.key, nil) })
-        let middle = await open("Book", in: app)
-        middle.goTo(page: 0, animated: false)
-        middle.flush()
-        let atStart = try entry("Book")
-        try choose("2ページと3ページを組む", in: middle)
-        middle.close()
-        XCTAssertEqual(try entry("Book"), atStart)
+        // It was read before: nothing is new, on any device.
+        for goesOn in [true, false] {
+            let (session, _) = try await inTheMiddle(in: app)
+            session.turn(.next)
+            session.flush()
+            let read = try entry("Book", in: app)
+            XCTAssertEqual(read.page, 4)
+            try choose("4ページと5ページを組む", in: session)
+            XCTAssertEqual(current(session), [3, 4])
+            if goesOn {
+                session.turn(.next)
+                await settle(0.7)
+            }
+            session.close()
+            XCTAssertEqual(try entry("Book", in: app), read, "goes on: \(goesOn)")
+        }
+    }
 
-        // The end of a chapter, and on into the next.
-        let chapters = await open("S/V/1", in: app)
-        XCTAssertEqual(pairs(chapters), [[0, 1], [2], [3, 4]])
-        chapters.goTo(page: 0, animated: false)
-        chapters.flush()
-        XCTAssertFalse(try entry("S/V/1").isFinished)
-        try choose("2ページと3ページを組む", in: chapters)
-        chapters.turn(.next)
-        XCTAssertEqual(current(chapters), [3, 4])
-        XCTAssertTrue(try entry("S/V/1").isFinished)
+    /// The pair is not why a chapter is saved, nor why it is not. Left or
+    /// closed, it is saved as it would be without.
+    func testAnyOtherPairIsNoReasonToSave() async throws {
+        let server = PreviewServer([.init("Book", pages: 5), .init("New", pages: 5),
+                                    .init("Paired", pages: 5), .init("Again", pages: 5),
+                                    .init("S/V", chapters: [("S/V/1", 5), ("S/V/2", 2)]),
+                                    .init("S/W", chapters: [("S/W/1", 5), ("S/W/2", 2)])])
+        server.start()
+        withoutFacts()
+        let app = launch(server)
+
+        // With a record: it stays.
+        app.progress.mergeRemote(path: "Book", page: 0, total: 5, ts: 1_000)
+        let known = await open("Book", in: app)
+        let before = try entry("Book", in: app)
+        try choose("2ページと3ページを組む", in: known)
+        XCTAssertEqual(known.currentIdx, 1)
+        await settle(0.7)
+        XCTAssertEqual(try entry("Book", in: app), before)
+        known.close()
+        XCTAssertEqual(try entry("Book", in: app), before)
+
+        // Without one: none for the pair, but one for the chapter left or the
+        // book closed, as without a pair (`isPaired`).
+        for (path, isPaired) in [("S/V", true), ("S/W", false)] {
+            let session = await open("\(path)/1", in: app)
+            if isPaired {
+                try choose("2ページと3ページを組む", in: session)
+                await settle(0.7)
+            }
+            XCTAssertNil(app.progress.entries["\(path)/1"], path)
+            session.goToNextChapter()
+            XCTAssertEqual(try entry("\(path)/1", in: app).page, isPaired ? 1 : 0)
+            XCTAssertFalse(try entry("\(path)/1", in: app).isFinished)
+        }
+        let new = await open("New", in: app)
+        try choose("2ページと3ページを組む", in: new)
+        await settle(0.7)
+        XCTAssertNil(app.progress.entries["New"])
+        new.close()
+        XCTAssertEqual(try entry("New", in: app).page, 1)
+
+        // From the start: the old position goes, as without a pair.
+        for (path, isPaired) in [("Paired", true), ("Again", false)] {
+            app.progress.mergeRemote(path: path, page: 3, total: 5, ts: 1_000)
+            let again = await open(path, in: app, isFromStart: true)
+            XCTAssertEqual(again.currentIdx, 0)
+            if isPaired { try choose("2ページと3ページを組む", in: again) }
+            await settle(0.7)
+            XCTAssertEqual(try entry(path, in: app).page, 3, path)
+            again.close()
+            XCTAssertEqual(try entry(path, in: app).page, isPaired ? 1 : 0, path)
+        }
+    }
+
+    /// The last page came up beside the one being read, without any choice:
+    /// on into the next chapter, the one before is read.
+    func testLateFactsWithTheLastPageFinishTheChapter() async throws {
+        let server = PreviewServer([.init("S/V", chapters: [("S/V/1", 5), ("S/V/2", 2)])])
+        server.start()
+        let gate = AsyncGate()
+        intercept { request in
+            if request.url?.path == "/api/v1/book" { await gate.wait() }
+            return nil
+        }
+        let app = launch(server)
+        app.progress.mergeRemote(path: "S/V/1", page: 3, total: 5, ts: 1_000)
+        let session = await open("S/V/1", in: app)
+        XCTAssertEqual(session.currentIdx, 3)
+        XCTAssertEqual(current(session), [2, 3])
+        gate.resume()
+        let isRegrouped = await eventually { self.current(session) == [3, 4] }
+        XCTAssertTrue(isRegrouped, "\(pairs(session))")
+        await settle(0.7)
+        XCTAssertFalse(try entry("S/V/1", in: app).isFinished, "saved by the facts alone")
+        session.turn(.next)
+        XCTAssertEqual(current(session), [5, 6])
+        XCTAssertTrue(try entry("S/V/1", in: app).isFinished)
+        XCTAssertEqual(try entry("S/V/1", in: app).page, 3)
+    }
+
+    /// Read on into chapters that came to the shelf meanwhile: their pages
+    /// pair up by what is known, as those of the chapter before do.
+    func testChaptersThatCameMeanwhilePairUp() async throws {
+        var volume = PreviewServer.Volume("S/V", chapters: [("S/V/1", 3), ("S/V/2", 5)])
+        volume.sizes = [3: CGSize(width: 2000, height: 1422)]
+        let server = PreviewServer([volume])
+        server.start()
+        let app = launch(server)
+        await app.keepFacts("S/V")
+        pin(["S/V/1/p00": .together, "S/V/2/p00": .together])
+        var hasCome = false
+        let session = await open("S/V/1", in: app, isThere: { $0 != "S/V/2" || hasCome })
+        XCTAssertEqual(pairs(session), [[0, 1], [2]])
+        session.turn(.next)
+        hasCome = true
+        session.turn(.next)
+        XCTAssertEqual(pairs(session), [[0, 1], [2], [3, 4], [5], [6], [7]])
+        XCTAssertEqual(current(session), [3, 4])
+        session.undoPairCorrections()
+        XCTAssertEqual(pairs(session), [[0], [1, 2], [3], [4, 5], [6], [7]])
+        XCTAssertEqual(current(session), [3])
+    }
+
+    /// The end face covers the pages: there is nothing to choose. Pages that
+    /// pair up anew under it do not take it away.
+    func testTheEndFaceHasNoPairs() async throws {
+        let server = PreviewServer([.init("Book", pages: 5)])
+        server.start()
+        withoutFacts()
+        let app = launch(server)
+        let session = await open("Book", in: app)
+        session.goTo(page: 4, animated: false)
+        if !session.chromeVisible { session.toggleChrome() }
+        session.toggleDrawer(.pairs)
+        XCTAssertGreaterThan(session.pairChoices.count, 1)
+        session.turn(.next)
+        XCTAssertTrue(session.endReached)
+        XCTAssertEqual(session.pairChoices, [])
+        session.turn(.toggleChrome)
+        XCTAssertTrue(session.chromeVisible)
+        XCTAssertNil(session.openDrawer)
+
+        pin(["Book/p03": .together])
+        XCTAssertTrue(session.endReached)
+        XCTAssertEqual(current(session), [3, 4])
+        session.turn(.previous)
+        XCTAssertFalse(session.endReached)
+        XCTAssertEqual(current(session), [3, 4])
+        XCTAssertEqual(session.currentIdx, 4)
+        XCTAssertGreaterThan(session.pairChoices.count, 1)
     }
 
     func testReopeningWithoutTheNetworkKeepsThePairs() async throws {
@@ -637,7 +800,7 @@ final class ReaderPairingTests: XCTestCase {
         // Corrected in a chapter that this reader does not go through.
         await app.keepFacts("V")
         pin(["V/2/p00": .apart])
-        let alone = await open("V/1", in: app)
+        let alone = await open("V/1", in: app, isThere: { $0 == "V/1" })
         XCTAssertEqual(alone.work?.chapters.count, 1)
         XCTAssertTrue(alone.hasPairCorrections)
         alone.undoPairCorrections()

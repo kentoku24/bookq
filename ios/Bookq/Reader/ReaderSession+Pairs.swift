@@ -80,9 +80,10 @@ extension ReaderSession {
         }
     }
 
-    /// The pairs on offer, the one on screen first; none on single pages.
+    /// The pairs on offer, the one on screen first; none on single pages, nor
+    /// while the end face covers them.
     var pairChoices: [PairChoice] {
-        guard loadState == .ready, let work, work.pageMode == .spread,
+        guard loadState == .ready, !endReached, let work, work.pageMode == .spread,
               let shown = work.spreads[safe: currentSpread], let first = shown.first else { return [] }
         let chapter = work.chapterInfo(at: first).chapterIdx
         let start = work.pages(ofChapter: chapter).lowerBound
@@ -109,6 +110,8 @@ extension ReaderSession {
         edits += fix.clear.map { (PageNote.pin.key(for: page($0)), nil) }
         for (i, pin) in fix.set { evidence.pins[chapter.lowerBound + i] = pin }
         for i in fix.clear { evidence.pins[chapter.lowerBound + i] = nil }
+        // For the page the reader turned to: the pair is no position.
+        saveIfDue()
         engine?.resetZoom(animated: false)
         regroup(around: first, atOnce: true)
         // Comes back through `notesChanged`, which finds nothing new.

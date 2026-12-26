@@ -617,6 +617,42 @@ final class ReaderPaperTests: XCTestCase {
 
     // MARK: - Around the pages
 
+    /// The face after the last page is on the paper, its words are in the
+    /// colour that can be read there, and both go along when it changes.
+    func testTheEndFaceIsOnThePaper() async throws {
+        let pipeline = pipeline { _, _ in throw URLError(.notConnectedToInternet) }
+        let (session, _) = try await openReader(pages: 1, pipeline: pipeline)
+        session.setBackground(.white)
+        session.setPaper(.white)
+        session.turn(.next)
+        XCTAssertTrue(session.endReached)
+        let window = try show(ReaderEndLayer(session: session))
+        /// Its corner, and the darkest and the lightest pixel of the words.
+        func seen() throws -> (face: [Int], darkest: Int, lightest: Int) {
+            let image = UIGraphicsImageRenderer(bounds: window.bounds, format: TestPicture.format)
+                .image { _ in _ = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+            let pixels = try XCTUnwrap(TestPicture.Pixels(image))
+            let words = (250..<430).flatMap { y in (40..<350).map { pixels[$0, y].reduce(0, +) / 3 } }
+            return (pixels[5, 5], words.min() ?? 0, words.max() ?? 0)
+        }
+        for (paper, tone) in [(ReaderPaper.white, Tone.white), (.night, .night), (.cream, .cream)] {
+            session.setPaper(paper)
+            let face = [tone.tables.red, tone.tables.green, tone.tables.blue].map { Int($0[255]) }
+            var last = try seen()
+            for _ in 0..<50 where last.face != face {
+                await settle(0.02)
+                last = try seen()
+            }
+            assert(last.face, is: face, "\(paper)")
+            if tone.isLight {
+                XCTAssertLessThan(last.darkest, 60, "\(paper): dark words")
+            } else {
+                XCTAssertGreaterThan(last.lightest, 220, "\(paper): light words")
+            }
+            XCTAssertTrue(session.endReached)
+        }
+    }
+
     func testTheWhiteCanvasTakesThePaperColour() async throws {
         func colour(_ colour: UIColor?) throws -> [Int] {
             var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0

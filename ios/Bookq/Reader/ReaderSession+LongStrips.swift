@@ -86,7 +86,6 @@ extension ReaderSession {
               work?.longStrips.contains(currentIdx) == true,
               let offset = strips.step(forward: intent == .next) else { return false }
         if chromeVisible { toggleChrome() }
-        dismissEndCard()
         offers.readOn()
         engine?.scrollStrip(to: offset, animated: prefs.pageTurnAnimation)
         keepStripDepth()
@@ -103,6 +102,16 @@ extension ReaderSession {
         if let before, strips.depth != before { offers.readOn() }
     }
 
+    /// From the end face, as from a page after this one: a strip is entered at
+    /// its last step, wherever it was left by a swipe.
+    func returnToEndOfStrip() {
+        openStrip(at: currentIdx, place: .end)
+        guard let offset = strips.offset(ofPage: currentIdx) else { return }
+        engine?.scrollStrip(to: offset, animated: false)
+        keepStripDepth()
+        publishExternal()
+    }
+
     /// A finger moves the strip being read, or it glides on after one. One
     /// that may still turn out to tap leaves the controls to the tap
     /// (`hidesChrome`).
@@ -113,8 +122,8 @@ extension ReaderSession {
             offers.readOn()
             deps.vigil?.touched()
         }
-        if hidesChrome, chromeVisible { toggleChrome() }
-        dismissEndCard()
+        // Under the end face it is only gliding out.
+        if hidesChrome, chromeVisible, !endReached { toggleChrome() }
         if let depth = strips.depth, let external = deps.external, external.connected {
             external.follow(stripDepth: depth)
         }
@@ -204,21 +213,25 @@ extension ReaderSession {
         return .depth(depth)
     }
 
-    /// Notes the depth of the page being read, and forgets those of pages the
-    /// reader has left.
+    /// Notes the depth of the page the reader rests on. A chapter only looked
+    /// into, or passed by, keeps its note with its position: there the save
+    /// notes it.
     func keepStripDepth() {
-        guard let store = deps.stripDepths, let work,
-              let page = work.images[safe: currentIdx] else { return }
-        if let left = depthPage, left != currentIdx {
-            store.forget(leaf: work.images[left].folder)
-            store.forget(leaf: page.folder)
-        }
-        depthPage = currentIdx
-        guard let depth = strips.depth else { return }
-        if depth > 0 {
-            store.keep(depth, leaf: page.folder, page: page.name)
-        } else {
-            store.forget(leaf: page.folder)
+        if isChapterSaved { keepStripDepth(ofPage: restingIdx) }
+    }
+
+    /// Notes how deep the reader is in `page`, or was as they left it.
+    func keepStripDepth(ofPage page: Int) {
+        guard let store = deps.stripDepths, let image = work?.images[safe: page] else { return }
+        if let depth = strips.depth(ofPage: page) {
+            if depth > 0 {
+                store.keep(depth, leaf: image.folder, page: image.name)
+            } else {
+                store.forget(leaf: image.folder)
+            }
+        } else if store.depth(leaf: image.folder, page: image.name) == nil {
+            // The note, if any, is of a page left since.
+            store.forget(leaf: image.folder)
         }
     }
 }

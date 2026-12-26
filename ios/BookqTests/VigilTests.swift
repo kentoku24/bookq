@@ -71,9 +71,11 @@ final class VigilTests: XCTestCase {
 
     /// A 9-page book on page 1; `Lib/Series` has three chapters (`ch0` to
     /// `ch2`) of three pages each.
+    /// `isThere`: which chapters the shelf has by now, to read on into.
     private func openBook(_ vigil: Vigil, fromStart: Bool = true, path: String = "Book",
                           notes: ReaderNotesStore? = nil,
-                          fetch: (@Sendable (URL, String?) async throws -> ImageFetchResult)? = nil) async -> ReaderSession {
+                          fetch: (@Sendable (URL, String?) async throws -> ImageFetchResult)? = nil,
+                          isThere: ((String) -> Bool)? = nil) async -> ReaderSession {
         func folder(_ name: String, pages: Int) -> TreeNode {
             TreeNode(name: name, type: "folder", children: (0..<pages).map {
                 TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
@@ -94,7 +96,10 @@ final class VigilTests: XCTestCase {
                         offline: OfflineStore(apiProvider: { nil },
                                               root: root.appendingPathComponent("offline")),
                         originalImages: false, external: nil, pipeline: pipeline,
-                        brightness: { 1 }, vigil: vigil, notes: notes),
+                        brightness: { 1 }, vigil: vigil, notes: notes,
+                        readingOrder: { path in
+                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
+                        }),
             prefs: prefs, startFromBeginning: fromStart)
         sessions.append(session)
         await session.load(viewport: CGSize(width: 390, height: 844))
@@ -189,9 +194,31 @@ final class VigilTests: XCTestCase {
         defer { pager.teardown() }
         try await check("key", vigil) { try press(UIKeyCommand.inputLeftArrow, on: pager) }
         XCTAssertEqual(session.currentIdx, 2)
+        session.goTo(page: 8, animated: false)
+        try await check("the end face", vigil) { session.turn(.next) }
+        XCTAssertTrue(session.endReached)
+        try await check("back from it", vigil) { session.turn(.previous) }
+        XCTAssertFalse(session.endReached)
+        session.turn(.next)
+        try await check("a finger that takes it off", vigil) {
+            session.engineWillBeginDragging()
+            session.engineDidChangeSpread(7, userInitiated: true)
+            session.engineDidSettle(on: 7)
+        }
+        XCTAssertFalse(session.endReached)
+        session.close()
+
+        var hasCome = false
+        let volumes = await openBook(vigil, path: "Lib/Series/ch1",
+                                     isThere: { $0 != "Lib/Series/ch2" || hasCome })
+        volumes.goToChapterEnd()
+        XCTAssertEqual(volumes.counterText, "3 / 3")
+        hasCome = true
+        try await check("a volume that has come", vigil) { volumes.turn(.next) }
+        XCTAssertEqual(volumes.chapterTitle, "ch2")
 
         // Nobody reads: nothing goes dark, and the switch is left alone.
-        session.close()
+        volumes.close()
         device.shades = []
         vigil.touched()
         await pass(1000, waits: 0)
@@ -214,6 +241,20 @@ final class VigilTests: XCTestCase {
         XCTAssertEqual(session.currentIdx, 4, "what woke the screen turned back, too")
         session.goBack()
         XCTAssertEqual(session.currentIdx, 0)
+        session.close()
+
+        // Into another volume, too; and pages that are only grouped anew.
+        progress.mergeRemote(path: "Lib/Series/ch0", page: 1, total: 3, ts: 1000)
+        let volumes = await openBook(vigil, fromStart: false, path: "Lib/Series/ch0",
+                                     isThere: { _ in true })
+        await pass(300, until: vigil)
+        progress.mergeRemote(path: "Lib/Series/ch1", page: 1, total: 3, ts: 2000)
+        XCTAssertEqual(volumes.chapterTitle, "ch1")
+        volumes.pageDidLoad(0, aspectRatio: 0.3)
+        let isRegrouped = await eventually { volumes.work?.longStrips == [0] }
+        XCTAssertTrue(isRegrouped)
+        XCTAssertTrue(vigil.isAsleep, "nobody was there")
+        XCTAssertEqual(clock.sleeping, 0, "the wait started over")
     }
 
     /// What it only offers waits for a tap, and in the dark for two.
@@ -312,6 +353,80 @@ final class VigilTests: XCTestCase {
         XCTAssertEqual(session.currentIdx, 4)
     }
 
+    /// The same on the end face, which has commands of its own, and for the
+    /// keys, which the pager still takes under it.
+    func testTheFirstCommandOnTheEndFaceOnlyWakes() async throws {
+        prefs.pageTurnAnimation = false
+        let vigil = makeVigil()
+        let session = await openBook(vigil)
+        let pager = ReaderPagerController(session: session, onClose: { XCTFail("closed") })
+        pager.loadViewIfNeeded()
+        defer { pager.teardown() }
+        func reachTheEnd() {
+            session.goTo(page: 8, animated: false)
+            session.turn(.next)
+            XCTAssertTrue(session.endReached)
+        }
+        reachTheEnd()
+        let window = UIWindow(windowScene: try appScene())
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = UIHostingController(rootView: ReaderEndLayer(session: session))
+        window.isHidden = false
+        windows.append(window)
+        func face() -> UIView? {
+            func find(_ view: UIView) -> UIView? {
+                view.accessibilityIdentifier == "readerEndFace" ? view
+                    : view.subviews.lazy.compactMap(find).first
+            }
+            return find(window)
+        }
+        func isUp() async { _ = await eventually { face() != nil } }
+
+        // Each with what it is there for: back, or the controls.
+        let commands: [(String, isBack: Bool, () throws -> Void)] = [
+            ("decrement", true, { face()?.accessibilityDecrement() }),
+            ("three fingers", true, { _ = face()?.accessibilityScroll(.right) }),
+            ("escape", true, { _ = face()?.accessibilityPerformEscape() }),
+            ("chrome", false, {
+                let action = try XCTUnwrap(face()?.accessibilityCustomActions?.first)
+                _ = action.actionHandler?(action)
+            }),
+            ("right arrow", true, { try self.press(UIKeyCommand.inputRightArrow, on: pager) }),
+            ("Home", true, { try self.press(UIKeyCommand.inputHome, on: pager) }),
+            ("return", false, { try self.press("\r", on: pager) }),
+        ]
+        for (name, isBack, command) in commands {
+            reachTheEnd()
+            await isUp()
+            let chrome = session.chromeVisible
+            await pass(300, until: vigil)
+            try command()
+            XCTAssertFalse(vigil.isAsleep, name)
+            XCTAssertTrue(session.endReached, "\(name) did more than wake")
+            XCTAssertEqual(session.chromeVisible, chrome, name)
+            try command()
+            XCTAssertEqual(session.endReached, !isBack, name)
+            if !isBack { XCTAssertEqual(session.chromeVisible, !chrome, name) }
+        }
+
+        reachTheEnd()
+        await isUp()
+        // Long enough for a turn to lead on from it (`TapBurstGuard`).
+        await settle(0.6)
+        let onward: [(String, () throws -> Void)] = [
+            ("left arrow", { try self.press(UIKeyCommand.inputLeftArrow, on: pager) }),
+            ("increment", { face()?.accessibilityIncrement() }),
+        ]
+        for (name, command) in onward {
+            await pass(300, until: vigil)
+            try command()
+            XCTAssertFalse(vigil.isAsleep, name)
+            XCTAssertFalse(session.wantsToClose, "\(name) did more than wake")
+        }
+        face()?.accessibilityIncrement()
+        XCTAssertTrue(session.wantsToClose)
+    }
+
     /// The same for 「再読み込み」, on a page that failed.
     func testTheFirstReloadOnlyWakes() async throws {
         let asked = OSAllocatedUnfairLock(initialState: 0)
@@ -344,8 +459,8 @@ final class VigilTests: XCTestCase {
     }
 
     /// All that VoiceOver can work beside the page: the panel, the page list,
-    /// the cards, the settings, and what a control of theirs opens. One added
-    /// to them is tried here as well.
+    /// the end face, the card, the settings, and what a control of theirs
+    /// opens. One added to them is tried here as well.
     func testTheFirstCommandOnAnyControlOnlyWakes() async throws {
         let spoken = try SpokenControls()
         defer { spoken.end() }
@@ -357,11 +472,18 @@ final class VigilTests: XCTestCase {
         external.markAccessoryPresented()
         var taps: [String] = []
         func tap(_ name: String) -> () -> Void { { taps.append(name) } }
+        func reachTheEnd() {
+            session.goTo(page: session.work!.images.count - 1, animated: false)
+            session.turn(.next)
+        }
+        reachTheEnd()
+        let ending = try XCTUnwrap(session.ending?.lines.joined(separator: "。"))
 
         /// As it is before each command on `screen`.
         func reset(_ screen: String) {
             taps = []
             session.goTo(page: 4, animated: false)
+            if screen == "end face" { reachTheEnd() } else if !session.chromeVisible { session.toggleChrome() }
             session.overviewPresented = screen == "page list"
             session.settingsPresented = screen == "settings"
             if let drawer = session.openDrawer { session.toggleDrawer(drawer) }
@@ -380,7 +502,8 @@ final class VigilTests: XCTestCase {
         }
         /// Everything a control can change.
         func state() -> [String] {
-            taps + ["\(session.currentIdx)", "\(session.overviewPresented)",
+            taps + ["\(session.currentIdx)", "\(session.endReached)", "\(session.wantsToClose)",
+                    "\(session.overviewPresented)",
                     "\(session.settingsPresented)", "\(session.openDrawer as Any)",
                     "\(session.isSpreadBookmarked)", "\(external.userEnabled)",
                     "\(prefs.paper)", "\(prefs.shade)", "\(prefs.direction)",
@@ -407,10 +530,7 @@ final class VigilTests: XCTestCase {
               "この巻の直しをすべて取り消す"]),
             ("page list", portrait, AnyView(OverviewView(session: session)),
              ["しおりだけ", "閉じる", "1 ページ", "3 ページ"], []),
-            ("end card", portrait,
-             AnyView(ReaderEndCard(workTitle: "Series", onRestart: tap("restart"),
-                                   onClose: tap("close"), onDismiss: {})),
-             ["閉じる", "最初から読む"], []),
+            ("end face", portrait, AnyView(ReaderEndLayer(session: session)), [ending], []),
             ("failure", portrait,
              AnyView(ReaderMessageCard(systemImage: "xmark", symbolColor: .red, title: "", message: nil,
                                        closeIdentifier: "close", onClose: tap("close"),
@@ -459,7 +579,8 @@ final class VigilTests: XCTestCase {
                     try XCTUnwrap(controls().first { ($0.identifier ?? $0.label) == name }, what)
                 }
                 reset(screen.name)
-                await settle(0.05)
+                // The end face goes on only after a pause (`TapBurstGuard`).
+                await settle(screen.name == "end face" ? 0.6 : 0.05)
                 for opener in way.dropLast() {
                     spoken.use(try control(opener))
                     await settle(0.05)
@@ -504,9 +625,12 @@ final class VigilTests: XCTestCase {
         session.overviewPresented = false
         session.settingsPresented = false
         let last = try XCTUnwrap(session.work?.images.indices.last)
+        session.goTo(page: last, animated: false)
+        session.turn(.next)
+        let ending = try XCTUnwrap(session.ending?.lines.joined(separator: "。"))
 
         let layers: [(name: String, control: String, open: () -> Void, isOpen: () -> Bool)] = [
-            ("end card", "最初から読む", {
+            ("end face", ending, {
                 session.goTo(page: last, animated: false)
                 session.turn(.next)
             }, { session.endReached }),

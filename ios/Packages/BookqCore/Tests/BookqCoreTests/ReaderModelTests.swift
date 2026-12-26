@@ -133,6 +133,39 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertEqual(spreads(complete: true, names: [1, 2, 3, 5, 6]), [[0], [1, 2], [3, 4], [5]])
     }
 
+    /// Read on into chapters that came later: as if they had been there, and
+    /// nothing before them moves.
+    func testAppendedChaptersMoveNothing() {
+        for (pages, mode, pin) in [2, 3].flatMap({ n in
+            [(n, ReaderPageMode.single, nil), (n, .spread, nil), (n, .spread, PagePin.apart)]
+        }) {
+            let what = "\(pages) pages, \(mode), \(String(describing: pin)) first"
+            let all = [chapter("a", "S/a", pages), chapter("b", "S/b", 3),
+                       chapter("c", "S/c", 1), chapter("d", "S/d", 2)]
+            func work(_ chapters: some Collection<ReaderChapter>) -> ReaderWork {
+                var evidence = PairEvidence()
+                evidence.pins[0] = pin
+                return .assemble(clickedPath: "S/a", chapters: Array(chapters), pageMode: mode)
+                    .regrouped(evidence: evidence)
+            }
+            XCTAssertEqual(work(all.prefix(2)).appending(Array(all.suffix(2))), work(all), what)
+
+            let alone = work(all.prefix(1))
+            let longer = alone.appending(Array(all.dropFirst()))
+            XCTAssertEqual(Array(longer.images.prefix(pages)), alone.images, what)
+            XCTAssertEqual(Array(longer.spreads.prefix(alone.spreads.count)), alone.spreads, what)
+            XCTAssertEqual(longer.realCount, pages + 6, what)
+            XCTAssertEqual(longer.images.indices.map(longer.realIndex(at:)).filter { $0 >= 0 },
+                           Array(0..<(pages + 6)), what)
+            for (i, chapter) in all.enumerated() {
+                let first = longer.resumeGlobalIndex(chapterIdx: i, localIdx: 0)
+                XCTAssertEqual(longer.images[first], chapter.images[0], what)
+                XCTAssertEqual(longer.chapterInfo(at: first).chapterIdx, i, what)
+                XCTAssertEqual(longer.spreads[longer.spreadOf(first)].first, first, what)
+            }
+        }
+    }
+
     func testChapterInfoLocalIndex() {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),

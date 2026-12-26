@@ -131,12 +131,15 @@ struct ReaderPanel: View {
         case .bookmark:
             let on = session.isSpreadBookmarked
             toggle(control, on ? "bookmark.fill" : "bookmark", isOn: on) { session.toggleBookmark() }
+                // The end face has no page to put one on.
+                .disabled(session.endReached)
         case .spread:
             let on = session.prefs.landscapeSpread
             toggle(control, "book.pages", isOn: on) { session.setLandscapeSpread(!on) }
         case .pairs:
             opener(control, "rectangle.split.2x1", of: .pairs)
-                .disabled(session.loadState != .ready)
+                // The end face covers the pages.
+                .disabled(session.loadState != .ready || session.endReached)
         case .externalDisplay:
             let on = external.userEnabled
             toggle(control, external.connected && on ? "tv.fill" : "tv", isOn: on) {

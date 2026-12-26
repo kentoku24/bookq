@@ -245,10 +245,35 @@ public struct ReaderWork: Equatable {
         return work.rebuildSpreads()
     }
 
+    /// The same work read on into `more` chapters after its last. Every page
+    /// it already has keeps its index and its spread.
+    public func appending(_ more: [ReaderChapter]) -> ReaderWork {
+        var work = self
+        for chapter in more {
+            // As in `assemble`: a chapter starts at an even index.
+            if work.images.count % 2 > 0 {
+                work.images.append(.spacer)
+                work.globalToReal.append(-1)
+            }
+            work.boundaries.append(work.images.count)
+            work.chapters.append(chapter)
+            work.images += chapter.images
+            work.globalToReal += work.realCount..<(work.realCount + chapter.images.count)
+            work.realCount += chapter.images.count
+        }
+        return work.rebuildSpreads()
+    }
+
     /// Global indices of chapter `c`'s pages.
     public func pages(ofChapter c: Int) -> Range<Int> {
         guard boundaries.indices.contains(c), chapters.indices.contains(c) else { return 0..<0 }
         return boundaries[c]..<boundaries[c] + chapters[c].images.count
+    }
+
+    /// The spread of `page` shows the last page of its chapter.
+    public func showsChapterEnd(at page: Int) -> Bool {
+        spreads.indices.contains(spreadOf(page))
+            && spreads[spreadOf(page)].last == pages(ofChapter: chapterInfo(at: page).chapterIdx).last
     }
 
     /// Groups the pages into spreads for the mode and by what is known about

@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Reader entry point. Builds the `ReaderSession` once from the
 /// environment and layers the UIKit engine, the chrome, transient views
-/// (chapter banner, end card, loading/error) and the overview.
+/// (end face, chapter banner, loading/error) and the overview.
 struct ReaderScreen: View {
     let path: String
     let startFromBeginning: Bool
@@ -67,6 +67,10 @@ extension ReaderSession.Dependencies {
             fullTitle: { [weak model] in WorkTitle.full($0, in: model?.library) },
             openBook: { [weak model] in model?.openBook($0) == true },
             notes: model.notes,
+            readingOrder: { [weak model] in
+                model?.library?.readingOrder(for: $0) ?? ReadingOrder(for: $0, in: [])
+            },
+            reads: { [weak model] in model?.readerReads($0) },
             notices: model.notices.eraseToAnyPublisher())
     }
 }
@@ -101,7 +105,8 @@ struct ReaderSessionView: View {
             background.color(on: session.tone)
                 .ignoresSafeArea()
             ReaderEngineView(session: session, background: background, tone: session.tone,
-                             isCovered: session.overviewPresented || session.settingsPresented,
+                             isCovered: session.overviewPresented || session.settingsPresented
+                                 || session.endReached,
                              onClose: close)
                 .ignoresSafeArea()
                 // Full-screen geometry: pages fit the whole display, the
@@ -111,6 +116,7 @@ struct ReaderSessionView: View {
                 } action: { size in
                     session.viewportChanged(size)
                 }
+            ReaderEndLayer(session: session)
             ReaderChrome(session: session, onClose: close)
             ReaderOfferLayer(session: session)
             ReaderTransientLayer(session: session, onClose: close)
@@ -147,6 +153,7 @@ struct ReaderSessionView: View {
             // The room may have changed while the app was away.
             if phase == .active { session.followPaper() }
         }
+        .onChange(of: session.wantsToClose) { close() }
         // One setting for the app: the readers in other windows follow it.
         .onChange(of: session.prefs.paper) { session.followPaper() }
         .onDisappear {
