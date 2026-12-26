@@ -292,60 +292,17 @@ final class ReaderPaperTests: XCTestCase {
         for url in thumbs(since: count) { XCTAssertEqual(levels(url), [0], "card") }
 
         // The page of a paired reader.
+        PairBench.stubHTTP()
+        let pair = await PairBench.open()
+        defer { pair.tearDown() }
+        try await pair.startReading(as: .follower)
+        // Not before: signing in sets the pipeline up for its own account.
+        serve()
         count = fetched.withLock { $0.count }
-        let key = "test.pair.\(UUID().uuidString)"
-        defer { UserDefaults.standard.removeObject(forKey: key) }
-        try show(PairedReaderView()
-            .environmentObject(try await pairReading(key: key)).environmentObject(model))
+        pair.show()
         let paired = await eventually { arrived(pages(since: count), atLeast: 1) }
         XCTAssertTrue(paired)
         for url in pages(since: count) { XCTAssertEqual(levels(url), [0], "paired") }
-    }
-
-    /// A pair with a book open, as the server would bring it there.
-    private func pairReading(key: String) async throws -> PairStore {
-        let link = FakeTransport()
-        let pair = PairStore(url: { URL(string: "ws://test/ws/reader-sync") }, token: { "tok" },
-                             transportFactory: { link }, persistKey: { key })
-        func send(_ frame: [String: Any]) async throws {
-            await link.emit(String(decoding: try JSONSerialization.data(withJSONObject: frame),
-                                   as: UTF8.self))
-        }
-        var cases = URL(fileURLWithPath: #filePath)
-        for _ in 0..<3 { cases.deleteLastPathComponent() }
-        cases.appendPathComponent("tests/fixtures/reader_sync_cases.json")
-        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cases))
-            as? [String: Any])
-        let first = try XCTUnwrap((fixture["manifestDigestCases"] as? [[String: Any]])?.first)
-        var manifest = try XCTUnwrap(first["manifest"] as? [String: Any])
-        manifest["digest"] = first["expectDigest"]
-
-        let creation = Task { try await pair.create() }
-        try await send(["v": 1, "type": "HELLO"])
-        var sent: [String] = []
-        for _ in 0..<200 where sent.isEmpty {
-            try await Task.sleep(nanoseconds: 20_000_000)
-            sent = await link.sent()
-        }
-        let create = try XCTUnwrap(JSONSerialization.jsonObject(
-            with: Data(try XCTUnwrap(sent.first).utf8)) as? [String: Any])
-        try await send(["v": 1, "type": "ACK", "requestId": try XCTUnwrap(create["requestId"]),
-                        "request": "CREATE",
-                        "data": ["sessionId": "s1", "memberId": "m1", "role": "leader",
-                                 "resumeToken": "rt1", "code": "123456"]])
-        try await creation.value
-        try await send(["v": 1, "type": "MANIFEST", "kind": "manifest-chunk", "sessionId": "s1",
-                        "workEpoch": 1, "manifestVersion": 1,
-                        "digest": try XCTUnwrap(first["expectDigest"]), "index": 0, "count": 1,
-                        "data": String(decoding: try JSONSerialization.data(withJSONObject: manifest),
-                                       as: UTF8.self)])
-        try await send(["v": 1, "type": "STATE", "sessionId": "s1", "revision": 5, "workEpoch": 1,
-                        "manifestVersion": 1, "phase": "reading", "spreadId": "s0", "offset": 1,
-                        "leaderSide": "right", "dataPlane": "server-ws",
-                        "presence": [String: Any]()])
-        let reading = await eventually { pair.projection?.ref != nil }
-        XCTAssertTrue(reading)
-        return pair
     }
 
     /// What the external screen shows of `store`.
