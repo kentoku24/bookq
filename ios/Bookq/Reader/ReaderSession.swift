@@ -74,6 +74,8 @@ final class ReaderSession {
         var openBook: @MainActor (ReaderHop) -> Bool = { _ in false }
         /// nil = nothing is noted (tests).
         var notes: ReaderNotesStore? = nil
+        /// What the app has to say while the reader covers its toast.
+        var notices: AnyPublisher<AppModel.Notice, Never> = Empty().eraseToAnyPublisher()
     }
 
     // MARK: Tuning
@@ -135,7 +137,8 @@ final class ReaderSession {
     private(set) var spreadOffset = 0
     private(set) var viewport: CGSize = .zero
     private(set) var isZoomed = false
-    /// Chapter name shown for 1.5 s after a turn crosses into it.
+    /// Chapter name shown for 1.5 s after a turn crosses into it, or a
+    /// notice of the app.
     private(set) var chapterBanner: String?
     /// "Next" was pressed on the last spread.
     private(set) var endReached = false
@@ -278,6 +281,9 @@ final class ReaderSession {
             offers.setBack(back, name: deps.fullTitle(back.path))
         }
         news = deps.progress.adopted.sink { [weak self] in self?.heard($0) }
+        notices = deps.notices.sink { [weak self] in
+            self?.showBanner($0.text, for: $0.duration)
+        }
     }
 
     // MARK: - Derived state
@@ -796,6 +802,7 @@ final class ReaderSession {
         prefs.applyDirection(direction)
         guard loadState == .ready else { return }
         engine?.reloadLayout(scrollTo: currentSpread)
+        prefetchAround()
         publishExternal()
     }
 
@@ -803,6 +810,7 @@ final class ReaderSession {
         prefs.landscapePeek = on
         guard loadState == .ready else { return }
         engine?.reloadLayout(scrollTo: currentSpread)
+        prefetchAround()
         publishExternal()
     }
 
@@ -831,6 +839,7 @@ final class ReaderSession {
             currentIdx = pairStart
         }
         let unchanged = rebuilt.spreads == old.spreads && rebuilt.pageMode == old.pageMode
+        rest(on: currentSpread)
         work = rebuilt
         // Turning the device is not reading on: the first page of the pair
         // is where this reader has been all along.
@@ -963,6 +972,7 @@ final class ReaderSession {
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
                       isJump: Bool = false, isTurn: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
+        rest(on: currentSpread)
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
         rest(on: s, isTurn: isTurn)
@@ -1017,7 +1027,9 @@ final class ReaderSession {
 
     /// Tells the offers of a turn. A tap, a key or a jump is one at once; a
     /// finger can take the strip past the midpoint and back, so a swipe
-    /// counts where it lands. `isTurn` false: an offer led there.
+    /// counts where it lands — or where it is when the next move, the next
+    /// finger or a new layout overtakes it. `isTurn` false: an offer led
+    /// there.
     private func rest(on s: Int, isTurn: Bool = true) {
         if isTurn, s != restingSpread { offers.turned(forward: s > restingSpread) }
         restingSpread = s
@@ -1055,11 +1067,15 @@ final class ReaderSession {
     }
 
     private func announceChapter(_ name: String) {
-        bannerTask?.cancel()
-        withAnimation(.easeOut(duration: 0.2)) { chapterBanner = name }
+        showBanner(name, for: Self.bannerDuration)
         if prefs.haptics { selectionFeedback.selectionChanged() }
+    }
+
+    private func showBanner(_ text: String, for duration: Duration) {
+        bannerTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) { chapterBanner = text }
         bannerTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.bannerDuration)
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self else { return }
             withAnimation(.easeIn(duration: 0.3)) { self.chapterBanner = nil }
         }
@@ -1070,6 +1086,13 @@ final class ReaderSession {
     }
 
     // MARK: - Engine callbacks
+
+    /// A finger takes hold of the strip. A swipe that is still sliding is
+    /// over: this is another one.
+    func engineWillBeginDragging() {
+        guard loadState == .ready else { return }
+        rest(on: currentSpread)
+    }
 
     /// The finger dragged the strip past the midpoint to spread `s`.
     func engineDidChangeSpread(_ s: Int, userInitiated: Bool) {
@@ -1173,7 +1196,15 @@ final class ReaderSession {
         let pages = prefetchPages
         submitPrefetch(pages.compactMap { pageRequest($0) })
         followChapter()
-        deps.previews?.prepare(pages.compactMap { previewPage($0) })
+        preparePreviews()
+    }
+
+    /// The previews of the pages around this one, also those let go of
+    /// since (a long page list pushes them out): page views made anew have
+    /// nothing else to show.
+    func preparePreviews() {
+        guard !closed else { return }
+        deps.previews?.prepare(prefetchPages.compactMap { previewPage($0) })
     }
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
@@ -1315,6 +1346,7 @@ final class ReaderSession {
     var wayBack: ReaderOffers.Offer? { offers.back }
 
     @ObservationIgnored private var news: AnyCancellable?
+    @ObservationIgnored private var notices: AnyCancellable?
     /// Came while the pages were still loading.
     @ObservationIgnored private var heardWhileLoading: [ProgressSync.Record] = []
 
@@ -1349,10 +1381,15 @@ final class ReaderSession {
                 offers.offer(place, name: name(of: place, in: work))
             }
         case .otherWork(let place):
+            judgeOffers()
             // Nobody here has asked for that book: it is not named while it
             // may have been hidden since.
-            guard deps.canOffer(place.path), deps.knowsHidden() else { return }
-            offers.offer(place, name: deps.fullTitle(place.path))
+            guard deps.knowsHidden() else {
+                offers.withhold(positions)
+                return
+            }
+            guard deps.canOffer(place.path) else { return }
+            offers.offer(place, name: deps.fullTitle(place.path), isOtherWork: true)
         }
     }
 
@@ -1388,10 +1425,18 @@ final class ReaderSession {
 
     /// Something `canOffer` or `knowsHidden` judges by has changed.
     func recheckOffers() {
-        offers.recheck(canOffer: deps.canOffer)
-        if let place = offers.elsewhere?.place, work?.index(of: place) == nil, !deps.knowsHidden() {
-            offers.dropElsewhere()
+        judgeOffers()
+        if deps.knowsHidden(), !offers.withheld.isEmpty { heard(offers.withheld) }
+    }
+
+    private func judgeOffers() {
+        // The next account's list says nothing about this one's books.
+        guard deps.progress.lastScope == progressScope else {
+            offers.dropAll()
+            return
         }
+        offers.nameOthers(deps.knowsHidden())
+        offers.recheck(canOffer: deps.canOffer)
     }
 
     private func go(toOffered index: Int, in work: ReaderWork) {
@@ -1447,6 +1492,7 @@ final class ReaderSession {
         loadGeneration += 1
         bannerTask?.cancel()
         news = nil
+        notices = nil
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
         volumes.close()
