@@ -417,6 +417,111 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(try frame(4).minX - frame(5).maxX, gutter, accuracy: 1)
     }
 
+    // MARK: - What a finger counts as
+
+    /// The strip moves `slots` pages on under the finger (right to left).
+    private func pull(_ controller: ReaderPagerController, by slots: CGFloat) {
+        let pager = controller.pagerScrollView
+        pager.contentOffset.x -= slots * pager.bounds.width
+    }
+
+    /// As how many turns the reader takes `gesture`: an offer goes at the
+    /// ninth.
+    private func turns(of gesture: () -> Void, in session: ReaderSession) -> Int {
+        progress.nowMs = { 1000 }
+        let last = progress.entries["Book"]?.ts ?? 1000
+        progress.mergeRemote(path: "Book", page: 8, total: 9, ts: last + 1000)
+        XCTAssertNotNil(session.elsewhere)
+        gesture()
+        var more = 0
+        while session.elsewhere != nil, more < ReaderOffers.ignoredTurns {
+            session.turn(more.isMultiple(of: 2) ? .previous : .next)
+            more += 1
+        }
+        return ReaderOffers.ignoredTurns - more
+    }
+
+    /// In the peek strip a slot is narrower than the screen, and one finger
+    /// takes it over several.
+    func testOneFingerInThePeekStripIsOneTurnAtMost() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        let (session, controller) = try await openReader(page: 4, size: Self.landscape)
+        let (pager, zoom) = (controller.pagerScrollView, controller.zoomScrollView)
+        XCTAssertLessThan(pager.bounds.width * 2, Self.landscape.width)
+        let gestures: [(String, () -> Void, landsOn: Int, turns: Int)] = [
+            ("two pages on and back", {
+                controller.scrollViewWillBeginDragging(pager)
+                self.pull(controller, by: 1)
+                self.pull(controller, by: 1)
+                XCTAssertEqual(session.currentSpread, 6)
+                self.pull(controller, by: -2)
+            }, 4, 0),
+            ("two pages on", {
+                controller.scrollViewWillBeginDragging(pager)
+                self.pull(controller, by: 1)
+                self.pull(controller, by: 1)
+            }, 6, 1),
+            ("caught by the next finger and taken back", {
+                controller.scrollViewWillBeginDragging(pager)
+                self.pull(controller, by: 0.9)
+                controller.scrollViewWillBeginDragging(pager)
+                self.pull(controller, by: -0.9)
+            }, 4, 2),
+            ("a zoomed page moved before it is taken back", {
+                controller.scrollViewWillBeginDragging(pager)
+                self.pull(controller, by: 1)
+                zoom.setZoomScale(2, animated: false)
+                controller.scrollViewWillBeginDragging(zoom)
+                zoom.contentOffset.x += 50
+                controller.resetZoom(animated: false)
+                self.pull(controller, by: -1)
+            }, 4, 0),
+            ("caught in a new layout", {
+                controller.scrollViewWillBeginDragging(pager)
+                self.pull(controller, by: 1)
+                self.resize(session, controller, through: [Self.portrait], viewportFirst: true)
+                controller.scrollViewWillBeginDragging(pager)
+            }, 5, 1),
+        ]
+        for (name, gesture, landsOn, expected) in gestures {
+            session.goTo(page: 4, animated: false)
+            let counted = turns(of: {
+                gesture()
+                controller.scrollViewDidEndDecelerating(pager)
+                XCTAssertEqual(session.currentSpread, landsOn, name)
+            }, in: session)
+            XCTAssertEqual(counted, expected, name)
+        }
+    }
+
+    /// A finger that catches the slide of a tap takes the session back to
+    /// the page still on screen. That is no turn, and going on is the tap's.
+    func testAFingerThatCatchesATapsSlideAddsNoTurn() async throws {
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: Self.portrait)
+        window.rootViewController = controller
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.layoutIfNeeded()
+        let counted = turns(of: {
+            session.turn(.next)
+            XCTAssertEqual(session.currentSpread, 5)
+            controller.scrollViewWillBeginDragging(controller.pagerScrollView)
+            XCTAssertEqual(session.currentSpread, 4, "caught before it had moved")
+            pull(controller, by: 1)
+            controller.scrollViewDidEndDecelerating(controller.pagerScrollView)
+            XCTAssertEqual(session.currentSpread, 5)
+        }, in: session)
+        XCTAssertEqual(counted, 1)
+    }
+
     /// The background set before the view loads (the host's make calls
     /// `apply(background:)` first) colours the bands; loading painted them
     /// black over it.
