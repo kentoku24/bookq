@@ -80,6 +80,7 @@ final class KeepingHarness {
     /// What the closures the stores hold on to read.
     private final class State {
         var scope = ""
+        var api: BookqAPI?
         var isReady = true
         var limit = KeepingHarness.limit
     }
@@ -92,7 +93,7 @@ final class KeepingHarness {
     let transfers = StubTransfers()
     let time = StubTime()
     let clock = ManualClock()
-    let online = OnlineStatusStore(apiProvider: { nil })
+    let online: OnlineStatusStore
     let pipeline: ImagePipeline
     let progress: ReadingProgressStore
     let visibility: VisibilityStore
@@ -113,19 +114,30 @@ final class KeepingHarness {
         get { state.limit }
         set {
             state.limit = newValue
-            keeper.replan()
+            keeper.replan(atOnce: true)
         }
     }
 
     /// `volumes`: paths and page counts, in the order of the tree. `like`:
-    /// the same device and account in another process.
-    init(_ volumes: [(path: String, pages: Int)], like other: KeepingHarness? = nil) {
+    /// the same device and account in another process. `isOnScreen`: false
+    /// until `courier.comeForward()`.
+    init(_ volumes: [(path: String, pages: Int)], like other: KeepingHarness? = nil,
+         isOnScreen: Bool = true) {
         folder = other?.folder ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("keeping-\(UUID().uuidString)", isDirectory: true)
         host = other?.host ?? "keeping-\(UUID().uuidString.prefix(8).lowercased()).test"
         state.scope = "\(host)|me"
-        let state = state, folder = folder, api = StubURLProtocol.api(host: host)
+        let state = state, folder = folder
+        let online = OnlineStatusStore(apiProvider: { state.api }, backoffs: [0.02, 0.02])
+        self.online = online
+        let api = BookqAPI(
+            baseURL: URL(string: "http://\(host)")!, session: StubURLProtocol.session(),
+            tokenProvider: { nil },
+            reporter: ConnectivityReporter(
+                success: { Task { @MainActor in online.reportSuccess() } },
+                unreachable: { Task { @MainActor in online.reportFail() } }))
         self.api = api
+        state.api = api
         let scope = { state.scope }
         pipeline = ImagePipeline(diskRoot: folder.appendingPathComponent("images"),
                                  memoryLimitBytes: 1 << 20, aspectRatioFile: nil)
@@ -145,7 +157,7 @@ final class KeepingHarness {
         library.online = online
         online.reportSuccess()
 
-        let library = library, online = online, device = device, clock = clock
+        let library = library, visibility = visibility, device = device, clock = clock
         keeper = AutoKeeper(.init(
             api: { api }, library: { library }, offline: offline, progress: progress,
             visibility: visibility, facts: facts, previews: previews, device: device,
@@ -155,7 +167,9 @@ final class KeepingHarness {
         courier = Courier(.init(
             api: { api }, offline: offline, keeper: keeper, device: device,
             transfers: transfers, time: time, isReady: { state.isReady },
-            isOnline: { online.isOnline }, refresh: {}, originalImages: { false }))
+            isOnline: { online.isOnline }, isShown: { visibility.guardPath($0) == .allow },
+            refresh: {}, originalImages: { false }))
+        courier.follow(online)
         previews.follow(offline)
         offline.watcher = keeper
         offline.onlineProvider = { online.isOnline }
@@ -163,6 +177,7 @@ final class KeepingHarness {
         visibility.onJudged = { [weak keeper] in keeper?.judged() }
 
         Self.serve(volumes)
+        if isOnScreen { courier.comeForward() }
     }
 
     func end() {
@@ -178,7 +193,8 @@ final class KeepingHarness {
     // MARK: - The server
 
     /// `hold`: awaited before a page is answered, with its "leaf/name".
-    static func serve(_ volumes: [(path: String, pages: Int)],
+    /// `isHealthy`: what a probe hears.
+    static func serve(_ volumes: [(path: String, pages: Int)], isHealthy: Bool = true,
                       status: @escaping @Sendable (String) -> Int = { _ in 200 },
                       hold: (@Sendable (String) async -> Void)? = nil) {
         let nodes = nodes(volumes)
@@ -193,6 +209,7 @@ final class KeepingHarness {
             let url = request.url!
             switch url.path {
             case "/api/v1/tree": return tree
+            case "/api/v1/health": return .init(status: isHealthy ? 200 : 503, body: Data("{}".utf8))
             case "/api/v1/images":
                 let leaf = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                     .first { $0.name == "folder" }?.value ?? ""
@@ -234,12 +251,13 @@ final class KeepingHarness {
     }
 
     /// How often this page was asked for; of all pages of the volume when no
-    /// name is given.
-    func hits(_ leaf: String, _ name: String = "") -> Int {
-        StubURLProtocol.requests.filter {
-            $0.request.url!.path.hasPrefix("/view/\(leaf)/\(name)")
-        }.count
+    /// name is given, and of all volumes when `leaf` is empty.
+    static func hits(_ leaf: String, _ name: String = "") -> Int {
+        let prefix = leaf.isEmpty ? "/view/" : "/view/\(leaf)/\(name)"
+        return StubURLProtocol.requests.filter { $0.request.url!.path.hasPrefix(prefix) }.count
     }
+
+    func hits(_ leaf: String, _ name: String = "") -> Int { Self.hits(leaf, name) }
 
     // MARK: - The device
 

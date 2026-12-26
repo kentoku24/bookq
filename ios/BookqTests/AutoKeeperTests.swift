@@ -188,7 +188,7 @@ final class AutoKeeperTests: XCTestCase {
         XCTAssertEqual(harness.files("x").count, 3)
         XCTAssertEqual(harness.files("mine").count, 3)
         XCTAssertNil(harness.offline.toast, "nobody asked for it, so nothing is said")
-        XCTAssertEqual(StubURLProtocol.requests.filter { $0.request.url!.path.hasPrefix("/view/") }.count, 0)
+        XCTAssertEqual(harness.hits(""), 0)
     }
 
     /// What the server cannot give is not asked for again and again, and
@@ -214,8 +214,8 @@ final class AutoKeeperTests: XCTestCase {
         XCTAssertEqual(harness.hits("book"), 4)
     }
 
-    /// A server that does not answer is asked again later, by itself.
-    func testAFailureIsTriedAgainLater() async throws {
+    /// `book` is wanted, but the server fails with every page of it.
+    private func failing() async throws -> KeepingHarness {
         let volumes = [(path: "book", pages: 2)]
         let harness = device(volumes)
         KeepingHarness.serve(volumes, status: { _ in 503 })
@@ -225,8 +225,66 @@ final class AutoKeeperTests: XCTestCase {
         let isAsleep = await eventually { harness.clock.sleeping == 1 && !harness.keeper.isFetching }
         XCTAssertTrue(isAsleep)
         XCTAssertEqual(harness.hits("book"), 2)
-        KeepingHarness.serve(volumes)
+        return harness
+    }
+
+    /// A server that does not answer is asked again later, by itself, and
+    /// not before.
+    func testAFailureIsTriedAgainLater() async throws {
+        let harness = try await failing()
+        var states: [OnlineStatusStore.State] = []
+        let watch = harness.online.$state.removeDuplicates().sink { states.append($0) }
+        defer { watch.cancel() }
+        await settle()
+        XCTAssertEqual(states, [.online], "nobody asked for these pages")
+
+        // Something the user does fails too, and the probe finds the server.
+        let cycle = harness.online.reportFail()
+        let isBack = await cycle?.value
+        XCTAssertEqual(isBack, true)
+        XCTAssertEqual(states, [.online, .connecting, .online])
+        await replan(harness)
+        XCTAssertEqual(harness.hits("book"), 2, "it still waits")
+        XCTAssertEqual(harness.clock.asked, [AutoKeeper.firstPause])
+
+        KeepingHarness.serve([(path: "book", pages: 2)])
         harness.clock.advance(by: AutoKeeper.firstPause)
+        let came = await eventually { harness.isWhole("book") }
+        XCTAssertTrue(came)
+    }
+
+    /// A page the keeper asks for must not take the shelf offline.
+    func testAnUnaskedFailureLeavesTheAppOnline() async throws {
+        let volumes = [(path: "book", pages: 2), (path: "mine", pages: 1)]
+        let harness = device(volumes)
+        var states: [OnlineStatusStore.State] = []
+        let watch = harness.online.$state.removeDuplicates().sink { states.append($0) }
+        defer { watch.cancel() }
+        KeepingHarness.serve(volumes, status: { _ in 502 })
+        harness.read("book", of: 2, at: 1000)
+        harness.showEverything()
+        await harness.library.load()
+        let hasFailed = await eventually { harness.clock.sleeping == 1 }
+        XCTAssertTrue(hasFailed)
+        await settle()
+        XCTAssertEqual(states, [.online])
+        // What the user asks for says so.
+        harness.offline.download(path: "mine", leaves: ["mine"])
+        let isTold = await eventually { states.contains(.connecting) }
+        XCTAssertTrue(isTold)
+    }
+
+    /// Once the server was given up, its return is a reason to try again.
+    func testAServerFoundAgainEndsThePause() async throws {
+        let harness = try await failing()
+        let volumes = [(path: "book", pages: 2)]
+        KeepingHarness.serve(volumes, isHealthy: false)
+        let cycle = harness.online.reportFail()
+        let isBack = await cycle?.value
+        XCTAssertEqual(isBack, false)
+        KeepingHarness.serve(volumes)
+        XCTAssertEqual(harness.hits("book"), 2)
+        harness.online.retry()
         let came = await eventually { harness.isWhole("book") }
         XCTAssertTrue(came)
     }
@@ -284,6 +342,54 @@ final class AutoKeeperTests: XCTestCase {
             XCTAssertEqual(harness.hits("a/1"), before)
             XCTAssertNotEqual(harness.offline.toast, "ダウンロード中のため削除できません")
         }
+    }
+
+    /// The button counts only what the user downloaded, so it deletes no more.
+    func testTheButtonDeletesOnlyWhatItCounts() async throws {
+        let harness = device([(path: "s/1", pages: 3), (path: "s/2", pages: 2)])
+        harness.device.isExpensive = true
+        harness.showEverything()
+        await harness.library.load()
+        try harness.save("s/1", 1, of: 3, automatic: false)
+        try harness.save("s/2", 2, of: 2, automatic: true)
+        let work = ["s/1", "s/2"]
+        XCTAssertEqual(harness.offline.buttonState("s", leaves: work), .partial)
+        XCTAssertEqual(harness.offline.partialProgress(leaves: work).cached, 1)
+        harness.offline.delete(path: "s", leaves: work, onlyDownloads: true)
+        await harness.offline.lastDelete?.value
+        XCTAssertNil(harness.offline.records["s/1"])
+        XCTAssertEqual(harness.files("s/1"), [])
+        XCTAssertTrue(harness.isWhole("s/2"))
+        XCTAssertTrue(harness.keeper.isDeleted("s/1"))
+        XCTAssertFalse(harness.keeper.isDeleted("s/2"), "it may come back by itself")
+        XCTAssertEqual(harness.offline.buttonState("s", leaves: work), .idle)
+
+        // The list shows both kinds and deletes both.
+        try harness.save("s/1", 1, of: 3, automatic: false)
+        harness.offline.delete(path: "s", leaves: work)
+        XCTAssertEqual(harness.offline.records.count, 0)
+        XCTAssertTrue(harness.keeper.isDeleted("s/2"))
+    }
+
+    /// Nor does it take away the volume that is just coming.
+    func testTheButtonLeavesTheVolumeBeingFetched() async throws {
+        let volumes = [(path: "s/1", pages: 2), (path: "s/2", pages: 2)]
+        let harness = device(volumes)
+        let answer = AsyncGate()
+        KeepingHarness.serve(volumes, hold: { if $0 == "s/2/p0.jpg" { await answer.wait() } })
+        try harness.save("s/1", 1, of: 2, automatic: false)
+        harness.read("s/1", of: 2, at: 1000)
+        harness.showEverything()
+        await harness.library.load()
+        let isAsked = await eventually { harness.hits("s/2", "p0") == 1 }
+        XCTAssertTrue(isAsked)
+        XCTAssertNil(harness.offline.records["s/2"])
+        harness.offline.delete(path: "s", leaves: ["s/1", "s/2"], onlyDownloads: true)
+        answer.resume()
+        let came = await eventually { harness.isWhole("s/2") }
+        XCTAssertTrue(came)
+        XCTAssertEqual(harness.hits("s/2", "p0"), 1)
+        XCTAssertNil(harness.offline.records["s/1"])
     }
 
     func testAnAutomaticVolumeOpensOffline() async throws {

@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import Foundation
 import UIKit
 
@@ -50,6 +51,8 @@ final class Courier {
         var time: any AwayTime
         var isReady: () -> Bool
         var isOnline: () -> Bool
+        /// The work may be seen now, which is known.
+        var isShown: (String) -> Bool
         /// Renews the sign-in, which lasts an hour.
         var refresh: () async -> Void
         var originalImages: () -> Bool
@@ -68,14 +71,15 @@ final class Courier {
     }
 
     /// What was handed over.
-    private struct Order: Codable {
+    struct Order: Codable {
         struct Download: Codable {
             var path: String
             var leaves: [String]
         }
         var scope: String
         var volumes: [OfflineVolume]
-        /// The user's downloads that were running.
+        /// The user's downloads that ran when the app left, until they are
+        /// over the gap or have been taken up again.
         var downloads: [Download]
     }
 
@@ -83,6 +87,9 @@ final class Courier {
     private var offline: OfflineStore { deps.offline }
 
     private var isAway = false
+    /// The app has been on the screen. The system can start it for the
+    /// transfers alone, and stops it again as soon as it has heard of them:
+    /// what began then would be cut off.
     private var hasComeForward = false
     /// The transfers are being called off; until then the app fetches
     /// nothing they may have.
@@ -95,23 +102,41 @@ final class Courier {
     private var recall: Task<Void, Never>?
     /// Downloads held back before their next page.
     private var parked: [CheckedContinuation<Void, Never>] = []
+    /// The turn in which a download that is owed last sent a request.
+    private var asked: ServerPathMap<Int> = [:]
     private var reply: (() -> Void)?
+    private var onlineWatch: AnyCancellable?
+    /// The server was given up since it was last in reach.
+    private var wasOffline = false
 
     init(_ deps: Dependencies) {
         self.deps = deps
         deps.transfers?.receiver = self
-        deps.keeper.hasTime = { [weak self] in self?.hasTime ?? true }
-        deps.offline.beforeRequest = { [weak self] in await self?.waitForTime() }
+        deps.keeper.hasTime = { [weak self] in
+            self.map { $0.hasComeForward && $0.hasTime } ?? true
+        }
+        deps.offline.carrier = self
+    }
+
+    /// Goes on, and has the keeper look again, when the server is in reach.
+    func follow(_ online: OnlineStatusStore) {
+        onlineWatch = online.$state.removeDuplicates().sink { [weak self] state in
+            guard let self else { return }
+            if state == .offline { wasOffline = true }
+            guard state == .online else { return }
+            // One that never went as far as offline only hesitated.
+            let isBack = wasOffline
+            wasOffline = false
+            // Told before the state is set.
+            Task {
+                self.deps.keeper.replan(atOnce: isBack)
+                self.resumeDownloads()
+            }
+        }
     }
 
     private var hasTime: Bool {
         !isTakingOver && (!isAway || deps.time.left > Self.handOverAt)
-    }
-
-    private func waitForTime() async {
-        while !hasTime {
-            await withCheckedContinuation { parked.append($0) }
-        }
     }
 
     private func release() {
@@ -124,7 +149,7 @@ final class Courier {
 
     /// The app is in the background.
     func leave() {
-        guard !isAway else { return }
+        guard hasComeForward, !isAway else { return }
         isAway = true
         isTakingOver = false
         turn += 1
@@ -172,8 +197,11 @@ final class Courier {
         for (volume, pages) in zip(volumes, saved) {
             offline.putPages(of: volume, count: pages.count, bytes: pages.values.reduce(0, +))
         }
+        let waiting = (order?.downloads ?? []).filter { owed in
+            !running.contains { ServerPath.same($0.path, owed.path) }
+        }
         order = Order(scope: offline.scope, volumes: volumes,
-                      downloads: running.map { .init(path: $0.path, leaves: $0.leaves) })
+                      downloads: running.map { .init(path: $0.path, leaves: $0.leaves) } + waiting)
         offline.flushPendingWrites()
 
         var most = AutoKeepPolicy.transfers(free: free), mostKept = kept.pages
@@ -212,7 +240,7 @@ final class Courier {
     /// may have handed pages over.
     func comeForward() {
         guard isAway || !hasComeForward else {
-            deps.keeper.replan()
+            deps.keeper.replan(atOnce: true)
             return
         }
         hasComeForward = true
@@ -227,27 +255,36 @@ final class Courier {
             deps.time.end()
             isRefused = false
             isTakingOver = false
-            // Those that only waited go on by themselves.
-            if let order, order.downloads.contains(where: { offline.downloading.contains($0.path) }) {
-                self.order?.downloads.removeAll { offline.downloading.contains($0.path) }
-            }
             release()
             resumeDownloads()
-            deps.keeper.replan()
+            deps.keeper.replan(atOnce: true)
         }
     }
 
-    /// Goes on with the downloads that ran when the system ended the app.
-    /// They can start once the server is found.
+    /// Goes on with the downloads that the system cut short. They can start
+    /// once the server is found, and once it is known that their work is not
+    /// hidden: one that goes on by itself must not tell of it.
     func resumeDownloads() {
-        guard !isAway, !isTakingOver, deps.isReady(), deps.isOnline(), offline.isInScope,
-              let owed = order?.downloads, !owed.isEmpty else { return }
-        order?.downloads = []
-        for download in owed where !offline.downloading.contains(download.path) {
-            let leaves = download.leaves.filter { !deps.keeper.isDeleted($0) }
+        guard hasComeForward, !isAway, !isTakingOver, deps.isReady(), deps.isOnline(),
+              offline.isInScope else { return }
+        for owed in order?.downloads ?? []
+        where !offline.downloading.contains(owed.path) && deps.isShown(owed.path) {
+            // Once only: what fails from here on has failed.
+            settle(owed.path)
+            let leaves = owed.leaves.filter { !deps.keeper.isDeleted($0) }
             guard leaves.contains(where: { !offline.isFullyDownloaded(leaf: $0) }) else { continue }
-            offline.download(path: download.path, leaves: leaves)
+            offline.download(path: owed.path, leaves: leaves)
         }
+    }
+
+    private func isOwed(_ path: String) -> Bool {
+        order?.downloads.contains { ServerPath.same($0.path, path) } == true
+    }
+
+    /// The download no longer needs to be taken up.
+    private func settle(_ path: String) {
+        guard isOwed(path) else { return }
+        order?.downloads.removeAll { ServerPath.same($0.path, path) }
     }
 
     /// The account goes: nothing more is sent or taken in for it. To be
@@ -273,7 +310,7 @@ final class Courier {
 
     // MARK: - The order
 
-    private static let orderFile = "transfers.json"
+    static let orderFile = "transfers.json"
     private var loadedOrder: (scope: String, order: Order?)?
 
     private var order: Order? {
@@ -296,6 +333,46 @@ final class Courier {
                                                      withIntermediateDirectories: true)
             try? data.write(to: file, options: .atomic)
         }
+    }
+}
+
+// MARK: - The user's downloads
+
+extension Courier: OfflineStoreCarrier {
+    /// A request that was out when the app left can fail long after the app
+    /// is back, and so can the first one over a line the system has closed.
+    /// So a download is over the gap when it sends its second request since.
+    func mayRequest(_ path: String) async {
+        while !hasTime {
+            await withCheckedContinuation { parked.append($0) }
+        }
+        guard !isAway, isOwed(path) else { return }
+        if asked[path] == turn { settle(path) } else { asked[path] = turn }
+    }
+
+    func downloadStopped(_ path: String) { settle(path) }
+
+    func downloadEnded(_ path: String, hasFailed: Bool) {
+        if !hasFailed { settle(path) }
+        resumeDownloads()
+    }
+
+    /// The list the user deletes from knows only volumes with pages. What
+    /// was still to come of the same work goes with them, or a page of it
+    /// would bring the work back.
+    func willDelete(path: String, leaves: [String]) {
+        guard var left = order else { return }
+        let gone = ServerPathSet(leaves + [path])
+        let goes = { [keeper = deps.keeper] (leaf: String) in
+            gone.contains(leaf) || ServerPath.same(keeper.workKey(for: leaf), path)
+        }
+        left.volumes.removeAll { !$0.isAutomatic && goes($0.leaf) }
+        left.downloads = left.downloads.compactMap { download in
+            var download = download
+            download.leaves.removeAll(where: goes)
+            return gone.contains(download.path) || download.leaves.isEmpty ? nil : download
+        }
+        order = left
     }
 }
 
@@ -327,7 +404,13 @@ extension Courier: PageTransfersReceiver {
             }
             pages.append((volume, slip.name, file))
         }
-        if !pages.isEmpty { offline.takeIn(pages) }
+        guard !pages.isEmpty else { return }
+        offline.takeIn(pages)
+        let kept = volumes.values.filter { $0.isAutomatic && offline.records[$0.leaf] != nil }
+        deps.keeper.pagesArrived()
+        // More of what had to go would only go again.
+        let gone = ServerPathSet(kept.map(\.leaf).filter { offline.records[$0] == nil })
+        if !gone.isEmpty { self.order?.volumes.removeAll { gone.contains($0.leaf) } }
     }
 
     func transfersDelivered() {

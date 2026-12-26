@@ -79,13 +79,14 @@ final class AutoKeeper {
     private var looksAgain = false
 
     private var isPlanning = false
+    /// While it waits nothing is fetched.
     private var retry: Task<Void, Never>?
     private var pauses = 0
     private var judgement: Judgement?
 
     init(_ deps: Dependencies) {
         self.deps = deps
-        deps.device.changed = { [weak self] in self?.replan() }
+        deps.device.changed = { [weak self] in self?.replan(atOnce: true) }
     }
 
     var isFetching: Bool { worker != nil }
@@ -94,7 +95,13 @@ final class AutoKeeper {
 
     /// Something it goes by has changed. What changes together is answered
     /// once, and after whoever told has finished.
-    func replan() {
+    ///
+    /// After a failure it waits all the same: the app's own state goes back
+    /// and forth over a server that answers only now and then, and every
+    /// change of it ends here. `atOnce` is for what gives reason to try
+    /// again: something the user did, or another line.
+    func replan(atOnce: Bool = false) {
+        if atOnce { endPause() }
         guard !isPlanning else { return }
         isPlanning = true
         Task { [weak self] in
@@ -130,6 +137,14 @@ final class AutoKeeper {
         callOff()
         targets = []
         judgement = nil
+        endPause()
+        pauses = 0
+        // What this server could not give, the next one may.
+        ledger = PageFailureLedger()
+        exhausted = []
+    }
+
+    private func endPause() {
         retry?.cancel()
         retry = nil
     }
@@ -173,7 +188,7 @@ final class AutoKeeper {
             looksAgain = true
             return
         }
-        guard !unfinishedTargets().isEmpty else { return }
+        guard retry == nil, !unfinishedTargets().isEmpty else { return }
         run += 1
         runScope = offline.scope
         let run = run
@@ -291,7 +306,7 @@ final class AutoKeeper {
             let bytes = try await OfflineStore.savePage(
                 at: file, api: api,
                 url: api?.pageURL(folder: volume.leaf, name: name, original: deps.originalImages()),
-                dropsLate: true)
+                isUnasked: true)
             guard bytes > 0 else {
                 try? FileManager.default.removeItem(at: file)
                 ledger.record(.undecodable, for: page, ask: ask)
@@ -299,7 +314,9 @@ final class AutoKeeper {
             }
             ledger.recordSuccess(for: page)
             return .saved(bytes)
-        } catch APIError.status(let status), APIError.unauthorized(let status) {
+        } catch APIError.status(let status) where !Task.isCancelled,
+                APIError.unauthorized(let status) where !Task.isCancelled {
+            // A late answer says nothing about the next server's pages.
             ledger.record(.status(status), for: page, ask: ask)
             return PageFailure(.status(status)) == .unreadable ? .refused : .failed
         } catch {
@@ -412,7 +429,11 @@ final class AutoKeeper {
             previews[book] = deps.previews.bytes(of: book)
         }
         var room = AutoKeepRoom(limit: deps.limit(), volumes: volumes, previews: previews)
-        if let fetch { room.setBytes(fetch.bytes, of: fetch.volume.leaf) }
+        if let fetch {
+            // The system's transfers may have added to it.
+            let leaf = fetch.volume.leaf
+            room.setBytes(max(fetch.bytes, offline.records[leaf]?.bytes ?? 0), of: leaf)
+        }
         return room
     }
 
@@ -495,14 +516,26 @@ final class AutoKeeper {
 
     // MARK: - For the time the app is away
 
-    /// The targets that lack pages, and for how many pages there is room.
-    /// Which line they may take is for the system to follow, page by page.
+    /// The targets that lack pages, and for how many pages there is room,
+    /// or will be: what may give way does when they arrive. Which line they
+    /// may take is for the system to follow, page by page.
     func unfinished() -> (volumes: [OfflineVolume], pages: Int) {
         guard deps.isReady(), offline.isInScope, deps.isOnline(), !deps.device.isLowPower,
               !policy.isShortOfSpace else { return ([], 0) }
-        return (Array(unfinishedTargets()),
-                AutoKeepPolicy.pages(in: deps.limit() - measure().total))
+        return (unfinishedTargets(),
+                AutoKeepPolicy.pages(in: measure().spare(targets: targets, reading: openLeaves)))
     }
+
+    /// Pages came in that it did not fetch: what is too much goes, by the
+    /// same rules. Not only once somebody is signed in: the system can start
+    /// the app for the pages alone, and stops it right after.
+    func pagesArrived() {
+        guard offline.isInScope, let wanted = wanted() else { return }
+        targets = wanted
+        makeRoom()
+    }
+
+    func workKey(for leaf: String) -> String { deps.library()?.workKey(for: leaf) ?? leaf }
 }
 
 // MARK: - What the user does
@@ -516,11 +549,15 @@ extension AutoKeeper: OfflineStoreWatcher {
 
     func downloadEnded() { replan() }
 
-    func willDelete(path: String, leaves: [String]) {
-        var gone = (leaves + [path]).filter { offline.records[$0] != nil }
+    func isKeeping(_ leaf: String) -> Bool {
+        fetch.map { ServerPath.same($0.volume.leaf, leaf) } ?? false
+    }
+
+    func willDelete(_ leaves: [String], work: String?) {
+        var gone = leaves.filter { offline.records[$0] != nil }
         if let leaf = fetch?.volume.leaf,
-           ServerPath.same(deps.library()?.workKey(for: leaf) ?? leaf, path)
-            || (leaves + [path]).contains(where: { ServerPath.same($0, leaf) }) {
+           leaves.contains(where: { ServerPath.same($0, leaf) })
+            || work.map({ ServerPath.same($0, workKey(for: leaf)) }) == true {
             // Its first page may not be here yet: then the list the user
             // deletes from does not know it.
             callOff(keepingPages: false)
@@ -540,6 +577,6 @@ extension AutoKeeper: OfflineStoreWatcher {
             let left = (reading[leaf] ?? 0) - 1
             reading[leaf] = left > 0 ? left : nil
         }
-        replan()
+        replan(atOnce: true)
     }
 }

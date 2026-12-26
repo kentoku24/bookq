@@ -18,9 +18,10 @@ final class CourierTests: XCTestCase {
     }
 
     private func device(_ volumes: [(path: String, pages: Int)],
-                        like other: KeepingHarness? = nil) -> KeepingHarness {
+                        like other: KeepingHarness? = nil,
+                        isOnScreen: Bool = true) -> KeepingHarness {
         StubURLProtocol.requests = []
-        let harness = KeepingHarness(volumes, like: other)
+        let harness = KeepingHarness(volumes, like: other, isOnScreen: isOnScreen)
         harnesses.append(harness)
         return harness
     }
@@ -147,6 +148,57 @@ final class CourierTests: XCTestCase {
         return harness
     }
 
+    /// What nobody wants any more would give way in the app, so it does not
+    /// keep the wanted pages from being handed over.
+    func testWhatMayGiveWayMakesRoomForWhatArrives() async throws {
+        let harness = try await waiting(pages: 5, saved: 2)
+        try harness.save("old", 1, of: 1, bytes: 2_000_000, automatic: true)
+        harness.limit = 2_100_000
+        await leave(harness)
+        XCTAssertEqual(harness.transfers.pages, ["book/p2.jpg", "book/p3.jpg", "book/p4.jpg"])
+        try harness.transfers.end(0, status: 200, bytes: 50_000)
+        XCTAssertNotNil(harness.offline.records["old"], "there still is room")
+        try harness.transfers.end(1, status: 200, bytes: 60_000)
+        // At once: the system may stop the app any moment.
+        XCTAssertNil(harness.offline.records["old"])
+        XCTAssertLessThan(harness.keeper.keptBytes, harness.limit)
+        try harness.transfers.end(2, status: 200, bytes: 60_000)
+        XCTAssertTrue(harness.isWhole("book"))
+
+        // A launch for the transfers alone, where nobody is signed in yet.
+        let gone = try await waiting(pages: 5, saved: 2)
+        try gone.save("old", 1, of: 1, bytes: 2_000_000, automatic: true)
+        gone.limit = 2_100_000
+        await leave(gone)
+        gone.offline.flushPendingWrites()
+        let next = device([(path: "book", pages: 5)], like: gone, isOnScreen: false)
+        next.limit = 2_100_000
+        next.isReady = false
+        next.showEverything()
+        await settle()
+        XCTAssertNotNil(next.offline.records["old"])
+        for transfer in gone.transfers.all {
+            try StubTransfers.end(transfer.note, status: 200, bytes: 60_000,
+                                  for: next.transfers.receiver)
+        }
+        XCTAssertNil(next.offline.records["old"])
+        XCTAssertTrue(next.isWhole("book"))
+    }
+
+    /// A volume that turns out not to fit goes, and what still arrives of it
+    /// does not bring it back.
+    func testAnArrivingVolumeThatDoesNotFitIsGivenUp() async throws {
+        let harness = try await waiting(pages: 5, saved: 2)
+        harness.limit = 2_000_000
+        await leave(harness)
+        XCTAssertEqual(harness.transfers.all.count, 3)
+        try harness.transfers.end(0, status: 200, bytes: 2_500_000)
+        XCTAssertNil(harness.offline.records["book"])
+        try harness.transfers.end(1, status: 200, bytes: 10)
+        XCTAssertNil(harness.offline.records["book"])
+        XCTAssertEqual(harness.files("book"), [])
+    }
+
     // MARK: - What arrives
 
     func testAnArrivalBecomesAPageAndACount() async throws {
@@ -174,7 +226,7 @@ final class CourierTests: XCTestCase {
         XCTAssertEqual(notes.count, 3)
         XCTAssertNil(gone.offline.records["book"], "no page of it was here")
 
-        let next = device(volumes, like: gone)
+        let next = device(volumes, like: gone, isOnScreen: false)
         XCTAssertNil(next.offline.records["book"])
         let records = next.offline.directory.appendingPathComponent(OfflineStore.recordsFile)
         var replies: [Int] = []
@@ -203,7 +255,9 @@ final class CourierTests: XCTestCase {
     /// transfers. The next launch calls those off, so it must go on itself.
     func testADownloadGoesOnInTheNextLaunch() async throws {
         let gone = try await leavingWhileDownloading(pages: 4, free: 10_000_000_000)
-        let next = device([(path: "book", pages: 5), (path: "mine", pages: 4)], like: gone)
+        let next = device([(path: "book", pages: 5), (path: "mine", pages: 4)], like: gone,
+                          isOnScreen: false)
+        next.showEverything()
         XCTAssertEqual(next.offline.records["mine"]?.cachedCount, 2)
         next.courier.comeForward()
         let isThere = await eventually { next.isWhole("mine") && next.offline.downloading.isEmpty }
@@ -217,6 +271,91 @@ final class CourierTests: XCTestCase {
         await settle()
         XCTAssertNil(next.offline.records["mine"])
         XCTAssertEqual(next.hits("mine"), 2)
+    }
+
+    /// The system can start the app for the transfers alone. It stops it
+    /// again right after, so nothing begins before the app is on the screen.
+    func testNothingBeginsBeforeTheAppIsOnTheScreen() async throws {
+        let gone = try await leavingWhileDownloading(pages: 4, free: 10_000_000_000, wanted: true)
+        let next = device([(path: "book", pages: 5), (path: "mine", pages: 4)], like: gone,
+                          isOnScreen: false)
+        var replies = 0
+        next.courier.woken { replies += 1 }
+        next.showEverything()
+        await next.library.load()
+        next.online.reportFail()
+        let isOnline = await eventually { next.online.isOnline }
+        XCTAssertTrue(isOnline)
+        next.courier.resumeDownloads()
+        await settle()
+        XCTAssertEqual(next.keeper.targets, ["book"])
+        XCTAssertEqual(next.hits(""), 0)
+        XCTAssertTrue(next.offline.downloading.isEmpty)
+        // What was handed over still arrives, and leaving is no news.
+        next.courier.leave()
+        await settle()
+        XCTAssertEqual(next.transfers.all.count, 0)
+        XCTAssertFalse(next.time.isRunning)
+        try StubTransfers.end(gone.transfers.all[0].note, status: 200, for: next.transfers.receiver)
+        XCTAssertEqual(next.offline.records["mine"]?.cachedCount, 3)
+        next.transfers.receiver?.transfersDelivered()
+        XCTAssertEqual(replies, 1)
+
+        next.courier.comeForward()
+        let isThere = await eventually { next.isWhole("mine") && next.isWhole("book") }
+        XCTAssertTrue(isThere)
+        XCTAssertEqual(next.hits("mine"), 1)
+        XCTAssertEqual(next.hits("book"), 3)
+    }
+
+    /// Deleting a work also ends what was still to come of it, whether it
+    /// was downloaded as a whole or by volumes.
+    func testADeletedDownloadDoesNotGoOn() async throws {
+        let volumes = [(path: "s/1", pages: 3), (path: "s/2", pages: 2), (path: "mine", pages: 2)]
+        for (paths, held) in [(["s"], ["s/1/p1.jpg"]), (["s/1", "s/2"], ["s/1/p1.jpg", "s/2/p0.jpg"])] {
+            for (path, left) in [("s", [String]()), ("s/1", ["s/2"])] {
+                let what = "\(paths), \(path) deleted"
+                let gone = device(volumes)
+                gone.device.isExpensive = true
+                let gates = Dictionary(uniqueKeysWithValues: held.map { ($0, AsyncGate()) })
+                KeepingHarness.serve(volumes, hold: { await gates[$0]?.wait() })
+                await gone.library.load()
+                for path in paths {
+                    gone.offline.download(path: path, leaves: path == "s" ? ["s/1", "s/2"] : [path])
+                }
+                let isUnderway = await eventually {
+                    held.allSatisfy { gone.hits(String($0.dropLast(7)), String($0.suffix(6))) == 1 }
+                }
+                XCTAssertTrue(isUnderway, what)
+                gone.time.left = 4
+                await leave(gone)
+                XCTAssertEqual(gone.transfers.pages, ["s/1/p1.jpg", "s/1/p2.jpg", "s/2/p0.jpg",
+                                                      "s/2/p1.jpg"], what)
+                gone.offline.flushPendingWrites()
+
+                let next = device(volumes, like: gone, isOnScreen: false)
+                next.device.isExpensive = true
+                next.showEverything()
+                await next.library.load()
+                XCTAssertEqual(next.offline.records.keys.sorted(), ["s/1"], what)
+                next.offline.delete(path: path, leaves: ["s/1"])
+                if left.isEmpty {
+                    try StubTransfers.end(gone.transfers.all[2].note, status: 200,
+                                          for: next.transfers.receiver)
+                    XCTAssertEqual(next.offline.records.count, 0, "\(what): a late page")
+                }
+                next.courier.comeForward()
+                let isOver = await eventually {
+                    left.allSatisfy(next.isWhole) && next.offline.downloading.isEmpty
+                }
+                XCTAssertTrue(isOver, what)
+                await settle()
+                XCTAssertEqual(next.offline.records.keys.sorted(), left, what)
+                XCTAssertEqual(next.hits("s/1"), 0, what)
+                XCTAssertEqual(next.hits("s/2"), left.isEmpty ? 0 : 2, what)
+                for gate in gates.values { gate.resume() }
+            }
+        }
     }
 
     // MARK: - Coming back
@@ -257,6 +396,97 @@ final class CourierTests: XCTestCase {
         XCTAssertEqual(harness.offline.buttonState("mine", leaves: ["mine"]), .complete)
     }
 
+    /// A request that was out all the time can fail long after the app is
+    /// back, and so can the first one it sends then.
+    func testAFailureOverTheGapDoesNotEndTheDownload() async throws {
+        let volumes = [(path: "mine", pages: 5)]
+        for (page, left) in [("p1", 4.0), ("p2", 8.0)] {
+            for isForGood in [false, true] {
+                let what = "\(page)\(isForGood ? " for good" : "")"
+                let harness = device(volumes)
+                harness.showEverything()
+                let out = AsyncGate(), failures = OSAllocatedUnfairLock(initialState: 0)
+                KeepingHarness.serve(volumes, status: { asked in
+                    guard asked == "mine/\(page).jpg" else { return 200 }
+                    return failures.withLock { $0 += 1; return $0 == 1 || isForGood ? 503 : 200 }
+                }, hold: { if $0 == "mine/p1.jpg" { await out.wait() } })
+                await harness.library.load()
+                harness.offline.download(path: "mine", leaves: ["mine"])
+                let isUnderway = await eventually { harness.hits("mine", "p1") == 1 }
+                XCTAssertTrue(isUnderway, what)
+                harness.time.left = left
+                harness.courier.leave()
+                if page != "p1" { out.resume() }
+                let isAway = await eventually { !harness.time.isRunning }
+                XCTAssertTrue(isAway, what)
+                let handedOver = harness.transfers.all.count
+                XCTAssertEqual(handedOver, page == "p1" ? 4 : 3, what)
+                harness.courier.comeForward()
+                let isBack = await eventually { harness.transfers.cancelled == handedOver }
+                XCTAssertTrue(isBack, what)
+                await settle(0.05)
+                out.resume()
+
+                let isOver = await eventually {
+                    harness.hits("mine", page) == 2 && harness.offline.downloading.isEmpty
+                        && harness.isWhole("mine") != isForGood
+                }
+                XCTAssertTrue(isOver, what)
+                await settle()
+                // Tried again once, not over and over.
+                XCTAssertEqual(harness.hits("mine", page), 2, what)
+                XCTAssertEqual(harness.offline.toast, isForGood ? "DL失敗" : "DL完了", what)
+            }
+        }
+    }
+
+    /// The user's stop holds, also between coming back and the next page.
+    func testAStoppedDownloadStaysStopped() async throws {
+        let volumes = [(path: "mine", pages: 4)]
+        let harness = device(volumes)
+        harness.showEverything()
+        let out = AsyncGate()
+        KeepingHarness.serve(volumes, hold: { if $0 == "mine/p1.jpg" { await out.wait() } })
+        await harness.library.load()
+        harness.offline.download(path: "mine", leaves: ["mine"])
+        let isUnderway = await eventually { harness.hits("mine", "p1") == 1 }
+        XCTAssertTrue(isUnderway)
+        harness.time.left = 4
+        await leave(harness)
+        harness.courier.comeForward()
+        await settle(0.05)
+        harness.offline.stop(path: "mine")
+        out.resume()
+        let isOver = await eventually { harness.offline.downloading.isEmpty }
+        XCTAssertTrue(isOver)
+        harness.courier.resumeDownloads()
+        await settle()
+        XCTAssertTrue(harness.offline.downloading.isEmpty)
+        XCTAssertEqual(harness.hits("mine"), 2)
+    }
+
+    /// Once the sign-in is refused, no page more is handed over — until the
+    /// app was back.
+    func testUnauthorizedEndsTheHandover() async throws {
+        let harness = try await waiting(pages: 6)
+        let transfers = harness.transfers
+        transfers.onStart = { count in
+            if count == 2 { try? transfers.end(0, status: 401) }
+        }
+        await leave(harness)
+        let isCalledOff = await eventually { transfers.cancelled == 1 }
+        XCTAssertTrue(isCalledOff)
+        await settle()
+        XCTAssertEqual(transfers.all.count, 2)
+
+        transfers.onStart = nil
+        harness.courier.comeForward()
+        await settle()
+        await leave(harness)
+        XCTAssertEqual(transfers.all.count, 2 + 6)
+        XCTAssertEqual(transfers.cancelled, 1)
+    }
+
     func testUnauthorizedStopsEverything() async throws {
         let harness = try await waiting(pages: 4)
         await leave(harness)
@@ -283,7 +513,8 @@ final class CourierTests: XCTestCase {
 
     func testSigningOutDropsLateArrivals() async throws {
         for goes in ["sign-out", "server switch", "expiry"] {
-            let (model, transfers) = try await appWithTransfers()
+            let app = try await appWithTransfers()
+            let model = app.model, transfers = app.transfers
             let before = Self.offlineFiles()
             switch goes {
             case "sign-out": model.logout()
@@ -303,22 +534,12 @@ final class CourierTests: XCTestCase {
             }
             try arrive(0, "signed out")
             // The same reader is back before the other page arrives.
-            model.config.serverURLString = Self.server
-            model.auth.testSeed(Self.pair, origin: model.config.baseURL)
+            model.config.serverURLString = KeepingApp.server
+            app.seedSignIn()
             model.didLogin()
-            XCTAssertEqual(model.offline.scope, "127.0.0.1|\(Self.me)")
+            XCTAssertEqual(model.offline.scope, KeepingApp.scope)
             try arrive(1, "signed in again")
         }
-    }
-
-    private static let server = "http://127.0.0.1:9"
-    private static let me = "courier@bookq.test"
-
-    private static var pair: TokenPair {
-        let payload = Data(#"{"sub":"\#(me)","name":"T","exp":4102444800}"#.utf8)
-            .base64EncodedString().replacingOccurrences(of: "=", with: "")
-        return TokenPair(.init(access_token: "e30.\(payload).sig", token_type: "Bearer",
-                               expires_in: 3600, refresh_token: ""))
     }
 
     /// Every page any account has saved.
@@ -331,40 +552,11 @@ final class CourierTests: XCTestCase {
 
     /// The app away from the screen, both pages of the book it wants handed
     /// to the system.
-    private func appWithTransfers() async throws -> (AppModel, StubTransfers) {
-        let volumes = [(path: "book", pages: 2)]
-        KeepingHarness.serve(volumes)
-        let network = URLSessionConfiguration.ephemeral
-        network.protocolClasses = [StubURLProtocol.self]
-        let hidden = FileManager.default.temporaryDirectory
-            .appendingPathComponent("courier-\(UUID().uuidString)")
-        let device = StubDevice(), transfers = StubTransfers()
-        device.isExpensive = true
-        UserDefaults.standard.removeObject(forKey: "serverURL")
-        let scope = "127.0.0.1|\(Self.me)"
-        // A run that was cut short leaves its pages: they would not be asked
-        // for again.
-        let folder = OfflineStore(apiProvider: { nil }, scopeProvider: { scope }).directory
-        try? FileManager.default.removeItem(at: folder)
-        let model = AppModel(network: network, visibilityCache: hidden, device: device,
-                             transfers: transfers)
-        model.config.serverURLString = Self.server
-        addTeardownBlock { @MainActor in
-            model.autoKeeper?.stop()
-            model.auth.logout()
-            for key in ["serverURL", ReadingProgressStore.storageKey(scope: scope)] {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-            try? FileManager.default.removeItem(at: hidden)
-            try? FileManager.default.removeItem(at: folder)
-            LibraryStore.removeSnapshot(host: "127.0.0.1")
-        }
-        model.auth.testSeed(Self.pair, origin: model.config.baseURL)
-        ReadingProgressStore(scopeProvider: { scope }).mergeRemote(path: "book", page: 0, total: 2, ts: 1000)
-        model.visibility.testApply(owner: "o", revision: 1, roots: [])
-        model.configureAPI()
-        await model.boot()
-        model.online.reportSuccess()
+    private func appWithTransfers() async throws -> KeepingApp {
+        let app = try await KeepingApp([(path: "book", pages: 2)])
+        addTeardownBlock { @MainActor in app.end() }
+        let model = app.model, transfers = app.transfers
+        app.device.isExpensive = true
         await model.library?.load()
         let isPlanned = await eventually { model.autoKeeper?.targets == ["book"] }
         XCTAssertTrue(isPlanned)
@@ -372,6 +564,6 @@ final class CourierTests: XCTestCase {
         model.courier?.leave()
         let isSent = await eventually { transfers.all.count == 2 }
         XCTAssertTrue(isSent)
-        return (model, transfers)
+        return app
     }
 }

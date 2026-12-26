@@ -50,6 +50,23 @@ final class AutoKeepRoomTests: XCTestCase {
         XCTAssertEqual(enough.evictions(targets: []), ["y"], "the limit is reached")
     }
 
+    func testWhatMayGiveWayIsSpare() {
+        var room = AutoKeepRoom(limit: 100, volumes: [
+            automatic("old", 60, days: 9), automatic("open", 10, days: 5), automatic("wanted", 20),
+            manual("m", 500),
+        ])
+        XCTAssertEqual(room.spare(targets: ["wanted"]), 80)
+        XCTAssertEqual(room.spare(targets: ["wanted"], reading: ["open"]), 70)
+        XCTAssertEqual(room.spare(targets: ["wanted", "open", "old"]), 10)
+        room.limit = 70
+        XCTAssertEqual(room.spare(targets: ["wanted", "old"]), 0, "never less than nothing")
+        // The previews of a book go with its last volume.
+        room = AutoKeepRoom(limit: 100, volumes: [automatic("b/1", 20, book: "b")],
+                            previews: ["b": 10])
+        XCTAssertEqual(room.spare(targets: []), 100)
+        XCTAssertEqual(room.spare(targets: ["b/1"]), 70)
+    }
+
     func testTargetsGoFromTheEndOnlyWhenFarOver() {
         let targets = ["first", "second", "third"]
         var room = AutoKeepRoom(limit: 100, volumes: [

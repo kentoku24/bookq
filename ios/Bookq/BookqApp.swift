@@ -27,13 +27,7 @@ struct BookqApp: App {
                 .tint(Theme.accent)
                 .onOpenURL { model.handleDeepLink($0) }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                model.courier?.comeForward()
-            } else if phase == .background {
-                model.courier?.leave()
-            }
-        }
+        .onChange(of: scenePhase) { _, phase in model.appPhaseChanged(phase) }
     }
 }
 

@@ -59,6 +59,17 @@ public struct AutoKeepRoom: Sendable {
     /// No further page is fetched.
     public var isFull: Bool { total >= limit }
 
+    /// Bytes that fit once every volume has given way that may: neither among
+    /// `targets` nor in `reading`.
+    public func spare(targets: [String], reading: ServerPathSet = []) -> Int64 {
+        let wanted = ServerPathSet(targets)
+        var left = self
+        left.volumes.removeAll {
+            $0.isAutomatic && !wanted.contains($0.leaf) && !reading.contains($0.leaf)
+        }
+        return max(0, limit - left.total)
+    }
+
     /// `leaf` has `bytes` now.
     public mutating func setBytes(_ bytes: Int64, of leaf: String) {
         guard let i = index(of: leaf) else { return }

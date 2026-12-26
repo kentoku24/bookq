@@ -105,9 +105,11 @@ final class OfflineStore {
     @ObservationIgnored var onDeleted: ([String]) -> Void = { _ in }
     /// Who keeps volumes without being asked.
     @ObservationIgnored weak var watcher: (any OfflineStoreWatcher)?
-    /// Awaited before every request of a download: it returns when the
-    /// request may go out (`Courier` holds it back once the app is away).
-    @ObservationIgnored var beforeRequest: @MainActor () async -> Void = {}
+    /// Who sees the downloads through while the app is away.
+    @ObservationIgnored weak var carrier: (any OfflineStoreCarrier)?
+    /// Whether a message about this work may show now. It names nothing, but
+    /// one that comes from nowhere tells that there is a hidden work.
+    @ObservationIgnored var mayTell: (String) -> Bool = { _ in true }
     /// The download the store tracks for each path.
     @ObservationIgnored private var tasks: ServerPathMap<Running> = [:]
     @ObservationIgnored private var nextDownloadID = 0
@@ -577,7 +579,7 @@ final class OfflineStore {
     /// online (spec §6) — offline taps surface the toast instead.
     func download(path: String, leaves: [String]) {
         guard onlineProvider() else {
-            showToast("オフラインのため開始できません"); return
+            tell("オフラインのため開始できません", about: path); return
         }
         guard tasks[path] == nil, api != nil else { return }
         watcher?.downloadWillStart(leaves + [path])
@@ -610,6 +612,7 @@ final class OfflineStore {
     /// Tap while downloading → abort, keep partial (web single-tap stop).
     func stop(path: String) {
         guard downloading.contains(path) else { return }
+        carrier?.downloadStopped(path)
         stopping.insert(path)
         stopRequested.insert(path)
         tasks[path]?.task.cancel()
@@ -632,7 +635,7 @@ final class OfflineStore {
     /// Waits until the job's next request may go out.
     private func mayRequest(_ job: Job) async throws {
         try checkAbort(job)
-        await beforeRequest()
+        await carrier?.mayRequest(job.path)
         try checkAbort(job)
     }
 
@@ -647,6 +650,7 @@ final class OfflineStore {
 
     private func runDownload(_ job: Job, leaves: [String]) async {
         let path = job.path
+        var hasFailed = false
         defer {
             // Only the tracked download clears its path's state: after a
             // scope switch the path can belong to the next scope's download.
@@ -657,6 +661,7 @@ final class OfflineStore {
                 listing.remove(path)
                 progressPct[path] = nil
                 watcher?.downloadEnded()
+                carrier?.downloadEnded(path, hasFailed: hasFailed)
             }
         }
         var leafFiles: ServerPathMap<[String]> = [:]
@@ -672,7 +677,7 @@ final class OfflineStore {
             }
             try checkAbort(job)
             listing.remove(path)
-            if totalFiles == 0 { showToast("DL失敗: 画像が見つかりません"); return }
+            if totalFiles == 0 { tell("DL失敗: 画像が見つかりません", about: path); return }
             tasks[path]?.listed = leaves.compactMap { leaf in
                 leafFiles[leaf].map { OfflineVolume(leaf: leaf, names: $0, isAutomatic: false) }
             }
@@ -732,14 +737,15 @@ final class OfflineStore {
                     throw error
                 }
             }
-            if isCurrent(job) { showToast("DL完了") }
+            if isCurrent(job) { tell("DL完了", about: path) }
         } catch let e where isAbort(e) {
             // aborted — partial records already written
         } catch let e as NSError where e.domain == NSCocoaErrorDomain
                     && e.code == NSFileWriteOutOfSpaceError {
-            if isCurrent(job) { showToast("容量不足のため中断") }
+            if isCurrent(job) { tell("容量不足のため中断", about: path) }
         } catch {
-            if isCurrent(job) { showToast("DL失敗") }
+            hasFailed = true
+            if isCurrent(job) { tell("DL失敗", about: path) }
         }
     }
 
@@ -749,18 +755,18 @@ final class OfflineStore {
     /// they cost ~1 ms a page on the simulator and held back the next
     /// request while the main thread was busy. Returns the page's bytes.
     /// A page that has to be fetched with no API client ends the download
-    /// as a cancel, as before. `dropsLate`: a page that answers after its
-    /// task was cancelled is not written.
+    /// as a cancel, as before. `isUnasked` (`BookqAPI.send`): moreover a page
+    /// that answers after its task was cancelled is not written.
     nonisolated static func savePage(at dest: URL, api: BookqAPI?, url: URL?,
-                                     dropsLate: Bool = false) async throws -> Int64 {
+                                     isUnasked: Bool = false) async throws -> Int64 {
         let fm = FileManager.default
         if fm.fileExists(atPath: dest.path) {
             return (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize)
                 .map(Int64.init) ?? 0
         }
         guard let api, let url else { throw CancellationError() }
-        let data = try await api.imageData(url: url)
-        if dropsLate { try Task.checkCancellation() }
+        let data = try await api.imageData(url: url, isUnasked: isUnasked)
+        if isUnasked { try Task.checkCancellation() }
         // Archive inner dirs (name = "sub/p1.jpg") — the leaf directory
         // alone doesn't cover them.
         try fm.createDirectory(at: dest.deletingLastPathComponent(),
@@ -801,17 +807,27 @@ final class OfflineStore {
     /// would write its record back with the pages gone. Every caller —
     /// the Downloads tab, a tile's menu, the button's own dialog and its
     /// double tap — goes through here, so none can skip the check.
-    func delete(path: String, leaves: [String]) {
+    ///
+    /// `onlyDownloads`: the volumes the app keeps by itself stay. For the
+    /// button, which counts and shows only what the user downloaded.
+    func delete(path: String, leaves: [String], onlyDownloads: Bool = false) {
         guard !deleting.contains(path) else { return }
         if hasDownloadOverlapping(path: path, leaves: leaves) {
             confirming.remove(path)
-            showToast("ダウンロード中のため削除できません")
+            tell("ダウンロード中のため削除できません", about: path)
             return
         }
-        watcher?.willDelete(path: path, leaves: leaves)
+        var targets = Array(ServerPathSet(leaves + [path]))
+        if onlyDownloads {
+            targets.removeAll {
+                records[$0]?.isAutomatic == true || watcher?.isKeeping($0) == true
+            }
+        }
+        watcher?.willDelete(targets, work: onlyDownloads ? nil : path)
+        carrier?.willDelete(path: path, leaves: targets)
         deleting.insert(path)
         confirming.remove(path)
-        let aside = takeAway(Array(ServerPathSet(leaves + [path])))
+        let aside = takeAway(targets)
         let remove = removeTree
         let epoch = scopeEpoch
         lastDelete = Task {
@@ -823,7 +839,7 @@ final class OfflineStore {
             // made there is not this one.
             guard scopeEpoch == epoch else { return }
             deleting.remove(path)
-            showToast("削除しました")
+            tell("削除しました", about: path)
         }
     }
 
@@ -992,6 +1008,10 @@ final class OfflineStore {
         }
     }
 
+    private func tell(_ msg: String, about path: String) {
+        if mayTell(path) { showToast(msg) }
+    }
+
     private func showToast(_ msg: String?) {
         toast = msg
         if msg != nil { toastAt = Date() }
@@ -1011,11 +1031,29 @@ protocol OfflineStoreWatcher: AnyObject {
     /// A download that covers these leaves starts.
     func downloadWillStart(_ leaves: [String])
     func downloadEnded()
-    func willDelete(path: String, leaves: [String])
+    /// The user deletes these volumes — and, with `work`, whatever else of
+    /// that work there is.
+    func willDelete(_ leaves: [String], work: String?)
+    /// It is fetching this volume, which may have no record yet.
+    func isKeeping(_ leaf: String) -> Bool
     /// A reader is in `leaf` now.
     func readerEntered(_ leaf: String)
     /// The reader that was in these leaves closed.
     func readerLeft(_ leaves: [String])
+}
+
+/// Goes on with the user's downloads while the app is away, and takes up
+/// again what that cut short.
+@MainActor
+protocol OfflineStoreCarrier: AnyObject {
+    /// Returns when the next request of the download of `path` may go out.
+    func mayRequest(_ path: String) async
+    /// The user stops the download.
+    func downloadStopped(_ path: String)
+    /// `hasFailed`: a request of it did, or a page could not be written.
+    func downloadEnded(_ path: String, hasFailed: Bool)
+    /// The user deletes `path`, of which `leaves` are known.
+    func willDelete(path: String, leaves: [String])
 }
 
 /// Writes the offline records (`works-v2.json`) off the main actor. One

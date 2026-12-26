@@ -125,11 +125,16 @@ final class BookqAPI: Sendable {
     /// `unavailableIsAnswer`: a 503 is this endpoint's own word about one
     /// book or list, not a sign that the server is gone — it must not turn
     /// the whole app offline.
-    private func send(_ req: URLRequest,
-                      unavailableIsAnswer: Bool = false) async throws -> (Data, HTTPURLResponse) {
+    ///
+    /// `isUnasked`: the user did not ask for this and sees nothing of it.
+    /// That it failed is not reported either: the shelf would go offline and
+    /// come back for it, again and again.
+    private func send(_ req: URLRequest, unavailableIsAnswer: Bool = false,
+                      isUnasked: Bool = false) async throws -> (Data, HTTPURLResponse) {
         var first = req
         try authorize(&first)
-        var (data, resp) = try await sendOnce(first, unavailableIsAnswer: unavailableIsAnswer)
+        var (data, resp) = try await sendOnce(first, unavailableIsAnswer: unavailableIsAnswer,
+                                              isUnasked: isUnasked)
         guard var http = resp as? HTTPURLResponse else {
             throw APIError.protocolError
         }
@@ -148,7 +153,8 @@ final class BookqAPI: Sendable {
             if let fresh {
                 var retry = req
                 try authorize(&retry, token: fresh)
-                (data, resp) = try await sendOnce(retry, unavailableIsAnswer: unavailableIsAnswer)
+                (data, resp) = try await sendOnce(retry, unavailableIsAnswer: unavailableIsAnswer,
+                                                  isUnasked: isUnasked)
                 guard let h2 = resp as? HTTPURLResponse else {
                     throw APIError.protocolError
                 }
@@ -189,21 +195,21 @@ final class BookqAPI: Sendable {
     /// per *outcome*: an unreachable URLError or a proxy-band 5xx means
     /// the server did not answer; any other status is a real response
     /// (neutral), and 2xx proves reachability.
-    private func sendOnce(_ req: URLRequest,
-                          unavailableIsAnswer: Bool) async throws -> (Data, URLResponse) {
+    private func sendOnce(_ req: URLRequest, unavailableIsAnswer: Bool,
+                          isUnasked: Bool) async throws -> (Data, URLResponse) {
         do {
             let (data, resp) = try await session.data(for: req)
             if let http = resp as? HTTPURLResponse {
                 if (200..<300).contains(http.statusCode) {
                     reporter?.success()
-                } else if [502, 503, 504].contains(http.statusCode),
+                } else if !isUnasked, [502, 503, 504].contains(http.statusCode),
                           !(unavailableIsAnswer && http.statusCode == 503) {
                     reporter?.unreachable()
                 }
             }
             return (data, resp)
         } catch let e as URLError {
-            if Self.isUnreachable(e) { reporter?.unreachable() }
+            if !isUnasked, Self.isUnreachable(e) { reporter?.unreachable() }
             throw e
         }
     }
@@ -486,14 +492,15 @@ final class BookqAPI: Sendable {
     /// `send` refuses any URL outside this client's origin
     /// (`APIError.foreignOrigin`) instead of handing it this server's token,
     /// and attaches the Bearer itself right before sending.
-    func imageFetch(url: URL, ifNoneMatch: String? = nil) async throws -> ImageFetchResult {
+    func imageFetch(url: URL, ifNoneMatch: String? = nil,
+                    isUnasked: Bool = false) async throws -> ImageFetchResult {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 300
         if let ifNoneMatch {
             req.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
         }
-        let (data, resp) = try await send(req)
+        let (data, resp) = try await send(req, isUnasked: isUnasked)
         if ifNoneMatch != nil, resp.statusCode == 304 { return .notModified }
         guard resp.statusCode == 200 else {
             throw APIError.status(resp.statusCode)
@@ -502,8 +509,8 @@ final class BookqAPI: Sendable {
     }
 
     /// Unconditional image bytes — the offline downloader.
-    func imageData(url: URL) async throws -> Data {
-        switch try await imageFetch(url: url) {
+    func imageData(url: URL, isUnasked: Bool = false) async throws -> Data {
+        switch try await imageFetch(url: url, isUnasked: isUnasked) {
         case .data(let data, _): return data
         // Not sent without If-None-Match; kept a failure all the same.
         case .notModified: throw APIError.status(304)
