@@ -1,0 +1,1165 @@
+import BookqCore
+import Combine
+import UIKit
+import XCTest
+@testable import Bookq
+
+/// ReaderSession (spec 2026-12-15 §6.2): loading and resume, turns and the
+/// book edges, chapter banners, progress save semantics, layout-mode
+/// changes, chrome auto-hide and the engine contract. Works are built from
+/// a synthetic tree, so only the listing tests touch the (stubbed) network.
+@MainActor
+final class ReaderSessionTests: XCTestCase {
+    nonisolated private static let scope = "reader-session.test|anon"
+    private static let portrait = CGSize(width: 390, height: 844)
+    private static let landscape = CGSize(width: 844, height: 390)
+
+    private var suiteName = ""
+    private var defaults: UserDefaults!
+    private var prefs: ReaderPreferences!
+    private var progress: ReadingProgressStore!
+    private var offline: OfflineStore!
+    private var pipeline: ImagePipeline!
+    private var root: URL!
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        suiteName = "ReaderSessionTests-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        prefs = ReaderPreferences(defaults: defaults)
+        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        progress = ReadingProgressStore(scopeProvider: { Self.scope })
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderSessionTests-\(UUID().uuidString)", isDirectory: true)
+        offline = OfflineStore(apiProvider: { nil }, root: root.appendingPathComponent("offline"))
+        // Unconfigured pipeline: prefetch is accepted and does nothing.
+        pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("images"),
+                                 memoryLimitBytes: 8 * 1024 * 1024, aspectRatioFile: nil)
+    }
+
+    override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suiteName)
+        UserDefaults.standard.removeObject(forKey: "bookq_progress_v1:\(Self.scope)")
+        UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
+        try? FileManager.default.removeItem(at: root)
+        StubURLProtocol.reset()
+    }
+
+    // MARK: - Fixtures
+
+    private static func leaf(_ name: String, pages: Int) -> TreeNode {
+        TreeNode(name: name, type: "folder", children: (0..<pages).map {
+            TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
+        })
+    }
+
+    /// Lib/Series/{ch1: 3 pages, ch2: 2 pages} concatenate as chapters
+    /// (depth ≥ 2), and so do Lib/Many/c1…c9 (1 page each); Other (4 pages) is a single-chapter work, Long
+    /// (10 pages) one wide enough for the whole prefetch window.
+    private static var tree: [TreeNode] {
+        [
+            TreeNode(name: "Lib", type: "folder", children: [
+                TreeNode(name: "Series", type: "folder", children: [
+                    leaf("ch1", pages: 3), leaf("ch2", pages: 2),
+                ]),
+                TreeNode(name: "Many", type: "folder",
+                         children: (1...9).map { leaf("c\($0)", pages: 1) }),
+            ]),
+            leaf("Other", pages: 4),
+            leaf("Long", pages: 10),
+        ]
+    }
+
+    private func makeSession(_ path: String, api: BookqAPI? = StubURLProtocol.api(),
+                             fromStart: Bool = false,
+                             external: ExternalDisplayStore? = nil,
+                             engine: RecordingEngine? = nil) -> ReaderSession {
+        let session = ReaderSession(
+            path: path,
+            deps: .init(api: api, tree: Self.tree, progress: progress, offline: offline,
+                        originalImages: false, external: external, pipeline: pipeline),
+            prefs: prefs, startFromBeginning: fromStart)
+        session.engine = engine
+        return session
+    }
+
+    private func loaded(_ path: String, viewport: CGSize = ReaderSessionTests.portrait,
+                        api: BookqAPI? = StubURLProtocol.api(), fromStart: Bool = false,
+                        external: ExternalDisplayStore? = nil,
+                        engine: RecordingEngine? = nil) async -> ReaderSession {
+        let session = makeSession(path, api: api, fromStart: fromStart,
+                                  external: external, engine: engine)
+        await session.load(viewport: viewport)
+        return session
+    }
+
+    private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool,
+                           file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("condition not met within \(timeout)s", file: file, line: line)
+    }
+
+    // MARK: - Loading and resume
+
+    func testSingleChapterResumesSavedPage() async {
+        progress.record(path: "Other", page: 2, total: 4)
+        let s = await loaded("Other")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentSpread, 2)
+        XCTAssertEqual(s.counterText, "3 / 4")
+        XCTAssertEqual(s.workTitle, "Other")
+        XCTAssertNil(s.chapterTitle)
+        XCTAssertTrue(s.chromeVisible, "chrome is shown on open")
+    }
+
+    func testCrossChapterResumesClickedChapterLocalPage() async throws {
+        progress.record(path: "Lib/Series/ch2", page: 1, total: 2)
+        let s = await loaded("Lib/Series/ch2")
+        let work = try XCTUnwrap(s.work)
+        XCTAssertTrue(work.isCrossChapter)
+        XCTAssertEqual(work.chapterInfo(at: s.currentIdx).chapterIdx, 1)
+        XCTAssertEqual(s.counterText, "2 / 2")
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        XCTAssertEqual(s.workTitle, "Series")
+    }
+
+    func testStartFromBeginningIgnoresSavedPosition() async throws {
+        progress.record(path: "Lib/Series/ch2", page: 1, total: 2)
+        let s = await loaded("Lib/Series/ch2", fromStart: true)
+        let work = try XCTUnwrap(s.work)
+        XCTAssertEqual(work.chapterInfo(at: s.currentIdx).chapterIdx, 1)
+        XCTAssertEqual(work.chapterInfo(at: s.currentIdx).localIdx, 0)
+        XCTAssertEqual(s.counterText, "1 / 2")
+    }
+
+    func testEmptyChapterIsListedFromImagesAPI() async {
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images"
+                ? StubURLProtocol.json(["folder": "Loose", "images": ["a.jpg", "b.jpg"]])
+                : StubURLProtocol.json([:], status: 404)
+        }
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.counterText, "1 / 2")
+        XCTAssertEqual(s.pageURL(1)?.path, "/view/Loose/b.jpg")
+    }
+
+    func testDownloadedWorkOpensWhenListingFails() async throws {
+        StubURLProtocol.failWith = .notConnectedToInternet
+        let names = ["a.jpg", "b.jpg", "c.jpg"]
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
+                                                withIntermediateDirectories: true)
+        for name in names {
+            try Data([0xFF]).write(to: offline.fileURL(folder: "Loose", name: name))
+        }
+        offline.testPut(OfflineStore.LeafRecord(
+            folder: "Loose", pageCount: 3, cachedCount: 3, bytes: 3, thumb: names[0],
+            names: names, addedAt: 1, lastReadAt: 1))
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.counterText, "1 / 3")
+    }
+
+    func testListingFailureWithoutDownloadFails() async {
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 404) }
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .failed("フォルダが見つかりません (HTTP 404)"))
+        XCTAssertNil(s.work)
+    }
+
+    // MARK: - Page sizes (`/api/v1/images` `sizes`)
+
+    /// A listing that carries sizes shapes the very first layout.
+    func testListingSizesShapeFirstLayout() async {
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images"
+                ? StubURLProtocol.json(["folder": "Loose", "images": ["a.jpg", "b.jpg", "c.svg"],
+                                        "sizes": [["w": 1200, "h": 1700],
+                                                  ["w": 2400, "h": 1700], NSNull()]])
+                : StubURLProtocol.json([:], status: 404)
+        }
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.aspectRatio(ofPage: 0), 1200.0 / 1700.0, accuracy: 1e-6)
+        XCTAssertEqual(s.aspectRatio(ofPage: 1), 2400.0 / 1700.0, accuracy: 1e-6)
+        XCTAssertEqual(s.aspectRatio(ofPage: 2), ReaderSession.defaultAspectRatio,
+                       "a null size stays a guess")
+    }
+
+    /// Tree-built chapters carry names only: their sizes are asked for in
+    /// the background, once, and re-fit the layout when they land.
+    func testTreeChapterSizesArriveInBackground() async {
+        // Built here, not in the handler: the handler runs on the URL
+        // loading thread, and closures nested in it would inherit this
+        // test's main-actor isolation.
+        let names = (0..<4).map { String(format: "p%02d.jpg", $0) }
+        let listing = StubURLProtocol.json([
+            "folder": "Other", "images": names,
+            "sizes": Array(repeating: ["w": 1500, "h": 1000], count: names.count),
+        ])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? listing : notFound
+        }
+        let engine = RecordingEngine()
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Other", api: StubURLProtocol.api(host: host), engine: engine)
+        await waitUntil(timeout: 3) { abs(s.aspectRatio(ofPage: 3) - 1.5) < 1e-6 }
+        XCTAssertGreaterThanOrEqual(engine.geometryChanges, 1, "landed sizes re-fit the strip")
+        XCTAssertEqual(listingFolders(host: host), ["Other"], "a single-chapter work asks once")
+
+        // A decode that confirms the shape its cell was laid out with does
+        // not relayout again; one that contradicts it does.
+        s.pageDidLoad(0, aspectRatio: 1.5, laidOutAs: 1.5)
+        let afterFirst = engine.geometryChanges
+        s.pageDidLoad(2, aspectRatio: 1.5, laidOutAs: 1.5)
+        XCTAssertEqual(engine.geometryChanges, afterFirst)
+        s.pageDidLoad(3, aspectRatio: 1.5, laidOutAs: 0.7)
+        XCTAssertEqual(engine.geometryChanges, afterFirst + 1,
+                       "a cell laid out at a stale shape is re-fitted")
+        s.close()
+    }
+
+    /// Sizes from a listing asked before a cache clear (or a logout, or a
+    /// switch of server) are not recorded when the answer lands after it:
+    /// the cleared ratios came back, for another server's pages too.
+    func testSizesAskedBeforeAClearAreNotRecordedAfterIt() async {
+        let names = (0..<4).map { String(format: "p%02d.jpg", $0) }
+        let listing = StubURLProtocol.json([
+            "folder": "Other", "images": names,
+            "sizes": Array(repeating: ["w": 1500, "h": 1000], count: names.count),
+        ])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let gate = AsyncGate()
+        defer { gate.resume() }
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            await gate.wait()
+            return listing
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Other", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { self.listingFolders(host: host) == ["Other"] }
+        await pipeline.clearDiskCache()
+        gate.resume()
+        await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 1 }
+        XCTAssertNotEqual(s.aspectRatio(ofPage: 3), 1.5, accuracy: 1e-6,
+                          "the answer to a listing asked before the clear")
+        // The leaf is not counted as sized: the next landing asks again.
+        s.turn(.next)
+        await waitUntil(timeout: 3) { abs(s.aspectRatio(ofPage: 3) - 1.5) < 1e-6 }
+        XCTAssertEqual(listingFolders(host: host), ["Other", "Other"])
+        s.close()
+    }
+
+    /// A cross-chapter work asks for the current chapter and its neighbours,
+    /// and retries a partial answer once when the reader enters that chapter.
+    func testCrossChapterAsksNeighboursAndRetriesOnEntry() async {
+        let partial = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"],
+                                            "sizes": [["w": 10, "h": 15], NSNull()]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? partial : notFound
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 2 }
+        XCTAssertEqual(Set(listingFolders(host: host)), ["Lib/Series/ch1", "Lib/Series/ch2"])
+
+        // Enter ch2 (ch1 has 3 pages): its partial answer is asked again.
+        for _ in 0..<3 { s.turn(.next) }
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).count >= 3 }
+        XCTAssertEqual(listingFolders(host: host).filter { $0 == "Lib/Series/ch2" }.count, 2)
+        // Page turns inside the chapter never ask again.
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(listingFolders(host: host).count, 3)
+        s.close()
+    }
+
+    /// A partly downloaded chapter opened online waits for the listing
+    /// even past the 4 s cap: capped, a slow server opened a short chapter
+    /// of only the saved pages. A fully downloaded one, or any offline,
+    /// still opens from the saved pages after the cap.
+    func testPartialDownloadOnlineWaitsForTheListing() async throws {
+        let names = ["a.jpg", "b.jpg", "c.jpg"]
+        let slow = StubURLProtocol.json(["folder": "Loose", "images": names])
+        StubURLProtocol.handler = { req in
+            if req.url?.path == "/api/v1/images" { Thread.sleep(forTimeInterval: 4.5) }
+            return slow
+        }
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
+                                                withIntermediateDirectories: true)
+        try Data([1]).write(to: offline.fileURL(folder: "Loose", name: "a.jpg"))
+        offline.testPut(.init(folder: "Loose", pageCount: 3, cachedCount: 1, bytes: 1,
+                              thumb: "a.jpg", names: names, addedAt: 1, lastReadAt: 1))
+        XCTAssertFalse(offline.isFullyDownloaded(leaf: "Loose"))
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .ready)
+        XCTAssertEqual(s.work?.images.count, 3, "the whole chapter, not the saved page")
+        s.close()
+    }
+
+    /// A server that sends no `sizes` key at all (this tree's server): the
+    /// first batch (the chapter and its neighbours) is asked, then the
+    /// retry on entering the next chapter — still no key — ends the asking
+    /// for the session. A first answer alone decides nothing: #735 leaves
+    /// the key out of a folder it has not measured yet, and the retry is
+    /// what picks its sizes up. Archives and PDFs are never asked.
+    func testServerWithoutSizesStopsBeingAskedInTheSession() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? noSizes : notFound
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        // The stub records a request before answering it: wait for the
+        // answers themselves. Entering ch2 before its first answer lands
+        // makes that ask a first one, not the retry.
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Series/ch2") }
+        for _ in 0..<3 { s.turn(.next) }   // into ch2
+        // Likewise, ch1 entered before the retry's answer lands would be
+        // retried too.
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        s.turn(.next)
+        s.turn(.previous)
+        s.turn(.previous)                  // back into ch1, then ch2 again
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(listingFolders(host: host),
+                       ["Lib/Series/ch1", "Lib/Series/ch2", "Lib/Series/ch2"],
+                       "the batch, one retry on entering ch2, then nothing")
+        s.close()
+
+        XCTAssertTrue(ReaderSession.isArchiveLeaf("Lib/Book.CBZ"))
+        XCTAssertTrue(ReaderSession.isArchiveLeaf("Lib/Book.zip/sub"))
+        XCTAssertTrue(ReaderSession.isArchiveLeaf("scan.pdf"))
+        XCTAssertFalse(ReaderSession.isArchiveLeaf("Lib/Series/ch1"))
+        XCTAssertFalse(ReaderSession.isArchiveLeaf("Lib/zip"))
+    }
+
+    /// Entering a chapter while its first ask is still on its way asks it
+    /// again, but that ask is not a retry: its answer may come before the
+    /// server measured the folder, so it must not end the asking.
+    func testAnAskBeforeTheFirstAnswerIsNotARetry() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            if req.url?.query?.contains("ch2") == true { Thread.sleep(forTimeInterval: 0.3) }
+            return noSizes
+        }
+        progress.record(path: "Lib/Series/ch1", page: 2, total: 3)
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        s.turn(.next)                      // into ch2 before its first answer
+        // All three answers handled, not just sent (each ch2 one takes 0.3 s).
+        await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 3 }
+        // The two tasks race, so only the set of asks is fixed.
+        XCTAssertEqual(listingFolders(host: host).sorted(),
+                       ["Lib/Series/ch1", "Lib/Series/ch2", "Lib/Series/ch2"])
+        XCTAssertFalse(s.sizesUnavailable, "two first answers decide nothing")
+        s.close()
+    }
+
+    /// Jumping to far chapters asks each new chapter once and retries none,
+    /// so an old server keeps being asked — one ask per new chapter, never
+    /// more than the chapters. The first landing on a chapter asked before
+    /// (as a neighbour) is a retry, and its answer — no key — ends it.
+    func testJumpsToFarChaptersStopAskingAnOldServer() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            req.url?.path == "/api/v1/images" ? noSizes : notFound
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await jumpThroughManyAsking(s, host: host)
+        s.goTo(page: manyPage(s, "c9"), animated: false)   // asked as c8's neighbour: the retry
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        s.goTo(page: manyPage(s, "c3"), animated: false)   // never asked, and now never will be
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let asked = listingFolders(host: host).map { $0.replacingOccurrences(of: "Lib/Many/", with: "") }
+        XCTAssertEqual(asked, ["c1", "c2", "c5", "c6", "c4", "c8", "c9", "c7", "c9"])
+        s.close()
+    }
+
+    /// A server that sent the key once (#735) is never given up on: a
+    /// retry that comes back without it (a folder still not measured) does
+    /// not end the asking, as it would for an old server.
+    func testAServerThatSentTheKeyIsNeverGivenUp() async {
+        let partial = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"],
+                                            "sizes": [["w": 10, "h": 15], NSNull()]])
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg", "p01.jpg"]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            return req.url?.query?.hasSuffix("ch1") == true ? partial : noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Series/ch1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) {
+            s.answeredLeaves.contains("Lib/Series/ch1") && s.answeredLeaves.contains("Lib/Series/ch2")
+        }
+        for _ in 0..<3 { s.turn(.next) }   // into ch2: its retry, still no key
+        // Handled, not just sent: before that the stop could not happen.
+        await waitUntil(timeout: 3) { s.sizeAnswersHandled >= 3 }
+        XCTAssertEqual(listingFolders(host: host).filter { $0 == "Lib/Series/ch2" }.count, 2)
+        XCTAssertFalse(s.sizesUnavailable, "the server sent the key for ch1")
+        s.close()
+    }
+
+    /// A keyed answer that lands after another task's answer stopped the
+    /// asking lifts the stop: its sizes are kept and the asking goes on.
+    func testAKeyedAnswerAfterTheStopLiftsIt() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
+                                          "sizes": [["w": 10, "h": 15]]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        // c3's answer waits for the gate: the order is set, not timed.
+        let c3Gate = AsyncGate()
+        defer { c3Gate.resume() }
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            if req.url?.query?.hasSuffix("c3") == true {
+                await c3Gate.wait()
+                return sized
+            }
+            return noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c3"), animated: false)   // c3 (held, sized), then c4
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // the retry of c2: no key
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c4"))
+        c3Gate.resume()
+        await waitUntil(timeout: 3) { !s.sizesUnavailable }
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c4") }
+        s.close()
+    }
+
+    /// A task stopped before it asked all its leaves gives their counts
+    /// back: once a keyed answer lifts the stop, a leaf it never asked is
+    /// asked again as a neighbour.
+    func testAStoppedTaskGivesBackWhatItDidNotAsk() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
+                                          "sizes": [["w": 10, "h": 15]]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let c5Gate = AsyncGate()
+        defer { c5Gate.resume() }
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            if req.url?.query?.hasSuffix("c5") == true {
+                await c5Gate.wait()
+                return sized
+            }
+            return noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c5"), animated: false)   // c5 (held, sized), c6, c4
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // c2's retry stops it; c3 unasked
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c3"))
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c6"))
+        c5Gate.resume()
+        await waitUntil(timeout: 3) { !s.sizesUnavailable }  // c5's key lifts the stop
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c4") }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c3"))
+        s.goTo(page: manyPage(s, "c4"), animated: false)   // c3 is c4's neighbour
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c3") }
+        s.close()
+    }
+
+    /// A task whose ask failed, and which finds the asking stopped by
+    /// another task when it moves on, gives back the leaves it never
+    /// asked — they are asked as neighbours once the stop is lifted.
+    func testATaskThatFindsTheAskingStoppedGivesBackTheRest() async {
+        let noSizes = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"]])
+        let sized = StubURLProtocol.json(["folder": "x", "images": ["p00.jpg"],
+                                          "sizes": [["w": 10, "h": 15]]])
+        let notFound = StubURLProtocol.json([:], status: 404)
+        let failed = StubURLProtocol.json([:], status: 500)
+        let c5Gate = AsyncGate(), c8Gate = AsyncGate()
+        defer { c5Gate.resume(); c8Gate.resume() }
+        StubURLProtocol.asyncHandler = { req in
+            guard req.url?.path == "/api/v1/images" else { return notFound }
+            let query = req.url?.query ?? ""
+            if query.hasSuffix("c5") {               // held, then fails
+                await c5Gate.wait()
+                return failed
+            }
+            if query.hasSuffix("c8") {               // held, then lifts the stop
+                await c8Gate.wait()
+                return sized
+            }
+            return noSizes
+        }
+        let host = "sizes-\(UUID().uuidString.lowercased())"
+        let s = await loaded("Lib/Many/c1", api: StubURLProtocol.api(host: host))
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c5"), animated: false)   // c5 (fails), then c6, c4
+        s.goTo(page: manyPage(s, "c8"), animated: false)   // c8 (sized), then c9, c7
+        s.goTo(page: manyPage(s, "c2"), animated: false)   // c2's retry stops the asking
+        await waitUntil(timeout: 3) { s.sizesUnavailable }
+        c5Gate.resume()
+        // c5's task found the asking stopped and gave c6 and c4 back.
+        await waitUntil(timeout: 3) { s.sizeAsksFailed == 1 }
+        XCTAssertTrue(s.sizesUnavailable)
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c6"))
+        c8Gate.resume()
+        await waitUntil(timeout: 3) { !s.sizesUnavailable }  // c8's key, after c5 failed
+        await waitUntil(timeout: 3) { self.listingFolders(host: host).contains("Lib/Many/c7") }
+        XCTAssertFalse(listingFolders(host: host).contains("Lib/Many/c6"), "given back, not asked")
+        s.goTo(page: manyPage(s, "c5"), animated: false)   // c6 and c4 are its neighbours
+        await waitUntil(timeout: 3) {
+            let asked = self.listingFolders(host: host)
+            return asked.contains("Lib/Many/c6") && asked.contains("Lib/Many/c4")
+        }
+        s.close()
+    }
+
+    /// Global index of a Lib/Many chapter's page (spacers sit between).
+    private func manyPage(_ s: ReaderSession, _ chapter: String) -> Int {
+        s.work?.images.firstIndex { !$0.isSpacer && $0.folder == "Lib/Many/\(chapter)" } ?? -1
+    }
+
+    /// Opened at Lib/Many/c1: jumps to c5 and c8, and waits until all 8 first
+    /// answers (c1 c2, c5 c6 c4, c8 c9 c7) have been handled.
+    private func jumpThroughManyAsking(_ s: ReaderSession, host: String) async {
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c2") }
+        s.goTo(page: manyPage(s, "c5"), animated: false)
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c4") }
+        s.goTo(page: manyPage(s, "c8"), animated: false)
+        await waitUntil(timeout: 3) { s.answeredLeaves.contains("Lib/Many/c7") }
+        XCTAssertFalse(s.sizesUnavailable, "first answers alone decide nothing")
+        XCTAssertEqual(s.sizeAnswersHandled, 8)
+    }
+
+    /// `/api/v1/images` folders asked of `host`, in request order.
+    private func listingFolders(host: String) -> [String] {
+        StubURLProtocol.requests.compactMap { rec -> String? in
+            guard let url = rec.request.url, url.host == host,
+                  url.path == "/api/v1/images" else { return nil }
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "folder" }?.value
+        }
+    }
+
+    func testNoServerFails() async {
+        let s = await loaded("Other", api: nil)
+        XCTAssertEqual(s.loadState, .failed("未接続"))
+    }
+
+    func testLoadAsksEngineToLayOutAtResumeSpread() async {
+        progress.record(path: "Other", page: 3, total: 4)
+        let engine = RecordingEngine()
+        _ = await loaded("Other", engine: engine)
+        XCTAssertEqual(engine.reloads, [3])
+        XCTAssertTrue(engine.scrolls.isEmpty)
+    }
+
+    // MARK: - Turning and the edges
+
+    func testTurnMovesOneSpreadAndHidesChrome() async {
+        let s = await loaded("Other")
+        XCTAssertTrue(s.chromeVisible)
+        s.turn(.next)
+        XCTAssertEqual(s.currentIdx, 1)
+        XCTAssertEqual(s.counterText, "2 / 4")
+        XCTAssertFalse(s.chromeVisible, "the first page turn hides the chrome")
+        s.toggleChrome()
+        XCTAssertTrue(s.chromeVisible)
+        s.turn(.previous)
+        XCTAssertEqual(s.counterText, "1 / 4")
+        XCTAssertFalse(s.chromeVisible)
+    }
+
+    func testRapidTurnsAdvanceFromTargetSpread() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        // The engine never settles in between: each tap still counts.
+        s.turn(.next)
+        s.turn(.next)
+        s.turn(.next)
+        XCTAssertEqual(s.currentSpread, 3)
+        XCTAssertEqual(engine.scrolls, [.init(spread: 1, animated: true),
+                                        .init(spread: 2, animated: true),
+                                        .init(spread: 3, animated: true)])
+    }
+
+    func testPageTurnAnimationOffTurnsWithoutAnimation() async {
+        prefs.pageTurnAnimation = false
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.turn(.next)
+        XCTAssertEqual(engine.scrolls, [.init(spread: 1, animated: false)])
+        // A non-animated turn lands at once: the save follows without a settle.
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    func testEndOfBookSetsEndReachedFirstPageDoesNot() async {
+        let s = await loaded("Other")
+        s.turn(.previous)
+        XCTAssertEqual(s.currentIdx, 0)
+        XCTAssertFalse(s.endReached)
+        for _ in 0..<3 { s.turn(.next) }
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertFalse(s.endReached)
+        s.turn(.next)
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertTrue(s.endReached)
+        s.turn(.previous)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertFalse(s.endReached)
+    }
+
+    func testRestartFromBeginningAfterEnd() async {
+        progress.record(path: "Other", page: 3, total: 4)
+        let s = await loaded("Other")
+        s.turn(.next)
+        XCTAssertTrue(s.endReached)
+        s.restartFromBeginning()
+        XCTAssertFalse(s.endReached)
+        XCTAssertEqual(s.currentIdx, 0)
+    }
+
+    func testCrossingIntoNextChapterShowsBanner() async {
+        let s = await loaded("Lib/Series/ch1")
+        XCTAssertNil(s.chapterBanner)
+        s.turn(.next)
+        s.turn(.next)
+        XCTAssertNil(s.chapterBanner, "turns inside a chapter show no banner")
+        s.turn(.next)
+        XCTAssertEqual(s.chapterBanner, "ch2")
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        XCTAssertEqual(s.counterText, "1 / 2")
+        XCTAssertTrue(s.hasPreviousChapter)
+        XCTAssertFalse(s.hasNextChapter)
+        await waitUntil(timeout: 4) { s.chapterBanner == nil }
+    }
+
+    func testScrubAndChapterJumpsKeepChrome() async {
+        let s = await loaded("Lib/Series/ch1")
+        XCTAssertEqual(s.sliderMax, 2)
+        XCTAssertEqual(s.pageIndex(forSliderValue: 1), 1)
+        s.scrub(to: 2)
+        XCTAssertEqual(s.counterText, "3 / 3")
+        XCTAssertEqual(s.sliderValue, 2)
+        XCTAssertTrue(s.chromeVisible, "jumps from the chrome keep it open")
+        s.goToNextChapter()
+        XCTAssertEqual(s.chapterTitle, "ch2")
+        XCTAssertEqual(s.sliderMax, 1)
+        XCTAssertEqual(s.chapterLocalPageNumber(ofPage: s.currentIdx), 1)
+        s.goToPreviousChapter()
+        XCTAssertEqual(s.currentIdx, 0)
+        XCTAssertEqual(s.chapterTitle, "ch1")
+    }
+
+    func testChapterStartAndEndKeys() async {
+        let s = await loaded("Lib/Series/ch1")
+        s.goToChapterEnd()
+        XCTAssertEqual(s.counterText, "3 / 3")
+        s.goToChapterStart()
+        XCTAssertEqual(s.counterText, "1 / 3")
+        XCTAssertFalse(s.chromeVisible, "keys are page turns")
+    }
+
+    // MARK: - Engine callbacks
+
+    func testUserSwipeReportsHideChromeAndSettleSaves() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.engineDidChangeSpread(2, userInitiated: true)
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertFalse(s.chromeVisible)
+        XCTAssertNil(progress.entries["Other"], "nothing is saved mid-swipe")
+        s.engineDidSettle(on: 2)
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 2 }
+    }
+
+    /// The resume point follows the counter: an animated turn saves its
+    /// target without waiting for the strip to settle (web snapTo parity),
+    /// so a process ended before the settle does not resume a page back.
+    func testAnAnimatedTurnSavesItsTargetBeforeTheSettle() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.turn(.next)
+        XCTAssertEqual(engine.scrolls.last, .init(spread: 1, animated: true))
+        XCTAssertEqual(s.counterText, "2 / 4")
+        // The recording engine never reports a landing.
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    /// A turn that reaches a closed reader (a key during the dismissal)
+    /// saves nothing after the close's final save.
+    func testATurnAfterCloseSavesNothing() async {
+        let s = await loaded("Other", engine: RecordingEngine())
+        s.close()
+        let saved = progress.entries["Other"]
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        XCTAssertEqual(progress.entries["Other"]?.page, saved?.page)
+    }
+
+    /// Nor does the scene going inactive before the closed reader leaves
+    /// the screen: its flush saves nothing after the close.
+    func testAFlushAfterCloseSavesNothing() async {
+        let s = await loaded("Other", engine: RecordingEngine())
+        s.close()
+        let saved = progress.entries["Other"]
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.entries["Other"]?.page, saved?.page)
+    }
+
+    /// A burst of turns saves during the burst: the save armed by its first
+    /// turn is not pushed back by the next ones.
+    /// Animated turns that never land (the recording engine reports no
+    /// settle), as in a burst: the turns' own saves land during it, each
+    /// with the page the counter showed when it fired.
+    /// The burst goes back and forth so it never reaches the book's end
+    /// and never pauses: it lasts until the save lands (or 10 s pass), so
+    /// a slow host only makes it longer. A save re-armed by every turn
+    /// never fires while the burst goes on.
+    func testABurstOfTurnsSavesWhileItGoesOn() async {
+        let s = await loaded("Long", engine: RecordingEngine())
+        let deadline = Date().addingTimeInterval(10)
+        var turns = 0
+        XCTAssertNil(progress.entries["Long"], "opening saves nothing by itself")
+        while progress.entries["Long"] == nil, Date() < deadline {
+            s.turn(turns % 2 == 0 ? .next : .previous)
+            turns += 1
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNotNil(progress.entries["Long"], "saved during the burst, not only after it")
+        if let saved = progress.entries["Long"]?.page {
+            XCTAssertTrue([0, 1].contains(saved), "saved \(saved), a page the burst showed")
+        }
+        s.close()
+    }
+
+    // MARK: - Prefetch heading
+
+    func testPrefetchLeansTheWayTheReaderTurns() async {
+        progress.record(path: "Long", page: 5, total: 10)
+        let s = await loaded("Long")
+        XCTAssertEqual(s.prefetchHeading, .forward, "a book opens reading forward")
+        XCTAssertEqual(s.prefetchPages, [5, 6, 4, 7, 3, 8, 9])
+        s.turn(.previous)
+        XCTAssertEqual(s.currentSpread, 4)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        XCTAssertEqual(s.prefetchPages, [4, 3, 5, 2, 6, 1, 0],
+                       "paging back warms four spreads behind, two ahead")
+        s.turn(.next)
+        XCTAssertEqual(s.prefetchHeading, .forward)
+        XCTAssertEqual(s.prefetchPages, [5, 6, 4, 7, 3, 8, 9])
+    }
+
+    func testTurnAtTheFirstPageKeepsTheHeading() async {
+        let s = await loaded("Long")
+        XCTAssertEqual(s.currentSpread, 0)
+        s.turn(.previous)
+        XCTAssertEqual(s.prefetchHeading, .forward, "a turn that does not move is no heading")
+    }
+
+    func testSwipesPointTheHeadingTheWayTheyWent() async {
+        let engine = RecordingEngine()
+        progress.record(path: "Long", page: 5, total: 10)
+        let s = await loaded("Long", engine: engine)
+        s.engineDidChangeSpread(4, userInitiated: true)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        s.engineDidSettle(on: 4)
+        XCTAssertEqual(s.prefetchHeading, .backward, "settling where it already is changes nothing")
+        XCTAssertEqual(s.prefetchPages.first, 4)
+        s.engineDidSettle(on: 5)
+        XCTAssertEqual(s.prefetchHeading, .forward)
+    }
+
+    func testJumpsReadOnForward() async {
+        progress.record(path: "Long", page: 5, total: 10)
+        let s = await loaded("Long")
+        s.turn(.previous)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        // Overview / scrubber land on a page to read on from.
+        s.goTo(page: 2, animated: false)
+        XCTAssertEqual(s.prefetchHeading, .forward)
+        XCTAssertEqual(s.prefetchPages, [2, 3, 1, 4, 0, 5, 6])
+        s.turn(.previous)
+        XCTAssertEqual(s.prefetchHeading, .backward)
+        s.goToChapterStart()
+        XCTAssertEqual(s.prefetchHeading, .forward)
+    }
+
+    func testPageDidLoadRecordsAspectRatioAndRelayoutsOnce() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        XCTAssertEqual(s.aspectRatio(ofPage: 1), ReaderSession.defaultAspectRatio)
+        s.pageDidLoad(1, aspectRatio: 1.4)
+        XCTAssertEqual(s.aspectRatio(ofPage: 1), 1.4)
+        XCTAssertEqual(s.aspectRatio(ofPage: 2), 1.4, "unmeasured pages follow lastAR")
+        XCTAssertEqual(engine.geometryChanges, 1)
+        s.pageDidLoad(1, aspectRatio: 1.4)
+        XCTAssertEqual(engine.geometryChanges, 1, "an unchanged ratio does not relayout")
+    }
+
+    // MARK: - Saving
+
+    func testMultiChapterSavesChapterLeafAndLocalPage() async {
+        let s = await loaded("Lib/Series/ch1")
+        for _ in 0..<3 { s.turn(.next) }
+        s.flush()
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.page, 0)
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.total, 2)
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.title, "ch2")
+        XCTAssertNil(progress.entries["Lib/Series"])
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.entries["Lib/Series/ch2"]?.page, 1)
+    }
+
+    func testSingleChapterSavesOpenedPathAndIndex() async {
+        let s = await loaded("Other")
+        s.turn(.next)
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.entries["Other"]?.page, 2)
+        XCTAssertEqual(progress.entries["Other"]?.total, 4)
+        XCTAssertEqual(progress.entries["Other"]?.title, "Other")
+    }
+
+    func testSaveIsDebouncedAfterLanding() async {
+        let s = await loaded("Other")
+        s.turn(.next)
+        XCTAssertNil(progress.entries["Other"])
+        await waitUntil(timeout: 3) { self.progress.entries["Other"]?.page == 1 }
+    }
+
+    /// Review DC_kwDOU81-HM4BOHJA: the final two-page spread saves its first
+    /// page (the resume page) and records the spread's last page, so the
+    /// book counts as read to the end without a `+2` guess.
+    func testFinalSpreadSavesFirstPageAndCountsAsFinished() async throws {
+        let s = await loaded("Other", viewport: Self.landscape)
+        XCTAssertEqual(s.work?.spreads, [[0, 1], [2, 3]])
+        s.turn(.next)
+        s.flush()
+        let e = try XCTUnwrap(progress.entries["Other"])
+        XCTAssertEqual(e.page, 2, "the resume page stays the spread's first page")
+        XCTAssertEqual(e.lastVisible, 3)
+        XCTAssertTrue(e.isFinished)
+    }
+
+    func testSinglePageOneShortOfTheEndIsNotFinished() async throws {
+        let s = await loaded("Other")
+        s.goTo(page: 2, animated: false)
+        s.flush()
+        let e = try XCTUnwrap(progress.entries["Other"])
+        XCTAssertEqual(e.lastVisible, 2)
+        XCTAssertFalse(e.isFinished, "one page is still left")
+    }
+
+    /// A multi-chapter work records the chapter's own leaf with a
+    /// chapter-local last visible page.
+    func testMultiChapterSavesChapterLocalLastVisible() async throws {
+        let s = await loaded("Lib/Series/ch1", viewport: Self.landscape)
+        s.goTo(page: 2, animated: false)
+        s.flush()
+        let e = try XCTUnwrap(progress.entries["Lib/Series/ch1"])
+        XCTAssertEqual(e.total, 3)
+        XCTAssertEqual(e.lastVisible, 2)
+        XCTAssertTrue(e.isFinished)
+    }
+
+    func testCloseSavesAndEndsExternalPresentation() async {
+        let external = ExternalDisplayStore()
+        let s = await loaded("Other", external: external)
+        XCTAssertNotNil(external.presentation)
+        XCTAssertEqual(external.presentation?.currentIdx, 0)
+        s.turn(.next)
+        XCTAssertEqual(external.presentation?.currentIdx, 1)
+        s.close()
+        XCTAssertEqual(progress.entries["Other"]?.page, 1, "close saves without waiting")
+        XCTAssertNil(external.presentation)
+        // A late settle from a dismissing engine must not re-project.
+        s.engineDidSettle(on: 2)
+        XCTAssertNil(external.presentation)
+    }
+
+    /// Another device read on while this reader stayed open where it was:
+    /// coming back to the app adopts that position, and closing (or the
+    /// flush on the way to the background) must not write the untouched
+    /// page over it as the newest.
+    func testAReaderThatStayedPutKeepsAnotherDevicesNewerPosition() async throws {
+        progress.record(path: "Long", page: 2, total: 10)
+        let ts = try XCTUnwrap(progress.entries["Long"]?.ts)
+        let s = await loaded("Long")
+        XCTAssertEqual(s.currentIdx, 2)
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1)
+        s.flush()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7)
+        XCTAssertEqual(progress.entries["Long"]?.ts, ts + 1)
+    }
+
+    /// The same for a book this device had no position for, and after a
+    /// save of the reader's own.
+    func testAnUnmovedReaderNeverOverwritesAPositionThatArrivedLater() async throws {
+        let first = await loaded("Long")
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: 5)
+        first.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7, "opened without a position")
+
+        let s = await loaded("Other")
+        s.turn(.next)
+        s.flush()
+        let ts = try XCTUnwrap(progress.entries["Other"]?.ts)
+        progress.mergeRemote(path: "Other", page: 3, total: 4, ts: ts + 1)
+        s.close()
+        XCTAssertEqual(progress.entries["Other"]?.page, 3, "saved, then overtaken")
+    }
+
+    /// Turning the device is not reading on: entering spread mode moves to
+    /// the first page of the pair, and saving that as a new position put it
+    /// over the other device's — whether that one had arrived yet or not.
+    func testARotationAloneIsNotSavedAsANewPosition() async throws {
+        progress.record(path: "Long", page: 3, total: 10)
+        let ts = try XCTUnwrap(progress.entries["Long"]?.ts)
+        let s = await loaded("Long")
+        s.viewportChanged(Self.landscape)
+        XCTAssertEqual(s.currentIdx, 2, "first page of the pair")
+        s.flush()
+        XCTAssertEqual(progress.entries["Long"]?.page, 3)
+        XCTAssertEqual(progress.entries["Long"]?.ts, ts, "not a newer position")
+
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1)
+        s.viewportChanged(Self.portrait)
+        s.viewportChanged(Self.landscape)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 7)
+    }
+
+    /// A turn still waiting to be saved is not lost to a rotation, and one
+    /// made after it is saved as always.
+    func testATurnBesideARotationIsSaved() async {
+        progress.record(path: "Long", page: 2, total: 10)
+        let s = await loaded("Long")
+        s.turn(.next)
+        s.viewportChanged(Self.landscape)
+        s.flush()
+        XCTAssertEqual(progress.entries["Long"]?.lastVisible, 3, "turned, then rotated")
+        s.turn(.next)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 4)
+    }
+
+    /// A page turned after that is this reader's own news and is saved.
+    func testATurnAfterAnotherDevicesPositionIsSaved() async throws {
+        progress.record(path: "Long", page: 2, total: 10)
+        let ts = try XCTUnwrap(progress.entries["Long"]?.ts)
+        let s = await loaded("Long")
+        progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1)
+        s.turn(.next)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 3)
+    }
+
+    /// Opening a book and closing it again still puts it on the shelf.
+    func testOpeningABookRecordsItsFirstPage() async {
+        let s = await loaded("Long")
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 0)
+        XCTAssertEqual(progress.entries["Long"]?.total, 10)
+    }
+
+    /// The external display moves with the counter — at the start of an
+    /// animated turn, not when the strip settles (~0.4 s later per tap,
+    /// and never through a burst of taps, whose spring never settles in
+    /// between). main published at turn start.
+    func testExternalDisplayFollowsTheTurnBeforeTheStripSettles() async {
+        let external = ExternalDisplayStore()
+        external.markAccessoryPresented()
+        let engine = RecordingEngine()
+        let s = await loaded("Long", external: external, engine: engine)
+        XCTAssertEqual(external.presentation?.currentIdx, 0)
+        s.turn(.next)
+        XCTAssertEqual(engine.scrolls.last, .init(spread: 1, animated: true),
+                       "an animated turn: the engine has not settled")
+        await waitUntil(timeout: 1) { external.presentation?.currentIdx == 1 }
+        XCTAssertEqual(external.presentation?.currentIdx, 1)
+        s.turn(.next)
+        s.turn(.next)
+        await waitUntil(timeout: 1) { external.presentation?.currentIdx == 3 }
+        XCTAssertEqual(external.presentation?.currentIdx, 3, "a burst reaches the display too")
+    }
+
+    /// An animated turn the engine makes instant (Reduce Motion, a finger
+    /// dragging, no window) settles inside `scroll`: it lands once, and the
+    /// turn-start run does not repeat the landing's publish and prefetch.
+    func testATurnTheEngineMadeInstantLandsOnce() async {
+        let external = ExternalDisplayStore()
+        external.markAccessoryPresented()
+        let engine = SettlingEngine()
+        let s = await loaded("Long", external: external)
+        s.engine = engine
+        engine.session = s
+        var publishes = 0
+        let watch = external.$presentation.dropFirst().sink { _ in publishes += 1 }
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(external.presentation?.currentIdx, 1)
+        XCTAssertEqual(publishes, 1, "the landing publishes once; nothing runs after it")
+        watch.cancel()
+    }
+
+    /// With no display connected a turn does not publish until it settles
+    /// (no projection to keep up with; `landed()` keeps the presentation
+    /// current for a display that attaches later).
+    func testTurnStartDoesNotPublishWithoutADisplay() async {
+        let external = ExternalDisplayStore()
+        let engine = RecordingEngine()
+        let s = await loaded("Long", external: external, engine: engine)
+        s.turn(.next)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(external.presentation?.currentIdx, 0, "nothing on a screen to follow")
+        s.engineDidSettle(on: 1)
+        XCTAssertEqual(external.presentation?.currentIdx, 1, "the settle keeps it current")
+    }
+
+    /// Portrait keeps the device on single pages either way, but the
+    /// external display groups by the setting: it must be re-published.
+    func testLandscapeSpreadSettingReachesTheExternalDisplayInPortrait() async {
+        let external = ExternalDisplayStore()
+        let s = await loaded("Long", external: external, engine: RecordingEngine())
+        XCTAssertEqual(s.pageMode, .single)
+        XCTAssertEqual(external.presentation?.landscapeSpread, true)
+        s.setLandscapeSpread(false)
+        XCTAssertEqual(external.presentation?.landscapeSpread, false)
+        s.setLandscapeSpread(true)
+        XCTAssertEqual(external.presentation?.landscapeSpread, true)
+        s.close()
+    }
+
+    /// The neighbour setting reaches the external display, and changing it
+    /// re-publishes — the projection kept showing neighbours with it off.
+    func testNeighbourSettingReachesTheExternalDisplay() async {
+        let external = ExternalDisplayStore()
+        let s = await loaded("Long", external: external, engine: RecordingEngine())
+        XCTAssertEqual(external.presentation?.landscapePeek, prefs.landscapePeek)
+        s.setLandscapePeek(false)
+        XCTAssertEqual(external.presentation?.landscapePeek, false)
+        s.setLandscapePeek(true)
+        XCTAssertEqual(external.presentation?.landscapePeek, true)
+    }
+
+    // MARK: - Layout mode
+
+    func testModeChangeKeepsPage() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        XCTAssertEqual(s.pageMode, .single)
+        s.goTo(page: 3, animated: false)
+        s.viewportChanged(Self.landscape)
+        XCTAssertEqual(s.pageMode, .spread)
+        XCTAssertEqual(s.work?.pageMode, .spread)
+        XCTAssertEqual(s.currentIdx, 2, "entering spread mode snaps to the pair start")
+        XCTAssertEqual(s.currentSpread, 1)
+        s.toggleSpreadOffset()
+        XCTAssertEqual(s.spreadOffset, 1)
+        XCTAssertEqual(s.work?.spreads, [[0], [1, 2], [3]])
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentSpread, 1)
+        s.viewportChanged(Self.portrait)
+        XCTAssertEqual(s.pageMode, .single)
+        XCTAssertEqual(s.spreadOffset, 0, "leaving spread mode drops the cover offset")
+        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentSpread, 2)
+        XCTAssertEqual(engine.reloads, [0, 1, 1, 2])
+    }
+
+    func testLandscapeSpreadSettingRegroups() async {
+        let s = await loaded("Other", viewport: Self.landscape)
+        XCTAssertEqual(s.work?.spreads.count, 2)
+        s.setLandscapeSpread(false)
+        XCTAssertFalse(prefs.landscapeSpread)
+        XCTAssertEqual(s.pageMode, .single)
+        XCTAssertEqual(s.work?.spreads.count, 4)
+    }
+
+    func testDirectionChangeUpdatesTapSideAndRelayouts() async {
+        let engine = RecordingEngine()
+        let s = await loaded("Other", engine: engine)
+        s.setDirection(.leftToRight)
+        XCTAssertEqual(prefs.direction, .leftToRight)
+        XCTAssertFalse(prefs.tapForwardLeft)
+        XCTAssertEqual(engine.reloads, [0, 0])
+    }
+
+    // MARK: - Image requests
+
+    func testPageRequestRoundsDecodeBoxUpTo128() async throws {
+        let s = await loaded("Other")
+        s.setDisplayScale(3)
+        let url = try XCTUnwrap(s.pageURL(0))
+        // 390×3 = 1170 → 1280, 844×3 = 2532 → 2560.
+        XCTAssertEqual(s.pageRequest(0),
+                       ImageRequest(url: url, target: .fit(width: 1280, height: 2560)))
+        XCTAssertNil(s.pageRequest(99))
+    }
+
+    func testThumbnailWidthSnapsToServerSizes() async throws {
+        let s = await loaded("Other")
+        let small = try XCTUnwrap(s.thumbnailURL(ofPage: 0, width: 150))
+        XCTAssertEqual(small.query, "w=200")
+        let mid = try XCTUnwrap(s.thumbnailURL(ofPage: 0, width: 401))
+        XCTAssertEqual(mid.query, "w=800")
+        XCTAssertEqual(mid.path, "/thumb/Other/p00.jpg")
+    }
+}
+
+/// An engine that turns every scroll into an instant move and settles at
+/// once, inside `scroll` — what ReaderPagerController does under Reduce
+/// Motion, a dragging finger or no window.
+@MainActor
+private final class SettlingEngine: ReaderEngine {
+    weak var session: ReaderSession?
+    func reloadLayout(scrollTo spread: Int) {}
+    func scroll(to spread: Int, animated: Bool) { session?.engineDidSettle(on: spread) }
+    func resetZoom(animated: Bool) {}
+    func pageGeometryChanged() {}
+}
+
+/// Engine double: records every command, never settles on its own.
+@MainActor
+private final class RecordingEngine: ReaderEngine {
+    struct Scroll: Equatable {
+        var spread: Int
+        var animated: Bool
+    }
+
+    var scrolls: [Scroll] = []
+    var reloads: [Int] = []
+    var zoomResets = 0
+    var geometryChanges = 0
+
+    func reloadLayout(scrollTo spread: Int) { reloads.append(spread) }
+
+    func scroll(to spread: Int, animated: Bool) {
+        scrolls.append(Scroll(spread: spread, animated: animated))
+    }
+
+    func resetZoom(animated: Bool) { zoomResets += 1 }
+
+    func pageGeometryChanged() { geometryChanges += 1 }
+}

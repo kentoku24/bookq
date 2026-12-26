@@ -8,10 +8,11 @@ import XCTest
 /// "Other" (image-only, opens the reader directly). Tile identity is the
 /// `tile:<path>` / `selfTile:<path>` accessibility identifier, matching
 /// the Android `tile:<path>` testTag convention.
+@MainActor
 final class LibraryUITests: XCTestCase {
     var app: XCUIApplication!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = false
         app = XCUIApplication()
         UITestSupport.launch(app)
@@ -63,11 +64,13 @@ final class LibraryUITests: XCTestCase {
     func testSearchModeToggles() throws {
         app.assertExists(tile("Series"), within: 60)
         let field = openSearchField()
-        app.typeTextReliably("Series", into: field)
+        // A word no fixture folder contains: folder names now match
+        // locally (spec 7.4), so "Series" would no longer be empty. The
+        // fixture carries no comic metadata, so the server index is
+        // empty too — the browse grid must be REPLACED by the empty
+        // search surface.
+        app.typeTextReliably("zzqx", into: field)
 
-        // Fixture folders carry no comic metadata, so the global index
-        // returns zero hits — the important UX signal is that the browse
-        // grid is REPLACED by the search surface (empty state text).
         app.assertExists(
             app.staticTexts["一致する結果がありません"],
             within: 30,
@@ -122,5 +125,235 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(
             app.buttons["offlineBtn:Other"], within: 10,
             "offline download button missing on image-only tile")
+    }
+
+    /// spec 7.4: a folder name matches locally even though the server's
+    /// metadata index knows nothing about the fixture — "vol" finds both
+    /// volumes under Series in the フォルダ名で一致 section.
+    func testLocalFolderNameSearch() throws {
+        app.assertExists(tile("Series"), within: 60)
+        let field = openSearchField()
+        app.typeTextReliably("vol", into: field)
+
+        app.assertExists(app.staticTexts["フォルダ名で一致"], within: 30,
+                         "local folder-name section missing")
+        app.assertExists(tile("Series/vol1"), within: 10,
+                         "Series/vol1 not offered as a folder-name match")
+        app.assertExists(tile("Series/vol2"), within: 10)
+        XCTAssertFalse(app.staticTexts["一致する結果がありません"].exists,
+                       "empty state shown although folders matched")
+        XCTAssertFalse(tile("Series").exists,
+                       "browse grid still present while search is active")
+    }
+
+    /// spec 7.5: with nothing downloaded (-uitestReset wipes Documents)
+    /// the ダウンロード tab shows its empty state.
+    func testDownloadsTabShowsEmptyState() throws {
+        app.assertExists(tile("Series"), within: 60)
+        app.tapTab("ダウンロード")
+        app.assertExists(app.staticTexts["ダウンロード済みの作品はありません"],
+                         within: 15, "downloads empty state missing")
+    }
+
+    /// A download's state reaches every view that shows it: the tile's
+    /// button, the library menu's storage row and the ダウンロード tab.
+    /// `OfflineStore` is observed per property, so a view re-renders only
+    /// for what it read — one that stopped reading what it shows would
+    /// keep showing the state before the download.
+    func testDownloadReachesTheButtonTheMenuAndTheDownloadsTab() throws {
+        app.assertExists(tile("Other"), within: 60)
+        let button = app.buttons["offlineBtn:Other"]
+        app.assertExists(button, within: 15, "download button missing")
+        XCTAssertEqual(button.label, "ダウンロード")
+        button.tap()
+        app.assertLabel("offlineBtn:Other", in: app.buttons, equals: "完了（タップで削除確認）",
+                        within: 30, "the button never showed the finished download (label: \(button.label))")
+
+        app.buttons["layoutMenuBtn"].tap()
+        let storage = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label BEGINSWITH %@", "オフライン: 1 作品")).firstMatch
+        app.assertExists(storage, within: 10, "the library menu does not count the download")
+        // A tap outside closes the menu; it does not reach what is below.
+        app.navigationBars.firstMatch
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        app.assertGone(storage, within: 10, "the library menu did not close")
+
+        app.tapTab("ダウンロード")
+        let row = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@", "downloadRow:")).firstMatch
+        app.assertExists(row, within: 15, "the downloads tab does not list the download")
+        let complete = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "downloadRow:", "完了")).firstMatch
+        app.assertExists(complete, within: 10,
+                         "the downloads row does not show it finished (label: \(row.label))")
+    }
+
+    // MARK: - Browse grid (UICollectionView + hosted cells)
+
+    private var counter: XCUIElement { app.staticTexts["readerCounter"] }
+
+    /// Wait until the reader's page counter reads `text` (the chrome is
+    /// shown on open, so no reveal tap is needed here).
+    private func expectCounter(_ text: String, file: StaticString = #filePath,
+                               line: UInt = #line) {
+        let match = app.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "readerCounter", text)).firstMatch
+        app.assertExists(match, within: 60,
+                         "reader counter never read '\(text)'"
+                             + (counter.exists ? " (was '\(counter.label)')" : ""),
+                         file: file, line: line)
+    }
+
+    private func closeReader() {
+        let close = app.buttons["readerClose"]
+        app.assertExists(close, within: 15)
+        close.tap()
+        app.assertGone(close, within: 10, "reader cover did not dismiss")
+    }
+
+    /// The pushed level's own filter field (`この階層を検索`). It sits in
+    /// the navigation bar's drawer, hidden until the content is pulled
+    /// down a little — which only works while the grid is linked to the
+    /// navigation item as its content scroll view.
+    private func levelSearchField() -> XCUIElement {
+        let field = app.searchFields.matching(NSPredicate(
+            format: "placeholderValue == %@", "この階層を検索")).firstMatch
+        if field.waitForExistence(timeout: 3), field.isHittable { return field }
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        app.assertExists(field, within: 10,
+                         "pulling the level down did not reveal its filter field")
+        return field
+    }
+
+    /// #390 regression: after the level's items change (one filtered away
+    /// and brought back — vol1 is inserted in front of vol2, whose cell
+    /// moves), a tap must open the tile drawn under the finger, not its
+    /// neighbour. The old grid recreated itself on every such change to
+    /// dodge stale hit regions; this one keeps its cells.
+    func testTapsLandOnTheRightTileAfterItemsChange() throws {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.assertExists(tile("Series/vol2"), within: 15)
+
+        let field = levelSearchField()
+        app.typeTextReliably("2", into: field)
+        app.assertGone(tile("Series/vol1"), within: 15, "filter did not narrow the level")
+        app.assertExists(tile("Series/vol2"), within: 10)
+        app.clearTextInput(field)
+        app.assertExists(tile("Series/vol1"), within: 15, "vol1 did not come back")
+        app.assertExists(tile("Series/vol2"), within: 10)
+
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")          // vol1 has 3 pages, vol2 has 2
+        closeReader()
+        app.assertExists(tile("Series/vol2"), within: 30)
+        tile("Series/vol2").tap()
+        expectCounter("1 / 2")
+    }
+
+    /// spec 7.2 long-press menu, from a UIKit-hosted cell: 読む /
+    /// 最初から読む / download; "最初から読む" on a series opens its
+    /// first volume at page 1.
+    func testLongPressMenuOnTile() throws {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").press(forDuration: 1.2)
+        let fromStart = app.buttons["最初から読む"]
+        app.assertExists(fromStart, within: 10, "long-press menu did not open")
+        XCTAssertTrue(app.buttons["読む"].exists, "menu lacks 読む")
+        fromStart.tap()
+        expectCounter("1 / 3")
+    }
+
+    /// 削除 in a tile's long-press menu asks first, like the Downloads tab
+    /// (it removed the download at once): キャンセル keeps it, 削除 removes it.
+    func testLongPressDeleteAsksFirst() throws {
+        app.assertExists(tile("Other"), within: 60)
+        let button = app.buttons["offlineBtn:Other"]
+        app.assertExists(button, within: 15, "download button missing")
+        button.tap()
+        app.assertLabel("offlineBtn:Other", in: app.buttons, equals: "完了（タップで削除確認）",
+                        within: 30, "the download did not finish (label: \(button.label))")
+
+        let question = app.staticTexts["「Other」を削除しますか？"]
+        tile("Other").press(forDuration: 1.2)
+        let menuDelete = app.buttons["削除"]
+        app.assertExists(menuDelete, within: 10, "long-press menu lacks 削除")
+        menuDelete.tap()
+        app.assertExists(question, within: 10, "削除 did not ask first")
+        // On iPhone the dialog is a popover by the tile with no cancel
+        // button: a tap outside it (the empty grid below) cancels.
+        let cancel = app.buttons["キャンセル"].firstMatch
+        if cancel.exists {
+            cancel.tap()
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+        }
+        app.assertGone(question, within: 10, "the confirmation did not close")
+        XCTAssertEqual(button.label, "完了（タップで削除確認）", "キャンセル deleted the download")
+
+        tile("Other").press(forDuration: 1.2)
+        app.assertExists(menuDelete, within: 10, "long-press menu lacks 削除")
+        menuDelete.tap()
+        app.assertExists(question, within: 10, "削除 did not ask first")
+        app.buttons["削除"].firstMatch.tap()
+        app.assertLabel("offlineBtn:Other", in: app.buttons, equals: "ダウンロード",
+                        within: 15, "confirmed 削除 did not remove the download (label: \(button.label))")
+    }
+
+    /// Pull to refresh on a level: the control runs (tree + visibility
+    /// re-fetch) and the grid stays usable afterwards.
+    func testPullToRefreshKeepsGridUsable() throws {
+        app.assertExists(tile("Series"), within: 60)
+        let grid = app.collectionViews.firstMatch
+        app.assertExists(grid, within: 10, "browse grid is not a collection view")
+        let start = grid.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15))
+        let end = grid.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        app.assertExists(tile("Series"), within: 30)
+        app.assertExists(tile("Other"), within: 10)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30,
+                         "grid did not drill down after a refresh")
+    }
+
+    /// spec 7.2: reading a volume puts it on the continue shelf at the
+    /// top of the library root.
+    func testContinueShelfAppearsAfterReading() throws {
+        app.assertExists(tile("Series"), within: 60)
+        XCTAssertFalse(app.buttons["resume:Series/vol1"].exists,
+                       "fresh install must not show a resume card")
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        tile("Series/vol1").tap()
+        let counter = app.staticTexts["readerCounter"]
+        app.assertExists(counter, within: 60, "reader never opened")
+
+        // Left 30% zone = forward (tapForwardLeft default) → page 2.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+
+        // The first page turn hides the chrome (it may animate out, so
+        // let it settle); a center tap brings readerClose back.
+        let close = app.buttons["readerClose"]
+        _ = close.waitForNonExistence(timeout: 3)
+        if !close.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        app.assertExists(close, within: 10, "readerClose never reappeared")
+        close.tap()
+        app.assertGone(close, within: 10, "reader cover did not dismiss")
+
+        // Back to the root, where the shelf lives.
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+        app.assertExists(tile("Series"), within: 30, "root level never returned")
+
+        let shelf = app.descendants(matching: .any)
+            .matching(identifier: "continueShelf").firstMatch
+        app.assertExists(shelf, within: 15, "continue shelf missing after reading")
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
+                         "resume card for Series/vol1 missing")
     }
 }

@@ -1,0 +1,355 @@
+import BookqCore
+import UIKit
+
+/// One page of a spread: the bitmap, a quiet frame while it loads, and a
+/// failure state with a retry button.
+///
+/// The view never decodes. It asks `ImagePipeline` for the request the
+/// session built (`ReaderSession.pageRequest`) — the same key prefetch
+/// used — so a warmed page appears in the very first layout pass with no
+/// placeholder flash. Reused across pages by `SpreadView`; every reuse
+/// cancels the previous load so a late result can never paint the wrong
+/// page.
+///
+/// A page that is not in memory first shows what memory has of it: a
+/// smaller decode of its own bytes, else the page list's or the
+/// scrubber's thumbnail of it (`ImagePipeline.cachedPlaceholder`) — so a
+/// jump lands on the page, coarse, instead of an empty frame. A thumbnail
+/// is only a placeholder: it reports no aspect ratio, does not count as
+/// the page being shown (`showsOwnImage`), keeps the spinner, and gives
+/// way to the ⚠ frame when the page itself fails.
+@MainActor
+final class PageImageView: UIView {
+    /// Delay before the spinner appears: a load that finishes sooner
+    /// (disk cache, nearby prefetch) shows no loading UI at all.
+    nonisolated static let spinnerDelay: Duration = .milliseconds(300)
+    nonisolated static let fadeDuration: TimeInterval = 0.15
+    /// Zoomed re-decodes are capped at this multiple of the normal box.
+    nonisolated static let maxResolutionFactor = DecodeMath.maxZoomResolutionFactor
+
+    /// Real aspect ratio (w/h) of the page once a bitmap is known.
+    var onAspectRatio: ((CGFloat) -> Void)?
+
+    private let imageView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let failureStack = UIStackView()
+    private let failureIcon = UIImageView()
+    private let retryButton = UIButton(type: .system)
+
+    private var pipeline: ImagePipeline = .shared
+    /// Request at the normal (1×) box, as built by the session.
+    private(set) var request: ImageRequest?
+    /// Request actually being shown/loaded (box × resolution factor).
+    private var activeRequest: ImageRequest?
+    private var priority: ImagePriority = .normal
+    private var resolutionFactor: CGFloat = 1
+    /// URL of the page whose bitmap is on screen — a stand-in of the same
+    /// page may stay up while a different size decodes, another page's may
+    /// not.
+    private var shownURL: URL?
+    /// The bitmap on screen is another rendition of the page (a
+    /// thumbnail), not a decode of the page's own bytes.
+    private(set) var showsPlaceholder = false
+    private var loadTask: Task<Void, Never>?
+    private var spinnerTask: Task<Void, Never>?
+    private(set) var failed = false
+
+    /// The bitmap on screen; nil while the page is an empty frame.
+    var displayedImage: UIImage? { imageView.image }
+    /// A decode of the page's own bytes is on screen — not just a
+    /// placeholder thumbnail (the perf monitor's "shown").
+    var showsOwnImage: Bool { displayedImage != nil && !showsPlaceholder }
+    /// The ⚠ + 再読み込み overlay is up (only ever over an empty frame).
+    var isShowingFailure: Bool { !failureStack.isHidden }
+
+    var frameColor: UIColor = UIColor(white: 0.12, alpha: 1) {
+        didSet { applyFrameColor() }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setUp()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setUp()
+    }
+
+    private func setUp() {
+        clipsToBounds = true
+        isAccessibilityElement = false
+
+        imageView.contentMode = .scaleAspectFit
+        imageView.clipsToBounds = true
+        addSubview(imageView)
+
+        spinner.hidesWhenStopped = true
+        addSubview(spinner)
+
+        failureIcon.image = UIImage(systemName: "exclamationmark.triangle.fill")
+        failureIcon.tintColor = .systemOrange
+        failureIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .title2)
+        failureIcon.contentMode = .scaleAspectFit
+
+        var config = UIButton.Configuration.gray()
+        config.title = "再読み込み"
+        config.cornerStyle = .capsule
+        config.buttonSize = .medium
+        retryButton.configuration = config
+        retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .primaryActionTriggered)
+        retryButton.translatesAutoresizingMaskIntoConstraints = false
+        // 44 pt minimum touch target (HIG).
+        NSLayoutConstraint.activate([
+            retryButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            retryButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+
+        failureStack.axis = .vertical
+        failureStack.alignment = .center
+        failureStack.spacing = 12
+        failureStack.addArrangedSubview(failureIcon)
+        failureStack.addArrangedSubview(retryButton)
+        failureStack.isHidden = true
+        addSubview(failureStack)
+
+        applyFrameColor()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(networkReturned),
+            name: ImageRetry.networkReturnedNotification, object: nil)
+    }
+
+    /// The app found the server again (`AppModel.onlineRecovered`: a
+    /// request got through, or the app came back to the foreground).
+    @objc private func networkReturned() {
+        if failed { load() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        imageView.frame = bounds
+        spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let size = failureStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        failureStack.frame = CGRect(x: bounds.midX - size.width / 2,
+                                    y: bounds.midY - size.height / 2,
+                                    width: size.width, height: size.height)
+    }
+
+    // MARK: - Configuration
+
+    /// Point the view at a page. Same request → only the priority may
+    /// change; a different page clears the old bitmap first.
+    func setRequest(_ request: ImageRequest?, pipeline: ImagePipeline,
+                    priority: ImagePriority) {
+        if request == self.request, pipeline === self.pipeline {
+            setPriority(priority)
+            return
+        }
+        self.pipeline = pipeline
+        self.priority = priority
+        self.request = request
+        resolutionFactor = 1
+        if request?.url != shownURL { clearImage() }
+        load()
+    }
+
+    /// Visible pages load ahead of their off-screen neighbours; a page
+    /// that becomes current mid-load is re-requested at the higher
+    /// priority (the pipeline joins the same job and raises it). One that
+    /// failed off screen is asked for again: the network may be back.
+    func setPriority(_ priority: ImagePriority) {
+        guard priority != self.priority else { return }
+        let raised = priority > self.priority
+        self.priority = priority
+        if raised, loadTask != nil || failed { load() }
+    }
+
+    /// Zoom ≥ 1.5× re-decodes the page at a larger box so detail holds up;
+    /// back at 1× the normal box returns. The current bitmap stays up
+    /// until the new one is ready.
+    func setResolutionFactor(_ factor: CGFloat) {
+        let clamped = min(max(factor, 1), Self.maxResolutionFactor)
+        guard clamped != resolutionFactor else { return }
+        resolutionFactor = clamped
+        load()
+    }
+
+    func prepareForReuse() {
+        cancelLoad()
+        request = nil
+        activeRequest = nil
+        resolutionFactor = 1
+        onAspectRatio = nil
+        clearImage()
+    }
+
+    /// 再読み込み: the user asks for the page again, so bytes the server
+    /// sent before that did not decode are fetched once more.
+    func retry() {
+        if let url = request?.url { pipeline.forgetUndecodable(url) }
+        load()
+    }
+
+    // MARK: - Loading
+
+    /// The request a page zoomed by `factor` re-decodes at: the 1× box
+    /// grown by `factor` (≤ `maxResolutionFactor` in practice), in
+    /// `ReaderSession.decodeQuantum` steps, capped at 128 steps a side.
+    nonisolated static func zoomedRequest(_ base: ImageRequest,
+                                          factor: CGFloat) -> ImageRequest {
+        guard factor > 1, case .fit(let width, let height) = base.target else {
+            return base
+        }
+        let quantum = CGFloat(ReaderSession.decodeQuantum)
+        func grow(_ pixels: Int) -> Int {
+            let steps = (CGFloat(pixels) * factor / quantum).rounded(.up)
+            return Int(min(steps, 128)) * ReaderSession.decodeQuantum
+        }
+        return ImageRequest(url: base.url, target: .fit(width: grow(width), height: grow(height)))
+    }
+
+    private func load() {
+        cancelLoad()
+        failed = false
+        failureStack.isHidden = true
+        guard let base = request else {
+            activeRequest = nil
+            return
+        }
+        let target = Self.zoomedRequest(base, factor: resolutionFactor)
+        activeRequest = target
+        // Synchronous hit: the bitmap is drawn in this very layout pass.
+        if let hit = pipeline.cached(target) {
+            present(hit, url: base.url, fade: false)
+            return
+        }
+        // A different size of the same page keeps the screen filled while
+        // the right one decodes (rotation, zoom, a smaller prefetch). With
+        // none, a thumbnail of the page already in memory (the page list
+        // or the scrubber drew it) stands in — never fetched for this.
+        if shownURL != base.url || showsPlaceholder {
+            if let standIn = pipeline.cachedAnySize(for: base.url) {
+                present(standIn, url: base.url, fade: false)
+            } else if shownURL != base.url,
+                      let thumbnail = pipeline.cachedPlaceholder(forPage: base.url) {
+                presentPlaceholder(thumbnail, url: base.url)
+            }
+        }
+        if shownURL == nil || showsPlaceholder { scheduleSpinner() }
+        let pipeline = self.pipeline
+        let priority = self.priority
+        loadTask = Task { [weak self] in
+            // `.cancelled` while our own task is alive means the pipeline's
+            // scope changed (login / server switch): retry in the new one.
+            // Bounded so it can never spin.
+            for _ in 0..<3 {
+                do {
+                    let image = try await pipeline.image(target, priority: priority)
+                    guard !Task.isCancelled, let self, self.activeRequest == target else { return }
+                    let fade = self.shownURL != target.url
+                    self.loadTask = nil
+                    self.present(image, url: target.url, fade: fade)
+                    return
+                } catch ImagePipelineError.cancelled {
+                    if Task.isCancelled { return }
+                } catch {
+                    guard !Task.isCancelled, let self, self.activeRequest == target else { return }
+                    self.loadTask = nil
+                    self.showFailure()
+                    return
+                }
+            }
+            self?.loadTask = nil
+        }
+    }
+
+    private func cancelLoad() {
+        loadTask?.cancel()
+        loadTask = nil
+        spinnerTask?.cancel()
+        spinnerTask = nil
+        spinner.stopAnimating()
+    }
+
+    private func scheduleSpinner() {
+        spinnerTask?.cancel()
+        spinnerTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.spinnerDelay)
+            guard !Task.isCancelled, let self, self.shownURL == nil || self.showsPlaceholder,
+                  !self.failed else { return }
+            self.spinner.startAnimating()
+        }
+    }
+
+    /// A thumbnail of this page while its own bitmap loads. No fade (it is
+    /// the first thing on an empty frame, and the page replaces it in
+    /// place) and no aspect ratio: a thumbnail's rounded pixel size must
+    /// not re-lay the spread out.
+    private func presentPlaceholder(_ image: DecodedImage, url: URL) {
+        failureStack.isHidden = true
+        imageView.layer.removeAllAnimations()
+        imageView.alpha = 1
+        imageView.image = image.image
+        shownURL = url
+        showsPlaceholder = true
+        applyFrameColor()
+    }
+
+    private func present(_ image: DecodedImage, url: URL, fade: Bool) {
+        spinnerTask?.cancel()
+        spinnerTask = nil
+        spinner.stopAnimating()
+        failureStack.isHidden = true
+        imageView.image = image.image
+        shownURL = url
+        showsPlaceholder = false
+        applyFrameColor()
+        if fade && !UIAccessibility.isReduceMotionEnabled {
+            imageView.alpha = 0
+            UIView.animate(withDuration: Self.fadeDuration, delay: 0,
+                           options: [.allowUserInteraction, .beginFromCurrentState]) {
+                self.imageView.alpha = 1
+            }
+        } else {
+            imageView.layer.removeAllAnimations()
+            imageView.alpha = 1
+        }
+        onAspectRatio?(image.aspectRatio)
+    }
+
+    private func showFailure() {
+        // A thumbnail is not the page: the frame empties and gets the ⚠ +
+        // 再読み込み, or the reader could not tell a failed page from a
+        // coarse one.
+        if showsPlaceholder { clearImage() }
+        failed = true
+        spinnerTask?.cancel()
+        spinnerTask = nil
+        spinner.stopAnimating()
+        // A stand-in of this page may stay; only an empty frame gets the ⚠.
+        guard shownURL == nil else { return }
+        failureStack.isHidden = false
+        setNeedsLayout()
+    }
+
+    private func clearImage() {
+        imageView.layer.removeAllAnimations()
+        imageView.image = nil
+        imageView.alpha = 1
+        shownURL = nil
+        showsPlaceholder = false
+        failed = false
+        failureStack.isHidden = true
+        applyFrameColor()
+    }
+
+    /// The frame (slightly lighter than the reader background) marks where
+    /// the page will land until its bitmap covers it.
+    private func applyFrameColor() {
+        backgroundColor = shownURL == nil ? frameColor : .clear
+        var white: CGFloat = 0
+        var alpha: CGFloat = 0
+        let light = frameColor.getWhite(&white, alpha: &alpha) && white > 0.5
+        spinner.color = light ? .darkGray : .lightGray
+    }
+}

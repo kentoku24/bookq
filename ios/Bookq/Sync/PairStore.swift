@@ -94,8 +94,9 @@ final class PairStore: ObservableObject {
     private let transportFactory: () -> PairTransporting
     private let urlProvider: () -> URL?
     private let tokenProvider: () -> String?
-    /// Leader bootstrap / openWork initial-page resolution.
-    var openWorkResolver: ((String) async -> PairPageRef?)?
+    /// Leader bootstrap / openWork initial-page resolution: the folder,
+    /// and whether to start at its first page instead of the saved one.
+    var openWorkResolver: ((String, Bool) async -> PairPageRef?)?
     /// Folder a hidden-root check must veto before it reaches the wire.
     var visibilityBlocks: ((String) -> Bool)?
     /// Leader bootstrap: which work to share when paired with no manifest.
@@ -987,10 +988,13 @@ final class PairStore: ObservableObject {
     }
 
     /// Leader picking a work through the shared resolver (openWork intent).
-    func pickWork(folder: String) async -> Bool {
+    /// `fromStart` (「最初から読む」) opens the pair at the first page, not
+    /// at the saved one — it was dropped, so the button's name and the
+    /// page the pair opened on disagreed.
+    func pickWork(folder: String, fromStart: Bool = false) async -> Bool {
         guard role == .leader, paired else { return false }
         if visibilityBlocks?(folder) == true { return false }
-        guard let page = await openWorkResolver?(folder) else { return false }
+        guard let page = await openWorkResolver?(folder, fromStart) else { return false }
         return openWork(folder: folder, page: page)
     }
 

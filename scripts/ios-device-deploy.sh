@@ -7,6 +7,7 @@ set -euo pipefail
 #      (.env は dev.sh と同じく worktree/メイン両方を見る)
 #   2. xcodebuild で対象デバイス向けに build (DEVELOPMENT_TEAM は pbxproj 記載済み)
 #   3. -showBuildSettings で .app の実パスを特定 (DerivedData の hash 非依存)
+#      → .app の CFBundleIdentifier が狙った variant と違えばここで止める
 #   4. devicectl install + launch
 # 既定は開発用バリアント BookqDev (dev.bookq.reader.dev / BookqDev.app) —
 # 通常版とストレージ/Keychain/進捗が分離され同時インストール可。
@@ -146,6 +147,25 @@ PRODUCT=$(xcodebuild -project Bookq.xcodeproj -scheme Bookq \
   | awk -F' = ' '/^ +FULL_PRODUCT_NAME/ {print $2; exit}')
 APP="$BUILD_DIR/$PRODUCT"
 [ -d "$APP" ] || { echo "error: $APP が見つかりません" >&2; exit 1; }
+
+# == 3b. bundle ID 検証 ==
+# install する .app そのものの CFBundleIdentifier を読み、狙った variant と
+# 一致しなければ install・launch の前に止める。override の取り違えや
+# PRODUCT_BUNDLE_IDENTIFIER の上書き事故で、開発版のビルドが通常版
+# (dev.bookq.reader) を置き換える — 通常版の Keychain・ダウンロード・進捗を
+# 開発中のコードに渡す — ことを防ぐ。
+ACTUAL_BUNDLE_ID=""
+if [ -f "$APP/Info.plist" ]; then
+  ACTUAL_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+    "$APP/Info.plist" 2>/dev/null || true)
+fi
+if [ "$ACTUAL_BUNDLE_ID" != "$BUNDLE_ID" ]; then
+  echo "error: ビルドした .app の bundle ID が想定と違います" >&2
+  echo "  expected: $BUNDLE_ID" >&2
+  echo "  actual:   ${ACTUAL_BUNDLE_ID:-<読めません>} ($APP/Info.plist)" >&2
+  echo "  install・launch はしていません" >&2
+  exit 1
+fi
 
 # == 4. install ==
 echo "== install → $UDID"

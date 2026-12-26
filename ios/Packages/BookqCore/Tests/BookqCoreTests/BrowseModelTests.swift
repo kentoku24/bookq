@@ -143,4 +143,21 @@ final class BrowseModelTests: XCTestCase {
         XCTAssertEqual(BrowseModel.gridColumns(isTileLayout: true, minimum: 110,
                                                availableWidth: -50), 1)
     }
+
+    /// web `nodeMatchesFilters`: OR within a key, AND across keys, case-
+    /// insensitive substrings; no facets pass only without chips.
+    func testMatchesFacets() {
+        let f = ["artists": ["Hokusai Katsushika"], "tags": ["Ukiyo-e", "landscape"]]
+        XCTAssertTrue(BrowseModel.matchesFacets(f, artists: [], tags: []))
+        XCTAssertTrue(BrowseModel.matchesFacets(nil, artists: [], tags: []))
+        XCTAssertTrue(BrowseModel.matchesFacets(f, artists: ["hokusai"], tags: []))
+        XCTAssertTrue(BrowseModel.matchesFacets(f, artists: ["nobody", "katsushika"], tags: []),
+                      "any chip of a key")
+        XCTAssertTrue(BrowseModel.matchesFacets(f, artists: ["hokusai"], tags: ["LAND"]))
+        XCTAssertFalse(BrowseModel.matchesFacets(f, artists: ["hokusai"], tags: ["portrait"]),
+                       "every key must match")
+        XCTAssertFalse(BrowseModel.matchesFacets(f, artists: ["hiroshige"], tags: []))
+        XCTAssertFalse(BrowseModel.matchesFacets(nil, artists: ["hokusai"], tags: []),
+                       "no facets: cannot be judged, left out")
+    }
 }

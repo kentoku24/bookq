@@ -22,7 +22,7 @@ final class VisibilityStore: ObservableObject {
 
     struct Presentation: Equatable {
         var badge: String?      // 非表示 / 上位フォルダが非表示 / 配下に非表示
-        var dimmed: Bool        // self/descendant hidden → tile dim
+        var dimmed: Bool        // self/descendant hidden (the tile shows the badge only)
         var toggle: Bool        // eye button allowed (editable & not ancestor)
         var hidden: Bool        // covered by hidden set → toggle offers 再表示
     }
@@ -46,23 +46,44 @@ final class VisibilityStore: ObservableObject {
 
     private var hiddenNorm: [String: String] = [:]   // normKey → original
     private var appliedSig = ""
+    /// The GET pass in flight. A `refresh()` made meanwhile waits for it
+    /// instead of sending a second GET.
     private var refreshTask: Task<Void, Never>?
+    /// Tags `refreshTask`: a pass that an account switch cancelled must
+    /// not clear the registration of the pass that replaced it.
+    private var refreshTaskSeq = 0
+    /// Something changed after the GET in flight was sent (a save, the
+    /// show-all toggle, a retry, a pull): the pass reads once more when
+    /// that GET is back — once, however many changes came in meanwhile.
+    private var refreshQueued = false
+    /// Bumped by every successful save. A GET sent before the save that
+    /// comes back after it carries the pre-save hidden set; adopted
+    /// verbatim (`allowDownrev`), it brought a folder the user had just
+    /// hidden back until the convergence GET hid it again.
+    private var saveGeneration = 0
     private var coalesceTask: Task<Void, Never>?
     private var convergenceSent = false
     /// Bumped on account/server switch — in-flight refreshes whose
     /// epoch went stale are discarded so the old owner's snapshot can
     /// never re-apply after the reset.
     private var accountEpoch = 0
+    /// The "host|email" scope the snapshot in hand belongs to; nil without
+    /// one, or when its file does not say.
+    private var snapshotScope: String?
     private var topLevel: Set<String> = []
 
     private let apiProvider: () -> BookqAPI?
+    private let scopeProvider: () -> String
     private let fm = FileManager.default
     private let cacheDir: URL
 
     /// `apiProvider` resolved per call (survives API-client rebuilds).
     /// `cacheDir` injectable for tests.
-    init(apiProvider: @escaping () -> BookqAPI?, cacheDir: URL? = nil) {
+    init(apiProvider: @escaping () -> BookqAPI?,
+         scopeProvider: @escaping () -> String = { "anon|anon" },
+         cacheDir: URL? = nil) {
         self.apiProvider = apiProvider
+        self.scopeProvider = scopeProvider
         self.cacheDir = cacheDir ?? fm.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask)[0]
             .appendingPathComponent("visibility", isDirectory: true)
@@ -74,6 +95,9 @@ final class VisibilityStore: ObservableObject {
     private struct CacheEnv: Codable {
         var v: Int
         var owner: String
+        /// The app's "host|email" scope it was saved for. Absent in files
+        /// written before it was kept.
+        var scope: String?
         var revision: Int
         var hiddenRoots: [String]
     }
@@ -96,7 +120,7 @@ final class VisibilityStore: ObservableObject {
     private func writeCache() {
         guard let owner else { return }
         try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        let env = CacheEnv(v: 1, owner: owner, revision: revision,
+        let env = CacheEnv(v: 1, owner: owner, scope: snapshotScope, revision: revision,
                            hiddenRoots: Array(hiddenRoots))
         if let d = try? JSONEncoder().encode(env) {
             try? d.write(to: cacheURL(for: owner), options: .atomic)
@@ -108,13 +132,15 @@ final class VisibilityStore: ObservableObject {
     /// not stay applied (they'd leak or wrongly hide roots) while the
     /// new account's snapshot is pending. Reset to fail-closed loading;
     /// the next refresh()/cache-restore repopulates for the new owner.
-    /// `knownOwner` skips the reset when the resolved account matches
-    /// the restored owner — at cold boot auth.user is nil until /me
-    /// resolves, and wiping there would discard the same account's
-    /// cached snapshot it exists to serve.
-    func accountChanged(knownOwner: String? = nil) {
-        guard owner != knownOwner else { return }
+    /// `scope` ("host|email") skips the reset when the snapshot in hand
+    /// belongs to it: the boot probe and a re-login announce the same
+    /// account, and wiping there would discard the cached snapshot just
+    /// when a dropped link leaves nothing else to judge by. Not compared
+    /// with `owner`: that is an id only the server can compute.
+    func accountChanged(to scope: String? = nil) {
+        guard scope == nil || snapshotScope != scope else { return }
         owner = nil
+        snapshotScope = nil
         revision = 0
         hasSnapshot = false
         appliedSig = ""
@@ -126,8 +152,21 @@ final class VisibilityStore: ObservableObject {
         status = .loading
         lastError = nil
         coalesceTask?.cancel()
+        // The previous owner's GET must neither run on nor hold up the
+        // new owner's first refresh.
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshTaskSeq += 1
+        refreshQueued = false
         accountEpoch += 1
         objectWillChange.send()
+    }
+
+    /// A sign-in: 全表示 does not outlive the session it was turned on in,
+    /// also when the same account comes back and keeps its snapshot.
+    func signedIn(to scope: String) {
+        showAll = false
+        accountChanged(to: scope)
     }
 
     /// Same-owner cached snapshot applies immediately (read-only intent
@@ -137,8 +176,12 @@ final class VisibilityStore: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let cached = readCache(owner: raw) else { return }
+        // Saved for another account or server (one it was switched away
+        // from before the new one's snapshot landed).
+        if let scope = cached.scope, scope != scopeProvider() { return }
         applySnapshot(owner: cached.owner, revision: cached.revision,
                       roots: cached.hiddenRoots, cache: false)
+        snapshotScope = cached.scope
         status = .readonly
         readOnly = true
     }
@@ -176,19 +219,58 @@ final class VisibilityStore: ObservableObject {
         }
         hasSnapshot = true
         appliedSig = newSig
-        if cache { writeCache() }
+        if cache {
+            snapshotScope = scopeProvider()
+            writeCache()
+        }
         if changed || force { objectWillChange.send() }
         return changed
     }
 
     // MARK: - Network
 
-    /// `refresh()` — one in-flight GET; queued refresh coalesces (400ms).
-    func refresh() async {
+    /// `refresh()` — at most one GET in flight. The 3 s poll, the online
+    /// recovery and a pending navigation often ask at once; a call made
+    /// while a GET is out waits for that GET instead of sending another,
+    /// so an older answer can no longer land after a newer one.
+    ///
+    /// `afterChange`: the caller's state changed after the GET in flight
+    /// was sent (pull-to-refresh, the show-all toggle, a retry, a 409, the
+    /// post-save convergence), so that GET cannot stand in for it. The
+    /// pass then reads once more when the GET is back.
+    ///
+    /// An account switch cancels the pass; whoever was waiting on it
+    /// returns without a snapshot, as a GET sent before the switch always
+    /// did. (From ai/ios-reading-ux-rewrite 99d8fc28 / 4b8a5209.)
+    func refresh(afterChange: Bool = false) async {
+        if afterChange { refreshQueued = true }
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let epoch = accountEpoch
+        refreshTaskSeq += 1
+        let seq = refreshTaskSeq
+        let task = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                // This pass answers every change queued before it starts.
+                self.refreshQueued = false
+                await self.performRefresh()
+            } while self.refreshQueued && epoch == self.accountEpoch
+            if self.refreshTaskSeq == seq { self.refreshTask = nil }
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    /// One GET of the snapshot, adopted when it lands.
+    private func performRefresh() async {
         guard let api = apiProvider() else { status = .error; lastError = .fetch; return }
         let cached = owner.flatMap { readCache(owner: $0) }
         let prevStatus = status
         let epoch = accountEpoch
+        let saves = saveGeneration
         do {
             // 3s timeout — GET_TIMEOUT_MS parity
             let snap = try await withThrowingTaskGroup(of: VisibilitySnapshot.self) { group in
@@ -202,6 +284,9 @@ final class VisibilityStore: ObservableObject {
                 return v
             }
             guard epoch == accountEpoch else { return }  // account switched mid-flight
+            // A save landed while this GET was out, so its answer may be
+            // from before the save: read again instead of adopting it.
+            guard saves == saveGeneration else { refreshQueued = true; return }
 
             let downrev = (snap.owner == owner) && (snap.revision < revision)
             status = .ready; readOnly = false; lastError = nil
@@ -247,7 +332,7 @@ final class VisibilityStore: ObservableObject {
         coalesceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            await self?.refresh()
+            await self?.refresh(afterChange: true)
         }
     }
 
@@ -255,7 +340,7 @@ final class VisibilityStore: ObservableObject {
     func retry() {
         lastError = nil
         objectWillChange.send()
-        Task { await refresh() }
+        Task { await refresh(afterChange: true) }
     }
 
     // MARK: - Predicates
@@ -360,6 +445,8 @@ final class VisibilityStore: ObservableObject {
         let badge: String?
         switch m?.kind {
         case .self_: badge = "非表示"
+        // As main and the web say it: a search hit or a drilled level
+        // shows no folder above that would.
         case .descendant: badge = "上位フォルダが非表示"
         case .ancestor: badge = "配下に非表示"
         case nil: badge = nil
@@ -397,6 +484,7 @@ final class VisibilityStore: ObservableObject {
         do {
             let snap = try await api.setFolderVisibility(
                 root: root, hidden: hidden, owner: owner ?? "")
+            saveGeneration += 1
             status = .ready; readOnly = false; lastError = nil
             if snap.owner != owner || snap.revision >= revision {
                 applySnapshot(owner: snap.owner, revision: snap.revision,
@@ -417,7 +505,7 @@ final class VisibilityStore: ObservableObject {
                 // Owner the page booted under is stale — pull the server's
                 // authoritative owner/snapshot instead of writing elsewhere.
                 status = .error; lastError = .owner
-                Task { await refresh() }
+                Task { await refresh(afterChange: true) }
                 throw SaveError.conflict
             }
             lastError = .save; throw SaveError.save

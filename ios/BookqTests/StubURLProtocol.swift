@@ -116,3 +116,35 @@ final class StubURLProtocol: URLProtocol {
         return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
     }
 }
+
+/// One-shot async gate for `StubURLProtocol.asyncHandler` — `wait()`
+/// suspends the stub's response until the test calls `resume()`. A
+/// `resume()` that lands before `wait()` is kept, so the order in which
+/// the stub task and the test get there does not matter.
+final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<Void, Never>?
+    private var opened = false
+
+    func wait() async {
+        await withCheckedContinuation { c in
+            lock.lock()
+            if opened {
+                lock.unlock()
+                c.resume()
+                return
+            }
+            cont = c
+            lock.unlock()
+        }
+    }
+
+    func resume() {
+        lock.lock()
+        opened = true
+        let c = cont
+        cont = nil
+        lock.unlock()
+        c?.resume()
+    }
+}

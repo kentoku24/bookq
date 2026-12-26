@@ -17,6 +17,35 @@ final class ExternalDisplayTests: XCTestCase {
                      spreadOffset: 0, landscapeSpread: true, urlFor: { _ in nil })
     }
 
+    // MARK: - Neighbour pages
+
+    /// A single landscape page shows its neighbours only while the
+    /// reader's 「単ページで前後のページを見せる」 is on — the projection drew
+    /// them regardless of the setting.
+    func testNeighboursFollowTheReaderSetting() {
+        let landscape = CGSize(width: 1920, height: 1080)
+        XCTAssertTrue(ExternalReaderView.showsNeighbors(
+            pageMode: .single, landscapePeek: true, in: landscape))
+        XCTAssertFalse(ExternalReaderView.showsNeighbors(
+            pageMode: .single, landscapePeek: false, in: landscape))
+        XCTAssertFalse(ExternalReaderView.showsNeighbors(
+            pageMode: .spread, landscapePeek: true, in: landscape))
+        XCTAssertFalse(ExternalReaderView.showsNeighbors(
+            pageMode: .single, landscapePeek: true, in: CGSize(width: 1080, height: 1920)))
+    }
+
+    // MARK: - Page seams
+
+    /// The projection's seams (between the pages of a spread, around the
+    /// side previews) are one pixel of the external screen, like the
+    /// device reader's — not the fixed 5 pt / 10 pt they used to be.
+    func testExternalGapIsOneDevicePixel() {
+        XCTAssertEqual(ExternalReaderView.gap(scale: 1), 1)
+        XCTAssertEqual(ExternalReaderView.gap(scale: 2), 0.5)
+        XCTAssertEqual(ExternalReaderView.gap(scale: 3), 1.0 / 3, accuracy: 1e-9)
+        XCTAssertEqual(ExternalReaderView.gap(scale: 2), ReaderSession.pageGap(scale: 2))
+    }
+
     // MARK: - Presentation lifecycle
 
     func testPresentationPublishAndEnd() {

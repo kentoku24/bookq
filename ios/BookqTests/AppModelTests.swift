@@ -7,6 +7,18 @@ import XCTest
 @MainActor
 final class AppModelTests: XCTestCase {
 
+    /// The test host shares the simulator's standard defaults: a server
+    /// URL persisted by an earlier app run (`-serverURL` is written
+    /// through) would otherwise give every `AppModel()` here a live API
+    /// and a background `boot()`.
+    override func setUp() async throws {
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+    }
+
     /// No server URL → init stays `.onboarding`; session death is a no-op.
     func testSessionDidExpireIgnoredOutsideReady() {
         let model = AppModel()
@@ -22,6 +34,17 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.phase, .ready)
         model.sessionDidExpire()
         XCTAssertEqual(model.phase, .login)
+    }
+
+    /// The images that failed without a network are told when it is back.
+    func testRecoveryRetriesFailedImages() async throws {
+        let model = AppModel()
+        let before = ImageRetry.shared.epoch
+        model.onlineRecovered()
+        for _ in 0..<200 where ImageRetry.shared.epoch == before {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertGreaterThan(ImageRetry.shared.epoch, before)
     }
 
     /// The wiring init installs — `auth.onSessionExpired` must actually
@@ -43,18 +66,181 @@ final class AppModelTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set("x", forKey: "bookq_progress_v1")
         defaults.set("x", forKey: "bookq_progress_v1:host|a@b.c")
+        defaults.set("x", forKey: "bookq_progress_v2:host|a@b.c")
         defaults.set("x", forKey: "bookq.pairSync.v1.example.com")
         defaults.set(true, forKey: "originalImages")
         defaults.set("list", forKey: "browseLayout")
         defaults.set("http://localhost:8080", forKey: "serverURL")
         AppModel.wipeUITestState(in: defaults)
         for key in ["bookq_progress_v1", "bookq_progress_v1:host|a@b.c",
+                    "bookq_progress_v2:host|a@b.c",
                     "bookq.pairSync.v1.example.com", "originalImages",
                     "browseLayout"] {
             XCTAssertNil(defaults.object(forKey: key), key)
         }
         XCTAssertEqual(defaults.string(forKey: "serverURL"),
                        "http://localhost:8080")
+    }
+
+    /// `-uitestReset` also drops every reader preference — a test that
+    /// flips the reading direction must not turn the next test's tap
+    /// zones around. Only the `bookq.reader.` prefix goes.
+    func testUITestResetWipesReaderPreferences() {
+        let suite = "AppModelTests.readerPrefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("ltr", forKey: "bookq.reader.direction")
+        defaults.set(false, forKey: "bookq.reader.keepScreenOn")
+        defaults.set("white", forKey: "bookq.reader.background")
+        defaults.set("kept", forKey: "bookq.readerNotes")
+        AppModel.wipeUITestState(in: defaults)
+        for key in ["bookq.reader.direction", "bookq.reader.keepScreenOn",
+                    "bookq.reader.background"] {
+            XCTAssertNil(defaults.object(forKey: key), key)
+        }
+        XCTAssertEqual(defaults.string(forKey: "bookq.readerNotes"), "kept",
+                       "a key outside the prefix must survive")
+    }
+
+    /// The image cache is scoped exactly like offline/progress:
+    /// "host|email", port dropped, "anon" for unknown parts.
+    func testImageScopeIsHostAndEmail() {
+        XCTAssertEqual(
+            AppModel.imageScope(baseURL: URL(string: "https://lib.example:8443"),
+                                email: "a@b.c"),
+            "lib.example|a@b.c")
+        XCTAssertEqual(AppModel.imageScope(baseURL: nil, email: nil), "anon|anon")
+    }
+
+    /// No server → no API → nothing to configure (and no purge).
+    func testSyncImageScopeWithoutAPIIsNoOp() {
+        let model = AppModel()
+        XCTAssertNil(model.api)
+        XCTAssertFalse(model.syncImageScope())
+    }
+
+    /// spec §6: offline (the machine starts .offline) and nothing
+    /// downloaded → the open is refused with a notice, no cover.
+    func testOpenWorkOfflineUnreadableShowsNotice() {
+        let model = AppModel()
+        model.openWork("Series/vol1")
+        XCTAssertNil(model.openReader)
+        XCTAssertEqual(model.notice, "オフラインのため読めません")
+        XCTAssertTrue(model.noticeIsError, "a refusal shows as an error")
+    }
+
+    /// The shell shows the newer of the download toast and the notice: a
+    /// toast left from a download hid the refusal the user just caused.
+    func testShellShowsTheNewerOfToastAndNotice() {
+        let early = Date(timeIntervalSince1970: 100)
+        let late = Date(timeIntervalSince1970: 200)
+        XCTAssertEqual(ShellToast.shown(toast: "削除しました", toastAt: early,
+                                        notice: "オフラインのため読めません",
+                                        noticeAt: late)?.text,
+                       "オフラインのため読めません")
+        XCTAssertEqual(ShellToast.shown(toast: "削除しました", toastAt: late,
+                                        notice: "オフラインのため読めません",
+                                        noticeAt: early)?.text, "削除しました")
+        XCTAssertEqual(ShellToast.shown(toast: nil, toastAt: .distantPast,
+                                        notice: "n", noticeAt: early)?.fromNotice, true)
+        XCTAssertNil(ShellToast.shown(toast: nil, toastAt: .distantPast,
+                                      notice: nil, noticeAt: .distantPast))
+        // Overtaken, then the newer one clears first: the older stays down.
+        XCTAssertNil(ShellToast.shown(toast: "削除しました", toastAt: early,
+                                      notice: nil, noticeAt: late))
+        XCTAssertNil(ShellToast.shown(toast: nil, toastAt: late,
+                                      notice: "オフラインのため読めません", noticeAt: early))
+    }
+
+    /// The presentation host's report is kept so a LibraryStore built
+    /// later (server switch while reading) starts suspended too.
+    func testReaderPresentedFlagAndSoloClose() {
+        let model = AppModel()
+        model.setReaderPresented(true)
+        XCTAssertTrue(model.isReaderPresented)
+        model.openReader = .solo(path: "Other", fromStart: false)
+        model.closeSoloReader()
+        XCTAssertNil(model.openReader)
+        model.setReaderPresented(false)
+        XCTAssertFalse(model.isReaderPresented)
+    }
+
+    /// Session death keeps the solo reader for re-presentation after
+    /// re-login — as a resume, never as another "read from the start",
+    /// which would reopen at page 0 and overwrite the saved position.
+    func testSessionExpiryTurnsFromStartIntoResume() {
+        let model = AppModel()
+        model.didLogin()
+        model.openReader = .solo(path: "Series/vol1", fromStart: true)
+        model.sessionDidExpire()
+        XCTAssertEqual(model.phase, .login)
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+    }
+
+    /// The 同期中 banner re-entry uses an epoch no snapshot can carry.
+    func testReenterPairedReaderClearsSuppression() {
+        let model = AppModel()
+        model.reenterPairedReader()
+        XCTAssertEqual(model.pairSuppressedEpoch, -1)
+    }
+
+    // MARK: - Credential scope
+
+    /// Nothing listens on the discard port: a probe fails fast with a
+    /// connection error, and no request reaches a real server.
+    private static let deadServer = "http://127.0.0.1:9"
+
+    /// Every rebuild retires the previous client — clearing the server
+    /// too — and a retired client throws before touching the network.
+    func testConfigureAPIRetiresPreviousClient() async throws {
+        let model = AppModel()
+        model.config.serverURLString = Self.deadServer
+        model.configureAPI()
+        let first = try XCTUnwrap(model.api)
+        XCTAssertTrue(first.isCurrent)
+
+        model.configureAPI()
+        let second = try XCTUnwrap(model.api)
+        XCTAssertFalse(first.isCurrent)
+        XCTAssertTrue(second.isCurrent)
+        do {
+            _ = try await first.version()
+            XCTFail("expected staleCredentialScope")
+        } catch APIError.staleCredentialScope {
+        } catch {
+            XCTFail("expected staleCredentialScope, got \(error)")
+        }
+
+        model.config.serverURLString = ""
+        model.configureAPI()
+        XCTAssertNil(model.api)
+        XCTAssertFalse(second.isCurrent)
+    }
+
+    /// A boot whose client was rebuilt while its probe was out (re-login,
+    /// server switch) leaves phase and error to the newer client — an old
+    /// server's failure or 401 must not land on the new one.
+    func testStaleBootDoesNotReportError() async {
+        let model = AppModel()
+        model.config.serverURLString = Self.deadServer
+        model.configureAPI()
+        let boot = Task { await model.boot() }
+        // boot() sets .ready synchronously, right before its probe awaits.
+        while model.phase != .ready { await Task.yield() }
+        model.configureAPI()
+        await boot.value
+        XCTAssertNil(model.bootError)
+        XCTAssertEqual(model.phase, .ready)
+    }
+
+    /// The same boot with its client still current does report the failure
+    /// (guards the test above against passing for the wrong reason).
+    func testCurrentBootReportsError() async {
+        let model = AppModel()
+        model.config.serverURLString = Self.deadServer
+        model.configureAPI()
+        await model.boot()
+        XCTAssertNotNil(model.bootError)
     }
 
     /// `-uitestReset` also clears Documents/ — offline download scopes
@@ -75,5 +261,30 @@ final class AppModelTests: XCTestCase {
         AppModel.wipeUITestOfflineDownloads(in: dir)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
             atPath: dir.path), [])
+    }
+
+    /// `-uitestReset` removes the library's tree snapshots — the files
+    /// `LibraryStore` writes, for any host — and nothing else in
+    /// Application Support.
+    func testUITestResetWipesTreeSnapshots() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("uitest-tree-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let snapshots = [LibraryStore.snapshotFileName(host: "127.0.0.1"),
+                         LibraryStore.snapshotFileName(host: "bookq.example.ts.net"),
+                         LibraryStore.snapshotFileName(host: nil)]
+        let others = ["bookq-aspect-ratios.json", "treekeeper.json", "tree-notes.txt"]
+        for name in snapshots + others {
+            try Data("{}".utf8).write(to: dir.appendingPathComponent(name))
+        }
+        // The name the store has always written: the host with every byte
+        // but [A-Za-z0-9_-] escaped.
+        XCTAssertEqual(snapshots[0], "tree-127%2E0%2E0%2E1.json")
+
+        AppModel.wipeUITestTreeSnapshots(in: dir)
+
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), others.sorted())
     }
 }

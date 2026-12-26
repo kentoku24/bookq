@@ -9,6 +9,23 @@ public enum BrowseModel {
         parent.isEmpty ? name : parent + "/" + name
     }
 
+    /// Whether a folder passes the search's artist/tag chips, judged on
+    /// its `subtree_facets` — web `nodeMatchesFilters`: within a key any
+    /// chip may match (OR), across keys all must (AND), each a case-
+    /// insensitive substring of a value. A folder with no facets passes
+    /// only while no chip is set.
+    public static func matchesFacets(_ facets: [String: [String]]?,
+                                     artists: Set<String>, tags: Set<String>) -> Bool {
+        guard !artists.isEmpty || !tags.isEmpty else { return true }
+        guard let facets else { return false }
+        func group(_ values: [String]?, _ chips: Set<String>) -> Bool {
+            guard !chips.isEmpty else { return true }
+            let values = (values ?? []).map { $0.lowercased() }
+            return chips.contains { chip in values.contains { $0.contains(chip.lowercased()) } }
+        }
+        return group(facets["artists"], artists) && group(facets["tags"], tags)
+    }
+
     /// `folderHasOnlyImages`: children exist and every child is type "image".
     public static func hasOnlyImages(_ node: TreeNode) -> Bool {
         guard let children = node.children, !children.isEmpty else { return false }
@@ -28,15 +45,16 @@ public enum BrowseModel {
 
     /// Look up a node by composed path — mirrors `_find_tree_node` semantics:
     /// walk the tree comparing composed `full + "/" + name` against target.
-    /// Node names may contain "/" and are NEVER split.
+    /// Node names may contain "/" and are NEVER split. Compared by bytes
+    /// (`ServerPath`): NFC and NFD siblings are two nodes.
     public static func node(at path: String, in roots: [TreeNode]) -> TreeNode? {
         if path.isEmpty { return nil }
-        for node in roots where node.name == path {
+        for node in roots where ServerPath.same(node.name, path) {
             return node
         }
         for node in roots {
             let full = node.name
-            if path.hasPrefix(full + "/") {
+            if ServerPath.isDescendant(path, of: full) {
                 if let found = find(path, in: node.children ?? [], parent: full) {
                     return found
                 }
@@ -48,8 +66,8 @@ public enum BrowseModel {
     private static func find(_ path: String, in nodes: [TreeNode], parent: String) -> TreeNode? {
         for node in nodes {
             let full = parent + "/" + node.name
-            if full == path { return node }
-            if path.hasPrefix(full + "/"),
+            if ServerPath.same(full, path) { return node }
+            if ServerPath.isDescendant(path, of: full),
                let found = find(path, in: node.children ?? [], parent: full) {
                 return found
             }
@@ -59,18 +77,30 @@ public enum BrowseModel {
 
     /// Folder children of a level (drill targets, in tree order).
     public static func folders(at path: String, in roots: [TreeNode]) -> [(path: String, node: TreeNode)] {
-        let children = path.isEmpty ? roots : (node(at: path, in: roots)?.children ?? [])
-        return children.filter(\.isFolder).map { (fullPath(path, $0.name), $0) }
+        folders(at: path, in: roots) { node(at: $0, in: roots) }
     }
 
     /// Tiles shown at a level: each mixed child gets a "read self" tile,
     /// plus at root one tile covering loose root images.
     public static func selfTiles(at path: String, in roots: [TreeNode]) -> [(path: String, node: TreeNode)] {
+        selfTiles(at: path, in: roots) { node(at: $0, in: roots) }
+    }
+
+    /// The two level rules above with the path lookup supplied, so
+    /// `BrowseIndex` answers them from its index under the same rules.
+    static func folders(at path: String, in roots: [TreeNode],
+                        lookup: (String) -> TreeNode?) -> [(path: String, node: TreeNode)] {
+        let children = path.isEmpty ? roots : (lookup(path)?.children ?? [])
+        return children.filter(\.isFolder).map { (fullPath(path, $0.name), $0) }
+    }
+
+    static func selfTiles(at path: String, in roots: [TreeNode],
+                          lookup: (String) -> TreeNode?) -> [(path: String, node: TreeNode)] {
         if path.isEmpty {
             let hasLoose = roots.contains { $0.isImage }
             return hasLoose ? [("", TreeNode(name: "", type: "folder"))] : []
         }
-        return folders(at: path, in: roots).filter { isMixed($0.node) }
+        return folders(at: path, in: roots, lookup: lookup).filter { isMixed($0.node) }
     }
 
     /// Whether tapping this folder drills down vs opens the reader.

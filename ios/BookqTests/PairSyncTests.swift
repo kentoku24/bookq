@@ -533,7 +533,7 @@ final class PairStoreTests: XCTestCase {
     /// routes through the resolver and emits it.
     func testOpenWorkLeaderOnly() async throws {
         try await enterReading()   // bound as leader (bindData role)
-        store.openWorkResolver = { folder in
+        store.openWorkResolver = { folder, _ in
             PairPageRef(folder: folder, name: "p1.png")
         }
         let picked = await store.pickWork(folder: "作品B")
@@ -544,11 +544,29 @@ final class PairStoreTests: XCTestCase {
         XCTAssertEqual((ow["payload"] as? [String: Any])?["folder"] as? String, "作品B")
     }
 
+    /// 「最初から読む」 reaches the shared open: the resolver is asked for
+    /// the first page, and OPEN_WORK carries it (it opened the pair on the
+    /// saved page whatever the button said).
+    func testPickWorkFromStartOpensAtTheFirstPage() async throws {
+        try await enterReading()
+        store.openWorkResolver = { folder, fromStart in
+            PairPageRef(folder: folder, name: fromStart ? "p0.png" : "p9.png")
+        }
+        let picked = await store.pickWork(folder: "作品B", fromStart: true)
+        XCTAssertTrue(picked)
+        let sent = await waitForSent(3)
+        let payload = try XCTUnwrap(sent.last?["payload"] as? [String: Any])
+        XCTAssertEqual(sent.last?["type"] as? String, "OPEN_WORK")
+        XCTAssertEqual(payload["folder"] as? String, "作品B")
+        XCTAssertEqual((payload["page"] as? [String: Any])?["name"] as? String, "p0.png",
+                       "the first page, not the saved one")
+    }
+
     /// Hidden-root veto: a blocked folder never emits OPEN_WORK.
     func testOpenWorkVisibilityVeto() async throws {
         try await enterReading()
         store.visibilityBlocks = { _ in true }
-        store.openWorkResolver = { folder in
+        store.openWorkResolver = { folder, _ in
             PairPageRef(folder: folder, name: "p1.png")
         }
         let picked = await store.pickWork(folder: "hidden")

@@ -1,0 +1,182 @@
+import BookqCore
+import SwiftUI
+import UIKit
+
+/// Canvas colour behind the pages. Raw values are persisted under
+/// `bookq.reader.background`, so they must never change.
+enum ReaderBackground: String, CaseIterable, Sendable {
+    case black
+    case gray
+    case white
+
+    /// Not pure-black "gray": dark enough that a white page margin still
+    /// reads as the page edge, light enough to show where a black-bordered
+    /// page ends.
+    private static let grayWhite: CGFloat = 0.17
+
+    var color: Color {
+        switch self {
+        case .black: return .black
+        case .gray: return Color(white: Self.grayWhite)
+        case .white: return .white
+        }
+    }
+
+    var uiColor: UIColor {
+        switch self {
+        case .black: return .black
+        case .gray: return UIColor(white: Self.grayWhite, alpha: 1)
+        case .white: return .white
+        }
+    }
+
+    /// Picker label in the settings sheet.
+    var label: String {
+        switch self {
+        case .black: return "黒"
+        case .gray: return "グレー"
+        case .white: return "白"
+        }
+    }
+
+    /// Colour scheme the reader chrome renders in. Chrome surfaces are
+    /// translucent, so they must match the canvas they float over: a dark
+    /// panel on a white canvas reads as a hole punched in the page, and
+    /// white glyphs on a light material lose contrast. Pages themselves
+    /// vary wildly (white or black art), which the materials handle; the
+    /// canvas is what decides the overall tone.
+    var chromeColorScheme: ColorScheme {
+        self == .white ? .light : .dark
+    }
+
+    /// Tone of the soft gradient behind the landscape rails. It fades the
+    /// page edge toward the canvas colour, so a black scrim on a white
+    /// canvas (a grey smudge) is avoided.
+    var scrimColor: Color {
+        self == .white ? .white : .black
+    }
+}
+
+/// Reader settings (spec 2026-12-15 §6.5), one UserDefaults key per value
+/// under `bookq.reader.`. Each property writes itself through on change,
+/// so the settings sheet, the app settings screen and the reader engine
+/// all read the same live object — and `-uitestReset` can wipe every key
+/// by prefix without knowing the list.
+///
+/// Changes that need a relayout (direction, landscape spread/peek,
+/// background, keep-screen-on) are made through `ReaderSession`'s setters
+/// while a book is open; this type only stores and persists.
+@MainActor @Observable
+final class ReaderPreferences {
+    static let keyPrefix = "bookq.reader."
+    static let shared = ReaderPreferences()
+
+    /// Persisted property names. The UserDefaults key is
+    /// `keyPrefix + rawValue` — e.g. `bookq.reader.direction`.
+    enum Key: String, CaseIterable, Sendable {
+        case direction
+        case landscapeSpread
+        case tapForwardLeft
+        case pageTurnAnimation
+        case keepScreenOn
+        case landscapePeek
+        case background
+        case haptics
+    }
+
+    static func defaultsKey(_ key: Key) -> String {
+        keyPrefix + key.rawValue
+    }
+
+    /// Every key this type can write. `-uitestReset` matches by prefix;
+    /// this list exists so tests can prove nothing escapes the prefix.
+    static var allDefaultsKeys: [String] {
+        Key.allCases.map(defaultsKey)
+    }
+
+    var direction: ReadingDirection = .rightToLeft {
+        didSet { persist(direction.rawValue, .direction) }
+    }
+    /// Two pages side by side in landscape.
+    var landscapeSpread = true {
+        didSet { persist(landscapeSpread, .landscapeSpread) }
+    }
+    /// The left edge zone turns forward (manga). Follows `direction` via
+    /// `applyDirection(_:)` but stays independently switchable.
+    var tapForwardLeft = true {
+        didSet { persist(tapForwardLeft, .tapForwardLeft) }
+    }
+    /// false → taps and keys land instantly instead of sliding.
+    var pageTurnAnimation = true {
+        didSet { persist(pageTurnAnimation, .pageTurnAnimation) }
+    }
+    var keepScreenOn = true {
+        didSet { persist(keepScreenOn, .keepScreenOn) }
+    }
+    /// Landscape single-page mode shows the neighbouring pages in the
+    /// side margins (#496).
+    var landscapePeek = true {
+        didSet { persist(landscapePeek, .landscapePeek) }
+    }
+    var background: ReaderBackground = .black {
+        didSet { persist(background.rawValue, .background) }
+    }
+    /// Chapter changes, book edges and scrubber steps tick.
+    var haptics = true {
+        didSet { persist(haptics, .haptics) }
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+    /// True while `init` restores stored values. Under `@Observable` the
+    /// restoring assignments run through the setters (and so `didSet`);
+    /// they must not write back, or the first launch would persist every
+    /// default and pin it against a later change of the default itself.
+    @ObservationIgnored private var restoring = true
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let raw = defaults.string(forKey: Self.defaultsKey(.direction)),
+           let value = ReadingDirection(rawValue: raw) {
+            direction = value
+        }
+        if let raw = defaults.string(forKey: Self.defaultsKey(.background)),
+           let value = ReaderBackground(rawValue: raw) {
+            background = value
+        }
+        if let v = storedBool(.landscapeSpread) { landscapeSpread = v }
+        if let v = storedBool(.tapForwardLeft) { tapForwardLeft = v }
+        if let v = storedBool(.pageTurnAnimation) { pageTurnAnimation = v }
+        if let v = storedBool(.keepScreenOn) { keepScreenOn = v }
+        if let v = storedBool(.landscapePeek) { landscapePeek = v }
+        if let v = storedBool(.haptics) { haptics = v }
+        restoring = false
+    }
+
+    /// Switch reading direction and re-derive the tap mapping from it:
+    /// manga (rtl) advances on a left tap, ltr on a right tap. The user
+    /// can still flip `tapForwardLeft` afterwards; this is the one place
+    /// that couples the two, so the session and the settings screen
+    /// cannot disagree about it.
+    func applyDirection(_ d: ReadingDirection) {
+        direction = d
+        tapForwardLeft = (d == .rightToLeft)
+    }
+
+    // MARK: - Persistence
+
+    /// A stored Bool, or nil when the key was never written (or holds
+    /// something else) — the property then keeps its declared default.
+    private func storedBool(_ key: Key) -> Bool? {
+        defaults.object(forKey: Self.defaultsKey(key)) as? Bool
+    }
+
+    private func persist(_ value: Bool, _ key: Key) {
+        guard !restoring else { return }
+        defaults.set(value, forKey: Self.defaultsKey(key))
+    }
+
+    private func persist(_ value: String, _ key: Key) {
+        guard !restoring else { return }
+        defaults.set(value, forKey: Self.defaultsKey(key))
+    }
+}

@@ -1,40 +1,39 @@
 import BookqCore
 import SwiftUI
 
-/// One browse level: grid/list/card of folder tiles + "read self" tiles for
-/// mixed children. Mirrors `render.js` tile ordering (folders, then images).
+/// One browse level. The root reads 続きを読む (continue shelf) →
+/// すべての作品 → grid; a drilled level whose direct children include
+/// works opens with the series header. Tile order mirrors `render.js`
+/// (folders, then the mixed folders' "read self" tiles).
 struct FolderLevelView: View {
     let path: String
     @ObservedObject var library: LibraryStore
-    var onOpen: (String) -> Void
-    /// Root level passes true — the global metadata search field lives in
-    /// LibraryView (`.searchable` applied there); deeper levels keep their
-    /// own current-level filter field.
+    /// Root level passes true — the global search field lives on the
+    /// library's NavigationStack; deeper levels keep their own
+    /// current-level filter field.
     var searchExternal: Bool = false
 
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var progress: ReadingProgressStore
-    @EnvironmentObject private var offline: OfflineStore
     @EnvironmentObject private var online: OnlineStatusStore
     @EnvironmentObject private var visibility: VisibilityStore
-    @Environment(\.horizontalSizeClass) private var hSize
+    @EnvironmentObject private var progress: ReadingProgressStore
+    @Environment(OfflineStore.self) private var offline
     @State private var query = ""
     @State private var saveError: String?
+    @State private var partialPrompt: OfflinePartialPrompt?
+    @State private var deleteRequest: OfflineDeleteRequest?
+
+    private static let sideInset = BrowseGridCoordinator.sideInset
 
     var body: some View {
         if searchExternal {
-            content(library: library)
+            content
         } else {
-            content(library: library)
-                .searchable(text: $query, prompt: "この階層を検索")
+            content.searchable(text: $query, prompt: "この階層を検索")
         }
     }
 
-    @ViewBuilder
-    private func content(library: LibraryStore) -> some View {
-        let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
-        let selfTiles = query.isEmpty ? library.selfTiles(path: path) : []
-
+    private var content: some View {
         // `blockedGridHtml` — never paint an unfiltered list while the
         // visibility judgment is unknown (loading/error without snapshot).
         // spec §9 fail-open: while offline/connecting the visibility
@@ -44,32 +43,115 @@ struct FolderLevelView: View {
         Group {
             switch online.isOnline ? visibility.blockedState : .none {
             case .loading:
-                VStack { Spacer(); ProgressView("読込中…"); Spacer() }
+                ProgressView("読込中…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .error:
                 VStack(spacing: 10) {
-                    Spacer()
-                    Text("取得失敗").foregroundStyle(.red).font(.caption)
+                    Text("取得失敗").foregroundStyle(.red).font(.callout)
                     Button("再試行") { visibility.retry() }
-                    Spacer()
+                        .frame(minHeight: 44)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .none:
-                grid(folders: folders, selfTiles: selfTiles)
+                levelScroll
                     .overlay(alignment: .bottom) { statusRow }
             }
         }
+        .background(Theme.canvas)
         .overlay(alignment: .bottomLeading) {
             // #offline-status — persistent connectivity pill on every
             // browse level including loading/error (web sidebar-header
             // parity — it never leaves the header).
             OnlineStatusBadge()
-                .padding(.leading, 12).padding(.bottom, 14)
+                .padding(.leading, 12).padding(.bottom, 12)
         }
     }
 
+    private var levelScroll: some View {
+        let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
+        let selfTiles = query.isEmpty ? library.selfTiles(path: path) : []
+        let items = folders.map {
+            BrowseGridItem(kind: .folder, path: $0.path, node: $0.node, meta: $0.node.metadata)
+        } + selfTiles.map {
+            BrowseGridItem(kind: .selfTile, path: $0.path, node: $0.node)
+        }
+        // Works = image-only folders directly under this level (spec 7.3).
+        let works = path.isEmpty || !query.isEmpty ? [] : LibraryStore.volumes(in: folders)
+        // The grid keeps its cells across updates (stable ids, diffable
+        // snapshot) — see BrowseGrid for why there is no `.id(items)`.
+        return BrowseGrid(
+            header: levelHeader(itemCount: items.count, works: works),
+            sections: [BrowseGridSection(id: "level", items: items)],
+            layout: model.config.layoutMode,
+            library: library,
+            env: BrowseCellEnvironment(
+                model: model, progress: progress, offline: offline,
+                visibility: visibility, online: online, api: model.api,
+                partialPrompt: OfflinePartialPromptAction(token: "level|\(path)") {
+                    partialPrompt = $0
+                },
+                deletePrompt: OfflineDeletePromptAction(token: "level|\(path)") {
+                    deleteRequest = $0
+                }),
+            onFolderTap: { onFolderTap(path: $0.path, node: $0.node) },
+            onSaveError: { saveError = $0 },
+            // Pull to refresh: tree + visibility again; a pull during a
+            // running poll waits for it and fetches once more.
+            onRefresh: { [library] in await library.reload() },
+            // The root is replaced by the search results while a query is
+            // live; its position comes back when search closes.
+            scrollMemoryLevel: path.isEmpty && searchExternal ? "" : nil)
+            .offlinePartialDialog($partialPrompt, store: offline)
+            .offlineDeleteConfirmation($deleteRequest) { request in
+                offline.delete(path: request.path, leaves: request.leaves)
+            }
+    }
+
+    /// Everything above the tiles: 続きを読む (root), the series header,
+    /// the level heading with its #folder-count ("N 件"), the empty state.
+    /// One stack, so the 24 pt gaps only appear between parts that exist.
+    private func levelHeader(itemCount: Int,
+                             works: [(path: String, node: TreeNode)]) -> some View {
+        VStack(alignment: .leading, spacing: 24) {
+            if path.isEmpty && query.isEmpty {
+                ContinueShelf(library: library, sideInset: Self.sideInset)
+            }
+            if !works.isEmpty {
+                SeriesHeader(path: path, works: works, library: library)
+                    .padding(.horizontal, Self.sideInset)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeading(title: heading(hasWorks: !works.isEmpty),
+                               trailing: "\(itemCount) 件")
+                if itemCount == 0 { emptyState }
+            }
+            .padding(.horizontal, Self.sideInset)
+        }
+    }
+
+    private func heading(hasWorks: Bool) -> String {
+        if path.isEmpty { return "すべての作品" }
+        return hasWorks ? "収録作品" : "フォルダ"
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        let offlineEmpty = !online.isOnline && !library.hasAnyDownload()
+        Text(offlineEmpty ? "ダウンロード済みの作品がありません"
+                          : (query.isEmpty ? "作品がありません" : "一致する作品がありません"))
+            .font(.callout)
+            .foregroundStyle(Theme.secondaryText)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 32)
+    }
+
     /// `visibility-status` row — showAll mode's save/readonly/error line.
+    /// Normal mode shows nothing (web `body.fv-showall` gate): the cached
+    /// snapshot is read-only until the first GET lands, which otherwise
+    /// flashed 「オフライン（変更不可）」 on every launch.
     @ViewBuilder
     private var statusRow: some View {
-        if let t = visibility.statusText {
+        if visibility.showAll, let t = visibility.statusText {
             HStack(spacing: 8) {
                 Text(t).font(.caption)
                 if visibility.status == .error {
@@ -85,293 +167,38 @@ struct FolderLevelView: View {
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(.bottom, 14)
-                .onAppear {
-                    Task {
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        self.saveError = nil
-                    }
+                .task(id: saveError) {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    self.saveError = nil
                 }
         }
     }
 
-    @ViewBuilder
-    private func grid(folders: [(path: String, node: TreeNode)],
-                      selfTiles: [(path: String, node: TreeNode)]) -> some View {
-        // Row-chunked manual grid — same workaround as SearchResultsView:
-        // LazyVGrid children under `.searchable` receive shifting proposals
-        // and keep stale/unequal frames, so taps land on neighboring cells.
-        // Explicit cell widths keep every frame deterministic.
-        let items = folders.map { BrowseTile.folder(path: $0.path, node: $0.node) }
-            + selfTiles.map { BrowseTile.selfTile(path: $0.path, node: $0.node) }
-        GeometryReader { geo in
-            ScrollView {
-                // #folder-count equivalent
-                Text("\(items.count) 件")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, 12).padding(.top, 4)
-                // -16 = the LazyVStack's horizontal .padding(8) on both sides.
-                let cols = BrowseModel.gridColumns(
-                    isTileLayout: model.config.layoutMode == .tile,
-                    minimum: hSize == .regular ? 150 : 110,
-                    availableWidth: geo.size.width - 16)
-                let w = (geo.size.width - 16 - 8 * CGFloat(cols - 1)) / CGFloat(cols)
-                LazyVStack(spacing: 8) {
-                    ForEach(Array(stride(from: 0, to: items.count, by: cols)),
-                            id: \.self) { start in
-                        HStack(alignment: .top, spacing: 8) {
-                            ForEach(items[start..<min(start + cols, items.count)]) { entry in
-                                tileCell(entry)
-                                    .frame(width: w, alignment: .top)
-                            }
-                            ForEach(0..<max(0, start + cols - items.count),
-                                    id: \.self) { _ in
-                                Color.clear.frame(width: w, height: 0)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .scrollTargetLayout()
-                // Recreate on membership/order changes — the same guard
-                // the LazyVGrid version carried.
-                .id(items.map(\.id))
-                .padding(8)
-            }
+    /// Drill-down taps keep the `guardPath` gate here — pending judgments
+    /// queue behind a refresh, positive-hidden paths never open in normal
+    /// mode, and spec §9 fail-open applies offline with no snapshot.
+    /// Work taps go straight to `AppModel.openWork`, which runs the same
+    /// gate (one guard per action, not two).
+    private func onFolderTap(path: String, node: TreeNode) {
+        guard BrowseModel.drillsDown(node) else {
+            model.openWork(path, sourceID: "tile:\(path)")
+            return
         }
-    }
-
-    @ViewBuilder
-    private func tileCell(_ entry: BrowseTile) -> some View {
-        switch entry {
-        case .folder(let path, let node):
-            folderCell(path: path, node: node)
-        case .selfTile(let path, let node):
-            selfCell(path: path, node: node)
-        }
-    }
-
-    private func folderCell(path: String, node: TreeNode) -> some View {
-        let entry = (path: path, node: node)
-        let leaves = library.leafPaths(under: entry.path)
-        let pres = visibility.presentation(
-            entry.path, editable: visibility.isTopLevel(entry.path))
-        let rowMode = model.config.layoutMode != .tile
-        let name = BrowseModel.splitDisplayName(node.name).leaf
-        // spec §6 greying — leaf tiles without a download record render
-        // dimmed + badged (the tap is rejected in `openWork` upstream).
-        let unavail = library.tileUnavailable(
-            path: entry.path, episodeLike: BrowseModel.hasOnlyImages(node))
-        return ZStack(alignment: .topTrailing) {
-            // Row layouts are too short to stack the eye below
-            // the download button — park it to the button's left.
-            ZStack(alignment: rowMode ? .topTrailing : .bottomTrailing) {
-                // The Button wraps the visual so its hit region is exactly
-                // the tile's bounds. Safe now that RemoteImageView keeps a
-                // single stable Image (only the UIImage value changes on
-                // load) — the earlier if/else placeholder↔image swap is
-                // what left this Button's hit-test frame stale.
-                Button { onFolderTap(entry) } label: {
-                    FolderTileView(
-                        path: entry.path,
-                        node: entry.node,
-                        layout: model.config.layoutMode,
-                        progress: progress.progress(for: entry.path, leaves: leaves),
-                        leaves: leaves,
-                        meta: entry.node.metadata,
-                        vis: pres,
-                        unavailable: unavail
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(name)
-                .accessibilityIdentifier("tile:\(entry.path)")
-                .accessibilityAddTraits(.isButton)
-                if pres?.toggle == true {
-                    VisibilityEyeButton(
-                        path: entry.path,
-                        hidden: pres?.hidden == true,
-                        onError: { saveError = $0 })
-                        .padding(EdgeInsets(top: 5, leading: 5,
-                                            bottom: 5,
-                                            trailing: rowMode ? 44 : 5))
-                }
-            }
-            if !leaves.isEmpty {
-                OfflineButton(path: entry.path, leaves: leaves, store: offline)
-                    .padding(5)
-            }
-        }
-        .id(entry.path)
-    }
-
-    private func selfCell(path: String, node: TreeNode) -> some View {
-        let entry = (path: path, node: node)
-        // spec §6: a self tile is always episode-like — grey unless its
-        // own record is downloaded.
-        let unavail = library.tileUnavailable(path: entry.path, episodeLike: true)
-        return ZStack(alignment: .topTrailing) {
-            // Self tiles always open the reader at their own path (web
-            // `data-read-self` → loadImages) — never drillsDown, or a
-            // mixed folder would drill instead of reading its own images.
-            Button { onOpen(entry.path) } label: {
-                SelfTileView(node: entry.node, path: entry.path,
-                             layout: model.config.layoutMode,
-                             unavailable: unavail)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("このフォルダを読む")
-            .accessibilityIdentifier("selfTile:\(entry.path)")
-            .accessibilityAddTraits(.isButton)
-            // the self-tile is itself the download target
-            OfflineButton(path: entry.path, leaves: [entry.path],
-                          store: offline)
-                .padding(5)
-        }
-        .id("self-\(entry.path)")
-    }
-
-    /// `guardPath` gate — pending judgments queue behind a refresh rather
-    /// than opening a path whose visibility is unknown; positive-hidden
-    /// paths never open in normal mode. spec §9 fail-open: offline with
-    /// no snapshot the refresh can't complete — open and let the
-    /// download filter (levelFolders) be the gate.
-    private func onFolderTap(_ entry: (path: String, node: TreeNode)) {
         let verdict: VisibilityStore.GuardResult =
             visibility.failOpen(isOnline: online.isOnline)
-                ? .allow : visibility.guardPath(entry.path)
+                ? .allow : visibility.guardPath(path)
         switch verdict {
         case .pending:
             Task {
                 await visibility.refresh()
-                guard visibility.guardPath(entry.path) != .hidden else { return }
-                open(entry)
+                guard visibility.guardPath(path) != .hidden else { return }
+                model.pushLevel(path)
             }
         case .hidden:
             return
         case .allow:
-            open(entry)
+            model.pushLevel(path)
         }
-    }
-
-    private func open(_ entry: (path: String, node: TreeNode)) {
-        if BrowseModel.drillsDown(entry.node) {
-            model.pushLevel(entry.path)
-        } else {
-            onOpen(entry.path)
-        }
-    }
-}
-
-/// Grid cell identity — a mixed folder shows BOTH a folder tile and a
-/// "read self" tile at the same path, so the two kinds are namespaced.
-private enum BrowseTile: Identifiable {
-    case folder(path: String, node: TreeNode)
-    case selfTile(path: String, node: TreeNode)
-
-    var id: String {
-        switch self {
-        case .folder(let p, _): return "folder|\(p)"
-        case .selfTile(let p, _): return "self|\(p)"
-        }
-    }
-}
-
-/// Shared eye toggle (browse + search results) — visibility.js
-/// `.visibility-toggle`: self match unhides by the stored key.
-struct VisibilityEyeButton: View {
-    let path: String
-    let hidden: Bool
-    var onError: (String) -> Void = { _ in }
-    @EnvironmentObject private var visibility: VisibilityStore
-
-    var body: some View {
-        Button {
-            Task {
-                do {
-                    let m = visibility.hiddenMatch(path)
-                    let target = (m?.kind == .self_) ? m!.key : path
-                    try await visibility.setHidden(target, hidden: !hidden)
-                } catch {
-                    onError("保存失敗")
-                }
-            }
-        } label: {
-            Image(systemName: hidden ? "eye.slash.fill" : "eye.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
-                .background(.black.opacity(0.55), in: Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(hidden ? "再表示する" : "非表示にする")
-        .accessibilityIdentifier("visToggle:\(path)")
-    }
-}
-
-/// "このフォルダを読む" tile for mixed folders / root loose images.
-struct SelfTileView: View {
-    let node: TreeNode
-    let path: String
-    var layout: AppConfig.LayoutMode = .tile
-    /// spec §6 `.off-unavail` — same offline badge treatment as
-    /// FolderTileView.
-    var unavailable: Bool = false
-    @EnvironmentObject private var model: AppModel
-
-    var body: some View {
-        Group {
-            if layout == .tile {
-                VStack(alignment: .leading, spacing: 4) {
-                    cover
-                    Text("このフォルダを読む")
-                        .font(.caption).lineLimit(2)
-                }
-            } else {
-                HStack(spacing: 10) {
-                    cover.frame(width: (layout == .card ? 72 : 44) * 2 / 3,
-                                height: layout == .card ? 72 : 44)
-                    Text("このフォルダを読む").font(.subheadline)
-                    Spacer()
-                    Image(systemName: "book").foregroundStyle(.tertiary)
-                }
-                .contentShape(Rectangle())
-            }
-        }
-        .saturation(unavailable ? 0 : 1)
-        .opacity(unavailable ? 0.55 : 1)
-        .overlay(alignment: .top) {
-            if unavailable {
-                Text("オフライン")
-                    .font(.system(size: 9, weight: .semibold))
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.black.opacity(0.7), in: Capsule())
-                    .foregroundStyle(.white)
-                    .padding(4)
-            }
-        }
-    }
-
-    private var cover: some View {
-        RemoteImageView(url: coverURL, contentMode: .fill)
-            .frame(maxWidth: .infinity)
-            .aspectRatio(layout == .tile ? 2.0 / 3.0 : 1, contentMode: .fill)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(alignment: .topTrailing) {
-                Image(systemName: "book.fill")
-                    .font(.caption2)
-                    .padding(4)
-                    .background(.black.opacity(0.5), in: Circle())
-                    .padding(4)
-            }
-    }
-
-    private var coverURL: URL? {
-        guard let api = model.api,
-              let thumb = node.thumb, !thumb.isEmpty else { return nil }
-        return api.thumbURL(folder: path, name: thumb, w: 400)
     }
 }

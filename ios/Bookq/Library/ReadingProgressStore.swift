@@ -1,16 +1,27 @@
+import BookqCore
 import Combine
 import Foundation
 
 /// Local reading positions — `bookq_progress` equivalent (user-defaults
 /// JSON, cap 50 newest). Wire-format mirrors the web: {page,total,ts} per
-/// path. `ProgressSync` handles the single remote slot.
+/// path. `ProgressSync` carries them to and from the server.
 ///
 /// Storage is namespaced per server+account (#375, absorbs #265): the
-/// UserDefaults key is `bookq_progress_v1:<host>|<email>` via
+/// UserDefaults key is `bookq_progress_v2:<host>|<email>` via
 /// `scopeProvider`, the same scope OfflineStore uses, so a server or
 /// account switch can never push one identity's local progress under
-/// another. The pre-scope `bookq_progress_v1` key migrates once into a
-/// concrete account scope and is then removed.
+/// another.
+///
+/// Entries are keyed by the path's bytes (`ServerPathMap`): the server
+/// tells NFC and NFD spellings of a folder apart, so they keep separate
+/// positions. v2 stores each path as its `ServerPath.key` (ASCII) — the
+/// v1 format (`bookq_progress_v1:<scope>`, a JSON object keyed by the raw
+/// path) folds the two spellings already when it is decoded. A scope with
+/// no v2 entry is read once from its v1 key and written as v2; v1 itself
+/// is never written, so an older build still reads what it had. Entries
+/// v1 had already folded together stay one entry. The pre-scope
+/// `bookq_progress_v1` key still moves into a concrete account's v1 key
+/// first (what older builds do too) and is then removed.
 @MainActor
 final class ReadingProgressStore: ObservableObject {
     struct Entry: Codable, Equatable {
@@ -18,15 +29,46 @@ final class ReadingProgressStore: ObservableObject {
         var total: Int
         var ts: Int            // ms
         var title: String?     // UI-only label (not on the wire)
+        /// Last page of the spread on screen when saved (not on the wire).
+        /// Spread mode saves a spread's first page, so without this the
+        /// final two-page spread would read as one page short of the end.
+        var lastVisible: Int?
+
+        var isFinished: Bool {
+            ReadingProgressMath.isFinished(page: page, total: total, lastVisible: lastVisible)
+        }
+
+        var fraction: Double {
+            ReadingProgressMath.fraction(page: page, total: total, lastVisible: lastVisible)
+        }
     }
 
-    @Published private(set) var entries: [String: Entry] = [:]
+    @Published private(set) var entries: ServerPathMap<Entry> = [:]
 
-    private let legacyKey = "bookq_progress_v1"
+    /// Every UserDefaults key this store has used starts with this
+    /// (`bookq_progress_v1`, `bookq_progress_v1:<scope>`,
+    /// `bookq_progress_v2:<scope>`) — what a full wipe removes.
+    nonisolated static let storagePrefix = "bookq_progress_v"
+    nonisolated private static let v1Prefix = "bookq_progress_v1"
+    nonisolated private static let v2Prefix = "bookq_progress_v2"
+
+    /// The v2 payload: `entries` keyed by `ServerPath.key(path)`.
+    private struct Persisted: Codable {
+        var version: Int
+        var entries: [String: Entry]
+    }
+
+    private let legacyKey = ReadingProgressStore.v1Prefix
     private let scopeProvider: () -> String
     private var lastScope: String?
-    private var scopedKey: String { "\(legacyKey):\(scopeProvider())" }
+    private var scopedKey: String { Self.storageKey(scope: scopeProvider()) }
+    private var scopedV1Key: String { Self.v1StorageKey(scope: scopeProvider()) }
     private(set) var sync: ProgressSync?
+
+    /// The UserDefaults key a scope's entries are stored under.
+    nonisolated static func storageKey(scope: String) -> String { "\(v2Prefix):\(scope)" }
+    /// The scope's pre-v2 key — read once when there is no v2 entry yet.
+    nonisolated static func v1StorageKey(scope: String) -> String { "\(v1Prefix):\(scope)" }
 
     init(scopeProvider: @escaping () -> String = { "anon|anon" }) {
         self.scopeProvider = scopeProvider
@@ -42,6 +84,9 @@ final class ReadingProgressStore: ObservableObject {
     func attach(_ sync: ProgressSync?) {
         self.sync?.reset()
         self.sync = sync
+        // A merge still pulling from the previous server must neither be
+        // joined by the new server's sync nor land in the new scope.
+        cancelSync()
     }
 
     /// One-time move of the pre-scope key into the active account scope —
@@ -53,8 +98,10 @@ final class ReadingProgressStore: ObservableObject {
         guard let sep = s.lastIndex(of: "|"),
               s[s.index(after: sep)...] != "anon",
               UserDefaults.standard.data(forKey: scopedKey) == nil,
+              UserDefaults.standard.data(forKey: scopedV1Key) == nil,
               let data = UserDefaults.standard.data(forKey: legacyKey) else { return }
-        UserDefaults.standard.set(data, forKey: scopedKey)
+        // Into the scope's v1 key, as older builds do; `load` takes it to v2.
+        UserDefaults.standard.set(data, forKey: scopedV1Key)
         UserDefaults.standard.removeObject(forKey: legacyKey)
     }
 
@@ -64,21 +111,43 @@ final class ReadingProgressStore: ObservableObject {
         let s = scopeProvider()
         guard s != lastScope else { return }
         lastScope = s
+        cancelSync()
         migrateLegacyIfNeeded()
         load()
     }
 
     func load() {
-        guard let data = UserDefaults.standard.data(forKey: scopedKey),
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: scopedKey) {
+            var loaded: ServerPathMap<Entry> = [:]
+            if let decoded = try? JSONDecoder().decode(Persisted.self, from: data),
+               decoded.version == 2 {
+                for (key, entry) in decoded.entries {
+                    // A key `ServerPath.key` cannot have written is dropped,
+                    // never read as a raw path.
+                    if let path = ServerPath.path(forKey: key) { loaded[path] = entry }
+                }
+            }
+            entries = loaded
+            return
+        }
+        // First load of this scope since v2: adopt the v1 entries (raw path
+        // keys, already folded by the decoder) and store them as v2.
+        guard let data = defaults.data(forKey: scopedV1Key),
               let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
             entries = [:]
             return
         }
-        entries = decoded
+        var migrated: ServerPathMap<Entry> = [:]
+        for (path, entry) in decoded { migrated[path] = entry }
+        entries = migrated
+        save()
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(entries) {
+        var keyed: [String: Entry] = [:]
+        for (path, entry) in entries { keyed[ServerPath.key(path)] = entry }
+        if let data = try? JSONEncoder().encode(Persisted(version: 2, entries: keyed)) {
             UserDefaults.standard.set(data, forKey: scopedKey)
         }
     }
@@ -90,32 +159,71 @@ final class ReadingProgressStore: ObservableObject {
     /// Same-position re-saves (close/inactive flush without a page move)
     /// are no-ops — a fresh ts on a stale page would clobber a newer
     /// remote position from another device.
-    func record(path: String, page: Int, total: Int, title: String? = nil) {
+    func record(path: String, page: Int, total: Int, title: String? = nil,
+                lastVisible: Int? = nil) {
         if let cur = entries[path], cur.page == page, cur.total == total {
+            // Same position: only the local labels may change, never the
+            // ts. `lastVisible` only grows here — the furthest page seen on
+            // this position: a spread → single switch (rotation, reopening
+            // in portrait) narrows the screen, not what was read.
+            var changed = false
             if let title, title != cur.title {
                 entries[path]?.title = title
-                save()
+                changed = true
             }
+            if let lastVisible {
+                let furthest = max(lastVisible, cur.lastVisible ?? cur.page)
+                if furthest != cur.lastVisible {
+                    entries[path]?.lastVisible = furthest
+                    changed = true
+                }
+            }
+            if changed { save() }
             return
         }
         let ts = nowMs
-        store(path, page: page, total: total, ts: ts, title: title)
+        store(path, page: page, total: total, ts: ts, title: title, lastVisible: lastVisible)
         sync?.push(.init(folder: path, page: page, total: total, ts: ts))
     }
 
     /// Adopt a server-pulled position: same write, remote ts verbatim,
-    /// never re-pushes (no echo loop).
+    /// never re-pushes (no echo loop). The wire has no `lastVisible`; a
+    /// remote that names the page already stored here keeps the local one.
     func mergeRemote(path: String, page: Int, total: Int, ts: Int) {
-        store(path, page: page, total: total, ts: ts, title: nil)
+        mergeRemote([.init(folder: path, page: page, total: total, ts: ts)])
     }
 
-    private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?) {
-        entries[path] = Entry(page: page, total: total, ts: ts, title: title)
-        // cap 50 newest by ts (web behavior)
-        if entries.count > 50 {
-            let sorted = entries.keys.sorted { (entries[$0]?.ts ?? 0) > (entries[$1]?.ts ?? 0) }
-            for k in sorted.dropFirst(50) { entries.removeValue(forKey: k) }
+    /// Several at once: one trim and one write for all of them.
+    private func mergeRemote(_ positions: [ProgressSync.Record]) {
+        var merged = entries
+        for pos in positions {
+            let cur = merged[pos.folder]
+            let kept = (cur?.page == pos.page && cur?.total == pos.total) ? cur?.lastVisible : nil
+            merged[pos.folder] = Entry(page: pos.page, total: pos.total, ts: pos.ts,
+                                       title: nil, lastVisible: kept)
         }
+        adopt(merged)
+    }
+
+    private func store(_ path: String, page: Int, total: Int, ts: Int, title: String?,
+                       lastVisible: Int? = nil) {
+        var next = entries
+        next[path] = Entry(page: page, total: total, ts: ts, title: title,
+                           lastVisible: lastVisible)
+        adopt(next)
+    }
+
+    private func adopt(_ next: ServerPathMap<Entry>) {
+        var next = next
+        // cap 50 newest by ts (web behavior)
+        if next.count > 50 {
+            let sorted = next.sorted { $0.value.ts > $1.value.ts }
+            for (k, _) in sorted.dropFirst(50) { next.removeValue(forKey: k) }
+        }
+        // Positions older than the ones kept change nothing: each sync
+        // would publish and write for them again.
+        guard next != entries else { return }
+        entries = next
         save()
     }
 
@@ -131,27 +239,88 @@ final class ReadingProgressStore: ObservableObject {
         var best = 0.0
         for leaf in leaves {
             guard let e = entries[leaf], e.total > 0 else { continue }
-            best = max(best, Double(e.page + 1) / Double(e.total))
+            best = max(best, e.fraction)
         }
         return best
     }
 
+    /// Entries newest first (by local ts) — the continue shelf's order.
+    var recentEntries: [(path: String, entry: Entry)] {
+        entries.sorted { $0.value.ts > $1.value.ts }.map { ($0.key, $0.value) }
+    }
+
+    /// The merge in flight. Boot, online recovery and every scenePhase
+    /// `.active` all ask for a sync; overlapping calls join this one
+    /// instead of issuing parallel GETs whose merges could race.
+    private var syncTask: Task<Void, Never>?
+
+    /// Drops the merge in flight (server or account switch). Cancelling
+    /// also cancels its pull; `runSync` re-checks after the await anyway.
+    private func cancelSync() {
+        syncTask?.cancel()
+        syncTask = nil
+    }
+
     /// Boot-time remote merge (`_syncRemoteProgressRun` in app.js):
-    /// pull → adopt remote if newer for its folder → push local newest if
-    /// it beats remote. Pull-fail does nothing (never clobber remote).
+    /// pull → adopt every remote position newer than this device's own for
+    /// its folder → push local newest if it beats remote. Pull-fail does
+    /// nothing (never clobber remote).
+    /// Single-flight: a call made while a merge runs awaits that merge —
+    /// only while the transport and scope it started with are current;
+    /// a switch in between cancels it (`cancelSync`), so the next call
+    /// starts a merge of its own.
     func syncWithServer() async {
-        guard let sync else { return }
-        let (ok, pos) = await sync.pull()
-        guard ok else { return }
-        if let pos {
-            let local = entries[pos.folder]
-            if local == nil || local!.ts < pos.ts {
-                mergeRemote(path: pos.folder, page: pos.page,
-                            total: pos.total, ts: pos.ts)
-            }
+        if let syncTask {
+            await syncTask.value
+            return
         }
+        let task = Task { await self.runSync() }
+        syncTask = task
+        await task.value
+        if syncTask == task { syncTask = nil }
+    }
+
+    /// Positions one page short of the end in a volume the reader has gone
+    /// on from (a sibling folder has a newer one). A last spread read to the
+    /// end is saved like that, and the wire has no `lastVisible` to tell it
+    /// from a page left over: taken up, every volume finished in spread mode
+    /// on another device came back as a card and a 続きから読む of its own.
+    private func leftBehind(among positions: [ProgressSync.Record]) -> ServerPathSet {
+        // Books at the top of the library are not volumes of one work.
+        func parent(_ path: String) -> String? {
+            let parent = ServerPath.parent(of: path)
+            return parent.isEmpty ? nil : parent
+        }
+        var newest: ServerPathMap<Int> = [:]
+        for (path, ts) in positions.map({ ($0.folder, $0.ts) })
+            + entries.map({ ($0.key, $0.value.ts) }) {
+            guard let parent = parent(path) else { continue }
+            newest[parent] = max(newest[parent] ?? .min, ts)
+        }
+        return ServerPathSet(positions.filter { pos in
+            guard pos.total > 2, pos.page == pos.total - 2,
+                  let parent = parent(pos.folder), let latest = newest[parent] else { return false }
+            return latest > pos.ts
+        }.map(\.folder))
+    }
+
+    private func runSync() async {
+        guard let sync else { return }
+        let scope = lastScope
+        let (ok, positions) = await sync.pull()
+        // The transport or scope changed while pulling: this result
+        // belongs to the previous server/account and must not be merged
+        // into (or pushed from) the current one.
+        guard ok, !Task.isCancelled, self.sync === sync,
+              lastScope == scope else { return }
+        // All of them, not only the newest: volumes finished on another
+        // device are what 次を読む and the read counts go by.
+        let left = leftBehind(among: positions)
+        mergeRemote(positions.filter { pos in
+            entries[pos.folder].map { $0.ts < pos.ts } ?? !left.contains(pos.folder)
+        })
         if let newest = entries.max(by: { $0.value.ts < $1.value.ts }),
-           newest.value.ts > (pos?.ts ?? 0) {
+           newest.value.ts > (positions.map(\.ts).max() ?? 0) {
             sync.push(.init(folder: newest.key, page: newest.value.page,
                             total: newest.value.total, ts: newest.value.ts))
         }
