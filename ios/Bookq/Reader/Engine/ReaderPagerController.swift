@@ -327,6 +327,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             needsRebuild = true
             rebuildTarget = reportedSpread
             rootView.setNeedsLayout()
+            session.preparePreviews()
         }
     }
 
