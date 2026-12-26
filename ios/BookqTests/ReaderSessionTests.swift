@@ -1316,6 +1316,9 @@ final class ReaderSessionTests: XCTestCase {
         /// One finger for 0.3 s: up to the midpoint and past it to where it
         /// lands, or past it at once and back.
         case swipeOn, swipeBack, pullOn, pullBack
+        /// Two spreads, by a second finger that swipes before the first
+        /// swipe has landed.
+        case flickOn, flickBack
         /// The pages are grouped anew around the one being read. `findStrip`:
         /// the very first page turns out to be a long strip.
         case turnDevice, coverAlone, findStrip
@@ -1392,6 +1395,10 @@ final class ReaderSessionTests: XCTestCase {
                                                      .wait], length: 4, hasStrip: true),
             Round(pages: long, starts: "ab", steps: fewer + [.findStrip, .changePaper], length: 3,
                   hasStrip: true),
+            Round(pages: short, starts: "abc", steps: [.next, .previous, .pullBack, .flickOn, .flickBack, .wait],
+                  length: 3, hasStrip: true),
+            Round(pages: long, starts: "abc", steps: [.next, .previous, .pullBack, .flickOn, .flickBack, .wait],
+                  length: 3, hasStrip: true),
         ]
         var walks = 0
         for round in rounds {
@@ -1455,7 +1462,8 @@ final class ReaderSessionTests: XCTestCase {
         return Walkway(pages: round.pages, viewport: round.isOnItsSide ? Self.landscape : Self.portrait,
                        tree: tree, api: api,
                        records: try XCTUnwrap(UserDefaults.standard.data(forKey: key)),
-                       hasStrips: round.steps.contains(.findStrip), note: round.hasStrip ? 0.1 : nil)
+                       hasStrips: round.hasStrip || round.steps.contains(.findStrip),
+                       note: round.hasStrip ? 0.1 : nil)
     }
 
     /// Saves whose time has come. What follows is done by the time anybody
@@ -1551,8 +1559,9 @@ final class ReaderSessionTests: XCTestCase {
         func scheduleSave() {
             if walk.saveAt == nil { walk.saveAt = clock.now + 0.5 }
         }
-        /// The reader may have come to rest elsewhere since `old`.
-        func rested(since old: Records, isJump: Bool = false) {
+        /// The reader may have come to rest elsewhere since `old`. The depth in
+        /// the volume being read is noted once the strip `hasLanded`.
+        func rested(since old: Records, isJump: Bool = false, hasLanded: Bool = true) {
             let place = here(), left = walk.place
             defer { walk.depth = depth() }
             guard place != left else {
@@ -1561,7 +1570,7 @@ final class ReaderSessionTests: XCTestCase {
             }
             if place.volume == left.volume {
                 walk.depth = depth()
-                check(old)
+                if hasLanded { check(old) }
                 walk.cameForward = nil
             } else {
                 let isForward = place.page > left.page
@@ -1579,15 +1588,22 @@ final class ReaderSessionTests: XCTestCase {
             walk.place = place
             scheduleSave()
         }
+        /// Lets others run until `isSo`. How far they get in one yield is up
+        /// to the machine.
+        func yield(until isSo: () -> Bool) async {
+            for _ in 1...1000 {
+                if isSo() { return }
+                await Task.yield()
+            }
+        }
         /// 0.3 s go by. A save comes due 0.2 s into them, between two steps.
         func pass() async {
             for _ in 1...2 { await Task.yield() }
-            // How long a yield takes is up to the machine, so not by number.
-            for _ in 1...1000 where walk.saveAt != nil && clock.sleeping == 0 { await Task.yield() }
+            await yield { walk.saveAt == nil || clock.sleeping > 0 }
             let old = records(), saves = wakes.count + clock.sleeping
             clock.advance(by: 0.25)
             let isDue = walk.saveAt.map { $0 <= clock.now } ?? false
-            for _ in 1...1000 where wakes.count + clock.sleeping < saves { await Task.yield() }
+            await yield { wakes.count + clock.sleeping >= saves }
             clock.advance(by: 0.05)
             if isDue { checkSaved(since: old) } else { check(old) }
         }
@@ -1612,6 +1628,22 @@ final class ReaderSessionTests: XCTestCase {
             }
             let then = records()
             s.engineDidSettle(on: s.currentSpread)
+            rested(since: then)
+            scheduleSave()
+            return true
+        }
+        /// Two fingers, one after the other, take the strip two spreads on or
+        /// back. False: it is not that long.
+        func flick(on isForward: Bool) -> Bool {
+            let old = records()
+            let from = s.currentSpread, spreads = isForward ? [from + 1, from + 2] : [from - 1, from - 2]
+            guard !s.endReached, s.work?.spreads.indices.contains(spreads[1]) == true else { return false }
+            drag(s, over: [spreads[0]])
+            s.engineWillBeginDragging()
+            rested(since: old, hasLanded: false)
+            let then = records()
+            s.engineDidChangeSpread(spreads[1], userInitiated: true)
+            s.engineDidSettle(on: spreads[1])
             rested(since: then)
             scheduleSave()
             return true
@@ -1653,6 +1685,8 @@ final class ReaderSessionTests: XCTestCase {
                 guard await finger(on: true, lands: step == .swipeOn) else { return n }
             case .swipeBack, .pullBack:
                 guard await finger(on: false, lands: step == .swipeBack) else { return n }
+            case .flickOn, .flickBack:
+                guard flick(on: step == .flickOn) else { return n }
             case .turnDevice:
                 let isUpright = s.viewport == Self.portrait
                 guard await regroup(isPairing: isUpright, {
