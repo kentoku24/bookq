@@ -54,8 +54,13 @@ final class OfflineStore {
         /// every leaf — means each page is stored as listed, where it
         /// always was.
         var hashedNames: [String]? = nil
+        /// Nobody asked for this volume: `AutoKeeper` keeps it while there
+        /// is room. Absent — in every record written before it existed too —
+        /// means that the user downloaded it.
+        var automatic: Bool? = nil
 
         var hashedNameSet: ServerPathSet { ServerPathSet(hashedNames ?? []) }
+        var isAutomatic: Bool { automatic == true }
     }
 
     /// `OfflineBtnState` equivalent.
@@ -98,6 +103,11 @@ final class OfflineStore {
     /// Called after a delete with the leaves whose records it removed
     /// (`PreviewStore.follow`).
     @ObservationIgnored var onDeleted: ([String]) -> Void = { _ in }
+    /// Who keeps volumes without being asked.
+    @ObservationIgnored weak var watcher: (any OfflineStoreWatcher)?
+    /// Awaited before every request of a download: it returns when the
+    /// request may go out (`Courier` holds it back once the app is away).
+    @ObservationIgnored var beforeRequest: @MainActor () async -> Void = {}
     /// The download the store tracks for each path.
     @ObservationIgnored private var tasks: ServerPathMap<Running> = [:]
     @ObservationIgnored private var nextDownloadID = 0
@@ -140,6 +150,13 @@ final class OfflineStore {
     /// The launch's removal of a previous run's trash leftovers, if any:
     /// tests await it instead of polling against a deadline.
     @ObservationIgnored private(set) var launchPurge: Task<Void, Never>?
+
+    /// The scope the records belong to, and whether it still is the
+    /// account's.
+    var scope: String { lastScope }
+    var isInScope: Bool { scopeProvider() == lastScope }
+    /// Where that scope's files are.
+    var directory: URL { scopedRoot }
 
     private var scopedRoot: URL {
         var cs = CharacterSet.alphanumerics
@@ -483,10 +500,16 @@ final class OfflineStore {
         return leaves.filter { !ancestors.contains($0) }
     }
 
+    /// The record of a volume the user downloaded. The buttons know no other:
+    /// one the app keeps by itself can still be asked for, and may go.
+    private func downloaded(_ leaf: String) -> LeafRecord? {
+        records[leaf].flatMap { $0.isAutomatic ? nil : $0 }
+    }
+
     func partialProgress(leaves: [String]) -> (cached: Int, total: Int, pct: Double) {
         var cached = 0, total = 0, cachedLeaves = 0
         for lp in leafMost(leaves) {
-            if let rec = records[lp] {
+            if let rec = downloaded(lp) {
                 cached += rec.cachedCount
                 total += rec.pageCount
                 if rec.cachedCount > 0 { cachedLeaves += 1 }
@@ -500,9 +523,9 @@ final class OfflineStore {
     }
 
     func isFolderOffline(_ path: String, leaves: [String]) -> Bool {
-        if records[path] != nil { return true }
+        if downloaded(path) != nil { return true }
         if leaves.count > 1 || (leaves.count == 1 && !ServerPath.same(leaves[0], path)) {
-            return !leaves.isEmpty && leaves.allSatisfy { records[$0] != nil }
+            return !leaves.isEmpty && leaves.allSatisfy { downloaded($0) != nil }
         }
         return false
     }
@@ -526,6 +549,15 @@ final class OfflineStore {
     private struct Running {
         let id: Int
         let task: Task<Void, Never>
+        let leaves: [String]
+        /// Its volumes and their pages, once the server has listed them.
+        var listed: [OfflineVolume] = []
+    }
+
+    /// The running downloads, in the order they were started.
+    var running: [(path: String, leaves: [String], listed: [OfflineVolume])] {
+        tasks.sorted { $0.value.id < $1.value.id }
+            .map { ($0.key, $0.value.leaves, $0.value.listed) }
     }
 
     /// What a download is bound to when it starts. `scopeChanged()` stops
@@ -548,6 +580,8 @@ final class OfflineStore {
             showToast("オフラインのため開始できません"); return
         }
         guard tasks[path] == nil, api != nil else { return }
+        watcher?.downloadWillStart(leaves + [path])
+        claim(leaves + [path])
         downloading.insert(path)
         listing.insert(path)
         stopRequested.remove(path)
@@ -555,7 +589,22 @@ final class OfflineStore {
         nextDownloadID += 1
         let job = Job(id: nextDownloadID, path: path, scope: lastScope, scopedRoot: scopedRoot)
         tasks[path] = Running(id: job.id,
-                              task: Task { await self.runDownload(job, leaves: leaves) })
+                              task: Task { await self.runDownload(job, leaves: leaves) },
+                              leaves: leaves)
+    }
+
+    /// The user asks for these volumes: those the app kept by itself are the
+    /// user's from now on, with the pages they have.
+    private func claim(_ leaves: [String]) {
+        var next = records
+        var changed = false
+        for leaf in leaves where next[leaf]?.isAutomatic == true {
+            next[leaf]?.automatic = nil
+            changed = true
+        }
+        guard changed else { return }
+        records = next
+        persist()
     }
 
     /// Tap while downloading → abort, keep partial (web single-tap stop).
@@ -580,6 +629,13 @@ final class OfflineStore {
         }
     }
 
+    /// Waits until the job's next request may go out.
+    private func mayRequest(_ job: Job) async throws {
+        try checkAbort(job)
+        await beforeRequest()
+        try checkAbort(job)
+    }
+
     /// Task.cancel() mid-`URLSession.data(for:)` surfaces as
     /// `URLError.cancelled`, not `CancellationError` — both mean "user
     /// aborted" for the partial-keep path.
@@ -600,6 +656,7 @@ final class OfflineStore {
                 stopping.remove(path)
                 listing.remove(path)
                 progressPct[path] = nil
+                watcher?.downloadEnded()
             }
         }
         var leafFiles: ServerPathMap<[String]> = [:]
@@ -607,7 +664,7 @@ final class OfflineStore {
         do {
             // Listing phase
             for leaf in leaves {
-                try checkAbort(job)
+                try await mayRequest(job)
                 guard let api else { throw CancellationError() }
                 let names = try await api.images(folder: leaf)
                 leafFiles[leaf] = names
@@ -616,6 +673,9 @@ final class OfflineStore {
             try checkAbort(job)
             listing.remove(path)
             if totalFiles == 0 { showToast("DL失敗: 画像が見つかりません"); return }
+            tasks[path]?.listed = leaves.compactMap { leaf in
+                leafFiles[leaf].map { OfflineVolume(leaf: leaf, names: $0, isAutomatic: false) }
+            }
 
             var done = 0
             for leaf in leaves {
@@ -632,7 +692,7 @@ final class OfflineStore {
                 var cached = 0
                 do {
                     for (i, name) in names.enumerated() {
-                        try checkAbort(job)
+                        try await mayRequest(job)
                         // Resolved before the request: a page that answers
                         // after a scope switch still lands in its own scope.
                         let dest = Self.fileURL(folder: leaf, name: name,
@@ -658,10 +718,14 @@ final class OfflineStore {
                               hashedNames: hashedNames)
                 } catch {
                     if isAbort(error) {
-                        if cached > 0 {
-                            putRecord(job, leaf: leaf, pageCount: names.count, cached: cached,
-                                      bytes: bytes, thumb: names.first, names: names,
-                                      hashedNames: hashedNames)
+                        // Pages further on can be here from before: counted
+                        // as they are, not as far as this pass came.
+                        let saved = OfflineVolume(leaf: leaf, names: names, isAutomatic: false)
+                            .saved(in: job.scopedRoot)
+                        if !saved.isEmpty {
+                            putRecord(job, leaf: leaf, pageCount: names.count, cached: saved.count,
+                                      bytes: saved.values.reduce(0, +), thumb: names.first,
+                                      names: names, hashedNames: hashedNames)
                         }
                         throw CancellationError()
                     }
@@ -685,9 +749,10 @@ final class OfflineStore {
     /// they cost ~1 ms a page on the simulator and held back the next
     /// request while the main thread was busy. Returns the page's bytes.
     /// A page that has to be fetched with no API client ends the download
-    /// as a cancel, as before.
-    nonisolated private static func savePage(at dest: URL, api: BookqAPI?,
-                                             url: URL?) async throws -> Int64 {
+    /// as a cancel, as before. `dropsLate`: a page that answers after its
+    /// task was cancelled is not written.
+    nonisolated static func savePage(at dest: URL, api: BookqAPI?, url: URL?,
+                                     dropsLate: Bool = false) async throws -> Int64 {
         let fm = FileManager.default
         if fm.fileExists(atPath: dest.path) {
             return (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize)
@@ -695,6 +760,7 @@ final class OfflineStore {
         }
         guard let api, let url else { throw CancellationError() }
         let data = try await api.imageData(url: url)
+        if dropsLate { try Task.checkCancellation() }
         // Archive inner dirs (name = "sub/p1.jpg") — the leaf directory
         // alone doesn't cover them.
         try fm.createDirectory(at: dest.deletingLastPathComponent(),
@@ -742,15 +808,33 @@ final class OfflineStore {
             showToast("ダウンロード中のため削除できません")
             return
         }
+        watcher?.willDelete(path: path, leaves: leaves)
         deleting.insert(path)
         confirming.remove(path)
-        let targets = Array(ServerPathSet(leaves + [path]))
-        // The records and the directories go now, on the main actor: each
-        // directory is renamed into the trash (one rename, however many
-        // pages), so from here readers find nothing and a new download of
-        // the same path starts a fresh directory. Only the removal of the
-        // trashed trees — file I/O that grows with the work — runs off the
-        // main actor. Being synchronous, this also binds to this scope.
+        let aside = takeAway(Array(ServerPathSet(leaves + [path])))
+        let remove = removeTree
+        let epoch = scopeEpoch
+        lastDelete = Task {
+            await Task.detached(priority: .utility) {
+                for dir in aside { remove(dir) }
+            }.value
+            // A scope switch since (`scopeChanged` emptied `deleting`, and
+            // back to this scope counts too): a delete of the same path
+            // made there is not this one.
+            guard scopeEpoch == epoch else { return }
+            deleting.remove(path)
+            showToast("削除しました")
+        }
+    }
+
+    /// The records and the directories go now, on the main actor: each
+    /// directory is renamed into the trash (one rename, however many
+    /// pages), so from here readers find nothing and a new download of
+    /// the same path starts a fresh directory. Only the removal of the
+    /// trashed trees, which this returns — file I/O that grows with the
+    /// work — is to run off the main actor. Being synchronous, this also
+    /// binds to this scope.
+    private func takeAway(_ targets: [String]) -> [URL] {
         var next = records
         var trashed: [URL] = []
         try? fm.createDirectory(at: trashRoot, withIntermediateDirectories: true)
@@ -772,20 +856,7 @@ final class OfflineStore {
         records = next
         persist()
         if !removed.isEmpty { onDeleted(removed) }
-        let remove = removeTree
-        let aside = trashed
-        let epoch = scopeEpoch
-        lastDelete = Task {
-            await Task.detached(priority: .utility) {
-                for dir in aside { remove(dir) }
-            }.value
-            // A scope switch since (`scopeChanged` emptied `deleting`, and
-            // back to this scope counts too): a delete of the same path
-            // made there is not this one.
-            guard scopeEpoch == epoch else { return }
-            deleting.remove(path)
-            showToast("削除しました")
-        }
+        return trashed
     }
 
     /// A running download writes into `path` or one of `leaves`: the same
@@ -838,6 +909,72 @@ final class OfflineStore {
 
     func touchRead(leaf: String) { touchRead(leaves: [leaf]) }
 
+    // MARK: - Volumes nobody asked for
+
+    /// Records that `count` pages of `volume`, `bytes` in all, are on the
+    /// device. A volume already recorded stays whose it was.
+    func putPages(of volume: OfflineVolume, count: Int, bytes: Int64, at now: Date = Date()) {
+        guard count > 0 else { return }
+        let old = records[volume.leaf]
+        let now = Int64(now.timeIntervalSince1970 * 1000)
+        let new = LeafRecord(
+            folder: volume.leaf, pageCount: volume.names.count, cachedCount: count,
+            bytes: bytes, thumb: volume.names.first, names: volume.names,
+            addedAt: old?.addedAt ?? now, lastReadAt: old?.lastReadAt ?? now,
+            hashedNames: volume.hashedNames.isEmpty ? nil : volume.hashedNames,
+            automatic: old == nil ? (volume.isAutomatic ? true : nil) : old?.automatic)
+        guard new != old else { return }
+        records[volume.leaf] = new
+        persist()
+    }
+
+    /// Puts pages in their places that the system fetched while the app was
+    /// away, and counts them. One that is there already is dropped.
+    func takeIn(_ pages: [(volume: OfflineVolume, name: String, file: URL)]) {
+        var next = records
+        var changed = false
+        for page in pages {
+            let volume = page.volume
+            let dest = volume.file(page.name, in: scopedRoot)
+            guard !fm.fileExists(atPath: dest.path),
+                  let size = try? page.file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size > 0,
+                  (try? fm.createDirectory(at: dest.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true)) != nil,
+                  (try? fm.moveItem(at: page.file, to: dest)) != nil else {
+                try? fm.removeItem(at: page.file)
+                continue
+            }
+            let now = nowMs()
+            var record = next[volume.leaf] ?? LeafRecord(
+                folder: volume.leaf, pageCount: volume.names.count, cachedCount: 0, bytes: 0,
+                thumb: volume.names.first, names: volume.names, addedAt: now, lastReadAt: now,
+                hashedNames: volume.hashedNames.isEmpty ? nil : volume.hashedNames,
+                automatic: volume.isAutomatic ? true : nil)
+            record.cachedCount += 1
+            record.bytes += Int64(size)
+            next[volume.leaf] = record
+            changed = true
+        }
+        guard changed else { return }
+        records = next
+        persist()
+    }
+
+    /// Takes volumes off the device that nobody asked for, without a word.
+    /// Those the user downloaded, or is downloading, stay.
+    func removeAutomatic(_ leaves: [String]) {
+        let gone = leaves.filter {
+            records[$0]?.isAutomatic != false && !hasDownloadOverlapping(path: $0, leaves: [])
+        }
+        guard !gone.isEmpty else { return }
+        let aside = takeAway(gone)
+        let remove = removeTree
+        Task.detached(priority: .utility) {
+            for dir in aside { remove(dir) }
+        }
+    }
+
     // MARK: - Confirm-delete (double-tap) + toast
 
     /// Tap on a COMPLETE button → arm confirm; second tap within 3s deletes.
@@ -865,6 +1002,20 @@ final class OfflineStore {
             _ = await MainActor.run { self?.toast = nil }
         }
     }
+}
+
+/// Told by `OfflineStore` what the user does with the volumes, before it is
+/// done.
+@MainActor
+protocol OfflineStoreWatcher: AnyObject {
+    /// A download that covers these leaves starts.
+    func downloadWillStart(_ leaves: [String])
+    func downloadEnded()
+    func willDelete(path: String, leaves: [String])
+    /// A reader is in `leaf` now.
+    func readerEntered(_ leaf: String)
+    /// The reader that was in these leaves closed.
+    func readerLeft(_ leaves: [String])
 }
 
 /// Writes the offline records (`works-v2.json`) off the main actor. One

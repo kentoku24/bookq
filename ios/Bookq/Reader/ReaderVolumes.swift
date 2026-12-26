@@ -18,14 +18,18 @@ final class ReaderVolumes {
 
     private let facts: BookFactsStore?
     private let previews: PreviewStore?
+    private let offline: OfflineStore?
     private var opened: ServerPathSet = []
     /// The chapter being read.
     private var current: String?
+    /// The chapters that were on screen.
+    private var entered: ServerPathSet = []
     private var watches: [AnyCancellable] = []
 
-    init(facts: BookFactsStore?, previews: PreviewStore?) {
+    init(facts: BookFactsStore?, previews: PreviewStore?, offline: OfflineStore? = nil) {
         self.facts = facts
         self.previews = previews
+        self.offline = offline
         watches = [
             facts?.changes.sink { [weak self] book in self?.factsChanged(book) },
             previews?.changes.sink { [weak self] in self?.onPreviews?() },
@@ -41,6 +45,7 @@ final class ReaderVolumes {
             facts?.setOnScreen(false, for: current)
         }
         current = leaf
+        if entered.insert(leaf) { offline?.watcher?.readerEntered(leaf) }
         if isOpen(leaf) {
             facts?.setOnScreen(true, for: leaf)
         } else {
@@ -61,6 +66,8 @@ final class ReaderVolumes {
         }
         opened = []
         current = nil
+        if !entered.isEmpty { offline?.watcher?.readerLeft(Array(entered)) }
+        entered = []
     }
 
     private func open(_ leaf: String, onScreen: Bool) {

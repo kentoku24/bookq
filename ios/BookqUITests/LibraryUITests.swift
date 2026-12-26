@@ -18,6 +18,14 @@ final class LibraryUITests: XCTestCase {
         UITestSupport.launch(app)
     }
 
+    /// Starts over with no reading positions on the server either: the app
+    /// keeps by itself what was read last.
+    private func launchWithNothingRead() throws {
+        app.terminate()
+        try fromServer("the positions are gone") { try await Server.forget() }
+        UITestSupport.launch(app)
+    }
+
     private func tile(_ path: String) -> XCUIElement {
         app.buttons["tile:\(path)"]
     }
@@ -168,6 +176,7 @@ final class LibraryUITests: XCTestCase {
     /// spec 7.5: with nothing downloaded (-uitestReset wipes Documents)
     /// the ダウンロード tab shows its empty state.
     func testDownloadsTabShowsEmptyState() throws {
+        try launchWithNothingRead()
         app.assertExists(tile("Series"), within: 60)
         app.tapTab("ダウンロード")
         app.assertExists(app.staticTexts["ダウンロード済みの作品はありません"],
@@ -180,6 +189,7 @@ final class LibraryUITests: XCTestCase {
     /// for what it read — one that stopped reading what it shows would
     /// keep showing the state before the download.
     func testDownloadReachesTheButtonTheMenuAndTheDownloadsTab() throws {
+        try launchWithNothingRead()
         app.assertExists(tile("Other"), within: 60)
         let button = app.buttons["offlineBtn:Other"]
         app.assertExists(button, within: 15, "download button missing")

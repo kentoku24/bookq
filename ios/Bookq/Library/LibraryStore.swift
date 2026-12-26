@@ -57,6 +57,8 @@ final class LibraryStore: ObservableObject {
     /// When the books came in (届いた順). Set post-init by AppModel; told
     /// about every tree the server answers.
     var arrivals: ArrivalDates?
+    /// The server answered with another tree.
+    var onTreeChanged: () -> Void = {}
     /// How the folder names are read: the name searches and 題名（読み順）.
     let titles: TitleReadings
     /// The order the browse levels are in (`levelItems`).
@@ -142,6 +144,7 @@ final class LibraryStore: ObservableObject {
             if treeChanged {
                 saveSnapshot()
                 brokenCheck.start()
+                onTreeChanged()
             }
         } catch {
             self.error = error.localizedDescription
@@ -791,6 +794,9 @@ struct DownloadGroup: Identifiable, Equatable {
     var completeLeaves = 0
     /// Leaves of the work, as the tree lists them, with no saved page.
     var missingLeaves = 0
+    /// Of `leaves` and `bytes`, what the app keeps by itself.
+    var automaticLeaves = 0
+    var automaticBytes: Int64 = 0
     /// By bytes: NFC and NFD spellings are two works.
     var id: String { ServerPath.key(key) }
 
@@ -808,9 +814,19 @@ struct DownloadGroup: Identifiable, Equatable {
         return "一部 \(Int((fraction * 100).rounded()))%"
     }
 
+    /// Who had the volumes saved; nil while none has a page.
+    var originText: String? {
+        if leaves.isEmpty { return nil }
+        if automaticLeaves == 0 { return "ダウンロード済み" }
+        return automaticLeaves == leaves.count ? "自動保存" : "ダウンロード済み・自動保存"
+    }
+
     struct Summary: Equatable {
         var works: Int
         var bytes: Int64
+        /// Of `bytes`, what the app keeps by itself.
+        var automaticBytes: Int64 = 0
+        var downloadedBytes: Int64 { bytes - automaticBytes }
     }
 
     /// Works with saved pages and their bytes. A download still waiting
@@ -818,7 +834,8 @@ struct DownloadGroup: Identifiable, Equatable {
     /// counted yet.
     static func summary(_ groups: [DownloadGroup]) -> Summary {
         let saved = groups.filter { $0.cachedCount > 0 }
-        return Summary(works: saved.count, bytes: saved.reduce(0) { $0 + $1.bytes })
+        return Summary(works: saved.count, bytes: saved.reduce(0) { $0 + $1.bytes },
+                       automaticBytes: saved.reduce(0) { $0 + $1.automaticBytes })
     }
     var fraction: Double {
         pageCount > 0 ? min(1, Double(cachedCount) / Double(pageCount)) : 0
@@ -845,6 +862,10 @@ struct DownloadGroup: Identifiable, Equatable {
             g.bytes += rec.bytes
             g.addedAt = max(g.addedAt, rec.addedAt)
             if rec.cachedCount >= rec.pageCount { g.completeLeaves += 1 }
+            if rec.isAutomatic {
+                g.automaticLeaves += 1
+                g.automaticBytes += rec.bytes
+            }
             groups[key] = g
         }
         for key in groups.keys {

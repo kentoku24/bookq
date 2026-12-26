@@ -157,6 +157,7 @@ private struct StorageSections: View {
             } else {
                 LabeledContent("合計", value: offlineText)
             }
+            KeptRoomPicker(config: model.config)
         }
     }
 
@@ -210,7 +211,28 @@ private struct OfflineStorageTotal: View {
 
     var body: some View {
         let summary = library.downloadSummary()
-        let size = ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file)
+        let size = Self.size(summary.bytes)
+        LabeledContent("ダウンロードした分", value: Self.size(summary.downloadedBytes))
+        LabeledContent("自動で保存した分", value: Self.size(summary.automaticBytes))
         LabeledContent("合計", value: "\(summary.works) 作品・\(size)")
+    }
+
+    private static func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+private struct KeptRoomPicker: View {
+    @ObservedObject var config: AppConfig
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        Picker("自動で置いておく量", selection: Binding(
+            get: { config.keptGigabytes },
+            set: { model.chooseKeptGigabytes($0) }
+        )) {
+            ForEach(AppConfig.keptGigabytesChoices, id: \.self) { Text("\($0) GB まで").tag($0) }
+        }
+        .accessibilityIdentifier("keptRoom")
     }
 }

@@ -61,4 +61,21 @@ final class AppConfigTests: XCTestCase {
         UserDefaults.standard.set("zzz", forKey: key)
         XCTAssertEqual(AppConfig().sort, .title)
     }
+
+    func testRoomLimitPersistsAndFallsBackToFour() {
+        let key = AppConfig.keptGigabytesKey
+        let before = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertEqual(AppConfig().keptGigabytes, 4)
+        XCTAssertEqual(AppConfig().keptBytes, 4_000_000_000)
+        AppConfig().keptGigabytes = 8
+        XCTAssertEqual(AppConfig().keptGigabytes, 8)
+        XCTAssertEqual(AppConfig().keptBytes, 8_000_000_000)
+        for stored in [3, 0, -1, 64] {
+            UserDefaults.standard.set(stored, forKey: key)
+            XCTAssertEqual(AppConfig().keptGigabytes, 4, "\(stored)")
+        }
+        XCTAssertEqual(AppConfig.keptGigabytesChoices, [1, 2, 4, 8, 16, 32])
+    }
 }

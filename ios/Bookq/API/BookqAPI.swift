@@ -510,6 +510,16 @@ final class BookqAPI: Sendable {
         }
     }
 
+    /// The request for a page, signed in as of now, for the system to send
+    /// when it sees fit (`Courier`). Throws where `send` would.
+    func pageRequest(folder: String, name: String, original: Bool) throws -> URLRequest {
+        var req = URLRequest(url: pageURL(folder: folder, name: name, original: original))
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 300
+        try authorize(&req)
+        return req
+    }
+
     // MARK: - Reading position / visibility
 
     /// GET /api/v1/reading-positions — `{positions[]}` newest-first;

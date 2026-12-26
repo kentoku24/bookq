@@ -32,6 +32,18 @@ final class AppConfig: ObservableObject {
         set { browseSort = newValue.rawValue }
     }
 
+    /// How much the volumes may take that the app keeps by itself, in GB.
+    @AppStorage(AppConfig.keptGigabytesKey) private var storedKeptGigabytes: Int = 4
+    nonisolated static let keptGigabytesKey = "keptGigabytes"
+    static let keptGigabytesChoices = [1, 2, 4, 8, 16, 32]
+
+    var keptGigabytes: Int {
+        get { Self.keptGigabytesChoices.contains(storedKeptGigabytes) ? storedKeptGigabytes : 4 }
+        set { storedKeptGigabytes = newValue }
+    }
+
+    var keptBytes: Int64 { Int64(keptGigabytes) * 1_000_000_000 }
+
     var baseURL: URL? {
         let s = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }

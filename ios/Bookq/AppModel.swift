@@ -73,6 +73,13 @@ final class AppModel: ObservableObject {
         if sort == .added { arrivals.chosen() }
     }
 
+    /// How much the volumes may take that the app keeps by itself; what is
+    /// too much now goes at once.
+    func chooseKeptGigabytes(_ gigabytes: Int) {
+        config.keptGigabytes = gigabytes
+        autoKeeper?.replan()
+    }
+
     func browseAnchor(level: String) -> BrowseScrollAnchor? {
         browseScroll.anchor(level: level, scope: browseScope)
     }
@@ -132,7 +139,10 @@ final class AppModel: ObservableObject {
             apiProvider: { [weak self] in self?.api },
             scopeProvider: { [weak self] in self?.browseScope ?? "anon|anon" },
             cacheDir: visibilityCache)
-        store.onJudged = { [weak self] in self?.closeWhatIsHidden() }
+        store.onJudged = { [weak self] in
+            self?.closeWhatIsHidden()
+            self?.autoKeeper?.judged()
+        }
         return store
     }()
     /// Asks before a folder is hidden or shown again.
@@ -158,6 +168,11 @@ final class AppModel: ObservableObject {
         token: { [weak self] in self?.auth.tokenBox.token },
         persistKey: { [weak self] in
             "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
+    /// The volumes the device keeps without being asked, and what fetches on
+    /// after the app has left the screen. From the first server on.
+    private(set) var autoKeeper: AutoKeeper?
+    private(set) var courier: Courier?
+    private var onlineWatch: AnyCancellable?
     private(set) var api: BookqAPI?
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
@@ -189,11 +204,21 @@ final class AppModel: ObservableObject {
     private let network: URLSessionConfiguration
     /// Where the hidden list is kept; nil = the app's own place.
     private let visibilityCache: URL?
+    private let device: any DeviceState
+    private let transfers: (any PageTransfers)?
 
-    /// Both injectable for tests.
-    init(network: URLSessionConfiguration = .default, visibilityCache: URL? = nil) {
+    /// The app's own, with the system's transfers. The system can start the
+    /// app only to tell about those, before there is a window.
+    static let shared = AppModel(device: SystemDevice(), transfers: BackgroundTransfers())
+
+    /// Injectable for tests. Without a `device` nothing is fetched unasked,
+    /// without `transfers` nothing while the app is away.
+    init(network: URLSessionConfiguration = .default, visibilityCache: URL? = nil,
+         device: (any DeviceState)? = nil, transfers: (any PageTransfers)? = nil) {
         self.network = network
         self.visibilityCache = visibilityCache
+        self.device = device ?? UnknownDevice()
+        self.transfers = transfers
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -251,6 +276,37 @@ final class AppModel: ObservableObject {
         previews.follow(offline)
     }
 
+    private func startKeeping() {
+        guard autoKeeper == nil else { return }
+        let keeper = AutoKeeper(.init(
+            api: { [weak self] in self?.api },
+            library: { [weak self] in self?.library },
+            offline: offline, progress: progress, visibility: visibility,
+            facts: bookFacts, previews: previews, device: device,
+            isReady: { [weak self] in self?.phase == .ready },
+            isOnline: { [weak self] in self?.online.isOnline ?? false },
+            limit: { [weak self] in self?.config.keptBytes ?? 0 },
+            originalImages: { [weak self] in self?.config.originalImages ?? false }))
+        autoKeeper = keeper
+        offline.watcher = keeper
+        courier = Courier(.init(
+            api: { [weak self] in self?.api },
+            offline: offline, keeper: keeper, device: device, transfers: transfers,
+            time: BackgroundTime(),
+            isReady: { [weak self] in self?.phase == .ready },
+            isOnline: { [weak self] in self?.online.isOnline ?? false },
+            refresh: { [weak self] in _ = await self?.auth.refreshAccessToken() },
+            originalImages: { [weak self] in self?.config.originalImages ?? false }))
+        onlineWatch = online.$state.map { $0 == .online }.removeDuplicates().dropFirst()
+            .sink { [weak self] _ in
+                // Told before the state is set.
+                Task {
+                    self?.autoKeeper?.replan()
+                    self?.courier?.resumeDownloads()
+                }
+            }
+    }
+
     /// `BOOKQ_SERVER_URL` env var or `-serverURL <url>` argv pair, or nil.
     static func injectedServerURL() -> String? {
         if let e = ProcessInfo.processInfo.environment["BOOKQ_SERVER_URL"]?
@@ -299,7 +355,8 @@ final class AppModel: ObservableObject {
                 || key.hasPrefix(ReaderNotesStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
-                || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
+                || key == "originalImages" || key == "browseLayout" || key == "browseSort"
+                || key == AppConfig.keptGigabytesKey {
                 defaults.removeObject(forKey: key)
             }
         }
@@ -424,9 +481,11 @@ final class AppModel: ObservableObject {
         library.offline = offline
         library.online = online
         library.arrivals = arrivals
+        library.onTreeChanged = { [weak self] in self?.autoKeeper?.treeChanged() }
         library.titles.changed = { [weak self] in self?.search.matchFoldersAgain() }
         library.pollingSuspended = isReaderPresented
         self.library = library
+        startKeeping()
         syncImageScope()
         progress.attach(ProgressSync(api: api))
         notes.attach(ReaderStateSync(api: api))
@@ -608,6 +667,7 @@ final class AppModel: ObservableObject {
         isReaderPresented = presented
         library?.pollingSuspended = presented
         readerPresentedChanges.send(presented)
+        if !presented { autoKeeper?.replan() }
     }
 
     /// One-line toast; a newer notice replaces the older one and restarts
@@ -640,6 +700,7 @@ final class AppModel: ObservableObject {
             await search.loadFacets()
             if search.active { await search.search() }
             await progress.syncWithServer()
+            autoKeeper?.replan()
         }
         Task { await notes.syncWithServer() }
     }
@@ -802,6 +863,7 @@ final class AppModel: ObservableObject {
     /// slow first response cannot serve another server's downloads or
     /// hidden-root set.
     func serverURLChanged() {
+        courier?.signedOut()
         auth.logout()
         closeReaderOfAnotherOwner()
         browseScroll.clear()
@@ -819,6 +881,7 @@ final class AppModel: ObservableObject {
     /// `navPath` are kept: re-login returns `phase` to `.ready` and the
     /// still-set `openReader` re-presents the reader at its saved page.
     func sessionDidExpire() {
+        courier?.signedOut()
         guard phase == .ready else { return }
         // "Read from the start" applied to the open that just happened;
         // the re-presented reader resumes where the user actually got to
@@ -861,6 +924,7 @@ final class AppModel: ObservableObject {
         // off the screen still saves, to the account it was opened under.
         guard phase == .ready else { return }
         await progress.syncWithServer()
+        autoKeeper?.replan()
     }
 
     func didLogin() {
@@ -890,6 +954,7 @@ final class AppModel: ObservableObject {
     }
 
     func logout() {
+        courier?.signedOut()
         auth.logout()
         browseScroll.clear()
         // Drop decoded images and abort in-flight fetches — nothing

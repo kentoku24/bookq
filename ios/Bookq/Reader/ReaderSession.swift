@@ -266,7 +266,8 @@ final class ReaderSession {
         notesScope = deps.notes?.scope
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
-        volumes = ReaderVolumes(facts: deps.bookFacts, previews: deps.previews)
+        volumes = ReaderVolumes(facts: deps.bookFacts, previews: deps.previews,
+                                offline: deps.offline)
         volumes.onFacts = { [weak self] in self?.adoptFacts($0) }
         volumes.onPreviews = { [weak self] in
             guard let self, !self.closed else { return }
