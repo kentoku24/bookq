@@ -59,16 +59,21 @@ final class ReaderNewsTests: XCTestCase {
         }
     }
 
+    private func book(_ name: String) -> [String: Any] {
+        ["name": name, "type": "folder",
+         "children": (1...3).map { ["name": "p\($0).png", "type": "image"] }]
+    }
+
     /// The server from now on. `hidden` nil: it cannot say.
-    private func serve(hidden: [String]?, otherReadAt ts: Int) {
-        func book(_ name: String) -> [String: Any] {
-            ["name": name, "type": "folder",
-             "children": (1...3).map { ["name": "p\($0).png", "type": "image"] }]
-        }
+    private func serve(hidden: [String]?, otherReadAt ts: Int, nodes: [[String: Any]]? = nil) {
         let answers = [
             "/api/v1/version": StubURLProtocol.json(["version": "1"]),
             "/api/v1/tree": StubURLProtocol.json(
-                ["kind": "tree", "nodes": [book("Long"), book("Other")], "generation": 1]),
+                ["kind": "tree", "nodes": nodes ?? [book("Long"), book("Other")], "generation": 1]),
+            // Asked about archives that hold no page.
+            "/api/v1/works": StubURLProtocol.json(["works": [["id": "w", "title": "W", "books": [
+                ["path": "S/B.zip", "label": "B", "kind": "volume", "pages": 0],
+            ]]]]),
             Self.visibilityPath: hidden.map {
                 StubURLProtocol.json(["owner": Self.owner, "revision": ts, "hiddenRoots": $0])
             } ?? StubURLProtocol.json([:], status: 500),
@@ -83,6 +88,38 @@ final class ReaderNewsTests: XCTestCase {
             if path == slow { try? await Task.sleep(for: .milliseconds(100)) }
             return answers[path] ?? none
         }
+    }
+
+    /// The library with S (A, a broken B, C, a hidden D) and T (E, F).
+    private func serveVolumes() async throws {
+        func folder(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
+            ["name": name, "type": "folder", "children": children]
+        }
+        let broken: [String: Any] = ["name": "B.zip", "type": "folder", "archive": true,
+                                     "children": [Any]()]
+        serve(hidden: ["S/D"], otherReadAt: 1, nodes: [
+            folder("S", [book("A"), broken, book("C"), book("D")]), folder("T", [book("E"), book("F")]),
+        ])
+        let library = try XCTUnwrap(model.library)
+        await library.load(force: true)
+        await library.brokenCheck.running?.value
+        XCTAssertTrue(library.isBroken("S/B.zip"))
+        await model.visibility.refresh(afterChange: true)
+        XCTAssertTrue(model.visibility.isHidden("S/D"))
+    }
+
+    /// What `openReader` asks for, as `ReaderScreen` opens it.
+    private func presented() async throws -> ReaderSession {
+        guard case .solo(let path, let fromStart)? = model.openReader else {
+            throw URLError(.resourceUnavailable)
+        }
+        let session = ReaderSession(path: path, deps: .init(model: model),
+                                    prefs: ReaderPreferences(defaults: defaults),
+                                    startFromBeginning: fromStart,
+                                    hop: model.takeReaderHop(to: path))
+        await session.load(viewport: CGSize(width: 390, height: 844))
+        XCTAssertEqual(session.loadState, .ready)
+        return session
     }
 
     /// `Long` in the reader, as `ReaderScreen` opens it.
@@ -127,6 +164,76 @@ final class ReaderNewsTests: XCTestCase {
 
     func testABookHiddenElsewhereIsNotNamedOnceOnlineAgain() async throws {
         try await check({ model.onlineRecovered() }, "online again")
+    }
+
+    /// The 札 leads to another volume, then to another book: the reader goes
+    /// on in the volumes around that place, past the broken B, and nothing
+    /// tells that S has a hidden D.
+    func testWhereTheOfferLeadsTheReadingGoesOn() async throws {
+        try await serveVolumes()
+        model.openReader = .solo(path: "S/A", fromStart: false)
+        func volumes(_ s: ReaderSession) -> [String]? { s.work?.chapters.map(\.name) }
+
+        let s = try await presented()
+        XCTAssertEqual(volumes(s), ["A", "C"])
+        s.turn(.next)
+        model.progress.mergeRemote(path: "S/C", page: 1, total: 3, ts: 5000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: C 2ページへ")
+        s.followElsewhere()
+        XCTAssertEqual(s.chapterTitle, "C")
+        XCTAssertEqual(s.counterText, "2 / 3")
+        XCTAssertEqual(s.chapterBanner, "C", "gone to, not turned to")
+        s.turn(.previous)
+        s.turn(.previous)
+        XCTAssertEqual(s.chapterBanner, "A（B.zipは開けません）")
+        for _ in 0..<4 { s.turn(.next) }
+        XCTAssertEqual(s.ending?.lines, ["Cまで読みました", "続きが届いたら、棚のこの作品に並びます",
+                                         "もう一度めくると棚に戻ります"])
+
+        model.progress.mergeRemote(path: "T/F", page: 0, total: 3, ts: 9000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: T F 1ページへ")
+        s.followElsewhere()
+        XCTAssertEqual(model.openReader, .solo(path: "T/F", fromStart: false))
+        let other = try await presented()
+        XCTAssertEqual(volumes(other), ["E", "F"])
+        XCTAssertEqual(other.chapterTitle, "F")
+        XCTAssertEqual(other.wayBack?.text, "S C 3ページへ戻る")
+        for _ in 0..<3 { other.turn(.next) }
+        XCTAssertEqual(other.ending?.title, "Fまで読みました")
+        other.close()
+    }
+
+    /// The session ends in a later volume than the one that was opened. The
+    /// same person signs in again and is where the reading was.
+    func testAnExpiredSessionComesBackToTheVolumeBeingRead() async throws {
+        try await serveVolumes()
+        model.openReader = .solo(path: "S/A", fromStart: true)
+        let s = try await presented()
+        for _ in 0..<4 { s.turn(.next) }
+        XCTAssertEqual(s.chapterTitle, "C")
+        XCTAssertEqual(s.counterText, "2 / 3")
+        XCTAssertEqual(model.openReader, .solo(path: "S/A", fromStart: true),
+                       "another one would be another reader")
+
+        model.sessionDidExpire()
+        XCTAssertEqual(model.phase, .login)
+        s.close()
+        model.didLogin()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertEqual(model.openReader, .solo(path: "S/C", fromStart: false))
+        let again = try await presented()
+        XCTAssertEqual(again.chapterTitle, "C")
+        XCTAssertEqual(again.counterText, "2 / 3")
+        again.turn(.next)
+        again.close()
+        XCTAssertEqual(model.progress.entries["S/C"]?.page, 2)
+        XCTAssertEqual(model.progress.entries["S/A"]?.page, 2)
+
+        // The next book is another matter.
+        model.closeSoloReader()
+        model.openReader = .solo(path: "T/E", fromStart: false)
+        model.sessionDidExpire()
+        XCTAssertEqual(model.openReader, .solo(path: "T/E", fromStart: false))
     }
 
     /// The hidden list could not be had when the news came: it is named, or

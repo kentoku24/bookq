@@ -594,20 +594,85 @@ final class ReaderUITests: XCTestCase {
         expectCounter("3 / 3")
     }
 
-    /// A turn past the last page brings up the end card, and its 閉じる
-    /// closes the book. The pause is the card's own: it takes no tap that
-    /// may still belong to the page turns (`TapBurstGuard`). ("Other" has
-    /// one page, so its synced position is page 1 whatever happens here.)
-    func testEndCardClosesTheBook() throws {
+    // MARK: - Volume after volume, and the end
+
+    private var endFace: XCUIElement { element("readerEndFace") }
+
+    func testLastPageTurnsIntoTheNextVolume() throws {
+        try startOver()
+        openVol1Reader()
+        expectCounter("1 / 3")
+        for page in 2...3 {
+            tap(atX: 0.05)
+            expectCounter("\(page) / 3")
+        }
+        tap(atX: 0.05)
+        expectCounter("1 / 2")
+        XCTAssertFalse(endFace.exists)
+        tap(atX: 0.95)
+        expectCounter("3 / 3")
+    }
+
+    /// A one-page book. The taps of a burst that began on its page do not
+    /// close it, and every way of turning leads to the end face and back.
+    func testTheEndFaceClosesOnlyAfterAPause() throws {
+        try startOver()
         app.assertExists(tile("Other"), within: 60)
         tile("Other").tap()
-        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
-        tap(atX: 0.05)
-        let close = app.buttons["readerEndCloseBtn"]
-        app.assertExists(close, within: 10, "no end card after the last page")
+        expectCounter("1 / 1", timeout: 60)
+
+        let edge = CGPoint(x: app.frame.width * 0.05, y: app.frame.height / 2)
+        try Fingers.drum([edge], count: 4, every: 0.12).perform()
+        app.assertExists(endFace, within: 10, "no end face after the last page")
+        XCTAssertTrue(endFace.label.hasPrefix("Otherを読み終えました"), endFace.label)
+        // Longer than closing the reader takes.
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertTrue(endFace.exists, "the burst closed the book")
+
+        app.swipeLeft()
+        app.assertGone(endFace, within: 10, "a swipe did not lead back to the page")
+        expectCounter("1 / 1")
+        app.swipeRight()
+        app.assertExists(endFace, within: 10, "a swipe did not reach the end face")
+
+        app.typeKey(.rightArrow, modifierFlags: [])
+        app.assertGone(endFace, within: 10, "a key did not lead back to the page")
+        app.typeKey(.leftArrow, modifierFlags: [])
+        app.assertExists(endFace, within: 10, "a key did not reach the end face")
         RunLoop.current.run(until: Date().addingTimeInterval(1))
-        close.tap()
-        app.assertExists(tile("Other"), within: 15, "閉じる did not close the reader")
+        app.typeKey(.leftArrow, modifierFlags: [])
+        app.assertExists(tile("Other"), within: 15, "the turn did not lead to the shelf")
+        app.assertGone(endFace, within: 10)
+    }
+
+    /// 第2巻 and 第4巻 are files of 0 bytes, 第1巻 has three pages and
+    /// 第3巻 two.
+    func testReadingOnPastDamagedVolumes() throws {
+        try startOver()
+        let folder = "Series/y-damaged"
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile(folder), within: 30)
+        tile(folder).tap()
+        for name in ["第2巻.zip", "第4巻.zip"] {
+            let marked = app.buttons.matching(NSPredicate(
+                format: "identifier == %@ AND value == %@", "tile:\(folder)/\(name)",
+                "ファイルが壊れていて開けません")).firstMatch
+            app.assertExists(marked, within: 30, "\(name) does not say that it is damaged")
+        }
+        tile("\(folder)/第1巻.zip").tap()
+        expectCounter("1 / 3", timeout: 60)
+
+        for _ in 0..<3 { tap(atX: 0.05) }
+        let third = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == 'readerPager' AND value CONTAINS %@", "第3巻.zip")).firstMatch
+        app.assertExists(third, within: 15, "the third turn did not reach 第3巻")
+        expectCounter("1 / 2")
+
+        for _ in 0..<2 { tap(atX: 0.05) }
+        app.assertExists(endFace, within: 10, "no end face after the last volume")
+        XCTAssertTrue(endFace.label.contains("第3巻.zipまで読みました"), endFace.label)
+        XCTAssertTrue(endFace.label.contains("第4巻.zipはファイルが壊れていて開けません"), endFace.label)
     }
 
     /// Web commit rule (`PagerStrip.releaseSpread`): a slow drag of about a
@@ -920,10 +985,9 @@ final class ReaderUITests: XCTestCase {
         try Display.waitForDark(comparedTo: awake, within: Self.untilDark, "did not go dark again")
         app.typeKey(.leftArrow, modifierFlags: [])
         app.typeKey(.leftArrow, modifierFlags: [])
-        let endCard = element("readerEndCard")
-        XCTAssertFalse(endCard.waitForExistence(timeout: 2), "the first key turned the page too")
+        // Had the first key turned the page too, this would be the next volume.
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
         expectCounter("3 / 3")
-        XCTAssertFalse(endCard.exists)
     }
 
     /// The page list lies over the pager and has keys of its own.
@@ -971,8 +1035,9 @@ final class ReaderUITests: XCTestCase {
         try Display.waitForDark(comparedTo: bright, within: Self.untilDark, "never went dark")
         tap(atX: 0.15)
         tap(atX: 0.15)
+        // Had the first touch turned the page too, this would be the next volume.
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
         expectCounter("3 / 3")
-        XCTAssertFalse(element("readerEndCard").exists, "the first touch turned the page too")
     }
 
     // MARK: - Long pages

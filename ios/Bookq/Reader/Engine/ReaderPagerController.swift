@@ -288,7 +288,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// finger, and gating on that made every tap turn an instant cut. Nor
     /// `isDragging` alone: it is true until a released swipe has landed, and
     /// still true as a tap that slipped a little lifts.
-    private var isStripHeld: Bool {
+    var isStripHeld: Bool {
         pagerScrollView.isDragging && !pagerScrollView.isDecelerating
             && !tapRecognizer.isReleasing
     }
@@ -863,6 +863,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         guard !session.spentOnWaking(), session.loadState == .ready else { return }
         session.turn(intent)
         updateAccessibility()
+        // The end face speaks for itself.
+        guard !session.endReached else { return }
         UIAccessibility.post(notification: .pageScrolled,
                              argument: pagerScrollView.accessibilityLabel)
     }
@@ -1028,17 +1030,10 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     /// catches a decelerating strip has ~0 velocity, so such a tap still
     /// counts, and so does one beside the finger that flicks.
     private func isFlicking(at point: CGPoint) -> Bool {
-        var flicked = [pagerScrollView.panGestureRecognizer, zoomScrollView.panGestureRecognizer]
-            .filter { abs($0.velocity(in: $0.view).x) > Self.flickVelocity }
-        if let pan = currentStripView?.scrollView.panGestureRecognizer,
-           abs(pan.velocity(in: pan.view).y) > Self.flickVelocity {
-            flicked.append(pan)
-        }
-        return flicked.contains { pan in
-            let finger = pan.location(in: rootView)
-            return [.began, .changed, .ended].contains(pan.state)
-                && hypot(finger.x - point.x, finger.y - point.y) <= TapTracker<UITouch>.slop
-        }
+        [pagerScrollView, zoomScrollView].contains {
+            $0.panGestureRecognizer.isFlicked(along: \.x, byFingerAt: point, in: rootView)
+        } || currentStripView?.scrollView.panGestureRecognizer
+            .isFlicked(along: \.y, byFingerAt: point, in: rootView) == true
     }
 
     /// Pinch-in to the overview, judged on the absolute scale from where
@@ -1101,16 +1096,18 @@ extension ReaderPagerController: UIScrollViewDelegate {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragStartOffset = scrollView.contentOffset
         guard scrollView === pagerScrollView else { return }
+        // One that tapped a moving strip is told of here only as it lifts,
+        // after its turn has set out: that turn keeps the strip.
+        let isHeld = !tapRecognizer.isReleasing
         // Before the hand-over below, which is no turn back.
-        session.engineWillBeginDragging()
+        if isHeld { session.engineWillBeginDragging() }
         PerfMonitor.shared?.stripMoved()
         // The finger takes over a programmatic turn mid-flight: the session
         // already points at the chase target, so measure the hand-over
         // against it and pull the session back if the strip is short of it.
         // The target stands (`landing`) until the finger drags: it may only
-        // be tapping. One that tapped a moving strip is told of here only as
-        // it lifts, after its turn has set out: that turn keeps the strip.
-        if let target = chase?.target, !tapRecognizer.isReleasing {
+        // be tapping.
+        if isHeld, let target = chase?.target {
             stopChase()
             reportedSpread = target
             reportNearestSpread()
@@ -1122,6 +1119,11 @@ extension ReaderPagerController: UIScrollViewDelegate {
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
         if scrollView === pagerScrollView {
             commitPagerRelease(velocity: velocity, targetContentOffset: targetContentOffset)
+            if isReleasedPastTheEnd {
+                // Once the drag is over: the strip may grow for the turn,
+                // and the landing above is one of the strip as it is.
+                Task { @MainActor [weak self] in self?.session.turn(.next, pastStrip: true) }
+            }
             return
         }
         guard scrollView === zoomScrollView, zoomed else { return }
@@ -1170,6 +1172,16 @@ extension ReaderPagerController: UIScrollViewDelegate {
         let spread = strip.nearestSpread(atOffsetX: targetContentOffset.pointee.x)
         landing = spread
         report(spread)
+    }
+
+    /// The swipe was let go past the last spread, by the same rule. Judged
+    /// by the finger: beyond its end the strip moves only part of the way.
+    private var isReleasedPastTheEnd: Bool {
+        let pan = pagerScrollView.panGestureRecognizer
+        return chase == nil && !zoomed && strip.releaseLeavesBook(
+            startOffsetX: dragStartOffset.x,
+            offsetX: dragStartOffset.x - pan.translation(in: rootView).x,
+            velocityX: -pan.velocity(in: rootView).x)
     }
 
     /// Opt-in measurement: a released swipe that lands on another spread
@@ -1297,19 +1309,25 @@ final class PagerScrollView: UIScrollView {
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
-        let rtl = readingDirection == .rightToLeft
-        let intent: TapIntent
-        switch direction {
-        case .next: intent = .next
-        case .previous: intent = .previous
-        // Content scrolling left reveals what lies to the left: the next
-        // spread in a right-to-left book.
-        case .left: intent = rtl ? .next : .previous
-        case .right: intent = rtl ? .previous : .next
-        default: return false
-        }
+        guard let intent = TapIntent(direction, in: readingDirection) else { return false }
         onAccessibilityTurn?(intent)
         return true
+    }
+}
+
+extension TapIntent {
+    /// The turn a three-finger scroll of VoiceOver asks for.
+    init?(_ scroll: UIAccessibilityScrollDirection, in reading: ReadingDirection) {
+        let rtl = reading == .rightToLeft
+        switch scroll {
+        case .next: self = .next
+        case .previous: self = .previous
+        // Content scrolling left reveals what lies to the left: the next
+        // spread in a right-to-left book.
+        case .left: self = rtl ? .next : .previous
+        case .right: self = rtl ? .previous : .next
+        default: return nil
+        }
     }
 }
 

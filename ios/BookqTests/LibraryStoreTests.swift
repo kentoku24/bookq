@@ -1081,6 +1081,39 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(s.isBroken("S/第2巻.zip"))
     }
 
+    /// S holds A, a broken B, a hidden C, and D.
+    func testReadingOrderFollowsTheLibrary() async {
+        StubLibrary(tree: [("S/A", 2), ("S/B", 0), ("S/C", 2), ("S/D", 2)],
+                    works: ["S/A": 2, "S/B": 0, "S/D": 2]).serve()
+        let s = LibraryStore(api: api())
+        s.visibility = visibilityStore(hiding: ["S/C"])
+        await s.loadAndCheck()
+        XCTAssertTrue(s.isBroken("S/B"))
+        func paths() -> [String] { s.readingOrder(for: "S/A").chapters.map(\.fullPath) }
+        func skipped(_ from: String, _ to: String) -> [String] {
+            s.readingOrder(for: "S/A").skipped(between: from, and: to)
+        }
+        XCTAssertEqual(paths(), ["S/A", "S/D"])
+        XCTAssertEqual(skipped("S/A", "S/D"), ["B"])
+
+        s.visibility?.showAll = true
+        XCTAssertEqual(paths(), ["S/A", "S/C", "S/D"])
+        XCTAssertEqual(skipped("S/A", "S/C"), ["B"])
+        XCTAssertEqual(skipped("S/C", "S/D"), [])
+
+        // Offline, with no list of hidden folders kept: only then is C
+        // taken for visible. What is not on the device stays in the order.
+        s.visibility = VisibilityStore(apiProvider: { nil }, cacheDir:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        XCTAssertEqual(paths(), ["S/A"], "online the list may still come")
+        s.offline = offlineStore()
+        s.online = OnlineStatusStore(apiProvider: { nil })
+        s.offline?.testPut(leafRec("S/A"))
+        XCTAssertEqual(paths(), ["S/A", "S/C", "S/D"])
+        XCTAssertEqual(skipped("S/A", "S/C"), ["B"])
+    }
+
     func testSearchResultsCarryTheBrokenMark() async {
         let volumes = ["S/第1巻.zip", "S/第2巻.zip", "S/第3巻.zip"]
         StubLibrary.shelf(volumes, broken: ["S/第2巻.zip"]).serve()

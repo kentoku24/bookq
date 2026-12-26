@@ -93,14 +93,22 @@ final class LongStripReading {
 
     /// How deep the reader is in what is shown of the page being read; nil
     /// unless it is a strip.
-    var depth: Double? {
-        guard let onPage = depthOnPage else { return nil }
+    var depth: Double? { depth(ofPage: page) }
+
+    /// The same on the whole page, for whoever shows or keeps that.
+    var depthOnPage: Double? { depthOnPage(ofPage: page) }
+
+    /// `depth`, also of the page the reader went away from in a turn that has
+    /// not come to rest yet; nil for any other.
+    func depth(ofPage page: Int) -> Double? {
+        guard let onPage = depthOnPage(ofPage: page) else { return nil }
         return layout(ofPage: page)?.crop.heightShown(ofPage: onPage)
     }
 
-    /// The same on the whole page, for whoever shows or keeps that.
-    var depthOnPage: Double? {
-        guard let strip = layout(ofPage: page) else { return nil }
+    func depthOnPage(ofPage page: Int) -> Double? {
+        guard page == self.page || page == departed?.page,
+              let strip = layout(ofPage: page) else { return nil }
+        let place = place(ofPage: page)
         guard case .depth(let depth) = place else {
             return strip.depthOnPage(atOffset: offset(of: place, on: strip))
         }

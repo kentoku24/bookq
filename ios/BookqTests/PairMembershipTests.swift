@@ -127,6 +127,71 @@ final class PairMembershipTests: XCTestCase {
         XCTAssertTrue(model.showsPairedReader)
     }
 
+    /// The app starts with a sign-in the server turns down, and there is no
+    /// network to renew it. The book opened meanwhile, by now in its second
+    /// volume, and the seat wait for the same person.
+    func testALaunchThatEndsAtTheSignInKeepsBookAndSeat() async throws {
+        try await bench.startReading(as: .follower)
+        let volumes = ["A", "B"].map { name -> [String: Any] in
+            ["name": name, "type": "folder",
+             "children": (1...2).map { ["name": "p\($0).png", "type": "image"] }]
+        }
+        let tree = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [
+            ["name": "S", "type": "folder", "children": volumes],
+        ]])
+        let gate = AsyncGate(), png = PairBench.pagePNG
+        StubURLProtocol.asyncHandler = { request in
+            switch request.url?.path {
+            case "/api/v1/tree":
+                return tree
+            case "/api/v1/version":
+                await gate.wait()
+                return .init(status: 401, body: Data())
+            default:
+                return PairBench.answer(request, hidden: [], page: 200, png: png)
+            }
+        }
+        StubURLProtocol.isUnanswered = { $0.url?.path == "/api/v1/auth/token" }
+        StubURLProtocol.requests = []
+        let launch = Task { await bench.relaunch() }
+        let isProbing = await eventually { StubURLProtocol.hits(path: "api/v1/version") > 0 }
+        XCTAssertTrue(isProbing)
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertNotNil(bench.savedSeat)
+
+        await model.library?.load()
+        model.online.reportSuccess()
+        model.openWork("S/A")
+        XCTAssertEqual(model.openReader, .solo(path: "S/A", fromStart: false))
+        let suite = "PairMembershipTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let reader = ReaderSession(path: "S/A", deps: .init(model: model),
+                                   prefs: ReaderPreferences(defaults: defaults))
+        await reader.load(viewport: CGSize(width: 390, height: 844))
+        reader.turn(.next)
+        reader.turn(.next)
+        XCTAssertEqual(reader.chapterTitle, "B")
+
+        gate.resume()
+        await launch.value
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/auth/token"), 1)
+        XCTAssertEqual(model.phase, .login)
+        XCTAssertEqual(model.openReader, .solo(path: "S/B", fromStart: false))
+        XCTAssertNotNil(bench.savedSeat)
+        XCTAssertEqual(exchange.heard("RESUME", "LEAVE").count, 0)
+        reader.close()
+
+        StubURLProtocol.isUnanswered = nil
+        StubURLProtocol.asyncHandler = nil
+        bench.signIn("a@x.jp")
+        XCTAssertEqual(model.openReader, .solo(path: "S/B", fromStart: false))
+        try await bench.acceptResume()
+        let isBack = await eventually { self.pair.isLive }
+        XCTAssertTrue(isBack)
+        XCTAssertEqual(pair.role, .follower)
+    }
+
     // MARK: Leaving
 
     func testSigningOutLeavesThePair() async throws {

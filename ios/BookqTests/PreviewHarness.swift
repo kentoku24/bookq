@@ -382,14 +382,20 @@ final class PreviewHarness {
 
     /// Opens `path` of a library with the server's chapters, laid out in
     /// portrait. Turns jump, so each step of a test is deterministic.
+    /// `isThere`: which of its volumes the shelf has by now, to read on into.
     func openReader(_ path: String, withPreviews: Bool = true, scale: CGFloat = 2,
-                    originalImages: Bool = false, external: ExternalDisplayStore? = nil)
+                    originalImages: Bool = false, external: ExternalDisplayStore? = nil,
+                    isThere: ((String) -> Bool)? = nil)
         async throws -> (ReaderSession, ReaderPagerController) {
+        let tree = tree()
         let session = ReaderSession(
             path: path,
-            deps: .init(api: api, tree: tree(), progress: progress, offline: offline,
+            deps: .init(api: api, tree: tree, progress: progress, offline: offline,
                         originalImages: originalImages, external: external, pipeline: pipeline,
-                        bookFacts: facts, previews: withPreviews ? previews : nil),
+                        bookFacts: facts, previews: withPreviews ? previews : nil,
+                        readingOrder: { path in
+                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
+                        }),
             prefs: prefs)
         session.setDisplayScale(scale)
         let controller = ReaderPagerController(session: session, onClose: {})

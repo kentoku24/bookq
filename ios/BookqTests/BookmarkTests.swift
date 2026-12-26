@@ -116,6 +116,22 @@ final class BookmarkTests: XCTestCase {
         session.close()
     }
 
+    /// The face after the last page covers it, and is no page itself.
+    func testTheEndFaceTakesNoBookmark() async {
+        notes.set([(key("p03"), .object([:]))])
+        let session = await opened("Other", viewport: Self.portrait)
+        session.goTo(page: 3, animated: false)
+        XCTAssertTrue(session.isSpreadBookmarked)
+        session.turn(.next)
+        XCTAssertTrue(session.endReached)
+        XCTAssertFalse(session.isSpreadBookmarked)
+        session.toggleBookmark()
+        XCTAssertEqual(marked, [key("p03")])
+        session.turn(.previous)
+        XCTAssertTrue(session.isSpreadBookmarked)
+        session.close()
+    }
+
     func testBookmarkingDoesNotTouchTheReadingPosition() async throws {
         StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
         progress.mergeRemote(path: "Other", page: 2, total: 4, ts: 1000)

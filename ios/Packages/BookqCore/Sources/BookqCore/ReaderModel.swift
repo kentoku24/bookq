@@ -245,6 +245,26 @@ public struct ReaderWork: Equatable {
         return work.rebuildSpreads(offset: spreadOffset)
     }
 
+    /// The same work read on into `more` chapters after its last. Every page
+    /// it already has keeps its index and its spread.
+    public func appending(_ more: [ReaderChapter], spreadOffset: Int) -> ReaderWork {
+        // As in `assemble`: a chapter opens a pair.
+        let first = pageMode == .spread ? spreadOffset : 0
+        var work = self
+        for chapter in more {
+            if (work.images.count - first + 2) % 2 > 0 {
+                work.images.append(.spacer)
+                work.globalToReal.append(-1)
+            }
+            work.boundaries.append(work.images.count)
+            work.chapters.append(chapter)
+            work.images += chapter.images
+            work.globalToReal += work.realCount..<(work.realCount + chapter.images.count)
+            work.realCount += chapter.images.count
+        }
+        return work.rebuildSpreads(offset: spreadOffset)
+    }
+
     /// Spread-mode grouping shared by `.spread` display spreads and the
     /// single-mode pair map: `offset` solo pages then consecutive pairs
     /// over global indices (spacers included — filtered per use).
