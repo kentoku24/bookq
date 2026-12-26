@@ -110,6 +110,8 @@ final class KeepingHarness {
         }
     }
     private let state = State()
+    /// What the readers opened here keep their settings in.
+    private var suites: [String] = []
 
     let folder: URL
     let host: String
@@ -239,6 +241,7 @@ final class KeepingHarness {
         LibraryStore.removeSnapshot(host: host)
         try? FileManager.default.removeItem(at: folder)
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: scope))
+        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
     }
 
     // MARK: - The server
@@ -371,17 +374,21 @@ final class KeepingHarness {
             && files(leaf).count == offline.records[leaf]?.pageCount
     }
 
-    /// Opens the volume in a reader and closes it again.
-    func openAndClose(_ leaf: String) async {
+    /// Opens the volume in a reader that saves every page at once.
+    func open(_ leaf: String) async -> ReaderSession {
         let suite = "keeping-\(UUID().uuidString)"
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        suites.append(suite)
+        let library = library
         let session = ReaderSession(
             path: leaf,
             deps: .init(api: api, tree: library.tree, progress: progress, offline: offline,
-                        originalImages: false, external: nil, pipeline: pipeline),
+                        originalImages: false, external: nil, pipeline: pipeline,
+                        readingOrder: { library.readingOrder(for: $0) }, sleep: { _ in }),
             prefs: ReaderPreferences(defaults: UserDefaults(suiteName: suite)!))
         await session.load(viewport: CGSize(width: 390, height: 844))
         XCTAssertEqual(session.loadState, .ready)
-        session.close()
+        return session
     }
+
+    func openAndClose(_ leaf: String) async { await open(leaf).close() }
 }

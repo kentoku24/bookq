@@ -537,10 +537,11 @@ final class LibraryStore: ObservableObject {
     }
 
     /// The volumes to read on through from `path`: what its level lists,
-    /// also while the device lacks some of them.
-    func readingOrder(for path: String) -> ReadingOrder {
+    /// also while the device lacks some of them. `isVisible`: another
+    /// judgment than the level's, which goes by 全表示モード.
+    func readingOrder(for path: String, isVisible: ((String) -> Bool)? = nil) -> ReadingOrder {
         ReadingOrder(for: path, in: browse.roots, isBroken: { isBroken($0) },
-                     isVisible: { isListed($0) })
+                     isVisible: isVisible ?? { self.isListed($0) })
     }
 
     /// Self/read tiles for a level (mixed children, or root loose images).

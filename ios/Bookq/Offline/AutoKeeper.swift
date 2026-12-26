@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import Foundation
 
 /// Keeps the volumes being read, and the ones after them, on the device
@@ -86,10 +87,27 @@ final class AutoKeeper {
     private var retry: Task<Void, Never>?
     private var pauses = 0
     private var judgement: Judgement?
+    private var frontWatch: AnyCancellable?
 
     init(_ deps: Dependencies) {
         self.deps = deps
         deps.device.changed = { [weak self] in self?.replan(atOnce: true) }
+        // A reader goes on from volume to volume without closing.
+        frontWatch = deps.progress.$entries.map(Front.init).removeDuplicates().dropFirst()
+            .sink { [weak self] _ in self?.replan(atOnce: true) }
+    }
+
+    /// The volume read last, and whether to its end. Every other turn of a
+    /// page leaves the targets as they are.
+    private struct Front: Equatable {
+        var volume: String?
+        var isFinished = false
+
+        init(_ entries: ServerPathMap<ReadingProgressStore.Entry>) {
+            guard let newest = entries.max(by: { $0.value.ts < $1.value.ts }) else { return }
+            volume = ServerPath.key(newest.key)
+            isFinished = newest.value.isFinished
+        }
     }
 
     var isFetching: Bool { worker != nil }
@@ -176,11 +194,7 @@ final class AutoKeeper {
             workKey: { library.workKey(for: $0) }, limit: AutoKeepPlan.cards)
         return AutoKeepPlan.targets(
             cards: cards.map { .init(leaf: $0.path, isFinished: $0.entry.isFinished) },
-            next: { leaf in
-                AutoKeepPlan.next(after: leaf,
-                                  in: library.leafPaths(under: library.workKey(for: leaf)),
-                                  workKey: { library.workKey(for: $0) })
-            }).filter(isVisible)
+            order: { library.readingOrder(for: $0, isVisible: isVisible) })
     }
 
     /// Without a list `hiddenMatch` finds nothing hidden, so that is asked
@@ -592,6 +606,7 @@ extension AutoKeeper: OfflineStoreWatcher {
     func readerEntered(_ leaf: String) {
         reading[leaf, default: 0] += 1
         marks.deleted.remove(leaf)
+        offline.touchRead(leaf: leaf)
     }
 
     func readerLeft(_ leaves: [String]) {

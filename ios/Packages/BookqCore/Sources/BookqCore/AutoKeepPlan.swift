@@ -19,23 +19,12 @@ public enum AutoKeepPlan {
     }
 
     /// The volumes to keep, in the order they are fetched: those being read
-    /// in the order of the shelf, then the one after each of them.
-    public static func targets(cards: [Card], next: (String) -> String?) -> [String] {
+    /// in the order of the shelf, then the one the reader goes on to from
+    /// each of them. `order`: the reading order around a volume.
+    public static func targets(cards: [Card], order: (String) -> ReadingOrder) -> [String] {
         let shelf = cards.prefix(Self.cards)
+        let next = shelf.compactMap { order($0.leaf).chapters(after: $0.leaf).first?.fullPath }
         var seen: ServerPathSet = []
-        return (shelf.filter { !$0.isFinished }.map(\.leaf) + shelf.compactMap { next($0.leaf) })
-            .filter { seen.insert($0) }
-    }
-
-    /// The volume after `leaf` among those of the same work, which `leaves`
-    /// lists in the order of the tree; it may list others as well. nil after
-    /// the last one, and for a volume that is a work by itself.
-    public static func next(after leaf: String, in leaves: [String],
-                            workKey: (String) -> String) -> String? {
-        let work = workKey(leaf)
-        let volumes = leaves.filter { ServerPath.same(workKey($0), work) }
-        guard let i = volumes.firstIndex(where: { ServerPath.same($0, leaf) }),
-              i + 1 < volumes.count else { return nil }
-        return volumes[i + 1]
+        return (shelf.filter { !$0.isFinished }.map(\.leaf) + next).filter { seen.insert($0) }
     }
 }

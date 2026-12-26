@@ -573,8 +573,6 @@ final class ReaderSession {
             return
         }
         guard generation == loadGeneration, !closed else { return }
-        // Leaf reads update LRU timestamps (web lastReadAt).
-        deps.offline.touchRead(leaves: chapters.map(\.fullPath))
 
         let mode = pageMode
         if mode != .spread { spreadOffset = 0 }
@@ -1083,7 +1081,6 @@ final class ReaderSession {
                 api.pageURL(folder: $0.fullPath, name: "", original: deps.originalImages)
             })
         }
-        deps.offline.touchRead(leaves: more.map(\.fullPath))
         let grown = work.appending(more, spreadOffset: spreadOffset)
         findStrips(in: grown, near: currentIdx)
         adopt(grown.withLongStrips(strips.pages, offset: spreadOffset))

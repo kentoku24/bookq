@@ -100,6 +100,90 @@ final class AutoKeeperTests: XCTestCase {
         XCTAssertEqual(harness.hits("a"), 0)
     }
 
+    /// The reader goes on past what is hidden or has no pages.
+    func testNextIsTheOneTheReaderGoesOnTo() async throws {
+        let volumes = [(path: "a/1", pages: 2), (path: "a/2", pages: 0), (path: "a/3", pages: 2),
+                       (path: "a/4", pages: 2), (path: "a/5", pages: 2)]
+        for showAll in [false, true] {
+            let harness = device(volumes)
+            harness.read("a/1", of: 2, at: 1000)
+            harness.visibility.testApply(owner: "o", revision: 1, roots: ["a/3"])
+            harness.visibility.showAll = showAll
+            await harness.library.load()
+            let isKept = await eventually { ["a/1", "a/4"].allSatisfy(harness.isWhole) }
+            XCTAssertTrue(isKept, "全表示: \(showAll)")
+            await isIdle(harness)
+            XCTAssertEqual(harness.keeper.targets, ["a/1", "a/4"], "全表示: \(showAll)")
+            XCTAssertEqual(harness.hits("a/3"), 0, "it is hidden (全表示: \(showAll))")
+            // 全表示モード has the reader go on into the hidden one; that one
+            // is kept for nobody.
+            XCTAssertEqual(harness.library.readingOrder(for: "a/1").chapters(after: "a/1").first?.fullPath,
+                           showAll ? "a/3" : "a/4")
+        }
+    }
+
+    /// A reader goes on into the next volumes, also one that came to the
+    /// shelf meanwhile: what is kept goes with it before it is closed.
+    func testReadingOnTakesTheTargetsAlong() async throws {
+        let volumes = [(path: "a/1", pages: 3)] + (2...4).map { (path: "a/\($0)", pages: 2) }
+        let harness = device(Array(volumes.prefix(2)))
+        KeepingHarness.serve(Array(volumes.prefix(2)))
+        harness.showEverything()
+        await harness.library.load()
+        let reader = await harness.open("a/1")
+        reader.turn(.next)
+        var isKept = await eventually { ["a/1", "a/2"].allSatisfy(harness.isWhole) }
+        XCTAssertTrue(isKept)
+        XCTAssertEqual(harness.keeper.targets, ["a/1", "a/2"])
+        reader.turn(.next)
+        let isFinished = await eventually { harness.keeper.targets == ["a/2"] }
+        XCTAssertTrue(isFinished, "\(harness.keeper.targets)")
+
+        reader.turn(.next)
+        KeepingHarness.serve(volumes)
+        await harness.library.load()
+        isKept = await eventually { harness.isWhole("a/3") }
+        XCTAssertTrue(isKept, "it has come after the volume being read")
+        XCTAssertEqual(harness.hits("a/4"), 0)
+        reader.turn(.next)
+        reader.turn(.next)
+        let isFront = await eventually { harness.keeper.targets == ["a/3", "a/4"] }
+        XCTAssertTrue(isFront, "\(harness.keeper.targets)")
+        isKept = await eventually { harness.isWhole("a/4") }
+        XCTAssertTrue(isKept, "the reader is in the volume before")
+        reader.close()
+    }
+
+    /// Of the volumes the reader has joined, only those that were on screen
+    /// have been read. The others go as if it had never been opened.
+    func testOnlyVolumesOnScreenHaveBeenRead() async throws {
+        let volumes = (1...4).map { (path: "a/\($0)", pages: 2) } + [(path: "b/1", pages: 2)]
+        let harness = device(volumes)
+        for volume in volumes {
+            try harness.save(volume.path, 2, of: 2, automatic: true,
+                             readAt: volume.path == "b/1" ? 5 : 1)
+        }
+        harness.showEverything()
+        await harness.library.load()
+        func readSince() -> [String] {
+            harness.offline.records.filter { $0.value.lastReadAt > 5 }.map(\.key).sorted()
+        }
+        let reader = await harness.open("a/2")
+        XCTAssertEqual(readSince(), ["a/2"])
+        reader.turn(.next)
+        reader.turn(.next)
+        XCTAssertEqual(readSince(), ["a/2", "a/3"])
+        reader.close()
+        let isTarget = await eventually { harness.keeper.targets == ["a/3", "a/4"] }
+        XCTAssertTrue(isTarget, "\(harness.keeper.targets)")
+
+        harness.limit = 100
+        let isGone = await eventually { harness.offline.records["a/1"] == nil }
+        XCTAssertTrue(isGone, "nobody has read it for longer than the other work")
+        await isIdle(harness)
+        XCTAssertTrue(["a/2", "a/3", "a/4", "b/1"].allSatisfy(harness.isWhole))
+    }
+
     func testACostlyLineStopsAutomaticPagesOnly() async throws {
         let volumes = [(path: "book", pages: 3), (path: "mine", pages: 3)]
         let harness = device(volumes)
@@ -260,6 +344,7 @@ final class AutoKeeperTests: XCTestCase {
             ("another line", { $0.device.setExpensive(false) }),
             ("the battery", { $0.device.setLowPower(false) }),
             ("a reader closed", { await $0.openAndClose("book") }),
+            ("another volume is read", { $0.read("other", of: 2, at: 1_000_000) }),
             ("the app is looked at", { $0.courier.comeForward() }),
             ("the app is back", {
                 $0.courier.leave()

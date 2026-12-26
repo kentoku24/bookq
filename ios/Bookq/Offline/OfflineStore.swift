@@ -954,10 +954,9 @@ final class OfflineStore {
         return present.isEmpty ? nil : present
     }
 
-    /// Reader entry — bump lastReadAt for LRU ordering (getOldest parity),
-    /// for every chapter of the opened work at once: one change of the
+    /// These volumes have been on screen (`lastReadAt`): one change of the
     /// records (one rebuild of the file index, one notification) and one
-    /// write, not one per chapter.
+    /// write for all of them.
     func touchRead(leaves: [String]) {
         let now = nowMs()
         var next = records
