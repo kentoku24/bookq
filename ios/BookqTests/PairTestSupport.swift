@@ -88,7 +88,7 @@ actor PairWireSocket: PairTransporting {
     }
 
     func send(_ text: String) async throws {
-        hub.send(text, id: id)
+        try await hub.send(text, id: id)
     }
 
     func closeSocket() {
@@ -119,6 +119,12 @@ final class PairWire: @unchecked Sendable {
     private var connectCountValue = 0
     private var sentRaw: [String] = []
     private var closeCountValue = 0
+    private var failNextSendCount = 0
+    private var holdNextSendCount = 0
+    private var heldSendCountValue = 0
+    private var heldSendContinuations: [CheckedContinuation<Void, Never>] = []
+
+    private struct SendFailure: Error {}
 
     init(autoHello: Bool = true) {
         self.autoHello = autoHello
@@ -145,6 +151,35 @@ final class PairWire: @unchecked Sendable {
     func failAll(_ on: Bool) {
         lock.lock(); defer { lock.unlock() }
         failAllFlag = on
+    }
+
+    /// The next n outbound sends throw before reaching the recorded wire —
+    /// the client must treat them as never transmitted.
+    func failNextSends(_ n: Int) {
+        lock.lock(); defer { lock.unlock() }
+        failNextSendCount = n
+    }
+
+    /// Suspend the next n outbound sends inside the transport. Tests use
+    /// this to interleave an account/server switch before a detached LEAVE
+    /// completes, then release them explicitly.
+    func holdNextSends(_ n: Int) {
+        lock.lock(); defer { lock.unlock() }
+        holdNextSendCount = n
+    }
+
+    var heldSendCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return heldSendCountValue
+    }
+
+    func releaseHeldSends() {
+        lock.lock()
+        let continuations = heldSendContinuations
+        heldSendContinuations.removeAll()
+        heldSendCountValue = 0
+        lock.unlock()
+        for continuation in continuations { continuation.resume() }
     }
 
     var connectCount: Int {
@@ -184,12 +219,39 @@ final class PairWire: @unchecked Sendable {
         return stream
     }
 
-    func send(_ text: String, id: Int) {
+    private func consumeSendFailure() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard failNextSendCount > 0 else { return false }
+        failNextSendCount -= 1
+        return true
+    }
+
+    private func registerHeldSend(
+        _ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard holdNextSendCount > 0 else { return false }
+        holdNextSendCount -= 1
+        heldSendCountValue += 1
+        heldSendContinuations.append(continuation)
+        return true
+    }
+
+    private func recordSend(_ text: String, id: Int) {
         lock.lock(); defer { lock.unlock() }
         sentRaw.append(text)
         if let index = connections[id]?.index ?? activeIndexLocked() {
             connectionSent[index].append(text)
         }
+    }
+
+    func send(_ text: String, id: Int) async throws {
+        if consumeSendFailure() { throw SendFailure() }
+        await withCheckedContinuation { continuation in
+            if !registerHeldSend(continuation) {
+                continuation.resume()
+            }
+        }
+        recordSend(text, id: id)
     }
 
     private func activeIndexLocked() -> Int? {
@@ -340,6 +402,7 @@ final class PairHarness {
     }
 
     func cleanup() {
+        wire.releaseHeldSends()
         model.pair.accountChanged()
         ImagePipeline.shared.reset()
         StubURLProtocol.reset()
