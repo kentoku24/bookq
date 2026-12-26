@@ -424,7 +424,10 @@ final class ReaderPreviewTests: XCTestCase {
         let first = "/view/Book/p00.jpg"
         let picture = TestPicture.fields(size: Self.stripSize)
         for (answer, asks) in [(PreviewServer.PageAnswer.image(picture), 1), (.status(500), 1),
-                               (.status(404), 2)] {
+                               (.status(404), 2),
+                               // The pieces out of sight are still being
+                               // decoded when those on screen have failed.
+                               (.image(Data("not a picture".utf8)), 2)] {
             let (server, app) = await launchWithStrip(at: 0)
             let (session, controller) = try await app.openReader("Book")
             let asked = await eventually { !server.pageRequests.isEmpty }
