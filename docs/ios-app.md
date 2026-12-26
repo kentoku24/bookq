@@ -383,7 +383,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （`FingerTapRecognizer.stopsContent`）。その指が離れる前に触れた 2 本目は数える。
   UIKit は、少し滑ったタップや、ページを止めた指を、離れる時になってからドラッグとして
   知らせる。その時にはもう段が動き始めているので、段の動きを優先する。別の指が引いている
-  ページをタップで送ったときは、引いている指からページを離す（`takeFromFinger`）。
+  ページをタップで送ったときと、惰性で動いているページで Home・End を押したときは、指や
+  惰性からページを離す（`takeFromFinger`）。操作の表示を隠すのは、絵が 8pt を超えて動くか
+  払われた、本当のドラッグだけ（`LongStripView.isDrag`）。タップに数える滑りは、中央では
+  表示の切り替えになり、残った速さでページを動かさない。
   拡大はできず、ピンチインの一覧は開く。
 - 計算は `BookqCore/LongStrip.swift`（`swift test`）。見つけた縦長のページ・深さ・段の状態は
   `LongStripReading`、画面は `LongStripView`（`SpreadView` の中に 1 枚分を置く）。

@@ -91,15 +91,17 @@ extension ReaderSession {
         if let before, strips.depth != before { offers.readOn() }
     }
 
-    /// A finger moves the strip being read, or it glides on after one.
-    func stripMoved(to offset: CGFloat) {
+    /// A finger moves the strip being read, or it glides on after one. One
+    /// that may still turn out to tap leaves the controls to the tap
+    /// (`hidesChrome`).
+    func stripMoved(to offset: CGFloat, hidesChrome: Bool = true) {
         let before = strips.depth
         strips.move(to: offset)
         if strips.depth != before {
             offers.readOn()
             deps.vigil?.touched()
         }
-        if chromeVisible { toggleChrome() }
+        if hidesChrome, chromeVisible { toggleChrome() }
         dismissEndCard()
         if let depth = strips.depth, let external = deps.external, external.connected {
             external.follow(stripDepth: depth)
@@ -109,7 +111,9 @@ extension ReaderSession {
     /// It lies still again.
     func stripRested() {
         keepStripDepth()
-        publishExternal()
+        // UIKit tells of the end of a touch after the step it asked for: the
+        // other screen already knows that place, and slides there.
+        if deps.external?.presentation?.stripDepth != strips.depth { publishExternal() }
         regroupAroundStrips()
     }
 

@@ -35,26 +35,44 @@ final class HandEvent: UIEvent {
 /// that moves at `velocity`. XCUITest sends so short a flick in one or
 /// two steps, too few for a speed that can be relied on.
 @MainActor
-func steer(_ pan: UIPanGestureRecognizer, at point: CGPoint, velocity: CGPoint,
+func steer(_ pan: UIPanGestureRecognizer, at point: CGPoint, velocity: CGPoint = .zero,
            _ body: () throws -> Void) throws {
-    let own: AnyClass = try XCTUnwrap(object_getClass(pan))
-    let steered: AnyClass = try XCTUnwrap(
-        objc_allocateClassPair(own, "Steered\(UUID().uuidString)", 0))
-    func answer(_ selector: Selector, _ block: Any) throws {
-        let method = try XCTUnwrap(class_getInstanceMethod(own, selector))
-        class_addMethod(steered, selector, imp_implementationWithBlock(block),
-                        method_getTypeEncoding(method))
-    }
     let place: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in point }
     let speed: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in velocity }
     let state: @convention(block) (AnyObject) -> Int = { _ in
         UIGestureRecognizer.State.changed.rawValue
     }
-    try answer(#selector(UIPanGestureRecognizer.location(in:)), place)
-    try answer(#selector(UIPanGestureRecognizer.velocity(in:)), speed)
-    try answer(#selector(getter: UIPanGestureRecognizer.state), state)
-    objc_registerClassPair(steered)
-    object_setClass(pan, steered)
-    defer { object_setClass(pan, own) }
+    try pretend(pan, [(#selector(UIPanGestureRecognizer.location(in:)), place),
+                      (#selector(UIPanGestureRecognizer.velocity(in:)), speed),
+                      (#selector(getter: UIPanGestureRecognizer.state), state)], body)
+}
+
+/// While `body` runs, `scrollView` says that a finger drags it, or that it
+/// goes on by itself.
+@MainActor
+func pretend(_ scrollView: UIScrollView, dragging: Bool = false, decelerating: Bool = false,
+             _ body: () throws -> Void) throws {
+    let held: @convention(block) (AnyObject) -> Bool = { _ in dragging }
+    let gliding: @convention(block) (AnyObject) -> Bool = { _ in decelerating }
+    try pretend(scrollView, [(#selector(getter: UIScrollView.isDragging), held),
+                             (#selector(getter: UIScrollView.isTracking), held),
+                             (#selector(getter: UIScrollView.isDecelerating), gliding)], body)
+}
+
+/// While `body` runs, `object` gives these answers (blocks whose first
+/// argument is the object). What UIKit says of real fingers cannot be set.
+@MainActor
+func pretend(_ object: NSObject, _ answers: [(Selector, Any)], _ body: () throws -> Void) throws {
+    let own: AnyClass = try XCTUnwrap(object_getClass(object))
+    let other: AnyClass = try XCTUnwrap(
+        objc_allocateClassPair(own, "Pretending\(UUID().uuidString)", 0))
+    for (selector, block) in answers {
+        let method = try XCTUnwrap(class_getInstanceMethod(own, selector))
+        class_addMethod(other, selector, imp_implementationWithBlock(block),
+                        method_getTypeEncoding(method))
+    }
+    objc_registerClassPair(other)
+    object_setClass(object, other)
+    defer { object_setClass(object, own) }
     try body()
 }
