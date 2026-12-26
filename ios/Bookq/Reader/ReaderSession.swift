@@ -81,6 +81,8 @@ final class ReaderSession {
         /// Told the volume being read, time and again.
         var reads: @MainActor (String) -> Void = { _ in }
         var now: @MainActor () -> ContinuousClock.Instant = { .now }
+        /// What `saveDelay` is waited for with.
+        var sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
         /// What the app has to say while the reader covers its toast.
         var notices: AnyPublisher<AppModel.Notice, Never> = Empty().eraseToAnyPublisher()
     }
@@ -141,10 +143,11 @@ final class ReaderSession {
     /// Spread being read. A tap moves it at once (the engine catches up),
     /// so rapid taps each advance one spread from here.
     private(set) var currentSpread = 0
-    /// The spread last come to rest on or turned to. A finger still on the
-    /// strip can have `currentSpread` elsewhere.
+    /// The spread last come to rest on or turned to, and the page there. A
+    /// finger still on the strip can have `currentSpread` elsewhere.
     @ObservationIgnored private var restingSpread = 0
-    /// The page the reader turned from into the chapter on screen. nil once
+    @ObservationIgnored private var restingIdx = 0
+    /// The page the reader turned from into the chapter it rests in. nil once
     /// it has turned a page there or was led there by a jump: until then it
     /// has only looked in.
     @ObservationIgnored private var enteredFrom: Int?
@@ -538,6 +541,7 @@ final class ReaderSession {
         currentIdx = start
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         restingSpread = currentSpread
+        restingIdx = currentIdx
         enteredFrom = nil
         isPassingBy = false
         end.leave()
@@ -547,7 +551,7 @@ final class ReaderSession {
         loadState = .ready
         // Unless 「戻る」 led to this very page, which is saved at once. One the
         // book has lost since is no choice of its first page.
-        if let position = position(in: assembled) {
+        if let position = position(at: start, in: assembled) {
             if position.page == startPage { scheduleSave() } else { notePosition(position) }
         }
         engine?.reloadLayout(scrollTo: currentSpread)
@@ -860,25 +864,26 @@ final class ReaderSession {
     /// offset, entering it snaps to the start of the page's pair.
     private func applyLayoutMode() {
         guard let old = work, loadState == .ready else { return }
+        rest()
         let mode = pageMode
         if mode != .spread { spreadOffset = 0 }
         let rebuilt = old.withMode(mode, offset: spreadOffset)
-        let unmoved = noted != nil && position(in: old) == noted?.position
+        let unmoved = noted != nil && position(at: currentIdx, in: old) == noted?.position
         if mode == .spread, old.pageMode != .spread,
            let pairStart = rebuilt.spreads[safe: rebuilt.spreadOf(currentIdx)]?.first {
             currentIdx = pairStart
         }
         let unchanged = rebuilt.spreads == old.spreads && rebuilt.pageMode == old.pageMode
-        rest(on: currentSpread)
         work = rebuilt
         // Turning the device is not reading on: the first page of the pair
         // is where this reader has been all along.
-        if unmoved, let position = position(in: rebuilt), position != noted?.position {
+        if unmoved, let position = position(at: currentIdx, in: rebuilt), position != noted?.position {
             noted?.position = position
             noted?.regrouped = true
         }
         currentSpread = clampedSpread(rebuilt.spreadOf(currentIdx), in: rebuilt)
         restingSpread = currentSpread
+        restingIdx = currentIdx
         guard !unchanged else {
             // The device's grouping did not change (portrait keeps single
             // pages), but the external display groups by the settings with
@@ -1042,11 +1047,10 @@ final class ReaderSession {
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
                       isJump: Bool = false, isTurn: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
-        rest(on: currentSpread)
+        rest()
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
-        rest(on: s, isTurn: isTurn)
-        if isJump { enteredFrom = nil }
+        rest(isTurn: isTurn, isJump: isJump)
         // The resume point follows the counter from the turn's start, as the
         // web's snapTo does: waiting for the strip to settle let a process
         // ended mid-turn (a crash, a kill without a scene change) resume
@@ -1079,24 +1083,6 @@ final class ReaderSession {
                                hidesChrome: Bool, isJump: Bool = false) {
         let previousChapter = work.chapterInfo(at: currentIdx).chapterIdx
         let chapter = work.chapterInfo(at: idx).chapterIdx
-        if chapter != previousChapter {
-            // An armed save would find the reader in the next chapter, and a
-            // swipe has none: the page this one is left at, often its last,
-            // would be lost. But one jump after another is looking for a
-            // place, and who goes back the way they came has only looked in.
-            let origin = enteredFrom.map(work.spreadOf) ?? restingSpread
-            if !closed, !(isJump && isPassingBy),
-               (min(origin, s)...max(origin, s)).contains(currentSpread) {
-                saveNow()
-            }
-            // Armed for the chapter left, it would come too soon for a look
-            // into this one.
-            if !isJump {
-                saveTask?.cancel()
-                saveTask = nil
-            }
-        }
-        isPassingBy = isJump
         if isJump {
             prefetchHeading = .forward
         } else if let heading = PrefetchPlan.Heading(from: currentSpread, to: s) {
@@ -1114,22 +1100,53 @@ final class ReaderSession {
         }
     }
 
-    /// Tells the offers of a turn. A tap, a key or a jump is one at once; a
-    /// finger can take the strip past the midpoint and back, so a swipe
-    /// counts where it lands — or where it is when the next move, the next
-    /// finger or a new layout overtakes it. `isTurn` false: an offer led
-    /// there.
-    private func rest(on s: Int, isTurn: Bool = true) {
-        guard s != restingSpread else { return }
-        if isTurn { offers.turned(forward: s > restingSpread) }
-        if let work, let from = work.spreads[safe: restingSpread]?.first,
-           let to = work.spreads[safe: s]?.first {
-            let entersChapter = work.chapterInfo(at: from).chapterIdx
-                != work.chapterInfo(at: to).chapterIdx
-            enteredFrom = entersChapter ? from : nil
-            if entersChapter { noted?.hasLeft = true }
+    /// The reader is where `currentIdx` says: a tap, a key or a jump puts it
+    /// there at once, a swipe where it lands — or where it is when the next
+    /// move, the next finger or a new layout overtakes it. Until then it is
+    /// where it last rested, since a finger can take the strip past the
+    /// midpoint and back. `isTurn` false: an offer led there.
+    private func rest(isTurn: Bool = true, isJump: Bool = false) {
+        defer {
+            restingSpread = currentSpread
+            restingIdx = currentIdx
         }
-        restingSpread = s
+        guard let work, currentSpread != restingSpread else { return }
+        if isTurn { offers.turned(forward: currentSpread > restingSpread) }
+        func chapter(_ page: Int) -> Int { work.chapterInfo(at: page).chapterIdx }
+        if chapter(restingIdx) == chapter(currentIdx) {
+            enteredFrom = nil
+        } else {
+            saveChaptersLeft(isJump: isJump, in: work)
+            enteredFrom = isJump ? nil : restingIdx
+            // Armed for the chapter left, a save would come too soon for a
+            // look into this one.
+            saveTask?.cancel()
+            saveTask = nil
+            scheduleSave()
+        }
+        isPassingBy = isJump
+    }
+
+    /// The move that ends now has led out of a chapter, a long swipe out of
+    /// several. An armed save would find the reader in the next one: without
+    /// this the page each was left at, often its last, would be lost.
+    private func saveChaptersLeft(isJump: Bool, in work: ReaderWork) {
+        let isForward = currentSpread > restingSpread
+        // One jump after another is looking for a place, and who goes back
+        // the way they came has only looked in.
+        let isLook = enteredFrom.map { ($0 > restingIdx) == isForward } ?? false
+        var pages = [restingIdx]
+        if !isJump {
+            let step = isForward ? 1 : -1
+            pages += stride(from: restingSpread + step, to: currentSpread, by: step)
+                .compactMap { work.spreads[safe: $0]?.first }
+        }
+        let chapters = (pages + [currentIdx]).map { work.chapterInfo(at: $0).chapterIdx }
+        for (n, page) in pages.enumerated() where chapters[n] != chapters[n + 1] {
+            let isRead = chapters[n] != chapters[0] || !(isLook || isJump && isPassingBy)
+            if isRead, !closed { save(at: page) }
+            noted?.hasLeft = true
+        }
     }
 
     /// The effects of a turn that has started but not yet settled: the
@@ -1189,7 +1206,7 @@ final class ReaderSession {
     /// over: this is another one.
     func engineWillBeginDragging() {
         guard loadState == .ready else { return }
-        rest(on: currentSpread)
+        rest()
     }
 
     /// The finger dragged the strip past the midpoint to spread `s`.
@@ -1207,7 +1224,7 @@ final class ReaderSession {
         if s != currentSpread {
             applyPosition(spread: s, page: first, in: work, hidesChrome: true)
         }
-        rest(on: s)
+        rest()
         landed()
     }
 
@@ -1343,15 +1360,16 @@ final class ReaderSession {
     // MARK: - Progress
 
     /// Saves `saveDelay` after the first request of a burst. An armed save
-    /// reads `currentIdx` when it fires, so a further turn or the landing
+    /// reads the page when it fires, so a further turn or the landing
     /// must not push it back: re-arming made a burst of turns save only
     /// after its end, and a turn only after tap + settle + the delay.
     private func scheduleSave() {
         // Closed: `close` made the last save; a turn reaching a closing
         // reader (a key during the dismissal) must not write after it.
         guard !closed, saveTask == nil else { return }
+        let sleep = deps.sleep
         saveTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.saveDelay)
+            try? await sleep(Self.saveDelay)
             guard !Task.isCancelled, let self else { return }
             self.saveTask = nil
             self.saveNow()
@@ -1359,53 +1377,60 @@ final class ReaderSession {
     }
 
     private func saveNow() {
-        guard let position = recordPosition() else { return }
-        // Come to from another chapter or book, this one's record may still
-        // be the page left there, and older than that of the place come from.
-        let isArrival = noted.map {
-            $0.hasLeft || !ServerPath.same($0.position.path, position.path)
-        } ?? true
+        save(at: currentSpread == restingSpread ? currentIdx : restingIdx)
+    }
+
+    /// Records that `page` was read. A chapter come to from another one, or
+    /// from another book, becomes the newest: its record may still be the
+    /// page left there before, and older than that of the place come from.
+    private func save(at page: Int) {
+        guard loadState == .ready, let work, !work.images.isEmpty else { return }
+        // A server switch takes the reader off the screen after the store
+        // has moved on: its last save would put the book on the next
+        // account's shelf.
+        guard deps.progress.lastScope == progressScope,
+              let position = position(at: page, in: work) else { return }
+        let isArrival = noted?.hasLeft ?? true
+        // Unmoved, the stored page stays, whoever it is from.
+        let isMoved = !isUnmoved(at: position)
+        if isMoved { record(position, at: page, in: work) }
         if isArrival { deps.progress.makeNewest(position.path) }
-        notePosition(position)
+        if isMoved { notePosition(position) } else { noted?.hasLeft = false }
     }
 
     /// Same keys and meaning as the previous reader: a multi-chapter work
     /// saves the chapter's leaf path with the chapter-local page; a single
-    /// chapter saves the opened path with the page index. nil: there is
-    /// nothing to save.
-    private func recordPosition() -> Position? {
-        guard loadState == .ready, let work, !work.images.isEmpty else { return nil }
-        // A server switch takes the reader off the screen after the store
-        // has moved on: its last save would put the book on the next
-        // account's shelf.
-        guard deps.progress.lastScope == progressScope else { return nil }
+    /// chapter saves the opened path with the page index.
+    private func record(_ position: Position, at page: Int, in work: ReaderWork) {
         // The spread's last page, so a final two-page spread counts as read
         // to the end (`ReadingProgressMath`). The saved page is unchanged:
-        // `currentIdx`, the page to resume on (a spread's first page after
-        // a turn).
-        let lastOnScreen = work.spreads[safe: work.spreadOf(currentIdx)]?.max() ?? currentIdx
-        guard let position = position(in: work), !isUnmoved(at: position) else { return nil }
+        // the page to resume on (a spread's first page after a turn).
+        let lastOnScreen = work.spreads[safe: work.spreadOf(page)]?.max() ?? page
         if work.isCrossChapter {
-            let info = work.chapterInfo(at: currentIdx)
-            guard let chapter = work.chapters[safe: info.chapterIdx] else { return nil }
+            let info = work.chapterInfo(at: page)
             let last = work.chapterInfo(at: lastOnScreen)
-            deps.progress.record(path: chapter.fullPath, page: info.localIdx,
-                                 total: chapter.images.count, title: chapter.name,
+            deps.progress.record(path: position.path, page: position.page,
+                                 total: position.total, title: info.name,
                                  lastVisible: last.chapterIdx == info.chapterIdx
                                      ? last.localIdx : info.localIdx)
         } else {
-            deps.progress.record(path: path, page: currentIdx, total: work.realCount,
+            deps.progress.record(path: position.path, page: position.page,
+                                 total: position.total,
                                  title: BrowseModel.splitDisplayName(path).leaf,
-                                 lastVisible: max(lastOnScreen, currentIdx))
+                                 lastVisible: max(lastOnScreen, page))
         }
-        return position
     }
 
-    /// Where this reader is, as `saveNow` names it.
+    /// Where this reader is, as `save` names it.
     private struct Position: Equatable {
         var path: String
         var page: Int
         var total: Int
+
+        /// By bytes: the NFD sibling of an NFC chapter is another one.
+        static func == (a: Position, b: Position) -> Bool {
+            ServerPath.same(a.path, b.path) && a.page == b.page && a.total == b.total
+        }
     }
 
     /// The position the reader opened at, followed another device to or last
@@ -1416,11 +1441,11 @@ final class ReaderSession {
     @ObservationIgnored
     private var noted: (position: Position, storedAt: Int?, regrouped: Bool, hasLeft: Bool)?
 
-    private func position(in work: ReaderWork) -> Position? {
+    private func position(at page: Int, in work: ReaderWork) -> Position? {
         guard work.isCrossChapter else {
-            return Position(path: path, page: currentIdx, total: work.realCount)
+            return Position(path: path, page: page, total: work.realCount)
         }
-        let info = work.chapterInfo(at: currentIdx)
+        let info = work.chapterInfo(at: page)
         return work.chapters[safe: info.chapterIdx].map {
             Position(path: $0.fullPath, page: info.localIdx, total: $0.images.count)
         }
@@ -1485,7 +1510,7 @@ final class ReaderSession {
                 go(toOffered: index, in: work)
                 // Not a position of its own: the stored one stays as the
                 // other device wrote it.
-                if let position = position(in: work) { notePosition(position) }
+                if let position = position(at: currentIdx, in: work) { notePosition(position) }
             } else if canOffer {
                 offers.offer(place, name: name(of: place, in: work))
             }
@@ -1598,6 +1623,8 @@ final class ReaderSession {
     func close() {
         guard !closed else { return }
         PerfMonitor.shared?.readerClosed()
+        // A swipe that is still sliding has no time left to land.
+        rest()
         flush()
         closed = true
         loadGeneration += 1
