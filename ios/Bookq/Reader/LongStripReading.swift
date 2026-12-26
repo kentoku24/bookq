@@ -135,11 +135,18 @@ final class LongStripReading {
         }
     }
 
-    /// The same content must stay in place when the screens change, wherever
-    /// the first and last steps are then.
+    /// The same content must stay in place when the screens or the margins
+    /// change, wherever the first and last steps are then: on the page being
+    /// read, and on those a finger may still go back to.
     private func fixPlace() {
-        if case .depth = place { return }
-        if let depthOnPage { place = .depth(depthOnPage) }
+        for left in departed.keys { departed[left] = fixedPlace(ofPage: left) }
+        place = fixedPlace(ofPage: page)
+    }
+
+    private func fixedPlace(ofPage page: Int) -> Place {
+        let place = place(ofPage: page)
+        if case .depth = place { return place }
+        return depthOnPage(ofPage: page).map(Place.depth) ?? place
     }
 
     // MARK: Moving

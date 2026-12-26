@@ -711,8 +711,9 @@ final class LongStripReaderTests: XCTestCase {
         pages[Self.name(0)] = Self.drawing(tall)
         let facts = try await keptFacts(of: "Cut", [tall])
         let (session, controller) = try await open([tall], as: "Cut", facts: facts)
-        session.stripMoved(to: 2300)
-        controller.scrollStrip(to: 2300, animated: false)
+        // Well above the middle: there the page lies the same either way.
+        session.stripMoved(to: 1000)
+        controller.scrollStrip(to: 1000, animated: false)
         let limit: CGFloat = 1206 * 2622 * 5
         let view = try XCTUnwrap(controller.currentStripView)
 
@@ -767,6 +768,11 @@ final class LongStripReaderTests: XCTestCase {
         for _ in 0..<3 { session.turn(.next) }
         XCTAssertTrue(view.isStepping)
         let now = try XCTUnwrap(view.content)
+        // What there is room for, however late the pictures come.
+        let piece = now.layout.height / CGFloat(now.layout.pieceCount)
+        XCTAssertGreaterThanOrEqual(view.pieces.count, 4)
+        XCTAssertLessThanOrEqual(view.remains.height + piece * CGFloat(view.pieces.count),
+                                 5 * now.layout.screenHeight, "at the start of the steps")
         var most: CGFloat = 0
         let hasArrived = await eventually(within: 30) {
             most = max(most, pixelsHeld([before, now], by: view))
@@ -1299,6 +1305,58 @@ final class LongStripReaderTests: XCTestCase {
         session.goTo(page: 2, animated: false)
         session.turn(.previous)
         XCTAssertEqual(position(controller), 5156)
+    }
+
+    /// A finger may still go back to every page left since the pages last lay
+    /// still. What was on screen there is on screen again, though the first
+    /// and the last step are elsewhere once the margins or the screen change.
+    func testPagesLeftInATurnKeepTheirPlace() throws {
+        let screen = CGSize(width: 390, height: 844)
+        let margins = PageMargins(left: 0.05, top: 0.1, right: 0.05, bottom: 0.1)
+        let changes: [(String, (LongStripReading) -> Void)] = [
+            ("margins", {
+                $0.marginsWillChange()
+                $0.cut = { _ in nil }
+            }),
+            ("screen", { $0.screen = CGSize(width: 390, height: 700) }),
+        ]
+        for (what, change) in changes {
+            let strips = LongStripReading()
+            strips.screen = screen
+            strips.cut = { _ in margins }
+            for page in 0...4 { strips.learn(aspectRatio: 0.1, ofPage: page) }
+            // Page 4 is left at its first step, 3 at its last, 2 on the way.
+            strips.open(at: 4, place: .start)
+            strips.turn(to: 3, place: .end)
+            strips.turn(to: 2, place: .end)
+            strips.move(to: 900)
+            strips.turn(to: 1, place: .end)
+            func tops() throws -> [Double] {
+                try (1...4).map { page in
+                    let strip = try XCTUnwrap(strips.layout(ofPage: page), what)
+                    let top = strip.depthOnPage(atOffset: try XCTUnwrap(strips.offset(ofPage: page), what))
+                    XCTAssertEqual(try XCTUnwrap(strips.depthOnPage(ofPage: page), what), top,
+                                   accuracy: 1e-9, "\(what), page \(page)")
+                    return top
+                }
+            }
+            let before = try tops()
+            XCTAssertEqual(before[3], 0.1, accuracy: 1e-9, what)
+            change(strips)
+            for (page, (old, new)) in zip(1..., zip(before, try tops())) {
+                XCTAssertEqual(new, old, accuracy: 1e-9, "\(what), page \(page)")
+            }
+            XCTAssertNil(strips.depthOnPage(ofPage: 0), what)
+
+            // The finger goes back there.
+            for page in [2, 3, 4] {
+                strips.turn(to: page, place: .start)
+                XCTAssertEqual(try XCTUnwrap(strips.depthOnPage), before[page - 1],
+                               accuracy: 1e-9, "\(what), back on page \(page)")
+            }
+            strips.settle()
+            XCTAssertNil(strips.depthOnPage(ofPage: 3), what)
+        }
     }
 
     // MARK: - Other devices

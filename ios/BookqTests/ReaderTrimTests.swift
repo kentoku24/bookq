@@ -779,6 +779,19 @@ final class ReaderTrimTests: XCTestCase {
         let hasFollowed = await eventually { session.pageRequest(1)?.target.crop == .whole }
         XCTAssertTrue(hasFollowed)
         try expect(false, "let go of")
+
+        // A key turns a magnified page: the next one slides in at the size it
+        // will have, instead of changing once it is there.
+        controller.zoomScrollView.setZoomScale(3, animated: false)
+        XCTAssertTrue(session.isZoomed)
+        setElsewhere(true)
+        try expect(false, "magnified")
+        session.turn(.previous)
+        XCTAssertTrue(controller.isMoving, "it does not slide")
+        try expect(true, "sliding after a zoom")
+        let isBack = await eventually { !controller.isMoving }
+        XCTAssertTrue(isBack)
+        try expect(true, "back")
     }
 
     /// Of all that is heard while nothing may change, the newest counts.
@@ -843,7 +856,8 @@ final class ReaderTrimTests: XCTestCase {
         for inOne in [true, false] {
             // Opened at the start of the second: its facts come late.
             let label = inOne ? "one volume" : "two volumes"
-            let (server, app) = launch(Self.volumes(["1", "2"], inOne: inOne), facts: .unfinished)
+            let (server, app) = launch(Self.volumes(inOne ? ["1", "2", "3", "4"] : ["1", "2"], inOne: inOne),
+                                       facts: .unfinished)
             server.set("/view/S", .image(TestPicture.fields(size: Self.pageSize)))
             let folder = inOne ? "S/V" : "S"
             let reading = try await open(server, app, "\(folder)/2", keepsFacts: false)
@@ -852,6 +866,9 @@ final class ReaderTrimTests: XCTestCase {
             var isUp = await eventually(within: 20) { reading.isDrawn(first) && reading.isReady(2) }
             XCTAssertTrue(isUp, label)
             XCTAssertEqual(try reading.pixels(first).asked.height, 1755, label)
+            // The page list shows a chapter that nobody has opened.
+            let last = try XCTUnwrap(reading.session.work?.images.lastIndex { !$0.isSpacer })
+            XCTAssertEqual(reading.session.pageTarget(last), reading.session.pageTarget(first), label)
             server.answerFacts(.complete)
             isUp = await eventually(within: 20) {
                 [2, first].allSatisfy { page in
@@ -859,6 +876,8 @@ final class ReaderTrimTests: XCTestCase {
                 }
             }
             XCTAssertTrue(isUp, "\(label): \(reading.state(first)), before it \(reading.state(2))")
+            XCTAssertEqual(reading.session.pageTarget(last), reading.session.pageTarget(first),
+                           "\(label): a page of the same volume, far away")
             try await turn(reading, .previous, to: 2, "1", label)
             try await turn(reading, .next, to: first, "2", label)
         }
