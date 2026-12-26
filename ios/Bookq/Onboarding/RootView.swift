@@ -23,6 +23,7 @@ struct RootView: View {
         // surfaces as sessionExpired → .login at resume, not dead pages,
         // and then pulls the reading position (single-flight).
         .onChange(of: scenePhase) { _, ph in
+            model.scenePhaseChanged(ph)
             if ph == .active {
                 model.online.foregrounded()
                 model.foregrounded()

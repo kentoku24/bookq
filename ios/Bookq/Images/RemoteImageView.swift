@@ -35,12 +35,14 @@ struct RemoteImageView: View {
     /// (`ReaderSession.previewImage`).
     var standIn: UIImage?
     var onImageLoaded: ((UIImage) -> Void)?
+    var onLoadFailed: ((any Error) -> Void)?
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
          asksAnew: Bool = false, resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
          tone: Tone = .white,
          standIn: UIImage? = nil,
-         onImageLoaded: ((UIImage) -> Void)? = nil) {
+         onImageLoaded: ((UIImage) -> Void)? = nil,
+         onLoadFailed: ((any Error) -> Void)? = nil) {
         self.url = url
         self.contentMode = contentMode
         self.retryable = retryable
@@ -50,6 +52,7 @@ struct RemoteImageView: View {
         self.tone = tone
         self.standIn = standIn
         self.onImageLoaded = onImageLoaded
+        self.onLoadFailed = onLoadFailed
     }
 
     @Environment(\.displayScale) private var displayScale
@@ -268,6 +271,7 @@ struct RemoteImageView: View {
             } catch {
                 if Task.isCancelled { return }
                 failedURL = url
+                onLoadFailed?(error)
                 return
             }
         }

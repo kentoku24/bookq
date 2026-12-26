@@ -147,6 +147,26 @@ public enum PairReaderGate {
     }
 }
 
+/// Where the shared book stood when its reader was closed by hand. Another
+/// book and a shift by one page both start a new `workEpoch`; only the shift
+/// changes `offset` along with it, and it must not bring the reader back.
+public struct PairBookMark: Equatable, Sendable {
+    public var workEpoch: Int
+    public var offset: Int
+
+    public init(workEpoch: Int, offset: Int) {
+        self.workEpoch = workEpoch
+        self.offset = offset
+    }
+
+    /// Whether `later` is still this book. The caller goes on from `later`
+    /// then: the next shift is measured against it.
+    public func isSameBook(as later: PairBookMark) -> Bool {
+        later.workEpoch == workEpoch
+            || (later.workEpoch == workEpoch + 1 && later.offset != offset)
+    }
+}
+
 /// STATE.presence entry.
 public struct PairPresenceEntry: Equatable {
     public var role: PairRole

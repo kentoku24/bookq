@@ -578,19 +578,31 @@ final class VigilTests: XCTestCase {
             chrome.isVisible = visible
             let followed = await eventually { statusBar.isStatusBarHidden == !visible }
             XCTAssertTrue(followed, "the bar of a full screen (\(visible))")
+            XCTAssertFalse(root.prefersHomeIndicatorAutoHidden, "only where it is asked for")
         }
+        // The black screen of a pair that is cut shows neither.
+        chrome.isBlack = true
+        let black = await eventually {
+            root.prefersHomeIndicatorAutoHidden && statusBar.isStatusBarHidden
+        }
+        XCTAssertTrue(black, "the system's bars stay on the black screen")
         presenter.dismiss(animated: false)
         let returned = await eventually { !statusBar.isStatusBarHidden }
         XCTAssertTrue(returned, "no bar on the shelf after the full screen")
+        XCTAssertFalse(root.prefersHomeIndicatorAutoHidden)
     }
 
     @Observable
     final class Chrome {
         var isVisible = true
+        var isBlack = false
     }
 
     private struct FullScreen: View {
         let chrome: Chrome
-        var body: some View { Color.black.statusBarHiddenUnderShade(!chrome.isVisible) }
+        var body: some View {
+            Color.black.statusBarHiddenUnderShade(chrome.isBlack || !chrome.isVisible,
+                                                  homeIndicatorToo: chrome.isBlack)
+        }
     }
 }

@@ -43,8 +43,9 @@ final class Vigil {
     private(set) weak var reader: ReaderSession?
     private(set) var isAsleep = false
     /// What a full screen without a `ReaderSession` (a pair's) wants of the
-    /// status bar; the shade answers for it (`statusBarHiddenUnderShade`).
+    /// system's bars; the shade answers for it (`statusBarHiddenUnderShade`).
     var hidesStatusBar = false
+    var hidesHomeIndicator = false
 
     @ObservationIgnored private let prefs: ReaderPreferences
     @ObservationIgnored private let patience: TimeInterval

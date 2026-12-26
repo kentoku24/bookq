@@ -113,6 +113,7 @@ private final class ShadeRoot: UIViewController {
 
     func readWishes() {
         _ = prefersStatusBarHidden
+        _ = prefersHomeIndicatorAutoHidden
         _ = preferredStatusBarStyle
     }
 
@@ -121,7 +122,7 @@ private final class ShadeRoot: UIViewController {
     }
 
     override var prefersHomeIndicatorAutoHidden: Bool {
-        vigil.reader.map { !$0.chromeVisible } ?? false
+        vigil.reader.map { !$0.chromeVisible } ?? vigil.hidesHomeIndicator
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
@@ -134,22 +135,29 @@ private final class ShadeRoot: UIViewController {
 }
 
 extension View {
-    /// `statusBarHidden` for a full screen without a `ReaderSession`. The
-    /// system only asks the topmost window, which cannot tell what is
-    /// wanted below it.
-    func statusBarHiddenUnderShade(_ hidden: Bool) -> some View {
-        modifier(StatusBarWish(hidden: hidden))
+    /// `statusBarHidden`, and `persistentSystemOverlays` for the home
+    /// indicator, for a full screen without a `ReaderSession`. The system
+    /// only asks the topmost window, which cannot tell what is wanted below
+    /// it.
+    func statusBarHiddenUnderShade(_ hidden: Bool, homeIndicatorToo: Bool = false) -> some View {
+        modifier(SystemBarsWish(statusBar: hidden, homeIndicator: homeIndicatorToo))
     }
 }
 
-private struct StatusBarWish: ViewModifier {
-    let hidden: Bool
+private struct SystemBarsWish: ViewModifier {
+    let statusBar: Bool
+    let homeIndicator: Bool
     @Environment(Vigil.self) private var vigil: Vigil?
 
     func body(content: Content) -> some View {
         content
-            .statusBarHidden(hidden)
-            .onChange(of: hidden, initial: true) { vigil?.hidesStatusBar = hidden }
-            .onDisappear { vigil?.hidesStatusBar = false }
+            .statusBarHidden(statusBar)
+            .persistentSystemOverlays(homeIndicator ? .hidden : .automatic)
+            .onChange(of: statusBar, initial: true) { vigil?.hidesStatusBar = statusBar }
+            .onChange(of: homeIndicator, initial: true) { vigil?.hidesHomeIndicator = homeIndicator }
+            .onDisappear {
+                vigil?.hidesStatusBar = false
+                vigil?.hidesHomeIndicator = false
+            }
     }
 }
