@@ -229,7 +229,8 @@ final class ExternalDisplayTests: XCTestCase {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ExternalDisplayTests-\(UUID().uuidString)", isDirectory: true)
             roots.append(root)
-            let progress = ReadingProgressStore(scopeProvider: { "ext.test|\(UUID().uuidString)" })
+            let progressScope = "ext.test|\(UUID().uuidString)"
+            let progress = ReadingProgressStore(scopeProvider: { progressScope })
             let offline = OfflineStore(apiProvider: { nil }, root: root.appendingPathComponent("o"))
             let pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("i"),
                                          memoryLimitBytes: 8 * 1024 * 1024,
