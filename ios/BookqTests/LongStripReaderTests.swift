@@ -655,7 +655,10 @@ final class LongStripReaderTests: XCTestCase {
         let tall = CGSize(width: 1600, height: 20000), limit: CGFloat = 1206 * 2622 * 5
         pages[Self.name(0)] = Self.drawing(tall)
         let (session, controller) = try await open([tall, Self.plain])
-        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        // In a scene, or a step would be over at once.
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first))
+        window.frame = CGRect(origin: .zero, size: Self.phone)
         window.rootViewController = controller
         window.isHidden = false
         defer { window.isHidden = true }
@@ -735,22 +738,81 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertIdentical(piece.displayedImage, atNight[index], "piece \(index) was printed again")
         }
 
-        // While a step slides, which may take all the room there is.
-        session.turn(.previous)
-        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "it does not slide")
-        session.setPaper(.cream)
-        await assertRoom("during a step")
-        try await expect(.cream, "during a step")
+        // Three steps at once take all the room there is as they slide: the
+        // paper changes in the middle of them, or is still being put on.
+        for (isPaperFirst, paper, tone, last) in [(false, ReaderPaper.cream, Tone.cream, Tone.night),
+                                                  (true, .white, .white, .cream)] {
+            let what = isPaperFirst ? "before a step" : "during a step"
+            session.stripMoved(to: 2972)
+            controller.scrollStrip(to: 2972, animated: false)
+            try await expect(last, "\(what), at the start")
+            if isPaperFirst {
+                session.setPaper(paper)
+                await settle(0.01)
+            }
+            for _ in 0..<3 { session.turn(.previous) }
+            XCTAssertNotNil(view.scrollView.layer.animationKeys(), "\(what): it does not slide")
+            XCTAssertEqual(view.offset, 743, what)
+            if !isPaperFirst { session.setPaper(paper) }
+            XCTAssertEqual(view.pieces.keys.sorted(), [0, 1, 2, 3, 4], what)
 
-        // A step sets out while the paper is still being put on.
-        session.setPaper(.white)
-        await settle(0.01)
-        session.turn(.next)
-        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "it does not slide")
-        await assertRoom("before a step")
-        try await expect(.white, "before a step")
+            // The step is not over before the main thread hears of it, so all
+            // that was asked for comes in while it slides.
+            await settle(0.02)
+            var printed = content
+            printed.tone = tone
+            let end = Date().addingTimeInterval(20)
+            while (0..<3).contains(where: { pipeline.cached(printed.request(forPiece: $0)) == nil }),
+                  Date() < end { block(for: 0.05) }
+            block(for: 1)
+            let held = pixelsHeld(onEveryPaper(content), by: view)
+            XCTAssertLessThanOrEqual(held, limit, what)
+            XCTAssertGreaterThan(held, limit * 0.9, "\(what): there was room for one more")
+            await assertRoom(what)
+            try await expect(tone, what)
+        }
         XCTAssertEqual(pages.asks(for: Self.name(0)), 1, "the page was fetched again")
         XCTAssertEqual(session.counterText, "1 / 2")
+    }
+
+    /// A finger takes a step over, before its end could go on with the paper
+    /// that changed on the way: the pieces it has get it all the same.
+    func testThePaperIsPutOnUnderAFingerThatStopsAStep() async throws {
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        for isPaperFirst in [false, true] {
+            let what = isPaperFirst ? "before the step" : "during the step"
+            prefs.paper = .white
+            let (session, controller) = try await open([Self.strip, Self.plain], as: what)
+            let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+            window.rootViewController = controller
+            window.isHidden = false
+            defer { window.isHidden = true }
+            window.layoutIfNeeded()
+            let content = try await waitForPieces(controller, what)
+            let view = try XCTUnwrap(controller.currentStripView)
+            let scroll = view.scrollView
+
+            if isPaperFirst { session.setPaper(.night) }
+            session.turn(.next)
+            XCTAssertNotNil(scroll.layer.animationKeys(), "\(what): it does not slide")
+            if !isPaperFirst { session.setPaper(.night) }
+            try pretend(scroll, dragging: true) {
+                view.scrollViewWillBeginDragging(scroll)
+                scroll.contentOffset.y = 300
+                view.scrollViewDidEndDragging(scroll, willDecelerate: false)
+            }
+            XCTAssertNil(scroll.layer.animationKeys(), "\(what): it still slides")
+            XCTAssertEqual(position(controller), 300, what)
+            // The same as on the way: nothing else makes it look again.
+            XCTAssertEqual(content.layout.piecesKept(at: 300), 0..<3)
+
+            let isPrinted = await eventually(within: 20) {
+                view.pieces.keys.sorted() == [0, 1, 2]
+                    && view.pieces.values.allSatisfy { $0.shownTone == .night && !$0.isLoading }
+            }
+            XCTAssertTrue(isPrinted, "\(what): \(view.pieces.mapValues { $0.shownTone?.level ?? -1 })")
+            closeAll()
+        }
     }
 
     /// The pieces ahead wait on the reader's paper, and those of the paper

@@ -4,10 +4,11 @@
 #
 # The credential injection (`-testToken` / `BOOKQ_TEST_TOKEN`,
 # `-testRefreshToken` / `BOOKQ_TEST_REFRESH_TOKEN`), the `-uitestReset` /
-# `BOOKQ_UI_TEST_RESET` wipe, `-idleSeconds` and `AuthManager.testSeed` exist
-# only inside `#if DEBUG` (docs/ios-app.md). Every unit and UI test runs the Debug
-# configuration, so moving one of them out of its `#if` passes them all:
-# only the Release binary shows it. This script looks there.
+# `BOOKQ_UI_TEST_RESET` wipe, `-idleSeconds`, `-uitestNoStatusBarFade` and
+# `AuthManager.testSeed` exist only inside `#if DEBUG` (docs/ios-app.md).
+# Every unit and UI test runs the Debug configuration, so moving one of them
+# out of its `#if` passes them all: only the Release binary shows it. This
+# script looks there.
 #
 # Usage:
 #   ios-release-hooks-check.sh <Bookq.app>
@@ -37,6 +38,7 @@ HOOK_SYMBOLS=(
   uitestResetRequested
   wipeUITest
   injectedIdleSeconds
+  uitestStatusBarFadeIsOff
 )
 # Byte strings, searched anywhere in the binaries (`grep -a`). Only
 # literals longer than 15 UTF-8 bytes: under -O Swift builds a shorter one
@@ -49,6 +51,7 @@ HOOK_STRINGS=(
   BOOKQ_TEST_REFRESH_TOKEN
   BOOKQ_UI_TEST_RESET
   -testRefreshToken
+  -uitestNoStatusBarFade
   "[bookq] test token injected"
   "[bookq] uitest reset: local state wiped"
 )
