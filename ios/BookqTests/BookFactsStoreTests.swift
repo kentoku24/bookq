@@ -109,6 +109,7 @@ final class BookFactsStoreTests: XCTestCase {
         XCTAssertNil(again.cachedClue(forLeaf: "nope", page: "p00.jpg"))
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/book"), 0)
         XCTAssertEqual(StubURLProtocol.requests.count, 0)
+        again.close()
     }
 
     func testFactsStayWithTheirAccount() async throws {
@@ -281,6 +282,118 @@ final class BookFactsStoreTests: XCTestCase {
         XCTAssertNotNil(clue)
         XCTAssertEqual(sleeps, [1])
         XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/book"), 1)
+    }
+
+    /// A leaf absent from the cached normal listing may be a chapter added
+    /// after that listing was saved. The lookup revalidates the listing
+    /// with its ETag, then resolves and fetches the enlarged volume.
+    func testAMissingLeafRevalidatesTheCachedWorksListing() async throws {
+        let initialWorks = worksBody(hiddenOnly: false)
+        let parts: [[String: Any]] = [
+            ["path": "v", "title": "1", "pages": 1],
+            ["path": "v2", "title": "2", "pages": 1],
+        ]
+        let updatedWorks: [String: Any] = ["works": [[
+            "id": "w", "title": "W", "folder": "", "roots": ["v"],
+            "books": [[
+                "path": "v", "label": "1", "kind": "volume", "pages": 2,
+                "cover": "", "v": "1", "added": 0, "parts": parts,
+            ]],
+        ]]]
+        let initialFacts = factsBody(complete: true)
+        let updatedFacts: [String: Any] = [
+            "path": "v", "complete": true, "parts": parts,
+            "pages": [
+                ["n": "p00.jpg", "v": "1", "w": 400, "h": 6000],
+                ["n": "q00.jpg", "v": "1", "w": 400, "h": 6000],
+            ],
+        ]
+        var added = false
+        StubURLProtocol.handler = { req in
+            if req.url?.path == "/api/v1/works" {
+                return StubURLProtocol.json(added ? updatedWorks : initialWorks,
+                                            headers: ["ETag": added ? "\"w2\"" : "\"w1\""])
+            }
+            if req.url?.path == "/api/v1/book" {
+                return StubURLProtocol.json(added ? updatedFacts : initialFacts,
+                                            headers: ["ETag": added ? "\"f2\"" : "\"f1\""])
+            }
+            return StubURLProtocol.json([:], status: 404)
+        }
+        let store = makeStore()
+        let first = await store.clue(forLeaf: "v", page: "p00.jpg", shown: true)
+        XCTAssertNotNil(first)
+        store.close()
+
+        added = true
+        StubURLProtocol.requests = []
+        let found = try XCTUnwrap(await store.clue(forLeaf: "v2", page: "q00.jpg",
+                                                   shown: true))
+        XCTAssertEqual(found.volumePath, "v")
+        XCTAssertEqual(found.partPath, "v2")
+        XCTAssertEqual(found.index, 1)
+        let worksRequest = try XCTUnwrap(StubURLProtocol.last(path: "api/v1/works"))
+        XCTAssertEqual(worksRequest.request.value(forHTTPHeaderField: "If-None-Match"), "\"w1\"")
+        let bookRequest = try XCTUnwrap(StubURLProtocol.last(path: "api/v1/book"))
+        XCTAssertEqual(bookRequest.request.value(forHTTPHeaderField: "If-None-Match"), "\"f1\"")
+        store.close()
+    }
+
+    /// Complete facts are applied from cache first, but an online open
+    /// still revalidates them with the saved ETag. A 304 keeps them; a 200
+    /// for replaced image bytes replaces their dimensions and cuts.
+    func testCompleteFactsAreRevalidatedAndReplacedOnline() async throws {
+        var mode = "initial"
+        let works = worksBody(hiddenOnly: false)
+        let initialFacts = factsBody(complete: true, width: 400, height: 6000)
+        let replacedFacts = factsBody(complete: true, width: 400, height: 4000)
+        StubURLProtocol.handler = { req in
+            if req.url?.path == "/api/v1/works" {
+                return StubURLProtocol.json(works, headers: ["ETag": "\"w1\""])
+            }
+            if req.url?.path == "/api/v1/book" {
+                switch mode {
+                case "initial":
+                    return StubURLProtocol.json(initialFacts,
+                                                headers: ["ETag": "\"f1\""])
+                case "same":
+                    return StubURLProtocol.json([:], status: 304,
+                                                headers: ["ETag": "\"f1\""])
+                default:
+                    return StubURLProtocol.json(replacedFacts,
+                                                headers: ["ETag": "\"f2\""])
+                }
+            }
+            return StubURLProtocol.json([:], status: 404)
+        }
+        let store = makeStore()
+        var changes = 0
+        store.onFactsChanged = { _ in changes += 1 }
+        let first = try XCTUnwrap(await store.clue(forLeaf: "v", page: "p00.jpg",
+                                                   shown: true))
+        XCTAssertEqual(first.page.height, 6000)
+        store.close()
+        changes = 0
+
+        mode = "same"
+        StubURLProtocol.requests = []
+        let unchanged = try XCTUnwrap(await store.clue(forLeaf: "v", page: "p00.jpg",
+                                                       shown: true))
+        XCTAssertEqual(unchanged.page.height, 6000)
+        XCTAssertEqual(changes, 0, "a 304 is not a facts change")
+        let revalidation = try XCTUnwrap(StubURLProtocol.last(path: "api/v1/book"))
+        XCTAssertEqual(revalidation.request.value(forHTTPHeaderField: "If-None-Match"), "\"f1\"")
+        store.close()
+
+        mode = "replaced"
+        StubURLProtocol.requests = []
+        let replaced = try XCTUnwrap(await store.clue(forLeaf: "v", page: "p00.jpg",
+                                                      shown: true))
+        XCTAssertEqual(replaced.page.height, 4000)
+        XCTAssertEqual(changes, 1, "the replacement was not published")
+        let replacement = try XCTUnwrap(StubURLProtocol.last(path: "api/v1/book"))
+        XCTAssertEqual(replacement.request.value(forHTTPHeaderField: "If-None-Match"), "\"f1\"")
+        store.close()
     }
 
     func testAHiddenVolumeIsFoundOnlyWhileAllAreShown() async throws {

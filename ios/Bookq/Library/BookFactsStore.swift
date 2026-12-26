@@ -134,6 +134,18 @@ final class BookFactsStore: ObservableObject {
         save()
     }
 
+    /// Store a server's facts and return what is actually kept. A lesser
+    /// answer can be refused by `putBook`; callers must continue with the
+    /// kept facts, and observers only hear about a real change.
+    private func acceptFacts(_ facts: BookFacts, etag: String?,
+                             volume: String) -> BookFacts {
+        let before = cachedBook(volume)?.facts
+        putBook(volume, facts: facts, etag: etag)
+        let kept = cachedBook(volume)?.facts ?? facts
+        if before != kept { onFactsChanged?(volume) }
+        return kept
+    }
+
     private static func sameComposition(_ a: BookFacts, _ b: BookFacts) -> Bool {
         guard ServerPath.same(a.path, b.path), a.pages.count == b.pages.count else {
             return false
@@ -222,9 +234,6 @@ final class BookFactsStore: ObservableObject {
     /// drawing — callers run this beside the reader.
     func clue(forLeaf leaf: String, page: String, shown: Bool) async -> Clue? {
         loadIfNeeded()
-        if let cached = cachedClue(forLeaf: leaf, page: page), cached.complete {
-            return cached
-        }
         guard let resolved = await resolveFacts(forLeaf: leaf, shown: shown) else {
             return cachedClue(forLeaf: leaf, page: page)
         }
@@ -236,9 +245,6 @@ final class BookFactsStore: ObservableObject {
     /// polling as `clue`.
     func volumeFacts(forLeaf leaf: String, shown: Bool) async -> BookFacts? {
         loadIfNeeded()
-        if let cached = cachedVolumeFacts(forLeaf: leaf), cached.complete {
-            return cached
-        }
         if let resolved = await resolveFacts(forLeaf: leaf, shown: shown) {
             return resolved.facts
         }
@@ -249,10 +255,6 @@ final class BookFactsStore: ObservableObject {
         async -> (volume: String, facts: BookFacts)? {
         let startGeneration = generation
         guard let api = apiProvider() else { return nil }
-        if let cached = cachedVolumeFacts(forLeaf: leaf), cached.complete,
-           let volume = volumePath(forLeaf: leaf) {
-            return (volume, cached)
-        }
 
         // Resolve the volume from `/api/v1/works` (normal list first; the
         // hidden-only list only while all works are shown). A 503 or
@@ -276,25 +278,19 @@ final class BookFactsStore: ObservableObject {
         guard let volume, !Task.isCancelled, generation == startGeneration else { return nil }
         if missing.contains(volume) { return nil }
 
-        if let cached = cachedBook(volume), cached.facts.complete {
-            return (volume, cached.facts)
-        }
-
         var isFirst = true
         pause = 1.0
         while !Task.isCancelled && generation == startGeneration {
             if missing.contains(volume) { return nil }
             do {
                 let result = try await api.bookFacts(
-                    path: volume, etag: nil,
+                    path: volume, etag: cachedBook(volume)?.etag,
                     wait: isFirst ? nil : (shown ? 25000 : nil))
                 guard generation == startGeneration else { return nil }
                 let facts: BookFacts
                 switch result {
                 case .facts(let f, let etag):
-                    facts = f
-                    putBook(volume, facts: f, etag: etag)
-                    onFactsChanged?(volume)
+                    facts = acceptFacts(f, etag: etag, volume: volume)
                 case .notModified:
                     guard let cached = cachedBook(volume) else { return nil }
                     facts = cached.facts
@@ -323,10 +319,14 @@ final class BookFactsStore: ObservableObject {
                 return nil
             } catch {
                 guard generation == startGeneration else { return nil }
-                // Keep a usable cached answer while failures retry.
+                // Keep a usable cached answer while failures retry. A
+                // complete cache's revalidation is only a freshness check:
+                // it does not start a retry loop for the whole session.
                 if isFirst, let cached = cachedBook(volume) {
-                    startRetryAfterFailure(volume: volume, shown: shown, api: api,
-                                           generation: startGeneration, pause: pause)
+                    if !cached.facts.complete {
+                        startRetryAfterFailure(volume: volume, shown: shown, api: api,
+                                               generation: startGeneration, pause: pause)
+                    }
                     return (volume, cached.facts)
                 }
                 await sleep(pause)
@@ -343,32 +343,48 @@ final class BookFactsStore: ObservableObject {
     private func ensureVolumePath(api: BookqAPI, leaf: String,
                                   generation: Int) async throws -> String? {
         if let place = state.works?.place(ofLeaf: leaf) { return place.volume.path }
-        if state.works == nil {
-            let result = try await api.works(hiddenOnly: false, etag: state.worksETag)
-            guard generation == self.generation else { throw CancellationError() }
-            switch result {
-            case .listing(let listing, let etag):
-                state.works = listing
-                state.worksETag = etag
-                save()
-            case .notModified:
-                break
+        // A cached listing can predate a chapter the library tree already
+        // shows. Revalidate it with its ETag before deciding the leaf has
+        // no normal-list volume; a 304 is cheap and leaves the cache in use.
+        if state.works == nil || state.works?.place(ofLeaf: leaf) == nil {
+            do {
+                let result = try await api.works(hiddenOnly: false, etag: state.worksETag)
+                guard generation == self.generation else { throw CancellationError() }
+                switch result {
+                case .listing(let listing, let etag):
+                    state.works = listing
+                    state.worksETag = etag
+                    save()
+                case .notModified:
+                    break
+                }
+            } catch {
+                // Offline, a cached hidden-list resolution is still better
+                // than none. Cancellation never falls back to it.
+                if !(error is CancellationError), showAll(),
+                   let place = state.hiddenWorks?.place(ofLeaf: leaf) {
+                    return place.volume.path
+                }
+                throw error
             }
         }
         if let place = state.works?.place(ofLeaf: leaf) { return place.volume.path }
         // The leaf is not in the normal list. Only the all-shown mode may
-        // ask for the hidden-only list.
+        // ask for the hidden-only list, whose cache is revalidated the same
+        // way when it cannot resolve the leaf either.
         guard showAll() else { return nil }
         if let place = state.hiddenWorks?.place(ofLeaf: leaf) { return place.volume.path }
-        let hidden = try await api.works(hiddenOnly: true, etag: state.hiddenETag)
-        guard generation == self.generation else { throw CancellationError() }
-        switch hidden {
-        case .listing(let listing, let etag):
-            state.hiddenWorks = listing
-            state.hiddenETag = etag
-            save()
-        case .notModified:
-            break
+        if state.hiddenWorks == nil || state.hiddenWorks?.place(ofLeaf: leaf) == nil {
+            let hidden = try await api.works(hiddenOnly: true, etag: state.hiddenETag)
+            guard generation == self.generation else { throw CancellationError() }
+            switch hidden {
+            case .listing(let listing, let etag):
+                state.hiddenWorks = listing
+                state.hiddenETag = etag
+                save()
+            case .notModified:
+                break
+            }
         }
         return state.hiddenWorks?.place(ofLeaf: leaf)?.volume.path
     }
@@ -390,14 +406,13 @@ final class BookFactsStore: ObservableObject {
                 }
                 do {
                     let result = try await api.bookFacts(
-                        path: volume, etag: nil, wait: shown ? 25000 : nil)
+                        path: volume, etag: self.cachedBook(volume)?.etag,
+                        wait: shown ? 25000 : nil)
                     guard self.generation == generation else { return }
                     let facts: BookFacts
                     switch result {
                     case .facts(let f, let etag):
-                        facts = f
-                        self.putBook(volume, facts: f, etag: etag)
-                        self.onFactsChanged?(volume)
+                        facts = self.acceptFacts(f, etag: etag, volume: volume)
                     case .notModified:
                         guard let cached = self.cachedBook(volume) else { return }
                         facts = cached.facts
@@ -434,14 +449,13 @@ final class BookFactsStore: ObservableObject {
                 delay = min(30, delay * 2)
                 do {
                     let result = try await api.bookFacts(
-                        path: volume, etag: nil, wait: shown ? 25000 : nil)
+                        path: volume, etag: self.cachedBook(volume)?.etag,
+                        wait: shown ? 25000 : nil)
                     guard self.generation == generation else { return }
                     let facts: BookFacts
                     switch result {
                     case .facts(let f, let etag):
-                        facts = f
-                        self.putBook(volume, facts: f, etag: etag)
-                        self.onFactsChanged?(volume)
+                        facts = self.acceptFacts(f, etag: etag, volume: volume)
                     case .notModified:
                         guard let cached = self.cachedBook(volume) else { return }
                         facts = cached.facts
