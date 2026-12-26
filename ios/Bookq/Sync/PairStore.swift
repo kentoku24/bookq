@@ -1243,14 +1243,20 @@ final class PairStore: ObservableObject {
         }
     }
 
-    /// One separate connection: RESUME with the captured seat, then LEAVE
-    /// after its ACK. Returns true when there is no seat left to leave.
+    /// One separate connection: RESUME with the captured seat, LEAVE after
+    /// its ACK, then wait briefly for the END which proves the server
+    /// processed the leave. A transport send error is a failed attempt, not
+    /// a delivered LEAVE, so the caller retries it inside the resume window.
     private func resignAttempt(_ m: Member, url: URL, token: String?,
                                deadline: Date) async -> Bool {
         let t = transportFactory()
         let stream = await t.connect(url: url, token: token)
         let closer = Task { @MainActor [clock] in
-            let remaining = deadline.timeIntervalSince(clock.now())
+            // END confirmation is quick on a healthy link. Cap one attempt
+            // far below the 300s window so a black-holed post-LEAVE link
+            // still leaves time for several fresh attempts.
+            let remaining = min(
+                max(deadline.timeIntervalSince(clock.now()), 0), 10)
             if remaining > 0 { try? await clock.sleep(seconds: remaining) }
             await t.closeSocket()
         }
@@ -1259,8 +1265,9 @@ final class PairStore: ObservableObject {
             Task { await t.closeSocket() }
         }
         var resumeId: String?
+        var leaveId: String?
         for await ev in stream {
-            if clock.now() >= deadline { return true }
+            if clock.now() >= deadline { return false }
             switch ev {
             case .open:
                 break
@@ -1282,18 +1289,59 @@ final class PairStore: ObservableObject {
                     ]
                     let text = resignFrame(type: "RESUME", payload: payload,
                                            sessionId: m.sessionId, id: id)
-                    try? await t.send(text)
+                    do {
+                        try await t.send(text)
+                    } catch {
+                        return false
+                    }
                 case "ACK":
-                    if f["requestId"] as? String == resumeId {
+                    let ackId = f["requestId"] as? String
+                    if let resumeId, ackId == resumeId {
                         let id = rid()
+                        leaveId = id
                         let text = resignFrame(type: "LEAVE", payload: [:],
                                                sessionId: m.sessionId, id: id)
-                        try? await t.send(text)
+                        do {
+                            try await t.send(text)
+                        } catch {
+                            // The peer only learns the leave when the server
+                            // processes this frame. Never mistake a failed
+                            // write for delivery; let the retry loop dial a
+                            // fresh resignation connection.
+                            return false
+                        }
+                    } else if let leaveId, ackId == leaveId {
+                        // Forward-compatible with a server that acknowledges
+                        // LEAVE explicitly; END below is the lifecycle-v1
+                        // confirmation current servers send instead.
                         return true
                     }
                 case "REJECT":
+                    let rejectId = f["requestId"] as? String
                     let reason = f["reason"] as? String ?? ""
-                    return reason != "resume_in_use"
+                    if let resumeId, rejectId == resumeId {
+                        // `resume_in_use` means the server still sees another
+                        // live link for the seat; back off and try again when
+                        // it may have expired. Other RESUME rejections are
+                        // terminal (the seat is gone or cannot be resumed).
+                        return reason != "resume_in_use"
+                    }
+                    if let leaveId, rejectId == leaveId {
+                        // NO_SESSION is proof the membership is already gone;
+                        // other LEAVE rejections do not prove delivery.
+                        return reason == "no_session"
+                    }
+                    if leaveId == nil {
+                        // Compatibility with older/terse rejection frames.
+                        return reason != "resume_in_use"
+                    }
+                case "END":
+                    if f["sessionId"] as? String == m.sessionId {
+                        // Session-scoped or member-scoped END: either way the
+                        // captured seat no longer exists. This is also the
+                        // normal success confirmation after LEAVE.
+                        return true
+                    }
                 default:
                     break
                 }

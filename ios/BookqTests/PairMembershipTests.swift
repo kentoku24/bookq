@@ -395,6 +395,72 @@ final class PairMembershipTests: XCTestCase {
             XCTFail("expected ended"); return
         }
         XCTAssertEqual(still, "left")
+
+        // END is the server's delivery confirmation for the lifecycle-v1
+        // leave. Once it arrives the retry loop must stand down.
+        let connectionsAfterLeave = h.wire.connectCount
+        let closesBeforeEND = h.wire.closeCount
+        h.emit(["v": 1, "type": "END", "sessionId": "s1",
+                "scope": "member", "memberId": "m1", "reason": "left"])
+        let confirmed = await h.waitUntil {
+            h.wire.closeCount > closesBeforeEND
+        }
+        XCTAssertTrue(confirmed, "END did not complete the resignation attempt")
+        await h.clock.advance(by: 12)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(h.wire.connectCount, connectionsAfterLeave,
+                       "resignation retried after END confirmed the leave")
+    }
+
+    /// Review regression (#777): when RESUME succeeds but the LEAVE write
+    /// itself fails, that frame was never transmitted. The leave must stay
+    /// eligible for another attempt inside the 300-second resume window.
+    func testALeaveSendFailureIsRetried() async throws {
+        let h = PairHarness()
+        defer { h.cleanup() }
+        _ = try await h.establishReading(
+            role: .leader, folder: "Works/Vol1",
+            pages: ["p1.png", "p2.png"], stateRev: 10)
+        h.wire.drop()
+        _ = await h.waitUntil { h.model.pair.status == .connecting }
+        h.model.pair.leave()
+
+        // First resignation connection: RESUME ACK arrives, then the LEAVE
+        // write itself throws. Nothing is recorded on the wire.
+        let firstResume = await h.waitForSent("RESUME")
+        let connectionsAfterFirst = h.wire.connectCount
+        h.wire.failNextSends(1)
+        h.emitAck(firstResume, request: "RESUME",
+                  data: h.bindData(role: .leader))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(h.frames("LEAVE").count, 0,
+                       "a failed LEAVE send must not be recorded as transmitted")
+        XCTAssertEqual(h.wire.connectCount, connectionsAfterFirst,
+                       "retry fired before the one-second backoff")
+
+        // The retry loop dials a fresh connection one virtual second later;
+        // this LEAVE succeeds and END terminates the resignation loop.
+        await h.clock.advance(by: 1)
+        let retried = await h.waitUntil {
+            h.wire.connectCount > connectionsAfterFirst
+        }
+        XCTAssertTrue(retried, "failed LEAVE send was not retried")
+        let secondResume = await h.waitForSent("RESUME", count: 2)
+        h.emitAck(secondResume, request: "RESUME",
+                  data: h.bindData(role: .leader))
+        _ = await h.waitUntil { h.frames("LEAVE").count == 1 }
+        let connectionsAfterRetry = h.wire.connectCount
+        let closesBeforeEND = h.wire.closeCount
+        h.emit(["v": 1, "type": "END", "sessionId": "s1",
+                "scope": "member", "memberId": "m1", "reason": "left"])
+        let confirmed = await h.waitUntil {
+            h.wire.closeCount > closesBeforeEND
+        }
+        XCTAssertTrue(confirmed, "END did not complete the retried resignation")
+        await h.clock.advance(by: 12)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(h.wire.connectCount, connectionsAfterRetry,
+                       "resignation continued after END confirmed the retry")
     }
 
     // MARK: - C20 (leaving gives up)

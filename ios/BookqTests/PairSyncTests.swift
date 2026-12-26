@@ -717,6 +717,11 @@ final class PairStoreTests: XCTestCase {
         let leave = try XCTUnwrap(sent2.last)
         XCTAssertEqual(leave["type"] as? String, "LEAVE")
         XCTAssertEqual(leave["sessionId"] as? String, "s1")
+        let endData = try JSONSerialization.data(withJSONObject: [
+            "v": 1, "type": "END", "sessionId": "s1",
+            "scope": "member", "memberId": "m1", "reason": "left",
+        ])
+        await fake.emit(String(decoding: endData, as: UTF8.self))
         try? await Task.sleep(nanoseconds: 300_000_000)
         let all = decoded(await fake.sent())
         let resumeIndex = all.firstIndex { $0["type"] as? String == "RESUME" }
