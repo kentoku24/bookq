@@ -536,6 +536,13 @@ final class LibraryStore: ObservableObject {
         Self.volumes(in: levelFolders(path: path)).map(\.path)
     }
 
+    /// The volumes to read on through from `path`: what its level lists,
+    /// also while the device lacks some of them.
+    func readingOrder(for path: String) -> ReadingOrder {
+        ReadingOrder(for: path, in: browse.roots, isBroken: { isBroken($0) },
+                     isVisible: { isListed($0) })
+    }
+
     /// Self/read tiles for a level (mixed children, or root loose images).
     /// Offline they follow the same node rule as their folder entry
     /// (subtree download); a `""` record can surface the root self tile

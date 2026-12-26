@@ -96,3 +96,15 @@ final class FingerTapRecognizer: UIGestureRecognizer {
         if isReleasing { state = .failed }
     }
 }
+
+extension UIPanGestureRecognizer {
+    /// Whether the finger that lifts at `point` of `view` is the one that
+    /// pans, and fast enough for a flick.
+    func isFlicked(along axis: KeyPath<CGPoint, CGFloat>, byFingerAt point: CGPoint,
+                   in view: UIView) -> Bool {
+        let finger = location(in: view)
+        return [.began, .changed, .ended].contains(state)
+            && abs(velocity(in: self.view)[keyPath: axis]) > ReaderPagerController.flickVelocity
+            && hypot(finger.x - point.x, finger.y - point.y) <= TapTracker<UITouch>.slop
+    }
+}

@@ -30,7 +30,8 @@ extension ReaderSession {
     }
 
     private var pagesOnScreen: [PageRef] {
-        guard loadState == .ready, let work else { return [] }
+        // The end face covers them.
+        guard loadState == .ready, !endReached, let work else { return [] }
         return (work.spreads[safe: currentSpread] ?? []).compactMap { work.images[safe: $0] }
     }
 }

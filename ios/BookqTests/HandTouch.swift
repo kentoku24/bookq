@@ -32,18 +32,21 @@ final class HandEvent: UIEvent {
 }
 
 /// While `body` runs, `pan` reports a finger at `point` (in the window)
-/// that moves at `velocity`. XCUITest sends so short a flick in one or
-/// two steps, too few for a speed that can be relied on.
+/// that moves at `velocity` and has gone `translation`. XCUITest sends so
+/// short a flick in one or two steps, too few for a speed that can be relied
+/// on.
 @MainActor
 func steer(_ pan: UIPanGestureRecognizer, at point: CGPoint, velocity: CGPoint = .zero,
-           _ body: () throws -> Void) throws {
+           translation: CGPoint = .zero, _ body: () throws -> Void) throws {
     let place: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in point }
     let speed: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in velocity }
+    let way: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in translation }
     let state: @convention(block) (AnyObject) -> Int = { _ in
         UIGestureRecognizer.State.changed.rawValue
     }
     try pretend(pan, [(#selector(UIPanGestureRecognizer.location(in:)), place),
                       (#selector(UIPanGestureRecognizer.velocity(in:)), speed),
+                      (#selector(UIPanGestureRecognizer.translation(in:)), way),
                       (#selector(getter: UIPanGestureRecognizer.state), state)], body)
 }
 

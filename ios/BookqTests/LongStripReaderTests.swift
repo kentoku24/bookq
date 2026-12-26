@@ -1009,8 +1009,8 @@ final class LongStripReaderTests: XCTestCase {
     ]
 
     /// Nobody has read on by opening a book halfway down a page, turning the
-    /// device, having the page found to be a strip or starting it over. Nor
-    /// by pulling at its top edge.
+    /// device or having the page found to be a strip. Nor by pulling at its
+    /// top edge.
     func testAnotherDevicesPlaceIsFollowedUntilSomebodyReadsOn() async throws {
         let cases: [(String, @MainActor (ReaderSession, ReaderPagerController) async -> Void)] = [
             ("opened halfway", { _, _ in }),
@@ -1055,16 +1055,6 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertEqual(session.counterText, "2 / 3", name)
             closeAll()
         }
-
-        let name = "started over"
-        readElsewhere(0, of: 2, at: 1000, in: name)
-        depths.keep(0.5, leaf: name, page: Self.name(0))
-        let (session, controller) = try await open([Self.strip, Self.plain], as: name)
-        XCTAssertEqual(position(controller), 3015)
-        session.restartFromBeginning()
-        XCTAssertEqual(position(controller), 0)
-        readElsewhere(1, of: 2, at: 2000, in: name)
-        XCTAssertEqual(session.counterText, "2 / 2")
     }
 
     /// Steps are no turns, though: they end neither the way back nor an

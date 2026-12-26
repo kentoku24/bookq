@@ -1,4 +1,5 @@
 import BookqCore
+import SwiftUI
 import UIKit
 import XCTest
 @testable import Bookq
@@ -71,8 +72,10 @@ final class ReaderPagerControllerTests: XCTestCase {
 
     /// A 9-page single-chapter book in an engine laid out at `size`,
     /// opened on `page`.
-    private func openReader(page: Int, size: CGSize) async throws
-        -> (ReaderSession, ReaderPagerController) {
+    private func openReader(page: Int, size: CGSize,
+                            order: @escaping @MainActor (String) -> ReadingOrder? = { _ in nil },
+                            now: @escaping @MainActor () -> ContinuousClock.Instant = { .now })
+        async throws -> (ReaderSession, ReaderPagerController) {
         let tree = [TreeNode(name: "Book", type: "folder", children: (0..<9).map {
             TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
         })]
@@ -80,7 +83,7 @@ final class ReaderPagerControllerTests: XCTestCase {
             path: "Book",
             deps: .init(api: StubURLProtocol.api(), tree: tree, progress: progress,
                         offline: offline, originalImages: false, external: nil,
-                        pipeline: pipeline),
+                        pipeline: pipeline, readingOrder: order, now: now),
             prefs: prefs)
         let controller = ReaderPagerController(session: session, onClose: {})
         opened.append((session, controller))
@@ -162,6 +165,192 @@ final class ReaderPagerControllerTests: XCTestCase {
         // Back on it, without a new load: the words are there at once.
         session.goTo(page: 1, animated: false)
         XCTAssertTrue(value().contains(words), value())
+    }
+
+    /// Nine pages, and the end face after the ninth.
+    func testVoiceOverIncrementReachesTheEndFace() async throws {
+        let (session, controller) = try await openReader(page: 8, size: Self.portrait)
+        XCTAssertEqual(session.counterText, "9 / 9")
+        controller.pagerScrollView.accessibilityIncrement()
+        XCTAssertTrue(session.endReached)
+        XCTAssertEqual(session.counterText, "9 / 9")
+        controller.pagerScrollView.accessibilityDecrement()
+        XCTAssertFalse(session.endReached)
+        XCTAssertEqual(session.counterText, "9 / 9")
+    }
+
+    private func view(_ identifier: String, in root: UIView) -> UIView? {
+        if root.accessibilityIdentifier == identifier { return root }
+        return root.subviews.lazy.compactMap { self.view(identifier, in: $0) }.first
+    }
+
+    /// VoiceOver turns on the end face the way it does on the pages.
+    func testVoiceOverScrollTurnsOnTheEndFace() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        for direction in [ReadingDirection.rightToLeft, .leftToRight] {
+            prefs.direction = direction
+            // Three fingers to the left show what lies there: the next page
+            // of a manga, the previous one of any other book.
+            let isManga = direction == .rightToLeft
+            let moves: [(String, turnsOn: Bool, (UIView) -> Bool)] = [
+                ("left", isManga, { $0.accessibilityScroll(.left) }),
+                ("right", !isManga, { $0.accessibilityScroll(.right) }),
+                ("increment", true, { $0.accessibilityIncrement(); return true }),
+                ("decrement", false, { $0.accessibilityDecrement(); return true }),
+            ]
+            for (move, turnsOn, make) in moves {
+                let what = "\(direction), \(move)"
+                var time = ContinuousClock.now
+                let (session, controller) = try await openReader(page: 4, size: Self.portrait,
+                                                                 now: { time })
+                XCTAssertTrue(make(controller.pagerScrollView), what)
+                XCTAssertEqual(session.currentIdx, turnsOn ? 5 : 3, what)
+
+                session.goTo(page: 8, animated: false)
+                session.turn(.next)
+                XCTAssertTrue(session.endReached, what)
+                time += .seconds(1)
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = UIHostingController(rootView: ReaderEndLayer(session: session))
+                window.isHidden = false
+                defer { window.isHidden = true }
+                await waitUntil { self.view("readerEndFace", in: window) != nil }
+                let face = try XCTUnwrap(view("readerEndFace", in: window), what)
+                XCTAssertTrue(face.isAccessibilityElement, what)
+                XCTAssertEqual(face.accessibilityLabel, "Bookを読み終えました。もう一度めくると棚に戻ります", what)
+                XCTAssertEqual(face.frame.size, window.bounds.size, what)
+                XCTAssertTrue(make(face), what)
+                XCTAssertEqual(session.wantsToClose, turnsOn, what)
+                XCTAssertEqual(session.endReached, turnsOn, what)
+            }
+        }
+    }
+
+    /// What lies under the end face.
+    private struct Floor: UIViewRepresentable {
+        func makeUIView(context: Context) -> UIView {
+            let view = UIView()
+            view.accessibilityIdentifier = "floor"
+            return view
+        }
+        func updateUIView(_ view: UIView, context: Context) {}
+    }
+
+    /// While the end face slides in a finger is where it touches the screen,
+    /// not where the face has got to by then. Sliding out, the face is in
+    /// nobody's way.
+    func testTapsLandInTheirZonesWhileTheEndFaceSlides() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        for direction in [ReadingDirection.rightToLeft, .leftToRight] {
+            prefs.direction = direction
+            prefs.pageTurnAnimation = true
+            let (session, _) = try await openReader(page: 8, size: Self.portrait)
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(rootView: ZStack {
+                Floor().ignoresSafeArea()
+                ReaderEndLayer(session: session)
+            })
+            window.isHidden = false
+            defer { window.isHidden = true }
+            window.layoutIfNeeded()
+            session.turn(.next)
+            await waitUntil { self.view("readerEndFace", in: window) != nil }
+            let face = try XCTUnwrap(view("readerEndFace", in: window))
+            let floor = try XCTUnwrap(view("floor", in: window))
+            session.turn(.previous)
+            await waitUntil { self.view("readerEndFace", in: window) == nil }
+            for intent in [TapIntent.next, .previous] {
+                session.turn(intent)
+                XCTAssertEqual(session.endReached, intent == .next)
+                // From that very moment on. By number, for a busy machine
+                // takes its time from one look to the next.
+                for look in 1...15 {
+                    for x in [0.05, 0.5, 0.95] {
+                        let point = CGPoint(x: window.bounds.width * x, y: 400)
+                        let what = "\(direction), \(intent), \(x), look \(look)"
+                        XCTAssertTrue(window.hitTest(point, with: nil) === (intent == .next ? face : floor), what)
+                        XCTAssertEqual(face.convert(point, from: window).x, point.x, accuracy: 0.5, what)
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            }
+        }
+    }
+
+    /// What the library holds while a book is open.
+    private var volumes: [String] = []
+
+    /// The last page of nine; `volumes` tells what follows by then.
+    private func openLastPage() async throws -> (ReaderSession, ReaderPagerController) {
+        volumes = ["Book"]
+        return try await openReader(page: 8, size: Self.portrait) { [unowned self] _ in
+            ReadingOrder(for: "S/Book", in: [TreeNode(name: "S", type: "folder", children: volumes.map {
+                TreeNode(name: $0, type: "folder", children: (0..<($0 == "Book" ? 9 : 2)).map {
+                    TreeNode(name: "p\($0).jpg", type: "image")
+                })
+            })])
+        }
+    }
+
+    /// The strip grows under the last page, which stays where it is until
+    /// the turn. (In a right-to-left book every offset moves.)
+    func testTheStripGoesOnIntoAVolumeThatCameMeanwhile() async throws {
+        for direction in [ReadingDirection.rightToLeft, .leftToRight] {
+            prefs.direction = direction
+            let (session, controller) = try await openLastPage()
+            let pager = controller.pagerScrollView
+            let pitch = pager.bounds.width
+            XCTAssertEqual(pager.contentSize.width, 9 * pitch, accuracy: 0.5)
+            volumes.append("Next")
+            session.turn(.next)
+            XCTAssertEqual(session.chapterTitle, "Next")
+            XCTAssertEqual(session.counterText, "1 / 2")
+            XCTAssertEqual(pager.contentSize.width, 11 * pitch, accuracy: 0.5)
+            XCTAssertEqual(pager.contentOffset.x, (direction == .rightToLeft ? 1 : 9) * pitch,
+                           accuracy: 0.5)
+            session.turn(.previous)
+            XCTAssertEqual(session.counterText, "9 / 9")
+            XCTAssertEqual(pager.contentOffset.x, (direction == .rightToLeft ? 2 : 8) * pitch,
+                           accuracy: 0.5)
+        }
+    }
+
+    /// A swipe leads there, too. The strip grows only once the finger is off
+    /// it: UIKit still takes it to the landing it was given, which would be
+    /// another page of the longer strip.
+    func testASwipeGoesOnIntoAVolumeThatCameMeanwhile() async throws {
+        for direction in [ReadingDirection.rightToLeft, .leftToRight] {
+            prefs.direction = direction
+            let isManga = direction == .rightToLeft
+            let (session, controller) = try await openLastPage()
+            let pager = controller.pagerScrollView
+            let pitch = pager.bounds.width
+            let end = pager.contentOffset
+            XCTAssertEqual(end.x, isManga ? 0 : 8 * pitch, accuracy: 0.5)
+            volumes.append("Next")
+
+            controller.scrollViewWillBeginDragging(pager)
+            var landing = end
+            try steer(pager.panGestureRecognizer, at: .zero, velocity: .zero,
+                      translation: CGPoint(x: (isManga ? 0.4 : -0.4) * pitch, y: 0)) {
+                controller.scrollViewWillEndDragging(pager, withVelocity: .zero,
+                                                     targetContentOffset: &landing)
+            }
+            XCTAssertEqual(landing, end, "\(direction)")
+            XCTAssertEqual(pager.contentOffset, end, "\(direction)")
+            XCTAssertEqual(pager.contentSize.width, 9 * pitch, accuracy: 0.5, "\(direction)")
+            XCTAssertEqual(session.counterText, "9 / 9", "\(direction)")
+            pager.contentOffset = landing
+            controller.scrollViewDidEndDragging(pager, willDecelerate: false)
+
+            await waitUntil { session.chapterTitle == "Next" }
+            XCTAssertEqual(session.counterText, "1 / 2", "\(direction)")
+            XCTAssertEqual(pager.contentSize.width, 11 * pitch, accuracy: 0.5, "\(direction)")
+            XCTAssertEqual(pager.contentOffset.x, (isManga ? 1 : 9) * pitch, accuracy: 0.5,
+                           "\(direction)")
+        }
     }
 
     /// One frame of a rotation: the engine's new bounds and ReaderScreen's
@@ -628,6 +817,39 @@ final class ReaderPagerControllerTests: XCTestCase {
         controller.scrollViewWillEndDragging(pager, withVelocity: .zero, targetContentOffset: &target)
         XCTAssertEqual(target.x, start - pitch, accuracy: 0.001)
         XCTAssertEqual(session.currentSpread, 1)
+    }
+
+    /// The app goes away under a swipe. While the finger holds the strip it
+    /// can go either way; let go, it is as good as landed.
+    func testASwipeIsSavedWhereItLandsOnceTheFingerIsOff() async throws {
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        let pager = controller.pagerScrollView
+        try pretend(pager, dragging: true) {
+            controller.scrollViewWillBeginDragging(pager)
+            pager.contentOffset.x -= 0.6 * pager.bounds.width
+            XCTAssertEqual(session.currentIdx, 5)
+            session.flush()
+            XCTAssertEqual(progress.entries["Book"]?.page, 4, "held")
+        }
+        // UIKit still speaks of a drag then.
+        try pretend(pager, dragging: true, decelerating: true) {
+            session.flush()
+            XCTAssertEqual(progress.entries["Book"]?.page, 5, "sliding")
+        }
+    }
+
+    /// The drag that UIKit reports as a tapping finger lifts has no finger
+    /// behind it: the volume the tap led to is not under one.
+    func testATapOnASlidingStripLeadsIntoTheNextVolumeForGood() async throws {
+        let (session, controller) = try await openLastPage()
+        volumes.append("Next")
+        let fingers = try fingers(on: controller)
+        tap(fingers)
+        XCTAssertEqual(session.chapterTitle, "Next")
+        XCTAssertTrue(fingers.isReleasing)
+        controller.scrollViewWillBeginDragging(controller.pagerScrollView)
+        session.flush()
+        XCTAssertEqual(progress.entries["S/Next"]?.page, 0)
     }
 
     /// Two thumbs in turn, each down until after the other has landed: a page

@@ -1027,6 +1027,47 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertNotNil(bubbled, "the bubble")
     }
 
+    /// So are the volumes read on into, be they there from the start or not:
+    /// what is loaded ahead of them, and their previews.
+    func testTheNextVolumeIsOnThePaper() async throws {
+        let server = PreviewServer([.init("S/a", pages: 1), .init("S/b", pages: 1), .init("S/c", pages: 3)])
+        server.start()
+        server.set("/view/S/", .image(Self.own))
+        let app = launch(server)
+        app.prefs.paper = .night
+        var hasCome = false
+        let (session, _) = try await app.openReader("S/a") { $0 != "S/c" || hasCome }
+        func url(_ volume: String, _ page: Int) -> URL {
+            app.api.pageURL(folder: "S/\(volume)", name: PreviewServer.name(page), original: false)
+        }
+        func isAhead(_ url: URL, on tone: Tone) async -> Bool {
+            let isThere = await eventually { app.pipeline.cachedAnySize(for: url, on: tone) != nil }
+            return isThere && Tone.levels.allSatisfy {
+                $0 == tone.level || app.pipeline.cachedAnySize(for: url, on: Tone(level: $0)) == nil
+            }
+        }
+        let isNextAhead = await isAhead(url("b", 0), on: .night)
+        XCTAssertTrue(isNextAhead)
+        session.turn(.next)
+        hasCome = true
+        session.turn(.next)
+        XCTAssertEqual(session.chapterTitle, "c")
+        let isLastAhead = await isAhead(url("c", 1), on: .night)
+        XCTAssertTrue(isLastAhead)
+
+        let second = session.currentIdx + 1
+        let isPreviewed = await eventually { session.previewImage(ofPage: second) != nil }
+        XCTAssertTrue(isPreviewed)
+        for (paper, tone) in [(ReaderPaper.night, Tone.night), (.cream, .cream)] {
+            session.setPaper(paper)
+            let tables = tone.tables, plain = TestPicture.color(1)
+            let printed = [tables.red[plain[0]], tables.green[plain[1]], tables.blue[plain[2]]].map(Int.init)
+            let color = try XCTUnwrap(TestPicture.middle(of: session.previewImage(ofPage: second)))
+            XCTAssertTrue(zip(color, printed).allSatisfy { abs($0 - $1) <= 3 }, "\(color) is not \(printed)")
+        }
+        XCTAssertEqual(server.pageRequests.count, Set(server.pageRequests).count, "fetched again")
+    }
+
     /// A thumbnail that the page list has printed is of no use on another
     /// paper: the preview takes its place, at once or as soon as it is there.
     func testAPreviewReplacesAThumbnailOnTheOldPaper() async throws {
