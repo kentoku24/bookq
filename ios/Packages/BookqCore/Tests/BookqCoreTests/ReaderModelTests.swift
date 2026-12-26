@@ -212,6 +212,23 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertEqual(list[0].images.count, 1)   // direct images only
     }
 
+    /// Loose root images are the root self tile's chapter (`selfTiles`
+    /// opens path ""): the reader must use the same listing the tree
+    /// snapshot carries instead of treating the empty path as an unknown
+    /// folder that only `/api/v1/images` can fill.
+    func testRootLooseImagesFormTheEmptyPathChapter() {
+        let tree = [
+            img("r01.png"), node("series", [node("01", [img("p1.png")])]),
+            img("r02.png"),
+        ]
+        let (list, cross) = ReaderWork.chapters(for: "", in: tree)
+        XCTAssertFalse(cross)
+        XCTAssertEqual(list.count, 1)
+        XCTAssertEqual(list[0].fullPath, "")
+        XCTAssertEqual(list[0].images.map(\.name), ["r01.png", "r02.png"])
+        XCTAssertEqual(list[0].images.map(\.folder), ["", ""])
+    }
+
     // MARK: - chapter spread range (getChapterSpreadRange)
 
     func testChapterSpreadRangeSingleChapterIsFullBook() {

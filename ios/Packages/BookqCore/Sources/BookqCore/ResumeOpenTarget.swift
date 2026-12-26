@@ -43,7 +43,11 @@ public enum ResumeOpenTarget {
             guard !isHidden(record.path) else { continue }
             // Tree lookup is byte-faithful: NFC and NFD spellings are
             // different books, and only the spelling the tree has matches.
-            guard BrowseModel.node(at: record.path, in: tree) != nil else { continue }
+            // The empty work path has no folder node of its own — it is
+            // the root loose-image tile, whose listing sits at the tree's
+            // top level and `ReaderWork.chapters` applies the same way.
+            guard record.path.isEmpty
+                || BrowseModel.node(at: record.path, in: tree) != nil else { continue }
             let chapters = ReaderWork.chapters(for: record.path, in: tree).list
             guard !chapters.isEmpty,
                   chapters.allSatisfy({ !$0.images.isEmpty }) else { continue }

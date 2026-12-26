@@ -161,8 +161,16 @@ public struct ReaderWork: Equatable {
 
     /// Chapter list construction — mirrors loadImages' sibling/mixed/fallback
     /// branching. `images(folder:)` fetches /api/v1/images only for the plain
-    /// fallback case (tree leaf and mixed-self use direct children).
+    /// fallback case (tree leaf and mixed-self use direct children). Loose
+    /// root images are the empty path's direct children: the root has no
+    /// folder node, but the tree carries their listing already.
     public static func chapters(for path: String, in roots: [TreeNode]) -> (list: [ReaderChapter], cross: Bool) {
+        if path.isEmpty {
+            let imgs = roots.filter(\.isImage).map { PageRef(name: $0.name, folder: "") }
+            if !imgs.isEmpty {
+                return ([ReaderChapter(name: "", fullPath: "", images: imgs)], false)
+            }
+        }
         let siblings = siblingLeaves(of: path, in: roots) ?? []
         let leaves = siblings.filter { $0.node.isFolder && BrowseModel.hasOnlyImages($0.node) }
         let selfNode = BrowseModel.node(at: path, in: roots)

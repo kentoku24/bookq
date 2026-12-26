@@ -24,6 +24,12 @@ final class LaunchResumeTests: XCTestCase {
         ]],
     ]
 
+    private static let rootImagesTreeJSON: [[String: Any]] = [
+        ["name": "r00.jpg", "type": "image"],
+        ["name": "r01.jpg", "type": "image"],
+        ["name": "r02.jpg", "type": "image"],
+    ]
+
     override func setUp() async throws {
         wipeState()
         KeychainStore.delete(account: AuthManager.keychainAccount)
@@ -99,6 +105,7 @@ final class LaunchResumeTests: XCTestCase {
         seedVisibility: Bool = true,
         hiddenRoots: [String] = [],
         records: [(path: String, page: Int, total: Int)] = [("Series/vol1", 1, 3)],
+        tree: [[String: Any]] = LaunchResumeTests.treeJSON,
         configure: Bool = true
     ) -> AppModel {
         let model = AppModel()
@@ -111,7 +118,7 @@ final class LaunchResumeTests: XCTestCase {
             model.visibility.testApply(owner: "owner-\(sub ?? "anon")",
                                        revision: 1, roots: hiddenRoots)
         }
-        if setServer { writeTreeSnapshot() }
+        if setServer { writeTreeSnapshot(tree) }
         for record in records {
             model.progress.record(path: record.path, page: record.page,
                                   total: record.total)
@@ -188,6 +195,15 @@ final class LaunchResumeTests: XCTestCase {
         XCTAssertTrue(model.visibility.isHidden("Series/vol1"))
         await model.boot()
         XCTAssertNil(model.openReader)
+    }
+
+    /// Loose images at the library root have the empty work path. There is
+    /// no folder node for it, but the tree snapshot already carries the
+    /// exact pages the root self tile and reader use.
+    func testRootLooseImagesOpenAtLaunch() async throws {
+        let model = makeModel(records: [("", 1, 3)], tree: Self.rootImagesTreeJSON)
+        await model.boot()
+        XCTAssertEqual(model.openReader, Self.launchOpen(""))
     }
 
     // MARK: - C13
