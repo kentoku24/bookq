@@ -83,6 +83,7 @@ struct ReaderChrome: View {
                         .frame(width: frame.width, height: frame.height)
                         .position(x: frame.midX - panel.minX,
                                   y: frame.midY - panel.minY)
+                        .zIndex(control.panelZIndex)
                 }
             }
         }

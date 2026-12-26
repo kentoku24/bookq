@@ -79,6 +79,17 @@ final class ReaderControlTests: XCTestCase {
         XCTAssertFalse(Set(ReaderControl.shown(state(title: ""))).contains(.title))
     }
 
+    /// The scrubber's drag bubble leaves its frame upward; no title,
+    /// chapter jump or counter in the rows it crosses may paint over the
+    /// destination page preview.
+    func testSliderIsThePanelFrontLayer() {
+        XCTAssertEqual(ReaderControl.slider.panelZIndex, 1)
+        for control in ReaderControl.allCases where control != .slider {
+            XCTAssertLessThan(control.panelZIndex, ReaderControl.slider.panelZIndex,
+                              "\(control) must not cover the scrubber preview")
+        }
+    }
+
     func testIdentifiersAndLabels() {
         let all = ReaderControl.allCases
         let identifiers = all.map(\.identifier)

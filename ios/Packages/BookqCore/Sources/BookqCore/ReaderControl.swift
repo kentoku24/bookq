@@ -65,6 +65,14 @@ import Foundation
             return false
         }
     }
+
+    /// Drawing order inside the bottom panel. The scrubber is frontmost
+    /// because its drag bubble deliberately leaves the scrubber frame
+    /// upward and crosses the title/chapter/counter rows. The other
+    /// controls tile disjoint frames and stay on the base layer.
+    public var panelZIndex: Double {
+        self == .slider ? 1 : 0
+    }
 }
 
 /// Inputs to `ReaderControl.shown(_:)`: the reader state that decides
