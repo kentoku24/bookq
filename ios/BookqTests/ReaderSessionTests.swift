@@ -958,6 +958,9 @@ final class ReaderSessionTests: XCTestCase {
     /// With the cover alone, a volume of even length ends beside the first
     /// page of the next one.
     func testAJumpToTheOtherVolumeOfASpread() async throws {
+        // Two saves within one millisecond would leave neither the newest.
+        var ms = progress.nowMs()
+        progress.nowMs = { ms += 1; return ms }
         let clock = ManualClock()
         progress.mergeRemote(path: "S/b", page: 0, total: 4, ts: 1000)
         let s = await readingVolumes([("S/a", 4), ("S/b", 4)], from: "S/a", viewport: Self.landscape,
@@ -988,6 +991,9 @@ final class ReaderSessionTests: XCTestCase {
     /// The app may be gone before a swipe lands. One that a finger still
     /// holds can go either way.
     func testASwipeThatStillSlidesAsTheAppGoesAwayHasLanded() async throws {
+        // Two saves within one millisecond would leave neither the newest.
+        var ms = progress.nowMs()
+        progress.nowMs = { ms += 1; return ms }
         let s = await readingVolumes([("S/a", 2), ("S/b", 1)], from: "S/a")
         let engine = RecordingEngine()
         s.engine = engine
