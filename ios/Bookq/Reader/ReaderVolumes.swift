@@ -22,6 +22,8 @@ final class ReaderVolumes {
     private let previews: PreviewStore?
     private let offline: OfflineStore?
     private var opened: ServerPathSet = []
+    /// Those of them whose previews are open, too.
+    private var previewed: ServerPathSet = []
     /// Chapters whose facts were asked for.
     private var asked: ServerPathSet = []
     /// The chapter being read.
@@ -40,7 +42,9 @@ final class ReaderVolumes {
         ].compactMap { $0 }
     }
 
-    func isOpen(_ leaf: String) -> Bool { opened.contains(leaf) }
+    func isOpen(_ leaf: String, withPreviews: Bool = true) -> Bool {
+        (withPreviews ? previewed : opened).contains(leaf)
+    }
 
     /// What the device knows about any chapter, open or not. Never asks the
     /// server.
@@ -58,11 +62,7 @@ final class ReaderVolumes {
         }
         current = leaf
         if entered.insert(leaf) { offline?.watcher?.readerEntered(leaf) }
-        if isOpen(leaf) {
-            facts?.setOnScreen(true, for: leaf)
-        } else {
-            open(leaf, onScreen: true)
-        }
+        open(leaf, onScreen: true)
         return true
     }
 
@@ -77,17 +77,17 @@ final class ReaderVolumes {
         offline?.watcher?.readerLeft(left)
     }
 
-    /// `leaf` comes next: have what is known about it ready.
-    func warm(_ leaf: String) {
-        if !isOpen(leaf) { open(leaf, onScreen: false) }
+    /// `leaf` may be read soon: have what is known about it ready. Previews
+    /// are pictures of its whole volume, so only for the one that comes next.
+    func warm(_ leaf: String, withPreviews: Bool = true) {
+        open(leaf, onScreen: false, withPreviews: withPreviews)
     }
 
     /// The reader closed: nothing is asked about these chapters any more.
     func close() {
-        for leaf in opened {
-            previews?.close(leaf)
-            facts?.close(leaf)
-        }
+        for leaf in previewed { previews?.close(leaf) }
+        for leaf in opened { facts?.close(leaf) }
+        previewed = []
         opened = []
         asked = []
         current = nil
@@ -95,11 +95,15 @@ final class ReaderVolumes {
         entered = []
     }
 
-    private func open(_ leaf: String, onScreen: Bool) {
-        opened.insert(leaf)
-        facts?.open(leaf, onScreen: onScreen)
-        previews?.open(leaf)
-        if let known = facts(for: leaf) { onFacts?(known) }
+    private func open(_ leaf: String, onScreen: Bool, withPreviews: Bool = true) {
+        let isNew = opened.insert(leaf)
+        if isNew {
+            facts?.open(leaf, onScreen: onScreen)
+        } else if onScreen {
+            facts?.setOnScreen(true, for: leaf)
+        }
+        if withPreviews, previewed.insert(leaf) { previews?.open(leaf) }
+        if isNew, let known = facts(for: leaf) { onFacts?(known) }
     }
 
     private func factsChanged(_ book: String) {
