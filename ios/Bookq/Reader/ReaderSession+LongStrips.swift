@@ -124,7 +124,7 @@ extension ReaderSession {
         }
         // Under the end face it is only gliding out.
         if hidesChrome, chromeVisible, !endReached { toggleChrome() }
-        if let depth = strips.depth, let external = deps.external, external.connected {
+        if let depth = strips.depthOnPage, let external = deps.external, external.connected {
             external.follow(stripDepth: depth)
         }
     }
@@ -134,7 +134,7 @@ extension ReaderSession {
         keepStripDepth()
         // UIKit tells of the end of a touch after the step it asked for: the
         // other screen already knows that place, and slides there.
-        if deps.external?.presentation?.stripDepth != strips.depth { publishExternal() }
+        if deps.external?.presentation?.stripDepth != strips.depthOnPage { publishExternal() }
         regroup()
     }
 
@@ -168,7 +168,7 @@ extension ReaderSession {
         guard let url = pageURL(page) else { return }
         deps.pipeline.keepPieces(indices, of: layout.pieceCount,
                                  width: Self.pieceWidth(of: layout, scale: displayScale),
-                                 on: tone, for: url)
+                                 crop: layout.crop, on: tone, for: url)
     }
 
     // MARK: Prefetch
@@ -186,19 +186,18 @@ extension ReaderSession {
     }
 
     /// What an external display will ask for when `idx` comes up and nobody
-    /// else does: the page as it came, for it has no paper, and of a long
-    /// strip the pieces that its own screen cuts.
+    /// else does: the page as it came, for it has no paper and shows all of
+    /// it, and of a long strip the pieces that its own screen cuts.
     func projectedRequests(ofPage idx: Int) -> [ImageRequest] {
         guard work?.longStrips.contains(idx) == true else {
-            guard tone != .white, var plain = pageRequest(idx) else { return [] }
-            plain.tone = .white
-            return [plain]
+            return wholePageRequest(idx).map { [$0] } ?? []
         }
         guard let layout = strips.layout(ofPage: idx), let offset = strips.offset(ofPage: idx),
               let ratio = strips.ratios[idx], let url = pageURL(idx),
               let external = deps.external, let screen = strips.otherScreen else { return [] }
         let strip = LongStripView.Content(
-            projecting: idx, url: url, aspectRatio: ratio, depth: layout.depth(atOffset: offset),
+            projecting: idx, url: url, aspectRatio: ratio,
+            depth: layout.depthOnPage(atOffset: offset),
             on: screen, scale: external.contentScale)
         return strip.layout.piecesSeen(at: strip.offset).map { strip.request(forPiece: $0) }
     }
@@ -223,9 +222,9 @@ extension ReaderSession {
     /// Notes how deep the reader is in `page`, or was as they left it.
     func keepStripDepth(ofPage page: Int) {
         guard let store = deps.stripDepths, let image = work?.images[safe: page] else { return }
-        if let depth = strips.depth(ofPage: page) {
+        if let depth = strips.depth(ofPage: page), let onPage = strips.depthOnPage(ofPage: page) {
             if depth > 0 {
-                store.keep(depth, leaf: image.folder, page: image.name)
+                store.keep(onPage, leaf: image.folder, page: image.name)
             } else {
                 store.forget(leaf: image.folder)
             }

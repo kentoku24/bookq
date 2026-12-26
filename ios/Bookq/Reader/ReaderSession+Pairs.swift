@@ -6,15 +6,18 @@ import Foundation
 extension ReaderSession {
     // MARK: When to regroup
 
-    var needsRegrouping: Bool {
-        work.map { $0.longStrips != strips.pages || $0.evidence != evidence } ?? false
+    /// Something was learned or set that `regroup` has not shown yet: the
+    /// margins of pages, long strips, or how the pages pair up.
+    var isLayoutWaiting: Bool {
+        trims.isWaiting
+            || work.map { $0.longStrips != strips.pages || $0.evidence != evidence } ?? false
     }
 
     /// A regrouping undoes a zoom, so it waited for the end of this one.
     /// Not from in here: the engine may be in the middle of a turn or a
     /// layout, and the page still has to shrink back on screen.
     func regroupAfterZoom() {
-        guard needsRegrouping else { return }
+        guard isLayoutWaiting else { return }
         Task { [weak self] in
             try? await Task.sleep(for: Self.zoomOutDuration)
             self?.regroup()
@@ -30,7 +33,7 @@ extension ReaderSession {
     /// what comes next — a page that was not on screen, or a long strip at a
     /// width to read it at. That is as far as the turn goes then.
     func regroupBeforeTurn(_ intent: TapIntent) -> Bool {
-        guard intent == .next || intent == .previous, needsRegrouping, let old = work,
+        guard intent == .next || intent == .previous, isLayoutWaiting, let old = work,
               let seen = old.spreads[safe: currentSpread] else { return false }
         engine?.resetZoom(animated: false)
         regroup()

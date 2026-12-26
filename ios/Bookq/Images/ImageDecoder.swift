@@ -25,6 +25,12 @@ enum ImageDecoder {
             onSourceSize(size)
             let maxPixel: Int
             switch target {
+            case .exact(let width, let height, let crop):
+                guard let picture = PageRenderer.picture(of: source, size: size, crop: crop,
+                                                         width: width, height: height)
+                else { return try fallbackDecode(data, target: target, onSourceSize: onSourceSize) }
+                return DecodedImage(image: UIImage(cgImage: picture, scale: 1, orientation: .up),
+                                    sourcePixelSize: size, crop: crop)
             case .piece(let piece, let width):
                 return try decodePiece(piece, width: width, of: source, size: size)
             case .fit(let width, let height):
@@ -78,22 +84,23 @@ enum ImageDecoder {
         guard let page, let image = draw(piece, width: width, of: page) else {
             throw ImagePipelineError.decodeFailed
         }
-        return DecodedImage(image: image, sourcePixelSize: size)
+        return DecodedImage(image: image, sourcePixelSize: size, crop: piece.crop)
     }
 
     private static func draw(_ piece: ImageRequest.Piece, width: Int,
                              of page: CGImage) -> UIImage? {
         guard piece.count > 0, (0..<piece.count).contains(piece.index) else { return nil }
-        let top = page.height * piece.index / piece.count
-        let bottom = page.height * (piece.index + 1) / piece.count
-        let width = min(max(width, 1), page.width)
-        let height = max((CGFloat((bottom - top) * width) / CGFloat(page.width)).rounded(), 1)
+        let (columns, rows) = PageRenderer.pixels(of: piece.crop, in: page)
+        let top = rows.start + rows.length * piece.index / piece.count
+        let bottom = rows.start + rows.length * (piece.index + 1) / piece.count
+        let width = min(max(width, 1), columns.length)
+        let height = max((CGFloat((bottom - top) * width) / CGFloat(columns.length)).rounded(), 1)
         // The page's own colours where a bitmap can hold them.
         let own = page.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil }
         let opaque = [.none, .noneSkipFirst, .noneSkipLast].contains(page.alphaInfo)
         let info: CGImageAlphaInfo = opaque ? .noneSkipFirst : .premultipliedFirst
         guard bottom > top,
-              let rows = page.cropping(to: CGRect(x: 0, y: top, width: page.width,
+              let part = page.cropping(to: CGRect(x: columns.start, y: top, width: columns.length,
                                                   height: bottom - top)),
               let space = own ?? CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(
@@ -102,7 +109,7 @@ enum ImageDecoder {
                 bitmapInfo: info.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return nil }
         context.interpolationQuality = .high
-        context.draw(rows, in: CGRect(x: 0, y: 0, width: width, height: Int(height)))
+        context.draw(part, in: CGRect(x: 0, y: 0, width: width, height: Int(height)))
         return context.makeImage().map { UIImage(cgImage: $0, scale: 1, orientation: .up) }
     }
 
@@ -147,7 +154,8 @@ enum ImageDecoder {
         onSourceSize(size)
         let prepared: UIImage?
         switch target {
-        case .fit(let width, let height):
+        // Such a page is shown whole, margins and all.
+        case .fit(let width, let height), .exact(let width, let height, _):
             let fit = DecodeMath.fitPixelSize(
                 source: size, box: CGSize(width: width, height: height))
             if fit.width < size.width || fit.height < size.height {
@@ -162,6 +170,7 @@ enum ImageDecoder {
             prepared = image.cgImage.flatMap { draw(piece, width: width, of: $0) }
         }
         guard let prepared else { throw ImagePipelineError.decodeFailed }
-        return DecodedImage(image: prepared, sourcePixelSize: size)
+        return DecodedImage(image: prepared, sourcePixelSize: size,
+                            crop: target.piece?.crop ?? .whole)
     }
 }

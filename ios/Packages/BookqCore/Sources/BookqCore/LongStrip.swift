@@ -10,7 +10,8 @@ import CoreGraphics
 /// One value describes one such page on one screen: how large it is drawn,
 /// where a tap stops, and how a place on it translates to and from a depth
 /// (the distance above the screen's top edge over the page's full height),
-/// which means the same on every screen.
+/// which means the same on every screen. All of that is counted on what is
+/// left of the page where its margins are cut off (`crop`).
 public struct LongStrip: Equatable, Sendable {
     /// Drawn width.
     public let width: CGFloat
@@ -23,6 +24,8 @@ public struct LongStrip: Equatable, Sendable {
     public let window: CGFloat
     /// Where the steps of a tap come to rest, from the top down; never empty.
     public let stops: [CGFloat]
+    /// The part of the page that is drawn.
+    public let crop: PageCrop
 
     // MARK: Which pages
 
@@ -51,27 +54,30 @@ public struct LongStrip: Equatable, Sendable {
 
     /// The page on `screen`. While `otherScreen` shows it too, a step only
     /// counts what both of them show. `cuts` are the gutters between panels,
-    /// as fractions of the height, in order.
+    /// as fractions of the height, in order. `cut` is what the page loses of
+    /// its margins here; the other screen shows them.
     public init(aspectRatio: CGFloat, screen: CGSize, cuts: [Double] = [],
-                otherScreen: CGSize? = nil) {
+                otherScreen: CGSize? = nil, cut: PageMargins? = nil) {
         let width = Self.displayWidth(in: screen)
-        let height = aspectRatio > 0 ? width / aspectRatio : 0
+        let page = SpreadPlacement.longStrip(.init(aspectRatio: aspectRatio, cut: cut), width: width)
+        let height = page.frame.height
         var window = screen.height
         if let otherScreen, otherScreen.width > 0, otherScreen.height > 0, aspectRatio > 0 {
             let otherHeight = Self.displayWidth(in: otherScreen) / aspectRatio
-            window = min(window, otherScreen.height / otherHeight * height)
+            window = min(window, otherScreen.height / otherHeight / page.crop.height * height)
         }
         self.init(width: width, height: height, screenHeight: screen.height, window: window,
-                  cuts: cuts)
+                  cuts: cuts.map(page.crop.heightShown(ofPage:)), crop: page.crop)
     }
 
     public init(width: CGFloat, height: CGFloat, screenHeight: CGFloat,
-                window: CGFloat? = nil, cuts: [Double] = []) {
+                window: CGFloat? = nil, cuts: [Double] = [], crop: PageCrop = .whole) {
         let window = window ?? screenHeight
         self.width = width
         self.height = height
         self.screenHeight = screenHeight
         self.window = window
+        self.crop = crop
         stops = Self.stops(height: height, window: window, cuts: cuts)
     }
 
@@ -82,6 +88,11 @@ public struct LongStrip: Equatable, Sendable {
     public func depth(atOffset y: CGFloat) -> Double {
         guard height > 0 else { return 0 }
         return Double(min(max(y, 0), maxOffset) / height)
+    }
+
+    /// The same on the whole page.
+    public func depthOnPage(atOffset y: CGFloat) -> Double {
+        crop.heightOnPage(ofShown: depth(atOffset: y))
     }
 
     /// Within 0...`maxOffset`: a depth kept from a screen that sees less at a

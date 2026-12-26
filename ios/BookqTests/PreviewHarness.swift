@@ -125,6 +125,8 @@ final class PreviewServer: Sendable {
         var sizes: [Int: CGSize] = [:]
         /// `lean` of the pages, by number in the volume.
         var leans: [Int: Double] = [:]
+        /// The margins of every page: left, top, right, bottom.
+        var trim: [Double] = [0, 0, 0, 0]
 
         init(_ path: String, chapters: [(leaf: String, pages: Int)]) {
             self.path = path
@@ -145,6 +147,13 @@ final class PreviewServer: Sendable {
         case unreachable
     }
 
+    /// What `/book` answers: it knows nothing of the volume, is still
+    /// measuring it, or is done.
+    enum Facts: Sendable { case none, unfinished, complete }
+
+    /// What `/images` answers: nothing, nothing yet, or the size of every page.
+    enum Sizes: Sendable { case none, held, known }
+
     typealias PreviewAnswer = @Sendable (_ book: String, _ asked: Int) async
         -> StubURLProtocol.Response
 
@@ -155,6 +164,8 @@ final class PreviewServer: Sendable {
         var pageRequests: [String] = []
         var asked: [String: Int] = [:]
         var previews: PreviewAnswer
+        var facts = Facts.complete
+        var sizes = Sizes.none
     }
 
     let volumes: [Volume]
@@ -188,6 +199,16 @@ final class PreviewServer: Sendable {
         state.withLock { $0.previews = answer }
     }
 
+    /// How `/book` is answered from now on.
+    func answerFacts(_ facts: Facts) {
+        state.withLock { $0.facts = facts }
+    }
+
+    /// How `/images` is answered from now on.
+    func answerSizes(_ sizes: Sizes) {
+        state.withLock { $0.sizes = sizes }
+    }
+
     private func answer(_ request: URLRequest) async -> StubURLProtocol.Response {
         let missing = StubURLProtocol.Response(status: 404, body: Data("{}".utf8))
         guard let url = request.url else { return missing }
@@ -202,18 +223,33 @@ final class PreviewServer: Sendable {
                     as [String: Any]
             }])
         case "/api/v1/book":
-            guard let volume = volumes.first(where: { $0.path == book }) else { return missing }
+            let facts = state.withLock { $0.facts }
+            guard facts != .none, let volume = volumes.first(where: { $0.path == book })
+            else { return missing }
             return StubURLProtocol.json([
-                "path": volume.path, "complete": true, "parts": Self.parts(volume),
+                "path": volume.path, "complete": facts == .complete, "parts": Self.parts(volume),
                 "pages": volume.chapters.flatMap { chapter in
                     (0..<chapter.pages).map { page in
                         let size = volume.sizes[page] ?? Self.pageSize
                         return ["n": Self.name(page), "v": "1", "w": Int(size.width),
-                                "h": Int(size.height)] as [String: Any]
+                                "h": Int(size.height), "trim": volume.trim] as [String: Any]
                     }
                 }.enumerated().map { number, page in
                     page.merging(["lean": volume.leans[number] ?? 0]) { $1 }
                 }])
+        case "/api/v1/images":
+            while state.withLock({ $0.sizes }) == .held, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            // Of volumes that are one chapter.
+            let folder = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "folder" }?.value
+            guard state.withLock({ $0.sizes }) == .known, let folder,
+                  let volume = volumes.first(where: { $0.path == folder }) else { return missing }
+            let sizes = (0..<volume.pageCount).map { volume.sizes[$0] ?? Self.pageSize }
+            return StubURLProtocol.json([
+                "folder": folder, "images": sizes.indices.map(Self.name),
+                "sizes": sizes.map { ["w": Int($0.width), "h": Int($0.height)] }])
         case "/api/v1/book-previews":
             guard let book else { return missing }
             let (respond, asked) = state.withLock { s in
@@ -351,19 +387,13 @@ final class PreviewHarness {
     /// Opens `path` of a library with the server's chapters, laid out in
     /// portrait. Turns jump, so each step of a test is deterministic.
     /// `isThere`: which of its volumes the shelf has by now, to read on into.
-    func openReader(_ path: String, withPreviews: Bool = true,
-                    isThere: ((String) -> Bool)? = nil) async throws
-        -> (ReaderSession, ReaderPagerController) {
-        let tree = tree()
-        let session = ReaderSession(
-            path: path,
-            deps: .init(api: api, tree: tree, progress: progress, offline: offline,
-                        originalImages: false, external: nil, pipeline: pipeline,
-                        bookFacts: facts, previews: withPreviews ? previews : nil,
-                        readingOrder: { path in
-                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
-                        }),
-            prefs: prefs)
+    func openReader(_ path: String, withPreviews: Bool = true, scale: CGFloat = 2,
+                    originalImages: Bool = false, external: ExternalDisplayStore? = nil,
+                    isThere: ((String) -> Bool)? = nil)
+        async throws -> (ReaderSession, ReaderPagerController) {
+        let session = makeSession(path, withPreviews: withPreviews, originalImages: originalImages,
+                                  external: external, isThere: isThere)
+        session.setDisplayScale(scale)
         let controller = ReaderPagerController(session: session, onClose: {})
         opened.append((session, controller))
         controller.loadViewIfNeeded()
@@ -373,6 +403,22 @@ final class PreviewHarness {
         controller.view.setNeedsLayout()
         controller.view.layoutIfNeeded()
         return (session, controller)
+    }
+
+    /// Not loaded yet, for who shows it in a `ReaderSessionView`.
+    func makeSession(_ path: String, withPreviews: Bool = true, originalImages: Bool = false,
+                     external: ExternalDisplayStore? = nil,
+                     isThere: ((String) -> Bool)? = nil) -> ReaderSession {
+        let tree = tree()
+        return ReaderSession(
+            path: path,
+            deps: .init(api: api, tree: tree, progress: progress, offline: offline,
+                        originalImages: originalImages, external: external, pipeline: pipeline,
+                        bookFacts: facts, previews: withPreviews ? previews : nil,
+                        readingOrder: { path in
+                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
+                        }),
+            prefs: prefs)
     }
 
     /// The library with the server's chapters.

@@ -47,10 +47,11 @@ final class ReaderPairingTests: XCTestCase {
     private final class Engine: ReaderEngine {
         var isMoving = false
         var reloads: [Int] = []
+        var geometryChanges = 0
         func reloadLayout(scrollTo spread: Int) { reloads.append(spread) }
         func scroll(to spread: Int, animated: Bool) {}
         func resetZoom(animated: Bool) { isMoving = false }
-        func pageGeometryChanged() {}
+        func pageGeometryChanged() { geometryChanges += 1 }
     }
 
     /// The next launch of the app on the same device.
@@ -417,6 +418,71 @@ final class ReaderPairingTests: XCTestCase {
             turn(.previous)
             XCTAssertEqual(session.currentIdx, 2, what)
             XCTAssertEqual(session.strips.depth, end, what)
+        }
+    }
+
+    /// Pairs and margins change together: once, and not while the reader has
+    /// zoomed in — unless they choose a pair themselves.
+    func testPairsAndMarginsChangeAtOnce() async throws {
+        var volumes = [PreviewServer.Volume("A", pages: 8), .init("B", pages: 8)]
+        for i in volumes.indices { volumes[i].trim = [0.05, 0.05, 0.05, 0.05] }
+        let server = PreviewServer(volumes)
+        server.start()
+        let app = launch(server)
+        for (path, choosing) in [("A", false), ("B", true)] {
+            let gate = AsyncGate(), what = "choosing: \(choosing)"
+            intercept { request in
+                if request.url?.path == "/api/v1/book" { await gate.wait() }
+                return nil
+            }
+            let engine = Engine()
+            let session = await open(path, in: app, engine: engine)
+            session.goTo(page: 2, animated: false)
+            session.flush()
+            let saved = try entry(path, in: app)
+            func crop() -> PageCrop? {
+                session.placement(ofSpread: session.currentSpread, in: Self.landscape)?.pages.first?.crop
+            }
+            XCTAssertEqual(current(session), [2, 3], what)
+            XCTAssertEqual(crop(), .whole, what)
+
+            engine.isMoving = true
+            engine.reloads = []
+            gate.resume()
+            let isKnown = await eventually { app.facts.facts(for: path)?.book.complete == true }
+            XCTAssertTrue(isKnown, what)
+            let isWaiting = await eventually { session.isLayoutWaiting }
+            XCTAssertTrue(isWaiting, what)
+            await settle(0.1)
+            XCTAssertEqual(current(session), [2, 3], what)
+            XCTAssertEqual(crop(), .whole, what)
+            XCTAssertEqual(engine.reloads, [], what)
+            engine.geometryChanges = 0
+
+            if choosing {
+                try choose("4ページと5ページを組む", in: session)
+                XCTAssertEqual(current(session), [3, 4], what)
+            } else {
+                engine.isMoving = false
+                XCTAssertTrue(session.regroup())
+                XCTAssertEqual(current(session), [1, 2], what)
+                XCTAssertEqual(session.currentIdx, 2, what)
+            }
+            XCTAssertFalse(session.isLayoutWaiting, what)
+            XCTAssertEqual(try XCTUnwrap(crop()).y, 0.038, accuracy: 1e-9, what)
+            XCTAssertEqual(engine.reloads, [session.currentSpread], what)
+            XCTAssertEqual(engine.geometryChanges, 0, what)
+
+            // The same again tells nothing new.
+            let work = try XCTUnwrap(session.work)
+            for _ in 1...3 { session.learnFromFacts(in: work, around: session.currentIdx) }
+            XCTAssertFalse(session.regroup(), what)
+            XCTAssertEqual(session.work, work, what)
+            XCTAssertEqual(engine.reloads.count, 1, what)
+            await settle(0.7)
+            XCTAssertEqual(try entry(path, in: app), saved, what)
+            session.close()
+            XCTAssertEqual(try entry(path, in: app), saved, what)
         }
     }
 

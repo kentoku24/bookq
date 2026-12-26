@@ -167,6 +167,42 @@ final class LongStripReaderTests: XCTestCase {
         return (session, controller)
     }
 
+    /// Facts on this device of a book with pages of `sizes`, all of them with
+    /// margins of 8% and 6%. `isMeasured`: whether the server has seen all of
+    /// them by now.
+    private func keptFacts(of path: String, _ sizes: [CGSize],
+                           isMeasured: @escaping @Sendable () -> Bool = { true }) async throws
+        -> BookFactsStore {
+        let book: [String: any Sendable] = [
+            "path": path,
+            "parts": [["path": path, "title": path, "pages": sizes.count] as [String: any Sendable]],
+            "pages": sizes.enumerated().map { page, size in
+                ["n": Self.name(page), "v": "1", "w": Int(size.width), "h": Int(size.height),
+                 "trim": [0.08, 0.06, 0.08, 0.06]] as [String: any Sendable]
+            }]
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/api/v1/works":
+                return StubURLProtocol.json(["works": [["id": path, "title": path, "books": [
+                    ["path": path, "label": path, "kind": "volume", "pages": sizes.count]
+                        as [String: Any]]] as [String: Any]]])
+            case "/api/v1/book":
+                return StubURLProtocol.json(book.merging(["complete": isMeasured()]) { $1 })
+            default: return StubURLProtocol.json([:], status: 404)
+            }
+        }
+        let api = StubURLProtocol.api()
+        let store = BookFactsStore(apiProvider: { api }, scopeProvider: { "unit.test|a@b" },
+                                   root: root.appendingPathComponent("facts-\(path)"),
+                                   // Its own pauses are not what is tested here.
+                                   sleep: { _ in try await Task.sleep(nanoseconds: 50_000_000) })
+        store.open(path, onScreen: true)
+        let isKept = await eventually { store.facts(for: path) != nil }
+        XCTAssertTrue(isKept, "no facts for \(path)")
+        store.close(path)
+        return store
+    }
+
     /// Where the strip on screen is; nil when the page is not shown as one.
     private func position(_ controller: ReaderPagerController) -> CGFloat? {
         controller.currentStripView?.offset
@@ -232,6 +268,7 @@ final class LongStripReaderTests: XCTestCase {
         for piece in view?.pieces.values ?? [:].values {
             if let image = piece.displayedImage { held.insert(image) }
         }
+        held.formUnion(view?.remains.images ?? [])
         for content in cuts {
             for index in 0..<content.layout.pieceCount {
                 if let image = pipeline.cached(content.request(forPiece: index))?.image {
@@ -461,6 +498,322 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(seen, Set(0..<6), "the whole page came by")
         XCTAssertLessThanOrEqual(most, 1206 * 2622 * 5)
         XCTAssertGreaterThan(most, 1206 * 2622, "what is on screen is held")
+        closeAll()
+
+        // Without its margins the page is larger, and cut from what is left.
+        let facts = try await keptFacts(of: "Cut", [Self.strip])
+        let (_, trimmed) = try await open([Self.strip], as: "Cut", facts: facts)
+        let view = try XCTUnwrap(trimmed.currentStripView)
+        let isLoaded = await eventually(within: 20) {
+            view.pieces.count > 1 && view.pieces.values.allSatisfy(\.showsOwnImage)
+        }
+        XCTAssertTrue(isLoaded)
+        let layout = try XCTUnwrap(view.content).layout
+        XCTAssertEqual(layout.width, 402)
+        XCTAssertEqual(layout.height, 6309.2, accuracy: 0.05)
+        XCTAssertEqual(view.scrollView.contentSize.height, 6309.2, accuracy: 0.05)
+        XCTAssertEqual(layout.pieceCount, 8)
+        for (index, piece) in view.pieces {
+            let asked = try XCTUnwrap(piece.request?.target.piece)
+            XCTAssertEqual(asked.index, index)
+            XCTAssertEqual(asked.crop.x, 0.068, accuracy: 1e-9)
+            XCTAssertEqual(asked.crop.width, 0.864, accuracy: 1e-9)
+            XCTAssertEqual(asked.crop.y, 0.048, accuracy: 1e-9)
+            XCTAssertEqual(asked.crop.height, 0.904, accuracy: 1e-9)
+            for share in [0.05, 0.5, 0.95] as [CGFloat] {
+                let height = 0.048 + 0.904 * (CGFloat(index) + share) / 8
+                let shown = try XCTUnwrap(gray(of: piece.displayedImage, atRow: share))
+                XCTAssertEqual(shown, Self.grey(at: height), accuracy: 0.03,
+                               "piece \(index) at \(share)")
+            }
+        }
+        XCTAssertEqual(Set(pixelsAcross(view)), [346])
+    }
+
+    /// Pieces cut without the margins are let go of like all others, and
+    /// when the margins come back none is of use any more.
+    func testPiecesWithoutMarginsAreLetGoOf() async throws {
+        let tall = CGSize(width: 1600, height: 20000)
+        pages[Self.name(0)] = Self.drawing(tall)
+        let facts = try await keptFacts(of: "Cut", [tall])
+        let (session, controller) = try await open([tall], as: "Cut", facts: facts)
+        var most: CGFloat = 0
+        var cut = try await waitForPieces(controller, "at the top")
+        repeat {
+            cut = try await waitForPieces(controller, "at \(session.strips.depth ?? 0)")
+            most = max(most, pixelsHeld([cut], by: controller.currentStripView))
+        } while session.stepInStrip(.next)
+        XCTAssertEqual(cut.layout.pieceCount, 7)
+        XCTAssertGreaterThan(cut.layout.height, 6 * 874)
+        XCTAssertLessThanOrEqual(most, 1206 * 2622 * 5)
+        XCTAssertGreaterThan(most, 1206 * 2622)
+
+        session.setTrimsMargins(false)
+        controller.view.layoutIfNeeded()
+        let whole = try await waitForPieces(controller, "with its margins")
+        XCTAssertEqual(whole.layout.crop, .whole)
+        XCTAssertEqual((0..<7).filter { pipeline.cached(cut.request(forPiece: $0)) != nil }, [])
+    }
+
+    /// The margins can come and go while a long page is read: the same line of
+    /// it stays at the top of the screen. That is also what is kept.
+    func testThePlaceStaysWhenTheMarginsGo() async throws {
+        let facts = try await keptFacts(of: "Cut", [Self.strip])
+        let (session, controller) = try await open([Self.strip], as: "Cut", facts: facts)
+        let height = try XCTUnwrap(session.strips.layout(ofPage: 0)).height
+        XCTAssertEqual(height, 6309.2, accuracy: 0.05)
+        for _ in 0..<3 { session.turn(.next) }
+        let place = try XCTUnwrap(position(controller))
+        XCTAssertGreaterThan(place, 2000)
+        /// As a share of the whole page.
+        let onPage = 0.048 + 0.904 * place / height
+        func kept() throws -> CGFloat { CGFloat(try XCTUnwrap(depths.depth(leaf: "Cut", page: Self.name(0)))) }
+        XCTAssertEqual(try kept(), onPage, accuracy: 1e-4)
+
+        session.setTrimsMargins(false)
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(session.strips.layout(ofPage: 0)?.crop, .whole)
+        XCTAssertEqual(try XCTUnwrap(position(controller)), onPage * 6030, accuracy: 0.5)
+        session.flush()
+        XCTAssertEqual(try kept(), onPage, accuracy: 1e-4)
+        session.setTrimsMargins(true)
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(position(controller)), place, accuracy: 0.5)
+
+        // Closed without the margins, opened with them, and the other way.
+        for isOn in [false, true] {
+            closeAll()
+            prefs.trimsMargins = isOn
+            let (_, again) = try await open([Self.strip], as: "Cut", facts: facts)
+            XCTAssertEqual(try XCTUnwrap(position(again)), isOn ? place : onPage * 6030, accuracy: 0.5)
+        }
+
+        // At the very top nothing is kept, whatever was cut off above it.
+        let (last, end) = try XCTUnwrap(opened.last)
+        last.goToChapterStart()
+        XCTAssertEqual(position(end), 0)
+        last.flush()
+        XCTAssertNil(depths.depth(leaf: "Cut", page: Self.name(0)))
+
+        // In a margin that goes: the first line is up, here and elsewhere.
+        // The place is not forgotten for that.
+        last.setTrimsMargins(false)
+        end.view.layoutIfNeeded()
+        last.stripMoved(to: 100)
+        end.scrollStrip(to: 100, animated: false)
+        last.setTrimsMargins(true)
+        end.view.layoutIfNeeded()
+        XCTAssertEqual(position(end), 0)
+        XCTAssertEqual(try XCTUnwrap(last.strips.depthOnPage), 0.048, accuracy: 1e-9)
+        last.setTrimsMargins(false)
+        end.view.layoutIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(position(end)), 100, accuracy: 0.5)
+    }
+
+    /// The margins go or come back while the page is under way. What is
+    /// looked at must not jump away under the finger, and the place that is
+    /// kept is the one on screen.
+    func testTheMarginsWaitUntilALongPageLiesStill() async throws {
+        let isMeasured = OSAllocatedUnfairLock(initialState: false)
+        let facts = try await keptFacts(of: "Cut", [Self.strip, Self.plain],
+                                        isMeasured: { isMeasured.withLock { $0 } })
+        let (session, controller) = try await open([Self.strip, Self.plain], as: "Cut", facts: facts)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let view = try XCTUnwrap(controller.currentStripView), scroll = view.scrollView
+        let cut = PageCrop(x: 0.068, y: 0.048, width: 0.864, height: 0.904)
+        let cutHeight = LongStrip(aspectRatio: 400.0 / 6000, screen: Self.phone,
+                                  cut: PageMargins(left: 0.068, top: 0.048, right: 0.068, bottom: 0.048)).height
+
+        /// Everybody goes by the same cut: the page on screen, its place, and
+        /// what is asked for ahead of time.
+        func expect(_ isCut: Bool, at offset: CGFloat, _ what: String, line: UInt = #line) throws {
+            let layout = try XCTUnwrap(view.content?.layout, what, line: line)
+            XCTAssertEqual(layout.crop.x, isCut ? cut.x : 0, accuracy: 1e-9, what, line: line)
+            XCTAssertEqual(session.strips.layout(ofPage: 0)?.crop, layout.crop, what, line: line)
+            XCTAssertEqual(view.offset, offset, accuracy: 0.5, what, line: line)
+            XCTAssertEqual(try XCTUnwrap(session.strips.offset(ofPage: 0)), offset, accuracy: 0.5,
+                           what, line: line)
+            XCTAssertEqual(session.pageRequest(1)?.target.crop == .whole, !isCut, what, line: line)
+        }
+        func isCut() -> Bool { view.content?.layout.crop != .whole }
+        /// Where a place on the whole page lies without its margins.
+        func withoutMargins(_ offset: CGFloat) -> CGFloat { (offset / 6030 - 0.048) / 0.904 * cutHeight }
+        func setElsewhere(_ isOn: Bool) {
+            prefs.trimsMargins = isOn
+            session.followTrimsMargins()
+        }
+
+        try await pretend(scroll, dragging: true) {
+            view.scrollViewWillBeginDragging(scroll)
+            scroll.contentOffset.y = 2000
+            isMeasured.withLock { $0 = true }
+            let areThere = await eventually { facts.facts(for: "Cut")?.book.complete == true }
+            XCTAssertTrue(areThere)
+            await settle(0.1)
+            try expect(false, at: 2000, "the facts came under the finger")
+            scroll.contentOffset.y = 2100
+            // The turn that brought the page here comes to rest only now.
+            session.engineDidSettle(on: 0)
+            try expect(false, at: 2100, "and it went on")
+            view.scrollViewDidEndDragging(scroll, willDecelerate: true)
+        }
+        try pretend(scroll, decelerating: true) {
+            scroll.contentOffset.y = 2400
+            try expect(false, at: 2400, "gliding")
+            view.scrollViewDidEndDecelerating(scroll)
+            try expect(false, at: 2400, "gliding still")
+        }
+        view.scrollViewDidEndDecelerating(scroll)
+        try expect(true, at: withoutMargins(2400), "at rest")
+        session.flush()
+        XCTAssertEqual(try XCTUnwrap(depths.depth(leaf: "Cut", page: Self.name(0))), 2400.0 / 6030,
+                       accuracy: 1e-4)
+
+        // The last word counts of all that is said on the way.
+        try pretend(scroll, dragging: true) {
+            view.scrollViewWillBeginDragging(scroll)
+            scroll.contentOffset.y = 3000
+            for isOn in [false, true, false] { setElsewhere(isOn) }
+            try expect(true, at: 3000, "the setting changed under the finger")
+        }
+        view.scrollViewDidEndDragging(scroll, willDecelerate: false)
+        let onPage = (0.048 + 0.904 * 3000 / cutHeight) * 6030
+        try expect(false, at: onPage, "with the margins")
+
+        // A step, to its end and cut short.
+        for isCutShort in [false, true] {
+            let what = isCutShort ? "a step cut short" : "a step"
+            session.turn(.next)
+            XCTAssertTrue(view.isStepping, "\(what): it does not slide")
+            XCTAssertTrue(controller.isMoving, what)
+            let end = view.offset
+            setElsewhere(true)
+            try expect(false, at: end, what)
+            if isCutShort { controller.scrollStrip(to: end, animated: false) }
+            let hasFollowed = await eventually { isCut() }
+            XCTAssertTrue(hasFollowed, "\(what): nothing came of it")
+            XCTAssertFalse(view.isStepping, what)
+            try expect(true, at: withoutMargins(end), what)
+            setElsewhere(false)
+            try expect(false, at: end, "\(what), and back")
+        }
+    }
+
+    /// The page is cut into other pieces when its margins go or come back.
+    /// What was on screen stays in its place until those are there, and the
+    /// two together never take more memory than the page may.
+    func testWhatIsOnScreenStaysUntilTheNewPiecesAreThere() async throws {
+        let tall = CGSize(width: 1600, height: 20000)
+        pages[Self.name(0)] = Self.drawing(tall)
+        let facts = try await keptFacts(of: "Cut", [tall])
+        let (session, controller) = try await open([tall], as: "Cut", facts: facts)
+        // Well above the middle: there the page lies the same either way.
+        session.stripMoved(to: 1000)
+        controller.scrollStrip(to: 1000, animated: false)
+        let limit: CGFloat = 1206 * 2622 * 5
+        let view = try XCTUnwrap(controller.currentStripView)
+
+        for isOn in [false, true] {
+            let what = isOn ? "without margins" : "with margins"
+            let before = try await waitForPieces(controller, what)
+            let shown = before.layout.piecesSeen(at: view.offset).compactMap { view.pieces[$0]?.displayedImage }
+            session.setTrimsMargins(isOn)
+            controller.view.layoutIfNeeded()
+            // Nothing can have been drawn: the main thread was busy with this.
+            let now = try XCTUnwrap(view.content)
+            XCTAssertEqual(now.layout.crop == .whole, !isOn, what)
+            XCTAssertFalse(view.showsPicture, what)
+            XCTAssertEqual(Set(view.remains.images), Set(shown), what)
+            XCTAssertEqual(view.pieces.keys.sorted(), Array(now.layout.piecesSeen(at: view.offset)), what)
+            let screen = UIGraphicsImageRenderer(bounds: view.bounds, format: TestPicture.format)
+                .image { view.layer.render(in: $0.cgContext) }
+            var rows = 0
+            for y in stride(from: CGFloat(10), to: view.bounds.height, by: 24) {
+                let place = now.layout.crop.heightOnPage(
+                    ofShown: Double((view.offset + y) / now.layout.height))
+                // Not on the seam between two greys, nor where the page had a
+                // margin that nobody has drawn yet.
+                guard abs(place * 10 - (place * 10).rounded()) > 0.03 else { continue }
+                rows += 1
+                XCTAssertEqual(try XCTUnwrap(gray(of: screen, atRow: y / view.bounds.height)),
+                               Self.grey(at: place), accuracy: 0.02, "\(what): \(y) down the screen")
+            }
+            XCTAssertGreaterThan(rows, 20, what)
+
+            var most: CGFloat = 0
+            let areThere = await eventually(within: 30) {
+                most = max(most, pixelsHeld([before, now], by: view))
+                return view.remains.isEmpty && view.pieces.values.allSatisfy(\.showsOwnImage)
+                    && view.pieces.keys.sorted() == Array(now.layout.piecesKept(at: view.offset))
+            }
+            XCTAssertTrue(areThere, what)
+            XCTAssertLessThanOrEqual(most, limit, what)
+            XCTAssertGreaterThan(most, 1206 * 2622, what)
+        }
+
+        // A step takes the room there is for what slides past.
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let before = try await waitForPieces(controller, "before the steps")
+        session.setTrimsMargins(false)
+        controller.view.layoutIfNeeded()
+        XCTAssertFalse(view.remains.isEmpty)
+        for _ in 0..<3 { session.turn(.next) }
+        XCTAssertTrue(view.isStepping)
+        let now = try XCTUnwrap(view.content)
+        // What there is room for, however late the pictures come.
+        let piece = now.layout.height / CGFloat(now.layout.pieceCount)
+        XCTAssertGreaterThanOrEqual(view.pieces.count, 4)
+        XCTAssertLessThanOrEqual(view.remains.height + piece * CGFloat(view.pieces.count),
+                                 5 * now.layout.screenHeight, "at the start of the steps")
+        var most: CGFloat = 0
+        let hasArrived = await eventually(within: 30) {
+            most = max(most, pixelsHeld([before, now], by: view))
+            return !view.isStepping && view.remains.isEmpty
+                && view.pieces.values.allSatisfy(\.showsOwnImage)
+        }
+        XCTAssertTrue(hasArrived)
+        XCTAssertLessThanOrEqual(most, limit, "during the steps")
+    }
+
+    /// It is cut anew, and still cannot be had: that is no reason to ask for
+    /// it. When something does, it comes as it is wanted then.
+    func testAFailedLongPageIsNotAskedForWhenItsMarginsGo() async throws {
+        let name = Self.name(1), words = "2 ページ目 このページは読み込めませんでした"
+        pages.fail(name, with: URLError(.notConnectedToInternet))
+        let sizes = [Self.plain, Self.strip, Self.plain]
+        let facts = try await keptFacts(of: "Cut", sizes)
+        let (session, controller) = try await open(sizes, as: "Cut", facts: facts)
+        session.turn(.next)
+        let isSaid = await eventually { self.value(controller).contains(words) }
+        XCTAssertTrue(isSaid, value(controller))
+        await pipeline.drainBackgroundWorkForTesting()
+        let asks = pages.asks(for: name)
+        for isOn in [false, true, false] {
+            session.setTrimsMargins(isOn)
+            controller.view.layoutIfNeeded()
+            XCTAssertEqual(controller.currentStripView?.content?.layout.crop == .whole, !isOn)
+            XCTAssertTrue(value(controller).contains(words), "\(isOn): \(value(controller))")
+            _ = try telling(controller, "\(isOn)")
+            XCTAssertFalse(controller.isLoadingPagesOnScreen, "\(isOn): the other pages have to wait")
+        }
+        await settle()
+        XCTAssertEqual(pages.asks(for: name), asks, "asked for again")
+
+        pages.fail(name, with: nil)
+        pages[name] = Self.drawing(Self.strip)
+        ImageRetry.shared.networkReturned()
+        let isShown = await eventually(within: 20) { controller.currentStripView?.showsPicture == true }
+        XCTAssertTrue(isShown)
+        XCTAssertEqual(controller.currentStripView?.pieces.values.compactMap { $0.request?.target.crop }
+            .allSatisfy { $0 == .whole }, true)
     }
 
     /// A piece is one part of the page: it answers for no other part, nor
@@ -952,6 +1305,58 @@ final class LongStripReaderTests: XCTestCase {
         session.goTo(page: 2, animated: false)
         session.turn(.previous)
         XCTAssertEqual(position(controller), 5156)
+    }
+
+    /// A finger may still go back to every page left since the pages last lay
+    /// still. What was on screen there is on screen again, though the first
+    /// and the last step are elsewhere once the margins or the screen change.
+    func testPagesLeftInATurnKeepTheirPlace() throws {
+        let screen = CGSize(width: 390, height: 844)
+        let margins = PageMargins(left: 0.05, top: 0.1, right: 0.05, bottom: 0.1)
+        let changes: [(String, (LongStripReading) -> Void)] = [
+            ("margins", {
+                $0.marginsWillChange()
+                $0.cut = { _ in nil }
+            }),
+            ("screen", { $0.screen = CGSize(width: 390, height: 700) }),
+        ]
+        for (what, change) in changes {
+            let strips = LongStripReading()
+            strips.screen = screen
+            strips.cut = { _ in margins }
+            for page in 0...4 { strips.learn(aspectRatio: 0.1, ofPage: page) }
+            // Page 4 is left at its first step, 3 at its last, 2 on the way.
+            strips.open(at: 4, place: .start)
+            strips.turn(to: 3, place: .end)
+            strips.turn(to: 2, place: .end)
+            strips.move(to: 900)
+            strips.turn(to: 1, place: .end)
+            func tops() throws -> [Double] {
+                try (1...4).map { page in
+                    let strip = try XCTUnwrap(strips.layout(ofPage: page), what)
+                    let top = strip.depthOnPage(atOffset: try XCTUnwrap(strips.offset(ofPage: page), what))
+                    XCTAssertEqual(try XCTUnwrap(strips.depthOnPage(ofPage: page), what), top,
+                                   accuracy: 1e-9, "\(what), page \(page)")
+                    return top
+                }
+            }
+            let before = try tops()
+            XCTAssertEqual(before[3], 0.1, accuracy: 1e-9, what)
+            change(strips)
+            for (page, (old, new)) in zip(1..., zip(before, try tops())) {
+                XCTAssertEqual(new, old, accuracy: 1e-9, "\(what), page \(page)")
+            }
+            XCTAssertNil(strips.depthOnPage(ofPage: 0), what)
+
+            // The finger goes back there.
+            for page in [2, 3, 4] {
+                strips.turn(to: page, place: .start)
+                XCTAssertEqual(try XCTUnwrap(strips.depthOnPage), before[page - 1],
+                               accuracy: 1e-9, "\(what), back on page \(page)")
+            }
+            strips.settle()
+            XCTAssertNil(strips.depthOnPage(ofPage: 3), what)
+        }
     }
 
     // MARK: - Other devices
