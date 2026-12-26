@@ -343,6 +343,8 @@ final class LongStripView: UIView {
     private func stopMoving() {
         stepCount += 1
         stepOrigin = nil
+        // The end of the step would have gone on with the paper.
+        held = nil
         scrollView.layer.removeAllAnimations()
         guard scrollView.isDecelerating else { return }
         isPlacing = true
