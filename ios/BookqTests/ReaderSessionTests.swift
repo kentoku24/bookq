@@ -936,6 +936,60 @@ final class ReaderSessionTests: XCTestCase {
         await pass(0.3)
         XCTAssertEqual(progress.entries["S2/b"]?.page, 0)
         goingOn.close()
+
+        // Which way the finger goes shows only at the midpoint.
+        for (n, landing) in [(3, 0), (4, 1)] {
+            let (s, engine) = await lookingIn(n)
+            s.engineWillBeginDragging()
+            await pass(0.3)
+            assertUnread(n, "short of the midpoint")
+            s.flush()
+            assertUnread(n, "the app went away meanwhile")
+            engine.isStripHeld = false
+            s.flush()
+            assertUnread(n, "let go, and gliding")
+            s.engineDidSettle(on: landing)
+            await pass(0.4)
+            assertUnread(n, "0.4 s after it landed")
+            await pass(0.2)
+            if landing == 0 { assertUnread(n, "back") } else { XCTAssertEqual(progress.entries["S\(n)/b"]?.page, 0) }
+            s.close()
+        }
+        let (slowlyOn, itsEngine) = await lookingIn(5)
+        slowlyOn.engineWillBeginDragging()
+        await pass(0.3)
+        assertUnread(5, "short of the midpoint")
+        slowlyOn.engineDidChangeSpread(2, userInitiated: true)
+        XCTAssertTrue(slowlyOn.engine === itsEngine)
+        slowlyOn.flush()
+        XCTAssertEqual(progress.entries["S5/b"]?.page, 0)
+        slowlyOn.close()
+        // The book is closed where it is.
+        let (closing, _) = await lookingIn(6)
+        closing.engineWillBeginDragging()
+        closing.close()
+        XCTAssertEqual(progress.entries["S6/b"]?.page, 0)
+        XCTAssertEqual(progress.lastRead?.path, "S6/b")
+
+        // A tap that overtakes the swipe is no finger's way any more.
+        let tapping = await readingVolumes([("S8/a", 2), ("S8/b", 2)], from: "S8/a", clock: clock)
+        let sliding = RecordingEngine()
+        tapping.engine = sliding
+        drag(tapping, over: [1])
+        tapping.turn(.next)
+        XCTAssertEqual(tapping.chapterTitle, "b")
+        tapping.flush()
+        XCTAssertEqual(progress.entries["S8/b"]?.page, 0)
+        tapping.close()
+
+        // A volume that is being read is saved under a finger, too.
+        let reading = await readingVolumes([("S7/a", 2), ("S7/b", 1)], from: "S7/a", clock: clock)
+        reading.turn(.next)
+        await pass(0.3)
+        reading.engineWillBeginDragging()
+        await pass(0.3)
+        XCTAssertEqual(progress.entries["S7/a"]?.page, 1)
+        reading.close()
     }
 
     /// Opened at the second page of a pair: the finger brings that one back,
@@ -958,9 +1012,9 @@ final class ReaderSessionTests: XCTestCase {
     /// With the cover alone, a volume of even length ends beside the first
     /// page of the next one.
     func testAJumpToTheOtherVolumeOfASpread() async throws {
-        // Two saves within one millisecond would leave neither the newest.
-        var ms = progress.nowMs()
-        progress.nowMs = { ms += 1; return ms }
+        // All within one millisecond.
+        let ms = progress.nowMs()
+        progress.nowMs = { ms }
         let clock = ManualClock()
         progress.mergeRemote(path: "S/b", page: 0, total: 4, ts: 1000)
         let s = await readingVolumes([("S/a", 4), ("S/b", 4)], from: "S/a", viewport: Self.landscape,
@@ -988,12 +1042,32 @@ final class ReaderSessionTests: XCTestCase {
         opened.close()
     }
 
+    /// The volume left and the one turned to are saved in one go, and may both
+    /// bear the same millisecond.
+    func testTheVolumeTurnedToIsTheNewestWithinOneMillisecond() async throws {
+        let ways: [(String, (ReaderSession) -> Void)] = [("the app goes away", { $0.flush() }),
+                                                         ("the book is closed", { $0.close() })]
+        let start = progress.nowMs()
+        for (n, (what, leave)) in ways.enumerated() {
+            progress.nowMs = { start + n * 100_000 }
+            let (a, b) = ("S\(n)/a", "S\(n)/b")
+            let s = await readingVolumes([(a, 1), (b, 1)], from: a)
+            drag(s, over: [1])
+            leave(s)
+            let left = try XCTUnwrap(progress.entries[a]), turnedTo = try XCTUnwrap(progress.entries[b])
+            XCTAssertEqual(left.ts, progress.nowMs(), what)
+            XCTAssertGreaterThan(turnedTo.ts, left.ts, what)
+            XCTAssertEqual(progress.lastRead?.path, b, what)
+            s.close()
+        }
+    }
+
     /// The app may be gone before a swipe lands. One that a finger still
     /// holds can go either way.
     func testASwipeThatStillSlidesAsTheAppGoesAwayHasLanded() async throws {
-        // Two saves within one millisecond would leave neither the newest.
-        var ms = progress.nowMs()
-        progress.nowMs = { ms += 1; return ms }
+        // All within one millisecond.
+        let ms = progress.nowMs()
+        progress.nowMs = { ms }
         let s = await readingVolumes([("S/a", 2), ("S/b", 1)], from: "S/a")
         let engine = RecordingEngine()
         s.engine = engine
@@ -1239,7 +1313,8 @@ final class ReaderSessionTests: XCTestCase {
     /// line in `walk` and a place in the rounds.
     private enum Step: String, CaseIterable {
         case next, previous, nextVolume, previousVolume
-        /// One finger for 0.3 s: to where it lands, or there and back.
+        /// One finger for 0.3 s: up to the midpoint and past it to where it
+        /// lands, or past it at once and back.
         case swipeOn, swipeBack, pullOn, pullBack
         /// The pages are grouped anew around the one being read. `findStrip`:
         /// the very first page turns out to be a long strip.
@@ -1274,6 +1349,9 @@ final class ReaderSessionTests: XCTestCase {
         var hasCrossed = false
         /// When the next save comes.
         var saveAt: TimeInterval?
+        /// How deep the reader rests in a long strip; nil at its top. That is
+        /// noted as it changes, once the volume has been saved.
+        var depth: Double?
     }
 
     private struct Round {
@@ -1291,7 +1369,8 @@ final class ReaderSessionTests: XCTestCase {
     /// only looked into or passed by keeps its record, the one the reader
     /// stays in or closes is the newest, and news from another device stays
     /// until that volume is read on in here. Neither other spreads nor steps
-    /// down a long strip change any of it.
+    /// down a long strip change any of it. How deep a strip was read is noted
+    /// for the volumes that are saved, and only for them.
     func testEveryWayThroughThreeVolumes() async throws {
         prefs.haptics = false
         let short = ["a": 2, "b": 1, "c": 3], long = ["a": 2, "b": 3, "c": 1]
@@ -1306,12 +1385,12 @@ final class ReaderSessionTests: XCTestCase {
             Round(pages: long, starts: "a", steps: fewer, length: 4),
             Round(pages: short, starts: "ac", steps: [.next, .previous, .nextVolume, .previousVolume, .pullOn,
                                                       .pullBack, .swipeBack, .coverAlone, .turnDevice,
-                                                      .changePaper, .wait, .newsHere],
+                                                      .findStrip, .wait, .newsHere],
                   length: 3, isOnItsSide: true),
             // The strip is known from now on.
             Round(pages: short, starts: "a", steps: [.next, .previous, .pullOn, .pullBack, .findStrip, .turnDevice,
                                                      .wait], length: 4, hasStrip: true),
-            Round(pages: long, starts: "abc", steps: fewer + [.findStrip, .changePaper], length: 3,
+            Round(pages: long, starts: "ab", steps: fewer + [.findStrip, .changePaper], length: 3,
                   hasStrip: true),
         ]
         var walks = 0
@@ -1346,15 +1425,20 @@ final class ReaderSessionTests: XCTestCase {
         var api: BookqAPI
         /// The records it starts with, as the store keeps them.
         var records: Data
+        /// Strips are known, or will be.
+        var hasStrips: Bool
+        var note: Double?
     }
 
-    /// The volume in the middle was read last. A single page has no record.
+    /// The volume in the middle was read last, in the middle of its strip if
+    /// it has one. A single page has no record.
     private func walkway(for round: Round) throws -> Walkway {
         let key = ReadingProgressStore.storageKey(scope: Self.scope)
         UserDefaults.standard.removeObject(forKey: key)
         let progress = ReadingProgressStore(scopeProvider: { Self.scope })
         for (volume, ts) in [("a", 1000), ("c", 2000), ("b", 3000)] where round.pages[volume]! > 1 {
-            progress.mergeRemote(path: "S/\(volume)", page: 1, total: round.pages[volume]!, ts: ts)
+            progress.mergeRemote(path: "S/\(volume)", page: round.hasStrip && volume == "b" ? 0 : 1,
+                                 total: round.pages[volume]!, ts: ts)
         }
         let tree = [TreeNode(name: "S", type: "folder", children: ["a", "b", "c"].map { volume in
             // Of an archive no page sizes are asked for.
@@ -1370,49 +1454,73 @@ final class ReaderSessionTests: XCTestCase {
         }
         return Walkway(pages: round.pages, viewport: round.isOnItsSide ? Self.landscape : Self.portrait,
                        tree: tree, api: api,
-                       records: try XCTUnwrap(UserDefaults.standard.data(forKey: key)))
+                       records: try XCTUnwrap(UserDefaults.standard.data(forKey: key)),
+                       hasStrips: round.steps.contains(.findStrip), note: round.hasStrip ? 0.1 : nil)
+    }
+
+    /// Saves whose time has come. What follows is done by the time anybody
+    /// else runs.
+    private final class Wakes {
+        var count = 0
     }
 
     /// Takes `steps` and says which of them, if any, had no effect.
     private func walk(_ steps: [Step], from start: String, on way: Walkway) async -> Int? {
         UserDefaults.standard.set(way.records, forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         let progress = ReadingProgressStore(scopeProvider: { Self.scope })
-        let clock = ManualClock()
+        // Every strip is the first page of its volume.
+        let strip = "p0.jpg"
+        let depths = way.hasStrips ? StripDepthStore(defaults: defaults, scope: Self.scope) : nil
+        for volume in way.pages.keys { depths?.forget(leaf: "S/\(volume)") }
+        if let note = way.note { depths?.keep(note, leaf: "S/b", page: strip) }
+        let clock = ManualClock(), wakes = Wakes()
         progress.nowMs = { 1_000_000 + Int((clock.now * 1000).rounded()) }
         let began = ContinuousClock.now
         let s = ReaderSession(
             path: "S/\(start)",
             deps: .init(api: way.api, tree: way.tree, progress: progress, offline: offline,
                         originalImages: false, external: nil, pipeline: pipeline,
-                        now: { began + .seconds(clock.now) },
-                        sleep: { _ in try await clock.sleep(0.5) }),
+                        stripDepths: depths, now: { began + .seconds(clock.now) },
+                        sleep: { _ in
+                            try await clock.sleep(0.5)
+                            wakes.count += 1
+                        }),
             prefs: prefs)
         await s.load(viewport: way.viewport)
         defer { s.close() }
 
-        typealias Records = [String: ReadingProgressStore.Entry]
+        typealias Records = [String: (entry: ReadingProgressStore.Entry?, depth: Double?)]
         func record(_ volume: String) -> ReadingProgressStore.Entry? { progress.entries["S/\(volume)"] }
+        // In c none is ever found.
+        func note(_ volume: String) -> Double? {
+            volume == "c" ? nil : depths?.depth(leaf: "S/\(volume)", page: strip)
+        }
         func records() -> Records {
             var found: Records = [:]
-            for volume in way.pages.keys { found[volume] = record(volume) }
+            for volume in way.pages.keys { found[volume] = (record(volume), note(volume)) }
             return found
         }
         func here() -> Walk.Place { .init(volume: s.chapterTitle ?? "", page: s.currentIdx) }
-        var walk = Walk(place: here(), before: start == "b" ? "a" : "b", saved: here())
+        func depth() -> Double? { s.strips.depth.flatMap { $0 > 0 ? $0 : nil } }
+        var walk = Walk(place: here(), before: start == "b" ? "a" : "b", saved: here(), depth: depth())
         var told = steps[..<0]
 
         func fail(_ what: String) {
-            let now = records().sorted { $0.key < $1.key }.map { "\($0.key) p\($0.value.page) \($0.value.ts)" }
+            let now = records().sorted { $0.key < $1.key }.map { volume, kept in
+                "\(volume) p\(kept.entry?.page ?? -1) \(kept.entry?.ts ?? 0) \(kept.depth ?? 0)"
+            }
             XCTFail("\(what): from \(start) of \(way.pages["b"]!) in b, \(told.map(\.rawValue)), \(now) at \(progress.nowMs())")
         }
         /// Since `old` nothing but the records of `volumes` has changed.
         func check(_ old: Records, onlyIn volumes: Set<String> = []) {
             for volume in way.pages.keys where !volumes.contains(volume) {
-                let (was, now) = (old[volume], record(volume))
+                let (was, now) = (old[volume]?.entry, record(volume))
+                let isHere = volume == walk.place.volume
                 // The one on screen may get its title at any time.
-                let isSame = volume == walk.place.volume ? was?.page == now?.page && was?.ts == now?.ts
-                    : was == now
+                let isSame = isHere ? was?.page == now?.page && was?.ts == now?.ts : was == now
                 if !isSame { fail("\(volume) was not read") }
+                let depth = isHere && !walk.hasCrossed ? walk.depth : old[volume]?.depth
+                if note(volume) != depth { fail("another depth is noted for \(volume)") }
             }
         }
         /// The volume the reader rests in has been saved since `old`.
@@ -1427,9 +1535,10 @@ final class ReaderSessionTests: XCTestCase {
             guard let work = s.work, let now = record(volume) else { return fail("\(volume) is not saved") }
             func chapter(_ page: Int) -> Int { work.chapterInfo(at: page).chapterIdx }
             let page = work.chapterInfo(at: walk.place.page).localIdx
-            let was = old[volume]?.page
+            let was = old[volume]?.entry?.page
             let stays = walk.place == walk.saved && was != nil
             if now.page != (stays ? was : page) { fail("\(volume) is not saved where it was read") }
+            if note(volume) != walk.depth { fail("\(volume) is not noted as deep as it was read") }
             let seen = work.spreads[work.spreadOf(walk.place.page)].filter { chapter($0) == chapter(walk.place.page) }
             let isRead = work.chapterInfo(at: seen.last!).localIdx == way.pages[volume]! - 1
             if !stays, isRead, !now.isFinished { fail("\(volume) is not finished") }
@@ -1445,8 +1554,13 @@ final class ReaderSessionTests: XCTestCase {
         /// The reader may have come to rest elsewhere since `old`.
         func rested(since old: Records, isJump: Bool = false) {
             let place = here(), left = walk.place
-            guard place != left else { return check(old) }
+            defer { walk.depth = depth() }
+            guard place != left else {
+                walk.depth = depth()
+                return check(old)
+            }
             if place.volume == left.volume {
+                walk.depth = depth()
                 check(old)
                 walk.cameForward = nil
             } else {
@@ -1468,10 +1582,12 @@ final class ReaderSessionTests: XCTestCase {
         /// 0.3 s go by. A save comes due 0.2 s into them, between two steps.
         func pass() async {
             for _ in 1...2 { await Task.yield() }
-            let old = records(), sleeping = clock.sleeping
+            // How long a yield takes is up to the machine, so not by number.
+            for _ in 1...1000 where walk.saveAt != nil && clock.sleeping == 0 { await Task.yield() }
+            let old = records(), saves = wakes.count + clock.sleeping
             clock.advance(by: 0.25)
             let isDue = walk.saveAt.map { $0 <= clock.now } ?? false
-            if isDue || clock.sleeping < sleeping { for _ in 1...5 { await Task.yield() } }
+            for _ in 1...1000 where wakes.count + clock.sleeping < saves { await Task.yield() }
             clock.advance(by: 0.05)
             if isDue { checkSaved(since: old) } else { check(old) }
         }
@@ -1480,29 +1596,39 @@ final class ReaderSessionTests: XCTestCase {
             let old = records()
             let from = s.currentSpread, to = isForward ? from + 1 : from - 1
             guard !s.endReached, s.work?.spreads.indices.contains(to) == true else { return false }
-            drag(s, over: [to])
-            check(old)
-            // On the way back out of a look its time does not run.
-            let isLeavingLook = here().volume != walk.place.volume && walk.cameForward == !isForward
-            if isLeavingLook { walk.saveAt = nil }
-            await pass()
+            s.engineWillBeginDragging()
+            // The time of a look does not run on the way back out of it, nor
+            // while the finger may yet go there.
+            if walk.cameForward != nil, lands { walk.saveAt = nil }
+            if lands { await pass() }
+            s.engineDidChangeSpread(to, userInitiated: true)
+            if !lands {
+                check(old)
+                if here().volume != walk.place.volume, walk.cameForward == !isForward { walk.saveAt = nil }
+                await pass()
+                s.engineDidChangeSpread(from, userInitiated: true)
+                if here() != walk.place { fail("the finger has moved the reader") }
+                if walk.cameForward != nil { walk.saveAt = nil }
+            }
             let then = records()
-            if !lands { s.engineDidChangeSpread(from, userInitiated: true) }
             s.engineDidSettle(on: s.currentSpread)
-            if !lands, here() != walk.place { fail("the finger has moved the reader") }
             rested(since: then)
             scheduleSave()
             return true
         }
-        /// The same pages in other spreads. False: they were not changed.
-        func regroup(_ change: () async -> Void) async -> Bool {
+        /// The same pages in other spreads. False: they were not changed. The
+        /// page being read stays, unless the reader sees two at a time from
+        /// now on (`isPairing`): then it is the first of them.
+        func regroup(isPairing: Bool = false, _ change: () async -> Void) async -> Bool {
             let old = records()
             let spreads = s.work?.spreads, strips = s.work?.longStrips
             await change()
             guard s.work?.spreads != spreads || s.work?.longStrips != strips else { return false }
+            var place = walk.place
+            if isPairing, let work = s.work { place.page = work.spreads[work.spreadOf(place.page)][0] }
+            if here() != place { fail("other spreads led to another page") }
+            walk.depth = depth()
             check(old)
-            let place = here()
-            if place.volume != walk.place.volume { fail("other spreads led to another volume") }
             if walk.saved == walk.place { walk.saved = place }
             walk.place = place
             return true
@@ -1528,8 +1654,9 @@ final class ReaderSessionTests: XCTestCase {
             case .swipeBack, .pullBack:
                 guard await finger(on: false, lands: step == .swipeBack) else { return n }
             case .turnDevice:
-                guard await regroup({
-                    s.viewportChanged(s.viewport == Self.portrait ? Self.landscape : Self.portrait)
+                let isUpright = s.viewport == Self.portrait
+                guard await regroup(isPairing: isUpright, {
+                    s.viewportChanged(isUpright ? Self.landscape : Self.portrait)
                 }) else { return n }
                 scheduleSave()
             case .coverAlone:
@@ -1540,6 +1667,7 @@ final class ReaderSessionTests: XCTestCase {
                     s.pageDidLoad(0, aspectRatio: 0.3)
                     for _ in 1...3 { await Task.yield() }
                 }) else { return n }
+                if s.work?.longStrips.contains(0) != true { fail("no strip was found") }
             case .changePaper:
                 s.setPaper(s.tone == .night ? .white : .night)
                 check(old)
@@ -1548,7 +1676,7 @@ final class ReaderSessionTests: XCTestCase {
                 guard n > 0, steps[n - 1] != .wait else { return n }
             case .newsHere, .newsThere:
                 let volume = step == .newsHere ? walk.place.volume : walk.before
-                let page = ((old[volume]?.page ?? -1) + 1) % way.pages[volume]!
+                let page = ((old[volume]?.entry?.page ?? -1) + 1) % way.pages[volume]!
                 progress.mergeRemote(path: "S/\(volume)", page: page, total: way.pages[volume]!,
                                      ts: progress.nowMs())
                 check(old, onlyIn: [volume])
@@ -1560,6 +1688,7 @@ final class ReaderSessionTests: XCTestCase {
                     }
                     (walk.place, walk.saved) = (place, place)
                     (walk.cameForward, walk.hasCrossed, walk.lastMoveWasJump) = (nil, false, true)
+                    walk.depth = depth()
                     scheduleSave()
                 }
             }

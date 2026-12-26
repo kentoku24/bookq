@@ -163,7 +163,9 @@ final class ReaderSession {
     /// The spread last come to rest on or turned to, and the page there. A
     /// finger still on the strip can have `currentSpread` elsewhere.
     @ObservationIgnored private var restingSpread = 0
-    @ObservationIgnored private var restingIdx = 0
+    @ObservationIgnored private(set) var restingIdx = 0
+    /// A finger took hold of the strip, which has not landed since.
+    @ObservationIgnored private var isInHand = false
     /// The page the reader turned from into the chapter it rests in. nil once
     /// it has turned a page there or was led there by a jump: until then it
     /// has only looked in.
@@ -210,8 +212,6 @@ final class ReaderSession {
     /// Pages read downwards, and how far down the reader is
     /// (`ReaderSession+LongStrips`).
     @ObservationIgnored let strips = LongStripReading()
-    /// The page `keepStripDepth` last noted.
-    @ObservationIgnored var depthPage: Int?
     @ObservationIgnored private var externalSize: AnyCancellable?
 
     // MARK: Internals
@@ -593,7 +593,6 @@ final class ReaderSession {
         findStrips(in: assembled, near: start)
         assembled = assembled.withLongStrips(strips.pages, offset: spreadOffset)
         strips.open(at: start, place: keptPlace(ofPage: start, in: assembled))
-        depthPage = start
         work = assembled
         currentIdx = start
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
@@ -1006,6 +1005,8 @@ final class ReaderSession {
         } else {
             engine?.reloadLayout(scrollTo: currentSpread)
         }
+        // The page being read may have a depth only now.
+        keepStripDepth()
         prefetchAround()
         publishExternal()
     }
@@ -1251,6 +1252,7 @@ final class ReaderSession {
         let isElsewhere = currentSpread != restingSpread
         // A jump can cross into the other chapter of one spread, too.
         guard let work, isElsewhere || isInOtherChapter else { return }
+        isInHand = false
         if isTurn, isElsewhere { offers.turned(forward: currentSpread > restingSpread) }
         if !isInOtherChapter {
             enteredFrom = nil
@@ -1259,8 +1261,7 @@ final class ReaderSession {
             enteredFrom = isJump ? nil : restingIdx
             // Armed for the chapter left, a save would come too soon for a
             // look into this one.
-            saveTask?.cancel()
-            saveTask = nil
+            cancelSave()
             scheduleSave()
         }
         isPassingBy = isJump
@@ -1274,9 +1275,10 @@ final class ReaderSession {
     }
 
     /// The reader is on its way back out of a chapter that it has only looked
-    /// into.
+    /// into, or may be: which way a finger goes shows at the midpoint.
     private var isLeavingLook: Bool {
-        guard let enteredFrom, isInOtherChapter else { return false }
+        guard let enteredFrom else { return false }
+        guard isInOtherChapter else { return isInHand && currentIdx == restingIdx }
         return (enteredFrom > restingIdx) == (currentIdx > restingIdx)
     }
 
@@ -1359,6 +1361,7 @@ final class ReaderSession {
     func engineWillBeginDragging() {
         guard loadState == .ready else { return }
         rest()
+        isInHand = true
     }
 
     /// The finger dragged the strip past the midpoint to spread `s`. Under the
@@ -1368,12 +1371,6 @@ final class ReaderSession {
         guard let work, loadState == .ready, s != currentSpread, !endReached,
               let page = pageSwiped(to: s, in: work) else { return }
         applyPosition(spread: s, page: page, in: work, hidesChrome: userInitiated)
-        if isLeavingLook {
-            // The time the finger takes is not spent in that chapter. Should
-            // it come back, the landing counts anew.
-            saveTask?.cancel()
-            saveTask = nil
-        }
         scheduleTurnStartEffects()
     }
 
@@ -1390,6 +1387,8 @@ final class ReaderSession {
         if s != currentSpread {
             applyPosition(spread: s, page: page, in: work, hidesChrome: true)
         }
+        // The time the finger took was not spent in that chapter.
+        if isLeavingLook { cancelSave() }
         rest()
         landed()
     }
@@ -1471,6 +1470,7 @@ final class ReaderSession {
     private func landed() {
         guard !closed else { return }
         landings &+= 1
+        isInHand = false
         strips.settle()
         trimStripsLeft()
         followChapter()
@@ -1587,14 +1587,26 @@ final class ReaderSession {
         }
     }
 
-    /// Under a finger that has the strip elsewhere, where it took hold.
+    private func cancelSave() {
+        saveTask?.cancel()
+        saveTask = nil
+    }
+
+    /// Under a finger that has the strip elsewhere, where it took hold. Not
+    /// on the way back out of a look: should that lead nowhere, the landing
+    /// counts anew.
     private func saveNow() {
         if !isLeavingLook { save(at: restingIdx) }
     }
 
-    /// Records that `page` was read. A chapter come to from another one, or
-    /// from another book, becomes the newest: its record may still be the
-    /// page left there before, and older than that of the place come from.
+    /// The position in the chapter the reader rests in has been stored, or
+    /// taken from the store, since they came to it.
+    var isChapterSaved: Bool { noted?.hasLeft == false }
+
+    /// Records that `page` was read, with how deep. A chapter come to from
+    /// another one, or from another book, becomes the newest: its record may
+    /// still be the page left there before, and older than that of the place
+    /// come from.
     private func save(at page: Int) {
         guard loadState == .ready, let work, !work.images.isEmpty else { return }
         // A server switch takes the reader off the screen after the store
@@ -1607,6 +1619,7 @@ final class ReaderSession {
         let isMoved = !isUnmoved(at: position)
         if isMoved { record(position, at: page, in: work) }
         if isArrival { deps.progress.makeNewest(position.path) }
+        keepStripDepth(ofPage: page)
         if isMoved { notePosition(position) } else { noted?.hasLeft = false }
     }
 
@@ -1841,8 +1854,7 @@ final class ReaderSession {
         // A swipe that no finger can take back any more is as good as landed,
         // and the app may not be there when it does.
         if !closed, engine?.isStripHeld != true { rest() }
-        saveTask?.cancel()
-        saveTask = nil
+        cancelSave()
         if !closed {
             saveNow()
             keepStripDepth()
@@ -1855,7 +1867,9 @@ final class ReaderSession {
     func close() {
         guard !closed else { return }
         PerfMonitor.shared?.readerClosed()
-        // A swipe that is still sliding has no time left to land.
+        // A swipe that is still sliding has no time left to land, and a
+        // finger none to lead back.
+        isInHand = false
         rest()
         flush()
         closed = true

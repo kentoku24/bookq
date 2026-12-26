@@ -227,6 +227,59 @@ final class ReaderPagerControllerTests: XCTestCase {
         }
     }
 
+    /// What lies under the end face.
+    private struct Floor: UIViewRepresentable {
+        func makeUIView(context: Context) -> UIView {
+            let view = UIView()
+            view.accessibilityIdentifier = "floor"
+            return view
+        }
+        func updateUIView(_ view: UIView, context: Context) {}
+    }
+
+    /// While the end face slides in a finger is where it touches the screen,
+    /// not where the face has got to by then. Sliding out, the face is in
+    /// nobody's way.
+    func testTapsLandInTheirZonesWhileTheEndFaceSlides() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        for direction in [ReadingDirection.rightToLeft, .leftToRight] {
+            prefs.direction = direction
+            prefs.pageTurnAnimation = true
+            let (session, _) = try await openReader(page: 8, size: Self.portrait)
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(rootView: ZStack {
+                Floor().ignoresSafeArea()
+                ReaderEndLayer(session: session)
+            })
+            window.isHidden = false
+            defer { window.isHidden = true }
+            window.layoutIfNeeded()
+            for (intent, touched, gone) in [(TapIntent.next, "readerEndFace", "none"),
+                                            (.previous, "floor", "readerEndFace")] {
+                session.turn(intent)
+                XCTAssertEqual(session.endReached, intent == .next)
+                await waitUntil {
+                    self.view(touched, in: window) != nil && self.view(gone, in: window) == nil
+                }
+                let began = CACurrentMediaTime()
+                var samples = 0
+                while CACurrentMediaTime() - began < 0.4 {
+                    let view = try XCTUnwrap(view(touched, in: window))
+                    for x in [0.05, 0.5, 0.95] {
+                        let point = CGPoint(x: window.bounds.width * x, y: 400)
+                        let what = "\(direction), \(intent), \(x) after \(CACurrentMediaTime() - began) s"
+                        XCTAssertTrue(window.hitTest(point, with: nil) === view, what)
+                        XCTAssertEqual(view.convert(point, from: window).x, point.x, accuracy: 0.5, what)
+                    }
+                    samples += 1
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                XCTAssertGreaterThan(samples, 2)
+            }
+        }
+    }
+
     /// What the library holds while a book is open.
     private var volumes: [String] = []
 
@@ -765,6 +818,39 @@ final class ReaderPagerControllerTests: XCTestCase {
         controller.scrollViewWillEndDragging(pager, withVelocity: .zero, targetContentOffset: &target)
         XCTAssertEqual(target.x, start - pitch, accuracy: 0.001)
         XCTAssertEqual(session.currentSpread, 1)
+    }
+
+    /// The app goes away under a swipe. While the finger holds the strip it
+    /// can go either way; let go, it is as good as landed.
+    func testASwipeIsSavedWhereItLandsOnceTheFingerIsOff() async throws {
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        let pager = controller.pagerScrollView
+        try pretend(pager, dragging: true) {
+            controller.scrollViewWillBeginDragging(pager)
+            pager.contentOffset.x -= 0.6 * pager.bounds.width
+            XCTAssertEqual(session.currentIdx, 5)
+            session.flush()
+            XCTAssertEqual(progress.entries["Book"]?.page, 4, "held")
+        }
+        // UIKit still speaks of a drag then.
+        try pretend(pager, dragging: true, decelerating: true) {
+            session.flush()
+            XCTAssertEqual(progress.entries["Book"]?.page, 5, "sliding")
+        }
+    }
+
+    /// The drag that UIKit reports as a tapping finger lifts has no finger
+    /// behind it: the volume the tap led to is not under one.
+    func testATapOnASlidingStripLeadsIntoTheNextVolumeForGood() async throws {
+        let (session, controller) = try await openLastPage()
+        volumes.append("Next")
+        let fingers = try fingers(on: controller)
+        tap(fingers)
+        XCTAssertEqual(session.chapterTitle, "Next")
+        XCTAssertTrue(fingers.isReleasing)
+        controller.scrollViewWillBeginDragging(controller.pagerScrollView)
+        session.flush()
+        XCTAssertEqual(progress.entries["S/Next"]?.page, 0)
     }
 
     /// Two thumbs in turn, each down until after the other has landed: a page

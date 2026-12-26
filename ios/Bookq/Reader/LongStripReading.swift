@@ -84,8 +84,14 @@ final class LongStripReading {
 
     /// How deep the reader is in the page being read; nil unless it is a
     /// strip.
-    var depth: Double? {
-        guard let strip = layout(ofPage: page) else { return nil }
+    var depth: Double? { depth(ofPage: page) }
+
+    /// The same of the page the reader went away from in a turn that has not
+    /// come to rest yet; nil for any other.
+    func depth(ofPage page: Int) -> Double? {
+        guard page == self.page || page == departed?.page,
+              let strip = layout(ofPage: page) else { return nil }
+        let place = place(ofPage: page)
         if case .depth(let depth) = place { return depth }
         return strip.depth(atOffset: offset(of: place, on: strip))
     }

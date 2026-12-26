@@ -314,8 +314,106 @@ final class LongStripVolumesTests: XCTestCase {
         XCTAssertEqual(progress.entries["S/b"], saved)
     }
 
+    /// How deep a long page was read is kept with the position, for the same
+    /// volumes: one only looked into or passed by opens where it was left.
+    func testTheDepthIsKeptOfVolumesThatWereRead() async throws {
+        shelf = [("a", [Self.plain, Self.strip, Self.plain]), ("b", [Self.strip, Self.plain]),
+                 ("c", [Self.plain])]
+        func note(_ volume: String, _ page: Int) -> Int? {
+            depths.depth(leaf: "S/\(volume)", page: Self.name(page)).map { Int(($0 * 6030).rounded()) }
+        }
+        let ways: [(String, (ReaderSession) -> Void)] = [
+            ("a tap back", { $0.turn(.previous) }),
+            ("down and up again", { session in
+                for _ in 1...2 { session.turn(.next) }
+                for _ in 1...3 { session.turn(.previous) }
+            }),
+            ("a swipe back from further down", { session in
+                session.turn(.next)
+                session.engineWillBeginDragging()
+                session.flush()
+                session.engineDidChangeSpread(2, userInitiated: true)
+                session.flush()
+                session.engineDidSettle(on: 2)
+            }),
+            ("past it", { $0.goToNextChapter() }),
+        ]
+        for (what, leave) in ways {
+            progress.mergeRemote(path: "S/b", page: 0, total: 2, ts: 1000)
+            depths.keep(0.5, leaf: "S/b", page: Self.name(0))
+            let (session, _) = try await open("a")
+            if what == "past it" {
+                session.goToNextChapter()
+            } else {
+                session.goToChapterEnd()
+                session.turn(.next)
+            }
+            XCTAssertEqual(session.chapterTitle, "b", what)
+            leave(session)
+            XCTAssertNotEqual(session.chapterTitle, "b", what)
+            session.close()
+            XCTAssertEqual(progress.entries["S/b"]?.ts, 1000, what)
+            XCTAssertEqual(note("b", 0), 3015, what)
+        }
+
+        // Under a finger that has the strip a page on, still the page it took
+        // hold of.
+        let (dragged, _) = try await open("a", fromStart: true)
+        for _ in 1...3 { dragged.turn(.next) }
+        XCTAssertEqual(note("a", 1), 1486)
+        let held = SlidingEngine()
+        held.isStripHeld = true
+        dragged.engine = held
+        dragged.engineWillBeginDragging()
+        dragged.engineDidChangeSpread(2, userInitiated: true)
+        dragged.flush()
+        XCTAssertEqual(progress.entries["S/a"]?.page, 1)
+        XCTAssertEqual(note("a", 1), 1486)
+        dragged.engineDidSettle(on: 2)
+        XCTAssertNil(note("a", 1))
+        dragged.close()
+
+        // Left from its middle by a swipe, a volume opens there again.
+        shelf[0].pages = [Self.plain, Self.strip]
+        let (session, _) = try await open("a", fromStart: true)
+        for _ in 1...3 { session.turn(.next) }
+        session.turn(.next, pastStrip: true)
+        XCTAssertEqual(session.chapterTitle, "b")
+        XCTAssertEqual(progress.entries["S/a"]?.page, 1)
+        XCTAssertEqual(note("a", 1), 1486)
+        // The volume come to is noted when it is saved, and from then on at
+        // every step.
+        session.turn(.next)
+        XCTAssertEqual(note("b", 0), 3015)
+        session.flush()
+        XCTAssertEqual(note("b", 0), 743)
+        session.turn(.next)
+        XCTAssertEqual(note("b", 0), 1486)
+        session.turn(.next, pastStrip: true)
+        XCTAssertNil(note("b", 0), "the note is of a page left since")
+        session.close()
+
+        // Saved while a finger has the strip two pages on.
+        shelf[1].pages = [Self.strip]
+        shelf[2].pages = [Self.plain, Self.plain]
+        let (far, _) = try await open("a")
+        far.turn(.next, pastStrip: true)
+        far.turn(.next)
+        XCTAssertEqual(far.chapterTitle, "b")
+        far.engine = held
+        far.engineWillBeginDragging()
+        for spread in [3, 4] { far.engineDidChangeSpread(spread, userInitiated: true) }
+        XCTAssertEqual(far.counterText, "2 / 2")
+        far.flush()
+        XCTAssertTrue(far.engine === held)
+        XCTAssertEqual(progress.lastRead?.path, "S/b")
+        XCTAssertEqual(note("b", 0), 743)
+        far.close()
+    }
+
     private final class SlidingEngine: ReaderEngine {
         var isMoving = false
+        var isStripHeld = false
         var reloads: [Int] = []
         func reloadLayout(scrollTo spread: Int) { reloads.append(spread) }
         func scroll(to spread: Int, animated: Bool) {}
@@ -380,9 +478,9 @@ final class LongStripVolumesTests: XCTestCase {
         XCTAssertEqual(sliding.currentSpread, 2)
         assertUnread("sliding")
         engine.isMoving = false
-        // All of it can happen within a millisecond.
-        var ms = progress.nowMs() + 1000
-        progress.nowMs = { ms += 1; return ms }
+        // All within one millisecond.
+        let ms = progress.nowMs() + 1000
+        progress.nowMs = { ms }
         sliding.engineDidSettle(on: 2)
         XCTAssertEqual(sliding.work?.spreads, found)
         XCTAssertEqual(sliding.currentSpread, 3)
@@ -709,6 +807,20 @@ final class LongStripVolumesTests: XCTestCase {
             lift(flicking, from: face)
         }
         XCTAssertFalse(session.wantsToClose, "a flick is no tap")
+        // The thumb stays, and only the other finger moves.
+        let pinch = try XCTUnwrap(element.gestureRecognizers?.lazy.compactMap { $0 as? UIPinchGestureRecognizer }.first)
+        let staying = finger(0.15), moving = finger(0.6)
+        land(staying, on: face)
+        land(moving, on: face, beside: staying)
+        moving.point.x -= 60
+        let began: @convention(block) (AnyObject) -> Int = { _ in UIGestureRecognizer.State.began.rawValue }
+        try pretend(pinch, [(#selector(getter: UIGestureRecognizer.state), began)]) {
+            _ = element.perform(NSSelectorFromString("pinched:"), with: pinch)
+        }
+        lift(moving, from: face, beside: staying)
+        lift(staying, from: face)
+        XCTAssertFalse(session.wantsToClose, "a finger of a pinch")
+        XCTAssertTrue(session.endReached)
         let middle = HandTouch(CGPoint(x: element.bounds.midX, y: 400))
         let hadChrome = session.chromeVisible
         land(middle, on: face)

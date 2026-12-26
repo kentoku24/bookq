@@ -12,39 +12,47 @@ struct ReaderEndLayer: View {
         let slides = session.prefs.pageTurnAnimation && !reduceMotion
         let isMangaOrder = session.prefs.direction == .rightToLeft
         ZStack {
+            ZStack {
+                if let ending = session.ending {
+                    ReaderEndFace(session: session, ending: ending)
+                        .transition(slides ? .move(edge: isMangaOrder ? .leading : .trailing) : .identity)
+                }
+            }
+            .animation(slides ? .smooth(duration: 0.3) : nil, value: session.endReached)
+            .environment(\.colorScheme, session.chromeColorScheme)
+            // It does not slide along: a finger would be measured against a
+            // face that is still on its way, and tap in another zone.
             if let ending = session.ending {
-                ReaderEndFace(session: session, ending: ending)
-                    .transition(slides ? .move(edge: isMangaOrder ? .leading : .trailing) : .identity)
+                ReaderEndElement(session: session, words: ending.lines.joined(separator: "。"))
+                    .ignoresSafeArea()
+                    .transition(.identity)
+                    .onAppear { AccessibilityNotification.ScreenChanged().post() }
+                    .onDisappear { AccessibilityNotification.ScreenChanged().post() }
             }
         }
-        .animation(slides ? .smooth(duration: 0.3) : nil, value: session.endReached)
-        .environment(\.colorScheme, session.chromeColorScheme)
     }
 }
 
-/// The face after the last volume. It covers the pager and takes the same
-/// taps and swipes (`ReaderEndElement`).
+/// What is seen of the face after the last volume. `ReaderEndElement` lies
+/// over it, and over the pager.
 private struct ReaderEndFace: View {
     let session: ReaderSession
     let ending: ReadingOrder.Ending
 
     var body: some View {
-        ZStack {
-            GeometryReader { proxy in
-                let size = proxy.size
-                words
-                    .frame(width: max(min(size.width - 48, 480), 0))
-                    // Above the middle: clear of the panel below, also on a
-                    // low screen, and of the 札 at the top.
-                    .position(x: size.width / 2, y: size.height * 0.4)
-                    .background(session.prefs.background.color(on: session.tone))
-            }
-            .accessibilityHidden(true)
-            ReaderEndElement(session: session, words: ending.lines.joined(separator: "。"))
+        GeometryReader { proxy in
+            let size = proxy.size
+            words
+                .frame(width: max(min(size.width - 48, 480), 0))
+                // Above the middle: clear of the panel below, also on a low
+                // screen, and of the 札 at the top.
+                .position(x: size.width / 2, y: size.height * 0.4)
+                .background(session.prefs.background.color(on: session.tone))
         }
+        .accessibilityHidden(true)
+        // On its way out it would swallow the taps meant for the page.
+        .allowsHitTesting(false)
         .ignoresSafeArea()
-        .onAppear { AccessibilityNotification.ScreenChanged().post() }
-        .onDisappear { AccessibilityNotification.ScreenChanged().post() }
     }
 
     private var words: some View {
@@ -86,6 +94,7 @@ private struct ReaderEndElement: UIViewRepresentable {
         private let session: ReaderSession
         private let tapRecognizer = FingerTapRecognizer()
         private let panRecognizer = UIPanGestureRecognizer()
+        private let pinchRecognizer = UIPinchGestureRecognizer()
 
         init(session: ReaderSession) {
             self.session = session
@@ -93,7 +102,8 @@ private struct ReaderEndElement: UIViewRepresentable {
             tapRecognizer.onTap = { [weak self] in self?.tapped(landed: $0, lifted: $1) }
             panRecognizer.addTarget(self, action: #selector(dragged))
             panRecognizer.maximumNumberOfTouches = 1
-            for recognizer in [tapRecognizer, panRecognizer] {
+            pinchRecognizer.addTarget(self, action: #selector(pinched))
+            for recognizer in [tapRecognizer, panRecognizer, pinchRecognizer] {
                 recognizer.delegate = self
                 addGestureRecognizer(recognizer)
             }
@@ -123,6 +133,12 @@ private struct ReaderEndElement: UIViewRepresentable {
         @objc private func dragged(_ pan: UIPanGestureRecognizer) {
             guard pan.state == .ended else { return }
             released(pan.translation(in: self), velocity: pan.velocity(in: self))
+        }
+
+        /// A pinch leads nowhere from here, but a finger of it that stays
+        /// where it is does not tap, as on a page.
+        @objc private func pinched(_ pinch: UIPinchGestureRecognizer) {
+            if pinch.state == .began { tapRecognizer.pinchBegan() }
         }
 
         /// The pager's rule for a released swipe, with the face as the spread

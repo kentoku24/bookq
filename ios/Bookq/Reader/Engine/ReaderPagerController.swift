@@ -1097,16 +1097,18 @@ extension ReaderPagerController: UIScrollViewDelegate {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragStartOffset = scrollView.contentOffset
         guard scrollView === pagerScrollView else { return }
+        // One that tapped a moving strip is told of here only as it lifts,
+        // after its turn has set out: that turn keeps the strip.
+        let isHeld = !tapRecognizer.isReleasing
         // Before the hand-over below, which is no turn back.
-        session.engineWillBeginDragging()
+        if isHeld { session.engineWillBeginDragging() }
         PerfMonitor.shared?.stripMoved()
         // The finger takes over a programmatic turn mid-flight: the session
         // already points at the chase target, so measure the hand-over
         // against it and pull the session back if the strip is short of it.
         // The target stands (`landing`) until the finger drags: it may only
-        // be tapping. One that tapped a moving strip is told of here only as
-        // it lifts, after its turn has set out: that turn keeps the strip.
-        if let target = chase?.target, !tapRecognizer.isReleasing {
+        // be tapping.
+        if isHeld, let target = chase?.target {
             stopChase()
             reportedSpread = target
             reportNearestSpread()
