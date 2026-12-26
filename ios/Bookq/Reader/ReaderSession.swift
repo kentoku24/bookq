@@ -128,8 +128,17 @@ final class ReaderSession {
     /// have none yet so an unmeasured spread looks like its neighbours.
     private(set) var lastAR: CGFloat = ReaderSession.defaultAspectRatio
 
-    /// Long-strip scroll position in points from the page's top.
+    /// Long-strip scroll position in points from the page's top, clamped to
+    /// what the current window can show. This is the engine's visual offset.
     private(set) var stripPosition: CGFloat = 0
+    /// The depth the reader chose or restored, before viewport clamping.
+    /// Rotation and external-display stage geometry may make the visual
+    /// offset shallower; neither is allowed to rewrite this choice.
+    @ObservationIgnored private var stripIntendedDepth: Double?
+    /// `stripIntendedDepth` in the current display height's points. Stage
+    /// steps use this logical position even when the device window is
+    /// already clamped at the bottom.
+    @ObservationIgnored private var stripLogicalPosition: CGFloat = 0
     /// Source pixel sizes and page facts learned from listings, `/api/v1/book`
     /// and decodes, keyed by leaf path then page name (both byte-exact).
     @ObservationIgnored private var knownSizes: [ServerPathKey: [ServerPathKey: CGSize]] = [:]
@@ -455,15 +464,17 @@ final class ReaderSession {
     var currentStripGeometry: StripGeometry? { stripGeometry(forPage: currentIdx) }
     var stripStops: [CGFloat] { currentStripGeometry?.stops ?? [] }
 
-    /// C18: percent text used by the accessibility value.
+    /// C18: percent text used by the accessibility value. This is the
+    /// reader's chosen depth, not the shallower visual offset a small
+    /// window may be clamped to after a rotation.
     var stripPercent: Int? {
-        guard let g = currentStripGeometry else { return nil }
-        return LongStrip.percent(depth: LongStrip.depth(position: stripPosition,
-                                                        fullHeight: g.displayHeight))
+        guard currentStripGeometry != nil else { return nil }
+        return LongStrip.percent(depth: stripDepth)
     }
 
     var stripDepth: Double {
         guard let g = currentStripGeometry else { return 0 }
+        if let stripIntendedDepth { return stripIntendedDepth }
         return LongStrip.depth(position: stripPosition, fullHeight: g.displayHeight)
     }
 
@@ -553,10 +564,48 @@ final class ReaderSession {
             + ServerPath.key(page.name)
     }
 
+    /// Recompute the logical and visual positions from the chosen depth
+    /// after the display height changed (rotation, late facts). This never
+    /// rewrites the depth itself.
+    private func syncStripPosition(in g: StripGeometry) {
+        guard let depth = stripIntendedDepth else {
+            stripLogicalPosition = stripPosition
+            return
+        }
+        stripLogicalPosition = LongStrip.logicalPosition(depth: depth,
+                                                         fullHeight: g.displayHeight)
+        let maxScroll = max(0, g.displayHeight - g.window)
+        stripPosition = min(max(stripLogicalPosition, 0), maxScroll)
+    }
+
+    private func setStripDepth(_ depth: Double, in g: StripGeometry) {
+        guard depth.isFinite else { return }
+        stripIntendedDepth = min(max(depth, 0), 1)
+        syncStripPosition(in: g)
+    }
+
+    /// Record a reader-caused logical position (stage step, restore entry,
+    /// or finger scroll). It may be deeper than the current window can
+    /// show; only the visual offset is clamped.
+    private func setStripLogicalPosition(_ position: CGFloat, in g: StripGeometry) {
+        guard position.isFinite else { return }
+        let logical = min(max(position, 0), g.displayHeight)
+        stripLogicalPosition = logical
+        stripIntendedDepth = LongStrip.depth(position: logical, fullHeight: g.displayHeight)
+        let maxScroll = max(0, g.displayHeight - g.window)
+        stripPosition = min(logical, maxScroll)
+    }
+
+    private func resetStripPosition() {
+        stripPosition = 0
+        stripLogicalPosition = 0
+        stripIntendedDepth = nil
+    }
+
     private func enterStripPage(_ idx: Int, entry: StripEntry, in work: ReaderWork) {
         guard let g = stripGeometry(forPage: idx) else {
             stripPageKey = nil
-            stripPosition = 0
+            resetStripPosition()
             return
         }
         let key = stripPageKey(forPage: idx, in: work)
@@ -564,18 +613,17 @@ final class ReaderSession {
         stripPageKey = key
         switch entry {
         case .top:
-            stripPosition = 0
+            setStripDepth(0, in: g)
         case .last:
-            stripPosition = g.stops.last ?? 0
+            setStripLogicalPosition(g.stops.last ?? 0, in: g)
         case .saved:
             let chapter = chapterPath(forPage: idx, in: work)
             let pageName = work.images[safe: idx]?.name ?? ""
             if !startFromBeginning,
                let d = deps.stripDepth?.depth(path: chapter, page: pageName) {
-                stripPosition = LongStrip.position(depth: d, fullHeight: g.displayHeight,
-                                                   window: g.window)
+                setStripDepth(d, in: g)
             } else {
-                stripPosition = 0
+                setStripDepth(0, in: g)
             }
         }
         // Backwards navigation deliberately enters at the last stage. Keep
@@ -588,7 +636,8 @@ final class ReaderSession {
     private func recordStripDepth() {
         guard let g = currentStripGeometry, let work else { return }
         let pageName = work.images[safe: g.pageIndex]?.name ?? ""
-        let depth = LongStrip.depth(position: stripPosition, fullHeight: g.displayHeight)
+        let depth = stripIntendedDepth
+            ?? LongStrip.depth(position: stripPosition, fullHeight: g.displayHeight)
         deps.stripDepth?.record(path: chapterPath(forPage: g.pageIndex, in: work),
                                 page: pageName, depth: depth)
     }
@@ -607,13 +656,11 @@ final class ReaderSession {
     private func moveStrip(to position: CGFloat, hidesChrome: Bool,
                            fromEngine: Bool = false) {
         guard let g = currentStripGeometry else { return }
-        let maxScroll = max(0, g.displayHeight - g.window)
-        let clamped = min(max(position, 0), maxScroll)
-        stripPosition = clamped
+        setStripLogicalPosition(position, in: g)
         if hidesChrome { setChromeVisible(false) }
         recordStripDepth()
         if !fromEngine {
-            engine?.scrollStrip(to: clamped, animated: prefs.pageTurnAnimation)
+            engine?.scrollStrip(to: stripPosition, animated: prefs.pageTurnAnimation)
         }
         // The external display follows the depth at once, before any motion
         // finishes (C16).
@@ -624,11 +671,13 @@ final class ReaderSession {
     /// The engine's vertical strip scroll landed at `position` (user drag or
     /// momentum).
     func stripDidScroll(to position: CGFloat) {
-        guard !closed, currentStripGeometry != nil else { return }
-        let maxScroll = max(0, (currentStripGeometry?.displayHeight ?? 0) - viewport.height)
+        guard !closed, let g = currentStripGeometry else { return }
+        let maxScroll = max(0, g.displayHeight - g.window)
         let clamped = min(max(position, 0), maxScroll)
         guard abs(clamped - stripPosition) > 0.01 else { return }
-        stripPosition = clamped
+        // A finger moves the visible window itself, so its clamped offset
+        // is the new chosen depth. Rotation alone never reaches this path.
+        setStripLogicalPosition(clamped, in: g)
         recordStripDepth()
         publishExternal()
         prefetchAround()
@@ -707,7 +756,7 @@ final class ReaderSession {
             if isLongStripPage(currentIdx) {
                 enterStripPage(currentIdx, entry: .saved, in: rebuilt)
             } else {
-                stripPosition = 0
+                resetStripPosition()
                 stripPageKey = nil
             }
             engine?.reloadLayout(scrollTo: currentSpread)
@@ -717,8 +766,7 @@ final class ReaderSession {
         }
         if geometryChanged {
             if isLongStripCurrentPage, let g = currentStripGeometry {
-                let maxScroll = max(0, g.displayHeight - g.window)
-                stripPosition = min(max(stripPosition, 0), maxScroll)
+                syncStripPosition(in: g)
             }
             engine?.pageGeometryChanged()
             publishExternal()
@@ -844,7 +892,7 @@ final class ReaderSession {
         endReached = false
         loadState = .ready
         stripPageKey = nil
-        stripPosition = 0
+        resetStripPosition()
         enterStripPage(start, entry: .saved, in: assembled)
         syncKnownRatios()
         if let position = position(in: assembled) { notePosition(position) }
@@ -1061,31 +1109,26 @@ final class ReaderSession {
     func viewportChanged(_ size: CGSize) {
         guard size.width > 0, size.height > 0,
               size.width.isFinite, size.height.isFinite, size != viewport else { return }
-        // C12: a rotation keeps the depth; the position is recomputed for
-        // the new display height and clamped to the new window.
-        let oldStripDepth = currentStripGeometry.map {
-            LongStrip.depth(position: stripPosition, fullHeight: $0.displayHeight)
-        }
+        // C12: a rotation keeps the depth the reader chose. The logical
+        // position is recomputed for the new display height; only the
+        // visual offset the engine can show is clamped to the new window.
+        let hadStrip = currentStripGeometry != nil
         viewport = size
         guard let work, loadState == .ready else { return }
-        if let d = oldStripDepth, let g = currentStripGeometry {
-            stripPosition = LongStrip.position(depth: d, fullHeight: g.displayHeight,
-                                               window: g.window)
+        if hadStrip, let g = currentStripGeometry {
+            syncStripPosition(in: g)
         }
         if pageMode != work.pageMode {
             applyLayoutMode()
-            if oldStripDepth != nil {
-                // Re-laying out kept the page; publish the re-clamped depth.
-                if let d = oldStripDepth, let g = currentStripGeometry {
-                    stripPosition = LongStrip.position(depth: d, fullHeight: g.displayHeight,
-                                                       window: g.window)
-                }
+            if hadStrip {
+                // Re-laying out kept the page; publish the re-clamped view.
+                if let g = currentStripGeometry { syncStripPosition(in: g) }
                 engine?.reloadLayout(scrollTo: currentSpread)
                 publishExternal()
             }
         } else {
             // Same grouping, new decode box: warm the new size.
-            if oldStripDepth != nil {
+            if hadStrip {
                 engine?.reloadLayout(scrollTo: currentSpread)
                 publishExternal()
             }
@@ -1168,7 +1211,7 @@ final class ReaderSession {
             let key = stripPageKey(forPage: currentIdx, in: rebuilt)
             if stripPageKey != key { enterStripPage(currentIdx, entry: .saved, in: rebuilt) }
         } else {
-            stripPosition = 0
+            resetStripPosition()
             stripPageKey = nil
         }
         guard !unchanged else {
@@ -1205,7 +1248,7 @@ final class ReaderSession {
         switch intent {
         case .next:
             if !pageOnly, let g = currentStripGeometry,
-               let next = LongStrip.next(from: stripPosition, stops: g.stops,
+               let next = LongStrip.next(from: stripLogicalPosition, stops: g.stops,
                                          window: viewport.height) {
                 moveStrip(to: next, hidesChrome: true)
                 if let perfStart {
@@ -1224,7 +1267,7 @@ final class ReaderSession {
             target = currentSpread + 1
         case .previous:
             if !pageOnly, let g = currentStripGeometry,
-               let prev = LongStrip.previous(from: stripPosition, stops: g.stops,
+               let prev = LongStrip.previous(from: stripLogicalPosition, stops: g.stops,
                                              window: viewport.height) {
                 moveStrip(to: prev, hidesChrome: true)
                 if let perfStart {
@@ -1561,10 +1604,7 @@ final class ReaderSession {
         }
         let api = deps.api
         let original = deps.originalImages
-        let stripDepth: Double? = currentStripGeometry != nil
-            ? LongStrip.depth(position: stripPosition,
-                              fullHeight: currentStripGeometry!.displayHeight)
-            : nil
+        let projectedDepth: Double? = currentStripGeometry != nil ? stripDepth : nil
         external.updatePresentation(.init(
             work: work, currentIdx: currentIdx, pageAR: ratios, lastAR: lastAR,
             spreadOffset: spreadOffset, landscapeSpread: prefs.landscapeSpread,
@@ -1573,7 +1613,7 @@ final class ReaderSession {
             },
             direction: prefs.direction,
             landscapePeek: prefs.landscapePeek,
-            stripDepth: stripDepth))
+            stripDepth: projectedDepth))
     }
 
     // MARK: - Progress

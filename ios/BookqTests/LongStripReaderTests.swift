@@ -257,7 +257,7 @@ final class LongStripReaderTests: XCTestCase {
         learn(session, page: 1, w: 400, h: 6000)
         session.goTo(page: 0, animated: false)
         layOut(controller, portrait)
-        XCTAssertFalse(controller.stripMode)
+        XCTAssertTrue(controller.stripScrollView.isHidden)
 
         let count = session.work?.spreads.count ?? 0
         let target = session.work?.spreadOf(1) ?? 1
@@ -273,9 +273,8 @@ final class LongStripReaderTests: XCTestCase {
         controller.scrollViewDidEndDecelerating(pager)
 
         XCTAssertEqual(session.currentIdx, 1)
-        XCTAssertTrue(controller.stripMode, "the settled long page is still the empty pager")
-        XCTAssertFalse(controller.stripScrollView.isHidden)
-        XCTAssertTrue(controller.pagerScrollView.isHidden)
+        XCTAssertFalse(controller.stripScrollView.isHidden,
+                       "the settled long page is still the empty pager")
         XCTAssertGreaterThan(controller.stripScrollView.contentSize.height,
                              portrait.height)
     }
@@ -323,6 +322,32 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertTrue(lastSession.endReached, "the end card after the last stage")
         XCTAssertEqual(lastSession.counterText, "3 / 3")
         XCTAssertEqual(lastSession.stripPosition, 5156, accuracy: 0.01)
+    }
+
+    /// Rotation clamps only what the smaller window can show, never the
+    /// depth the reader chose. Landscape end is deeper than portrait can
+    /// place at its top; rotating through portrait and back must land on
+    /// the original stage again when the reader never scrolled there.
+    func testRotationRoundTripKeepsTheChosenDepth() async {
+        let session = makeSession(path: "one", tree: [leaf("one", pages: 1)])
+        await session.load(viewport: landscape)
+        learn(session, page: 0, w: 400, h: 6000)
+        XCTAssertGreaterThan(session.stripStops.count, 1)
+        for _ in 1..<session.stripStops.count { session.turn(.next) }
+        let endPosition = session.stripPosition
+        let endDepth = session.stripDepth
+        XCTAssertEqual(endPosition, 6798, accuracy: 0.01)
+        XCTAssertEqual(endDepth, 6798.0 / 7200.0, accuracy: 1e-6)
+
+        session.viewportChanged(portrait)
+        XCTAssertEqual(session.stripPosition, 5156, accuracy: 0.01,
+                       "the portrait window itself is clamped")
+        XCTAssertEqual(session.stripDepth, endDepth, accuracy: 1e-9,
+                       "clamping the window rewrote the chosen depth")
+        session.viewportChanged(landscape)
+        XCTAssertEqual(session.stripPosition, endPosition, accuracy: 0.01)
+        XCTAssertEqual(session.stripDepth, endDepth, accuracy: 1e-9)
+        session.close()
     }
 
     // MARK: - C9

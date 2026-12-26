@@ -437,21 +437,25 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomScrollView.maximumZoomScale = 1
         zoomScrollView.bouncesZoom = false
         stripPagePan.isEnabled = true
+        let maxScroll = max(0, g.displayHeight - size.height)
+        let target = min(max(session.stripPosition, 0), maxScroll)
+        // Shrinking contentSize can clamp the scroll offset synchronously
+        // during rotation. That clamp is layout, not a finger scroll, and
+        // must never rewrite the reader's chosen depth.
+        let wasProgrammaticStrip = isProgrammaticStrip
+        isProgrammaticStrip = true
         stripScrollView.frame = rootView.bounds
         stripScrollView.contentInset = .zero
         stripScrollView.contentSize = CGSize(width: size.width,
                                              height: max(g.displayHeight, size.height))
-        let maxScroll = max(0, g.displayHeight - size.height)
-        let target = min(max(session.stripPosition, 0), maxScroll)
         if stripPageIndex != session.currentIdx {
             clearStripSliceViews()
             stripPageIndex = session.currentIdx
         }
         if resetOffset || abs(stripScrollView.contentOffset.y - target) > 0.5 {
-            isProgrammaticStrip = true
             stripScrollView.contentOffset = CGPoint(x: 0, y: target)
-            isProgrammaticStrip = false
         }
+        isProgrammaticStrip = wasProgrammaticStrip
         updateStripSlices(at: target, geometry: g)
         updateAccessibility()
     }
@@ -841,7 +845,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         // (the custom commit rule accepts much less than half a slot), so
         // reconcile the visible presentation with the settled page here:
         // a long strip must replace the horizontal pager, and vice versa.
-        if session.isLongStripCurrentPage != stripMode {
+        let stripVisible = !stripScrollView.isHidden
+        if session.isLongStripCurrentPage != stripVisible {
             scroll(to: reportedSpread, animated: false)
         }
         if peekActive,

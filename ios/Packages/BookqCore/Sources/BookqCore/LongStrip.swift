@@ -125,6 +125,16 @@ public enum LongStrip {
         return Double(min(max(position, 0), fullHeight) / fullHeight)
     }
 
+    /// Logical position for a chosen depth, clamped only to the strip
+    /// itself (0...fullHeight) and rounded to whole points. This is the
+    /// value rotations preserve; whether a window can actually place its
+    /// top there is a separate, visual question.
+    public static func logicalPosition(depth: Double, fullHeight: CGFloat) -> CGFloat {
+        guard fullHeight > 0, fullHeight.isFinite, depth.isFinite else { return 0 }
+        let raw = CGFloat(depth) * fullHeight
+        return min(max(raw, 0), fullHeight).rounded()
+    }
+
     /// Position for a stored depth, clamped to 0...fullHeight − window and
     /// rounded to whole points.
     public static func position(depth: Double, fullHeight: CGFloat,

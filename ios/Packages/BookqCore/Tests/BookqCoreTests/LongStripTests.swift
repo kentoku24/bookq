@@ -68,5 +68,8 @@ final class LongStripTests: XCTestCase {
         let clamped = LongStrip.position(depth: 0.95, fullHeight: hL, window: l.height)
         XCTAssertEqual(clamped, 6798)
         XCTAssertLessThan(clamped, 6840)
+        // The chosen depth has a logical position beyond what this window
+        // can show; the clamped form above is only the visual offset.
+        XCTAssertEqual(LongStrip.logicalPosition(depth: 0.95, fullHeight: hL), 6840)
     }
 }
