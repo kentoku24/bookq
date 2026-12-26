@@ -764,7 +764,10 @@ final class ReaderUITests: XCTestCase {
         openVol1Reader()
         let overview = element("readerOverview")
         var awake: Double?
-        for key in [XCUIKeyboardKey(rawValue: "g"), .escape] {
+        // XCUITest's Esc never reaches the app. ⌘. does, and iOS makes the
+        // same command of it.
+        let keys: [(String, XCUIElement.KeyModifierFlags)] = [("g", []), (".", .command)]
+        for (key, modifiers) in keys {
             app.typeKey("g", modifierFlags: [])
             app.assertExists(overview, within: 10, "page overview did not open")
             // Compared with the same picture: a new one may already be dark.
@@ -772,11 +775,11 @@ final class ReaderUITests: XCTestCase {
             awake = bright
             XCTAssertGreaterThan(bright, 0.005, "nothing to compare with")
             try Display.waitForDark(comparedTo: bright, within: 40, "never went dark")
-            app.typeKey(key, modifierFlags: [])
+            app.typeKey(key, modifierFlags: modifiers)
             XCTAssertFalse(overview.waitForNonExistence(timeout: 2),
-                           "\(key.rawValue.debugDescription) closed the page list, too")
-            app.typeKey(key, modifierFlags: [])
-            app.assertGone(overview, within: 10, "\(key.rawValue.debugDescription) did not close it")
+                           "\(key) closed the page list, too")
+            app.typeKey(key, modifierFlags: modifiers)
+            app.assertGone(overview, within: 10, "\(key) did not close it")
         }
     }
 }
