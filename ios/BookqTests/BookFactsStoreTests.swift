@@ -327,8 +327,9 @@ final class BookFactsStoreTests: XCTestCase {
 
         added = true
         StubURLProtocol.requests = []
-        let found = try XCTUnwrap(await store.clue(forLeaf: "v2", page: "q00.jpg",
-                                                   shown: true))
+        let foundAnswer = await store.clue(forLeaf: "v2", page: "q00.jpg",
+                                           shown: true)
+        let found = try XCTUnwrap(foundAnswer)
         XCTAssertEqual(found.volumePath, "v")
         XCTAssertEqual(found.partPath, "v2")
         XCTAssertEqual(found.index, 1)
@@ -369,16 +370,18 @@ final class BookFactsStoreTests: XCTestCase {
         let store = makeStore()
         var changes = 0
         store.onFactsChanged = { _ in changes += 1 }
-        let first = try XCTUnwrap(await store.clue(forLeaf: "v", page: "p00.jpg",
-                                                   shown: true))
+        let firstAnswer = await store.clue(forLeaf: "v", page: "p00.jpg",
+                                           shown: true)
+        let first = try XCTUnwrap(firstAnswer)
         XCTAssertEqual(first.page.height, 6000)
         store.close()
         changes = 0
 
         mode = "same"
         StubURLProtocol.requests = []
-        let unchanged = try XCTUnwrap(await store.clue(forLeaf: "v", page: "p00.jpg",
-                                                       shown: true))
+        let unchangedAnswer = await store.clue(forLeaf: "v", page: "p00.jpg",
+                                               shown: true)
+        let unchanged = try XCTUnwrap(unchangedAnswer)
         XCTAssertEqual(unchanged.page.height, 6000)
         XCTAssertEqual(changes, 0, "a 304 is not a facts change")
         let revalidation = try XCTUnwrap(StubURLProtocol.last(path: "api/v1/book"))
@@ -387,8 +390,9 @@ final class BookFactsStoreTests: XCTestCase {
 
         mode = "replaced"
         StubURLProtocol.requests = []
-        let replaced = try XCTUnwrap(await store.clue(forLeaf: "v", page: "p00.jpg",
-                                                      shown: true))
+        let replacedAnswer = await store.clue(forLeaf: "v", page: "p00.jpg",
+                                              shown: true)
+        let replaced = try XCTUnwrap(replacedAnswer)
         XCTAssertEqual(replaced.page.height, 4000)
         XCTAssertEqual(changes, 1, "the replacement was not published")
         let replacement = try XCTUnwrap(StubURLProtocol.last(path: "api/v1/book"))
@@ -434,5 +438,19 @@ final class BookFactsStoreTests: XCTestCase {
                     .queryItems?.contains { $0.name == "hidden" && $0.value == "only" } == true
         }.count
         XCTAssertEqual(hiddenNow, 1)
+        store.close()
+
+        // Offline, revalidating the normal list must not throw away the
+        // hidden-list resolution already on the device. The cached complete
+        // facts answer after their one freshness check fails.
+        StubURLProtocol.failWith = .notConnectedToInternet
+        StubURLProtocol.requests = []
+        let offlineSecret = await store.clue(forLeaf: "Secret/1", page: "p00.jpg",
+                                             shown: true)
+        XCTAssertNotNil(offlineSecret)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 1)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/book"), 1)
+        StubURLProtocol.failWith = nil
+        store.close()
     }
 }

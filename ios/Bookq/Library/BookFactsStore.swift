@@ -346,6 +346,7 @@ final class BookFactsStore: ObservableObject {
         // A cached listing can predate a chapter the library tree already
         // shows. Revalidate it with its ETag before deciding the leaf has
         // no normal-list volume; a 304 is cheap and leaves the cache in use.
+        var normalError: Error?
         if state.works == nil || state.works?.place(ofLeaf: leaf) == nil {
             do {
                 let result = try await api.works(hiddenOnly: false, etag: state.worksETag)
@@ -359,34 +360,45 @@ final class BookFactsStore: ObservableObject {
                     break
                 }
             } catch {
-                // Offline, a cached hidden-list resolution is still better
-                // than none. Cancellation never falls back to it.
-                if !(error is CancellationError), showAll(),
-                   let place = state.hiddenWorks?.place(ofLeaf: leaf) {
-                    return place.volume.path
-                }
-                throw error
+                if error is CancellationError { throw error }
+                normalError = error
             }
         }
         if let place = state.works?.place(ofLeaf: leaf) { return place.volume.path }
         // The leaf is not in the normal list. Only the all-shown mode may
-        // ask for the hidden-only list, whose cache is revalidated the same
-        // way when it cannot resolve the leaf either.
-        guard showAll() else { return nil }
+        // use the hidden-only list. A failed normal revalidation must not
+        // block this fallback: offline, the cached hidden resolution is
+        // still the best answer the device has.
+        guard showAll() else {
+            if let normalError { throw normalError }
+            return nil
+        }
         if let place = state.hiddenWorks?.place(ofLeaf: leaf) { return place.volume.path }
+        var hiddenError: Error?
         if state.hiddenWorks == nil || state.hiddenWorks?.place(ofLeaf: leaf) == nil {
-            let hidden = try await api.works(hiddenOnly: true, etag: state.hiddenETag)
-            guard generation == self.generation else { throw CancellationError() }
-            switch hidden {
-            case .listing(let listing, let etag):
-                state.hiddenWorks = listing
-                state.hiddenETag = etag
-                save()
-            case .notModified:
-                break
+            do {
+                let hidden = try await api.works(hiddenOnly: true, etag: state.hiddenETag)
+                guard generation == self.generation else { throw CancellationError() }
+                switch hidden {
+                case .listing(let listing, let etag):
+                    state.hiddenWorks = listing
+                    state.hiddenETag = etag
+                    save()
+                case .notModified:
+                    break
+                }
+            } catch {
+                if error is CancellationError { throw error }
+                hiddenError = error
             }
         }
-        return state.hiddenWorks?.place(ofLeaf: leaf)?.volume.path
+        if let place = state.hiddenWorks?.place(ofLeaf: leaf) { return place.volume.path }
+        // When the normal revalidation failed, an empty hidden list does not
+        // prove the leaf absent: it may be the new normal-list chapter the
+        // first request could not see. Retry rather than caching "missing".
+        if let normalError { throw normalError }
+        if let hiddenError { throw hiddenError }
+        return nil
     }
 
     // MARK: - Background polling
