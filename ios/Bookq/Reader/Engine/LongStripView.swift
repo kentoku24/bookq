@@ -24,6 +24,9 @@ protocol LongStripViewDelegate: AnyObject {
 /// more for all of them, and one of them has the words and the button.
 /// Another paper is put on one of them after the other, and each shows the
 /// old one until then: all at once would be the page in memory twice.
+/// Without its margins, or with them again, the page is cut into other
+/// pieces: what was on screen stays there until the new ones that belong there
+/// have come (`LongStripRemains`), and only then those around the screen do.
 @MainActor
 final class LongStripView: UIView {
     struct Content {
@@ -53,6 +56,7 @@ final class LongStripView: UIView {
     weak var delegate: (any LongStripViewDelegate)?
     let scrollView = UIScrollView()
     private let picture = UIView()
+    let remains = LongStripRemains()
     private(set) var content: Content?
     /// The pieces that exist, by index.
     private(set) var pieces: [Int: PageImageView] = [:]
@@ -81,6 +85,9 @@ final class LongStripView: UIView {
     /// it, or each would send a request of its own.
     private var asking: Int?
     private var askedAgain = false
+    /// How the page had failed when it was cut anew: it is not asked for again
+    /// for that.
+    private var inherited: PageFailure?
     /// The piece that another paper is being put on.
     private var reprinting: PageImageView?
     private var toldFailure: String?
@@ -146,6 +153,7 @@ final class LongStripView: UIView {
         scrollView.panGestureRecognizer.maximumNumberOfTouches = 1
         addSubview(scrollView)
         scrollView.addSubview(picture)
+        scrollView.addSubview(remains)
     }
 
     @available(*, unavailable)
@@ -160,7 +168,13 @@ final class LongStripView: UIView {
     func configure(_ new: Content, pipeline: ImagePipeline, priority: ImagePriority,
                    onAspectRatio: @escaping (CGFloat) -> Void) {
         let old = content
-        if let old, old.url != new.url || old.layout.pieceCount != new.layout.pieceCount {
+        if let old, old.url != new.url || old.layout.pieceCount != new.layout.pieceCount
+            || old.layout.crop != new.layout.crop {
+            if old.url == new.url, old.layout.crop != new.layout.crop {
+                leaveRemains(of: old.layout)
+            } else {
+                remains.clear()
+            }
             dropPieces()
             if old.url != new.url {
                 askedAgain = false
@@ -173,6 +187,7 @@ final class LongStripView: UIView {
         self.priority = priority
         self.onAspectRatio = onAspectRatio
         guard bounds.width > 0, bounds.height > 0 else { return }
+        defer { inherited = nil }
         if old == nil || !old!.layout.isDrawn(like: new.layout) || laidOutSize != bounds.size {
             layOut()
         } else {
@@ -180,6 +195,19 @@ final class LongStripView: UIView {
             held = nil
             updatePieces()
         }
+    }
+
+    /// The page is about to be cut into other pieces.
+    private func leaveRemains(of layout: LongStrip) {
+        let seen = layout.piecesSeen(at: offset)
+        if !seen.isEmpty, seen.allSatisfy({ pieces[$0]?.isShowingFailure == true }) {
+            inherited = pieces[seen.lowerBound]?.failure
+        }
+        // Cut twice in a row: what is there from the first time stays until
+        // the screen is full again.
+        guard remains.isEmpty else { return }
+        remains.take(pieces.filter { seen.contains($0.key) && $0.value.showsOwnImage }
+            .compactMapValues(\.displayedImage), of: layout)
     }
 
     func setPriority(_ priority: ImagePriority) {
@@ -193,6 +221,7 @@ final class LongStripView: UIView {
         onFailureChange = nil
         onLoading = nil
         toldAwaiting = false
+        remains.clear()
         dropPieces()
         stopMoving()
         content = nil
@@ -233,6 +262,7 @@ final class LongStripView: UIView {
             piece.frame = frame(ofPiece: index)
             piece.backdrop = backdrop(ofPiece: index)
         }
+        remains.lay(in: picture.frame, showing: layout.crop)
         held = nil
         place(at: content.offset)
         updatePieces()
@@ -252,6 +282,9 @@ final class LongStripView: UIView {
     /// finger only touches (`isTracking`): so it is while a tap is judged,
     /// and the step it asks for would be lost.
     var isMoving: Bool { scrollView.isDragging || scrollView.isDecelerating }
+
+    /// It slides to where a step ends.
+    var isStepping: Bool { stepOrigin != nil }
 
     /// The finger on it has moved the page further than a tap may.
     var isDraggedPastTap: Bool {
@@ -284,11 +317,19 @@ final class LongStripView: UIView {
         UIView.animate(springDuration: Self.stepDuration, bounce: 0,
                        options: [.allowUserInteraction, .beginFromCurrentState]) {
             self.scrollView.contentOffset.y = self.align(offset)
-        } completion: { _ in
-            guard count == self.stepCount else { return }
-            self.stepOrigin = nil
-            self.held = nil
-            self.updatePieces()
+        } completion: { [weak self] _ in
+            guard let self else { return }
+            if count == self.stepCount {
+                self.stepOrigin = nil
+                self.held = nil
+                self.updatePieces()
+            }
+            // Also when it was cut short. Not from in here: what did that may
+            // be a layout that is still being made.
+            Task {
+                guard !self.isStepping, !self.isMoving else { return }
+                self.delegate?.longStripRested(self)
+            }
         }
         isPlacing = false
         // Only now does `offset` say where the step goes: what it brings on
@@ -379,7 +420,12 @@ final class LongStripView: UIView {
         if let stepOrigin {
             wanted = layout.pieces(slidingFrom: stepOrigin, to: y) { pieces[$0] != nil }
         } else {
-            wanted = isBeingRead ? layout.piecesKept(at: y) : seen
+            // The remains take the room of the pieces out of sight.
+            wanted = isBeingRead && remains.isEmpty ? layout.piecesKept(at: y) : seen
+        }
+        if !remains.isEmpty, remains.height + layout.height / CGFloat(layout.pieceCount)
+            * CGFloat(wanted.count) > 5 * layout.screenHeight {
+            remains.clear()
         }
         if let held, held == (wanted, seen) { return }
         held = (wanted, seen)
@@ -437,7 +483,8 @@ final class LongStripView: UIView {
                 // which nothing else may be waiting for then.
                 let isWaitedFor = seen.contains(index) || index == asking
                 piece.setRequest(request, pipeline: pipeline,
-                                 priority: isBeingRead && isWaitedFor ? .high : .normal)
+                                 priority: isBeingRead && isWaitedFor ? .high : .normal,
+                                 failure: inherited)
             }
         }
         if changed, isBeingRead {
@@ -571,6 +618,13 @@ final class LongStripView: UIView {
         if let piece = reprinting, !piece.isLoading {
             // The next one, or all that is wanted once this was the last.
             reprinting = nil
+            held = nil
+            updatePieces()
+            return
+        }
+        if !remains.isEmpty, !isAwaitingPage, !isStepping {
+            // All that belongs on screen has come, or has failed.
+            remains.clear()
             held = nil
             updatePieces()
             return

@@ -274,21 +274,40 @@ final class PageImageView: UIView {
     // MARK: - Configuration
 
     /// Point the view at a page. Same request → only the priority may
-    /// change; a different page clears the old bitmap first.
+    /// change; a different page clears the old bitmap first. `failure`: how
+    /// the page has failed already, so that this new view of it does not ask
+    /// for it again.
     func setRequest(_ request: ImageRequest?, pipeline: ImagePipeline,
-                    priority: ImagePriority) {
+                    priority: ImagePriority, failure: PageFailure? = nil) {
         if request == self.request, pipeline === self.pipeline {
             setPriority(priority)
             return
         }
         let samePart = request?.target.piece == self.request?.target.piece
+        if isShowingFailure, let request, samePart, request.url == self.request?.url,
+           pipeline === self.pipeline {
+            // The page is wanted in another size or cut, or on another paper.
+            // That is no reason to ask for it again, let alone to keep all
+            // other pages waiting meanwhile: whatever does ask next takes the
+            // new request.
+            self.request = request
+            resolutionFactor = 1
+            previewArrived()
+            fitImage()
+            setPriority(priority)
+            return
+        }
         self.pipeline = pipeline
         self.priority = priority
         self.request = request
         resolutionFactor = 1
         if request?.url != shownURL || !samePart { clearImage() }
         fitImage()
-        load()
+        guard let failure, request != nil else { return load() }
+        cancelLoad()
+        activeRequest = nil
+        showFailure(failure)
+        onLoading?()
     }
 
     /// Visible pages load ahead of their off-screen neighbours; a page

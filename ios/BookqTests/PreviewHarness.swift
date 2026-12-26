@@ -387,16 +387,8 @@ final class PreviewHarness {
                     originalImages: Bool = false, external: ExternalDisplayStore? = nil,
                     isThere: ((String) -> Bool)? = nil)
         async throws -> (ReaderSession, ReaderPagerController) {
-        let tree = tree()
-        let session = ReaderSession(
-            path: path,
-            deps: .init(api: api, tree: tree, progress: progress, offline: offline,
-                        originalImages: originalImages, external: external, pipeline: pipeline,
-                        bookFacts: facts, previews: withPreviews ? previews : nil,
-                        readingOrder: { path in
-                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
-                        }),
-            prefs: prefs)
+        let session = makeSession(path, withPreviews: withPreviews, originalImages: originalImages,
+                                  external: external, isThere: isThere)
         session.setDisplayScale(scale)
         let controller = ReaderPagerController(session: session, onClose: {})
         opened.append((session, controller))
@@ -407,6 +399,22 @@ final class PreviewHarness {
         controller.view.setNeedsLayout()
         controller.view.layoutIfNeeded()
         return (session, controller)
+    }
+
+    /// Not loaded yet, for who shows it in a `ReaderSessionView`.
+    func makeSession(_ path: String, withPreviews: Bool = true, originalImages: Bool = false,
+                     external: ExternalDisplayStore? = nil,
+                     isThere: ((String) -> Bool)? = nil) -> ReaderSession {
+        let tree = tree()
+        return ReaderSession(
+            path: path,
+            deps: .init(api: api, tree: tree, progress: progress, offline: offline,
+                        originalImages: originalImages, external: external, pipeline: pipeline,
+                        bookFacts: facts, previews: withPreviews ? previews : nil,
+                        readingOrder: { path in
+                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
+                        }),
+            prefs: prefs)
     }
 
     private func tree() -> [TreeNode] {

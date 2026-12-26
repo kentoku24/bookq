@@ -1,4 +1,5 @@
 import BookqCore
+import SwiftUI
 import UIKit
 import XCTest
 @testable import Bookq
@@ -17,6 +18,7 @@ final class ReaderTrimTests: XCTestCase {
 
     private var device: URL!
     private var apps: [PreviewHarness] = []
+    private var windows: [UIWindow] = []
 
     override func setUp() async throws {
         StubURLProtocol.reset()
@@ -24,6 +26,8 @@ final class ReaderTrimTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        for window in windows { window.isHidden = true }
+        windows = []
         apps.forEach { $0.end() }
         apps = []
         try? FileManager.default.removeItem(at: device)
@@ -92,7 +96,12 @@ final class ReaderTrimTests: XCTestCase {
         var volume = PreviewServer.Volume("Book", pages: pages)
         volume.sizes = Dictionary(uniqueKeysWithValues: (0..<pages).map { ($0, size) })
         volume.trim = trim
-        let server = PreviewServer([volume])
+        return launch([volume], facts: facts)
+    }
+
+    private func launch(_ volumes: [PreviewServer.Volume],
+                        facts: PreviewServer.Facts = .complete) -> (PreviewServer, PreviewHarness) {
+        let server = PreviewServer(volumes)
         server.start()
         server.answerFacts(facts)
         let folder = device.appendingPathComponent("\(apps.count)")
@@ -104,14 +113,29 @@ final class ReaderTrimTests: XCTestCase {
         return (server, app)
     }
 
+    /// Volumes of three such pages in the folder `S`, each with one chapter
+    /// or, as `S/V`, all of them in one.
+    private static func volumes(_ names: [String], inOne: Bool = false) -> [PreviewServer.Volume] {
+        let chapters = names.map { (leaf: inOne ? "S/V/\($0)" : "S/\($0)", pages: 3) }
+        var volumes = inOne ? [PreviewServer.Volume("S/V", chapters: chapters)]
+            : chapters.map { PreviewServer.Volume($0.leaf, chapters: [$0]) }
+        for i in volumes.indices {
+            volumes[i].sizes = Dictionary(uniqueKeysWithValues: (0..<3).map { ($0, pageSize) })
+            volumes[i].trim = [0.08, 0.06, 0.08, 0.06]
+        }
+        return volumes
+    }
+
     /// Opens the book. Facts that are complete are on the device by then.
-    private func open(_ server: PreviewServer, _ app: PreviewHarness, withPreviews: Bool = false,
+    private func open(_ server: PreviewServer, _ app: PreviewHarness, _ path: String = "Book",
+                      withPreviews: Bool = false,
                       originalImages: Bool = false, keepsFacts: Bool = true, scale: CGFloat = 3,
-                      external: ExternalDisplayStore? = nil) async throws -> Reading {
+                      external: ExternalDisplayStore? = nil,
+                      isThere: ((String) -> Bool)? = nil) async throws -> Reading {
         if keepsFacts { await app.keepFacts("Book") }
         let (session, controller) = try await app.openReader(
-            "Book", withPreviews: withPreviews, scale: scale, originalImages: originalImages,
-            external: external)
+            path, withPreviews: withPreviews, scale: scale, originalImages: originalImages,
+            external: external, isThere: isThere)
         return Reading(server: server, app: app, session: session, controller: controller,
                        scale: scale)
     }
@@ -591,5 +615,432 @@ final class ReaderTrimTests: XCTestCase {
         }
         let areReady = await eventually(within: 20) { (0...2).allSatisfy(isReady) }
         XCTAssertTrue(areReady)
+    }
+
+    // MARK: - While something moves
+
+    /// The facts and the switch in another window come when they like. A page
+    /// that is magnified stays under the finger as it is, and so do its
+    /// neighbours, until it is back at its size.
+    func testAMagnifiedPageKeepsItsMargins() async throws {
+        for isBeside in [false, true] {
+            let label = isBeside ? "beside its neighbours" : "alone"
+            let (server, app) = launch(facts: .unfinished)
+            server.set("/view/Book", .image(TestPicture.fields(size: Self.pageSize)))
+            app.prefs.landscapeSpread = false
+            app.prefs.landscapePeek = isBeside
+            let reading = try await open(server, app)
+            let session = reading.session, controller = reading.controller
+            let zoom = controller.zoomScrollView
+            if isBeside { reading.resize(to: Self.landscape) }
+            let whole = PageCrop.whole
+            let cut = isBeside ? PageCrop(x: 0, y: 0.048, width: 1, height: 0.904) : Self.sides
+
+            /// Magnifies page 1, lets `change` happen, and sees that nobody
+            /// goes by another answer than before.
+            func magnified(_ what: String, _ crop: PageCrop, line: UInt = #line,
+                           _ change: () async throws -> Void) async throws {
+                let what = "\(label), \(what)"
+                let isUp = await eventually(within: 20) {
+                    reading.isDrawn(0) && (1...4).allSatisfy(reading.isReady)
+                }
+                XCTAssertTrue(isUp, what, line: line)
+                zoom.setZoomScale(3, animated: false)
+                zoom.contentOffset = CGPoint(x: isBeside ? 900 : 300, y: 500)
+                XCTAssertTrue(session.isZoomed, what, line: line)
+                let page = try reading.view(0), place = page.convert(page.bounds, to: controller.view)
+                let request = page.request
+                assert(request?.target.crop, is: crop, what, line: line)
+                try await change()
+                controller.view.layoutIfNeeded()
+                XCTAssertEqual(zoom.zoomScale, 3, accuracy: 0.001, what, line: line)
+                XCTAssertTrue(try reading.view(0) === page, "\(what): made anew", line: line)
+                XCTAssertEqual(page.convert(page.bounds, to: controller.view), place, what, line: line)
+                XCTAssertEqual(page.request, request, what, line: line)
+                XCTAssertEqual(session.pageRequest(0), request, what, line: line)
+                XCTAssertTrue((1...4).allSatisfy(reading.isReady),
+                              "\(what): the pages ahead are wanted otherwise", line: line)
+            }
+            func setElsewhere(_ isOn: Bool) {
+                app.prefs.trimsMargins = isOn
+                session.followTrimsMargins()
+            }
+            /// Back at its size, page 1 is drawn anew.
+            func expectBack(_ what: String, _ crop: PageCrop, line: UInt = #line) async throws {
+                let isBack = await eventually(within: 20) {
+                    reading.isDrawn(0) && abs((session.pageRequest(0)?.target.crop.width ?? 0) - crop.width) < 1e-6
+                        && abs((session.pageRequest(0)?.target.crop.height ?? 0) - crop.height) < 1e-6
+                }
+                XCTAssertTrue(isBack, "\(label), \(what): \(reading.state(0))", line: line)
+                XCTAssertFalse(session.isZoomed, "\(label), \(what)", line: line)
+            }
+
+            try await magnified("the facts", whole) {
+                server.answerFacts(.complete)
+                let areThere = await eventually { app.facts.facts(for: "Book")?.book.complete == true }
+                XCTAssertTrue(areThere, label)
+                await settle(0.1)
+            }
+            zoom.setZoomScale(1, animated: false)
+            // It still has to shrink back on screen.
+            assert(session.pageRequest(0)?.target.crop, is: whole, "\(label), at once")
+            try await expectBack("the facts", cut)
+
+            try await magnified("the switch", cut) {
+                // The last word counts.
+                for isOn in [false, true, false] { setElsewhere(isOn) }
+                await settle(0.1)
+            }
+            controller.resetZoom(animated: false)
+            try await expectBack("the switch", whole)
+
+            // Called back before it was seen: nothing changes.
+            try await magnified("called back", whole) { [true, false].forEach(setElsewhere) }
+            controller.resetZoom(animated: false)
+            await settle(0.5)
+            assert(session.pageRequest(0)?.target.crop, is: whole, "\(label), called back")
+
+            // A key turns the page and ends the zoom. The next one must not
+            // change its size after it has come.
+            try await magnified("before a turn", whole) { setElsewhere(true) }
+            session.turn(.next)
+            let next = try reading.view(1).request
+            XCTAssertEqual(next, session.pageRequest(1), label)
+            assert(next?.target.crop, is: cut, "\(label), turned")
+            session.turn(.previous)
+
+            // The switch in this reader's own sheet: whoever turns it looks at
+            // what it does.
+            try await magnified("before the own switch", cut) {}
+            session.setTrimsMargins(false)
+            XCTAssertFalse(session.isZoomed, label)
+            XCTAssertEqual(zoom.zoomScale, 1, label)
+            try await expectBack("the own switch", whole)
+        }
+    }
+
+    /// Nor does a page change its size while it is being turned.
+    func testAPageBeingTurnedKeepsItsMargins() async throws {
+        let (server, app) = launch()
+        server.set("/view/Book", .image(TestPicture.fields(size: Self.pageSize)))
+        let reading = try await open(server, app)
+        let session = reading.session, controller = reading.controller, pager = controller.pagerScrollView
+        let window = UIWindow(frame: CGRect(origin: .zero, size: PreviewHarness.size))
+        window.rootViewController = controller
+        window.isHidden = false
+        windows.append(window)
+        window.layoutIfNeeded()
+        let isUp = await eventually(within: 20) { (0...2).allSatisfy(reading.isReady) && reading.isDrawn(0) }
+        XCTAssertTrue(isUp)
+
+        func expect(_ isCut: Bool, _ what: String, line: UInt = #line) throws {
+            for page in 0...2 {
+                assert(session.pageRequest(page)?.target.crop, is: isCut ? Self.sides : .whole,
+                       "\(what), page \(page)", line: line)
+                XCTAssertEqual(try reading.view(page).request, session.pageRequest(page), what, line: line)
+            }
+        }
+        func setElsewhere(_ isOn: Bool) {
+            app.prefs.trimsMargins = isOn
+            session.followTrimsMargins()
+        }
+
+        // By itself.
+        app.prefs.pageTurnAnimation = true
+        session.turn(.next)
+        XCTAssertTrue(controller.isMoving, "it does not slide")
+        setElsewhere(false)
+        try expect(true, "sliding")
+        let hasLanded = await eventually { !controller.isMoving }
+        XCTAssertTrue(hasLanded)
+        try expect(false, "landed")
+
+        // Under a finger, and after it.
+        try pretend(pager, dragging: true) {
+            controller.scrollViewWillBeginDragging(pager)
+            setElsewhere(true)
+            try expect(false, "dragged")
+        }
+        try pretend(pager, decelerating: true) {
+            setElsewhere(true)
+            try expect(false, "gliding")
+        }
+        controller.scrollViewDidEndDecelerating(pager)
+        try expect(true, "at rest")
+
+        // Under two, on the way to the page list.
+        let isZooming: @convention(block) (AnyObject) -> Bool = { _ in true }
+        try pretend(controller.zoomScrollView,
+                    [(#selector(getter: UIScrollView.isZooming), isZooming)]) {
+            setElsewhere(false)
+            try expect(true, "pinched")
+        }
+        controller.scrollViewDidEndZooming(controller.zoomScrollView, with: nil, atScale: 1)
+        let hasFollowed = await eventually { session.pageRequest(1)?.target.crop == .whole }
+        XCTAssertTrue(hasFollowed)
+        try expect(false, "let go of")
+    }
+
+    /// Of all that is heard while nothing may change, the newest counts.
+    func testTheNewestAnswerIsTheOneThatComes() throws {
+        /// nil: still being measured.
+        func facts(_ margin: Double?) throws -> LeafFacts {
+            let page = PageFacts(name: "1.jpg", trim: PageMargins(
+                left: margin ?? 0, top: 0, right: margin ?? 0, bottom: 0))
+            return try XCTUnwrap(LeafFacts(leaf: "Book", book: BookFacts(
+                path: "Book", complete: margin != nil, pages: [page])))
+        }
+        let trims = PageTrims(isOn: true)
+        func left() -> Double? { trims.cut(of: PageRef(name: "1.jpg", folder: "Book")) { nil }?.left }
+        XCTAssertNil(left())
+        trims.learn(try facts(nil))
+        XCTAssertFalse(trims.isWaiting, "nothing is different")
+        for margin in [0.05, 0.08] {
+            trims.learn(try facts(margin))
+            XCTAssertTrue(trims.isWaiting)
+            XCTAssertNil(left())
+        }
+        trims.adopt()
+        XCTAssertFalse(trims.isWaiting)
+        XCTAssertEqual(try XCTUnwrap(left()), 0.068, accuracy: 1e-9)
+
+        for margin in [0.05, 0.08] { trims.learn(try facts(margin)) }
+        XCTAssertFalse(trims.isWaiting, "it is as before again")
+        trims.follow(isOn: false)
+        trims.learn(try facts(0.05))
+        XCTAssertEqual(try XCTUnwrap(left()), 0.068, accuracy: 1e-9)
+        trims.adopt()
+        XCTAssertNil(left())
+        trims.follow(isOn: true)
+        trims.learn(try facts(0.06))
+        XCTAssertNil(left())
+        trims.adopt()
+        XCTAssertEqual(try XCTUnwrap(left()), 0.048, accuracy: 1e-9)
+    }
+
+    // MARK: - From chapter to chapter
+
+    /// What the server measured counts for the chapters beside the one being
+    /// read, too, whether they are of the same volume or of the next one, or
+    /// one that came to the shelf only just now. Turned to, their pages have
+    /// the size they keep.
+    func testAPageOfAnotherChapterComesInItsSize() async throws {
+        let cut = CGSize(width: 1170, height: 2031)
+        /// Turns, and looks at page `page` from then on.
+        func turn(_ reading: Reading, _ intent: TapIntent, to page: Int, _ title: String,
+                  _ label: String, line: UInt = #line) async throws {
+            reading.session.turn(intent)
+            XCTAssertEqual(reading.session.currentIdx, page, label, line: line)
+            XCTAssertEqual(reading.session.chapterTitle, title, label, line: line)
+            for look in ["turned to", "later"] {
+                XCTAssertEqual(try reading.pixels(page).asked, cut, "\(label), \(look)", line: line)
+                XCTAssertEqual(try reading.view(page).request, reading.session.pageRequest(page),
+                               "\(label), \(look)", line: line)
+                await settle(0.3)
+            }
+        }
+
+        for inOne in [true, false] {
+            // Opened at the start of the second: its facts come late.
+            let label = inOne ? "one volume" : "two volumes"
+            let (server, app) = launch(Self.volumes(["1", "2"], inOne: inOne), facts: .unfinished)
+            server.set("/view/S", .image(TestPicture.fields(size: Self.pageSize)))
+            let folder = inOne ? "S/V" : "S"
+            let reading = try await open(server, app, "\(folder)/2", keepsFacts: false)
+            let first = reading.session.currentIdx
+            XCTAssertEqual(reading.session.chapterTitle, "2", label)
+            var isUp = await eventually(within: 20) { reading.isDrawn(first) && reading.isReady(2) }
+            XCTAssertTrue(isUp, label)
+            XCTAssertEqual(try reading.pixels(first).asked.height, 1755, label)
+            server.answerFacts(.complete)
+            isUp = await eventually(within: 20) {
+                [2, first].allSatisfy { page in
+                    reading.isReady(page) && (try? reading.pixels(page).asked) == cut
+                }
+            }
+            XCTAssertTrue(isUp, "\(label): \(reading.state(first)), before it \(reading.state(2))")
+            try await turn(reading, .previous, to: 2, "1", label)
+            try await turn(reading, .next, to: first, "2", label)
+        }
+
+        // The next volume is not there when the book is opened.
+        let (server, app) = launch(Self.volumes(["1", "2"]))
+        server.set("/view/S", .image(TestPicture.fields(size: Self.pageSize)))
+        await app.keepFacts("S/1")
+        var hasCome = false
+        let reading = try await open(server, app, "S/1", keepsFacts: false,
+                                     isThere: { $0 == "S/1" || hasCome })
+        XCTAssertEqual(reading.session.work?.chapters.count, 1)
+        hasCome = true
+        reading.session.turn(.next)
+        let isKnown = await eventually { app.facts.facts(for: "S/2")?.book.complete == true }
+        XCTAssertTrue(isKnown, "nobody has asked about the volume that has come")
+        reading.session.turn(.next)
+        XCTAssertEqual(reading.session.work?.chapters.count, 1)
+        let next = 4
+        try await turn(reading, .next, to: next, "2", "a volume that has come")
+        let isAhead = await eventually(within: 20) {
+            (next...next + 2).allSatisfy { page in
+                reading.isReady(page) && (try? reading.pixels(page).asked) == cut
+            }
+        }
+        XCTAssertTrue(isAhead, "\(reading.state(next + 1))")
+    }
+
+    // MARK: - Pages of unknown shape
+
+    /// Pictures of page `page` in memory, of whatever height.
+    private func drawings(of page: Int, in reading: Reading) throws -> Int {
+        let url = try XCTUnwrap(reading.session.pageURL(page))
+        return (1500...2000).filter {
+            reading.app.pipeline.cached(ImageRequest(
+                url: url, target: .exact(width: 1170, height: $0, crop: .whole))) != nil
+        }.count
+    }
+
+    /// A server that tells nothing about the pages, as of an archive it has
+    /// not measured. The first page gives away the shape of the others: they
+    /// are made in it, and in no other.
+    func testThePagesAheadFollowTheShapeOfTheFirst() async throws {
+        let (server, app) = launch(facts: .none)
+        let picture = TestPicture.fields(size: Self.pageSize)
+        server.set("/view/Book/p00.jpg", .image(picture))
+        let reading = try await open(server, app, keepsFacts: false)
+        XCTAssertEqual(try reading.pixels(1).asked.height, 1671, "the shape a page is taken to have")
+        let isUp = await eventually(within: 20) { reading.isDrawn(0) }
+        XCTAssertTrue(isUp)
+        await settle(0.1)
+        server.set("/view/Book", .image(picture))
+        let isAhead = await eventually(within: 20) { (1...4).allSatisfy(reading.isReady) }
+        XCTAssertTrue(isAhead, "\((1...4).map(reading.isReady))")
+        for page in 0...4 {
+            XCTAssertEqual(reading.session.pageRequest(page)?.target,
+                           .exact(width: 1170, height: 1755, crop: .whole))
+            // Of the first nobody could know it.
+            XCTAssertEqual(try drawings(of: page, in: reading), page == 0 ? 2 : 1, "page \(page)")
+        }
+    }
+
+    /// Scans that are all cut a little differently: each says something new
+    /// about the shape of those to come. That must not go on and on.
+    func testPagesOfSlightlyDifferentShapesAreNotDrawnAgainAndAgain() async throws {
+        let (server, app) = launch(facts: .none)
+        let heights = [1500, 1511, 1489, 1520, 1494, 1507, 1483, 1516, 1502]
+        for (page, height) in heights.enumerated() {
+            server.set("/view/Book/" + PreviewServer.name(page), .image(TestPicture.jpeg(
+                TestPicture.color(page), size: CGSize(width: 1000, height: height))))
+        }
+        let reading = try await open(server, app, keepsFacts: false)
+        for page in 0...4 {
+            if page > 0 { reading.session.turn(.next) }
+            let isUp = await eventually(within: 20) { reading.isDrawn(page) && reading.isReady(page + 1) }
+            XCTAssertTrue(isUp, "page \(page): \(reading.state(page))")
+            XCTAssertEqual(try reading.pixels(page).asked.height,
+                           (CGFloat(heights[page]) * 1.17).rounded(), "page \(page)")
+        }
+        for page in [3, 2, 1, 0, 1, 2, 3, 4] {
+            reading.session.goTo(page: page, animated: false)
+            await settle(0.1)
+        }
+        XCTAssertEqual(server.pageRequests.count, 9, "fetched again")
+        // In the shape it was taken to have, which can change once more while
+        // it is drawn, and in its own.
+        let drawn = try (0...8).map { try drawings(of: $0, in: reading) }
+        XCTAssertTrue(drawn.allSatisfy { $0 <= 3 }, "\(drawn)")
+    }
+
+    /// The frame of a page that has failed goes with the shape of the others
+    /// and with the margins. That is no reason to ask for it again.
+    func testAFailedPageIsNotAskedForWhenItsFrameChanges() async throws {
+        let (server, app) = launch(facts: .none)
+        server.set("/view/Book/p00.jpg", .unreachable)
+        let reading = try await open(server, app, keepsFacts: false)
+        let hasFailed = await eventually { (try? reading.view(0))?.isShowingFailure == true }
+        XCTAssertTrue(hasFailed)
+        func asks() -> Int { server.pageRequests.filter { $0 == "/view/Book/p00.jpg" }.count }
+        XCTAssertEqual(asks(), 1)
+
+        // Each of the others is of another shape.
+        for page in 1...8 {
+            server.set("/view/Book/" + PreviewServer.name(page), .image(TestPicture.jpeg(
+                TestPicture.color(page), size: CGSize(width: 1000, height: 1400 + 40 * page))))
+        }
+        var isGone = false
+        let isAhead = await eventually(within: 20) {
+            if (try? reading.view(0))?.isShowingFailure != true { isGone = true }
+            return (1...2).allSatisfy(reading.isReady)
+                && (try? reading.pixels(0).asked) != CGSize(width: 1170, height: 1671)
+        }
+        XCTAssertTrue(isAhead, "\(reading.state(0))")
+        for isOn in [false, true] {
+            reading.session.setTrimsMargins(isOn)
+            reading.session.setPaper(isOn ? .white : .night)
+        }
+        await settle()
+        let view = try reading.view(0)
+        XCTAssertFalse(isGone, "it looked as if it was on its way")
+        XCTAssertTrue(view.isShowingFailure)
+        XCTAssertFalse(reading.controller.isLoadingPagesOnScreen, "the others have to wait for it")
+        XCTAssertEqual(asks(), 1, "asked for again")
+        XCTAssertEqual(view.request, reading.session.pageRequest(0))
+
+        // When it does come, it is for the frame it has by now.
+        server.set("/view/Book/p00.jpg", .image(TestPicture.jpeg([90, 120, 150], size: Self.pageSize)))
+        ImageRetry.shared.networkReturned()
+        let isUp = await eventually(within: 20) { reading.isDrawn(0) }
+        XCTAssertTrue(isUp, reading.state(0))
+        XCTAssertEqual(asks(), 2)
+    }
+
+    // MARK: - Two windows
+
+    private func pageViews(of url: URL?, in view: UIView) -> [PageImageView] {
+        if let page = view as? PageImageView { return page.request?.url == url ? [page] : [] }
+        return view.subviews.flatMap { pageViews(of: url, in: $0) }
+    }
+
+    /// An iPad shows two books side by side, and the switch is one for both.
+    func testTheBookInTheOtherWindowFollows() async throws {
+        let volumes = ["A", "B"].map { name in
+            var volume = PreviewServer.Volume(name, pages: 2)
+            volume.sizes = [0: Self.pageSize, 1: Self.pageSize]
+            volume.trim = [0.08, 0.06, 0.08, 0.06]
+            return volume
+        }
+        let (server, app) = launch(volumes)
+        for volume in volumes {
+            server.set("/view/" + volume.path, .image(TestPicture.fields(size: Self.pageSize)))
+        }
+        await app.keepFacts("A", "B")
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let sessions = volumes.map { app.makeSession($0.path, withPreviews: false) }
+        defer { for session in sessions { session.close() } }
+        for session in sessions {
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: PreviewHarness.size)
+            window.rootViewController = UIHostingController(
+                rootView: ReaderSessionView(session: session).environmentObject(ExternalDisplayStore()))
+            window.isHidden = false
+            window.layoutIfNeeded()
+            windows.append(window)
+        }
+        /// Both books show their page with its margins, or without.
+        func areUp(cut: Bool) -> Bool {
+            zip(sessions, windows).allSatisfy { session, window in
+                let views = pageViews(of: session.pageURL(0), in: window)
+                return !views.isEmpty && views.allSatisfy {
+                    $0.showsOwnImage && !$0.isLoading && $0.request == session.pageRequest(0)
+                        && ($0.request?.target.crop == .whole) != cut
+                }
+            }
+        }
+        var haveFollowed = await eventually(within: 20) { areUp(cut: true) }
+        XCTAssertTrue(haveFollowed, "at first")
+        for (changed, isOn) in [(0, false), (1, true)] {
+            sessions[changed].setTrimsMargins(isOn)
+            haveFollowed = await eventually(within: 20) { areUp(cut: isOn) }
+            XCTAssertTrue(haveFollowed, "switched to \(isOn) in window \(changed)")
+        }
     }
 }

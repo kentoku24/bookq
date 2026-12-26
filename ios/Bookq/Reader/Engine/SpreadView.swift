@@ -185,6 +185,11 @@ final class SpreadView: UIView {
         pageViews.compactMap(\.failureNote) + [stripView?.failureNote].compactMap { $0 }
     }
 
+    func tellsFailure(ofPage page: Int) -> Bool {
+        guard let i = pages.firstIndex(of: page) else { return false }
+        return pageViews[safe: i]?.isShowingFailure ?? (stripView?.failureNote != nil)
+    }
+
     /// Re-request every failed page (VoiceOver's 再読み込み action).
     func retryFailedPages() -> Bool {
         var any = stripView?.retry() ?? false

@@ -348,7 +348,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     var isMoving: Bool {
         chase != nil || zoomed || zoomScrollView.isZooming
             || pagerScrollView.isDragging || pagerScrollView.isDecelerating
-            || currentStripView?.isMoving == true
+            || isLongStripMoving
     }
 
     /// Nothing to look at yet counts as loading: a strip that is still to be
@@ -356,6 +356,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     var isLoadingPagesOnScreen: Bool {
         guard !needsRebuild, let view = spreadViews[focusSpread] else { return true }
         return view.isAwaitingPages
+    }
+
+    func tellsFailure(ofPage idx: Int) -> Bool {
+        spreadViews.values.contains { $0.tellsFailure(ofPage: idx) }
     }
 
     func previewsChanged() {

@@ -133,11 +133,17 @@ extension ReaderSession {
 
     // MARK: Regrouping after a zoom
 
+    /// Something was learned or set that `regroupAroundStrips` has not shown
+    /// yet.
+    var isLayoutWaiting: Bool {
+        trims.isWaiting || work.map { $0.longStrips != strips.pages } ?? false
+    }
+
     /// A regrouping undoes a zoom, so it waited for the end of this one.
     /// Not from in here: the engine may be in the middle of a turn or a
     /// layout, and the page still has to shrink back on screen.
     func regroupAfterZoom() {
-        guard hasStripsToRegroup else { return }
+        guard isLayoutWaiting else { return }
         Task { [weak self] in
             try? await Task.sleep(for: Self.zoomOutDuration)
             self?.regroupAroundStrips()
@@ -148,15 +154,11 @@ extension ReaderSession {
     /// where the turn goes is decided only after the regrouping. Whether the
     /// page being read is one of those strips.
     func regroupBeforeTurn() -> Bool {
-        guard hasStripsToRegroup else { return false }
+        guard isLayoutWaiting else { return false }
         let wasStrip = work?.longStrips.contains(currentIdx) == true
         engine?.resetZoom(animated: false)
         regroupAroundStrips()
         return !wasStrip && work?.longStrips.contains(currentIdx) == true
-    }
-
-    var hasStripsToRegroup: Bool {
-        work.map { $0.longStrips != strips.pages } ?? false
     }
 
     /// A little longer than UIKit takes for it.

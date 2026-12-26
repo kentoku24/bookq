@@ -55,49 +55,47 @@ extension ReaderSession {
         return trims.cut(of: page) { volumes.facts(for: page.folder) }
     }
 
-    /// The server's facts about a chapter are new. Whether its pages lie
-    /// differently now.
-    func adoptMargins(_ facts: LeafFacts) -> Bool {
-        guard trims.wouldChange(facts) else {
-            trims.learn(facts)
-            return false
-        }
-        changeMargins { trims.learn(facts) }
-        return true
-    }
-
+    /// The switch in this reader. Whoever turns it looks at the page to see
+    /// what it does, so it ends a zoom instead of waiting for its end, like
+    /// the other settings that lay the pages out anew.
     func setTrimsMargins(_ on: Bool) {
         prefs.trimsMargins = on
+        trims.follow(isOn: on)
+        if trims.isWaiting { engine?.resetZoom(animated: false) }
         followTrimsMargins()
     }
 
     /// The setting changed, here or in another window. The page being read
     /// stays, and nothing is fetched: only the pictures are drawn anew.
     func followTrimsMargins() {
-        guard trims.isOn != prefs.trimsMargins else { return }
-        changeMargins { trims.isOn = prefs.trimsMargins }
-        guard loadState == .ready else { return }
-        engine?.pageGeometryChanged()
-        prefetchAround()
-        publishExternal()
+        trims.follow(isOn: prefs.trimsMargins)
+        guard loadState == .ready else {
+            adoptMargins()
+            return
+        }
+        regroupAroundStrips()
     }
 
-    /// A long strip is laid out and cut into pieces by what is left of it.
-    private func changeMargins(_ change: () -> Void) {
+    /// The pages lie by what is known and set now. Only `regroupAroundStrips`
+    /// calls this once a page has been seen: then nothing is under way that
+    /// would be torn away, and frames, pictures, prefetch and the place on a
+    /// long strip change together. Whether anything did.
+    @discardableResult
+    func adoptMargins() -> Bool {
+        guard trims.isWaiting else { return false }
+        // A long strip is laid out and cut into pieces by what is left of it.
         dropStripPieces()
         strips.marginsWillChange()
-        change()
+        trims.adopt()
+        return true
     }
 }
 
-/// What the pages of each chapter lose. Once asked about a chapter it keeps
-/// its answer until it is told of new facts: the frames on screen and the
-/// pictures for them must not go by different ones.
+/// What the pages of each chapter lose. Whoever lays out, draws or counts by
+/// it gets one and the same answer until `adopt`: what is learned or set
+/// before that waits, the newest of it.
 @MainActor
 final class PageTrims {
-    /// The setting.
-    var isOn: Bool
-
     private struct Chapter: Equatable {
         var trim = PageTrim.off
         var margins: ServerPathMap<PageMargins> = [:]
@@ -108,9 +106,18 @@ final class PageTrims {
             for page in facts.book.pages[facts.range] { margins[page.name] = page.trim }
         }
     }
-    private var chapters: ServerPathMap<Chapter> = [:]
 
-    init(isOn: Bool) { self.isOn = isOn }
+    /// The setting the pages lie by.
+    private var isOn: Bool
+    private var nextIsOn: Bool
+    /// Every chapter anybody has asked about.
+    private var chapters: ServerPathMap<Chapter> = [:]
+    private var next: ServerPathMap<Chapter> = [:]
+
+    init(isOn: Bool) {
+        self.isOn = isOn
+        nextIsOn = isOn
+    }
 
     func cut(of page: PageRef, facts: () -> LeafFacts?) -> PageMargins? {
         guard isOn else { return nil }
@@ -124,11 +131,25 @@ final class PageTrims {
         return chapter.trim.cut(chapter.margins[page.name] ?? .none)
     }
 
-    /// Not for a chapter nobody has asked about yet.
-    func wouldChange(_ facts: LeafFacts) -> Bool {
-        guard isOn, let known = chapters[facts.leaf] else { return false }
-        return known != Chapter(facts)
+    /// Some page would lie differently after `adopt`.
+    var isWaiting: Bool { nextIsOn != isOn || !next.isEmpty }
+
+    func follow(isOn: Bool) { nextIsOn = isOn }
+
+    func learn(_ facts: LeafFacts) {
+        let chapter = Chapter(facts)
+        if isOn, let shown = chapters[facts.leaf], shown != chapter {
+            next[facts.leaf] = chapter
+        } else {
+            // Nobody goes by any other answer.
+            chapters[facts.leaf] = chapter
+            next.removeValue(forKey: facts.leaf)
+        }
     }
 
-    func learn(_ facts: LeafFacts) { chapters[facts.leaf] = Chapter(facts) }
+    func adopt() {
+        isOn = nextIsOn
+        for leaf in next.keys { chapters[leaf] = next[leaf] }
+        next = [:]
+    }
 }
