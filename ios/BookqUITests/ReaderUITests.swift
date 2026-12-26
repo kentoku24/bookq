@@ -631,9 +631,9 @@ final class ReaderUITests: XCTestCase {
 
         // A pinch whose one finger stays where a tap would lead on.
         try Fingers(touches: [
-            .init(from: edge, to: nil, down: 0, up: 0.3),
+            .init(from: edge, to: nil, down: 0, up: 0.32),
             .init(from: CGPoint(x: app.frame.width * 0.75, y: edge.y),
-                  to: CGPoint(x: app.frame.width * 0.35, y: edge.y), down: 0.02, up: 0.28),
+                  to: CGPoint(x: app.frame.width * 0.35, y: edge.y), down: 0, up: 0.30),
         ]).perform()
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         XCTAssertTrue(endFace.exists, "a pinch closed the book")
@@ -683,14 +683,14 @@ final class ReaderUITests: XCTestCase {
         XCTAssertTrue(endFace.label.contains("第3巻.zipまで読みました"), endFace.label)
         XCTAssertTrue(endFace.label.contains("第4巻.zipはファイルが壊れていて開けません"), endFace.label)
 
-        // Two thumbs back, one down before the other has lifted: the face goes
-        // with the first tap, the page with the second.
+        // Two thumbs back, both down at once: the face goes with the first
+        // that lifts, the page with the other.
         func thumb(_ y: CGFloat) -> CGPoint {
             CGPoint(x: app.frame.width * 0.95, y: app.frame.height * y)
         }
         try Fingers(touches: [
-            .init(from: thumb(0.4), to: nil, down: 0, up: 0.08),
-            .init(from: thumb(0.6), to: nil, down: 0.04, up: 0.24),
+            .init(from: thumb(0.4), to: nil, down: 0, up: 0.24),
+            .init(from: thumb(0.6), to: nil, down: 0, up: 0.08),
         ]).perform()
         app.assertGone(endFace, within: 10, "the taps did not lead back")
         expectCounter("1 / 2")
