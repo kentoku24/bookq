@@ -28,6 +28,8 @@ protocol ReaderEngine: AnyObject {
     /// A finger, a turn or a zoom has the strip of spreads: regrouping it
     /// now would tear it away. A settle follows (`engineDidSettle`).
     var isMoving: Bool { get }
+    /// A finger has the strip of spreads, and may still take it back.
+    var isStripHeld: Bool { get }
     /// More previews are ready (`ReaderSession.previewImage(ofPage:)`).
     func previewsChanged()
     /// The pages on screen are neither shown nor failed yet. The engine
@@ -42,6 +44,7 @@ protocol ReaderEngine: AnyObject {
 extension ReaderEngine {
     func scrollStrip(to offset: CGFloat, animated: Bool) {}
     var isMoving: Bool { false }
+    var isStripHeld: Bool { false }
     func previewsChanged() {}
     var isLoadingPagesOnScreen: Bool { false }
     func stopLoadingOtherPages() {}
@@ -1189,10 +1192,11 @@ final class ReaderSession {
             restingSpread = currentSpread
             restingIdx = currentIdx
         }
-        guard let work, currentSpread != restingSpread else { return }
-        if isTurn { offers.turned(forward: currentSpread > restingSpread) }
-        func chapter(_ page: Int) -> Int { work.chapterInfo(at: page).chapterIdx }
-        if chapter(restingIdx) == chapter(currentIdx) {
+        let isElsewhere = currentSpread != restingSpread
+        // A jump can cross into the other chapter of one spread, too.
+        guard let work, isElsewhere || isInOtherChapter else { return }
+        if isTurn, isElsewhere { offers.turned(forward: currentSpread > restingSpread) }
+        if !isInOtherChapter {
             enteredFrom = nil
         } else {
             saveChaptersLeft(isJump: isJump, in: work)
@@ -1206,17 +1210,30 @@ final class ReaderSession {
         isPassingBy = isJump
     }
 
+    /// The page on screen belongs to another chapter than the one rested on.
+    private var isInOtherChapter: Bool {
+        guard let work else { return false }
+        return work.chapterInfo(at: currentIdx).chapterIdx
+            != work.chapterInfo(at: restingIdx).chapterIdx
+    }
+
+    /// The reader is on its way back out of a chapter that it has only looked
+    /// into.
+    private var isLeavingLook: Bool {
+        guard let enteredFrom, isInOtherChapter else { return false }
+        return (enteredFrom > restingIdx) == (currentIdx > restingIdx)
+    }
+
     /// The move that ends now has led out of a chapter, a long swipe out of
     /// several. An armed save would find the reader in the next one: without
     /// this the page each was left at, often its last, would be lost.
     private func saveChaptersLeft(isJump: Bool, in work: ReaderWork) {
-        let isForward = currentSpread > restingSpread
         // One jump after another is looking for a place, and who goes back
         // the way they came has only looked in.
-        let isLook = enteredFrom.map { ($0 > restingIdx) == isForward } ?? false
+        let isLook = isLeavingLook
         var pages = [restingIdx]
         if !isJump {
-            let step = isForward ? 1 : -1
+            let step = currentSpread > restingSpread ? 1 : -1
             pages += stride(from: restingSpread + step, to: currentSpread, by: step)
                 .compactMap { work.spreads[safe: $0]?.first }
         }
@@ -1293,17 +1310,29 @@ final class ReaderSession {
     /// before the face came, and may only be slipping as it taps.
     func engineDidChangeSpread(_ s: Int, userInitiated: Bool) {
         guard let work, loadState == .ready, s != currentSpread, !endReached,
-              let first = work.spreads[safe: s]?.first else { return }
-        applyPosition(spread: s, page: first, in: work, hidesChrome: userInitiated)
+              let page = pageSwiped(to: s, in: work) else { return }
+        applyPosition(spread: s, page: page, in: work, hidesChrome: userInitiated)
+        if isLeavingLook {
+            // The time the finger takes is not spent in that chapter. Should
+            // it come back, the landing counts anew.
+            saveTask?.cancel()
+            saveTask = nil
+        }
         scheduleTurnStartEffects()
+    }
+
+    /// The page a swipe to spread `s` shows: its first, unless the finger has
+    /// only come back to where it took hold.
+    private func pageSwiped(to s: Int, in work: ReaderWork) -> Int? {
+        s == restingSpread ? restingIdx : work.spreads[safe: s]?.first
     }
 
     /// The strip came to rest on `s` (end of a swipe or an animated turn).
     func engineDidSettle(on s: Int) {
         guard let work, loadState == .ready,
-              let first = work.spreads[safe: s]?.first else { return }
+              let page = pageSwiped(to: s, in: work) else { return }
         if s != currentSpread {
-            applyPosition(spread: s, page: first, in: work, hidesChrome: true)
+            applyPosition(spread: s, page: page, in: work, hidesChrome: true)
         }
         rest()
         landed()
@@ -1486,8 +1515,9 @@ final class ReaderSession {
         }
     }
 
+    /// Under a finger that has the strip elsewhere, where it took hold.
     private func saveNow() {
-        save(at: currentSpread == restingSpread ? currentIdx : restingIdx)
+        if !isLeavingLook { save(at: restingIdx) }
     }
 
     /// Records that `page` was read. A chapter come to from another one, or
@@ -1722,6 +1752,9 @@ final class ReaderSession {
     /// Closed: `close` made the last save; a scene change before the
     /// reader leaves the screen must not save a turn that reached it after.
     func flush() {
+        // A swipe that no finger can take back any more is as good as landed,
+        // and the app may not be there when it does.
+        if !closed, engine?.isStripHeld != true { rest() }
         saveTask?.cancel()
         saveTask = nil
         if !closed {

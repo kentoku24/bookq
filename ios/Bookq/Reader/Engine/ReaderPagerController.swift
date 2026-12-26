@@ -288,7 +288,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// finger, and gating on that made every tap turn an instant cut. Nor
     /// `isDragging` alone: it is true until a released swipe has landed, and
     /// still true as a tap that slipped a little lifts.
-    private var isStripHeld: Bool {
+    var isStripHeld: Bool {
         pagerScrollView.isDragging && !pagerScrollView.isDecelerating
             && !tapRecognizer.isReleasing
     }
