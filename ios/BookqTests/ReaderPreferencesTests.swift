@@ -35,9 +35,10 @@ final class ReaderPreferencesTests: XCTestCase {
         p.landscapeSpread = false
         p.tapForwardLeft = false
         p.pageTurnAnimation = false
-        p.keepScreenOn = false
         p.landscapePeek = false
         p.background = .white
+        p.paper = .night
+        p.shade = 0.4
         p.haptics = false
         p.trimsMargins = false
     }
@@ -50,9 +51,10 @@ final class ReaderPreferencesTests: XCTestCase {
         XCTAssertTrue(p.landscapeSpread)
         XCTAssertTrue(p.tapForwardLeft)
         XCTAssertTrue(p.pageTurnAnimation)
-        XCTAssertTrue(p.keepScreenOn)
         XCTAssertTrue(p.landscapePeek)
         XCTAssertEqual(p.background, .black)
+        XCTAssertEqual(p.paper, .auto)
+        XCTAssertEqual(p.shade, 0)
         XCTAssertTrue(p.haptics)
     }
 
@@ -73,10 +75,30 @@ final class ReaderPreferencesTests: XCTestCase {
         XCTAssertFalse(reloaded.landscapeSpread)
         XCTAssertFalse(reloaded.tapForwardLeft)
         XCTAssertFalse(reloaded.pageTurnAnimation)
-        XCTAssertFalse(reloaded.keepScreenOn)
         XCTAssertFalse(reloaded.landscapePeek)
         XCTAssertEqual(reloaded.background, .white)
+        XCTAssertEqual(reloaded.paper, .night)
+        XCTAssertEqual(reloaded.shade, 0.4)
         XCTAssertFalse(reloaded.haptics)
+    }
+
+    func testPaperAndShadePersist() {
+        let fresh = ReaderPreferences(defaults: defaults)
+        XCTAssertEqual(fresh.paper, .auto)
+        XCTAssertEqual(fresh.shade, 0)
+
+        fresh.paper = .night
+        fresh.shade = 0.4
+        XCTAssertEqual(defaults.string(forKey: "bookq.reader.paper"), "night")
+        let reloaded = ReaderPreferences(defaults: defaults)
+        XCTAssertEqual(reloaded.paper, .night)
+        XCTAssertEqual(reloaded.shade, 0.4)
+
+        defaults.set("parchment", forKey: "bookq.reader.paper")
+        defaults.set(3, forKey: "bookq.reader.shade")
+        let mended = ReaderPreferences(defaults: defaults)
+        XCTAssertEqual(mended.paper, .auto)
+        XCTAssertEqual(mended.shade, 1)
     }
 
     func testEveryBackgroundRoundTrips() {
@@ -186,15 +208,15 @@ final class ReaderPreferencesTests: XCTestCase {
     func testBackgroundPresentation() {
         XCTAssertEqual(ReaderBackground.allCases.map(\.rawValue), ["black", "gray", "white"])
         XCTAssertEqual(ReaderBackground.allCases.map(\.label), ["黒", "グレー", "白"])
-        XCTAssertEqual(ReaderBackground.white.chromeColorScheme, .light)
-        XCTAssertEqual(ReaderBackground.black.chromeColorScheme, .dark)
-        XCTAssertEqual(ReaderBackground.gray.chromeColorScheme, .dark)
+        XCTAssertEqual(ReaderBackground.white.chromeColorScheme(on: .white), .light)
+        XCTAssertEqual(ReaderBackground.black.chromeColorScheme(on: .white), .dark)
+        XCTAssertEqual(ReaderBackground.gray.chromeColorScheme(on: .white), .dark)
 
         var white: CGFloat = 0
-        XCTAssertTrue(ReaderBackground.white.uiColor.getWhite(&white, alpha: nil))
+        XCTAssertTrue(ReaderBackground.white.uiColor(on: .white).getWhite(&white, alpha: nil))
         XCTAssertEqual(white, 1, accuracy: 0.001)
         var black: CGFloat = 1
-        XCTAssertTrue(ReaderBackground.black.uiColor.getWhite(&black, alpha: nil))
+        XCTAssertTrue(ReaderBackground.black.uiColor(on: .white).getWhite(&black, alpha: nil))
         XCTAssertEqual(black, 0, accuracy: 0.001)
     }
 }

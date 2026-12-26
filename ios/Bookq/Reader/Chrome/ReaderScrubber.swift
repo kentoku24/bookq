@@ -21,6 +21,7 @@ struct ReaderScrubber: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(Vigil.self) private var vigil: Vigil?
     /// Value under the finger; nil when idle. GestureState so a cancelled
     /// drag (system interruption) cannot leave a stale bubble behind.
     @GestureState private var dragValue: Int? = nil
@@ -30,7 +31,6 @@ struct ReaderScrubber: View {
     private static let hitSize: CGFloat = 44
     private static let knobSize: CGFloat = 22
     private static let trackThickness: CGFloat = 4
-    private static let bubbleThumbHeight: CGFloat = 116
     private static let coordinateSpaceName = "ReaderScrubberTrack"
 
     var body: some View {
@@ -62,9 +62,9 @@ struct ReaderScrubber: View {
                 knob(span: span)
                     .position(x: knobAt, y: size.height / 2)
                 if let dragValue {
-                    let bubbleSize = bubbleSize(for: dragValue)
-                    bubble(for: dragValue)
-                        .position(bubbleCenter(knobAt: knobAt, bubble: bubbleSize, track: size))
+                    let bubble = ReaderScrubberBubble(session: session, value: dragValue)
+                    bubble
+                        .position(bubbleCenter(knobAt: knobAt, bubble: bubble.size, track: size))
                         .transition(.opacity)
                 }
             }
@@ -77,7 +77,7 @@ struct ReaderScrubber: View {
         }
         .accessibilityRepresentation {
             Slider(value: Binding(get: { Double(session.sliderValue) },
-                                  set: { commit(Int($0.rounded())) }),
+                                  set: { commit(Int($0.rounded())) }).wakingFirst(vigil),
                    in: 0...Double(maxValue), step: 1) {
                 Text(ReaderControl.scrubber.label)
             }
@@ -128,60 +128,6 @@ struct ReaderScrubber: View {
     }
 
     // MARK: - Bubble
-
-    /// Pages of the spread a slider value lands on (1–2, reading order).
-    private func pages(for value: Int) -> [Int] {
-        guard let first = session.pageIndex(forSliderValue: value) else { return [] }
-        guard let work = session.work else { return [first] }
-        let s = work.spreadOf(first)
-        guard work.spreads.indices.contains(s), work.spreads[s].contains(first) else { return [first] }
-        return work.spreads[s]
-    }
-
-    private func thumbWidth(_ page: Int) -> CGFloat {
-        let ar = session.aspectRatio(ofPage: page)
-        let safe = ar.isFinite && ar > 0 ? ar : 0.7
-        return min(max(Self.bubbleThumbHeight * safe, 56), 180)
-    }
-
-    private func bubbleSize(for value: Int) -> CGSize {
-        let ps = pages(for: value)
-        let thumbs = ps.reduce(0) { $0 + thumbWidth($1) } + CGFloat(max(ps.count - 1, 0)) * 2
-        let width = max(thumbs, 72) + 16
-        return CGSize(width: width, height: Self.bubbleThumbHeight + 44)
-    }
-
-    private func bubble(for value: Int) -> some View {
-        let ps = pages(for: value)
-        // Manga spreads put the first page on the right.
-        let ordered = isRTL ? Array(ps.reversed()) : ps
-        return VStack(spacing: 6) {
-            HStack(spacing: 2) {
-                ForEach(ordered, id: \.self) { page in
-                    RemoteImageView(url: session.thumbnailURL(ofPage: page, width: 200),
-                                    contentMode: .fit)
-                        .frame(width: thumbWidth(page), height: Self.bubbleThumbHeight)
-                        .background(Theme.placeholder)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            Text(pageLabel(ps))
-                .font(.footnote.monospacedDigit().weight(.semibold))
-                .lineLimit(1)
-        }
-        .padding(8)
-        .readerChromeSurface(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    /// "p.12", or "p.12–13" for a two-page spread.
-    private func pageLabel(_ ps: [Int]) -> String {
-        guard let first = ps.first else { return "" }
-        let a = session.chapterLocalPageNumber(ofPage: first)
-        guard ps.count > 1, let last = ps.last else { return "p.\(a)" }
-        return "p.\(a)–\(session.chapterLocalPageNumber(ofPage: last))"
-    }
 
     /// Above the knob. Clamped along the track so it never leaves the
     /// panel's span.

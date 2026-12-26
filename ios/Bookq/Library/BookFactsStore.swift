@@ -78,6 +78,7 @@ final class BookFactsStore {
         var onScreen = false
         /// Its volume, once known.
         var book: String?
+        /// Looks for it; nil once that is over.
         var finding: Task<Void, Never>?
     }
     private var opened: ServerPathMap<Open> = [:]
@@ -152,8 +153,17 @@ final class BookFactsStore {
         }
         entry.finding?.cancel()
         opened.removeValue(forKey: leaf)
-        if let book = entry.book, !isOpen(book) {
-            asking.removeValue(forKey: book)?.cancel()
+        stopAskingForClosed()
+    }
+
+    /// Ends the questions about volumes no reader has open. While the volume
+    /// of an open leaf is still being looked for, all go on: it may be one of
+    /// them, as when a reader leaves one chapter for the next.
+    private func stopAskingForClosed() {
+        guard !opened.contains(where: { $0.value.finding != nil }) else { return }
+        for (book, task) in asking where !isOpen(book) {
+            task.cancel()
+            asking.removeValue(forKey: book)
         }
     }
 
@@ -191,9 +201,11 @@ final class BookFactsStore {
                 guard let self, self.isCurrent(epoch) else { return }
                 do {
                     let place = try await self.place(of: leaf, epoch: epoch)
-                    guard let place, self.isCurrent(epoch) else { return }
-                    self.opened[leaf]?.book = place.book
-                    self.ask(place.book)
+                    guard self.isCurrent(epoch) else { return }
+                    self.opened[leaf]?.book = place?.book
+                    self.opened[leaf]?.finding = nil
+                    if let place { self.ask(place.book) }
+                    self.stopAskingForClosed()
                     return
                 } catch {
                     guard await self.pauses(retry) else { return }

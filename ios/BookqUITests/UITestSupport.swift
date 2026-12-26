@@ -1,3 +1,4 @@
+import Accelerate
 import XCTest
 
 /// Shared launch configuration for the Bookq UI tests.
@@ -54,10 +55,64 @@ enum UITestSupport {
     }
 }
 
+/// What the display shows, whatever the app says about it.
+enum Display {
+    /// How bright the screen is on average, over all its pixels, 0…1.
+    @MainActor
+    static func luminance(file: StaticString = #filePath, line: UInt = #line) throws -> Double {
+        let picture = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage, file: file, line: line)
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: picture.width, height: picture.height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue), file: file, line: line)
+        context.draw(picture, in: CGRect(x: 0, y: 0, width: picture.width, height: picture.height))
+        var buffer = vImage_Buffer(data: context.data, height: vImagePixelCount(picture.height),
+                                   width: vImagePixelCount(picture.width),
+                                   rowBytes: context.bytesPerRow)
+        var counts = [vImagePixelCount](repeating: 0, count: 256)
+        XCTAssertEqual(vImageHistogramCalculation_Planar8(&buffer, &counts, vImage_Flags(kvImageNoFlags)),
+                       kvImageNoError, file: file, line: line)
+        let sum = counts.enumerated().reduce(0.0) { $0 + Double($1.offset) * Double($1.element) }
+        return sum / Double(picture.width * picture.height) / 255
+    }
+
+    /// Waits until the screen is at most half as bright as `before`.
+    @MainActor
+    static func waitForDark(comparedTo before: Double, within seconds: TimeInterval,
+                            _ message: String, file: StaticString = #filePath,
+                            line: UInt = #line) throws {
+        try wait(until: { $0 <= before / 2 }, before, within: seconds, message, file, line)
+    }
+
+    /// Waits until it is brighter than that again.
+    @MainActor
+    static func waitForLight(comparedTo before: Double, within seconds: TimeInterval,
+                             _ message: String, file: StaticString = #filePath,
+                             line: UInt = #line) throws {
+        try wait(until: { $0 > before / 2 }, before, within: seconds, message, file, line)
+    }
+
+    @MainActor
+    private static func wait(until isSo: (Double) -> Bool, _ before: Double,
+                             within seconds: TimeInterval, _ message: String,
+                             _ file: StaticString, _ line: UInt) throws {
+        let end = Date().addingTimeInterval(seconds)
+        var now = try luminance(file: file, line: line)
+        while !isSo(now) {
+            guard Date() < end else {
+                return XCTFail("\(message): \(now), \(before) before", file: file, line: line)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            now = try luminance(file: file, line: line)
+        }
+    }
+}
+
 /// The TEST_MODE server, seen from another device of the same reader.
 enum Server {
     private static func ask(_ method: String, _ path: String, _ query: [URLQueryItem] = [],
-                            _ body: Data? = nil) async throws -> Data {
+                            _ body: Data? = nil,
+                            headers: [String: String] = [:]) async throws -> Data {
         var comps = URLComponents(string: UITestSupport.serverURL)!
         // Nothing here may ever write to a real library.
         precondition(comps.host == "127.0.0.1" || comps.host == "localhost")
@@ -67,6 +122,7 @@ enum Server {
         request.httpMethod = method
         request.setValue("Bearer \(UITestSupport.testToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         request.httpBody = body
         let (data, answer) = try await URLSession.shared.data(for: request)
         guard (200..<300).contains((answer as? HTTPURLResponse)?.statusCode ?? 0) else {
@@ -105,6 +161,23 @@ enum Server {
             try await Task.sleep(nanoseconds: 300_000_000)
         }
         return false
+    }
+
+    private struct Visibility: Decodable { var owner: String; var hiddenRoots: [String] }
+
+    private static func visibility() async throws -> Visibility {
+        try JSONDecoder().decode(Visibility.self, from: await ask("GET", "/api/v1/folder-visibility"))
+    }
+
+    /// The folders nobody sees now: there is one list for the whole server.
+    static func hiddenFolders() async throws -> [String] { try await visibility().hiddenRoots }
+
+    /// Another device hides the top-level `folder`, or shows it again.
+    static func hide(_ folder: String, _ hidden: Bool = true) async throws {
+        struct Change: Encodable { var root: String; var hidden: Bool }
+        _ = try await ask("PUT", "/api/v1/folder-visibility", [],
+                          JSONEncoder().encode(Change(root: folder, hidden: hidden)),
+                          headers: ["X-Bookq-Visibility-Owner": try await visibility().owner])
     }
 
     // MARK: Notes (bookmarks and the like, `/api/v1/reader-state`)

@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import SwiftUI
 
 /// Reader entry point. Builds the `ReaderSession` once from the
@@ -14,6 +15,7 @@ struct ReaderScreen: View {
     }
 
     @EnvironmentObject private var model: AppModel
+    @Environment(Vigil.self) private var vigil: Vigil?
     /// Environment objects are not available in `init`, so the session is
     /// created on the first body pass and kept for the view's lifetime.
     @State private var holder = SessionHolder()
@@ -35,7 +37,7 @@ struct ReaderScreen: View {
     private func makeSession() -> ReaderSession {
         ReaderSession(
             path: path,
-            deps: .init(model: model),
+            deps: .init(model: model, vigil: vigil),
             prefs: .shared,
             startFromBeginning: startFromBeginning,
             hop: model.takeReaderHop(to: path))
@@ -43,9 +45,9 @@ struct ReaderScreen: View {
 }
 
 extension ReaderSession.Dependencies {
-    /// Those of a reader in the app.
+    /// Those of a reader in the app. `vigil` is its window's.
     @MainActor
-    init(model: AppModel) {
+    init(model: AppModel, vigil: Vigil? = nil) {
         self.init(
             api: model.api,
             tree: model.library?.tree ?? [],
@@ -53,6 +55,10 @@ extension ReaderSession.Dependencies {
             offline: model.offline,
             originalImages: model.config.originalImages,
             external: model.external,
+            vigil: vigil,
+            bookFacts: model.bookFacts,
+            previews: model.previews,
+            stripDepths: model.stripDepths,
             canOffer: { [weak model] in model?.library?.canOffer($0) == true },
             knowsHidden: { [weak model] in
                 guard let visibility = model?.visibility else { return false }
@@ -60,7 +66,8 @@ extension ReaderSession.Dependencies {
             },
             fullTitle: { [weak model] in WorkTitle.full($0, in: model?.library) },
             openBook: { [weak model] in model?.openBook($0) == true },
-            notes: model.notes)
+            notes: model.notes,
+            notices: model.notices.eraseToAnyPublisher())
     }
 }
 
@@ -81,7 +88,7 @@ private final class SessionHolder {
 /// The composed reader. Takes only the session, so `ReaderScreen`
 /// re-rendering (environment object updates) never re-evaluates this body
 /// unless the session's own observed state changed.
-private struct ReaderSessionView: View {
+struct ReaderSessionView: View {
     @Bindable var session: ReaderSession
 
     @Environment(\.dismiss) private var dismiss
@@ -91,9 +98,9 @@ private struct ReaderSessionView: View {
     var body: some View {
         let background = session.prefs.background
         ZStack {
-            background.color
+            background.color(on: session.tone)
                 .ignoresSafeArea()
-            ReaderEngineView(session: session, background: background,
+            ReaderEngineView(session: session, background: background, tone: session.tone,
                              isCovered: session.overviewPresented || session.settingsPresented,
                              onClose: close)
                 .ignoresSafeArea()
@@ -126,7 +133,7 @@ private struct ReaderSessionView: View {
         // invisible over the white (白) canvas. Follow the canvas instead;
         // the overview always draws its own dark canvas.
         .preferredColorScheme(session.overviewPresented
-                              ? .dark : background.chromeColorScheme)
+                              ? .dark : session.chromeColorScheme)
         .persistentSystemOverlays(session.chromeVisible ? .automatic : .hidden)
         .onAppear {
             session.setDisplayScale(displayScale)
@@ -137,7 +144,11 @@ private struct ReaderSessionView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { session.flush() }
+            // The room may have changed while the app was away.
+            if phase == .active { session.followPaper() }
         }
+        // One setting for the app: the readers in other windows follow it.
+        .onChange(of: session.prefs.paper) { session.followPaper() }
         .onDisappear {
             session.close()
         }

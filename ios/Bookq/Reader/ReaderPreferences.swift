@@ -14,14 +14,18 @@ enum ReaderBackground: String, CaseIterable, Sendable {
     /// page ends.
     private static let grayWhite: CGFloat = 0.17
 
-    var color: Color {
-        switch self {
-        case .black: return .black
-        case .gray: return Color(white: Self.grayWhite)
-        case .white: return .white
-        }
+    func color(on tone: Tone) -> Color { Color(uiColor: uiColor(on: tone)) }
+
+    /// White is the paper the pages are on: a white rim around a darker
+    /// page would be the brightest thing in the room.
+    func uiColor(on tone: Tone) -> UIColor {
+        guard self == .white, tone != .white else { return uiColor }
+        let paper = tone.paper
+        return UIColor(red: CGFloat(paper.red) / 255, green: CGFloat(paper.green) / 255,
+                       blue: CGFloat(paper.blue) / 255, alpha: 1)
     }
 
+    /// Around untouched white pages.
     var uiColor: UIColor {
         switch self {
         case .black: return .black
@@ -45,8 +49,8 @@ enum ReaderBackground: String, CaseIterable, Sendable {
     /// white glyphs on a light material lose contrast. Pages themselves
     /// vary wildly (white or black art), which the materials handle; the
     /// canvas is what decides the overall tone.
-    var chromeColorScheme: ColorScheme {
-        self == .white ? .light : .dark
+    func chromeColorScheme(on tone: Tone) -> ColorScheme {
+        self == .white && tone.isLight ? .light : .dark
     }
 }
 
@@ -56,9 +60,10 @@ enum ReaderBackground: String, CaseIterable, Sendable {
 /// all read the same live object — and `-uitestReset` can wipe every key
 /// by prefix without knowing the list.
 ///
-/// Changes that need a relayout (direction, landscape spread/peek,
-/// background, keep-screen-on) are made through `ReaderSession`'s setters
-/// while a book is open; this type only stores and persists.
+/// Changes that need a relayout or a redraw (direction, landscape
+/// spread/peek, background, paper, shade) are made through
+/// `ReaderSession`'s setters while a book is open; this type only stores
+/// and persists.
 @MainActor @Observable
 final class ReaderPreferences {
     static let keyPrefix = "bookq.reader."
@@ -71,9 +76,10 @@ final class ReaderPreferences {
         case landscapeSpread
         case tapForwardLeft
         case pageTurnAnimation
-        case keepScreenOn
         case landscapePeek
         case background
+        case paper
+        case shade
         case haptics
         case trimsMargins
     }
@@ -104,9 +110,6 @@ final class ReaderPreferences {
     var pageTurnAnimation = true {
         didSet { persist(pageTurnAnimation, .pageTurnAnimation) }
     }
-    var keepScreenOn = true {
-        didSet { persist(keepScreenOn, .keepScreenOn) }
-    }
     /// Landscape single-page mode shows the neighbouring pages in the
     /// side margins (#496).
     var landscapePeek = true {
@@ -114,6 +117,14 @@ final class ReaderPreferences {
     }
     var background: ReaderBackground = .black {
         didSet { persist(background.rawValue, .background) }
+    }
+    /// Colour of the pages.
+    var paper: ReaderPaper = .auto {
+        didSet { persist(paper.rawValue, .paper) }
+    }
+    /// 「さらに暗く」, 0…1: the black over the whole app (`Shade`).
+    var shade: Double = 0 {
+        didSet { persist(shade, .shade) }
     }
     /// Chapter changes, book edges and scrubber steps tick.
     var haptics = true {
@@ -142,10 +153,16 @@ final class ReaderPreferences {
            let value = ReaderBackground(rawValue: raw) {
             background = value
         }
+        if let raw = defaults.string(forKey: Self.defaultsKey(.paper)),
+           let value = ReaderPaper(rawValue: raw) {
+            paper = value
+        }
+        if let v = defaults.object(forKey: Self.defaultsKey(.shade)) as? Double {
+            shade = Shade.clamped(v)
+        }
         if let v = storedBool(.landscapeSpread) { landscapeSpread = v }
         if let v = storedBool(.tapForwardLeft) { tapForwardLeft = v }
         if let v = storedBool(.pageTurnAnimation) { pageTurnAnimation = v }
-        if let v = storedBool(.keepScreenOn) { keepScreenOn = v }
         if let v = storedBool(.landscapePeek) { landscapePeek = v }
         if let v = storedBool(.haptics) { haptics = v }
         if let v = storedBool(.trimsMargins) { trimsMargins = v }
@@ -171,6 +188,11 @@ final class ReaderPreferences {
     }
 
     private func persist(_ value: Bool, _ key: Key) {
+        guard !restoring else { return }
+        defaults.set(value, forKey: Self.defaultsKey(key))
+    }
+
+    private func persist(_ value: Double, _ key: Key) {
         guard !restoring else { return }
         defaults.set(value, forKey: Self.defaultsKey(key))
     }

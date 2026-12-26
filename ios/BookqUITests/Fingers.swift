@@ -6,6 +6,14 @@ import XCTest
 /// drum on the screen nor keep two thumbs down at once — which is how people
 /// skip through a book. This goes one level down, to the events XCUITest
 /// itself sends.
+///
+/// Not every overlap survives the way (Xcode 27, read off the touches the
+/// app received). XCTest knows a finger only by its place among those still
+/// down, in the order of `touches`: when one lifts before a later one, the
+/// later one takes its place, and the app sees a finger slide across the
+/// glass. A finger that lands while another is down also taps once before
+/// its time. So let overlapping fingers land together and the last of them
+/// lift first. With no finger down, the wait for the next is cut short.
 @MainActor
 struct Fingers {
     struct Touch {

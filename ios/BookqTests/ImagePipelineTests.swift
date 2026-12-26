@@ -221,6 +221,22 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertNotNil(pipeline.cached(smaller))
     }
 
+    /// A page shown at one size and wanted at another at once: its bytes are
+    /// still on their way to the disk, and are not fetched again for that.
+    func testBytesBeingWrittenAreNotFetchedAgain() async throws {
+        // Quick to decode, slow to write.
+        let png = Self.makePNG(width: 40, height: 60) + Data(count: 24 * 1024 * 1024)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in calls.increment(); return png }))
+        for page in 1...5 {
+            let url = try Self.pageURL("a/\(page).png")
+            _ = try await pipeline.image(ImageRequest(url: url, target: .fit(width: 20, height: 20)))
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+            XCTAssertEqual(calls.value, page)
+        }
+    }
+
     /// Replaces RemoteImageLoaderTests.testClearDropsInFlightFetch: a
     /// fetch in flight across configure() returns `.cancelled`, is never
     /// cached (memory or disk), and the next request refetches.
@@ -593,6 +609,42 @@ final class ImagePipelineTests: XCTestCase {
             url: try Self.pageURL("a/1.png"), target: .original))
         XCTAssertEqual(calls.value, 1)
         XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
+    }
+
+    /// What the device has of a URL, without a request — not even the
+    /// conditional one that bytes this old would get when shown.
+    func testBytesOnTheDeviceAreReadWithoutTheNetwork() async throws {
+        let downloaded = try Self.pageURL("a/1.png"), old = try Self.pageURL("a/2.png")
+        let absent = try Self.pageURL("a/3.png")
+        let file = root.appendingPathComponent("download.png")
+        let saved = Self.makePNG(width: 4, height: 6), cached = Self.makePNG(width: 6, height: 4)
+        try saved.write(to: file)
+        seedDisk(cached, etag: "\"v1\"", age: 30 * Self.day, url: old)
+
+        let calls = Counter()
+        let pipeline = makePipeline()
+        let unconfigured = await pipeline.localBytes(for: old)
+        XCTAssertNil(unconfigured, "no account, no bytes")
+        pipeline.configure(ImagePipeline.Configuration(
+            scope: "h|a@x",
+            fetch: { _, _ in calls.increment(); return .notModified },
+            offlineFile: { url in
+                // The second one names a file that is not there.
+                url == absent ? file.appendingPathExtension("gone") : url == downloaded ? file : nil
+            }))
+        let first = await pipeline.localBytes(for: downloaded)
+        let second = await pipeline.localBytes(for: old)
+        let third = await pipeline.localBytes(for: absent)
+        XCTAssertEqual(first, saved)
+        XCTAssertEqual(second, cached)
+        XCTAssertNil(third)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(calls.value, 0)
+
+        // The very same bytes are re-checked once they are loaded to be shown.
+        _ = try await pipeline.image(ImageRequest(url: old, target: .original))
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(calls.value, 1)
     }
 
     /// The header's pixel size lands in the aspect-ratio store, shared by

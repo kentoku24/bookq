@@ -66,11 +66,14 @@ public struct PageFailureLedger: Sendable {
 
     /// `ask` names the request that ended this way: two decodes of one
     /// download fail twice, but the server was asked once. Temporary
-    /// failures are not counted.
-    public mutating func record(_ cause: PageFailure.Cause, for page: String, ask: UInt64) {
+    /// failures are not counted. Whether this one was.
+    @discardableResult
+    public mutating func record(_ cause: PageFailure.Cause, for page: String,
+                                ask: UInt64) -> Bool {
         let known = pages[page]
-        guard PageFailure(cause) == .unreadable, known?.lastAsk != ask else { return }
+        guard PageFailure(cause) == .unreadable, known?.lastAsk != ask else { return false }
         pages[page] = Entry(asks: (known?.asks ?? 0) + 1, last: cause, lastAsk: ask)
+        return true
     }
 
     public mutating func recordSuccess(for page: String) {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A clock that only moves when the test says so.
 ///
@@ -13,11 +14,17 @@ final class ManualClock {
         var wake: CheckedContinuation<Void, Error>
     }
     private var sleepers: [Sleeper] = []
+    /// Known at once, before their sleepers are gone.
+    private let cancelled = OSAllocatedUnfairLock(initialState: Set<UUID>())
     private(set) var now: TimeInterval = 0
     /// Every pause asked for, in order.
     private(set) var asked: [TimeInterval] = []
-    /// How many are asleep.
-    var sleeping: Int { sleepers.count }
+    /// How many are asleep. One that was cancelled no longer counts, so a
+    /// test can tell the wait that replaced it.
+    var sleeping: Int {
+        let gone = cancelled.withLock { $0 }
+        return sleepers.filter { !gone.contains($0.id) }.count
+    }
 
     func sleep(_ seconds: TimeInterval) async throws {
         let id = UUID()
@@ -32,6 +39,7 @@ final class ManualClock {
                 }
             }
         } onCancel: {
+            cancelled.withLock { _ = $0.insert(id) }
             Task { @MainActor in self.cancel(id) }
         }
     }

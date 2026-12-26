@@ -39,7 +39,7 @@ struct ReaderOfferLayer: View {
             taps.began(at: .now)
             if let offer { AccessibilityNotification.Announcement(offer.text).post() }
         }
-        .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
+        .environment(\.colorScheme, session.chromeColorScheme)
     }
 
     private func button(_ offer: ReaderOffers.Offer, identifier: String,

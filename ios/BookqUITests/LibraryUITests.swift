@@ -428,6 +428,54 @@ final class LibraryUITests: XCTestCase {
         expectCounter(text)
     }
 
+    /// A pixel of the element's screenshot, `y` points below its top, halfway
+    /// across; nil while there is none.
+    private func pixel(of element: XCUIElement, y: CGFloat) -> (r: Int, g: Int, b: Int)? {
+        guard element.exists, let shot = element.screenshot().image.cgImage,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: shot.width, height: shot.height,
+                                      bitsPerComponent: 8, bytesPerRow: shot.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        context.draw(shot, in: CGRect(x: 0, y: 0, width: shot.width, height: shot.height))
+        guard let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let row = Int(y * CGFloat(shot.width) / element.frame.width)
+        guard row < shot.height else { return nil }
+        let at = (row * shot.width + shot.width / 2) * 4
+        return (Int(bytes[at]), Int(bytes[at + 1]), Int(bytes[at + 2]))
+    }
+
+    /// The card shows the scene the reader stopped at, not the cover, and
+    /// opens that page.
+    func testContinueCardIsWideAndOpensWhereReadingStopped() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(1, to: "2 / 3")
+        closeReader()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+
+        let card = app.buttons["resume:Series/vol1"]
+        app.assertExists(card, within: 30, "resume card for Series/vol1 missing")
+        XCTAssertEqual(card.frame.width, 260, accuracy: 1)
+        XCTAssertTrue(card.label.contains("Series"), card.label)
+        XCTAssertTrue(card.label.contains("vol1"), card.label)
+        XCTAssertEqual(card.value as? String, "2 ページ目 / 3")
+
+        // Page 2 is dark red. The cover, page 1, is black.
+        var seen = pixel(of: card, y: 73)
+        func isRed() -> Bool { seen.map { $0.r >= $0.g + 30 && $0.r >= $0.b + 30 } ?? false }
+        let end = Date().addingTimeInterval(10)
+        while !isRed(), Date() < end {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            seen = pixel(of: card, y: 73)
+        }
+        XCTAssertTrue(isRed(), "the card does not show page 2: \(String(describing: seen))")
+
+        card.tap()
+        expectCounter("2 / 3")
+    }
+
     /// The app comes back to the page being read without a tap, and to the
     /// shelf once that book is closed.
     func testRelaunchOpensTheBookBeingRead() throws {
@@ -457,6 +505,79 @@ final class LibraryUITests: XCTestCase {
         XCTAssertFalse(app.buttons["readerClose"].waitForExistence(timeout: 2),
                        "a finished book was opened")
         XCTAssertFalse(counter.exists, "a finished book was opened")
+    }
+
+    // MARK: - Light
+
+    /// 明るさ in the reader: the paper and 「さらに暗く」. The dark lies over
+    /// the shelf as well, lets touches through, and both settings are still
+    /// there after a new start.
+    func testShadeCoversTheShelfAndSurvivesRelaunch() throws {
+        app.terminate()
+        try fromServer("the server forgot every position") { try await Server.forget() }
+        addTeardownBlock {
+            MainActor.assumeIsolated {
+                self.app.terminate()
+                _ = try? self.fromServer("the server forgot every position") {
+                    try await Server.forget()
+                }
+            }
+        }
+        UITestSupport.launch(app)
+
+        let light = app.buttons["readerLightBtn"]
+        let paper = app.segmentedControls["readerPaper"]
+        let shade = app.sliders["readerShade"]
+        func openSeries() {
+            app.assertExists(tile("Series"), within: 60)
+            tile("Series").tap()
+            app.assertExists(tile("Series/vol1"), within: 30)
+            app.assertExists(tile("Series/vol2"), within: 15)
+            // The push and the covers.
+            RunLoop.current.run(until: Date().addingTimeInterval(2))
+        }
+        func openLight() {
+            tile("Series/vol1").tap()
+            app.assertExists(light, within: 60, "no button for the light")
+            light.tap()
+            app.assertExists(paper, within: 10, "the paper is missing")
+            app.assertExists(shade, within: 10, "the slider is missing")
+        }
+        func choices() -> [(label: String, isSelected: Bool)] {
+            paper.buttons.allElementsBoundByIndex.map { ($0.label, $0.isSelected) }
+        }
+
+        openSeries()
+        let before = try Display.luminance()
+        openLight()
+        XCTAssertEqual(choices().map(\.label), ["自動", "白", "生成り", "夜"])
+        XCTAssertEqual(choices().filter(\.isSelected).map(\.label), ["自動"])
+        paper.buttons["夜"].tap()
+        shade.adjust(toNormalizedSliderPosition: 1)
+        light.tap()
+        app.assertGone(shade, within: 10, "a second press did not close the light")
+        closeReader()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let dark = try Display.luminance()
+        XCTAssertLessThanOrEqual(dark, before / 2, "the shelf is not covered")
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app may open the book it was closed with.
+        let close = app.buttons["readerClose"]
+        let either = app.buttons.matching(NSPredicate(
+            format: "identifier == 'readerClose' OR identifier == 'tile:Series'")).firstMatch
+        app.assertExists(either, within: 60, "neither the shelf nor a book after the relaunch")
+        if close.exists { closeReader() }
+        if !tile("Series/vol1").exists { openSeries() }
+        let again = try Display.luminance()
+        XCTAssertLessThanOrEqual(again, before / 2, "the dark is gone after the relaunch")
+        openLight()
+        XCTAssertEqual(choices().filter(\.isSelected).map(\.label), ["夜"])
+        let value = try XCTUnwrap(shade.value as? String)
+        let percent = try XCTUnwrap(Double(value.filter { $0.isNumber || $0 == "." }), value)
+        XCTAssertGreaterThanOrEqual(percent, 90, value)
     }
 
     // MARK: - 並べ替え

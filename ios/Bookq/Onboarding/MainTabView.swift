@@ -56,6 +56,7 @@ struct MainTabView: View {
         tabs
         .environment(\.readerZoomNamespace, reduceMotion ? nil : zoomNamespace)
         .fullScreenCover(item: presentation) { cover($0) }
+        .background(VisibilityAlert(prompt: model.visibilityPrompt))
         .onChange(of: readerOnScreen, initial: true) { _, on in
             model.setReaderPresented(on)
         }
@@ -119,25 +120,17 @@ struct MainTabView: View {
 
     // MARK: - Presentation
 
-    /// Paired reader gate (#216): auto-presents on reading / selecting /
-    /// loading / paused once per workEpoch; a manual close is remembered
-    /// until the next shared work commit.
-    private var pairedGateOpen: Bool {
-        PairReaderGate.presents(pair.phase)
-            && model.pairSuppressedEpoch != pair.lastState?.workEpoch
-    }
-
     private var readerOnScreen: Bool {
-        model.openReader != nil || pairedGateOpen
+        model.openReader != nil || model.showsPairedReader
     }
 
     /// A solo request wins while it is up (a pair commit landing mid-read
     /// waits for the close instead of yanking the page away); the paired
     /// reader follows as soon as the solo cover goes. A dismissal writes
-    /// nil: the solo request is cleared, or the paired epoch suppressed.
+    /// nil: the solo request is cleared, or the paired work suppressed.
     private var presentation: Binding<ReaderPresentation?> {
         Binding(
-            get: { model.openReader ?? (pairedGateOpen ? .paired : nil) },
+            get: { model.openReader ?? (model.showsPairedReader ? .paired : nil) },
             set: { newValue in
                 guard newValue == nil else { return }
                 if model.openReader != nil {

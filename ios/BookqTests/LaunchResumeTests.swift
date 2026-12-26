@@ -100,6 +100,40 @@ final class LaunchResumeTests: XCTestCase {
 
     // MARK: - Opening
 
+    /// The book the app opens by itself begins as deep in a long page as this
+    /// account left it. Before anyone is signed in there are no notes.
+    func testOpensALongPageWhereItWasLeft() async throws {
+        let scope = AppModel.imageScope(baseURL: URL(string: Self.server), email: Self.me)
+        keys.append("\(StripDepthStore.storagePrefix):\(scope)")
+        StripDepthStore(scope: scope).keep(0.5, leaf: Self.book, page: "p1.jpg")
+
+        let model = try app()
+        await model.boot()
+        XCTAssertEqual(model.openReader, Self.resumed)
+        let api = try XCTUnwrap(model.api)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LaunchResumeTests-\(UUID().uuidString)")
+        files.append(root)
+        let pipeline = ImagePipeline(diskRoot: root, memoryLimitBytes: 1 << 20, aspectRatioFile: nil)
+        pipeline.recordPixelSize(CGSize(width: 400, height: 6000),
+                                 for: api.pageURL(folder: Self.book, name: "p1.jpg", original: false),
+                                 generation: pipeline.aspectRatioGeneration)
+        // As `ReaderScreen` makes it.
+        let session = ReaderSession(
+            path: Self.book,
+            deps: .init(api: api, tree: model.library?.tree ?? [], progress: model.progress,
+                        offline: model.offline, originalImages: false, external: nil,
+                        pipeline: pipeline, stripDepths: model.stripDepths),
+            prefs: .shared, startFromBeginning: false)
+        await session.load(viewport: CGSize(width: 402, height: 874))
+        XCTAssertEqual(session.counterText, "2 / 3")
+        XCTAssertEqual(session.strips.depth, 0.5)
+        session.close()
+
+        model.auth.logout()
+        XCTAssertNil(model.stripDepths)
+    }
+
     func testOpensBeforeTheServerAnswers() async throws {
         let model = try app()
         var atReady: (reader: ReaderPresentation?, online: OnlineStatusStore.State)?
@@ -209,6 +243,17 @@ final class LaunchResumeTests: XCTestCase {
         await model.boot()
         XCTAssertEqual(model.phase, .ready)
         XCTAssertNil(model.openReader)
+    }
+
+    /// The seat of an earlier version names no account: it is removed, and
+    /// decides nothing before that.
+    func testASeatOfAnEarlierVersionDoesNotKeepTheShelf() async throws {
+        let old = "bookq.pairSync.v1.127.0.0.1"
+        keys.append(old)
+        UserDefaults.standard.set(try JSONEncoder().encode(PairStore.Member(
+            sessionId: "s", memberId: "m", role: "leader", resumeToken: "t", trust: nil)), forKey: old)
+        _ = try await appReading()
+        XCTAssertNil(UserDefaults.standard.data(forKey: old))
     }
 
     // MARK: - Another account, another server

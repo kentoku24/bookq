@@ -31,6 +31,8 @@ enum ImageDecoder {
                 else { return try fallbackDecode(data, target: target, onSourceSize: onSourceSize) }
                 return DecodedImage(image: UIImage(cgImage: picture, scale: 1, orientation: .up),
                                     sourcePixelSize: size, crop: crop)
+            case .piece(let piece, let width):
+                return try decodePiece(piece, width: width, of: source, size: size)
             case .fit(let width, let height):
                 maxPixel = DecodeMath.maxPixelSize(
                     source: size, box: CGSize(width: width, height: height))
@@ -58,6 +60,56 @@ enum ImageDecoder {
         // ImageIO could not read it (e.g. SVG passed through by /view) —
         // let UIKit try, still forcing the decode off the main thread.
         return try fallbackDecode(data, target: target, onSourceSize: onSourceSize)
+    }
+
+    /// Draws one piece's rows out of the source. The page itself is never
+    /// kept, and a format that is read row by row is not even unpacked whole.
+    private static func decodePiece(_ piece: ImageRequest.Piece, width: Int,
+                                    of source: CGImageSource,
+                                    size: CGSize) throws -> DecodedImage {
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let page: CGImage?
+        if orientation == 1 {
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            page = CGImageSourceCreateImageAtIndex(source, 0, options)
+        } else {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(size.width, size.height),
+            ]
+            page = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+        guard let page, let image = draw(piece, width: width, of: page) else {
+            throw ImagePipelineError.decodeFailed
+        }
+        return DecodedImage(image: image, sourcePixelSize: size)
+    }
+
+    private static func draw(_ piece: ImageRequest.Piece, width: Int,
+                             of page: CGImage) -> UIImage? {
+        guard piece.count > 0, (0..<piece.count).contains(piece.index) else { return nil }
+        let top = page.height * piece.index / piece.count
+        let bottom = page.height * (piece.index + 1) / piece.count
+        let width = min(max(width, 1), page.width)
+        let height = max((CGFloat((bottom - top) * width) / CGFloat(page.width)).rounded(), 1)
+        // The page's own colours where a bitmap can hold them.
+        let own = page.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil }
+        let opaque = [.none, .noneSkipFirst, .noneSkipLast].contains(page.alphaInfo)
+        let info: CGImageAlphaInfo = opaque ? .noneSkipFirst : .premultipliedFirst
+        guard bottom > top,
+              let rows = page.cropping(to: CGRect(x: 0, y: top, width: page.width,
+                                                  height: bottom - top)),
+              let space = own ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil, width: width, height: Int(height), bitsPerComponent: 8,
+                bytesPerRow: 0, space: space,
+                bitmapInfo: info.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        context.interpolationQuality = .high
+        context.draw(rows, in: CGRect(x: 0, y: 0, width: width, height: Int(height)))
+        return context.makeImage().map { UIImage(cgImage: $0, scale: 1, orientation: .up) }
     }
 
     /// Cheap header sniff used before persisting fetched bytes: a 200
@@ -113,6 +165,8 @@ enum ImageDecoder {
             }
         case .original:
             prepared = image.preparingForDisplay()
+        case .piece(let piece, let width):
+            prepared = image.cgImage.flatMap { draw(piece, width: width, of: $0) }
         }
         guard let prepared else { throw ImagePipelineError.decodeFailed }
         return DecodedImage(image: prepared, sourcePixelSize: size)

@@ -20,6 +20,11 @@ import UIKit
 /// the page being shown (`showsOwnImage`), keeps the spinner, and gives
 /// way to the ⚠ frame when the page itself fails.
 ///
+/// With none of these in memory the volume's preview of the page stands in
+/// (`PreviewStore`). It is a placeholder too, but it is what a page on a
+/// slow line looks like for seconds: no spinner turns over it, and a
+/// failed page keeps it under the ⚠.
+///
 /// A page that cannot be opened is asked for once more right away, before
 /// the reader hears of it; after that only 再読み込み asks. One that failed
 /// on the way loads again when it becomes the page being read, and when the
@@ -32,9 +37,16 @@ final class PageImageView: UIView {
     nonisolated static let fadeDuration: TimeInterval = 0.15
     /// Zoomed re-decodes are capped at this multiple of the normal box.
     nonisolated static let maxResolutionFactor = DecodeMath.maxZoomResolutionFactor
+    /// How far a preview's shape may be off the frame's (relative) and
+    /// still be a matter of rounding.
+    nonisolated static let previewShapeTolerance: CGFloat = 0.02
 
     /// Real aspect ratio (w/h) of the page once a bitmap is known.
     var onAspectRatio: ((CGFloat) -> Void)?
+    /// The page's preview, when one is ready.
+    var preview: (() -> UIImage?)?
+    /// `isAwaitingPage` may have changed.
+    var onLoading: (() -> Void)?
     /// `shownFailure` changed.
     var onFailureChange: (() -> Void)?
     /// The page's number inside its chapter, counted from 1.
@@ -64,17 +76,24 @@ final class PageImageView: UIView {
     /// The bitmap on screen is another rendition of the page (a
     /// thumbnail), not a decode of the page's own bytes.
     private(set) var showsPlaceholder = false
+    /// That rendition is the volume's preview.
+    private(set) var showsPreview = false
+    /// The paper the thumbnail or the preview was put up on.
+    private var placeholderTone = Tone.white
+    /// What the page's own bitmap on screen was asked for as; nil for a
+    /// stand-in of it.
+    private var shownRequest: ImageRequest?
     private var loadTask: Task<Void, Never>?
     private var spinnerTask: Task<Void, Never>?
     /// How the last load ended, if not with the page.
     private(set) var failure: PageFailure?
     var failed: Bool { failure != nil }
-    /// The failure the page's place tells of: only ever over an empty
-    /// frame, so not while an earlier decode of the page is still up.
+    /// The failure the page's place tells of: only over an empty frame or
+    /// a preview, so not while an earlier decode of the page is still up.
     private(set) var shownFailure: PageFailure? {
         didSet {
             guard shownFailure != oldValue else { return }
-            failureStack.isHidden = shownFailure == nil
+            showOrHideFailure()
             failureMessage.text = shownFailure?.text
             setNeedsLayout()
             onFailureChange?()
@@ -88,11 +107,65 @@ final class PageImageView: UIView {
     var showsOwnImage: Bool { displayedImage != nil && !showsPlaceholder }
     /// The ⚠ + 再読み込み overlay is up.
     var isShowingFailure: Bool { shownFailure != nil }
+    /// The page is being loaded and is not on screen yet.
+    var isAwaitingPage: Bool { loadTask != nil && !showsOwnImage }
+    /// Also while an earlier decode of it is.
+    var isLoading: Bool { loadTask != nil }
+    /// The paper of the page's own bitmap on screen.
+    var shownTone: Tone? { shownRequest?.tone }
+    /// The spinner turns, or will unless the page comes first.
+    var hasSpinner: Bool { spinnerTask != nil || spinner.isAnimating }
+    /// Something should tell that the page is still on its way.
+    private var wantsSpinner: Bool {
+        backdrop == nil && (shownURL == nil || (showsPlaceholder && !showsPreview))
+    }
+    /// The placeholder on screen is on the paper before.
+    private var isPlaceholderStale: Bool {
+        showsPlaceholder && request.map { $0.tone != placeholderTone } == true
+    }
     /// The overlay in words, for VoiceOver.
     var failureNote: String? {
         shownFailure.map { failure in
             (pageNumber.map { "\($0) ページ目 " } ?? "") + failure.text
         }
+    }
+
+    /// Whether a failed page shows a button to load it again.
+    var offersRetry = true {
+        didSet { retryButton.isHidden = !offersRetry }
+    }
+
+    // For the pieces of a long strip, which fail as one page
+    // (`LongStripView`):
+
+    /// Whether a page that cannot be opened is asked for once more here.
+    var asksAgain = true
+    /// Whether the words and the button are shown here.
+    var tellsFailure = true {
+        didSet { showOrHideFailure() }
+    }
+    /// How far down they are centred, as far as they fit; nil: halfway.
+    var failureCenterY: CGFloat? {
+        didSet { if failureCenterY != oldValue { setNeedsLayout() } }
+    }
+    /// What 再読み込み does, if not to load this view again.
+    var onRetry: (() -> Void)?
+    /// What an empty frame shows: `part` (0 to 1) of the page's preview. The
+    /// piece replaces it in place.
+    struct Backdrop: Equatable {
+        var image: UIImage
+        var part: CGRect
+    }
+    var backdrop: Backdrop? {
+        didSet {
+            guard backdrop != oldValue else { return }
+            if backdrop != nil { stopSpinner() }
+            applyFrameColor()
+        }
+    }
+
+    private func showOrHideFailure() {
+        failureStack.isHidden = shownFailure == nil || !tellsFailure
     }
 
     var frameColor: UIColor = UIColor(white: 0.12, alpha: 1) {
@@ -130,12 +203,16 @@ final class PageImageView: UIView {
         failureMessage.numberOfLines = 0
         failureMessage.textAlignment = .center
 
-        var config = UIButton.Configuration.gray()
+        // An outline: a fill would sit between the words and the paper.
+        var config = UIButton.Configuration.plain()
+        config.background.strokeWidth = 1
         config.title = "再読み込み"
         config.cornerStyle = .capsule
         config.buttonSize = .medium
         retryButton.configuration = config
-        retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .primaryActionTriggered)
+        retryButton.addAction(UIAction { [weak self] _ in
+            if let onRetry = self?.onRetry { onRetry() } else { self?.retry() }
+        }, for: .primaryActionTriggered)
         retryButton.translatesAutoresizingMaskIntoConstraints = false
         // 44 pt minimum touch target (HIG).
         NSLayoutConstraint.activate([
@@ -146,6 +223,9 @@ final class PageImageView: UIView {
         failureStack.axis = .vertical
         failureStack.alignment = .center
         failureStack.spacing = 12
+        failureStack.isLayoutMarginsRelativeArrangement = true
+        failureStack.insetsLayoutMarginsFromSafeArea = false
+        failureStack.layer.cornerRadius = 12
         for part in [failureIcon, failureNumber, failureMessage, retryButton] {
             failureStack.addArrangedSubview(part)
         }
@@ -167,6 +247,7 @@ final class PageImageView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         imageView.frame = bounds
+        fitImage()
         spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
         // Half a landscape spread can be narrower than the words.
         var size = failureStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
@@ -176,8 +257,10 @@ final class PageImageView: UIView {
                 CGSize(width: widest, height: 0),
                 withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
         }
-        failureStack.frame = CGRect(x: bounds.midX - size.width / 2,
-                                    y: bounds.midY - size.height / 2,
+        let top = failureCenterY.map {
+            max(min($0 - size.height / 2, bounds.height - size.height), 0)
+        } ?? bounds.midY - size.height / 2
+        failureStack.frame = CGRect(x: bounds.midX - size.width / 2, y: top,
                                     width: size.width, height: size.height)
     }
 
@@ -191,11 +274,12 @@ final class PageImageView: UIView {
             setPriority(priority)
             return
         }
+        let samePart = request?.target.piece == self.request?.target.piece
         self.pipeline = pipeline
         self.priority = priority
         self.request = request
         resolutionFactor = 1
-        if request?.url != shownURL { clearImage() }
+        if request?.url != shownURL || !samePart { clearImage() }
         load()
     }
 
@@ -227,9 +311,20 @@ final class PageImageView: UIView {
         activeRequest = nil
         resolutionFactor = 1
         onAspectRatio = nil
+        preview = nil
+        onLoading = nil
         onFailureChange = nil
         pageNumber = nil
         clearImage()
+    }
+
+    /// Previews became ready: fills a frame that has nothing to show, and
+    /// replaces a placeholder still on the paper before. Any other image that
+    /// is up stays.
+    func previewArrived() {
+        guard let request, shownURL == nil || isPlaceholderStale, let preview = preview?() else { return }
+        stopSpinner()
+        presentPlaceholder(preview, url: request.url, isPreview: true)
     }
 
     /// 再読み込み: the user asks for the page again, so bytes the server
@@ -254,10 +349,13 @@ final class PageImageView: UIView {
             let steps = (CGFloat(pixels) * factor / quantum).rounded(.up)
             return Int(min(steps, 128)) * ReaderSession.decodeQuantum
         }
-        return ImageRequest(url: base.url, target: .fit(width: grow(width), height: grow(height)))
+        var zoomed = base
+        zoomed.target = .fit(width: grow(width), height: grow(height))
+        return zoomed
     }
 
-    private func load() {
+    func load() {
+        defer { onLoading?() }
         cancelLoad()
         failure = nil
         shownFailure = nil
@@ -267,24 +365,32 @@ final class PageImageView: UIView {
         }
         let target = Self.zoomedRequest(base, factor: resolutionFactor)
         activeRequest = target
+        // A piece called back to the paper it is still on: by now this may be
+        // the only place that has it.
+        if target.target.piece != nil, target == shownRequest { return }
         // Synchronous hit: the bitmap is drawn in this very layout pass.
         if let hit = pipeline.cached(target) {
-            present(hit, url: base.url, fade: false)
+            present(hit, as: target, url: base.url, fade: false)
             return
         }
         // A different size of the same page keeps the screen filled while
         // the right one decodes (rotation, zoom, a smaller prefetch). With
         // none, a thumbnail of the page already in memory (the page list
-        // or the scrubber drew it) stands in — never fetched for this.
-        if shownURL != base.url || showsPlaceholder {
-            if let standIn = pipeline.cachedAnySize(for: base.url) {
-                present(standIn, url: base.url, fade: false)
-            } else if shownURL != base.url,
-                      let thumbnail = pipeline.cachedPlaceholder(forPage: base.url) {
-                presentPlaceholder(thumbnail, url: base.url)
+        // or the scrubber drew it) stands in — never fetched for this —
+        // and without one the page's preview. Not for a piece of a long
+        // strip: those bitmaps are of the whole page.
+        if base.target.piece == nil, shownURL != base.url || showsPlaceholder {
+            if let standIn = pipeline.cachedAnySize(for: base.url, on: base.tone) {
+                present(standIn, as: nil, url: base.url, fade: false)
+            } else if shownURL != base.url || showsPreview || isPlaceholderStale {
+                if let thumbnail = pipeline.cachedPlaceholder(forPage: base.url, on: base.tone) {
+                    presentPlaceholder(thumbnail.image, url: base.url)
+                } else if let preview = preview?() {
+                    presentPlaceholder(preview, url: base.url, isPreview: true)
+                }
             }
         }
-        if shownURL == nil || showsPlaceholder { scheduleSpinner() }
+        if wantsSpinner { scheduleSpinner() }
         let pipeline = self.pipeline
         let priority = self.priority
         loadTask = Task { [weak self] in
@@ -296,32 +402,42 @@ final class PageImageView: UIView {
                 do {
                     let image = try await pipeline.image(target, priority: priority)
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
-                    let fade = self.shownURL != target.url
+                    let fade = self.shownURL != target.url && self.backdrop == nil
                     self.loadTask = nil
-                    self.present(image, url: target.url, fade: fade)
+                    self.present(image, as: target, url: target.url, fade: fade)
+                    self.onLoading?()
                     return
                 } catch ImagePipelineError.cancelled {
                     if Task.isCancelled { return }
                 } catch {
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
                     let failure = PageFailure(error)
-                    if failure == .unreadable, !askedAgain,
+                    if failure == .unreadable, self.asksAgain, !askedAgain,
                        pipeline.allowsSecondAsk(for: target.url) {
                         askedAgain = true
                         continue
                     }
                     self.loadTask = nil
                     self.showFailure(failure)
+                    self.onLoading?()
                     return
                 }
             }
             self?.loadTask = nil
+            self?.onLoading?()
         }
     }
+
+    /// Gives up on the page; what is shown stays.
+    func stopLoading() { cancelLoad() }
 
     private func cancelLoad() {
         loadTask?.cancel()
         loadTask = nil
+        stopSpinner()
+    }
+
+    private func stopSpinner() {
         spinnerTask?.cancel()
         spinnerTask = nil
         spinner.stopAnimating()
@@ -331,34 +447,37 @@ final class PageImageView: UIView {
         spinnerTask?.cancel()
         spinnerTask = Task { [weak self] in
             try? await Task.sleep(for: Self.spinnerDelay)
-            guard !Task.isCancelled, let self, self.shownURL == nil || self.showsPlaceholder,
-                  !self.failed else { return }
+            guard !Task.isCancelled, let self, self.wantsSpinner, !self.failed else { return }
             self.spinner.startAnimating()
         }
     }
 
-    /// A thumbnail of this page while its own bitmap loads. No fade (it is
-    /// the first thing on an empty frame, and the page replaces it in
-    /// place) and no aspect ratio: a thumbnail's rounded pixel size must
-    /// not re-lay the spread out.
-    private func presentPlaceholder(_ image: DecodedImage, url: URL) {
-        shownFailure = nil
+    /// A thumbnail or the preview of this page while its own bitmap loads.
+    /// No fade (it is the first thing on an empty frame, and the page
+    /// replaces it in place) and no aspect ratio: a thumbnail's rounded
+    /// pixel size must not re-lay the spread out.
+    private func presentPlaceholder(_ image: UIImage, url: URL, isPreview: Bool = false) {
         imageView.layer.removeAllAnimations()
         imageView.alpha = 1
-        imageView.image = image.image
+        imageView.image = image
         shownURL = url
+        shownRequest = nil
         showsPlaceholder = true
+        showsPreview = isPreview
+        placeholderTone = request?.tone ?? .white
+        fitImage()
         applyFrameColor()
     }
 
-    private func present(_ image: DecodedImage, url: URL, fade: Bool) {
-        spinnerTask?.cancel()
-        spinnerTask = nil
-        spinner.stopAnimating()
+    private func present(_ image: DecodedImage, as request: ImageRequest?, url: URL, fade: Bool) {
+        stopSpinner()
         shownFailure = nil
         imageView.image = image.image
         shownURL = url
+        shownRequest = request
         showsPlaceholder = false
+        showsPreview = false
+        fitImage()
         applyFrameColor()
         if fade && !UIAccessibility.isReduceMotionEnabled {
             imageView.alpha = 0
@@ -376,14 +495,17 @@ final class PageImageView: UIView {
     private func showFailure(_ failure: PageFailure) {
         // A thumbnail is not the page: the frame empties and gets the ⚠ +
         // 再読み込み, or the reader could not tell a failed page from a
-        // coarse one.
-        if showsPlaceholder { clearImage() }
+        // coarse one. Its preview stays: it is all there is to read, and
+        // the ⚠ goes on top of it.
+        if showsPlaceholder, !showsPreview { clearImage() }
         self.failure = failure
-        spinnerTask?.cancel()
-        spinnerTask = nil
-        spinner.stopAnimating()
-        // A stand-in of this page may stay; only an empty frame gets the ⚠.
-        guard shownURL == nil else { return }
+        stopSpinner()
+        if shownURL == nil, let url = request?.url, let preview = preview?() {
+            presentPlaceholder(preview, url: url, isPreview: true)
+        }
+        // A stand-in of this page may stay; only a frame without the page's
+        // own pixels gets the ⚠.
+        guard shownURL == nil || showsPreview else { return }
         shownFailure = failure
     }
 
@@ -392,21 +514,64 @@ final class PageImageView: UIView {
         imageView.image = nil
         imageView.alpha = 1
         shownURL = nil
+        shownRequest = nil
         showsPlaceholder = false
+        showsPreview = false
         failure = nil
         shownFailure = nil
         applyFrameColor()
     }
 
+    /// A preview is a few hundred pixels, each side rounded: fitted, it
+    /// would leave a hairline of the frame along one edge that the page
+    /// then covers. One that is clearly of another shape than the frame
+    /// (the page's size is not known yet) is not stretched.
+    static func isPreview(_ size: CGSize, shapedLike frame: CGSize) -> Bool {
+        guard size.height > 0, frame.height > 0 else { return false }
+        let ratio = frame.width / frame.height
+        return abs(size.width / size.height - ratio) <= ratio * previewShapeTolerance
+    }
+
+    private func fitImage() {
+        if request?.target.piece != nil {
+            // Pieces must meet: not even a hair of the frame may show between.
+            imageView.contentMode = .scaleToFill
+        } else if showsPreview, let size = imageView.image?.size,
+                  Self.isPreview(size, shapedLike: bounds.size) {
+            imageView.contentMode = .scaleToFill
+        } else {
+            imageView.contentMode = .scaleAspectFit
+        }
+    }
+
     /// The frame (slightly lighter than the reader background) marks where
     /// the page will land until its bitmap covers it.
     private func applyFrameColor() {
-        backgroundColor = shownURL == nil ? frameColor : .clear
-        var white: CGFloat = 0
-        var alpha: CGFloat = 0
-        let light = frameColor.getWhite(&white, alpha: &alpha) && white > 0.5
-        spinner.color = light ? .darkGray : .lightGray
-        failureNumber.textColor = UIColor(white: light ? 0.15 : 0.9, alpha: 1)
-        failureMessage.textColor = UIColor(white: light ? 0.3 : 0.75, alpha: 1)
+        backgroundColor = shownURL == nil && backdrop == nil ? frameColor : .clear
+        layer.contents = shownURL == nil ? backdrop?.image.cgImage : nil
+        layer.contentsRect = backdrop?.part ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let words = Self.wordColor(on: frameColor)
+        spinner.color = words.withAlphaComponent(0.67)
+        failureNumber.textColor = words
+        failureMessage.textColor = words
+        retryButton.configuration?.baseForegroundColor = words
+        retryButton.configuration?.background.strokeColor = words.withAlphaComponent(0.5)
+        // Over a preview, whose colours can be any, the words bring the
+        // ground they are made for.
+        let isOverPreview = showsPreview || backdrop != nil
+        failureStack.backgroundColor = isOverPreview ? frameColor.withAlphaComponent(0.88) : nil
+        failureStack.directionalLayoutMargins = isOverPreview
+            ? NSDirectionalEdgeInsets(top: 14, leading: 14, bottom: 14, trailing: 14) : .zero
+        if isShowingFailure { setNeedsLayout() }
+    }
+
+    /// Black or white, whichever is further from `ground`. Night paper lies
+    /// so far between the two that any grey would be too close to it.
+    static func wordColor(on ground: UIColor) -> UIColor {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        guard ground.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return .white }
+        let luminance = 0.2126 * pow(red, 2.2) + 0.7152 * pow(green, 2.2) + 0.0722 * pow(blue, 2.2)
+        // Where black and white stand out equally (WCAG contrast).
+        return luminance > 0.18 ? .black : .white
     }
 }
