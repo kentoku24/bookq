@@ -179,6 +179,11 @@ final class ReaderSession {
     /// The reader has turned a page itself (C12/C15). Automatic moves,
     /// offer/return taps, rotation and spread regrouping do not count.
     @ObservationIgnored private var hasUserTurned = false
+    /// The current place came only from another device's position (a C12
+    /// follow or its offer). Merely closing there must not rewrite a newer
+    /// place the reader had reached meanwhile; the first deliberate page
+    /// change — or a deliberate return — makes saving eligible again.
+    @ObservationIgnored private var saveWithheldForSyncJump = false
     /// C12 follows once; a later newer position is only offered.
     @ObservationIgnored private var followedOnce = false
     /// Turns since the current offer appeared (C20).
@@ -901,12 +906,21 @@ final class ReaderSession {
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
                       isJump: Bool = false, userTurn: Bool = true, saves: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
-        let oldSpread = currentSpread
+        let oldPage = currentIdx
         let targetPage = page ?? first
+        if !saves {
+            // Keep the explicit movement this jump is leaving: its debounce
+            // reads the counter when it fires, which would otherwise be the
+            // offered/automatic page instead of where the reader had got to.
+            flushArmedPosition()
+        }
         applyPosition(spread: s, page: targetPage, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
-        if userTurn, s != oldSpread {
-            noteUserTurn(forward: s > oldSpread)
+        // Jumps can choose an exact page inside the spread already shown
+        // (the overview can; the scrubber resolves to spread starts). Judge
+        // the reader's movement by the page, not only by the face sliding.
+        if userTurn, targetPage != oldPage {
+            noteUserTurn(forward: targetPage > oldPage)
         }
         if saves {
             // The resume point follows the counter from the turn's start, as
@@ -917,7 +931,10 @@ final class ReaderSession {
         } else if let position = position(in: work) {
             // A move that is not the reader's own reading (C12 follow, an
             // offered page): it is already the stored position, not a new
-            // record (C13).
+            // record (C13). The record at the same leaf may meanwhile have
+            // advanced past the offer, so remember that this position is
+            // borrowed rather than judging only its timestamp on close.
+            saveWithheldForSyncJump = true
             noted = (position, deps.progress.entries[position.path]?.ts, false)
         }
         if let engine {
@@ -1257,6 +1274,7 @@ final class ReaderSession {
     /// taps, rotation and spread regrouping do not call this.
     private func noteUserTurn(forward: Bool) {
         hasUserTurned = true
+        saveWithheldForSyncJump = false
         if offer != nil {
             offerTurns += 1
             if offerTurns >= 9 {
@@ -1306,6 +1324,7 @@ final class ReaderSession {
                  userTurn: false, saves: true)
             // Going back is a deliberate move: record it now rather than
             // waiting out the turn debounce.
+            saveWithheldForSyncJump = false
             saveTask?.cancel()
             saveTask = nil
             saveNow()
@@ -1330,6 +1349,16 @@ final class ReaderSession {
     }
 
     // MARK: - Progress
+
+    /// Write the position an armed debounce would write, at once. Unlike
+    /// `flush()` this is a no-op without an armed save: merely opening at a
+    /// position is not made a record early, and no server push is forced.
+    private func flushArmedPosition() {
+        guard saveTask != nil else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        if !closed { saveNow() }
+    }
 
     /// Saves `saveDelay` after the first request of a burst. An armed save
     /// reads `currentIdx` when it fires, so a further turn or the landing
@@ -1357,7 +1386,8 @@ final class ReaderSession {
         // `currentIdx`, the page to resume on (a spread's first page after
         // a turn).
         let lastOnScreen = work.spreads[safe: work.spreadOf(currentIdx)]?.max() ?? currentIdx
-        guard let position = position(in: work), !isUnmoved(at: position) else { return }
+        guard let position = position(in: work),
+              !saveWithheldForSyncJump, !isUnmoved(at: position) else { return }
         if work.isCrossChapter {
             let info = work.chapterInfo(at: currentIdx)
             guard let chapter = work.chapters[safe: info.chapterIdx] else { return }
