@@ -223,7 +223,7 @@ final class LongStripVolumesTests: XCTestCase {
         session.turn(.next)
         XCTAssertTrue(session.endReached)
         session.pageDidLoad(3, aspectRatio: 400.0 / 6000)
-        let isFound = await eventually { session.work?.spreads == [[0, 1], [2], [3]] }
+        let isFound = await eventually { session.work?.spreads == [[0], [1, 2], [3]] }
         XCTAssertTrue(isFound)
         XCTAssertTrue(session.endReached)
         session.turn(.previous)

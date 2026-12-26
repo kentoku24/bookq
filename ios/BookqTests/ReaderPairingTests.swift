@@ -1,4 +1,5 @@
 import BookqCore
+import SwiftUI
 import UIKit
 import XCTest
 @testable import Bookq
@@ -540,6 +541,18 @@ final class ReaderPairingTests: XCTestCase {
             XCTAssertEqual(try entry("Book", in: app).isFinished, !isLater, "later: \(isLater)")
         }
 
+        // Also where the choice only adds the last page beside the one read.
+        let (adding, alone) = try await inTheMiddle(in: app)
+        try choose("4ページと5ページを組む", in: adding)
+        try choose("4ページだけ", in: adding)
+        app.progress.mergeRemote(path: "Book", page: 1, total: 5, ts: alone.ts + 1)
+        XCTAssertEqual(current(adding), [3])
+        try choose("4ページと5ページを組む", in: adding)
+        XCTAssertEqual(try entry("Book", in: app).page, 1)
+        adding.close()
+        XCTAssertEqual(try entry("Book", in: app).page, 3)
+        XCTAssertTrue(try entry("Book", in: app).isFinished)
+
         // It was read before: nothing is new, on any device.
         for goesOn in [true, false] {
             let (session, _) = try await inTheMiddle(in: app)
@@ -613,6 +626,33 @@ final class ReaderPairingTests: XCTestCase {
         }
     }
 
+    /// Where the reader followed another device to, a pair can be chosen, too:
+    /// that is no turn. The other device's record stays, and so does the way
+    /// back.
+    func testAChosenPairLeavesTheWayBack() async throws {
+        let server = PreviewServer([.init("Book", pages: 9)])
+        server.start()
+        withoutFacts()
+        let app = launch(server)
+        let session = await open("Book", in: app)
+        app.progress.mergeRemote(path: "Book", page: 4, total: 9, ts: 1_000)
+        XCTAssertEqual(current(session), [4, 5])
+        XCTAssertEqual(session.wayBack?.text, "Book 1ページへ戻る")
+        await settle(0.7)
+        let theirs = try entry("Book", in: app)
+        try choose("6ページと7ページを組む", in: session)
+        XCTAssertEqual(current(session), [5, 6])
+        XCTAssertEqual(session.wayBack?.text, "Book 1ページへ戻る")
+        session.flush()
+        XCTAssertEqual(try entry("Book", in: app), theirs)
+
+        session.goBack()
+        XCTAssertNil(session.wayBack)
+        XCTAssertEqual(session.currentIdx, 0)
+        session.close()
+        XCTAssertEqual(try entry("Book", in: app).page, 0)
+    }
+
     /// The last page came up beside the one being read, without any choice:
     /// on into the next chapter, the one before is read.
     func testLateFactsWithTheLastPageFinishTheChapter() async throws {
@@ -681,6 +721,27 @@ final class ReaderPairingTests: XCTestCase {
         XCTAssertTrue(session.chromeVisible)
         XCTAssertNil(session.openDrawer)
 
+        let spoken = try SpokenControls()
+        defer { spoken.end() }
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = UIWindow(windowScene: try XCTUnwrap(scene))
+        window.frame = CGRect(origin: .zero, size: Self.landscape)
+        window.rootViewController = UIHostingController(
+            rootView: ReaderChrome(session: session, onClose: {})
+                .environmentObject(ExternalDisplayStore()))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        /// The controls of the panel that can be used, by whether the pairs
+        /// are among them.
+        func offersPairs(_ expected: Bool) async -> Bool {
+            await eventually {
+                let names = spoken.controls(in: window).compactMap(\.label)
+                return names.contains("明るさ") && names.contains("見開きの組み") == expected
+            }
+        }
+        let isOff = await offersPairs(false)
+        XCTAssertTrue(isOff, "the end face covers the pages")
+
         pin(["Book/p03": .together])
         XCTAssertTrue(session.endReached)
         XCTAssertEqual(current(session), [3, 4])
@@ -689,6 +750,9 @@ final class ReaderPairingTests: XCTestCase {
         XCTAssertEqual(current(session), [3, 4])
         XCTAssertEqual(session.currentIdx, 4)
         XCTAssertGreaterThan(session.pairChoices.count, 1)
+        if !session.chromeVisible { session.toggleChrome() }
+        let isOn = await offersPairs(true)
+        XCTAssertTrue(isOn)
     }
 
     func testReopeningWithoutTheNetworkKeepsThePairs() async throws {

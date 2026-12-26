@@ -1297,11 +1297,12 @@ final class ReaderSession {
     /// this the page each was left at, often its last, would be lost.
     private func saveChaptersLeft(isJump: Bool, in work: ReaderWork) {
         // One jump after another is looking for a place, and who goes back
-        // the way they came has only looked in. Who stayed until the chapter
-        // was saved has seen the pages that came up since without a turn, but
-        // for the one nobody read: the reader leaves that by itself.
+        // the way they came has only looked in. Who stayed until the page was
+        // saved has also seen what came up beside it since — unless nobody
+        // has read here yet, and the reader leaves by itself.
         let isLook = isLeavingLook
         let wasSeen = isChapterSaved && !offers.mayFollow
+            && noted?.position == position(at: restingIdx, in: work)
         var pages = [restingIdx]
         if !isJump {
             let step = currentSpread > restingSpread ? 1 : -1

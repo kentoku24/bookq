@@ -166,6 +166,17 @@ final class ReaderModelTests: XCTestCase {
         }
     }
 
+    /// [0, 1][2] and, past the spacer 3, [4, 5].
+    func testWhichPagesShowTheEndOfTheirChapter() {
+        let two = ReaderWork.assemble(clickedPath: "w/01",
+                                      chapters: [chapter("01", "w/01", 3), chapter("02", "w/02", 2)],
+                                      pageMode: .spread)
+        XCTAssertEqual(two.images.indices.filter(two.showsChapterEnd(at:)), [2, 4, 5])
+        XCTAssertFalse(two.showsChapterEnd(at: 9))
+        let one = ReaderWork.assemble(clickedPath: "b", chapters: [chapter("b", "b", 3)], pageMode: .single)
+        XCTAssertEqual(one.images.indices.filter(one.showsChapterEnd(at:)), [2])
+    }
+
     func testChapterInfoLocalIndex() {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),

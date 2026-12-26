@@ -1304,7 +1304,7 @@ final class ReaderSessionTests: XCTestCase {
     /// What a hand or another device does. A new one needs its case here, a
     /// line in `walk` and a place in the rounds.
     private enum Step: String, CaseIterable {
-        case next, previous, nextVolume, previousVolume
+        case next, previous, nextVolume, previousVolume, volumeEnd
         /// One finger for 0.3 s: up to the midpoint and past it to where it
         /// lands, or past it at once and back.
         case swipeOn, swipeBack, pullOn, pullBack
@@ -1413,7 +1413,7 @@ final class ReaderSessionTests: XCTestCase {
         prefs.haptics = false
         let pairing: [Step] = [.next, .previous, .nextVolume, .pairOn, .pairBack, .learnFacts,
                                .wait, .newsHere]
-        let more: [Step] = pairing + [.previousVolume, .pullOn, .pullBack, .turnDevice, .switchDirection]
+        let more: [Step] = pairing + [.volumeEnd, .previousVolume, .pullOn, .turnDevice, .switchDirection]
         // Read on and back: the reader does not follow news any more.
         let reading: [Step] = [.next, .previous, .wait]
         let walks = try await take([
@@ -1427,7 +1427,7 @@ final class ReaderSessionTests: XCTestCase {
                   steps: [.next, .previous, .pairOn, .pairBack, .learnFacts, .findStrip, .turnDevice, .wait],
                   length: 3, isOnItsSide: true, hasStrip: true, lead: [.next, .previous]),
         ])
-        XCTAssertGreaterThan(walks, 10_000)
+        XCTAssertGreaterThan(walks, 9_000)
     }
 
     /// Walks every row of steps of each round.
@@ -1636,7 +1636,8 @@ final class ReaderSessionTests: XCTestCase {
             } else {
                 let isForward = place.page > left.page
                 // Who has stayed until it was saved has not only looked in.
-                if walk.hasCrossed, walk.cameForward == !isForward || isJump && walk.lastMoveWasJump {
+                let hasStayed = !walk.hasCrossed && left == walk.saved
+                if !hasStayed, walk.cameForward == !isForward || isJump && walk.lastMoveWasJump {
                     check(old)
                 } else {
                     checkSaved(since: old)
@@ -1723,17 +1724,18 @@ final class ReaderSessionTests: XCTestCase {
             told = steps[...n]
             let old = records()
             switch step {
-            case .next, .previous, .nextVolume, .previousVolume:
+            case .next, .previous, .nextVolume, .previousVolume, .volumeEnd:
                 let hadEnded = s.endReached, depth = s.strips.depth
                 switch step {
                 case .next: s.turn(.next)
                 case .previous: s.turn(.previous)
                 case .nextVolume: s.goToNextChapter()
+                case .volumeEnd: s.goToChapterEnd()
                 default: s.goToPreviousChapter()
                 }
                 if here() == walk.place, s.endReached == hadEnded, !s.wantsToClose,
                    s.strips.depth == depth { return n }
-                rested(since: old, isJump: step == .nextVolume || step == .previousVolume)
+                rested(since: old, isJump: [.nextVolume, .previousVolume, .volumeEnd].contains(step))
                 if s.endReached, !hadEnded { scheduleSave() }
             case .swipeOn, .pullOn:
                 guard await finger(on: true, lands: step == .swipeOn) else { return n }

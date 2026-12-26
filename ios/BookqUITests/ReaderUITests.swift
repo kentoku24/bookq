@@ -253,7 +253,7 @@ final class ReaderUITests: XCTestCase {
 
     /// The chapter jumps work from the panel upright and on the side, where
     /// a phone had none before.
-    func testChapterButtonsAndCoverToggleWorkFromThePanel() throws {
+    func testChapterButtonsWorkFromThePanel() throws {
         try startOver()
         for path in ["Series", "Series/x-chapters", "Series/x-chapters/a"] {
             app.assertExists(tile(path), within: 60)
