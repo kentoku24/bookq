@@ -1463,12 +1463,12 @@ final class ReaderSession {
         }
         pageHold = nil
         guard let work else { return }
-        let leaves = leavesNearby(in: work).filter { !volumes.isOpen($0) }
+        let leaves = leavesNearby(in: work).filter { !volumes.isOpen($0.leaf, withPreviews: $0.isNext) }
         guard !leaves.isEmpty else { return }
         // Not from here: this also runs while the engine lays out.
         Task { [weak self] in
             guard let self, !self.closed else { return }
-            for leaf in leaves { self.volumes.warm(leaf) }
+            for (leaf, isNext) in leaves { self.volumes.warm(leaf, withPreviews: isNext) }
         }
     }
 
@@ -1476,17 +1476,17 @@ final class ReaderSession {
     /// own, and what the server knows about their pages has to be here before
     /// these are seen, or they change their size on screen: the next chapter,
     /// or the volume that has come to the shelf since (`goOn`), and the one
-    /// before while its pages are near.
-    private func leavesNearby(in work: ReaderWork) -> [String] {
+    /// before while its pages are near: of that one only the facts.
+    private func leavesNearby(in work: ReaderWork) -> [(leaf: String, isNext: Bool)] {
         let near = prefetchPages, chapter = work.chapterInfo(at: currentIdx).chapterIdx
-        var leaves: [String] = []
+        var leaves: [(leaf: String, isNext: Bool)] = []
         if let next = work.nextChapterFirstPage(after: currentIdx) {
-            leaves.append(work.images[next].folder)
+            leaves.append((work.images[next].folder, true))
         } else if let last = work.chapters.last, let end = work.spreads.last?.first, near.contains(end) {
-            leaves += order.chapters(after: last.fullPath).prefix(1).map(\.fullPath)
+            leaves += order.chapters(after: last.fullPath).prefix(1).map { ($0.fullPath, true) }
         }
         if let before = near.first(where: { work.chapterInfo(at: $0).chapterIdx < chapter }) {
-            leaves.append(work.images[before].folder)
+            leaves.append((work.images[before].folder, false))
         }
         return leaves
     }

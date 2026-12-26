@@ -113,7 +113,8 @@ final class LongStripReaderTests: XCTestCase {
         (0.5 + (height * 10).rounded(.down)) / 10
     }
 
-    private static func drawing(_ size: CGSize) -> Data {
+    /// `hasSides`: the outer fifths of each row have the opposite grey.
+    private static func drawing(_ size: CGSize, hasSides: Bool = false) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -121,8 +122,13 @@ final class LongStripReaderTests: XCTestCase {
         return renderer.jpegData(withCompressionQuality: 0.8) { ctx in
             for band in 0..<10 {
                 UIColor(white: grey(at: (CGFloat(band) + 0.5) / 10), alpha: 1).setFill()
-                ctx.fill(CGRect(x: 0, y: size.height * CGFloat(band) / 10,
-                                width: size.width, height: size.height / 10))
+                let row = CGRect(x: 0, y: size.height * CGFloat(band) / 10,
+                                 width: size.width, height: size.height / 10)
+                ctx.fill(row)
+                guard hasSides else { continue }
+                UIColor(white: 1 - grey(at: (CGFloat(band) + 0.5) / 10), alpha: 1).setFill()
+                let (left, rest) = row.divided(atDistance: size.width / 5, from: .minXEdge)
+                ctx.cgContext.fill([left, rest.divided(atDistance: size.width / 5, from: .maxXEdge).slice])
             }
         }
     }
@@ -208,11 +214,12 @@ final class LongStripReaderTests: XCTestCase {
         controller.currentStripView?.offset
     }
 
-    private func gray(of image: UIImage?, atRow share: CGFloat) -> CGFloat? {
+    private func gray(of image: UIImage?, atRow share: CGFloat, column: CGFloat = 0.5) -> CGFloat? {
         guard let cg = image?.cgImage else { return nil }
         let row = min(Int(CGFloat(cg.height) * share), cg.height - 1)
         var pixel: [UInt8] = [0, 0, 0, 0]
-        guard let part = cg.cropping(to: CGRect(x: cg.width / 2, y: row, width: 1, height: 1)),
+        let x = min(Int(CGFloat(cg.width) * column), cg.width - 1)
+        guard let part = cg.cropping(to: CGRect(x: x, y: row, width: 1, height: 1)),
               let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
                                       bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
@@ -708,7 +715,7 @@ final class LongStripReaderTests: XCTestCase {
     /// two together never take more memory than the page may.
     func testWhatIsOnScreenStaysUntilTheNewPiecesAreThere() async throws {
         let tall = CGSize(width: 1600, height: 20000)
-        pages[Self.name(0)] = Self.drawing(tall)
+        pages[Self.name(0)] = Self.drawing(tall, hasSides: true)
         let facts = try await keptFacts(of: "Cut", [tall])
         let (session, controller) = try await open([tall], as: "Cut", facts: facts)
         // Well above the middle: there the page lies the same either way.
@@ -739,8 +746,15 @@ final class LongStripReaderTests: XCTestCase {
                 // margin that nobody has drawn yet.
                 guard abs(place * 10 - (place * 10).rounded()) > 0.03 else { continue }
                 rows += 1
-                XCTAssertEqual(try XCTUnwrap(gray(of: screen, atRow: y / view.bounds.height)),
-                               Self.grey(at: place), accuracy: 0.02, "\(what): \(y) down the screen")
+                // On both sides of where the page changes its grey.
+                for across in [0.17, 0.23, 0.5, 0.77, 0.83] {
+                    let column = (across - now.layout.crop.x) / now.layout.crop.width
+                    let grey = Self.grey(at: place)
+                    XCTAssertEqual(try XCTUnwrap(gray(of: screen, atRow: y / view.bounds.height,
+                                                      column: column)),
+                                   (0.2...0.8).contains(across) ? grey : 1 - grey, accuracy: 0.02,
+                                   "\(what): \(y) down the screen, \(across) across the page")
+                }
             }
             XCTAssertGreaterThan(rows, 20, what)
 

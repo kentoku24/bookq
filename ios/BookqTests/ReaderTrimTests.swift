@@ -1022,6 +1022,32 @@ final class ReaderTrimTests: XCTestCase {
         }
     }
 
+    /// Nor is it when its margins go or come back.
+    func testAFailedPageIsNotAskedForWhenItsMarginsGo() async throws {
+        let (server, app) = launch()
+        server.set("/view/Book/p00.jpg", .unreachable)
+        let reading = try await open(server, app)
+        let hasFailed = await eventually { (try? reading.view(0))?.isShowingFailure == true }
+        XCTAssertTrue(hasFailed)
+        func asks() -> Int { server.pageRequests.filter { $0 == "/view/Book/p00.jpg" }.count }
+        assert(try reading.view(0).request?.target.crop, is: Self.sides, "failed")
+        for isOn in [false, true] {
+            reading.session.setTrimsMargins(isOn)
+            let view = try reading.view(0)
+            assert(view.request?.target.crop, is: isOn ? Self.sides : .whole, "\(isOn)")
+            XCTAssertTrue(view.isShowingFailure, "\(isOn)")
+            XCTAssertFalse(view.isLoading, "\(isOn)")
+            await settle()
+            XCTAssertEqual(asks(), 1, "\(isOn): asked for again")
+        }
+
+        server.set("/view/Book/p00.jpg", .image(TestPicture.fields(size: Self.pageSize)))
+        ImageRetry.shared.networkReturned()
+        let isUp = await eventually(within: 20) { reading.isDrawn(0) }
+        XCTAssertTrue(isUp, reading.state(0))
+        XCTAssertEqual(asks(), 2)
+    }
+
     // MARK: - Two windows
 
     private func pageViews(of url: URL?, in view: UIView) -> [PageImageView] {
