@@ -207,6 +207,18 @@ public enum PagerSpring {
     public static let restDistance: Double = 0.5
     /// …and slower than this (pt/s).
     public static let restSpeed: Double = 20
+    /// Spreads a turn slides across at most.
+    public static let maxSlide: Double = 2
+
+    /// Where the strip at spread position `position` sets out from for
+    /// `target`: from where it is, or — farther away than `maxSlide` — from
+    /// the spread next to the target, so that a jump does not stream every
+    /// page in between past the reader.
+    public static func start(from position: Double, to target: Int) -> Double {
+        let distance = Double(target) - position
+        guard abs(distance) > maxSlide else { return position }
+        return Double(target) - (distance > 0 ? 1 : -1)
+    }
 
     public struct State: Equatable, Sendable {
         /// Strip offset minus the target spread's offset (pt).

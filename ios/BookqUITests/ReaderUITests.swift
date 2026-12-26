@@ -458,6 +458,118 @@ final class ReaderUITests: XCTestCase {
                          "the second pair's slides did not come to rest (\(String(describing: element("readerPager").value)))")
     }
 
+    /// Series/x-rapid/a (8 pages) on its first page, whatever a test before
+    /// left on the server. Launched again after the server forgot: the app
+    /// may have fetched its positions already.
+    private func openRapidReader(extraArguments: [String] = []) throws {
+        try fromServer("the server forgets") { try await Server.forget() }
+        app.terminate()
+        UITestSupport.launch(app, extraArguments: extraArguments)
+        for path in ["Series", "Series/x-rapid", "Series/x-rapid/a"] {
+            app.assertExists(tile(path), within: 60)
+            tile(path).tap()
+        }
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+        expectCounter("1 / 8")
+    }
+
+    private func point(_ x: CGFloat, _ y: CGFloat = 0.5) -> CGPoint {
+        let frame = app.frame
+        return CGPoint(x: frame.width * x, y: frame.height * y)
+    }
+
+    /// Five taps 0.12 s apart — far faster than XCUITest's own — turn five
+    /// pages, and five on the other side turn them back.
+    func testFiveRapidTapsAdvanceFivePages() throws {
+        try openRapidReader()
+        try Fingers.drum([point(0.1)], count: 5, every: 0.12).perform()
+        expectCounter("6 / 8")
+        try Fingers.drum([point(0.9)], count: 5, every: 0.12).perform()
+        expectCounter("1 / 8")
+    }
+
+    /// Two thumbs on the glass at once: each counts when it lifts, five in
+    /// all. (`UITapGestureRecognizer` takes two for one two-finger touch and
+    /// drops both.) The first finger lifting first, as thumbs do in turn,
+    /// is beyond XCTest (`Fingers`):
+    /// `ReaderPagerControllerTests/testDrummingThumbsTurnAPageAtEveryLift`.
+    func testOverlappingFingersCountEachTap() throws {
+        try openRapidReader()
+        let upper = point(0.1, 0.4), lower = point(0.1, 0.6)
+        try Fingers(touches: [
+            .init(from: upper, to: nil, down: 0, up: 0.16),
+            .init(from: lower, to: nil, down: 0, up: 0.08),
+            .init(from: upper, to: nil, down: 0.24, up: 0.40),
+            .init(from: lower, to: nil, down: 0.24, up: 0.32),
+            .init(from: upper, to: nil, down: 0.48, up: 0.56),
+        ]).perform()
+        expectCounter("6 / 8")
+    }
+
+    /// A tap on the strip that a swipe has sent on its way turns one page
+    /// further than the swipe, and slides there.
+    func testTapDuringASwipeTurnsOneMore() throws {
+        try openRapidReader(extraArguments: ["-uitestTurnProbe"])
+        try Fingers(touches: [
+            .init(from: point(0.3), to: point(0.8), down: 0, up: 0.15),
+            .init(from: point(0.1), to: nil, down: 0.23, up: 0.27),
+        ]).perform()
+        expectCounter("3 / 8")
+        // The swipe's own landing is not counted there.
+        let slid = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND value CONTAINS %@", "readerPager", "slid:1")).firstMatch
+        app.assertExists(slid, within: 30,
+                         "the tap's turn did not slide (\(String(describing: element("readerPager").value)))")
+    }
+
+    /// The same with the strip still short of the midpoint, where the page
+    /// left behind fills more of the screen: a tap whose finger slips halts
+    /// it at once, about an eighth of the way.
+    func testTapThatCatchesASwipeEarlyTurnsOneMore() throws {
+        try openRapidReader()
+        let edge = point(0.1)
+        try Fingers(touches: [
+            .init(from: point(0.3), to: point(0.5), down: 0, up: 0.1),
+            .init(from: edge, to: CGPoint(x: edge.x + 6, y: edge.y), down: 0.12, up: 0.22),
+        ]).perform()
+        expectCounter("3 / 8")
+    }
+
+    /// Fingers that pinch do not tap, even one that never moves: not in the
+    /// zone that turns the page, not in the one that hides the controls.
+    func testPinchingFingersDoNotTap() throws {
+        try openRapidReader()
+        for (still, from, to) in [(0.15, 0.85, 0.70), (0.50, 0.90, 0.78)] {
+            try Fingers(touches: [
+                .init(from: point(still), to: nil, down: 0, up: 0.32),
+                .init(from: point(from), to: point(to), down: 0, up: 0.30),
+            ]).perform()
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            XCTAssertTrue(counter.exists, "the controls went away (still at \(still))")
+            XCTAssertEqual(counter.label, "1 / 8", "still at \(still)")
+            XCTAssertFalse(element("readerOverview").exists)
+        }
+    }
+
+    /// A finger that slowly drags the page a little and lets go puts it back.
+    /// That is no tap — which would turn the other way here — from 8 pt of
+    /// the page's own travel on; it follows 10 pt behind the finger.
+    func testSlowDragIsATapOnlyWhileThePageStaysPut() throws {
+        try openRapidReader()
+        try Fingers.drum([point(0.1)], count: 1, every: 1).perform()
+        expectCounter("2 / 8")
+        func drag(_ distance: CGFloat) throws {
+            let from = point(0.8)
+            try Fingers(touches: [.init(from: from, to: CGPoint(x: from.x + distance, y: from.y),
+                                        down: 0, up: 0.35)]).perform()
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+        }
+        try drag(19)
+        expectCounter("2 / 8")
+        try drag(12)
+        expectCounter("1 / 8")
+    }
+
     /// The middle page of three holds no picture. The book says so in its
     /// place and reads on.
     func testAnUnreadablePageDoesNotStopTheBook() throws {
@@ -799,5 +911,204 @@ final class ReaderUITests: XCTestCase {
         app.assertExists(overview, within: 10, "Shift+G did not open the overview")
         app.typeKey("g", modifierFlags: .shift)
         app.assertGone(overview, within: 10, "Shift+G did not close the overview")
+    }
+
+    // MARK: - Long pages
+
+    /// How deep in a long page the screen is, in percent, once `isRight`
+    /// says that is it.
+    private func waitForDepth(_ what: String, within seconds: TimeInterval = 20,
+                              file: StaticString = #filePath, line: UInt = #line,
+                              _ isRight: (Int) -> Bool) -> Int {
+        let deadline = Date().addingTimeInterval(seconds)
+        var value = ""
+        repeat {
+            value = element("readerPager").value as? String ?? ""
+            if let depth = value.firstMatch(of: /(\d+)パーセント/).flatMap({ Int($0.1) }),
+               isRight(depth) {
+                return depth
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < deadline
+        app.attachUIState()
+        XCTFail("\(what): the page is at '\(value)'", file: file, line: line)
+        return -1
+    }
+
+    /// The reader on `Series/webtoon`, from the library or already open.
+    private func openWebtoon() {
+        let deadline = Date().addingTimeInterval(60)
+        while !tile("Series").exists, !counter.exists, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        guard !counter.exists else { return }
+        app.assertExists(tile("Series"), within: 5)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        for _ in 0..<10 where !tile("Series/webtoon").isHittable { app.swipeUp() }
+        app.assertExists(tile("Series/webtoon"), within: 5)
+        tile("Series/webtoon").tap()
+        app.assertExists(counter, within: 60, "reader never opened (counter missing)")
+    }
+
+    /// Whether white shows a quarter in from the left, `y` points down. The
+    /// panels of `Series/webtoon`'s long page are dark there.
+    private func isWhite(at y: CGFloat) -> Bool {
+        guard let screen = XCUIScreen.main.screenshot().image.cgImage else { return false }
+        let scale = CGFloat(screen.width) / app.frame.width
+        var pixel: [UInt8] = [0]
+        guard let point = screen.cropping(to: CGRect(
+                  x: CGFloat(screen.width) / 4, y: y * scale, width: 1, height: 1)),
+              let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
+                                      bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        context.draw(point, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return pixel[0] > 230
+    }
+
+    private func waitFor(_ what: String, within seconds: TimeInterval = 20,
+                         file: StaticString = #filePath, line: UInt = #line,
+                         _ isSo: () -> Bool) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !isSo() {
+            guard Date() < deadline else {
+                app.attachUIState()
+                return XCTFail(what, file: file, line: line)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+    }
+
+    /// A real finger is still down when its tap is judged. With the turn
+    /// animation off the page itself must move all the same, not only the
+    /// depth it is said to be at.
+    func testStepsMoveTheLongPageWithoutAnimation() throws {
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+        UITestSupport.launch(app, extraArguments: ["-bookq.reader.pageTurnAnimation", "<false/>"])
+        openWebtoon()
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        XCTAssertEqual(waitForDepth("the top") { $0 == 0 }, 0)
+        // The first gutter: rows 560 to 600 of a page 400 wide.
+        let gutter = app.frame.width * 580 / 400
+        waitFor("the page is not drawn") { isWhite(at: gutter) }
+
+        tap(atX: 0.15)
+        var depth = waitForDepth("a step down") { $0 > 0 }
+        waitFor("the page did not move") { !isWhite(at: gutter) }
+        // The server may tell of the gutters only now: the steps are other
+        // ones then, and the top is not always one away.
+        while depth > 0 {
+            tap(atX: 0.85)
+            depth = waitForDepth("back up") { $0 < depth }
+        }
+        waitFor("the page did not move back") { isWhite(at: gutter) }
+
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+    }
+
+    /// Real fingers slip as they tap, and tap again right after they have
+    /// stopped the page. UIKit calls that a drag, and says so only when the
+    /// step has set out: the page itself must still get there.
+    func testFingersThatSlipOrStopTheLongPageStillStep() throws {
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+        UITestSupport.launch(app)
+        openWebtoon()
+        tap(atX: 0.15)
+        XCTAssertEqual(waitForDepth("the top") { $0 == 0 }, 0)
+        // The first gutter: rows 560 to 600 of a page 400 wide.
+        let gutter = app.frame.width * 580 / 400
+        let next = point(0.15), previous = point(0.85)
+        func backToTheTop() {
+            var depth = waitForDepth("somewhere") { _ in true }
+            while depth > 0 {
+                tap(atX: 0.85)
+                depth = waitForDepth("back up") { $0 < depth }
+            }
+            waitFor("the page is not at its top") { isWhite(at: gutter) }
+        }
+        backToTheTop()
+
+        try Fingers(touches: [.init(from: next, to: CGPoint(x: next.x, y: next.y - 17),
+                                    down: 0, up: 0.3)]).perform()
+        _ = waitForDepth("a step down") { $0 > 0 }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertFalse(isWhite(at: gutter), "the page did not follow the finger that slipped")
+        backToTheTop()
+
+        // One finger slowly pulls the page up by an eightieth of it at most,
+        // and another taps meanwhile. The page goes where the tap sends it.
+        // They stay as far apart as they were, or it would be a pinch.
+        try Fingers(touches: [
+            .init(from: point(0.9, 0.55), to: point(0.9, 0.45), down: 0, up: 1),
+            .init(from: point(0.15, 0.525), to: nil, down: 0, up: 0.5),
+        ]).perform()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertGreaterThan(waitForDepth("a tap beside a drag") { _ in true }, 4)
+        XCTAssertFalse(isWhite(at: gutter))
+        backToTheTop()
+
+        // The tap that stops the page does no more; the one after it steps.
+        let flick = Fingers.Touch(from: point(0.5, 0.7), to: point(0.5, 0.45), down: 0, up: 0.1)
+        let stop = Fingers.Touch(from: previous, to: nil, down: 0.3, up: 0.34)
+        try Fingers(touches: [flick, stop]).perform()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertGreaterThan(waitForDepth("where it was stopped") { _ in true }, 0)
+        backToTheTop()
+        try Fingers(touches: [flick, stop, .init(from: previous, to: nil, down: 0.42, up: 0.46)]).perform()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertEqual(waitForDepth("back at the top") { $0 == 0 }, 0)
+        XCTAssertTrue(isWhite(at: gutter), "the page did not follow the second tap")
+
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+    }
+
+    /// The middle page of `Series/webtoon` is 400 x 6000: taps go down (and
+    /// up) it before they turn the page, and the app opens it again at the
+    /// height it was left at.
+    func testALongPageIsReadDownwardsAndRememberedHalfway() throws {
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
+        UITestSupport.launch(app)
+        openWebtoon()
+        expectCounter("1 / 3")
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        XCTAssertEqual(waitForDepth("the top") { $0 == 0 }, 0)
+
+        tap(atX: 0.15)
+        let one = waitForDepth("a step down") { $0 > 0 }
+        tap(atX: 0.15)
+        let two = waitForDepth("two steps down") { $0 > one }
+        expectCounter("2 / 3")
+        tap(atX: 0.85)
+        let back = waitForDepth("a step back up") { $0 < two }
+        expectCounter("2 / 3")
+        let isSaved = try fromServer("the position", within: 60) {
+            try await Server.waits("Series/webtoon", for: 1)
+        }
+        XCTAssertTrue(isSaved)
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        openWebtoon()
+        expectCounter("2 / 3")
+        XCTAssertEqual(waitForDepth("where it was left") { $0 == back }, back)
+
+        app.swipeUp()
+        _ = waitForDepth("moved on by a finger") { $0 > back }
+        expectCounter("2 / 3")
+        app.swipeRight()
+        expectCounter("3 / 3")
+        tap(atX: 0.85)
+        expectCounter("2 / 3")
+        XCTAssertGreaterThanOrEqual(waitForDepth("entered from its end") { $0 >= 60 }, 60)
+
+        app.terminate()
+        try fromServer("forgetting") { try await Server.forget() }
     }
 }

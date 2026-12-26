@@ -278,6 +278,124 @@ final class BookFactsStoreTests: XCTestCase {
         early.close("S/1")
     }
 
+    /// The reader crosses into the next chapter: it is the same volume, so
+    /// what was asked stands — also that there is no such volume.
+    func testTheNextChapterDoesNotAskAnew() async {
+        let parts = ["V/1", "V/2"].map { ["path": $0, "title": $0, "pages": 1] as [String: Any] }
+        let listed = StubURLProtocol.json(["works": [["id": "V", "title": "V", "books": [
+            ["path": "V", "label": "V", "kind": "volume", "pages": 2, "cover": "", "v": "",
+             "added": 1, "parts": parts] as [String: Any]]] as [String: Any], ["id": "W", "title": "W", "books": [
+            ["path": "W", "label": "W", "kind": "volume", "pages": 2, "cover": "", "v": "",
+             "added": 1] as [String: Any]]] as [String: Any]]])
+        let unfinished = StubURLProtocol.json([
+            "path": "V", "complete": false, "parts": parts,
+            "pages": ["1.jpg", "2.jpg"].map {
+                ["n": $0, "v": "1", "w": 0, "h": 0] as [String: Any]
+            }] as [String: Any])
+
+        _ = Server(works: [listed], book: [refused(404)])
+        let gone = store()
+        gone.open("V/1", onScreen: true)
+        let isRefused = await eventually { self.bookQueries.count == 1 }
+        XCTAssertTrue(isRefused)
+        await settle()
+        for (new, old) in [("V/2", "V/1"), ("V/1", "V/2")] {
+            gone.open(new, onScreen: true)
+            gone.close(old)
+            await settle()
+            XCTAssertEqual(bookQueries.count, 1, new)
+        }
+        gone.close("V/1")
+        gone.open("V/2", onScreen: true)
+        let isAskedAgain = await eventually { self.bookQueries.count == 2 }
+        XCTAssertTrue(isAskedAgain, "the next opening asks once more")
+        gone.close("V/2")
+
+        StubURLProtocol.reset()
+        clock = ManualClock()
+        _ = Server(works: [listed], book: [unfinished])
+        let store = store()
+        // As with books opened from one another: the next reader is up
+        // before the last one closes.
+        let readers = (0..<3).map { _ in ReaderVolumes(facts: store, previews: nil) }
+        readers[0].read("V/1")
+        let isWaiting = await eventually { self.bookQueries.count == 2 && self.clock.sleeping == 1 }
+        XCTAssertTrue(isWaiting, "\(bookQueries)")
+        readers[1].read("V/2")
+        readers[0].close()
+        await settle()
+        XCTAssertEqual(bookQueries.count, 2, "the question was called off and asked anew")
+        XCTAssertEqual(clock.sleeping, 1)
+
+        // Into another volume: nothing holds on to the one that was left.
+        readers[2].read("W")
+        readers[1].close()
+        let hasMovedOn = await eventually {
+            self.bookQueries.last?.contains("path=W") == true && self.clock.sleeping == 1
+        }
+        XCTAssertTrue(hasMovedOn, "\(bookQueries)")
+        await settle()
+        XCTAssertEqual(clock.sleeping, 1, "somebody still waits to ask about V")
+        let before = bookQueries.count
+        clock.advance(by: 60)
+        let goesOn = await eventually {
+            self.bookQueries.count > before && self.clock.sleeping == 1
+        }
+        XCTAssertTrue(goesOn, "\(bookQueries)")
+        await settle()
+        for query in bookQueries.dropFirst(before) {
+            XCTAssertTrue(query.contains("path=W"), query)
+        }
+        readers[2].close()
+        let hasStopped = await eventually { self.clock.sleeping == 0 }
+        XCTAssertTrue(hasStopped)
+    }
+
+    /// One reader goes on into another volume. The server is no longer asked
+    /// to hold its answer about the one it left, only every two seconds; both
+    /// stop when the book closes.
+    func testTheVolumeThatWasLeftIsAskedAboutNowAndThen() async {
+        _ = Server(works: [works("V", "W")], book: [book("V", complete: false, width: 0)])
+        let store = store()
+        let reader = ReaderVolumes(facts: store, previews: nil)
+        func queries(_ book: String) -> [String] { bookQueries.filter { $0.contains("path=\(book)") } }
+        func areAsked(_ v: Int, _ w: Int, asleep: Int) async -> Bool {
+            let areThey = await eventually {
+                queries("V").count == v && queries("W").count == w && self.clock.sleeping == asleep
+            }
+            await settle()
+            return areThey && queries("V").count == v && queries("W").count == w
+        }
+
+        // The answers come at once, so there is a second between them.
+        reader.read("V")
+        let isRead = await areAsked(2, 0, asleep: 1)
+        XCTAssertTrue(isRead, "\(bookQueries)")
+        XCTAssertTrue(queries("V")[1].contains("wait="))
+        reader.read("W")
+        let isLeft = await areAsked(2, 2, asleep: 2)
+        XCTAssertTrue(isLeft, "\(bookQueries)")
+
+        clock.advance(by: 1)
+        let first = await areAsked(3, 3, asleep: 2)
+        XCTAssertTrue(first, "\(bookQueries)")
+        clock.advance(by: 1)
+        let onlyW = await areAsked(3, 4, asleep: 2)
+        XCTAssertTrue(onlyW, "\(bookQueries)")
+        clock.advance(by: 1)
+        let both = await areAsked(4, 5, asleep: 2)
+        XCTAssertTrue(both, "\(bookQueries)")
+        XCTAssertFalse(queries("V")[2...].contains { $0.contains("wait=") }, "\(bookQueries)")
+        XCTAssertTrue(queries("W")[1...].allSatisfy { $0.contains("wait=") }, "\(bookQueries)")
+
+        reader.close()
+        let haveStopped = await eventually { self.clock.sleeping == 0 }
+        XCTAssertTrue(haveStopped)
+        clock.advance(by: 60)
+        let none = await areAsked(4, 5, asleep: 0)
+        XCTAssertTrue(none, "\(bookQueries)")
+    }
+
     // MARK: - Hidden volumes
 
     func testAHiddenVolumeIsFoundOnlyWhileAllAreShown() async {

@@ -23,7 +23,7 @@ struct ReaderEndLayer: View {
 }
 
 /// The face after the last volume. It covers the pager and takes the same
-/// taps and swipes.
+/// taps and swipes (`ReaderEndElement`).
 private struct ReaderEndFace: View {
     let session: ReaderSession
     let ending: ReadingOrder.Ending
@@ -38,13 +38,9 @@ private struct ReaderEndFace: View {
                     // low screen, and of the 札 at the top.
                     .position(x: size.width / 2, y: size.height * 0.4)
                     .background(session.prefs.background.color)
-                    .contentShape(Rectangle())
-                    .onTapGesture { tapped(at: $0.x / max(size.width, 1)) }
-                    .gesture(DragGesture().onEnded { released($0, width: size.width) })
             }
             .accessibilityHidden(true)
             ReaderEndElement(session: session, words: ending.lines.joined(separator: "。"))
-                .allowsHitTesting(false)
         }
         .ignoresSafeArea()
         .onAppear { AccessibilityNotification.ScreenChanged().post() }
@@ -69,30 +65,9 @@ private struct ReaderEndFace: View {
         // As the panel: larger text would run under it.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
-
-    /// The zones of the page. The middle one shows the controls.
-    private func tapped(at frac: CGFloat) {
-        session.turn(tapIntent(frac: Double(frac), tapForwardLeft: session.prefs.tapForwardLeft,
-                               zoomed: false))
-    }
-
-    /// The pager's rule for a released swipe, with the face as the spread
-    /// after the last one.
-    private func released(_ drag: DragGesture.Value, width: CGFloat) {
-        guard abs(drag.translation.width) > abs(drag.translation.height) else { return }
-        let strip = PagerStrip(count: 2, pitch: width, direction: session.prefs.direction)
-        let start = strip.offsetX(of: 1), end = start - drag.translation.width
-        if strip.releaseLeavesBook(startOffsetX: start, offsetX: end, velocityX: -drag.velocity.width) {
-            session.turn(.next)
-        } else if strip.releaseSpread(startOffsetX: start, offsetX: end,
-                                      velocityX: -drag.velocity.width) == 0 {
-            session.turn(.previous)
-        }
-    }
 }
 
-/// What VoiceOver has of the face: one element, turned from the way the pager
-/// is (`PagerScrollView`), down to three fingers going the same way.
+/// What the face has for fingers and for VoiceOver.
 private struct ReaderEndElement: UIViewRepresentable {
     let session: ReaderSession
     let words: String
@@ -103,12 +78,25 @@ private struct ReaderEndElement: UIViewRepresentable {
         view.accessibilityLabel = words
     }
 
-    final class ElementView: UIView {
+    /// One element, turned from the way the pager is (`PagerScrollView`), down
+    /// to three fingers going the same way. Its taps are counted as the
+    /// pager's: of two drumming thumbs none may be missed, or the drumming
+    /// would seem to pause (`ReaderEnd`).
+    final class ElementView: UIView, UIGestureRecognizerDelegate {
         private let session: ReaderSession
+        private let tapRecognizer = FingerTapRecognizer()
+        private let panRecognizer = UIPanGestureRecognizer()
 
         init(session: ReaderSession) {
             self.session = session
             super.init(frame: .zero)
+            tapRecognizer.onTap = { [weak self] in self?.tapped(landed: $0, lifted: $1) }
+            panRecognizer.addTarget(self, action: #selector(dragged))
+            panRecognizer.maximumNumberOfTouches = 1
+            for recognizer in [tapRecognizer, panRecognizer] {
+                recognizer.delegate = self
+                addGestureRecognizer(recognizer)
+            }
             isAccessibilityElement = true
             accessibilityIdentifier = "readerEndFace"
             accessibilityTraits = [.staticText, .adjustable]
@@ -122,6 +110,40 @@ private struct ReaderEndElement: UIViewRepresentable {
 
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+        /// The zones of the page. The middle one shows the controls.
+        private func tapped(landed: CGPoint, lifted: CGPoint) {
+            guard !panRecognizer.isFlicked(along: \.x, byFingerAt: lifted, in: self) else { return }
+            session.turn(tapIntent(frac: Double(landed.x / max(bounds.width, 1)),
+                                   tapForwardLeft: session.prefs.tapForwardLeft, zoomed: false))
+        }
+
+        @objc private func dragged(_ pan: UIPanGestureRecognizer) {
+            let moved = pan.translation(in: self)
+            if hypot(moved.x, moved.y) > ReaderPagerController.tapSlop {
+                tapRecognizer.fingerDragged(at: pan.location(in: self))
+            }
+            if pan.state == .ended { released(moved, velocity: pan.velocity(in: self)) }
+        }
+
+        /// The pager's rule for a released swipe, with the face as the spread
+        /// after the last one.
+        private func released(_ moved: CGPoint, velocity: CGPoint) {
+            guard abs(moved.x) > abs(moved.y) else { return }
+            let strip = PagerStrip(count: 2, pitch: bounds.width, direction: session.prefs.direction)
+            let start = strip.offsetX(of: 1), end = start - moved.x
+            if strip.releaseLeavesBook(startOffsetX: start, offsetX: end, velocityX: -velocity.x) {
+                session.turn(.next)
+            } else if strip.releaseSpread(startOffsetX: start, offsetX: end,
+                                          velocityX: -velocity.x) == 0 {
+                session.turn(.previous)
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
 
         override func accessibilityIncrement() { session.turn(.next) }
 

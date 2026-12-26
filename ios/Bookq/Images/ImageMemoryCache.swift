@@ -78,6 +78,8 @@ final class ImageMemoryCache: @unchecked Sendable {
         switch target {
         case .fit(let width, let height): return "\(urlKey) fit:\(width)x\(height)" as NSString
         case .original: return "\(urlKey) original" as NSString
+        case .piece(let piece, let width):
+            return "\(urlKey) piece:\(piece.index)/\(piece.count)x\(width)" as NSString
         }
     }
 
@@ -145,8 +147,13 @@ final class ImageMemoryCache: @unchecked Sendable {
         }
     }
 
-    /// Exact hit, else the smallest cached decode of the same URL that
-    /// still covers the request.
+    func remove(_ request: ImageRequest) {
+        cache(for: request.url).removeObject(
+            forKey: Self.key(request.url.absoluteString, request.target))
+    }
+
+    /// Exact hit, else the smallest cached decode of the same URL (and the
+    /// same part of the page) that still covers the request.
     func covering(_ request: ImageRequest) -> DecodedImage? {
         let urlKey = request.url.absoluteString
         let cache = cache(for: request.url)
@@ -156,7 +163,8 @@ final class ImageMemoryCache: @unchecked Sendable {
             return exact.image
         }
         var best: DecodedImage?
-        for target in targets where target != request.target {
+        for target in targets
+        where target != request.target && target.piece == request.target.piece {
             guard let entry = cache.object(forKey: Self.key(urlKey, target)),
                   entry.version == version,
                   entry.image.covers(request.target) else { continue }
@@ -166,13 +174,13 @@ final class ImageMemoryCache: @unchecked Sendable {
         return best
     }
 
-    /// The most detailed cached decode of `url`, at any target.
+    /// The most detailed cached decode of `url`'s whole page, at any target.
     func largest(for url: URL) -> DecodedImage? {
         let urlKey = url.absoluteString
         let cache = cache(for: url)
         let (targets, version) = lookupState(urlKey)
         var best: DecodedImage?
-        for target in targets {
+        for target in targets where target.piece == nil {
             guard let entry = cache.object(forKey: Self.key(urlKey, target)),
                   entry.version == version else { continue }
             if let current = best, Self.area(current) >= Self.area(entry.image) { continue }

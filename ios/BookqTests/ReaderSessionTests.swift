@@ -1097,6 +1097,8 @@ final class ReaderSessionTests: XCTestCase {
         /// was there before (the one beside it, when there was none).
         case newsHere, newsThere
         case swipeOn, swipeBack
+        /// The very first page turns out to be a long strip.
+        case findStrip
     }
 
     /// What the records may do is told here from what was done, not from what
@@ -1125,18 +1127,30 @@ final class ReaderSessionTests: XCTestCase {
     /// Three short volumes, one of them a single page, and every row of steps,
     /// 0.3 s each: a volume only looked into or passed by keeps its record,
     /// the one the reader stays in or closes is the newest, and news from
-    /// another device stays until that volume is read on in here.
+    /// another device stays until that volume is read on in here. Going down
+    /// a long strip changes none of it.
     func testEveryWayThroughThreeVolumes() async throws {
         prefs.haptics = false
         let shelves = [["a": 2, "b": 1, "c": 3], ["a": 2, "b": 3, "c": 1]]
         // Four steps are taken without those that have a like: a swipe that
         // lands is a turn.
         let fewer: [Step] = [.next, .previous, .nextVolume, .pullOn, .pullBack, .turnDevice, .wait, .newsHere]
-        let rounds = shelves.flatMap { shelf in ["a", "b", "c"].map { (shelf, $0, Step.allCases, 3) } }
-            + [(shelves[0], "a", fewer, 4), (shelves[1], "a", fewer, 4), (shelves[1], "c", fewer, 4)]
+        let plain = Step.allCases.filter { $0 != .findStrip }
+        let withStrips = fewer + [.findStrip]
+        let rounds = shelves.flatMap { shelf in ["a", "b", "c"].map { (shelf, $0, plain, 3) } }
+            + [(shelves[0], "a", fewer, 4), (shelves[1], "a", fewer, 4), (shelves[1], "c", fewer, 4),
+               (shelves[0], "a", withStrips, 4), (shelves[1], "a", withStrips, 3),
+               (shelves[1], "b", withStrips, 3), (shelves[1], "c", withStrips, 3)]
         var walks = 0
         for (shelf, start, kinds, length) in rounds {
             let way = try walkway(over: shelf)
+            if kinds == withStrips {
+                // Known from now on: two steps on the upright screen.
+                pipeline.recordPixelSize(
+                    CGSize(width: 400, height: 1000),
+                    for: way.api.pageURL(folder: "S/b", name: "p0.jpg", original: false),
+                    generation: pipeline.aspectRatioGeneration)
+            }
             var row = Array(repeating: 0, count: length)
             while row[0] < kinds.count {
                 let idle = await walk(row.map { kinds[$0] }, from: start, on: way)
@@ -1264,6 +1278,7 @@ final class ReaderSessionTests: XCTestCase {
             told = steps[...n]
             let old = records()
             let hadEnded = s.endReached
+            let depth = s.strips.depth
             var isJump = false
             switch step {
             case .next: s.turn(.next)
@@ -1312,6 +1327,13 @@ final class ReaderSessionTests: XCTestCase {
                 walk.pageBefore = walk.page
                 walk.timeBefore = record(walk.volume)?.ts
                 check(old, onlyIn: [volume])
+            case .findStrip:
+                guard s.work?.longStrips.contains(0) == false else { return n }
+                s.pageDidLoad(0, aspectRatio: 0.3)
+                for _ in 1...3 { await Task.yield() }
+                XCTAssertEqual(s.work?.longStrips.contains(0), true)
+                XCTAssertEqual(s.currentIdx, walk.page)
+                check(old, onlyIn: [])
             }
 
             if s.currentIdx != walk.page {
@@ -1336,6 +1358,8 @@ final class ReaderSessionTests: XCTestCase {
                 walk.lastMoveWasJump = isJump
                 // Reading on here: from now on it may be written over.
                 walk.news[walk.volume] = nil
+            } else if [.next, .previous].contains(step), s.strips.depth != depth {
+                check(old, onlyIn: [])
             } else if [.next, .previous, .nextVolume, .previousVolume].contains(step),
                       s.endReached == hadEnded, !s.wantsToClose {
                 return n

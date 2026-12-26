@@ -114,6 +114,8 @@ final class PairRoleTests: XCTestCase {
 
         // Closed again, and then hidden.
         model.suppressPairedReader()
+        let isSaidOnceMore = await eventually { self.exchange.activities.count == 6 }
+        XCTAssertTrue(isSaidOnceMore)
         await exchange.state(.selecting)
         let isAway = await eventually { self.pair.phase == .selecting }
         XCTAssertTrue(isAway)
