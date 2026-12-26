@@ -398,8 +398,15 @@ final class BrowseGridHostTests: XCTestCase {
             onFolderTap: { _ in })))
         try await settle()
         let cv = try collectionView()
-        let visible = cv.indexPathsForVisibleItems.map(\.item).sorted()
-        let first = try XCTUnwrap(visible.first)
+        /// The tiles the layout has on screen. `indexPathsForVisibleItems`
+        /// also names cells UIKit has made ahead, rows below the screen: they
+        /// are not displayed, so nothing is timed.
+        func onScreen() -> [Int] {
+            (cv.collectionViewLayout.layoutAttributesForElements(in: cv.bounds) ?? [])
+                .filter { $0.representedElementCategory == .cell && $0.frame.intersects(cv.bounds) }
+                .map(\.indexPath.item).sorted()
+        }
+        let first = try XCTUnwrap(onScreen().first)
         let cellWidth = try XCTUnwrap(cv.cellForItem(at: IndexPath(item: first, section: 0)))
             .bounds.width
         func cover(_ i: Int) -> URL? {
@@ -410,11 +417,16 @@ final class BrowseGridHostTests: XCTestCase {
         }
         // The shared pipeline has no server in unit tests: nothing lands
         // by itself, every visible tile is still waiting.
-        for i in visible {
-            let url = try XCTUnwrap(cover(i))
-            XCTAssertTrue(monitor.recorder.isAwaiting(.coverShown, key: url.absoluteString),
-                          "tile \(i) not timed")
+        func untimed() -> [Int] {
+            onScreen().filter { i in
+                guard let url = cover(i) else { return true }
+                return !monitor.recorder.isAwaiting(.coverShown, key: url.absoluteString)
+            }
         }
+        _ = try await waitUntil { untimed().isEmpty }
+        XCTAssertEqual(untimed(), [], "tiles on screen that are not timed")
+        let visible = onScreen()
+        XCTAssertGreaterThan(visible.count, 6, "the screen is full of tiles")
 
         monitor.coverShown(try XCTUnwrap(cover(first)))
         let now = CACurrentMediaTime()
