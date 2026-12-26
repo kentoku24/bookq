@@ -699,6 +699,28 @@ final class ReaderPairingTests: XCTestCase {
         }
     }
 
+    /// What another device wrote since stays as it is, also where it names the
+    /// very page on screen: that device has not seen the one beside it.
+    func testNewsOfThePageOnScreenStays() async throws {
+        let server = PreviewServer([.init("Book", pages: 4)])
+        server.start()
+        withoutFacts()
+        let app = launch(server)
+        let session = await open("Book", in: app)
+        for page in [0, 2] { session.goTo(page: page, animated: false) }
+        session.flush()
+        let mine = try entry("Book", in: app)
+        XCTAssertTrue(mine.isFinished)
+        for page in [1, 2] {
+            app.progress.mergeRemote(path: "Book", page: page, total: 4, ts: mine.ts + page)
+        }
+        XCTAssertEqual(current(session), [2, 3])
+        let theirs = try entry("Book", in: app)
+        XCTAssertFalse(theirs.isFinished)
+        session.close()
+        XCTAssertEqual(try entry("Book", in: app), theirs)
+    }
+
     /// Where the reader followed another device to, a pair can be chosen, too:
     /// that is no turn. The other device's record stays, and so does the way
     /// back.
@@ -763,15 +785,17 @@ final class ReaderPairingTests: XCTestCase {
         await app.keepFacts("S/V")
         pin(["S/V/1/p00": .together, "S/V/2/p00": .together])
         var hasCome = false
-        // It never tells of a landing: this is how the pages slide in.
-        let session = await open("S/V/1", in: app, engine: Engine(),
+        let engine = Engine()
+        let session = await open("S/V/1", in: app, engine: engine,
                                  isThere: { $0 != "S/V/2" || hasCome })
         XCTAssertEqual(pairs(session), [[0, 1], [2]])
         session.turn(.next)
         hasCome = true
         session.turn(.next)
+        // Nothing has landed yet: this is how the pages slide in.
         XCTAssertEqual(pairs(session), [[0, 1], [2], [3, 4], [5], [6], [7]])
         XCTAssertEqual(current(session), [3, 4])
+        XCTAssertEqual(engine.reloads.last, 1)
         session.undoPairCorrections()
         XCTAssertEqual(pairs(session), [[0], [1, 2], [3], [4, 5], [6], [7]])
         XCTAssertEqual(current(session), [3])
