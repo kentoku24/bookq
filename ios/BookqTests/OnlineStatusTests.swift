@@ -32,6 +32,7 @@ final class OnlineStatusTests: XCTestCase {
         XCTAssertEqual(s.state, .offline)
         XCTAssertFalse(s.isOnline)
         XCTAssertFalse(s.online)
+        XCTAssertFalse(s.hasVerdict, "the boot placeholder is not a probe result")
     }
 
     /// A healthy probe lands online on the FIRST attempt.
@@ -42,6 +43,7 @@ final class OnlineStatusTests: XCTestCase {
         XCTAssertTrue(ok)
         XCTAssertEqual(s.state, .online)
         XCTAssertTrue(s.isOnline)
+        XCTAssertTrue(s.hasVerdict)
         XCTAssertEqual(healthHits(), 1)
     }
 
@@ -53,6 +55,7 @@ final class OnlineStatusTests: XCTestCase {
         let ok = await s.connect().value
         XCTAssertFalse(ok)
         XCTAssertEqual(s.state, .offline)
+        XCTAssertTrue(s.hasVerdict)
         XCTAssertEqual(healthHits(), 3)
         try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(healthHits(), 3, "offline must not auto-retry")

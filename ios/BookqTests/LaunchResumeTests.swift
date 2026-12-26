@@ -30,6 +30,21 @@ final class LaunchResumeTests: XCTestCase {
         ["name": "r02.jpg", "type": "image"],
     ]
 
+    private static let twoWorksTreeJSON: [[String: Any]] = [
+        ["name": "Series", "type": "folder", "children": [
+            ["name": "vol1", "type": "folder", "children": [
+                ["name": "p00.jpg", "type": "image"],
+                ["name": "p01.jpg", "type": "image"],
+                ["name": "p02.jpg", "type": "image"],
+            ]],
+        ]],
+        ["name": "Other", "type": "folder", "children": [
+            ["name": "q00.jpg", "type": "image"],
+            ["name": "q01.jpg", "type": "image"],
+            ["name": "q02.jpg", "type": "image"],
+        ]],
+    ]
+
     override func setUp() async throws {
         wipeState()
         KeychainStore.delete(account: AuthManager.keychainAccount)
@@ -81,6 +96,18 @@ final class LaunchResumeTests: XCTestCase {
         .solo(path: path, fromStart: false, openedAutomatically: true)
     }
 
+    private static func leafRecord(_ folder: String) -> OfflineStore.LeafRecord {
+        OfflineStore.LeafRecord(
+            folder: folder, pageCount: 3, cachedCount: 3, bytes: 3,
+            thumb: nil, names: ["p00.jpg", "p01.jpg", "p02.jpg"],
+            addedAt: 0, lastReadAt: 0)
+    }
+
+    private static func temporaryOfflineRoot() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("LaunchResumeTests-\(UUID().uuidString)", isDirectory: true)
+    }
+
     private func writeTreeSnapshot(_ tree: [[String: Any]] = LaunchResumeTests.treeJSON) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory,
                                                in: .userDomainMask)[0]
@@ -98,6 +125,8 @@ final class LaunchResumeTests: XCTestCase {
     /// seeded token, server URL, reading positions, tree snapshot and
     /// hidden-root snapshot, then `configureAPI()`. The dead server
     /// (`127.0.0.1:9`) refuses connections — nothing real is contacted.
+    /// Tests that are not about connectivity mark the machine online:
+    /// online launch resume may use a work whose pages are not downloaded.
     @discardableResult
     private func makeModel(
         sub: String? = LaunchResumeTests.sameSub,
@@ -106,14 +135,17 @@ final class LaunchResumeTests: XCTestCase {
         hiddenRoots: [String] = [],
         records: [(path: String, page: Int, total: Int)] = [("Series/vol1", 1, 3)],
         tree: [[String: Any]] = LaunchResumeTests.treeJSON,
-        configure: Bool = true
+        configure: Bool = true,
+        offlineRoot: URL? = nil,
+        markOnline: Bool = true
     ) -> AppModel {
-        let model = AppModel()
+        let model = AppModel(offlineRoot: offlineRoot)
         if setServer { model.config.serverURLString = Self.serverURL }
         if let sub {
             model.auth.testSeed(Self.pair(sub: sub),
                                 origin: URL(string: Self.serverURL))
         }
+        if markOnline { model.online.reportSuccess() }
         if seedVisibility {
             model.visibility.testApply(owner: "owner-\(sub ?? "anon")",
                                        revision: 1, roots: hiddenRoots)
@@ -129,10 +161,14 @@ final class LaunchResumeTests: XCTestCase {
 
     // MARK: - C6 / C2 / C12
 
-    /// C6: `openReader` is set before `.ready` is published, without
-    /// waiting for the probe; connectivity is still offline at that point.
-    func testOpensBeforeTheServerAnswers() async throws {
-        let model = makeModel()
+    /// C6: a candidate whose pages are downloaded is safe in either
+    /// connectivity, so `openReader` is still set before `.ready` is
+    /// published and without waiting for the probe.
+    func testDownloadedBookOpensBeforeTheServerAnswers() async throws {
+        let root = Self.temporaryOfflineRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(offlineRoot: root, markOnline: false)
+        model.offline.testPut(Self.leafRecord("Series/vol1"))
         var atReady: (open: ReaderPresentation?, online: OnlineStatusStore.State)?
         let subscription = model.$phase.dropFirst().sink { phase in
             guard phase == .ready else { return }
@@ -144,6 +180,81 @@ final class LaunchResumeTests: XCTestCase {
         XCTAssertEqual(atReady?.online, .offline)
         XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
         XCTAssertEqual(model.online.state, .offline)
+    }
+
+    /// A candidate that needs the network cannot use the boot-time
+    /// `.offline` placeholder as a verdict. It waits; a later successful
+    /// response still opens it automatically.
+    func testNetworkOnlyBookWaitsForConnectivityThenOpensOnline() async throws {
+        let model = makeModel(markOnline: false)
+        var atReady: (open: ReaderPresentation?, online: OnlineStatusStore.State)?
+        let subscription = model.$phase.dropFirst().sink { phase in
+            guard phase == .ready else { return }
+            atReady = (model.openReader, model.online.state)
+        }
+        defer { subscription.cancel() }
+        await model.boot()
+        XCTAssertNil(atReady?.open)
+        XCTAssertEqual(atReady?.online, .connecting)
+        XCTAssertNil(model.openReader)
+
+        model.online.reportSuccess()
+        await Task.yield()
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
+    }
+
+    /// Once the probe cycle says the server is unreachable, a work whose
+    /// pages are not on the device is not opened just because its position
+    /// synchronized from another device.
+    func testOfflineLaunchDoesNotOpenAnUnreadableBook() async throws {
+        let model = makeModel(markOnline: false)
+        await model.boot()
+        XCTAssertNil(model.openReader)
+
+        model.online.testFinishOffline()
+        await Task.yield()
+        XCTAssertNil(model.openReader)
+    }
+
+    /// The offline fallback is the newest resumable work that is readable
+    /// on this device, not merely the newest synchronized position.
+    func testOfflineLaunchFallsBackToTheNewestReadableDownload() async throws {
+        let root = Self.temporaryOfflineRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(records: [], tree: Self.twoWorksTreeJSON,
+                              offlineRoot: root, markOnline: false)
+        model.progress.mergeRemote(path: "Series/vol1", page: 1, total: 3, ts: 1000)
+        model.progress.mergeRemote(path: "Other", page: 1, total: 3, ts: 2000)
+        model.offline.testPut(Self.leafRecord("Series/vol1"))
+
+        await model.boot()
+        XCTAssertNil(model.openReader,
+                     "the newer network-only candidate waits for the verdict")
+        model.online.testFinishOffline()
+        await Task.yield()
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
+    }
+
+    /// A slow verdict must not pull the user back into an automatic reader
+    /// after they already opened a readable work by hand.
+    func testManualOpenCancelsADeferredLaunchResume() async throws {
+        let root = Self.temporaryOfflineRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(records: [], tree: Self.twoWorksTreeJSON,
+                              offlineRoot: root, markOnline: false)
+        model.progress.mergeRemote(path: "Series/vol1", page: 1, total: 3, ts: 1000)
+        model.progress.mergeRemote(path: "Other", page: 1, total: 3, ts: 2000)
+        model.offline.testPut(Self.leafRecord("Series/vol1"))
+
+        await model.boot()
+        XCTAssertNil(model.openReader)
+        model.openWork("Series/vol1")
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+
+        model.online.testFinishOffline()
+        await Task.yield()
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false),
+                       "the stale verdict must not replace the manual open")
     }
 
     // MARK: - C11

@@ -15,6 +15,10 @@ final class OnlineStatusStore: ObservableObject {
     }
 
     @Published private(set) var state: State = .offline
+    /// Whether `state` is the result of a probe rather than the offline-first
+    /// boot placeholder (or a still-running probe cycle). Launch resume must
+    /// not treat the placeholder as a confirmed offline verdict.
+    @Published private(set) var hasVerdict = false
 
     /// Compat accessor — true only while `.online`.
     var online: Bool { state == .online }
@@ -76,6 +80,7 @@ final class OnlineStatusStore: ObservableObject {
     func connect() -> Task<Bool, Never> {
         if state == .connecting, let cycle { return cycle }
         state = .connecting
+        hasVerdict = false
         cycleGen += 1
         let g = cycleGen
         let t = Task<Bool, Never> { [weak self] in
@@ -86,6 +91,7 @@ final class OnlineStatusStore: ObservableObject {
             // demote it.
             if ok { self.state = .online }
             else if self.state == .connecting { self.state = .offline }
+            self.hasVerdict = true
             self.cycle = nil
             return self.state == .online
         }
@@ -110,6 +116,17 @@ final class OnlineStatusStore: ObservableObject {
     /// A real response proves reachability — even mid-cycle (spec §5).
     func reportSuccess() {
         if state != .online { state = .online }
+        hasVerdict = true
+    }
+
+    /// Test seam for a completed negative probe cycle. Cancelling the live
+    /// cycle keeps its late completion from overwriting the verdict.
+    func testFinishOffline() {
+        cycleGen += 1
+        cycle?.cancel()
+        cycle = nil
+        state = .offline
+        hasVerdict = true
     }
 
     private func runAttempts() async -> Bool {

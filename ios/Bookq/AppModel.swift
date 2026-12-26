@@ -43,6 +43,14 @@ final class AppModel: ObservableObject {
     /// Only the first `boot()` of a process attempts the launch resume;
     /// a later boot, or a sign-in, stays on the shelf.
     private var launchResumeAttempted = false
+    /// A deferred launch-resume decision is valid only for this generation.
+    /// Manual opens and identity changes advance it, so a slow connectivity
+    /// verdict cannot pull the user back into an automatic reader.
+    private var launchResumeGeneration = 0
+    private var launchResumeSubscription: AnyCancellable?
+    /// Test seam: AppModel normally uses OfflineStore's Documents root.
+    private let offlineRootOverride: URL?
+
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
@@ -105,7 +113,8 @@ final class AppModel: ObservableObject {
         scopeProvider: { [weak self] in
             let host = self?.config.baseURL?.host ?? "anon"
             return "\(host)|\(self?.auth.user?.email ?? "anon")"
-        })
+        },
+        root: offlineRootOverride)
     /// Hidden-root state machine (browse/visibility.js equivalent).
     private(set) lazy var visibility = VisibilityStore(
         apiProvider: { [weak self] in self?.api },
@@ -154,7 +163,8 @@ final class AppModel: ObservableObject {
     let readerPresentedChanges = PassthroughSubject<Bool, Never>()
     private var noticeTask: Task<Void, Never>?
 
-    init() {
+    init(offlineRoot: URL? = nil) {
+        offlineRootOverride = offlineRoot
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -491,6 +501,7 @@ final class AppModel: ObservableObject {
 
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
                              tappedAt: CFTimeInterval? = nil) {
+        cancelDeferredLaunchResume()
         readerZoomSource = sourceID
         readerOpenedAtLaunch = false
         readerIdentity = currentReaderIdentity()
@@ -653,11 +664,19 @@ final class AppModel: ObservableObject {
         }
         #endif
         // Launch resume: the tree snapshot, reading positions and hidden
-        // roots are already on the device, so decide and open before the
-        // probe and before `.ready` is published — no await in between.
-        if isLaunchBoot, openReader == nil,
-           let path = launchResumeTarget() {
-            presentLaunchResume(path)
+        // roots are already on the device. A downloaded candidate can open
+        // before the probe; one that needs the network waits for the first
+        // connectivity verdict, because the machine's initial `.offline` is
+        // only the offline-first placeholder, not evidence of a dead server.
+        if isLaunchBoot, openReader == nil {
+            switch launchResumeAction() {
+            case .open(let path):
+                presentLaunchResume(path)
+            case .waitForConnectivity:
+                deferLaunchResume(api: api)
+            case .stayOnShelf:
+                break
+            }
         }
         phase = .ready
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
@@ -690,23 +709,99 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// The book to open at launch, from local state only — nil when the
-    /// judgement cannot be trusted (no server/account, no hidden-root
-    /// snapshot), a pair may reconnect at launch, or nothing qualifies.
-    private func launchResumeTarget() -> String? {
-        guard config.baseURL != nil, api != nil else { return nil }
-        guard auth.token != nil, let user = auth.user, !user.email.isEmpty else { return nil }
-        guard visibility.hasSnapshot else { return nil }
-        guard !pair.hasSavedMember else { return nil }
+    private enum LaunchConnectivity {
+        case unknown, online, offline
+    }
+
+    private enum LaunchResumeAction {
+        case open(String)
+        case waitForConnectivity
+        case stayOnShelf
+    }
+
+    /// The current connectivity as evidence for the launch decision. The
+    /// initial `.offline` state is only the offline-first placeholder; it
+    /// becomes a negative answer only after a probe cycle finishes.
+    private var launchConnectivity: LaunchConnectivity {
+        if online.isOnline { return .online }
+        if online.state == .offline, online.hasVerdict { return .offline }
+        return .unknown
+    }
+
+    /// The launch-resume decision from local state, plus the connectivity
+    /// evidence when a candidate needs the network. A fully readable work is
+    /// safe in either connectivity and never waits. Otherwise online opens
+    /// the newest candidate, confirmed offline falls back to the newest
+    /// readable download (or the shelf), and an unknown first verdict only
+    /// defers — it never treats the boot placeholder as offline.
+    private func launchResumeAction(
+        connectivity overrideConnectivity: LaunchConnectivity? = nil
+    ) -> LaunchResumeAction {
+        guard config.baseURL != nil, api != nil else { return .stayOnShelf }
+        guard auth.token != nil, let user = auth.user, !user.email.isEmpty else { return .stayOnShelf }
+        guard visibility.hasSnapshot else { return .stayOnShelf }
+        guard !pair.hasSavedMember else { return .stayOnShelf }
         let records = progress.entries.map { path, entry in
             ResumeOpenTarget.Record(path: path, page: entry.page,
                                     total: entry.total, ts: entry.ts,
                                     lastVisible: entry.lastVisible)
         }
         let tree = library?.tree ?? []
-        return ResumeOpenTarget.resolve(records: records, tree: tree) { [weak self] path in
-            self?.visibility.isHidden(path) ?? true
+        func resolve(_ candidates: [ResumeOpenTarget.Record]) -> String? {
+            ResumeOpenTarget.resolve(records: candidates, tree: tree) { [weak self] path in
+                self?.visibility.isHidden(path) ?? true
+            }
         }
+        func readable(_ path: String) -> Bool {
+            library?.workReadable(path) == true
+        }
+        guard let best = resolve(records) else { return .stayOnShelf }
+        if readable(best) { return .open(best) }
+
+        switch overrideConnectivity ?? launchConnectivity {
+        case .online:
+            return .open(best)
+        case .offline:
+            let downloads = records.filter { readable($0.path) }
+            if let fallback = resolve(downloads) { return .open(fallback) }
+            return .stayOnShelf
+        case .unknown:
+            return .waitForConnectivity
+        }
+    }
+
+    /// Wait for one connectivity verdict before opening a network-dependent
+    /// launch candidate. The generation and API identity make a slow verdict
+    /// harmless after the user opened something or switched server/account.
+    private func deferLaunchResume(api: BookqAPI) {
+        launchResumeGeneration &+= 1
+        let generation = launchResumeGeneration
+        launchResumeSubscription = nil
+        online.start()
+        launchResumeSubscription = online.$state
+            .combineLatest(online.$hasVerdict)
+            .sink { [weak self] state, hasVerdict in
+                guard let self, hasVerdict else { return }
+                guard generation == self.launchResumeGeneration,
+                      self.openReader == nil,
+                      self.phase == .ready,
+                      api === self.api else {
+                    if generation == self.launchResumeGeneration {
+                        self.launchResumeSubscription = nil
+                    }
+                    return
+                }
+                self.launchResumeSubscription = nil
+                let verdict: LaunchConnectivity = state == .online ? .online : .offline
+                if case .open(let path) = self.launchResumeAction(connectivity: verdict) {
+                    self.presentLaunchResume(path)
+                }
+            }
+    }
+
+    private func cancelDeferredLaunchResume() {
+        launchResumeGeneration &+= 1
+        launchResumeSubscription = nil
     }
 
     private func presentLaunchResume(_ path: String) {
@@ -756,6 +851,7 @@ final class AppModel: ObservableObject {
     /// slow first response cannot serve another server's downloads or
     /// hidden-root set.
     func serverURLChanged() {
+        cancelDeferredLaunchResume()
         auth.logout()
         browseScroll.clear()
         visibility.accountChanged()
@@ -771,6 +867,7 @@ final class AppModel: ObservableObject {
     /// `navPath` are kept: re-login returns `phase` to `.ready` and the
     /// still-set `openReader` re-presents the reader at its saved page.
     func sessionDidExpire() {
+        cancelDeferredLaunchResume()
         guard phase == .ready else { return }
         // "Read from the start" applied to the open that just happened;
         // the re-presented reader resumes where the user actually got to
@@ -804,6 +901,7 @@ final class AppModel: ObservableObject {
     }
 
     func didLogin() {
+        cancelDeferredLaunchResume()
         configureAPI()
         // A different account signing in must not inherit the previous
         // owner's hidden roots or offline records.
@@ -815,6 +913,7 @@ final class AppModel: ObservableObject {
     }
 
     func logout() {
+        cancelDeferredLaunchResume()
         auth.logout()
         browseScroll.clear()
         // Drop decoded images and abort in-flight fetches — nothing
