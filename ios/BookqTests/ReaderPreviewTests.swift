@@ -1,0 +1,736 @@
+import BookqCore
+import os
+import SwiftUI
+import UIKit
+import XCTest
+@testable import Bookq
+
+/// What a reader shows while the pages themselves are still on their way:
+/// a real session and pager at 390 × 844 on a 9-page book whose page images
+/// arrive only when the test says so.
+@MainActor
+final class ReaderPreviewTests: XCTestCase {
+    private var device: URL!
+    private var harnesses: [PreviewHarness] = []
+    private var window: UIWindow?
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        device = PreviewHarness.makeDevice()
+    }
+
+    override func tearDown() async throws {
+        PerfMonitor.shared = nil
+        window?.isHidden = true
+        window = nil
+        harnesses.forEach { $0.end() }
+        for harness in harnesses where harness.pipeline === ImagePipeline.shared {
+            try? FileManager.default.removeItem(
+                at: ImageDiskCache(root: ImagePipeline.defaultDiskRoot, scope: harness.scope).directory)
+        }
+        harnesses = []
+        try? FileManager.default.removeItem(at: device)
+        StubURLProtocol.reset()
+    }
+
+    private func bookServer() -> PreviewServer {
+        let server = PreviewServer([.init("Book", pages: 9)])
+        server.start()
+        return server
+    }
+
+    private func launch(_ server: PreviewServer, on device: URL? = nil,
+                        pipeline: ImagePipeline? = nil) -> PreviewHarness {
+        let harness = PreviewHarness(server, device: device ?? self.device, pipeline: pipeline)
+        harnesses.append(harness)
+        return harness
+    }
+
+    /// A page image unlike any preview.
+    nonisolated private static let ownColor = [230, 230, 230]
+    nonisolated private static let own = TestPicture.jpeg(ownColor, size: PreviewServer.pageSize)
+
+    private func spinner(of view: PageImageView) -> UIActivityIndicatorView? {
+        view.subviews.compactMap { $0 as? UIActivityIndicatorView }.first
+    }
+
+    /// What `view` shows, at scale 1.
+    private func pixels(of view: UIView) throws -> TestPicture.Pixels {
+        let image = UIGraphicsImageRenderer(bounds: view.bounds, format: TestPicture.format)
+            .image { view.layer.render(in: $0.cgContext) }
+        return try XCTUnwrap(TestPicture.Pixels(image))
+    }
+
+    // MARK: - Showing
+
+    func testTheCoarsePageIsThereAtOnce() async throws {
+        /// Opens the book, turns once and returns the page requests.
+        func read(withPreviews: Bool) async throws -> [String] {
+            let server = bookServer()
+            let app = launch(server, on: device.appendingPathComponent("\(withPreviews)"))
+            let (session, controller) = try await app.openReader("Book", withPreviews: withPreviews)
+            if withPreviews {
+                let ready = await eventually {
+                    session.previewImage(ofPage: 1) != nil && session.previewImage(ofPage: 3) != nil
+                }
+                XCTAssertTrue(ready)
+            } else {
+                await settle()
+            }
+
+            // Page 1's view was there before its preview; page 3's is made by
+            // this turn. Nothing else runs until both are checked.
+            XCTAssertNil(app.pageView(3, session, controller))
+            session.turn(.next)
+            controller.view.layoutIfNeeded()
+            let page = try XCTUnwrap(app.pageView(1, session, controller))
+            let made = try XCTUnwrap(app.pageView(3, session, controller))
+            XCTAssertEqual(made.displayedImage != nil, withPreviews)
+            XCTAssertEqual(made.showsPreview, withPreviews)
+            XCTAssertEqual(made.hasSpinner, !withPreviews)
+            XCTAssertEqual(session.currentIdx, 1)
+            XCTAssertEqual(page.displayedImage != nil, withPreviews)
+            XCTAssertEqual(page.hasSpinner, !withPreviews)
+            if withPreviews {
+                XCTAssertTrue(page.showsPreview)
+                XCTAssertEqual(page.frame.width, 390, accuracy: 0.5)
+                XCTAssertEqual(page.frame.height, 565, accuracy: 0.5)
+                let shown = try pixels(of: page)
+                let color = TestPicture.color(1)
+                for (x, y) in [(0, 0), (shown.width - 1, 0), (0, shown.height - 1),
+                               (shown.width - 1, shown.height - 1),
+                               (shown.width / 2, 0), (shown.width / 2, shown.height - 1)] {
+                    XCTAssertTrue(shown.isAt(x, y, color, within: 6),
+                                  "\(shown[x, y]) at \(x),\(y): the frame shows beside the picture")
+                }
+            }
+            await settle()
+            XCTAssertFalse(StubURLProtocol.requests.contains {
+                $0.request.url?.path.hasPrefix("/thumb") == true
+            })
+            return server.pageRequests.sorted()
+        }
+        let with = try await read(withPreviews: true)
+        let without = try await read(withPreviews: false)
+        XCTAssertFalse(with.isEmpty)
+        XCTAssertEqual(with, without, "previews change nothing about what else is asked for")
+        XCTAssertFalse(with.contains { $0.hasPrefix("/thumb") })
+    }
+
+    func testLatePreviewsFillOnlyEmptyFrames() async throws {
+        // On an empty frame whose spinner already turns.
+        let server = bookServer()
+        let pack = PreviewServer.pack(of: server.volumes[0])
+        func holdPreviews() -> AsyncGate {
+            let gate = AsyncGate()
+            server.answerPreviews { _, _ in
+                await gate.wait()
+                return .init(status: 200, body: pack)
+            }
+            return gate
+        }
+        var gate = holdPreviews()
+        var app = launch(server)
+        var (session, controller) = try await app.openReader("Book")
+        let empty = try XCTUnwrap(app.pageView(0, session, controller))
+        let turns = await eventually { self.spinner(of: empty)?.isAnimating == true }
+        XCTAssertTrue(turns)
+        XCTAssertNil(empty.displayedImage)
+        gate.resume()
+        let filled = await eventually { empty.displayedImage != nil }
+        XCTAssertTrue(filled)
+        XCTAssertTrue(empty.showsPreview)
+        XCTAssertFalse(empty.hasSpinner)
+        XCTAssertEqual(spinner(of: empty)?.isAnimating, false)
+        session.close()
+
+        // On a page that is already there.
+        gate = holdPreviews()
+        server.set("/view/Book/p00.jpg", .image(Self.own))
+        app = launch(server, on: device.appendingPathComponent("second"))
+        (session, controller) = try await app.openReader("Book")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        let shown = await eventually { page.showsOwnImage }
+        XCTAssertTrue(shown)
+        let image = page.displayedImage
+        gate.resume()
+        let arrived = await eventually { session.previewImage(ofPage: 0) != nil }
+        XCTAssertTrue(arrived)
+        await settle()
+        XCTAssertTrue(page.displayedImage === image)
+        XCTAssertTrue(page.showsOwnImage)
+        XCTAssertFalse(page.showsPreview)
+    }
+
+    func testThePageReplacesThePreviewInPlace() async throws {
+        let server = bookServer()
+        // The same drawing, small and full size.
+        let small = TestPicture.fields(size: CGSize(width: 240, height: 348))
+        let pack = TestPicture.pack(Array(repeating: small, count: 9))
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        let monitor = PerfMonitor()
+        PerfMonitor.shared = monitor
+        func tick() {
+            let now = CACurrentMediaTime()
+            monitor.tick(timestamp: now, targetTimestamp: now + 1.0 / 120)
+        }
+
+        let app = launch(server)
+        monitor.readerOpenBegan(at: CACurrentMediaTime())
+        let (session, controller) = try await app.openReader("Book")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        let spread = try XCTUnwrap(page.superview as? SpreadView)
+        let previewed = await eventually { page.showsPreview }
+        XCTAssertTrue(previewed)
+        controller.view.layoutIfNeeded()
+        tick()
+        XCTAssertFalse(page.showsOwnImage)
+        XCTAssertFalse(spread.showsAllPages)
+        XCTAssertEqual(monitor.recorder.total(.readerOpen), 0, "a preview counted as the page")
+        XCTAssertTrue(monitor.recorder.isAwaiting(.readerOpen, key: "open"))
+        let frame = page.convert(page.bounds, to: controller.view)
+        let before = try pixels(of: page)
+
+        // Looked at the moment the page is put up, before a fade could end.
+        let picture = try XCTUnwrap(page.subviews.compactMap { $0 as? UIImageView }
+            .first { $0.image != nil })
+        var fades: [Bool] = []
+        let onAspectRatio = page.onAspectRatio
+        page.onAspectRatio = { ratio in
+            fades.append(picture.alpha != 1 || !(picture.layer.animationKeys() ?? []).isEmpty)
+            onAspectRatio?(ratio)
+        }
+        server.set("/view/Book/p00.jpg",
+                   .image(TestPicture.fields(size: PreviewServer.pageSize)))
+        let shown = await eventually { page.showsOwnImage }
+        XCTAssertTrue(shown)
+        XCTAssertEqual(fades, [false], "the page faded in over its preview")
+        XCTAssertTrue(spread.showsAllPages)
+        tick()
+        XCTAssertEqual(monitor.recorder.total(.readerOpen), 1)
+
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(page.convert(page.bounds, to: controller.view), frame)
+        let after = try pixels(of: page)
+        XCTAssertEqual(after.width, before.width)
+        XCTAssertEqual(after.height, before.height)
+        // Every point but those on a seam between two fields.
+        var moved: [String] = []
+        for y in stride(from: 2, to: after.height, by: 9) {
+            for x in stride(from: 2, to: after.width, by: 9) {
+                let column = CGFloat(x) * 3 / CGFloat(after.width)
+                let row = CGFloat(y) * 4 / CGFloat(after.height)
+                guard abs(column - column.rounded()) > 0.05 || column < 0.05 || column > 2.95,
+                      abs(row - row.rounded()) > 0.05 || row < 0.05 || row > 3.95 else { continue }
+                if !after.isAt(x, y, before[x, y], within: 6) {
+                    moved.append("\(x),\(y): \(before[x, y]) → \(after[x, y])")
+                }
+            }
+        }
+        XCTAssertEqual(moved, [], "another part of the page is shown")
+    }
+
+    // MARK: - Reading
+
+    func testReadingGoesOnOverPreviews() async throws {
+        let server = bookServer()
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let ready = await eventually { session.previewImage(ofPage: 2) != nil }
+        XCTAssertTrue(ready)
+        for (intent, page) in [(TapIntent.next, 1), (.next, 2), (.previous, 1)] {
+            session.turn(intent)
+            controller.view.layoutIfNeeded()
+            XCTAssertEqual(session.currentIdx, page)
+            XCTAssertEqual(app.pageView(page, session, controller)?.showsPreview, true)
+        }
+        XCTAssertEqual(session.counterText, "2 / 9")
+        let saved = await eventually { app.progress.entries["Book"]?.page == 1 }
+        XCTAssertTrue(saved, "the position is saved without a page having arrived")
+    }
+
+    func testOtherPagesWaitForThePageOnScreen() async throws {
+        let first = "/view/Book/p00.jpg"
+        for answer in [PreviewServer.PageAnswer.image(Self.own), .status(500)] {
+            let server = bookServer()
+            let app = launch(server, on: device.appendingPathComponent(UUID().uuidString))
+            let (session, _) = try await app.openReader("Book")
+            let asked = await eventually { !server.pageRequests.isEmpty }
+            XCTAssertTrue(asked)
+            await settle(0.4)
+            XCTAssertEqual(server.pageRequests, [first], "a page nobody sees yet was asked for")
+
+            // The page list's thumbnails do not wait.
+            let thumb = try XCTUnwrap(session.thumbnailURL(ofPage: 5, width: 400))
+            server.set("/thumb", .image(Self.own))
+            let pipeline = app.pipeline
+            let listed = Task {
+                try await pipeline.image(
+                    ImageRequest(url: thumb, target: .fit(width: 384, height: 384)), priority: .normal)
+            }
+            let thumbAsked = await eventually { server.pageRequests == [first, thumb.path] }
+            XCTAssertTrue(thumbAsked, "the thumbnail waited too: \(server.pageRequests)")
+            listed.cancel()
+
+            server.set(first, answer)
+            let others = await eventually {
+                Set(server.pageRequests).isSuperset(of: (0..<5).map { "/view/Book/p0\($0).jpg" })
+            }
+            XCTAssertTrue(others, "nothing followed the page on screen: \(server.pageRequests)")
+            session.close()
+        }
+    }
+
+    func testPreviewsNeverHoldUpThePage() async throws {
+        let answers: [(String, PreviewServer.PreviewAnswer)] = [
+            ("never answers", { _, _ in
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                return .init(status: 404, body: Data())
+            }),
+            ("still making them", { _, _ in
+                .init(status: 202, body: Data(), headers: ["Retry-After": "2"])
+            }),
+            ("has none", { _, _ in .init(status: 404, body: Data()) }),
+        ]
+        for (name, answer) in answers {
+            let server = bookServer()
+            server.answerPreviews(answer)
+            server.set("/view/Book/p00.jpg", .image(Self.own))
+            let app = launch(server, on: device.appendingPathComponent(UUID().uuidString))
+            let (session, controller) = try await app.openReader("Book")
+            let page = try XCTUnwrap(app.pageView(0, session, controller))
+            let shown = await eventually { page.showsOwnImage }
+            XCTAssertTrue(shown, name)
+            XCTAssertEqual(server.pageRequests.first, "/view/Book/p00.jpg", name)
+            let asked = await eventually { !server.previewRequests("Book").isEmpty }
+            XCTAssertTrue(asked, name)
+            XCTAssertNil(session.previewImage(ofPage: 0), name)
+            session.close()
+        }
+    }
+
+    func testAFailedPageKeepsItsPreview() async throws {
+        // The page fails under a preview that is already up.
+        let server = bookServer()
+        let earlier = launch(server)
+        let (reading, pager) = try await earlier.openReader("Book")
+        let first = try XCTUnwrap(earlier.pageView(0, reading, pager))
+        let previewed = await eventually { first.showsPreview }
+        XCTAssertTrue(previewed)
+        XCTAssertFalse(first.isShowingFailure)
+        let preview = first.displayedImage
+        server.set("/view/Book/p00.jpg", .status(500))
+        let refused = await eventually { first.isShowingFailure }
+        XCTAssertTrue(refused)
+        XCTAssertEqual(first.failureNote, "1 ページ目 このページは読み込めませんでした")
+        XCTAssertTrue(first.showsPreview)
+        XCTAssertTrue(first.displayedImage === preview)
+        XCTAssertNotNil(earlier.keptPack("Book"))
+        earlier.end()
+
+        // The next launch, without a network: the page may fail before the
+        // kept copy is read.
+        StubURLProtocol.failWith = .notConnectedToInternet
+        server.set("/view/Book/p00.jpg", .unreachable)
+        server.set("/view", .unreachable)
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        let failed = await eventually { page.isShowingFailure && page.displayedImage != nil }
+        XCTAssertTrue(failed)
+        XCTAssertTrue(page.showsPreview)
+        XCTAssertFalse(page.hasSpinner)
+        let color = try XCTUnwrap(TestPicture.middle(of: page.displayedImage))
+        XCTAssertTrue(zip(color, TestPicture.color(0)).allSatisfy { abs($0 - $1) <= 3 })
+
+        StubURLProtocol.failWith = nil
+        server.set("/view/Book/p00.jpg", .image(Self.own))
+        ImageRetry.shared.networkReturned()
+        let shown = await eventually { page.showsOwnImage }
+        XCTAssertTrue(shown)
+        XCTAssertFalse(page.isShowingFailure)
+        XCTAssertFalse(page.showsPreview)
+    }
+
+    /// The words are made for the reader's own dark ground; the picture
+    /// under them can be as light as they are.
+    func testTheReasonIsReadableOverAPreview() async throws {
+        let server = bookServer()
+        let light = TestPicture.jpeg([225, 225, 225], size: CGSize(width: 240, height: 348))
+        let pack = TestPicture.pack(Array(repeating: light, count: 9))
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        let previewed = await eventually { page.showsPreview }
+        XCTAssertTrue(previewed)
+        let first = "/view/Book/p00.jpg"
+        XCTAssertEqual(server.pageRequests, [first])
+
+        server.set(first, .image(Data("not a picture".utf8)))
+        let failed = await eventually { page.isShowingFailure }
+        XCTAssertTrue(failed)
+        XCTAssertTrue(page.showsPreview)
+        XCTAssertEqual(page.failureNote, "1 ページ目 このページは開けません")
+        XCTAssertEqual(page.failureMessage.text, "このページは開けません")
+        XCTAssertEqual(server.pageRequests.filter { $0 == first }.count, 2)
+
+        page.layoutIfNeeded()
+        let words = page.failureMessage.convert(page.failureMessage.bounds, to: page)
+        XCTAssertTrue(page.bounds.contains(words))
+        let shown = try pixels(of: page)
+        for x in [words.minX - 6, words.maxX + 6] {
+            let ground = shown[Int(x), Int(words.midY)]
+            XCTAssertLessThan(ground.max() ?? 255, 80, "light words on a light picture")
+        }
+        XCTAssertTrue(shown.isAt(10, 10, [225, 225, 225], within: 6), "the picture is gone")
+    }
+
+    /// Waiting for the page on screen, and being given up while waiting, says
+    /// nothing about a page: only two requests may fail before the reader
+    /// has to ask.
+    func testPagesHeldBackAreNotCountedAsFailed() async throws {
+        let server = bookServer()
+        let app = launch(server)
+        await app.keepFacts("Book")
+        let pipeline = app.pipeline
+        let url = app.api.pageURL(folder: "Book", name: "p05.jpg", original: false)
+        let request = ImageRequest(url: url, target: .fit(width: 390, height: 844))
+        server.set(url.path, .image(Self.own))
+        var hold: ImagePipeline.PageHold? = pipeline.holdOtherPages()
+        for _ in 0..<3 {
+            let waiting = Task { try await pipeline.image(request, priority: .normal) }
+            await settle(0.05)
+            waiting.cancel()
+            _ = await waiting.result
+            // Longer than a fetch outlives its last waiter.
+            await settle(0.3)
+        }
+        XCTAssertNotNil(hold)
+        XCTAssertEqual(server.pageRequests, [])
+        hold = nil
+        let image = try await pipeline.image(request, priority: .normal)
+        XCTAssertGreaterThan(image.image.size.width, 0)
+        XCTAssertEqual(server.pageRequests, [url.path])
+    }
+
+    /// The kept pack was made while the server could not read the page; the
+    /// one that replaces it has the picture.
+    func testAPictureTheKeptPackLackedIsShown() async throws {
+        let server = bookServer()
+        let whole = PreviewServer.pack(of: server.volumes[0])
+        let partial = TestPicture.pack((0..<9).map {
+            $0 == 0 ? nil : TestPicture.jpeg(TestPicture.color($0), size: CGSize(width: 240, height: 348))
+        })
+        server.answerPreviews { _, _ in
+            .init(status: 200, body: partial, headers: ["ETag": "\"partial\""])
+        }
+        let earlier = launch(server)
+        await earlier.keepFacts("Book")
+        await earlier.keepPack("Book")
+        earlier.end()
+
+        let gate = AsyncGate()
+        server.answerPreviews { _, _ in
+            await gate.wait()
+            return .init(status: 200, body: whole, headers: ["ETag": "\"whole\""])
+        }
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let ready = await eventually { session.previewImage(ofPage: 1) != nil }
+        XCTAssertTrue(ready, "the kept pack is used")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        XCTAssertNil(page.displayedImage)
+        gate.resume()
+        let filled = await eventually { page.showsPreview }
+        XCTAssertTrue(filled)
+        XCTAssertFalse(page.hasSpinner)
+    }
+
+    /// More pages than are kept decoded at once.
+    private func longBook() -> (server: PreviewServer, pack: Data) {
+        let server = PreviewServer([.init("Book", pages: 90)])
+        server.start()
+        let small = TestPicture.jpeg([90, 90, 90], size: CGSize(width: 24, height: 35))
+        return (server, TestPicture.pack(Array(repeating: small, count: 90)))
+    }
+
+    /// A long page list scrolled while the server still makes the pictures.
+    func testAScrolledListDoesNotCrowdOutThePageOnScreen() async throws {
+        let (server, pack) = longBook()
+        server.answerPreviews { _, asked in
+            asked == 1 ? .init(status: 202, body: Data(), headers: ["Retry-After": "2"])
+                : .init(status: 200, body: pack)
+        }
+        let app = launch(server)
+        let (session, controller) = try await app.openReader("Book")
+        let waits = await eventually { app.clock.sleeping == 1 }
+        XCTAssertTrue(waits)
+        for page in 0..<90 { session.thumbnailAppeared(ofPage: page) }
+        for page in 0..<90 { session.thumbnailDisappeared(ofPage: page) }
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        XCTAssertNil(page.displayedImage)
+        // Looked at after each batch: what is made too much is let go of
+        // again.
+        let near = session.prefetchPages
+        var made: Set<Int> = []
+        let watch = app.previews.changes.sink {
+            made.formUnion((0..<90).filter { session.previewImage(ofPage: $0) != nil })
+        }
+        defer { watch.cancel() }
+        app.clock.advance(by: 2)
+        let filled = await eventually { page.showsPreview && made.isSuperset(of: near) }
+        XCTAssertTrue(filled)
+        await settle()
+        XCTAssertEqual(made.subtracting(near), [], "made for pages that are gone")
+    }
+
+    /// A page list longer than what is kept decoded pushes out the pictures
+    /// of the pages being read. Their views are made anew by each of these,
+    /// and must not stay empty.
+    func testPagesLaidOutAnewAfterALongListHaveTheirPreviews() async throws {
+        let (server, pack) = longBook()
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        let landscape = CGSize(width: 844, height: 390)
+
+        func check(_ name: String, page: Int = 0, inPairs: Bool = false,
+                   _ layOutAnew: (ReaderSession, ReaderPagerController) -> Void) async throws {
+            let app = launch(server, on: device.appendingPathComponent(UUID().uuidString))
+            let (session, controller) = try await app.openReader("Book")
+            session.prefs.landscapeSpread = inPairs
+            session.prefs.landscapePeek = true
+            resize(session, controller, to: landscape)
+            func isShown() -> Bool {
+                controller.view.layoutIfNeeded()
+                return app.pageView(page, session, controller)?.showsPreview == true
+            }
+            let before = await eventually { isShown() }
+            XCTAssertTrue(before, name)
+
+            // The latest first, so 31 comes last.
+            let list = 30..<90
+            XCTAssertGreaterThan(list.count, PreviewStore.maxDecoded)
+            for listed in list { session.thumbnailAppeared(ofPage: listed) }
+            let all = await eventually { session.previewImage(ofPage: 31) != nil }
+            XCTAssertTrue(all, name)
+            XCTAssertNil(session.previewImage(ofPage: page), "\(name): still decoded")
+            for listed in list { session.thumbnailDisappeared(ofPage: listed) }
+            XCTAssertTrue(isShown(), "\(name): lost with the list")
+
+            let old = app.pageView(page, session, controller)?.displayedImage
+            layOutAnew(session, controller)
+            let after = await eventually {
+                isShown() && app.pageView(page, session, controller)?.displayedImage !== old
+            }
+            XCTAssertTrue(after, "\(name): an empty frame, or not laid out anew")
+            app.end()
+        }
+
+        try await check("direction") { session, _ in session.setDirection(.leftToRight) }
+        try await check("peek") { session, _ in session.setLandscapePeek(false) }
+        try await check("pairs") { session, _ in session.setLandscapeSpread(true) }
+        try await check("cover", inPairs: true) { session, _ in session.toggleSpreadOffset() }
+        try await check("rotation") { session, controller in
+            self.resize(session, controller, to: PreviewHarness.size)
+        }
+        // The page being read turns out to be a double page: the strip is
+        // fitted to it, and its neighbour is still on its way.
+        let double = TestPicture.jpeg(Self.ownColor, size: CGSize(width: 1130, height: 780))
+        try await check("the page's own shape", page: 1) { _, _ in
+            server.set("/view/Book/p00.jpg", .image(double))
+        }
+    }
+
+    private func resize(_ session: ReaderSession, _ controller: ReaderPagerController,
+                        to size: CGSize) {
+        session.viewportChanged(size)
+        controller.view.frame = CGRect(origin: .zero, size: size)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+    }
+
+    func testClosingTheBookSendsNothing() async throws {
+        let server = bookServer()
+        let app = launch(server)
+        let (session, _) = try await app.openReader("Book")
+        let asked = await eventually { !server.pageRequests.isEmpty }
+        XCTAssertTrue(asked)
+        await settle()
+        XCTAssertEqual(server.pageRequests, ["/view/Book/p00.jpg"])
+        session.close()
+        await settle(1)
+        XCTAssertEqual(server.pageRequests, ["/view/Book/p00.jpg"],
+                       "pages that were held back went out as the book closed")
+
+        // The hold went with the book.
+        let url = try XCTUnwrap(session.pageURL(5))
+        server.set("/view", .image(Self.own))
+        let pipeline = app.pipeline
+        let later = Task {
+            try await pipeline.image(
+                ImageRequest(url: url, target: .fit(width: 384, height: 384)), priority: .low)
+        }
+        let sent = await eventually { server.pageRequests.contains(url.path) }
+        XCTAssertTrue(sent)
+        later.cancel()
+    }
+
+    // MARK: - The page list and the scrubber
+
+    /// Draws `view` in a window as it is on screen.
+    private func show(_ view: some View) {
+        let host = UIHostingController(rootView: view)
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let bounds = CGRect(origin: .zero, size: PreviewHarness.size)
+        let window = window ?? scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: bounds)
+        window.frame = bounds
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        self.window = window
+    }
+
+    private func windowPixels() throws -> TestPicture.Pixels {
+        let view = try XCTUnwrap(window?.rootViewController?.view)
+        view.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(bounds: view.bounds, format: TestPicture.format)
+            .image { _ in _ = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true) }
+        return try XCTUnwrap(TestPicture.Pixels(image))
+    }
+
+    /// Where a picture `color` is shown, once it is and has stopped moving.
+    private func frame(of color: TestPicture.RGB) async throws -> CGRect? {
+        var last: CGRect?
+        for _ in 0..<60 {
+            let found = try windowPixels().bounds(of: color).map {
+                CGRect(x: $0.x.lowerBound, y: $0.y.lowerBound, width: $0.x.count, height: $0.y.count)
+            }
+            if let found, found == last { return found }
+            last = found
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return nil
+    }
+
+    /// A picture's frame of `size` around where its colour was found: the
+    /// outermost pixels are blended with what is around it.
+    private func pictureFrame(_ size: CGSize, around found: CGRect) -> CGRect {
+        CGRect(x: found.midX - size.width / 2, y: found.midY - size.height / 2,
+               width: size.width, height: size.height)
+    }
+
+    /// Every pixel of `frame` but its outer 4 pt is `color`.
+    private func isFilled(_ frame: CGRect, with color: TestPicture.RGB) throws -> Bool {
+        let shown = try windowPixels()
+        let inner = frame.insetBy(dx: 4, dy: 4)
+        return (Int(inner.minY)..<Int(inner.maxY)).allSatisfy { y in
+            (Int(inner.minX)..<Int(inner.maxX)).allSatisfy { shown.isAt($0, y, color) }
+        }
+    }
+
+    /// The value the scrubber's thumb is at.
+    @Observable @MainActor
+    fileprivate final class Scrubbing {
+        var value: Int
+        init(_ value: Int) { self.value = value }
+    }
+
+    fileprivate struct ScrubbedBubble: View {
+        let session: ReaderSession
+        let scrubbing: Scrubbing
+
+        var body: some View { ReaderScrubberBubble(session: session, value: scrubbing.value) }
+    }
+
+    /// The scrubber passes a page while the server still makes the pictures.
+    func testNothingIsMadeForAThumbnailThatIsGone() async throws {
+        let server = bookServer()
+        let pack = PreviewServer.pack(of: server.volumes[0])
+        server.answerPreviews { _, asked in
+            asked == 1 ? .init(status: 202, body: Data(), headers: ["Retry-After": "2"])
+                : .init(status: 200, body: pack)
+        }
+        let app = launch(server, pipeline: .shared)
+        let (session, _) = try await app.openReader("Book")
+        let waits = await eventually { app.clock.sleeping == 1 }
+        XCTAssertTrue(waits)
+        let scrubbing = Scrubbing(8)
+        show(ScrubbedBubble(session: session, scrubbing: scrubbing))
+        await settle()
+        scrubbing.value = 6
+        await settle()
+        app.clock.advance(by: 2)
+        let ready = await eventually { session.previewImage(ofPage: 6) != nil }
+        XCTAssertTrue(ready, "the page the bubble shows")
+        await settle()
+        XCTAssertNil(session.previewImage(ofPage: 8), "made for a page that is gone")
+    }
+
+    func testThePageListStartsWithPreviews() async throws {
+        let server = bookServer()
+        let ratio = PreviewServer.pageSize.width / PreviewServer.pageSize.height
+        // Three columns 10 pt apart between margins of 16 pt.
+        let cell = CGSize(width: (390 - 32 - 20) / 3, height: (390 - 32 - 20) / 3 / ratio)
+        let bubble = CGSize(width: 116 * ratio, height: 116)
+        // Not one of those prepared for the page being read (0…4): only the
+        // thumbnail itself asks for its preview.
+        let page = 8
+        /// Previews and the empty frame, in each of the two places.
+        var frames: [(name: String, frame: CGRect)] = []
+
+        func check(_ name: String, size: CGSize) async throws {
+            let preview = TestPicture.color(page)
+            let found = try await frame(of: preview)
+            let colored = try XCTUnwrap(found, "\(name): no preview")
+            XCTAssertEqual(colored.width, size.width, accuracy: 4, name)
+            XCTAssertEqual(colored.height, size.height, accuracy: 4, name)
+            let frame = pictureFrame(size, around: colored)
+            XCTAssertTrue(try isFilled(frame, with: preview), "\(name): something is drawn over it")
+            frames.append((name, frame))
+
+            server.set("/thumb", .image(Self.own))
+            var changed = false
+            for _ in 0..<50 where !changed {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                changed = try isFilled(frame, with: Self.ownColor)
+            }
+            XCTAssertTrue(changed, "\(name): the thumbnail did not replace the preview")
+            server.set("/thumb", .held)
+        }
+
+        /// A reader on the pipeline `RemoteImageView` draws from.
+        func reader(withPreviews: Bool) async throws -> (PreviewHarness, ReaderSession) {
+            let app = launch(server, on: device.appendingPathComponent(UUID().uuidString),
+                             pipeline: .shared)
+            let (session, _) = try await app.openReader("Book", withPreviews: withPreviews)
+            let known = await eventually { session.knownAspectRatio(ofPage: page) != nil }
+            XCTAssertTrue(known, "no page sizes")
+            XCTAssertFalse(session.prefetchPages.contains(page))
+            session.overviewPresented = true
+            return (app, session)
+        }
+
+        var (app, session) = try await reader(withPreviews: true)
+        show(OverviewView(session: session))
+        try await check("the page list", size: cell)
+        app.end()
+        (app, session) = try await reader(withPreviews: true)
+        show(ReaderScrubberBubble(session: session, value: page))
+        try await check("the bubble", size: bubble)
+        app.end()
+
+        (app, session) = try await reader(withPreviews: false)
+        for (name, frame) in frames {
+            if name == "the page list" {
+                show(OverviewView(session: session))
+            } else {
+                show(ReaderScrubberBubble(session: session, value: page))
+            }
+            try await Task.sleep(nanoseconds: 700_000_000)
+            let shown = try windowPixels()
+            let (x, y) = (Int(frame.minX + frame.width / 4), Int(frame.minY + frame.height / 4))
+            // `RemoteImageView`'s empty frame: white at 0.16.
+            XCTAssertTrue(shown.isAt(x, y, [41, 41, 41]), "\(name): \(shown[x, y])")
+        }
+        app.end()
+    }
+}

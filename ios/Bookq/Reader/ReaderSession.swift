@@ -22,6 +22,21 @@ protocol ReaderEngine: AnyObject {
     /// A page's real aspect ratio became known: re-fit the materialized
     /// spreads while keeping the current one in place.
     func pageGeometryChanged()
+    /// More previews are ready (`ReaderSession.previewImage(ofPage:)`).
+    func previewsChanged()
+    /// The pages on screen are neither shown nor failed yet. The engine
+    /// calls `ReaderSession.pagesOnScreenChanged()` whenever this may have
+    /// changed.
+    var isLoadingPagesOnScreen: Bool { get }
+    /// The reader closes: nobody gets to see the pages beside the ones on
+    /// screen.
+    func stopLoadingOtherPages()
+}
+
+extension ReaderEngine {
+    func previewsChanged() {}
+    var isLoadingPagesOnScreen: Bool { false }
+    func stopLoadingOtherPages() {}
 }
 
 /// The reader's single source of truth: what is open, which page is being
@@ -45,6 +60,9 @@ final class ReaderSession {
         /// nil = no projection (tests).
         var external: ExternalDisplayStore?
         var pipeline: ImagePipeline = .shared
+        /// nil = no facts about the pages, and no previews (tests).
+        var bookFacts: BookFactsStore?
+        var previews: PreviewStore?
         /// Whether a leaf may be offered (`LibraryStore.canOffer`).
         var canOffer: @MainActor (String) -> Bool = { _ in true }
         /// Whether `canOffer` knows of everything that is hidden by now
@@ -106,6 +124,8 @@ final class ReaderSession {
     /// way back from another book).
     private let startPage: Int?
     @ObservationIgnored private let deps: Dependencies
+    /// Facts and previews of the chapters this reader has opened.
+    @ObservationIgnored let volumes: ReaderVolumes
 
     // MARK: Reading state
 
@@ -145,8 +165,13 @@ final class ReaderSession {
     /// have none yet so an unmeasured spread looks like its neighbours.
     private(set) var lastAR: CGFloat = ReaderSession.defaultAspectRatio
 
+    /// Bumped when previews became ready; read by whoever shows them.
+    private(set) var previewRevision = 0
+
     // MARK: Internals
 
+    /// Held while the pages on screen load: no other page is asked for.
+    @ObservationIgnored private var pageHold: ImagePipeline.PageHold?
     @ObservationIgnored private var displayScale: CGFloat = 2
     @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private(set) var hasStartedLoading = false
@@ -249,6 +274,13 @@ final class ReaderSession {
         notesScope = deps.notes?.scope
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
+        volumes = ReaderVolumes(facts: deps.bookFacts, previews: deps.previews)
+        volumes.onFacts = { [weak self] in self?.adoptFacts($0) }
+        volumes.onPreviews = { [weak self] in
+            guard let self, !self.closed else { return }
+            self.previewRevision &+= 1
+            self.engine?.previewsChanged()
+        }
         if let back = hop?.back, deps.canOffer(back.path) {
             offers.setBack(back, name: deps.fullTitle(back.path))
         }
@@ -384,6 +416,29 @@ final class ReaderSession {
         return api.thumbURL(folder: page.folder, name: page.name, w: snapped)
     }
 
+    /// The page's preview, when it is ready. The page list and the scrubber
+    /// tell which ones they show (`thumbnailAppeared`); those around the
+    /// page being read are prepared as it moves.
+    func previewImage(ofPage idx: Int) -> UIImage? {
+        _ = previewRevision
+        guard let page = work?.images[safe: idx], !page.isSpacer else { return nil }
+        return deps.previews?.image(ofLeaf: page.folder, name: page.name)
+    }
+
+    func thumbnailAppeared(ofPage idx: Int) {
+        previewPage(idx).map { deps.previews?.show($0) }
+    }
+
+    /// Balances one `thumbnailAppeared`.
+    func thumbnailDisappeared(ofPage idx: Int) {
+        previewPage(idx).map { deps.previews?.hide($0) }
+    }
+
+    private func previewPage(_ idx: Int) -> PreviewStore.Page? {
+        guard let page = work?.images[safe: idx], !page.isSpacer else { return nil }
+        return PreviewStore.Page(leaf: page.folder, name: page.name)
+    }
+
     /// Scrubber value → the page it would land on (`chapterSliderToIdx`).
     func pageIndex(forSliderValue v: Int) -> Int? {
         work?.chapterSliderToIdx(v, at: currentIdx)
@@ -407,6 +462,7 @@ final class ReaderSession {
         let generation = loadGeneration
         if size.width > 0, size.height > 0 { viewport = size }
         loadState = .loading
+        pageHold = nil
         guard let api = deps.api else {
             loadState = .failed("未接続")
             return
@@ -468,6 +524,9 @@ final class ReaderSession {
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         restingSpread = currentSpread
         end.leave()
+        // Before the first layout: page sizes kept from an earlier reading
+        // shape it.
+        followChapter()
         loadState = .ready
         // Unless 「戻る」 led to this very page, which is saved at once. One the
         // book has lost since is no choice of its first page.
@@ -475,6 +534,7 @@ final class ReaderSession {
             if position.page == startPage { scheduleSave() } else { notePosition(position) }
         }
         engine?.reloadLayout(scrollTo: currentSpread)
+        pagesOnScreenChanged()
         prefetchAround()
         publishExternal()
         // The opened chapter counts as entered: its retry waits for a
@@ -677,6 +737,33 @@ final class ReaderSession {
         return learned
     }
 
+    /// The chapter's facts name the size of every page the server could
+    /// read. With them a page's frame — and so its preview — is where the
+    /// page itself will be. A ratio already known came from the page's own
+    /// bytes and stays.
+    private func adoptFacts(_ facts: LeafFacts) {
+        guard !closed, let api = deps.api else { return }
+        let pipeline = deps.pipeline
+        let generation = pipeline.aspectRatioGeneration
+        var learned = false
+        for page in facts.book.pages[facts.range] where page.width > 0 && page.height > 0 {
+            let url = api.pageURL(folder: facts.leaf, name: page.name,
+                                  original: deps.originalImages)
+            guard pipeline.aspectRatio(for: url) == nil else { continue }
+            pipeline.recordPixelSize(CGSize(width: page.width, height: page.height), for: url,
+                                     generation: generation)
+            learned = true
+        }
+        guard learned, loadState == .ready else { return }
+        // Not from here: this also runs while the engine lays out.
+        let load = loadGeneration
+        Task { [weak self] in
+            guard let self, self.isLive(load) else { return }
+            self.engine?.pageGeometryChanged()
+            self.publishExternal()
+        }
+    }
+
     private static func message(for error: any Error) -> String {
         if let api = error as? APIError, case .status(let status) = api,
            [404, 401, 403].contains(status) {
@@ -728,6 +815,7 @@ final class ReaderSession {
         prefs.applyDirection(direction)
         guard loadState == .ready else { return }
         engine?.reloadLayout(scrollTo: currentSpread)
+        prefetchAround()
         publishExternal()
     }
 
@@ -735,6 +823,7 @@ final class ReaderSession {
         prefs.landscapePeek = on
         guard loadState == .ready else { return }
         engine?.reloadLayout(scrollTo: currentSpread)
+        prefetchAround()
         publishExternal()
     }
 
@@ -763,6 +852,7 @@ final class ReaderSession {
             currentIdx = pairStart
         }
         let unchanged = rebuilt.spreads == old.spreads && rebuilt.pageMode == old.pageMode
+        rest(on: currentSpread)
         work = rebuilt
         // Turning the device is not reading on: the first page of the pair
         // is where this reader has been all along.
@@ -918,6 +1008,7 @@ final class ReaderSession {
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
                       isJump: Bool = false, isTurn: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
+        rest(on: currentSpread)
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
         rest(on: s, isTurn: isTurn)
@@ -972,7 +1063,9 @@ final class ReaderSession {
 
     /// Tells the offers of a turn. A tap, a key or a jump is one at once; a
     /// finger can take the strip past the midpoint and back, so a swipe
-    /// counts where it lands. `isTurn` false: an offer led there.
+    /// counts where it lands — or where it is when the next move, the next
+    /// finger or a new layout overtakes it. `isTurn` false: an offer led
+    /// there.
     private func rest(on s: Int, isTurn: Bool = true) {
         if isTurn, s != restingSpread { offers.turned(forward: s > restingSpread) }
         restingSpread = s
@@ -1028,6 +1121,13 @@ final class ReaderSession {
 
     // MARK: - Engine callbacks
 
+    /// A finger takes hold of the strip. A swipe that is still sliding is
+    /// over: this is another one.
+    func engineWillBeginDragging() {
+        guard loadState == .ready else { return }
+        rest(on: currentSpread)
+    }
+
     /// The finger dragged the strip past the midpoint to spread `s`.
     func engineDidChangeSpread(_ s: Int, userInitiated: Bool) {
         guard let work, loadState == .ready, s != currentSpread,
@@ -1081,6 +1181,31 @@ final class ReaderSession {
         publishExternal()
     }
 
+    /// The engine shows other pages, or the ones on screen began or ended
+    /// loading. Until they are there (or failed) no other page is asked for;
+    /// then the next chapter's volume is looked up too.
+    func pagesOnScreenChanged() {
+        guard !closed, loadState == .ready else { return }
+        guard engine?.isLoadingPagesOnScreen != true else {
+            if pageHold == nil { pageHold = deps.pipeline.holdOtherPages() }
+            return
+        }
+        pageHold = nil
+        guard let work, let next = work.nextChapterFirstPage(after: currentIdx),
+              let leaf = work.images[safe: next]?.folder, !volumes.isOpen(leaf) else { return }
+        // Not from here: this also runs while the engine lays out.
+        Task { [weak self] in
+            guard let self, !self.closed else { return }
+            self.volumes.warm(leaf)
+        }
+    }
+
+    /// The chapter being read is the one whose volume is on screen.
+    private func followChapter() {
+        guard let leaf = work?.images[safe: currentIdx]?.folder else { return }
+        volumes.read(leaf)
+    }
+
     // MARK: - Landing side effects
 
     /// Effects of coming to rest on the current position: save (debounced),
@@ -1102,7 +1227,18 @@ final class ReaderSession {
 
     private func prefetchAround() {
         guard !closed, work != nil else { return }
-        submitPrefetch(prefetchPages.compactMap { pageRequest($0) })
+        let pages = prefetchPages
+        submitPrefetch(pages.compactMap { pageRequest($0) })
+        followChapter()
+        preparePreviews()
+    }
+
+    /// The previews of the pages around this one, also those let go of
+    /// since (a long page list pushes them out): page views made anew have
+    /// nothing else to show.
+    func preparePreviews() {
+        guard !closed else { return }
+        deps.previews?.prepare(prefetchPages.compactMap { previewPage($0) })
     }
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
@@ -1278,10 +1414,15 @@ final class ReaderSession {
                 offers.offer(place, name: name(of: place, in: work))
             }
         case .otherWork(let place):
+            judgeOffers()
             // Nobody here has asked for that book: it is not named while it
             // may have been hidden since.
-            guard deps.canOffer(place.path), deps.knowsHidden() else { return }
-            offers.offer(place, name: deps.fullTitle(place.path))
+            guard deps.knowsHidden() else {
+                offers.withhold(positions)
+                return
+            }
+            guard deps.canOffer(place.path) else { return }
+            offers.offer(place, name: deps.fullTitle(place.path), isOtherWork: true)
         }
     }
 
@@ -1318,10 +1459,18 @@ final class ReaderSession {
 
     /// Something `canOffer` or `knowsHidden` judges by has changed.
     func recheckOffers() {
-        offers.recheck(canOffer: deps.canOffer)
-        if let place = offers.elsewhere?.place, work?.index(of: place) == nil, !deps.knowsHidden() {
-            offers.dropElsewhere()
+        judgeOffers()
+        if deps.knowsHidden(), !offers.withheld.isEmpty { heard(offers.withheld) }
+    }
+
+    private func judgeOffers() {
+        // The next account's list says nothing about this one's books.
+        guard deps.progress.lastScope == progressScope else {
+            offers.dropAll()
+            return
         }
+        offers.nameOthers(deps.knowsHidden())
+        offers.recheck(canOffer: deps.canOffer)
     }
 
     private func go(toOffered index: Int, in work: ReaderWork) {
@@ -1379,12 +1528,27 @@ final class ReaderSession {
         news = nil
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
+        volumes.close()
         deps.external?.endPresentation()
         if let before = idleTimerBefore {
             UIApplication.shared.isIdleTimerDisabled = before
             idleTimerBefore = nil
         }
+        engine?.stopLoadingOtherPages()
         submitPrefetch([])
+        releasePageHold(after: prefetchTask)
+    }
+
+    /// The pages held back are not wanted any more. They are dropped before
+    /// the hold is, or closing the book would send for all of them.
+    private func releasePageHold(after dropped: Task<Void, Never>?) {
+        guard let hold = pageHold else { return }
+        pageHold = nil
+        let pipeline = deps.pipeline
+        Task {
+            await dropped?.value
+            await pipeline.endAfterAbandonedFetches(hold)
+        }
     }
 }
 

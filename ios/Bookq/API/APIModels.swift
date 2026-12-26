@@ -16,7 +16,7 @@ struct VersionResponse: Codable, Hashable {
     var build_date: String?
 }
 
-/// `/api/v1/folder-visibility` response (per-user snapshot).
+/// `/api/v1/folder-visibility` response (one snapshot for the whole library).
 /// Wire shape: {owner, revision, hiddenRoots} — verified against
 /// `app/folder_visibility_routes.py` `_respond`.
 struct VisibilitySnapshot: Codable, Hashable {

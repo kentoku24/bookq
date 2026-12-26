@@ -47,9 +47,12 @@ final class SpreadView: UIView {
     }
 
     /// Show `content`. Re-configuring the same spread keeps the page views
-    /// (and their bitmaps) and only updates what changed.
+    /// (and their bitmaps) and only updates what changed. `onLoading`: a page
+    /// began or ended loading.
     func configure(_ content: Content, style: Style, pipeline: ImagePipeline,
                    priority: ImagePriority,
+                   preview: @escaping (_ page: Int) -> UIImage? = { _ in nil },
+                   onLoading: @escaping () -> Void = {},
                    onFailureChange: @escaping () -> Void = {},
                    onAspectRatio: @escaping (_ page: Int, _ ratio: CGFloat,
                                              _ laidOut: CGFloat?) -> Void) {
@@ -79,6 +82,8 @@ final class SpreadView: UIView {
             view.onAspectRatio = { [weak self] ratio in
                 onAspectRatio(page, ratio, self?.aspectRatios[safe: i])
             }
+            view.preview = { preview(page) }
+            view.onLoading = onLoading
             view.pageNumber = content.pageNumbers[safe: i]
             view.onFailureChange = onFailureChange
             view.setRequest(content.requests[safe: i] ?? nil, pipeline: pipeline,
@@ -111,6 +116,18 @@ final class SpreadView: UIView {
     /// the thumbnail instead of the page.
     var showsAllPages: Bool {
         !pageViews.isEmpty && pageViews.allSatisfy { $0.showsOwnImage }
+    }
+
+    /// Some page is still being loaded.
+    var isAwaitingPages: Bool { pageViews.contains { $0.isAwaitingPage } }
+
+    /// Previews became ready (`PageImageView.previewArrived`).
+    func previewsArrived() {
+        for view in pageViews { view.previewArrived() }
+    }
+
+    func stopLoading() {
+        for view in pageViews { view.stopLoading() }
     }
 
     /// Some page lies at least partly inside `rect` of `view` — on screen
