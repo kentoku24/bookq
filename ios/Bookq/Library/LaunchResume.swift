@@ -28,7 +28,7 @@ extension AppModel {
         // book nobody tapped must not.
         guard auth.user != nil, let library, visibility.hasOwnSnapshot,
               // The solo reader would cover the pair about to reconnect.
-              !pair.hasSavedMember else { return nil }
+              !pair.hasSeat else { return nil }
         return ResumeOpenTarget.resolve(
             records: progress.entries.map { path, entry in
                 .init(path: path, page: entry.page, total: entry.total,

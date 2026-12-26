@@ -1,0 +1,255 @@
+import BookqCore
+import SwiftUI
+import XCTest
+@testable import Bookq
+
+/// Whose pair it is, and how it is left: the saved seat, accounts and
+/// servers, and leaving without a line.
+@MainActor
+final class PairMembershipTests: XCTestCase {
+    private var bench: PairBench!
+    private var exchange: PairExchange { bench.exchange }
+    private var pair: PairStore { bench.pair }
+    private var model: AppModel { bench.model }
+
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        PairBench.stubHTTP()
+        bench = await PairBench.open()
+    }
+
+    override func tearDown() async throws {
+        bench.tearDown()
+        bench = nil
+    }
+
+    private func startOver() async {
+        bench.tearDown()
+        PairBench.stubHTTP()
+        bench = await PairBench.open()
+    }
+
+    // MARK: The saved seat
+
+    func testANewStoreResumesTheSavedSeat() async throws {
+        for role in [PairRole.leader, .follower] {
+            let exchange = PairExchange(), clock = ManualClock()
+            let key = "test.pair.\(UUID().uuidString)"
+            defer { UserDefaults.standard.removeObject(forKey: key) }
+            func store() -> PairStore {
+                PairStore(url: { URL(string: "ws://test/ws/reader-sync") }, token: { "tok" },
+                          transportFactory: { exchange.open() }, persistKey: { key },
+                          clock: PairClock(now: { clock.now },
+                                           sleep: { try await clock.sleep($0) }))
+            }
+            var first: PairStore? = store()
+            let entry = Task { @MainActor [first] in
+                role == .leader ? try await first?.create() : try await first?.join(code: "123456")
+            }
+            await exchange.accept(
+                try await exchange.next(role == .leader ? "CREATE" : "JOIN"),
+                PairExchange.seat(role))
+            try await entry.value
+            await exchange.table(.init())
+            await exchange.state(.reading)
+            let isReading = await eventually { first?.projection != nil }
+            XCTAssertTrue(isReading)
+            first = nil
+
+            let second = store()
+            let before = exchange.heard.count
+            second.bootResume()
+            let resume = try await exchange.next("RESUME")
+            let said = exchange.heard.dropFirst(before).filter { $0.line == resume.line }
+            XCTAssertEqual(said.first?.type, "RESUME", "\(role)")
+            XCTAssertEqual(resume.frame["sessionId"] as? String, "s1", "\(role)")
+            XCTAssertEqual(resume.payload["memberId"] as? String,
+                           role == .leader ? "m1" : "m2", "\(role)")
+            XCTAssertEqual(resume.payload["resumeToken"] as? String,
+                           "token-of-\(role.rawValue)", "\(role)")
+            await exchange.accept(resume, PairExchange.seat(role))
+            await exchange.state(.reading)
+            let isBack = await eventually { second.isLive }
+            XCTAssertTrue(isBack, "\(role)")
+            XCTAssertEqual(second.role, role)
+            second.disconnect()
+        }
+    }
+
+    func testAnotherAccountNeverResumesThePair() async throws {
+        try await bench.startReading(as: .leader)
+        model.sessionDidExpire()
+        XCTAssertEqual(model.phase, .login)
+        await settle()
+        XCTAssertEqual(exchange.heard("LEAVE").count, 0, "the seat is kept")
+
+        bench.signIn("b@x.jp")
+        await settle()
+        await bench.pass(10)
+        XCTAssertEqual(exchange.heard("RESUME").count, 0)
+        XCTAssertEqual(pair.status, .idle)
+        XCTAssertFalse(model.showsPairedReader)
+
+        model.sessionDidExpire()
+        bench.signIn("a@x.jp")
+        try await bench.acceptResume()
+        let isBack = await eventually { self.pair.isLive }
+        XCTAssertTrue(isBack)
+        XCTAssertEqual(exchange.heard("RESUME").count, 1)
+        XCTAssertEqual(pair.role, .leader)
+    }
+
+    /// The book a follower read alone and the seat go by the same account.
+    func testTheNextAccountGetsNeitherBookNorSeat() async throws {
+        /// As `AuthManager` ends a session: the user goes first.
+        func expire() {
+            model.auth.logout()
+            model.auth.onSessionExpired?()
+            XCTAssertEqual(model.phase, .login)
+        }
+        try await bench.startReading(as: .follower)
+        model.openWork("Other")
+        expire()
+        XCTAssertNotNil(model.openReader)
+
+        bench.signIn("b@x.jp")
+        await settle()
+        XCTAssertNil(model.openReader)
+        XCTAssertFalse(pair.soloReaderIsUp)
+        XCTAssertEqual(exchange.heard("RESUME").count, 0)
+
+        expire()
+        bench.signIn("a@x.jp")
+        try await bench.acceptResume()
+        let isBack = await eventually { self.pair.isLive }
+        XCTAssertTrue(isBack)
+        XCTAssertNil(model.openReader)
+        XCTAssertTrue(model.showsPairedReader)
+    }
+
+    // MARK: Leaving
+
+    func testSigningOutLeavesThePair() async throws {
+        for isServerSwitch in [false, true] {
+            await startOver()
+            try await bench.startReading(as: .leader)
+            XCTAssertNotNil(bench.savedSeat)
+            if isServerSwitch {
+                // The screens store the new address first, then report it.
+                model.config.serverURLString = "https://elsewhere-\(UUID().uuidString).test"
+                model.serverURLChanged()
+            } else {
+                model.logout()
+            }
+            XCTAssertNil(bench.savedSeat, "switch \(isServerSwitch)")
+            XCTAssertNil(pair.member, "switch \(isServerSwitch)")
+            let isSaid = await eventually { self.exchange.heard.last?.type == "CLOSED" }
+            XCTAssertTrue(isSaid, "switch \(isServerSwitch)")
+            XCTAssertEqual(exchange.heard.suffix(2).map(\.type), ["LEAVE", "CLOSED"],
+                           "switch \(isServerSwitch)")
+            XCTAssertEqual(exchange.heard("LEAVE").count, 1, "switch \(isServerSwitch)")
+
+            model.config.serverURLString = bench.server
+            if isServerSwitch { model.serverURLChanged() }
+            bench.signIn("a@x.jp")
+            await settle()
+            await bench.pass(10)
+            XCTAssertEqual(exchange.heard("RESUME").count, 0, "switch \(isServerSwitch)")
+            XCTAssertFalse(model.showsPairedReader, "switch \(isServerSwitch)")
+        }
+    }
+
+    func testThePairCanBeLeftWhileReconnecting() async throws {
+        StubURLProtocol.failWith = .notConnectedToInternet
+        model.online.reportFail()
+        XCTAssertFalse(model.online.isOnline)
+        XCTAssertFalse(model.canOpenPairSheet, "there is nothing to leave")
+
+        await startOver()
+        try await bench.startReading(as: .follower)
+        await bench.cut()
+        StubURLProtocol.failWith = .notConnectedToInternet
+        model.online.reportFail()
+        XCTAssertFalse(model.online.isOnline)
+        XCTAssertTrue(model.canOpenPairSheet)
+        XCTAssertTrue(model.pairSheetItems.contains(.leave))
+        XCTAssertEqual(PairSheetItem.leave.rawValue, "ペアを解除")
+    }
+
+    func testLeavingWithoutALineIsSaidOnAnother() async throws {
+        try await bench.startReading(as: .leader)
+        exchange.isDown = true
+        await bench.cut()
+        let lost = exchange.lines.count
+
+        pair.leave()
+        XCTAssertEqual(pair.status, .ended(reason: "left"), "at once")
+        XCTAssertNil(model.notice, "nobody is told what they just did")
+        XCTAssertNil(bench.savedSeat)
+        let isTried = await eventually { self.exchange.lines.count == lost + 1 }
+        XCTAssertTrue(isTried)
+        exchange.isDown = false
+        await bench.pass(2)
+        let resume = try await exchange.next("RESUME")
+        XCTAssertEqual(resume.line, lost + 1, "the second try")
+        XCTAssertEqual(resume.payload["resumeToken"] as? String, "token-of-leader")
+        await settle()
+        XCTAssertEqual(exchange.heard("LEAVE").count, 0, "not before it is bound")
+
+        await exchange.accept(resume, PairExchange.seat(.leader))
+        let isLeft = await eventually { self.exchange.heard.last?.type == "CLOSED" }
+        XCTAssertTrue(isLeft)
+        let said = exchange.heard.filter { $0.line == resume.line }
+        XCTAssertEqual(said.map(\.type), ["RESUME", "LEAVE", "CLOSED"])
+        XCTAssertEqual(said[1].frame["sessionId"] as? String, "s1")
+        await bench.pass(30)
+        XCTAssertEqual(exchange.lines.count, lost + 2)
+        XCTAssertEqual(pair.status, .ended(reason: "left"))
+    }
+
+    func testLeavingGivesUpAfterFiveMinutes() async throws {
+        try await bench.startReading(as: .follower)
+        exchange.isDown = true
+        await bench.cut()
+        await bench.pass(100)
+        pair.leave()
+        XCTAssertEqual(pair.status, .ended(reason: "left"))
+        let before = exchange.lines.count
+        await bench.pass(190)
+        let near = exchange.lines.count
+        XCTAssertGreaterThan(near, before + 10)
+        await bench.pass(9)
+        XCTAssertGreaterThan(exchange.lines.count, near, "until the 300th second")
+        await bench.pass(1)
+        let last = exchange.lines.count
+        await bench.pass(300)
+        XCTAssertEqual(exchange.lines.count, last)
+    }
+
+    func testTheOthersLostSeatEndsThePair() async throws {
+        // The leader is gone: the server ends the pair for the follower.
+        try await bench.startReading(as: .follower)
+        await exchange.say(["type": "END", "reason": "resume_expired"])
+        let isOver = await eventually { self.pair.status == .ended(reason: "resume_expired") }
+        XCTAssertTrue(isOver)
+        XCTAssertNil(bench.savedSeat)
+        let lines = exchange.lines.count
+        await bench.pass(30)
+        XCTAssertEqual(exchange.lines.count, lines)
+
+        // The follower is gone: the leader waits for another.
+        await startOver()
+        try await bench.startReading(as: .leader)
+        XCTAssertTrue(model.showsPairedReader)
+        await exchange.state(.waiting, follower: nil)
+        await exchange.say(["type": "INVITE", "sessionId": "s1", "invite": [
+            "inviteEpoch": 2, "inviteVersion": 2, "state": "open", "expiresInSec": 300,
+            "code": "654321", "guestToken": "g2"] as [String: Any]])
+        let isWaiting = await eventually { self.pair.code == "654321" }
+        XCTAssertTrue(isWaiting)
+        XCTAssertEqual(pair.status, .waiting)
+        XCTAssertNotNil(bench.savedSeat)
+        XCTAssertFalse(model.showsPairedReader)
+        XCTAssertTrue(model.pairSheetItems.contains(.code))
+    }
+}
