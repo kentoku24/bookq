@@ -27,7 +27,15 @@ final class PerfUITests: XCTestCase {
 
     override func setUp() async throws {
         continueAfterFailure = false
-        app = XCUIApplication()
+        if let bundleID = Self.setting("BOOKQ_PERF_APP_BUNDLE_ID") {
+            // ios-perf-turns.sh builds the resetting measurement variant
+            // under its own bundle identifier/container. Launch that app
+            // explicitly: a simulator used for ordinary development can
+            // have dev.bookq.reader installed beside it.
+            app = XCUIApplication(bundleIdentifier: bundleID)
+        } else {
+            app = XCUIApplication()
+        }
         UITestSupport.launch(app, extraArguments: ["-perfMonitor"])
     }
 

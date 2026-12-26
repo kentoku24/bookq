@@ -5,10 +5,11 @@
 # Usage: scripts/ios-perf-turns.sh <library-directory> <simulator-udid>
 #
 # Runs the deterministic fixture check, builds the Release-simulator app
-# with DEBUG's test hooks (so UI tests can sign in) and viewer-rs, waits
-# for the Mac's 1-minute load average to drop to the core count (at most
-# 5 minutes), starts its own TEST_MODE viewer-rs, and runs three fresh
-# measurements of 21 taps on 長編/第1巻 through PerfUITests.
+# with DEBUG's test hooks (so UI tests can sign in) under a measurement-
+# only bundle identifier and container, waits for the Mac's 1-minute load
+# average to drop to the core count (at most 5 minutes), starts its own
+# TEST_MODE viewer-rs, and runs three fresh measurements of 21 taps on
+# 長編/第1巻 through PerfUITests.
 #
 # Exit codes:
 #   0  all three runs met C10
@@ -26,6 +27,13 @@ fi
 LIBRARY="$1"
 UDID="$2"
 PORT="${BOOKQ_PERF_PORT:-8080}"
+# The measurement launches with `-uitestReset`, which deliberately wipes
+# the app's reading positions and Documents. Never run that build over the
+# normal Bookq bundle identifier: the suffix below is expanded only by the
+# app target (`BOOKQ_BUNDLE_ID_SUFFIX` in project.pbxproj), not by the two
+# xctest bundles, and gives the measurement its own simulator container.
+PERF_BUNDLE_ID_SUFFIX=".perf"
+PERF_BUNDLE_ID="dev.bookq.reader${PERF_BUNDLE_ID_SUFFIX}"
 
 # 1. The library must be the pinned deterministic fixture.
 if ! (cd "$ROOT" && uv run scripts/ios-perf-fixture.py --check "$LIBRARY"); then
@@ -97,9 +105,26 @@ if ! xcodebuild build-for-testing \
     -destination "platform=iOS Simulator,id=$UDID" \
     -derivedDataPath "$DD" \
     SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG ENABLE_TESTABILITY=YES \
+    BOOKQ_BUNDLE_ID_SUFFIX="$PERF_BUNDLE_ID_SUFFIX" \
     > "$BUILD_LOG" 2>&1; then
   tail -80 "$BUILD_LOG" >&2
   echo "ERROR: app build failed" >&2
+  exit 1
+fi
+
+# Refuse to run unless the built product really is the isolated perf
+# variant. xcodebuild build-setting overrides are easy to lose in a project
+# edit; continuing then would install over dev.bookq.reader and wipe the
+# simulator's real reading positions/downloads at test launch.
+APP="$DD/Build/Products/Release-iphonesimulator/Bookq.app"
+ACTUAL_BUNDLE_ID=""
+if [ -f "$APP/Info.plist" ]; then
+  ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+    "$APP/Info.plist" 2>/dev/null || true)"
+fi
+if [ "$ACTUAL_BUNDLE_ID" != "$PERF_BUNDLE_ID" ]; then
+  echo "ERROR: perf app bundle identifier is ${ACTUAL_BUNDLE_ID:-<unreadable>}, expected $PERF_BUNDLE_ID" >&2
+  echo "refusing to run the resetting measurement build" >&2
   exit 1
 fi
 
@@ -179,7 +204,8 @@ for cfg in 0 1 2 3; do
     [ "$bn" = "BookqUITests" ] || continue
     envp=":TestConfigurations:$cfg:TestTargets:$t:EnvironmentVariables"
     $PB -c "Add $envp dict" "$RUN_XCTESTRUN" 2>/dev/null || true
-    for kv in "BOOKQ_UI_TEST_SERVER_URL http://127.0.0.1:$PORT" "BOOKQ_PERF_TURN_HITCHES 1"; do
+    for kv in "BOOKQ_UI_TEST_SERVER_URL http://127.0.0.1:$PORT" \
+      "BOOKQ_PERF_TURN_HITCHES 1" "BOOKQ_PERF_APP_BUNDLE_ID $PERF_BUNDLE_ID"; do
       key="${kv%% *}"
       val="${kv#* }"
       $PB -c "Add $envp:$key string $val" "$RUN_XCTESTRUN" 2>/dev/null \
