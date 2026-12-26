@@ -143,7 +143,7 @@ final class LongStripReading {
 
     private func displaceStrips(goingTo page: Int) {
         let passed = min(page, self.page)...max(page, self.page)
-        displaced.formUnion(layouts.keys.filter(passed.contains))
+        displaced.formUnion(ratios.keys.filter(passed.contains))
     }
 
     /// The strips that wait at another place since the last call, without

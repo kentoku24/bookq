@@ -398,11 +398,14 @@ final class LongStripView: UIView {
     }
 
     /// Some of what is on screen is still being loaded. While one piece asks
-    /// for the page again, the others wait for it.
+    /// for the page again, the others wait for it; and whether one will is
+    /// known only when all have ended.
     var isAwaitingPage: Bool {
         guard content != nil else { return false }
         let seen = piecesOnScreen
         return seen.isEmpty || asking != nil || seen.contains(where: \.isAwaitingPage)
+            || seen.contains(where: \.isShowingFailure)
+                && pieces.values.contains(where: \.isAwaitingPage)
     }
 
     /// Gives up on the page, also on asking for it again; what is shown

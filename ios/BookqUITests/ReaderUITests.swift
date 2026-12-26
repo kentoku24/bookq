@@ -818,10 +818,14 @@ final class ReaderUITests: XCTestCase {
         waitFor("the page is not drawn") { isWhite(at: gutter) }
 
         tap(atX: 0.15)
-        _ = waitForDepth("a step down") { $0 > 0 }
+        var depth = waitForDepth("a step down") { $0 > 0 }
         waitFor("the page did not move") { !isWhite(at: gutter) }
-        tap(atX: 0.85)
-        _ = waitForDepth("back up") { $0 == 0 }
+        // The server may tell of the gutters only now: the steps are other
+        // ones then, and the top is not always one away.
+        while depth > 0 {
+            tap(atX: 0.85)
+            depth = waitForDepth("back up") { $0 < depth }
+        }
         waitFor("the page did not move back") { isWhite(at: gutter) }
 
         app.terminate()

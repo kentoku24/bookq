@@ -117,11 +117,14 @@ extension ReaderSession {
     }
 
     /// A turn ends a zoom, and must not pass over a strip found during it:
-    /// where the turn goes is decided only after the regrouping.
-    func regroupBeforeTurn() {
-        guard hasStripsToRegroup else { return }
+    /// where the turn goes is decided only after the regrouping. Whether the
+    /// page being read is one of those strips.
+    func regroupBeforeTurn() -> Bool {
+        guard hasStripsToRegroup else { return false }
+        let wasStrip = work?.longStrips.contains(currentIdx) == true
         engine?.resetZoom(animated: false)
         regroupAroundStrips()
+        return !wasStrip && work?.longStrips.contains(currentIdx) == true
     }
 
     var hasStripsToRegroup: Bool {

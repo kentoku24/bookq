@@ -315,23 +315,38 @@ final class BookFactsStoreTests: XCTestCase {
         clock = ManualClock()
         _ = Server(works: [listed], book: [unfinished])
         let store = store()
-        store.open("V/1", onScreen: true)
+        // As with books opened from one another: the next reader is up
+        // before the last one closes.
+        let readers = (0..<3).map { _ in ReaderVolumes(facts: store, previews: nil) }
+        readers[0].read("V/1")
         let isWaiting = await eventually { self.bookQueries.count == 2 && self.clock.sleeping == 1 }
         XCTAssertTrue(isWaiting, "\(bookQueries)")
-        store.open("V/2", onScreen: true)
-        store.close("V/1")
+        readers[1].read("V/2")
+        readers[0].close()
         await settle()
         XCTAssertEqual(bookQueries.count, 2, "the question was called off and asked anew")
         XCTAssertEqual(clock.sleeping, 1)
 
         // Into another volume: nothing holds on to the one that was left.
-        store.open("W", onScreen: true)
-        store.close("V/2")
+        readers[2].read("W")
+        readers[1].close()
         let hasMovedOn = await eventually {
             self.bookQueries.last?.contains("path=W") == true && self.clock.sleeping == 1
         }
         XCTAssertTrue(hasMovedOn, "\(bookQueries)")
-        store.close("W")
+        await settle()
+        XCTAssertEqual(clock.sleeping, 1, "somebody still waits to ask about V")
+        let before = bookQueries.count
+        clock.advance(by: 60)
+        let goesOn = await eventually {
+            self.bookQueries.count > before && self.clock.sleeping == 1
+        }
+        XCTAssertTrue(goesOn, "\(bookQueries)")
+        await settle()
+        for query in bookQueries.dropFirst(before) {
+            XCTAssertTrue(query.contains("path=W"), query)
+        }
+        readers[2].close()
         let hasStopped = await eventually { self.clock.sleeping == 0 }
         XCTAssertTrue(hasStopped)
     }

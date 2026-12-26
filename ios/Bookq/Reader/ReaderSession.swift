@@ -923,7 +923,13 @@ final class ReaderSession {
     /// wherever an in-flight slide currently is), so rapid taps never lose
     /// a turn. At the ends it gives feedback instead of moving.
     func turn(_ intent: TapIntent) {
-        if intent == .next || intent == .previous { regroupBeforeTurn() }
+        if intent == .next || intent == .previous, regroupBeforeTurn(), intent == .next {
+            // Nobody has seen this page at a width to read it at until now:
+            // that is as far as this turn goes.
+            setChromeVisible(false)
+            dismissEndCard()
+            return
+        }
         guard let work, loadState == .ready, !work.spreads.isEmpty else { return }
         // Opt-in measurement times the turn from here, the input.
         let perfStart = PerfMonitor.shared.map { _ in CACurrentMediaTime() }

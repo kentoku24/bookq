@@ -424,7 +424,7 @@ actor ImagePipeline {
     private var revalidationBackoff: RevalidationBackoff
     private let revalidationPolicy = ImageRevalidationPolicy()
     private var writesSinceTrimCheck = 0
-    private var trimming = false
+    private var trim: Task<Void, Never>?
     /// Leftovers of an interrupted clear are deleted once per process.
     private var trashPurged = false
 
@@ -759,6 +759,7 @@ actor ImagePipeline {
     func drainBackgroundWorkForTesting() async {
         while true {
             let tasks = pendingWrites.values.map(\.task) + revalidations.values.compactMap(\.task)
+                + [trim].compactMap { $0 }
             if tasks.isEmpty { return }
             for task in tasks { await task.value }
         }
@@ -1191,18 +1192,21 @@ actor ImagePipeline {
         // Registered before this actor turn ends, so the task's own
         // removal (an actor hop) always finds it.
         pendingWrites[id] = (url, Task.detached(priority: .utility) {
-            if ImageDecoder.looksLikeImage(data), sync.withLock({ $0.epoch }) == epoch {
+            let isWanted = ImageDecoder.looksLikeImage(data) && sync.withLock { $0.epoch } == epoch
+            if isWanted {
                 ImageDiskCache(root: root, scope: scope).write(
                     data, etag: etag, validatedAt: Date(), for: url,
                     generation: generation, gate: gate)
-                if checkTrim { await self.trimDiskIfNeeded() }
             }
-            await self.finishPendingWrite(id)
+            await self.finishPendingWrite(id, checksTrim: isWanted && checkTrim)
         })
     }
 
-    private func finishPendingWrite(_ id: UInt64) {
+    /// The trim goes through every file on the disk: whoever waits for the
+    /// write must not wait for that, too.
+    private func finishPendingWrite(_ id: UInt64, checksTrim: Bool) {
         pendingWrites[id] = nil
+        if checksTrim { startTrim() }
     }
 
     /// Counts one cache write; true on every `writesPerTrimCheck`-th, when
@@ -1518,15 +1522,24 @@ actor ImagePipeline {
     // MARK: - Disk trim
 
     private func trimDiskIfNeeded() async {
-        guard !trimming else { return }
-        trimming = true
+        await startTrim()?.value
+    }
+
+    /// nil: one is running already.
+    @discardableResult
+    private func startTrim() -> Task<Void, Never>? {
+        guard trim == nil else { return nil }
         let root = diskRoot
         let gate = diskGeneration
-        await Task.detached(priority: .utility) {
-            ImageDiskCache.trim(root: root, limit: ImagePipeline.diskLimitBytes,
-                                targetFraction: ImagePipeline.diskTrimFraction, gate: gate)
-        }.value
-        trimming = false
+        let task = Task {
+            await Task.detached(priority: .utility) {
+                ImageDiskCache.trim(root: root, limit: ImagePipeline.diskLimitBytes,
+                                    targetFraction: ImagePipeline.diskTrimFraction, gate: gate)
+            }.value
+            trim = nil
+        }
+        trim = task
+        return task
     }
 
     // MARK: - Errors

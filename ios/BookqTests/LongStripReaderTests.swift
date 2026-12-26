@@ -257,13 +257,23 @@ final class LongStripReaderTests: XCTestCase {
         let tall = CGSize(width: 1600, height: 20000)
         for page in [0, 2] { pages[Self.name(page)] = Self.drawing(Self.plain) }
         pages[Self.name(1)] = Self.drawing(tall)
-        for (stops, next, entry) in [(4, 0, 0..<3), (1, 2, 4..<6)] {
+        for (stops, next, entry, isSwiped) in [(4, 0, 0..<3, false), (1, 2, 4..<6, false),
+                                               (4, 0, 0..<3, true)] {
             let (session, controller) = try await open([Self.plain, tall, Self.plain],
-                                                       as: "To \(next)")
+                                                       as: "To \(next) \(isSwiped)")
             session.goTo(page: 1, animated: false)
             for _ in 0..<stops { session.turn(.next) }
             let content = try await waitForPieces(controller, "to \(next)")
-            session.goTo(page: next, animated: false)
+            if isSwiped {
+                // Its gutters came while it lay still.
+                session.strips.learn(cuts: [0.5], ofPage: 1)
+                let pager = controller.pagerScrollView
+                pager.contentOffset.x += pager.bounds.width
+                controller.scrollViewDidEndDecelerating(pager)
+                XCTAssertEqual(session.counterText, "1 / 3")
+            } else {
+                session.goTo(page: next, animated: false)
+            }
             let isReady = await eventually(within: 30) {
                 entry.allSatisfy { self.pipeline.cached(content.request(forPiece: $0)) != nil }
             }
@@ -272,8 +282,8 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertTrue(isReady, "to \(next): the way back is not warm")
             await pipeline.drainBackgroundWorkForTesting()
             let held = pixelsHeld([content], by: controller.spreadViews[1]?.stripView)
-            XCTAssertLessThanOrEqual(held, 1206 * 2622 * 5, "to \(next)")
-            XCTAssertGreaterThan(held, 1206 * 2622, "to \(next)")
+            XCTAssertLessThanOrEqual(held, 1206 * 2622 * 5, "to \(next), swiped: \(isSwiped)")
+            XCTAssertGreaterThan(held, 1206 * 2622, "to \(next), swiped: \(isSwiped)")
             closeAll()
         }
     }
@@ -1043,6 +1053,31 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertEqual(session.counterText, "2 / 4", "\(unzooms)")
             XCTAssertEqual(position(controller), 0, "\(unzooms)")
             XCTAssertFalse(session.isZoomed)
+        }
+
+        // The page being read itself: nobody has seen it at a width to read
+        // it at, so the turn that finds out shows its top. A pull past the
+        // edge ends the zoom before it turns.
+        for (screen, name) in [(Self.phoneOnItsSide, "Pair"), (Self.phone, "Alone")] {
+            for pulls in [false, true] {
+                let what = "\(name), pulls: \(pulls)"
+                let (session, controller) = try await open(
+                    [Self.strip, Self.plain, Self.plain, Self.plain], as: what, on: screen,
+                    known: false)
+                controller.zoomScrollView.setZoomScale(2, animated: false)
+                session.pageDidLoad(0, aspectRatio: 400.0 / 6000)
+                await settle(0.1)
+                XCTAssertTrue(session.isZoomed, what)
+                XCTAssertNil(position(controller), what)
+                if pulls { controller.resetZoom(animated: false) }
+                session.turn(.next)
+                XCTAssertEqual(session.counterText, "1 / 4", what)
+                XCTAssertEqual(position(controller), 0, what)
+                XCTAssertFalse(session.isZoomed, what)
+                session.turn(.next)
+                XCTAssertEqual(session.counterText, "1 / 4", what)
+                XCTAssertGreaterThan(try XCTUnwrap(position(controller), what), 0, what)
+            }
         }
     }
 
