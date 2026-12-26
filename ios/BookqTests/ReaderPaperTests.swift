@@ -224,7 +224,7 @@ final class ReaderPaperTests: XCTestCase {
         assert(try pixel(pageView(showing: 0, session: session, in: controller).displayedImage),
                is: [130, 113, 89])
 
-        try show(ReaderScrubber(session: session).bubble(for: 1))
+        try show(ReaderScrubberBubble(session: session, value: 1))
         let bubbled = await eventually { arrived(thumbs(), atLeast: 1) }
         XCTAssertTrue(bubbled)
         let bubble = thumbs()

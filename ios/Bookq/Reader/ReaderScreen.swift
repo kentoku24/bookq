@@ -55,6 +55,8 @@ extension ReaderSession.Dependencies {
             originalImages: model.config.originalImages,
             external: model.external,
             vigil: vigil,
+            bookFacts: model.bookFacts,
+            previews: model.previews,
             canOffer: { [weak model] in model?.library?.canOffer($0) == true },
             knowsHidden: { [weak model] in
                 guard let visibility = model?.visibility else { return false }

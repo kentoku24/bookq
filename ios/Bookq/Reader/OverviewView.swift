@@ -223,8 +223,7 @@ struct OverviewView: View {
             jump(to: page)
         } label: {
             VStack(spacing: 4) {
-                RemoteImageView(url: session.thumbnailURL(ofPage: page, width: Self.thumbWidth),
-                                contentMode: .fit, tone: session.tone)
+                ReaderThumbnail(session: session, page: page, width: Self.thumbWidth)
                     .aspectRatio(ar, contentMode: .fit)
                     .background(Theme.placeholder)
                     .clipShape(frame)

@@ -30,11 +30,16 @@ struct RemoteImageView: View {
     /// Paper the picture is shown on. Only the reader's own pictures have
     /// one; covers and projections stay as they came.
     var tone: Tone
+    /// Shown until the image is there, in place of the empty frame and its
+    /// book glyph: a coarse picture of the same page the caller already has
+    /// (`ReaderSession.previewImage`).
+    var standIn: UIImage?
     var onImageLoaded: ((UIImage) -> Void)?
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
          asksAnew: Bool = false, resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
          tone: Tone = .white,
+         standIn: UIImage? = nil,
          onImageLoaded: ((UIImage) -> Void)? = nil) {
         self.url = url
         self.contentMode = contentMode
@@ -43,6 +48,7 @@ struct RemoteImageView: View {
         self.resolutionScale = resolutionScale
         self.decodeSize = decodeSize
         self.tone = tone
+        self.standIn = standIn
         self.onImageLoaded = onImageLoaded
     }
 
@@ -60,6 +66,8 @@ struct RemoteImageView: View {
     @State private var retryTick = 0
     /// Bumped when a freshly fetched image arrives → 0.15 s fade-in.
     @State private var fadeTick = 0
+    /// `standIn` as of now, for a load that began before it arrived.
+    @State private var hasStandIn = false
 
     private struct Loaded {
         let url: URL
@@ -103,7 +111,7 @@ struct RemoteImageView: View {
         // grid-cell Buttons with stale hit-test frames.
         let shown = visibleImage(for: request)
         let failed = url != nil && failedURL == url && shown == nil
-        return Image(uiImage: shown ?? Self.placeholderImage)
+        return Image(uiImage: shown ?? standIn ?? Self.placeholderImage)
             .resizable()
             .aspectRatio(contentMode: contentMode)
             // Opacity animation on the same Image — no second view and
@@ -123,7 +131,7 @@ struct RemoteImageView: View {
                       ? "exclamationmark.triangle.fill" : "book.closed")
                     .font(failed ? .title3 : .body)
                     .foregroundStyle(failed ? .orange : .secondary)
-                    .opacity(shown == nil ? 1 : 0)
+                    .opacity(shown == nil && (failed || standIn == nil) ? 1 : 0)
             }
             // Kept as a separate overlay so the retry Button never shares
             // the status icon's view identity (hit-test stability).
@@ -141,6 +149,7 @@ struct RemoteImageView: View {
             } action: { newSize in
                 size = newSize
             }
+            .onChange(of: standIn != nil, initial: true) { _, has in hasStandIn = has }
             .task(id: LoadKey(url: url, request: request, tick: retryTick,
                               networkEpoch: ImageRetry.shared.epoch)) {
                 await load(url: url, request: request)
@@ -267,7 +276,8 @@ struct RemoteImageView: View {
     private func present(_ image: DecodedImage, for request: ImageRequest, fadeIn: Bool) {
         loaded = Loaded(url: request.url, tone: request.tone, image: image)
         failedURL = nil
-        if fadeIn && !reduceMotion { fadeTick &+= 1 }
+        // A stand-in is replaced in place.
+        if fadeIn && !hasStandIn && !reduceMotion { fadeTick &+= 1 }
         onImageLoaded?(image.image)
         // Opt-in measurement: a browse cell waiting for this cover is done.
         PerfMonitor.shared?.coverShown(request.url)
