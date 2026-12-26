@@ -274,7 +274,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 検証する。パネルに出す操作の一覧と条件は `BookqCore/ReaderControl.swift`、置き場所の計算は
 `BookqCore/ReaderPanelLayout.swift` にある。操作を足すときは `ReaderControl` に項目と出る条件を
 足し、`ReaderPanel` にその描き方を足す（手が届く高さ・重なり・はみ出しは、足した項目も
-`ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。
+`ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。操作のすぐ横を触っても何も
+起きない。SwiftUI のボタンは 20pt ほど外の触りも拾うので、パネルの地が先に受け取る
+（操作が増えて「閉じる」が端に寄ると、端を触っただけで本が閉じた）。
 
 パネルの中に開く中身（いまは「明るさ」）は `BookqCore/ReaderDrawer.swift` に項目と高さを足し、
 `ReaderPanel` にその描き方を足す。ボタンの段のすぐ上に入るので、開いてもボタンは動かない

@@ -49,6 +49,13 @@ struct ReaderPanel: View {
 
     private func panel(_ layout: ReaderPanelLayout, low: Bool) -> some View {
         ZStack {
+            // Takes the touches beside the controls: nobody else there, a
+            // button up to about 20 pt away would, and the first one closes
+            // the book.
+            Color.clear
+                .contentShape(Self.shape)
+                .onTapGesture {}
+                .accessibilityHidden(true)
             ForEach(controls.filter { layout.frames[$0] != nil }, id: \.self) { control in
                 let frame = layout.frames[control] ?? .zero
                 view(for: control, low: low)
