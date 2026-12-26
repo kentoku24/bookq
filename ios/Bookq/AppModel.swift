@@ -153,7 +153,16 @@ final class AppModel: ObservableObject {
     private var lastPairStatus: PairStore.Status?
     private var pairedVisibilityWatchTask: Task<Void, Never>?
     private var pairedVisibilityWatchToken = 0
-    @Published private var missingPairedPageKey: String?
+    /// A terminal 404 applies only to the exact displayed page in the exact
+    /// committed work generation. Sharing may replace the bytes in place;
+    /// leaving the spread, reopening the reader, or committing the work
+    /// again must therefore give the image pipeline another chance.
+    private struct MissingPairedPage {
+        let key: String
+        let workEpoch: Int
+        let manifestVersion: Int
+    }
+    @Published private var missingPairedPage: MissingPairedPage?
     /// While the pairing sheet is up the paired cover must wait for it
     /// to leave (SwiftUI cannot present both from one host cleanly).
     @Published private(set) var isPairSheetPresented = false
@@ -243,7 +252,7 @@ final class AppModel: ObservableObject {
             .sink { [weak self] status in self?.pairStatusObserved(status) }
             .store(in: &cancellables)
         pair.$projection
-            .sink { [weak self] _ in self?.updatePairedVisibilityWatch() }
+            .sink { [weak self] _ in self?.pairedProjectionObserved() }
             .store(in: &cancellables)
         visibility.objectWillChange
             .sink { [weak self] _ in
@@ -519,6 +528,17 @@ final class AppModel: ObservableObject {
         syncPairedReaderOpen(pair.lastState)
     }
 
+    private func pairedProjectionObserved() {
+        if let missing = missingPairedPage,
+           currentPageKey != missing.key {
+            // The 404 belongs to the spread that was on screen when the
+            // loader failed, not to the whole work. Moving away and back
+            // is a fresh image-view task and must be allowed to refetch.
+            missingPairedPage = nil
+        }
+        updatePairedVisibilityWatch()
+    }
+
     private func pairStateObserved(_ state: PairSnapshot?) {
         if let e = pairSuppressedEpoch, e >= 0, let state {
             let closedOffset = pairSuppressedOffset ?? state.offset
@@ -533,6 +553,13 @@ final class AppModel: ObservableObject {
                 pairSuppressedOffset = nil
             }
         }
+        if let missing = missingPairedPage, let state,
+           state.workEpoch != missing.workEpoch ||
+            state.manifestVersion != missing.manifestVersion {
+            // Re-picking or re-committing the same work is a fresh attempt,
+            // even when its first page key is byte-for-byte identical.
+            missingPairedPage = nil
+        }
         syncPairedReaderOpen(state)
         updatePairedVisibilityWatch()
     }
@@ -546,7 +573,7 @@ final class AppModel: ObservableObject {
             }
             pairSuppressedEpoch = nil
             pairSuppressedOffset = nil
-            missingPairedPageKey = nil
+            missingPairedPage = nil
         }
         syncPairedReaderOpen(pair.lastState)
         updatePairedVisibilityWatch()
@@ -565,6 +592,12 @@ final class AppModel: ObservableObject {
     /// PairedReaderView reports its own appearance; the presentation host
     /// also drives this through the state observer.
     func setPairedReaderPresented(_ on: Bool) {
+        if on {
+            // Every fresh presentation is a fresh user-visible attempt. In
+            // particular close/reopen of the same generation must re-enter
+            // the image view instead of keeping an already-unmounted 404.
+            missingPairedPage = nil
+        }
         let open = on && pairedGateOpen(pair.lastState) &&
             !isPairSheetPresented && openReader == nil
         if pair.pairedReaderOpen != open { pair.pairedReaderOpen = open }
@@ -602,25 +635,43 @@ final class AppModel: ObservableObject {
 
     private var currentPageKey: String? {
         guard let ref = pair.projection?.ref else { return nil }
-        return "\(ServerPath.key(ref.folder))|\(ref.name)"
+        return "\(ServerPath.key(ref.folder))|\(ServerPath.key(ref.name))"
     }
 
     var pairedPageMissing: Bool {
-        guard let key = currentPageKey, let missing = missingPairedPageKey else {
+        guard let key = currentPageKey, let missing = missingPairedPage,
+              let state = pair.lastState else {
             return false
         }
-        return key == missing
+        return key == missing.key &&
+            state.workEpoch == missing.workEpoch &&
+            state.manifestVersion == missing.manifestVersion
     }
 
     /// The page image answered 404 — this device cannot open the work
     /// (C23). Other failures leave the page and its retry badge alone.
-    func reportPairedPageLoadFailed(url: URL, status: Int?) {
-        guard status == 404, let ref = pair.projection?.ref, let api else { return }
+    /// The record is deliberately scoped to the committed work generation:
+    /// a transient share/replace race must not make the same page forever
+    /// unreadable after it is committed or presented again.
+    func reportPairedPageLoadFailed(url: URL, status: Int?,
+                                    workEpoch: Int? = nil,
+                                    manifestVersion: Int? = nil) {
+        guard status == 404, let ref = pair.projection?.ref, let api,
+              let state = pair.lastState else { return }
+        let reportEpoch = workEpoch ?? state.workEpoch
+        let reportMV = manifestVersion ?? state.manifestVersion
+        // A response started before a re-commit must not condemn the fresh
+        // generation merely because it finished after the STATE arrived.
+        guard reportEpoch == state.workEpoch,
+              reportMV == state.manifestVersion else { return }
         let expected = api.pageURL(folder: ref.folder, name: ref.name,
                                    original: config.originalImages)
         guard expected.absoluteString == url.absoluteString,
               let key = currentPageKey else { return }
-        missingPairedPageKey = key
+        missingPairedPage = MissingPairedPage(
+            key: key,
+            workEpoch: state.workEpoch,
+            manifestVersion: state.manifestVersion)
     }
 
     var pairedReaderDisplay: PairedReaderDisplay {
@@ -1117,7 +1168,7 @@ final class AppModel: ObservableObject {
         pair.accountChanged()
         pairSuppressedEpoch = nil
         pairSuppressedOffset = nil
-        missingPairedPageKey = nil
+        missingPairedPage = nil
         syncPairedReaderOpen()
         browseScroll.clear()
         visibility.accountChanged()
@@ -1144,7 +1195,7 @@ final class AppModel: ObservableObject {
         pair.accountChanged()
         pairSuppressedEpoch = nil
         pairSuppressedOffset = nil
-        missingPairedPageKey = nil
+        missingPairedPage = nil
         syncPairedReaderOpen()
         phase = .login
     }
@@ -1181,7 +1232,7 @@ final class AppModel: ObservableObject {
         pair.accountChanged()
         pairSuppressedEpoch = nil
         pairSuppressedOffset = nil
-        missingPairedPageKey = nil
+        missingPairedPage = nil
         syncPairedReaderOpen()
         phase = .ready
         pair.bootResume()
@@ -1195,7 +1246,7 @@ final class AppModel: ObservableObject {
         pair.accountChanged()
         pairSuppressedEpoch = nil
         pairSuppressedOffset = nil
-        missingPairedPageKey = nil
+        missingPairedPage = nil
         syncPairedReaderOpen()
         browseScroll.clear()
         // Drop decoded images and abort in-flight fetches — nothing

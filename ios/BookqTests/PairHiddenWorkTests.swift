@@ -310,6 +310,138 @@ final class PairHiddenWorkTests: XCTestCase {
         }
     }
 
+    /// Review regression (#777): a transient 404 belongs to the displayed
+    /// spread, not to the whole work forever. After moving away and back,
+    /// the page view is a fresh image task and must fetch again.
+    func testAMissingPageIsFetchedAgainAfterLeavingTheSpread() async throws {
+        let h = PairHarness()
+        defer { h.cleanup() }
+        h.model.visibility.testApply(owner: "o", revision: 1, roots: [])
+        StubURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path.hasPrefix("/view/") || path.hasPrefix("/image/") ||
+                path.hasPrefix("/thumb/") {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            if path == "/api/v1/folder-visibility" {
+                return StubURLProtocol.json(["owner": "o", "revision": 1,
+                                             "hiddenRoots": [String]()])
+            }
+            return StubURLProtocol.json(["status": "ok"])
+        }
+        _ = try await h.establishReading(
+            role: .follower, folder: "Works/Vol1",
+            pages: ["p1.png", "p2.png", "p3.png", "p4.png"],
+            stateRev: 10, leaderSide: "left")
+        let hosted = host(h.model)
+        defer { hosted.window.isHidden = true }
+
+        let missing = await h.waitUntil {
+            h.model.pairedReaderDisplay == .unreadable
+        }
+        XCTAssertTrue(missing, "initial 404 never became unreadable")
+        XCTAssertTrue(h.model.pairedPageMissing)
+        let firstAttempts = imageRequestCount()
+        XCTAssertGreaterThan(firstAttempts, 0)
+
+        // Committed move to the next spread: the old page key no longer
+        // applies, so the replacement page is attempted normally.
+        h.emit(h.stateFrame(rev: 11, spreadId: "s1", leaderSide: "left"))
+        _ = await h.waitUntil {
+            h.model.pair.projection?.ref?.name == "p3.png"
+        }
+        let awayFetched = await h.waitUntil {
+            self.imageRequestCount() > firstAttempts
+        }
+        XCTAssertTrue(awayFetched, "the next spread never fetched its page")
+        let awayAttempts = imageRequestCount()
+
+        // Return to the original spread. Its view was unmounted, so this
+        // is a fresh attempt even though the key is the same.
+        h.emit(h.stateFrame(rev: 12, spreadId: "s0", leaderSide: "left"))
+        let refetched = await h.waitUntil {
+            h.model.pair.projection?.ref?.name == "p1.png" &&
+                h.model.pairedReaderDisplay == .page &&
+                self.imageRequestCount() > awayAttempts
+        }
+        XCTAssertTrue(refetched,
+                      "returning to the spread did not refetch after the 404")
+    }
+
+    /// Close/reopen is a fresh presentation too: the loader must be given
+    /// another chance even when the committed generation has not changed.
+    func testAMissingPageIsFetchedAgainAfterReopening() async throws {
+        let h = PairHarness()
+        defer { h.cleanup() }
+        h.model.visibility.testApply(owner: "o", revision: 1, roots: [])
+        StubURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path.hasPrefix("/view/") || path.hasPrefix("/image/") ||
+                path.hasPrefix("/thumb/") {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            return StubURLProtocol.json(["status": "ok"])
+        }
+        _ = try await h.establishReading(
+            role: .follower, folder: "Works/Vol1",
+            pages: ["p1.png", "p2.png"], stateRev: 10,
+            leaderSide: "left")
+        let firstHost = host(h.model)
+        let missing = await h.waitUntil {
+            h.model.pairedReaderDisplay == .unreadable
+        }
+        XCTAssertTrue(missing, "initial 404 never became unreadable")
+        let firstAttempts = imageRequestCount()
+        XCTAssertGreaterThan(firstAttempts, 0)
+
+        firstHost.window.rootViewController = nil
+        firstHost.window.isHidden = true
+        h.model.setPairedReaderPresented(false)
+        let reopened = host(h.model)
+        defer { reopened.window.isHidden = true }
+        h.model.setPairedReaderPresented(true)
+        let refetched = await h.waitUntil {
+            self.imageRequestCount() > firstAttempts
+        }
+        XCTAssertTrue(refetched,
+                      "reopening the paired reader did not refetch after the 404")
+    }
+
+    /// Re-picking the same work is also a fresh attempt: the server's
+    /// commit advances workEpoch/manifestVersion even when the first page
+    /// key is byte-for-byte identical.
+    func testAMissingPageIsScopedToTheWorkGeneration() async throws {
+        let h = PairHarness()
+        defer { h.cleanup() }
+        h.model.visibility.testApply(owner: "o", revision: 1, roots: [])
+        let built = try await h.establishReading(
+            role: .follower, folder: "Works/Vol1",
+            pages: ["p1.png", "p2.png"], stateRev: 10,
+            leaderSide: "left")
+        let ref = try XCTUnwrap(h.model.pair.projection?.ref)
+        let api = try XCTUnwrap(h.model.api)
+        let url = api.pageURL(folder: ref.folder, name: ref.name,
+                              original: h.model.config.originalImages)
+        h.model.reportPairedPageLoadFailed(url: url, status: 404)
+        XCTAssertTrue(h.model.pairedPageMissing)
+
+        h.emitManifest(built, epoch: 2, mv: 2)
+        _ = await h.waitForSent("READY", count: 2)
+        h.emit(h.stateFrame(rev: 11, epoch: 2, mv: 2,
+                            phase: "reading", spreadId: "s0",
+                            leaderSide: "left"))
+        _ = await h.waitUntil {
+            h.model.pair.lastState?.workEpoch == 2 &&
+                h.model.pair.lastState?.manifestVersion == 2
+        }
+        XCTAssertFalse(h.model.pairedPageMissing,
+                       "404 memory survived a fresh commit of the same work")
+        h.model.reportPairedPageLoadFailed(
+            url: url, status: 404, workEpoch: 1, manifestVersion: 1)
+        XCTAssertFalse(h.model.pairedPageMissing,
+                       "a stale in-flight 404 condemned the fresh work generation")
+    }
+
     // MARK: - C25
 
     func testShowAllOpensAndClosesTheBook() async throws {

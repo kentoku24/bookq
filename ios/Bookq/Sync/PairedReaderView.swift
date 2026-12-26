@@ -120,7 +120,13 @@ struct PairedReaderView: View {
     /// One side of the committed spread. `ref == nil` renders the blank
     /// partner side — web shows an empty half, never back-fills.
     private func page(_ p: PairProjection, in size: CGSize) -> some View {
-        let key = p.ref.map(Self.pageKey)
+        let reportEpoch = pair.lastState?.workEpoch
+        let reportMV = pair.lastState?.manifestVersion
+        let generation = "\(reportEpoch ?? -1):\(reportMV ?? -1)"
+        // A re-commit of the same work is a new image attempt even when its
+        // first page key is identical; including the generation remounts
+        // the loader instead of inheriting the old request's terminal 404.
+        let key = p.ref.map { "\(Self.pageKey($0))@\(generation)" }
         return ZStack {
             if let ref = p.ref, let key {
                 let url = model.api?.pageURL(folder: ref.folder, name: ref.name,
@@ -133,7 +139,9 @@ struct PairedReaderView: View {
                         resolutionScale: zoom.resolutionScale(for: key),
                         onLoadFailed: { failedURL, status in
                             model.reportPairedPageLoadFailed(
-                                url: failedURL, status: status)
+                                url: failedURL, status: status,
+                                workEpoch: reportEpoch,
+                                manifestVersion: reportMV)
                         })
                         .background(Color.black)
                 }
