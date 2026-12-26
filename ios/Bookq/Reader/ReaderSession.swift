@@ -125,6 +125,9 @@ final class ReaderSession {
     /// Ignore the saved position and open the clicked chapter at page 0
     /// (「最初から読む」).
     let startFromBeginning: Bool
+    /// Chapter-local page to open instead of the saved position — C24's
+    /// exact target when returning from another work. nil resumes normally.
+    let initialPage: Int?
     @ObservationIgnored private let deps: Dependencies
 
     // MARK: Reading state
@@ -272,11 +275,12 @@ final class ReaderSession {
     @ObservationIgnored private let edgeFeedback: UIImpactFeedbackGenerator
 
     init(path: String, deps: Dependencies, prefs: ReaderPreferences,
-         startFromBeginning: Bool = false) {
+         startFromBeginning: Bool = false, initialPage: Int? = nil) {
         self.path = path
         self.deps = deps
         self.prefs = prefs
         self.startFromBeginning = startFromBeginning
+        self.initialPage = initialPage
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
         adoptedSubscription = deps.progress.adopted.sink { [weak self] records in
@@ -512,10 +516,16 @@ final class ReaderSession {
         } else {
             // By bytes: the NFD sibling chapter of an NFC one is not it.
             let clicked = chapters.firstIndex { ServerPath.same($0.fullPath, path) } ?? 0
-            let resumePath = chapters.indices.contains(clicked)
-                ? chapters[clicked].fullPath : path
-            let saved = deps.progress.entries[resumePath] ?? deps.progress.entries[path]
-            start = work.resumeGlobalIndex(chapterIdx: clicked, localIdx: saved?.page ?? 0)
+            if let initialPage {
+                // C24's exact return target is chapter-local on the leaf it
+                // names; it deliberately wins over the stored resume record.
+                start = work.resumeGlobalIndex(chapterIdx: clicked, localIdx: initialPage)
+            } else {
+                let resumePath = chapters.indices.contains(clicked)
+                    ? chapters[clicked].fullPath : path
+                let saved = deps.progress.entries[resumePath] ?? deps.progress.entries[path]
+                start = work.resumeGlobalIndex(chapterIdx: clicked, localIdx: saved?.page ?? 0)
+            }
         }
         // A page-less chapter resolves to a spacer or past the end; open
         // the first readable page instead.

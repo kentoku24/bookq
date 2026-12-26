@@ -78,6 +78,7 @@ final class ReaderSessionTests: XCTestCase {
 
     private func makeSession(_ path: String, api: BookqAPI? = StubURLProtocol.api(),
                              fromStart: Bool = false,
+                             initialPage: Int? = nil,
                              external: ExternalDisplayStore? = nil,
                              engine: RecordingEngine? = nil,
                              canOffer: @escaping (String) -> Bool = { _ in true },
@@ -93,13 +94,14 @@ final class ReaderSessionTests: XCTestCase {
                         originalImages: false, external: external, pipeline: pipeline,
                         canOffer: canOffer, workTitle: workTitle,
                         openOther: openOther, returnTo: returnTo, back: back),
-            prefs: prefs, startFromBeginning: fromStart)
+            prefs: prefs, startFromBeginning: fromStart, initialPage: initialPage)
         session.engine = engine
         return session
     }
 
     private func loaded(_ path: String, viewport: CGSize = ReaderSessionTests.portrait,
                         api: BookqAPI? = StubURLProtocol.api(), fromStart: Bool = false,
+                        initialPage: Int? = nil,
                         external: ExternalDisplayStore? = nil,
                         engine: RecordingEngine? = nil,
                         canOffer: @escaping (String) -> Bool = { _ in true },
@@ -110,6 +112,7 @@ final class ReaderSessionTests: XCTestCase {
                         returnTo: ((ReaderSession.Back) -> Void)? = nil,
                         back: ReaderSession.Back? = nil) async -> ReaderSession {
         let session = makeSession(path, api: api, fromStart: fromStart,
+                                  initialPage: initialPage,
                                   external: external, engine: engine,
                                   canOffer: canOffer, workTitle: workTitle,
                                   openOther: openOther, returnTo: returnTo, back: back)
@@ -192,6 +195,18 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(work.chapterInfo(at: s.currentIdx).chapterIdx, 1)
         XCTAssertEqual(work.chapterInfo(at: s.currentIdx).localIdx, 0)
         XCTAssertEqual(s.counterText, "1 / 2")
+    }
+
+    /// C24: returning from another work carries the exact chapter-local
+    /// page the "戻る" chip displayed. It is a one-open override, so a newer
+    /// stored/synced position on the same leaf cannot silently resume ahead.
+    func testExactInitialPageWinsOverSavedPosition() async {
+        progress.record(path: "Long", page: 7, total: 10)
+        let s = await loaded("Long", viewport: Self.landscape, initialPage: 3)
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], [2, 3],
+                       "even the second page of a spread is restored exactly")
+        s.close()
     }
 
     func testEmptyChapterIsListedFromImagesAPI() async {

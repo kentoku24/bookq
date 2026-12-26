@@ -453,8 +453,11 @@ final class ServerPathIdentityTests: XCTestCase {
         XCTAssertEqual(BrowseGridItem(kind: .folder, path: "S/v1", node: items[0].node).id,
                        "folder|S/v1")
         XCTAssertNotEqual(BrowseRoute.level("S/" + nfc), BrowseRoute.level("S/" + nfd))
-        XCTAssertNotEqual(ReaderPresentation.solo(path: nfc, fromStart: false),
-                          ReaderPresentation.solo(path: nfd, fromStart: false))
+        XCTAssertNotEqual(ReaderPresentation.solo(path: nfc, fromStart: false, initialPage: nil),
+                          ReaderPresentation.solo(path: nfd, fromStart: false, initialPage: nil))
+        XCTAssertNotEqual(ReaderPresentation.solo(path: nfc, fromStart: false, initialPage: 0),
+                          ReaderPresentation.solo(path: nfc, fromStart: false, initialPage: 1),
+                          "a different exact return page must build a fresh reader")
     }
 
     func testShelfAndDownloadGroupsKeepBothWorks() {

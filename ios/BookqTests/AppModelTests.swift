@@ -158,7 +158,7 @@ final class AppModelTests: XCTestCase {
         let model = AppModel()
         model.setReaderPresented(true)
         XCTAssertTrue(model.isReaderPresented)
-        model.openReader = .solo(path: "Other", fromStart: false)
+        model.openReader = .solo(path: "Other", fromStart: false, initialPage: nil)
         model.closeSoloReader()
         XCTAssertNil(model.openReader)
         model.setReaderPresented(false)
@@ -171,10 +171,34 @@ final class AppModelTests: XCTestCase {
     func testSessionExpiryTurnsFromStartIntoResume() {
         let model = AppModel()
         model.didLogin()
-        model.openReader = .solo(path: "Series/vol1", fromStart: true)
+        model.openReader = .solo(path: "Series/vol1", fromStart: true, initialPage: nil)
         model.sessionDidExpire()
         XCTAssertEqual(model.phase, .login)
-        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(model.openReader,
+                       .solo(path: "Series/vol1", fromStart: false, initialPage: nil))
+    }
+
+    /// C24: returning from another work is a new reader presentation for
+    /// the earlier work, but with the exact chapter-local page the button
+    /// showed carried as a one-open resume override.
+    func testReturnToEarlierWorkCarriesTheExactPage() {
+        let model = AppModel()
+        model.returnToEarlierWork(.init(path: "Series/vol1", page: 1, total: 3))
+        XCTAssertEqual(model.openReader,
+                       .solo(path: "Series/vol1", fromStart: false, initialPage: 1))
+        XCTAssertNil(model.readerBack, "the return itself is consumed")
+    }
+
+    /// The exact page is not a permanent attribute of the work: if session
+    /// expiry re-presents the reader, it resumes where the reader actually
+    /// got to rather than rewinding to the original return target.
+    func testSessionExpiryConsumesOneOpenReturnPage() {
+        let model = AppModel()
+        model.didLogin()
+        model.openReader = .solo(path: "Series/vol1", fromStart: false, initialPage: 1)
+        model.sessionDidExpire()
+        XCTAssertEqual(model.openReader,
+                       .solo(path: "Series/vol1", fromStart: false, initialPage: nil))
     }
 
     /// The 同期中 banner re-entry uses an epoch no snapshot can carry.

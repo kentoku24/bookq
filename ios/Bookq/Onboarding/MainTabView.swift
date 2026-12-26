@@ -4,14 +4,18 @@ import SwiftUI
 /// What the single reader cover shows (spec 7.1 / 9.5). `.solo` comes
 /// from `AppModel.openReader`; `.paired` from the PairReaderGate rules.
 enum ReaderPresentation: Identifiable, Hashable {
-    case solo(path: String, fromStart: Bool)
+    /// `initialPage` is a chapter-local, one-open resume override (C24's
+    /// exact "戻る" target); nil means the ordinary stored position.
+    case solo(path: String, fromStart: Bool, initialPage: Int?)
     case paired
 
     /// The path goes in by bytes (`ServerPath.key`): opening the NFD
     /// sibling of an NFC work is another presentation, not the same one.
+    /// So is a different explicit return page — it needs a fresh session.
     var id: String {
         switch self {
-        case .solo(let path, let fromStart): "solo|\(fromStart)|\(ServerPath.key(path))"
+        case .solo(let path, let fromStart, let initialPage):
+            "solo|\(fromStart)|\(initialPage?.description ?? "saved")|\(ServerPath.key(path))"
         case .paired: "paired"
         }
     }
@@ -151,8 +155,9 @@ struct MainTabView: View {
     @ViewBuilder
     private func cover(_ p: ReaderPresentation) -> some View {
         switch p {
-        case .solo(let path, let fromStart):
-            ReaderScreen(path: path, startFromBeginning: fromStart)
+        case .solo(let path, let fromStart, let initialPage):
+            ReaderScreen(path: path, startFromBeginning: fromStart,
+                         initialPage: initialPage)
                 .id(p.id)
                 .modifier(ReaderZoomTransition(
                     sourceID: model.readerZoomSource,

@@ -7,10 +7,13 @@ import SwiftUI
 struct ReaderScreen: View {
     let path: String
     let startFromBeginning: Bool
+    /// Chapter-local page to open instead of the stored resume position.
+    let initialPage: Int?
 
-    init(path: String, startFromBeginning: Bool = false) {
+    init(path: String, startFromBeginning: Bool = false, initialPage: Int? = nil) {
         self.path = path
         self.startFromBeginning = startFromBeginning
+        self.initialPage = initialPage
     }
 
     @EnvironmentObject private var model: AppModel
@@ -80,7 +83,8 @@ struct ReaderScreen: View {
                         },
                         back: model.readerBack),
             prefs: .shared,
-            startFromBeginning: startFromBeginning)
+            startFromBeginning: startFromBeginning,
+            initialPage: initialPage)
     }
 }
 

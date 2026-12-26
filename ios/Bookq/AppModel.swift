@@ -459,10 +459,11 @@ final class AppModel: ObservableObject {
 
     private func presentSolo(_ path: String, fromStart: Bool, sourceID: String?,
                              tappedAt: CFTimeInterval? = nil,
+                             initialPage: Int? = nil,
                              back: ReaderSession.Back? = nil) {
         readerZoomSource = sourceID
         readerBack = back
-        openReader = .solo(path: path, fromStart: fromStart)
+        openReader = .solo(path: path, fromStart: fromStart, initialPage: initialPage)
         if let tappedAt { PerfMonitor.shared?.readerOpenBegan(at: tappedAt) }
     }
 
@@ -478,9 +479,11 @@ final class AppModel: ObservableObject {
     }
 
     /// Tap on "戻る" in a work opened from another work's offer (C24):
-    /// reopen the earlier work at its stored position.
+    /// reopen the earlier work at the exact page the button promised, not
+    /// at whichever synced/stored position the leaf currently carries.
     func returnToEarlierWork(_ back: ReaderSession.Back) {
-        presentSolo(back.path, fromStart: false, sourceID: nil, back: nil)
+        presentSolo(back.path, fromStart: false, sourceID: nil,
+                    initialPage: back.page, back: nil)
     }
 
     /// The solo cover was dismissed (close button or system gesture).
@@ -701,11 +704,12 @@ final class AppModel: ObservableObject {
     /// still-set `openReader` re-presents the reader at its saved page.
     func sessionDidExpire() {
         guard phase == .ready else { return }
-        // "Read from the start" applied to the open that just happened;
-        // the re-presented reader resumes where the user actually got to
-        // instead of reopening at page 0 and overwriting that position.
-        if case .solo(let path, true) = openReader {
-            openReader = .solo(path: path, fromStart: false)
+        // "Read from the start" and a one-open return target applied to the
+        // open that just happened; the re-presented reader resumes where the
+        // user actually got to instead of rewinding to either instruction.
+        if case .solo(let path, let fromStart, let initialPage) = openReader,
+           fromStart || initialPage != nil {
+            openReader = .solo(path: path, fromStart: false, initialPage: nil)
         }
         phase = .login
     }
