@@ -253,6 +253,26 @@ actor ImagePipeline {
         }
     }
 
+    /// Full-height working decode shared by the strip slices of one byte
+    /// version at one display width. The task's result is dropped as soon
+    /// as the last slice has copied its rows out — it is working memory,
+    /// never a cache entry.
+    private struct StripSourceKey: Hashable, Sendable {
+        let url: URL
+        let width: Int
+        let version: UInt64
+        let epoch: UInt64
+    }
+
+    private final class StripSourceJob {
+        let task: Task<ImageDecoder.StripSourceImage, Error>
+        var waiters = 0
+
+        init(task: Task<ImageDecoder.StripSourceImage, Error>) {
+            self.task = task
+        }
+    }
+
     /// Where a URL's bytes are read from, in lookup order. A load starts at
     /// `.offline`; bytes from `.offline` or `.disk` that do not decode send
     /// the load on from the source after theirs. The order only grows, so a
@@ -380,6 +400,10 @@ actor ImagePipeline {
     private var nextID: UInt64 = 0
     private var decodeJobs: [ImageRequest: DecodeJob] = [:]
     private var dataJobs: [DataKey: DataJob] = [:]
+    private var stripSourceJobs: [StripSourceKey: StripSourceJob] = [:]
+    /// How many full strip sources this pipeline started (tests). Slice
+    /// decodes that overlap in time must share one; this is not a cache.
+    private var stripSourceDecodeCount = 0
     /// Fire-and-forget disk writes still running, so a test can wait for
     /// them to land (`drainBackgroundWorkForTesting`) instead of sleeping.
     private var pendingWrites: [UInt64: Task<Void, Never>] = [:]
@@ -600,6 +624,9 @@ actor ImagePipeline {
     /// Revalidations queued or running — for tests.
     var pendingRevalidationCount: Int { revalidations.count }
 
+    /// Full strip source decodes started — for tests.
+    var stripSourceDecodeCountForTesting: Int { stripSourceDecodeCount }
+
     /// The revalidation pause as it stands — for tests.
     var revalidationBackoffForTesting: RevalidationBackoff { revalidationBackoff }
 
@@ -702,7 +729,8 @@ actor ImagePipeline {
             }
             version = loaded.version
             do {
-                result = .success(try await decode(loaded, request: request, jobID: id))
+                result = .success(try await decode(loaded, request: request, jobID: id,
+                                                   epoch: epoch))
                 break
             } catch ImagePipelineError.decodeFailed {
                 // `from` only grows, so this loop ends after the network.
@@ -724,7 +752,7 @@ actor ImagePipeline {
     /// `CancellationError` (never as `.decodeFailed`), so a load that was
     /// called off never counts its bytes as broken.
     private func decode(_ loaded: LoadedBytes, request: ImageRequest,
-                        jobID: UInt64) async throws -> DecodedImage {
+                        jobID: UInt64, epoch: UInt64) async throws -> DecodedImage {
         // Read before the slot: a logout or a cache clear while this waits
         // for a decode slot, or while it decodes, keeps its ratio from
         // being recorded (it would write the cleared file back).
@@ -732,9 +760,61 @@ actor ImagePipeline {
         let (priority, seq) = order(ofDecodeJob: jobID, request)
         try await acquireSlot(.decode, ticket: jobID, priority: priority, seq: seq)
         defer { releaseSlot(.decode) }
+        if case .strip(let width, _, _, _) = request.target {
+            return try await decodeStrip(loaded, request: request, width: width,
+                                         priority: priority, generation: generation,
+                                         epoch: epoch)
+        }
         return try await Self.decodeDetached(
             loaded.data, request: request, priority: priority, ratios: aspectRatios,
             generation: generation)
+    }
+
+    /// One slice of a strip. Overlapping slice jobs share the single
+    /// full-height working decode for these bytes; each then copies its
+    /// rows into an independent bitmap inside a detached task. Keeping the
+    /// copy off the actor matters as much as sharing the source: a tall
+    /// page is tens of megapixels.
+    private func decodeStrip(_ loaded: LoadedBytes, request: ImageRequest,
+                             width: Int, priority: ImagePriority,
+                             generation: UInt64, epoch: UInt64) async throws -> DecodedImage {
+        guard case .strip(_, let maxHeight, let y, let h) = request.target else {
+            throw ImagePipelineError.decodeFailed
+        }
+        let key = StripSourceKey(url: request.url, width: width,
+                                 version: loaded.version, epoch: epoch)
+        let job: StripSourceJob
+        if let existing = stripSourceJobs[key] {
+            job = existing
+        } else {
+            let data = loaded.data
+            let ratios = aspectRatios
+            let task = Task.detached(priority: priority.taskPriority) {
+                try ImageDecoder.decodeStripSource(data, width: width) { size in
+                    ratios.record(pixelSize: size, for: request.url, generation: generation)
+                }
+            }
+            job = StripSourceJob(task: task)
+            stripSourceJobs[key] = job
+            stripSourceDecodeCount += 1
+        }
+        job.waiters += 1
+        defer {
+            job.waiters -= 1
+            if job.waiters == 0, stripSourceJobs[key] === job {
+                stripSourceJobs[key] = nil
+            }
+        }
+        let source = try await job.task.value
+        try Task.checkCancellation()
+        return try await Task.detached(priority: priority.taskPriority) {
+            guard let cg = ImageDecoder.cropStrip(source.cgImage, y: y, h: h,
+                                                  maxHeight: maxHeight) else {
+                throw ImagePipelineError.decodeFailed
+            }
+            return DecodedImage(image: UIImage(cgImage: cg, scale: 1, orientation: .up),
+                                sourcePixelSize: source.sourcePixelSize)
+        }.value
     }
 
     /// Bytes that do not decode: the source to read next, or nil to give
@@ -1243,6 +1323,10 @@ actor ImagePipeline {
         let epoch = currentEpoch
         for job in Array(decodeJobs.values) where job.epoch != epoch { abortDecodeJob(job) }
         for job in Array(dataJobs.values) where job.epoch != epoch { abortDataJob(job) }
+        for (key, job) in stripSourceJobs where key.epoch != epoch {
+            job.task.cancel()
+            stripSourceJobs[key] = nil
+        }
         for (url, job) in revalidations where job.epoch != epoch {
             abortRevalidation(job, url: url)
         }

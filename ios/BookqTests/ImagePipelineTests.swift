@@ -142,6 +142,36 @@ final class ImagePipelineTests: XCTestCase {
         }
     }
 
+    /// A bitmap whose bytes the test can still mutate. `CGImage.cropping`
+    /// is documented as possibly sharing those bytes; mutating the source
+    /// after the crop is the only black-box way to tell whether a slice
+    /// kept the whole backing store alive (and mutable) or really owns its
+    /// own bitmap.
+    private static func mutableRGBA(width: Int, height: Int) -> (NSMutableData, CGImage) {
+        let data = NSMutableData(length: width * height * 4)!
+        let bytes = data.mutableBytes.bindMemory(to: UInt8.self, capacity: width * height * 4)
+        bytes.initialize(repeating: 0, count: width * height * 4)
+        for pixel in 0..<(width * height) {
+            bytes[pixel * 4] = 10
+            bytes[pixel * 4 + 1] = 20
+            bytes[pixel * 4 + 2] = 30
+            bytes[pixel * 4 + 3] = 255
+        }
+        let provider = CGDataProvider(data: data as CFData)!
+        let image = CGImage(width: width, height: height,
+                            bitsPerComponent: 8, bitsPerPixel: 32,
+                            bytesPerRow: width * 4,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                            provider: provider, decode: nil, shouldInterpolate: false,
+                            intent: .defaultIntent)!
+        return (data, image)
+    }
+
+    private static func firstByte(_ image: CGImage) -> UInt8? {
+        (image.dataProvider?.data as? Data)?.first
+    }
+
     private static func pageURL(_ path: String) throws -> URL {
         try XCTUnwrap(URL(string: "https://x.example/view/" + path))
     }
@@ -201,6 +231,63 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertTrue(a.image === b.image, "same request → one decode")
         XCTAssertEqual(Self.pixelSize(c), CGSize(width: 40, height: 60))
         XCTAssertLessThanOrEqual(max(Self.pixelSize(a).width, Self.pixelSize(a).height), 20)
+    }
+
+    /// A strip slice must own the rows it shows. `CGImage.cropping(to:)`
+    /// may reference the source bitmap; because the crop here is the full
+    /// width of a tall page, that reference keeps every decoded row of the
+    /// page alive once per slice. Mutating the source after the crop is a
+    /// direct probe of that sharing: an independent slice keeps the bytes
+    /// it was made with.
+    func testStripCropOwnsItsBackingStore() throws {
+        let width = 4, height = 5
+        let (bytes, source) = Self.mutableRGBA(width: width, height: height)
+        let crop = try XCTUnwrap(ImageDecoder.cropStrip(source, y: 0.2, h: 0.4,
+                                                        maxHeight: 100))
+        XCTAssertEqual(crop.width, width)
+        XCTAssertEqual(crop.height, 2)
+        XCTAssertEqual(Self.firstByte(crop), 10)
+
+        // Row 1 is the crop's first row. If the slice references the
+        // source backing store this write becomes visible in the slice.
+        bytes.mutableBytes.bindMemory(to: UInt8.self,
+                                      capacity: width * height * 4)[width * 4] = 200
+        XCTAssertEqual(Self.firstByte(crop), 10,
+                       "the slice still observes the source bitmap")
+    }
+
+    /// Adjacent strip slices need one full-height working decode, not one
+    /// per slice. The byte fetch is held while the decode jobs line up so
+    /// all three share the same source decode after it lands.
+    func testConcurrentStripSlicesShareOneSourceDecode() async throws {
+        let png = Self.makePNG(width: 400, height: 6000)
+        let calls = Counter()
+        let gate = AsyncGate()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, _ in
+            calls.increment()
+            await gate.wait()
+            return .data(png, etag: nil)
+        }))
+        let url = try Self.pageURL("a/strip.png")
+        let tasks = (0..<3).map { i in
+            Task {
+                try await pipeline.image(ImageRequest(
+                    url: url,
+                    target: .strip(width: 400, maxHeight: 1300,
+                                   y: Double(i) * 0.2, h: 0.2)))
+            }
+        }
+        let started = await waitUntil { calls.value == 1 }
+        XCTAssertTrue(started, "the shared byte fetch never started")
+        gate.resume()
+        for task in tasks {
+            let image = try await task.value
+            XCTAssertEqual(Self.pixelSize(image).width, 400, accuracy: 1)
+        }
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(await pipeline.stripSourceDecodeCountForTesting, 1,
+                       "each slice decoded the whole strip again")
     }
 
     /// A memory hit never refetches (RemoteImageLoaderTests parity).
