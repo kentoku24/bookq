@@ -34,6 +34,17 @@ final class VisibilityPrompt: ObservableObject {
 
     /// The alert on screen.
     @Published private(set) var shown: Dialog?
+    /// Set while the screen has to stay black (`PairStore.isBlackedOut`).
+    /// Questions are taken back; what could not be done is said afterwards.
+    var isSilenced = false {
+        didSet {
+            guard isSilenced != oldValue else { return }
+            guard isSilenced else { return showNext() }
+            withdraw()
+            if let shown { waiting.insert(shown, at: 0) }
+            shown = nil
+        }
+    }
     /// Those that came while another one was.
     private var waiting: [Dialog] = []
     /// A question being put together. Further taps meanwhile are ignored:
@@ -155,7 +166,7 @@ final class VisibilityPrompt: ObservableObject {
     }
 
     private func showNext() {
-        shown = waiting.isEmpty ? nil : waiting.removeFirst()
+        shown = waiting.isEmpty || isSilenced ? nil : waiting.removeFirst()
     }
 
     /// Takes back the questions, also the one being put together.

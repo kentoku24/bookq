@@ -461,12 +461,15 @@ final class PairStoreTests: XCTestCase {
             (susp["payload"] as? [String: Any])?["state"] as? String,
             "suspended")
         await fake.drop()
+        for _ in 0..<200 where store.status != .connecting {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        // Foreground without a line — bound==false here (status==.connecting)
+        // but the flag must still clear. Only now is a new line taken up.
+        store.scenePhase(.active)
         for _ in 0..<200 where await fake.connectCount < 2 {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        // Foreground while the reconnect is in flight — bound==false here
-        // (status==.connecting) but the flag must still clear.
-        store.scenePhase(.active)
         await hello()
         let sent2 = await waitForSent(4)
         let resume = try XCTUnwrap(sent2.last)
@@ -677,27 +680,36 @@ final class PairStoreTests: XCTestCase {
         XCTAssertEqual(connects, 1)   // no reconnect attempt
     }
 
-    /// leave() while the link is dead ends immediately — no reconnect,
-    /// creds cleared (web _leaveBound final-offline parity).
+    /// leave() while the link is dead ends immediately, creds cleared; the
+    /// new line only takes the seat to leave it.
     func testLeaveWhileDisconnectedEndsLocally() async throws {
         try await enterReading()
         await fake.drop()
         for _ in 0..<50 where store.status != .connecting {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
+        let before = await fake.sent().count
         store.leave()
-        for _ in 0..<50 {
-            if case .ended = store.status { break }
+        XCTAssertEqual(store.status, .ended(reason: "left"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: key))
+
+        // The seat is given back on a line of its own.
+        for _ in 0..<200 where await fake.connectCount < 2 {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        guard case .ended = store.status else {
-            XCTFail("expected ended"); return
-        }
-        XCTAssertNil(UserDefaults.standard.data(forKey: key))
-        // Retry machine torn down — no reconnect fires afterwards.
+        await hello()
+        let asked = await waitForSent(before + 1)
+        let resume = try XCTUnwrap(asked.last)
+        XCTAssertEqual(resume["type"] as? String, "RESUME")
+        await ack(resume["requestId"] as! String, request: "RESUME", data: bindData)
+        _ = await waitForSent(before + 2)
+        // Retry machine torn down — no other reconnect fires afterwards.
         try? await Task.sleep(nanoseconds: 700_000_000)
+        let sent = decoded(await fake.sent()).dropFirst(before)
+        XCTAssertEqual(sent.map { $0["type"] as? String }, ["RESUME", "LEAVE"])
         let connects = await fake.connectCount
-        XCTAssertEqual(connects, 1)
+        XCTAssertEqual(connects, 2)
+        XCTAssertEqual(store.status, .ended(reason: "left"))
     }
 
     /// A new entry op supersedes an in-flight one — the superseded
@@ -784,13 +796,16 @@ final class PairStoreTests: XCTestCase {
     /// and shows once its file is mended.
     func testAnUnreadablePageIsAskedForEachTimeItIsShown() async throws {
         UserDefaults.standard.removeObject(forKey: "serverURL")
-        let model = AppModel()
+        let line = try XCTUnwrap(fake)
+        let model = AppModel(pairTransport: { line })
         model.config.serverURLString = "http://127.0.0.1:9"
         defer {
             UserDefaults.standard.removeObject(forKey: "serverURL")
             ImagePipeline.shared.reset()
         }
         model.configureAPI()
+        store = model.pair
+        key = store.savedMemberKey
         let server = OSAllocatedUnfairLock(initialState: (asked: 0, picture: Data?.none))
         ImagePipeline.shared.configure(ImagePipeline.Configuration(
             scope: "pair-\(UUID().uuidString)", fetch: { _, _ in
@@ -836,7 +851,8 @@ final class PairStoreTests: XCTestCase {
             .compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(
-            rootView: view.environmentObject(model).environmentObject(store))
+            rootView: view.environmentObject(model).environmentObject(model.pair)
+                .environmentObject(model.visibility).environmentObject(model.online))
         window.makeKeyAndVisible()
         return window
     }
