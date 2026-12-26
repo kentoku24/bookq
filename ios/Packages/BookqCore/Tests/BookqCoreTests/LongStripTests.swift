@@ -55,6 +55,20 @@ final class LongStripTests: XCTestCase {
         XCTAssertNil(LongStrip.previous(from: 2, stops: s, window: 874))
     }
 
+    func testTheStageWindowIsTheNarrowerVisibleFraction() {
+        // 400×6000 on a 402×874 device: full 6030, visible fraction ≈14.5%.
+        // On a 1920×1080 projection: full 14580, visible fraction ≈7.4%.
+        // Converted back to the device strip, the stage window is ≈446.7.
+        let narrow = LongStrip.stageWindow(deviceWindow: 874, deviceFullHeight: 6030,
+                                           externalWindow: 1080, externalFullHeight: 14580)
+        XCTAssertEqual(narrow, 446.6666667, accuracy: 1e-6)
+        // A projection whose visible fraction is wider than the device's
+        // does not widen the device's own steps.
+        let wide = LongStrip.stageWindow(deviceWindow: 874, deviceFullHeight: 6030,
+                                         externalWindow: 1200, externalFullHeight: 8000)
+        XCTAssertEqual(wide, 874, accuracy: 1e-9)
+    }
+
     func testDepthSurvivesARotation() {
         let p = CGSize(width: 402, height: 874)
         let l = CGSize(width: 874, height: 402)

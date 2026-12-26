@@ -119,6 +119,24 @@ public enum LongStrip {
         return first < position ? first : nil
     }
 
+    /// The device-window length whose visible fraction of the device strip
+    /// is no larger than the fraction visible on an external screen. Stage
+    /// steps use this smaller window so the projection cannot jump over a
+    /// band neither screen has shown. The result is in the device strip's
+    /// points, not the external screen's.
+    public static func stageWindow(deviceWindow: CGFloat, deviceFullHeight: CGFloat,
+                                   externalWindow: CGFloat,
+                                   externalFullHeight: CGFloat) -> CGFloat {
+        guard deviceWindow > 0, deviceFullHeight > 0,
+              externalWindow > 0, externalFullHeight > 0,
+              deviceWindow.isFinite, deviceFullHeight.isFinite,
+              externalWindow.isFinite, externalFullHeight.isFinite
+        else { return deviceWindow }
+        let deviceFraction = deviceWindow / deviceFullHeight
+        let externalFraction = externalWindow / externalFullHeight
+        return min(deviceWindow, min(deviceFraction, externalFraction) * deviceFullHeight)
+    }
+
     /// Depth is the top of the window as a fraction of the strip's full height.
     public static func depth(position: CGFloat, fullHeight: CGFloat) -> Double {
         guard fullHeight > 0, fullHeight.isFinite, position.isFinite else { return 0 }

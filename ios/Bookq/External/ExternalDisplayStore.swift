@@ -52,6 +52,10 @@ final class ExternalDisplayStore: ObservableObject {
     /// scene — drives the diagnostics readout. Private(set): assigned via
     /// `screenFound` (which also applies the mode).
     private(set) var externalScreen: UIScreen?
+    /// The accessory viewport in points. Stage stepping compares its
+    /// visible fraction of a strip with the device's fraction; a nil value
+    /// means the device is on its own.
+    @Published private(set) var viewportSize: CGSize?
 
     // MARK: - Presentation (ReaderSession)
 
@@ -79,6 +83,7 @@ final class ExternalDisplayStore: ObservableObject {
     /// exists on an accessory scene).
     func screenFound(_ screen: UIScreen) {
         externalScreen = screen
+        viewportSize = screen.bounds.size
         markAccessoryPresented()
         if let best = Self.bestMode(for: screen) {
             screen.currentMode = best
@@ -92,10 +97,20 @@ final class ExternalDisplayStore: ObservableObject {
         connected = true
     }
 
+    /// The accessory view measured its real viewport. This is more accurate
+    /// than the initial UIScreen bounds when the native-resolution mode is
+    /// still being applied.
+    func viewportChanged(_ size: CGSize) {
+        guard size.width > 0, size.height > 0,
+              size.width.isFinite, size.height.isFinite else { return }
+        viewportSize = size
+    }
+
     /// Accessory content torn down (display detached, disabled, or the
     /// declaring reader view removed) → back to mirroring.
     func screenLost() {
         externalScreen = nil
+        viewportSize = nil
         connected = false
     }
 

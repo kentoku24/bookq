@@ -462,7 +462,34 @@ final class ReaderSession {
     }
 
     var currentStripGeometry: StripGeometry? { stripGeometry(forPage: currentIdx) }
-    var stripStops: [CGFloat] { currentStripGeometry?.stops ?? [] }
+    var stripStops: [CGFloat] {
+        guard let g = currentStripGeometry else { return [] }
+        return stripStageStops(for: g)
+    }
+
+    /// The window used for stage steps. The external projection often has
+    /// a different scale: if it shows a smaller fraction of the strip than
+    /// the device, its fraction is converted back into device-strip points
+    /// so one tap can never jump over a band neither screen has shown.
+    private func stripStageWindow(for g: StripGeometry) -> CGFloat {
+        guard let external = deps.external, external.connected, external.userEnabled,
+              let size = external.viewportSize,
+              size.width > 0, size.height > 0,
+              size.width.isFinite, size.height.isFinite
+        else { return g.window }
+        let externalHeight = LongStrip.displayHeight(sourceWidth: g.sourceWidth,
+                                                     sourceHeight: g.sourceHeight,
+                                                     in: size)
+        return LongStrip.stageWindow(deviceWindow: g.window,
+                                     deviceFullHeight: g.displayHeight,
+                                     externalWindow: size.height,
+                                     externalFullHeight: externalHeight)
+    }
+
+    private func stripStageStops(for g: StripGeometry) -> [CGFloat] {
+        LongStrip.stageStops(height: g.displayHeight, cuts: g.cuts,
+                             window: stripStageWindow(for: g))
+    }
 
     /// C18: percent text used by the accessibility value. This is the
     /// reader's chosen depth, not the shallower visual offset a small
@@ -615,7 +642,7 @@ final class ReaderSession {
         case .top:
             setStripDepth(0, in: g)
         case .last:
-            setStripLogicalPosition(g.stops.last ?? 0, in: g)
+            setStripLogicalPosition(stripStageStops(for: g).last ?? 0, in: g)
         case .saved:
             let chapter = chapterPath(forPage: idx, in: work)
             let pageName = work.images[safe: idx]?.name ?? ""
@@ -1248,8 +1275,9 @@ final class ReaderSession {
         switch intent {
         case .next:
             if !pageOnly, let g = currentStripGeometry,
-               let next = LongStrip.next(from: stripLogicalPosition, stops: g.stops,
-                                         window: viewport.height) {
+               let next = LongStrip.next(from: stripLogicalPosition,
+                                         stops: stripStageStops(for: g),
+                                         window: stripStageWindow(for: g)) {
                 moveStrip(to: next, hidesChrome: true)
                 if let perfStart {
                     PerfMonitor.shared?.turnBegan(toSpread: currentSpread, at: perfStart,
@@ -1267,8 +1295,9 @@ final class ReaderSession {
             target = currentSpread + 1
         case .previous:
             if !pageOnly, let g = currentStripGeometry,
-               let prev = LongStrip.previous(from: stripLogicalPosition, stops: g.stops,
-                                             window: viewport.height) {
+               let prev = LongStrip.previous(from: stripLogicalPosition,
+                                             stops: stripStageStops(for: g),
+                                             window: stripStageWindow(for: g)) {
                 moveStrip(to: prev, hidesChrome: true)
                 if let perfStart {
                     PerfMonitor.shared?.turnBegan(toSpread: currentSpread, at: perfStart,

@@ -39,15 +39,19 @@ struct ExternalDisplayRootView: View {
     @ObservedObject private var store = ExternalDisplayStore.shared
 
     var body: some View {
-        ZStack {
-            Color.black
-            if let p = store.presentation {
-                ExternalReaderView(p: p)
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                if let p = store.presentation {
+                    ExternalReaderView(p: p)
+                }
+                // Zero-size probe: the accessory scene has no delegate, so the
+                // screen object is obtained through the view hierarchy itself —
+                // it is also what lets us force the native-4K mode.
+                ScreenProbe(store: store).frame(width: 0, height: 0)
             }
-            // Zero-size probe: the accessory scene has no delegate, so the
-            // screen object is obtained through the view hierarchy itself —
-            // it is also what lets us force the native-4K mode.
-            ScreenProbe(store: store).frame(width: 0, height: 0)
+            .onAppear { store.viewportChanged(geo.size) }
+            .onChange(of: geo.size) { _, size in store.viewportChanged(size) }
         }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
