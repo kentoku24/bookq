@@ -1476,6 +1476,7 @@ final class ReaderSession {
         keepStripDepth()
         scheduleSave()
         prefetchAround()
+        leaveFarVolumes()
         publishExternal()
         // Entering a chapter asks for the next one's page sizes.
         requestPageSizes()
@@ -1498,6 +1499,18 @@ final class ReaderSession {
         })
         followChapter()
         preparePreviews()
+    }
+
+    /// A chapter is being read for as long as its pages are among those a
+    /// turn from here would prefetch, whichever way it goes. The device may
+    /// need the room of the others.
+    private func leaveFarVolumes() {
+        guard let work else { return }
+        volumes.leave {
+            [PrefetchPlan.Heading.forward, .backward].flatMap {
+                PrefetchPlan.pages(around: currentSpread, in: work, heading: $0)
+            }.compactMap { work.images[safe: $0]?.folder }
+        }
     }
 
     /// The previews of the pages around this one, also those let go of

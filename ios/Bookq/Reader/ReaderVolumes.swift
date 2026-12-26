@@ -22,7 +22,7 @@ final class ReaderVolumes {
     private var opened: ServerPathSet = []
     /// The chapter being read.
     private var current: String?
-    /// The chapters that were on screen.
+    /// The chapters that were on screen, except those left since (`leave`).
     private var entered: ServerPathSet = []
     private var watches: [AnyCancellable] = []
 
@@ -57,6 +57,17 @@ final class ReaderVolumes {
             open(leaf, onScreen: true)
         }
         return true
+    }
+
+    /// Of the chapters that were on screen, only those in `near` are still
+    /// being read.
+    func leave(except near: () -> [String]) {
+        guard entered.count > 1 else { return }
+        let near = ServerPathSet(near())
+        let left = entered.filter { !near.contains($0) }
+        guard !left.isEmpty else { return }
+        for leaf in left { entered.remove(leaf) }
+        offline?.watcher?.readerLeft(left)
     }
 
     /// `leaf` comes next: have what is known about it ready.

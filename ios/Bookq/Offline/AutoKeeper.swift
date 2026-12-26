@@ -55,7 +55,8 @@ final class AutoKeeper {
     /// The volumes to keep, the most urgent first.
     private(set) var targets: [String] = []
     private var policy = AutoKeepPolicy()
-    /// The chapters open readers have been in, by how many readers.
+    /// The chapters open readers are in or have just left, by how many
+    /// readers.
     private var reading: ServerPathMap<Int> = [:]
     /// Pages the server cannot give are asked for twice, whatever happens.
     private var ledger = PageFailureLedger()

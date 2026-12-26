@@ -184,6 +184,53 @@ final class AutoKeeperTests: XCTestCase {
         XCTAssertTrue(["a/2", "a/3", "a/4", "b/1"].allSatisfy(harness.isWhole))
     }
 
+    /// A reader goes through a work without closing. What it has left behind
+    /// gives way to what comes next, but not what can be turned back to.
+    func testVolumesLeftBehindMakeRoom() async throws {
+        let harness = device((1...6).map { (path: "a/\($0)", pages: 8) })
+        harness.limit = 200
+        harness.showEverything()
+        await harness.library.load()
+        let reader = await harness.open("a/1")
+        func turn(_ pages: Int) { for _ in 0..<pages { reader.turn(.next) } }
+        turn(1)
+        let isBegun = await eventually { harness.isWhole("a/1") }
+        XCTAssertTrue(isBegun)
+        turn(6)
+        for n in 1...5 {
+            let isKept = await eventually { harness.isWhole("a/\(n + 1)") }
+            XCTAssertTrue(isKept, "there was no room for a/\(n + 1)")
+            // The third page: the way back is still prefetched.
+            turn(3)
+            await replan(harness)
+            await isIdle(harness)
+            XCTAssertTrue(harness.isWhole("a/\(n)"), "a/\(n) can be turned back to")
+            turn(5)
+        }
+        XCTAssertEqual(harness.progress.recentEntries.first?.path, "a/6")
+        reader.close()
+    }
+
+    /// Two windows show the volume. It is read for as long as one does.
+    func testAVolumeAnotherReaderIsInStays() async throws {
+        let harness = device((1...3).map { (path: "a/\($0)", pages: 8) })
+        for n in 1...3 { try harness.save("a/\(n)", 8, of: 8, automatic: true) }
+        harness.showEverything()
+        await harness.library.load()
+        let one = await harness.open("a/1"), other = await harness.open("a/1")
+        for _ in 0..<14 { one.turn(.next) }
+        harness.limit = 200
+        await replan(harness)
+        await isIdle(harness)
+        XCTAssertTrue(["a/1", "a/2"].allSatisfy(harness.isWhole))
+        XCTAssertFalse(harness.isWhole("a/3"), "there is no room for three")
+        other.close()
+        let isKept = await eventually { harness.isWhole("a/3") }
+        XCTAssertTrue(isKept)
+        XCTAssertNil(harness.offline.records["a/1"])
+        one.close()
+    }
+
     func testACostlyLineStopsAutomaticPagesOnly() async throws {
         let volumes = [(path: "book", pages: 3), (path: "mine", pages: 3)]
         let harness = device(volumes)
