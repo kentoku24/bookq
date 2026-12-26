@@ -78,6 +78,8 @@ final class PageImageView: UIView {
     private(set) var showsPlaceholder = false
     /// That rendition is the volume's preview.
     private(set) var showsPreview = false
+    /// The paper it was put up on.
+    private var previewTone = Tone.white
     private var loadTask: Task<Void, Never>?
     private var spinnerTask: Task<Void, Never>?
     /// How the last load ended, if not with the page.
@@ -260,14 +262,16 @@ final class PageImageView: UIView {
         clearImage()
     }
 
-    /// Previews became ready: fills a frame that has nothing to show. An
-    /// image that is up stays.
+    /// Previews became ready: fills a frame that has nothing to show, and
+    /// replaces a preview still on the paper before. Any other image that is
+    /// up stays.
     func previewArrived() {
-        guard let url = request?.url, shownURL == nil, let preview = preview?() else { return }
+        guard let request, shownURL == nil || (showsPreview && previewTone != request.tone),
+              let preview = preview?() else { return }
         spinnerTask?.cancel()
         spinnerTask = nil
         spinner.stopAnimating()
-        presentPlaceholder(preview, url: url, isPreview: true)
+        presentPlaceholder(preview, url: request.url, isPreview: true)
     }
 
     /// 再読み込み: the user asks for the page again, so bytes the server
@@ -399,6 +403,7 @@ final class PageImageView: UIView {
         shownURL = url
         showsPlaceholder = true
         showsPreview = isPreview
+        previewTone = request?.tone ?? .white
         fitImage()
         applyFrameColor()
     }

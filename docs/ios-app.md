@@ -434,6 +434,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   変われば、出ている小さな絵も付け直す（ページが届かないままの枠でも）。
   ページ一覧（`OverviewView`）とスクラバーの吹き出し（`ReaderScrubberBubble`）も、
   `/thumb` が届くまで同じ絵を出す（`ReaderThumbnail`、`RemoteImageView` の `standIn`）。
+  展開した絵は 48 枚までで、長い一覧を送ると読んでいるページの分も手放す。向きの変更や
+  回転などでページのビューを作り直すときは、近くのページの分を展開し直す
+  （`ReaderSession.preparePreviews`）。
 - 小さな絵の枠がページの枠と同じになるよう、巻の手がかり（`BookFactsStore`）にある
   ページの寸法を、章を開いた時点で `AspectRatioStore` に入れる。既に分かっている比は
   変えない。
