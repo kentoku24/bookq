@@ -687,7 +687,7 @@ final class OfflineStore {
 
     private func runDownload(_ job: Job, leaves: [String]) async {
         let path = job.path
-        var hasFailed = false
+        var failure: (any Error)?
         defer {
             // Only the tracked download clears its path's state: after a
             // scope switch the path can belong to the next scope's download.
@@ -698,7 +698,7 @@ final class OfflineStore {
                 listing.remove(path)
                 progressPct[path] = nil
                 watcher?.downloadEnded()
-                carrier?.downloadEnded(path, hasFailed: hasFailed)
+                carrier?.downloadEnded(path, failure: failure)
             }
         }
         var leafFiles: ServerPathMap<[String]> = [:]
@@ -787,7 +787,7 @@ final class OfflineStore {
                     && e.code == NSFileWriteOutOfSpaceError {
             if isCurrent(job) { tell("容量不足のため中断", about: path) }
         } catch {
-            hasFailed = true
+            failure = error
             // One that is taken up again has not failed yet.
             if isCurrent(job), carrier?.isOwed(path) != true { tell("DL失敗", about: path) }
         }
@@ -1096,8 +1096,8 @@ protocol OfflineStoreCarrier: AnyObject {
     func isOwed(_ path: String) -> Bool
     /// The user stops the download.
     func downloadStopped(_ path: String)
-    /// `hasFailed`: a request of it did, or a page could not be written.
-    func downloadEnded(_ path: String, hasFailed: Bool)
+    /// `failure`: of a request of it, or of a page that could not be written.
+    func downloadEnded(_ path: String, failure: (any Error)?)
     /// The user deletes `path`, of which `leaves` are known.
     func willDelete(path: String, leaves: [String])
 }

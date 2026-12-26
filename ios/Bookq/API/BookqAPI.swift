@@ -202,7 +202,7 @@ final class BookqAPI: Sendable {
             if let http = resp as? HTTPURLResponse {
                 if (200..<300).contains(http.statusCode) {
                     reporter?.success()
-                } else if !isUnasked, [502, 503, 504].contains(http.statusCode),
+                } else if !isUnasked, Self.unansweredStatuses.contains(http.statusCode),
                           !(unavailableIsAnswer && http.statusCode == 503) {
                     reporter?.unreachable()
                 }
@@ -225,6 +225,15 @@ final class BookqAPI: Sendable {
         default:
             return false
         }
+    }
+
+    private static let unansweredStatuses = [502, 503, 504]
+
+    /// The same of what a request threw: the server did not answer it.
+    static func saysUnreachable(_ error: any Error) -> Bool {
+        if let error = error as? URLError { return isUnreachable(error) }
+        if case APIError.status(let status) = error { return unansweredStatuses.contains(status) }
+        return false
     }
 
     /// Decode JSON or map a non-2xx status to APIError.
