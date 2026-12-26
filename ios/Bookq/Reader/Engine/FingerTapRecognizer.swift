@@ -44,6 +44,9 @@ final class FingerTapRecognizer: UIGestureRecognizer {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        // A secondary click of an iPad's pointer is no tap (nor was it one
+        // to a tap recognizer).
+        guard !event.buttonMask.contains(.secondary) else { return }
         for touch in touches {
             tracker.began(touch, at: touch.location(in: view), time: touch.timestamp)
         }

@@ -10,7 +10,8 @@
 # between a turn's input and its landing.
 #
 # Exit: 0 every run passed
-#       1 a run failed, or there was nothing to judge
+#       1 a run failed, or there was nothing to judge (a build that broke, a
+#         tool that is missing, …)
 #       2 the library is not the fixture
 #       3 the Mac stayed too busy to measure
 #
@@ -19,15 +20,30 @@
 # Env: BOOKQ_PERF_PORT (8080), DERIVED_DATA_PATH, CARGO_TARGET_DIR.
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-  echo "usage: $0 <library> <simulator UDID>" >&2
-  exit 1
-fi
+# Tools have exit codes of their own (xcodebuild 65, cargo 101, uv 2): only
+# `quit` may end this with anything but 0 or 1.
+CODE=1
+WORK_DIR=""
+SERVER_PID=""
+cleanup() {
+  local status=$?
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  if [ -n "$WORK_DIR" ]; then rm -rf "$WORK_DIR"; fi
+  if [ "$status" -ne 0 ]; then exit "$CODE"; fi
+}
+trap cleanup EXIT
+quit() {
+  CODE="$1"
+  echo "$2" >&2
+  exit "$1"
+}
+
+if [ "$#" -ne 2 ]; then quit 1 "usage: $0 <library> <simulator UDID>"; fi
 # cargo and xcodebuild start elsewhere; resolve the path before the cd.
-if ! LIBRARY="$(cd "$1" 2>/dev/null && pwd)"; then
-  echo "no such library: $1" >&2
-  exit 2
-fi
+LIBRARY="$(cd "$1" 2>/dev/null && pwd)" || quit 2 "no such library: $1"
 UDID="$2"
 cd "$(dirname "$0")/.."
 
@@ -39,25 +55,24 @@ PAGE="8 / 24"
 # mean that the turns were not watched, and "no hitch" would mean nothing.
 FRAMES_PER_TURN=10
 
-uv run scripts/ios-perf-fixture.py --check "$LIBRARY" || exit 2
+# The check says 2 for another tree. So does uv when it cannot run it: that
+# shows in --help first.
+uv run scripts/ios-perf-fixture.py --help > /dev/null
+check=0
+uv run scripts/ios-perf-fixture.py --check "$LIBRARY" || check=$?
+case "$check" in
+  0) ;;
+  2) quit 2 "not the perf fixture: $LIBRARY" ;;
+  *) quit 1 "the library could not be checked" ;;
+esac
 
 PORT="${BOOKQ_PERF_PORT:-8080}"
 SERVER_URL="http://127.0.0.1:$PORT"
 if curl -s -o /dev/null --max-time 2 "$SERVER_URL/"; then
-  echo "port $PORT is taken: another server would be measured (BOOKQ_PERF_PORT)" >&2
-  exit 1
+  quit 1 "port $PORT is taken: another server would be measured (BOOKQ_PERF_PORT)"
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bookq-perf.XXXXXX")"
-SERVER_PID=""
-cleanup() {
-  if [ -n "$SERVER_PID" ]; then
-    kill "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
-  rm -rf "$WORK_DIR"
-}
-trap cleanup EXIT
 
 # --- build ---------------------------------------------------------------
 # Optimised as shipped. DEBUG only brings back what the UI tests sign in and
@@ -81,8 +96,7 @@ quiet() { awk -v load="$(load)" -v cores="$CORES" 'BEGIN { exit !(load <= cores)
 DEADLINE=$((SECONDS + 300))
 until quiet; do
   if [ "$SECONDS" -ge "$DEADLINE" ]; then
-    echo "load average $(load) on $CORES cores after 5 minutes: not measured" >&2
-    exit 3
+    quit 3 "load average $(load) on $CORES cores after 5 minutes: not measured"
   fi
   sleep 5
 done
@@ -104,9 +118,8 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 if [ -z "$healthy" ]; then
-  echo "server did not become healthy" >&2
   cat "$WORK_DIR/server.log" >&2
-  exit 1
+  quit 1 "server did not become healthy"
 fi
 
 # --- measure -------------------------------------------------------------
@@ -121,8 +134,7 @@ TEST_RUNNER_BOOKQ_PERF_FORWARD="$FORWARD" TEST_RUNNER_BOOKQ_PERF_BACK="$BACK" \
     > "$WORK_DIR/test.log" 2>&1 || status=$?
 if [ "$status" -ne 0 ]; then
   tail -40 "$WORK_DIR/test.log" >&2
-  echo "FAIL: the measurement itself failed (xcodebuild $status)" >&2
-  exit 1
+  quit 1 "FAIL: the measurement itself failed (xcodebuild $status)"
 fi
 
 # --- judge ---------------------------------------------------------------

@@ -135,13 +135,17 @@ final class PerfUITests: XCTestCase {
             XCTAssertTrue(counter.label.hasPrefix("1 / "), "opened on \(counter.label)")
             pause(2)
 
+            // One at a time: sent together, the taps would arrive faster than
+            // asked for (`Fingers`), and a turn would not come to rest.
             let frame = app.frame
-            try Fingers(touches: (0..<(forward + back)).map {
-                let time = Double($0) * 0.5
-                return .init(from: CGPoint(x: frame.width * ($0 < forward ? 0.1 : 0.9),
-                                           y: frame.height / 2),
-                             to: nil, down: time, up: time + 0.04)
-            }).perform()
+            var next = Date()
+            for turn in 0..<(forward + back) {
+                pause(max(next.timeIntervalSinceNow, 0))
+                next = Date().addingTimeInterval(0.5)
+                let edge = CGPoint(x: frame.width * (turn < forward ? 0.1 : 0.9),
+                                   y: frame.height / 2)
+                try Fingers(touches: [.init(from: edge, to: nil, down: 0, up: 0.04)]).perform()
+            }
 
             // The HUD follows the last landing within half a second.
             pause(2)

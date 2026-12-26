@@ -560,6 +560,23 @@ final class ReaderPagerControllerTests: XCTestCase {
         return (session, controller)
     }
 
+    private func fingers(on controller: ReaderPagerController) throws -> FingerTapRecognizer {
+        try XCTUnwrap(controller.view.gestureRecognizers?
+            .compactMap { $0 as? FingerTapRecognizer }.first)
+    }
+
+    /// A finger lands `x` pt from the left edge and lifts 0.05 s later,
+    /// `slip` pt to the right of that.
+    private func tap(_ fingers: FingerTapRecognizer, x: CGFloat = 39, slip: CGFloat = 0,
+                     button: UIEvent.ButtonMask = [], meanwhile: () -> Void = {}) {
+        let finger = HandTouch(CGPoint(x: x, y: 340))
+        fingers.touchesBegan([finger], with: HandEvent([finger], buttons: button))
+        meanwhile()
+        finger.point.x += slip
+        (finger.time, finger.now) = (0.05, .ended)
+        fingers.touchesEnded([finger], with: HandEvent([finger]))
+    }
+
     /// One device pixel, in spreads.
     private func pixel(_ controller: ReaderPagerController) -> CGFloat {
         1 / (controller.view.traitCollection.displayScale * controller.pagerScrollView.bounds.width)
@@ -618,8 +635,7 @@ final class ReaderPagerControllerTests: XCTestCase {
     /// By hand, because XCUITest cannot send this (`Fingers`).
     func testDrummingThumbsTurnAPageAtEveryLift() async throws {
         let (session, controller) = try await openReader(page: 0, size: Self.portrait)
-        let taps = try XCTUnwrap(controller.view.gestureRecognizers?
-            .compactMap { $0 as? FingerTapRecognizer }.first)
+        let taps = try fingers(on: controller)
         let upper = CGPoint(x: 39, y: 340), lower = CGPoint(x: 39, y: 500)
         let thumbs = [upper, lower, upper, lower, upper].map(HandTouch.init)
         // Down every 0.12 s for 0.16 s, so the next one lands 0.04 s before
@@ -653,21 +669,117 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(lifted, 5)
     }
 
+    /// 15 pt is no more than a tap may slip, and a flick pages before the
+    /// strip has moved: only its speed tells. It turns one page, its own way
+    /// — a tap there goes the other. A tap beside it still counts.
+    func testAShortFlickIsNoTap() async throws {
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        let fingers = try fingers(on: controller)
+        let pager = controller.pagerScrollView
+        try steer(pager.panGestureRecognizer, at: CGPoint(x: 335, y: 340),
+                  velocity: CGPoint(x: 600, y: 0)) {
+            tap(fingers, x: 320, slip: 15)
+            XCTAssertEqual(session.currentSpread, 4)
+            controller.scrollViewWillBeginDragging(pager)
+            var target = pager.contentOffset
+            controller.scrollViewWillEndDragging(pager, withVelocity: CGPoint(x: -0.6, y: 0),
+                                                 targetContentOffset: &target)
+            XCTAssertEqual(session.currentSpread, 5)
+
+            tap(fingers, x: 39, slip: 15)
+            XCTAssertEqual(session.currentSpread, 6)
+        }
+    }
+
+    /// While `body` runs, `pan` reports a finger at `point` (in the window)
+    /// that moves at `velocity`. XCUITest sends so short a flick in one or
+    /// two steps, too few for a speed that can be relied on.
+    private func steer(_ pan: UIPanGestureRecognizer, at point: CGPoint, velocity: CGPoint,
+                       _ body: () -> Void) throws {
+        let own: AnyClass = try XCTUnwrap(object_getClass(pan))
+        let steered: AnyClass = try XCTUnwrap(
+            objc_allocateClassPair(own, "Steered\(UUID().uuidString)", 0))
+        func answer(_ selector: Selector, _ block: Any) throws {
+            let method = try XCTUnwrap(class_getInstanceMethod(own, selector))
+            class_addMethod(steered, selector, imp_implementationWithBlock(block),
+                            method_getTypeEncoding(method))
+        }
+        let place: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in point }
+        let speed: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in velocity }
+        let state: @convention(block) (AnyObject) -> Int = { _ in
+            UIGestureRecognizer.State.changed.rawValue
+        }
+        try answer(#selector(UIPanGestureRecognizer.location(in:)), place)
+        try answer(#selector(UIPanGestureRecognizer.velocity(in:)), speed)
+        try answer(#selector(getter: UIPanGestureRecognizer.state), state)
+        objc_registerClassPair(steered)
+        object_setClass(pan, steered)
+        defer { object_setClass(pan, own) }
+        body()
+    }
+
+    /// A right click (or a two-finger click on a trackpad) is no tap.
+    func testASecondaryClickIsNoTap() async throws {
+        let (session, controller) = try await openReader(page: 0, size: Self.portrait)
+        let fingers = try fingers(on: controller)
+        let chrome = session.chromeVisible
+        tap(fingers, button: .secondary)
+        tap(fingers, x: 195, button: .secondary)
+        XCTAssertEqual(session.currentSpread, 0)
+        XCTAssertEqual(session.chromeVisible, chrome)
+
+        tap(fingers, x: 195, button: .primary)
+        XCTAssertNotEqual(session.chromeVisible, chrome)
+        tap(fingers, button: .primary)
+        XCTAssertEqual(session.currentSpread, 1)
+    }
+
     /// A tap that catches the slide of the one before turns on from where
     /// that was going, not from the page it was still passing.
     func testATapThatCatchesASlideCountsFromItsTarget() async throws {
         let (session, controller) = try await openInWindow()
-        let taps = try XCTUnwrap(controller.view.gestureRecognizers?
-            .compactMap { $0 as? FingerTapRecognizer }.first)
+        let fingers = try fingers(on: controller)
         session.turn(.next)
         XCTAssertLessThan(controller.stripPosition, 0.5)
-        let thumb = HandTouch(CGPoint(x: 39, y: 340))
-        taps.touchesBegan([thumb], with: HandEvent([thumb]))
-        controller.scrollViewWillBeginDragging(controller.pagerScrollView)
-        (thumb.time, thumb.now) = (0.05, .ended)
-        taps.touchesEnded([thumb], with: HandEvent([thumb]))
+        tap(fingers) {
+            controller.scrollViewWillBeginDragging(controller.pagerScrollView)
+        }
         XCTAssertEqual(session.currentSpread, 2)
         await waitUntil { abs(controller.stripPosition - 2) < 0.001 }
+    }
+
+    /// A finger halts a swipe's strip short of the midpoint. UIKit reports
+    /// nothing when it lands, and as it lifts a drag that began and ended
+    /// there (iOS 27; the strip has been `isDecelerating` all along). Let go,
+    /// the strip goes on: one turn. A tap turns once more.
+    func testASwipeCaughtShortOfTheMidpointKeepsItsLanding() async throws {
+        let (session, controller) = try await openReader(page: 4, size: Self.portrait)
+        let fingers = try fingers(on: controller)
+        let pager = controller.pagerScrollView
+        func release(_ velocity: CGFloat) -> CGFloat {
+            var target = pager.contentOffset
+            controller.scrollViewWillEndDragging(pager, withVelocity: CGPoint(x: velocity, y: 0),
+                                                 targetContentOffset: &target)
+            controller.scrollViewDidEndDragging(pager, willDecelerate: target != pager.contentOffset)
+            return target.x
+        }
+        for (taps, landsOn) in [(false, 5), (true, 6)] {
+            session.goTo(page: 4, animated: false)
+            let counted = turns(of: {
+                controller.scrollViewWillBeginDragging(pager)
+                pull(controller, by: 0.2)
+                _ = release(-1)
+                pull(controller, by: 0.1)
+                XCTAssertEqual(controller.stripPosition, 4.3, accuracy: 0.001)
+                if taps { tap(fingers) }
+                controller.scrollViewWillBeginDragging(pager)
+                pager.contentOffset.x = release(0)
+                controller.scrollViewDidEndDecelerating(pager)
+                XCTAssertEqual(session.currentSpread, landsOn)
+                XCTAssertEqual(controller.stripPosition, CGFloat(landsOn), accuracy: 0.001)
+            }, in: session)
+            XCTAssertEqual(counted, landsOn - 4)
+        }
     }
 
     /// Five turns 0.12 s apart, each made while the one before still slides:
@@ -741,7 +853,7 @@ final class ReaderPagerControllerTests: XCTestCase {
 
 /// A finger moved by the test.
 private final class HandTouch: UITouch {
-    private let point: CGPoint
+    var point: CGPoint
     var time: TimeInterval = 0
     var now = UITouch.Phase.began
 
@@ -757,12 +869,15 @@ private final class HandTouch: UITouch {
 
 private final class HandEvent: UIEvent {
     private let touches: Set<UITouch>
+    private let buttons: UIEvent.ButtonMask
 
-    init(_ touches: Set<UITouch>) {
+    init(_ touches: Set<UITouch>, buttons: UIEvent.ButtonMask = []) {
         self.touches = touches
+        self.buttons = buttons
         super.init()
     }
 
+    override var buttonMask: UIEvent.ButtonMask { buttons }
     override func touches(for gesture: UIGestureRecognizer) -> Set<UITouch>? { touches }
 }
 

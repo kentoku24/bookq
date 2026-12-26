@@ -316,7 +316,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   `FingerTapRecognizer`）。2 本の親指で交互に叩くと、1 本目が離れる前に 2 本目が
   触れる。`UITapGestureRecognizer` はこれを 2 本指の触れとみなしてどちらも数えない。
   触れてから 0.6 秒以上たって離れた指、20pt（拡大中は 12pt）を超えて動いた指、
-  取り消された触れ、ピンチが始まった時に触れていた指は数えない。
+  取り消された触れ、ピンチが始まった時に触れていた指、iPad の副ボタンのクリックは
+  数えない。
 - 最後の spread での「次へ」で読了カード（`readerEndCard`、閉じる / 最初から読む）、
   最初の spread での「前へ」はハプティクスのみ。カードはめくっている親指の下に出るので、
   0.5 秒の間が空くまでは続きのタップとみなして受け付けない（`TapBurstGuard`）。章をまたぐと章名バナーを 1.5 秒出す。
