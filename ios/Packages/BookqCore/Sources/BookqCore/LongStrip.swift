@@ -115,7 +115,8 @@ public struct LongStrip: Equatable, Sendable {
     }
 
     /// The pieces to have ready there: one more screen ahead and half a
-    /// screen back. Never more than five, so less than five screens.
+    /// screen back. Never more than five, and one more still fits in five
+    /// screens.
     public func piecesKept(at y: CGFloat) -> Range<Int> {
         pieces(from: y - screenHeight / 2, to: y + screenHeight * 2)
     }

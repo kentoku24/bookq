@@ -848,6 +848,101 @@ final class ReaderUITests: XCTestCase {
         app.assertGone(overview, within: 10, "Shift+G did not close the overview")
     }
 
+    /// The app under test falls asleep this fast. A loaded runner takes many
+    /// seconds for one look at the screen (44 s for two, once), so nothing
+    /// here counts on being awake still: `stayAwake` first.
+    private static let idle = ["-idleSeconds", "20"]
+    /// For that, the four seconds of getting dark, and a slow look.
+    private static let untilDark: TimeInterval = 120
+
+    /// Ends the dark, or puts it off: the key for the page before does
+    /// nothing else on page 1, nor in the page list. (XCUITest's Home never
+    /// reaches the app.)
+    private func stayAwake() {
+        app.typeKey(.rightArrow, modifierFlags: [])
+    }
+
+    /// How bright the screen is while nobody sleeps.
+    private func awakeLuminance() throws -> Double {
+        stayAwake()
+        // It gets bright within a quarter of a second.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        let bright = try Display.luminance()
+        XCTAssertGreaterThan(bright, 0.005, "nothing to compare with")
+        return bright
+    }
+
+    /// Left alone, the reader goes dark. What ends the dark — a touch or a
+    /// key — does nothing else; the next one works.
+    func testTheTouchThatWakesTheScreenTurnsNothing() throws {
+        try startOver(extraArguments: Self.idle)
+        openVol1Reader()
+        let awake = try awakeLuminance()
+
+        try Display.waitForDark(comparedTo: awake, within: Self.untilDark, "never went dark")
+        tap(atX: 0.15)
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+
+        // Compared with the same picture: a new one may already be dark.
+        try Display.waitForDark(comparedTo: awake, within: Self.untilDark, "did not go dark again")
+        app.typeKey(.leftArrow, modifierFlags: [])
+        app.typeKey(.leftArrow, modifierFlags: [])
+        let endCard = element("readerEndCard")
+        XCTAssertFalse(endCard.waitForExistence(timeout: 2), "the first key turned the page too")
+        expectCounter("3 / 3")
+        XCTAssertFalse(endCard.exists)
+    }
+
+    /// The page list lies over the pager and has keys of its own.
+    func testTheKeyThatWakesTheScreenLeavesThePageListOpen() throws {
+        try startOver(extraArguments: Self.idle)
+        openVol1Reader()
+        let overview = element("readerOverview")
+        // XCUITest's Esc never reaches the app. ⌘. does, and iOS makes the
+        // same command of it.
+        let keys: [(String, XCUIElement.KeyModifierFlags)] = [("g", []), (".", .command)]
+        for (key, modifiers) in keys {
+            stayAwake()
+            app.typeKey("g", modifierFlags: [])
+            app.assertExists(overview, within: 10, "page overview did not open")
+            let bright = try awakeLuminance()
+            try Display.waitForDark(comparedTo: bright, within: Self.untilDark, "never went dark")
+            app.typeKey(key, modifierFlags: modifiers)
+            // It has arrived when the screen is bright.
+            try Display.waitForLight(comparedTo: bright, within: 10, "\(key) did not wake")
+            XCTAssertFalse(overview.waitForNonExistence(timeout: 2),
+                           "\(key) closed the page list, too")
+            stayAwake()
+            app.typeKey(key, modifierFlags: modifiers)
+            app.assertGone(overview, within: 10, "\(key) did not close it")
+        }
+    }
+
+    /// The book opened at launch has no tile to grow from and comes up as a
+    /// plain cover. It goes dark all the same, and the touch that ends the
+    /// dark turns nothing.
+    func testABookOpenedAtLaunchGoesDark() throws {
+        try startOver()
+        openVol1Reader()
+        tap(atX: 0.15)
+        expectCounter("2 / 3")
+        // The position is saved 0.5 s after the turn.
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        // The same picture as after the launch, which may be dark too soon.
+        let bright = try Display.luminance()
+        XCTAssertGreaterThan(bright, 0.005, "nothing to compare with")
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false, extraArguments: Self.idle)
+        app.assertExists(counter, within: 60, "the book was not opened")
+        try Display.waitForDark(comparedTo: bright, within: Self.untilDark, "never went dark")
+        tap(atX: 0.15)
+        tap(atX: 0.15)
+        expectCounter("3 / 3")
+        XCTAssertFalse(element("readerEndCard").exists, "the first touch turned the page too")
+    }
+
     // MARK: - Long pages
 
     /// How deep in a long page the screen is, in percent, once `isRight`

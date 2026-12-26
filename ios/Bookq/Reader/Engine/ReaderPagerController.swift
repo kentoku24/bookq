@@ -109,7 +109,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     let rightCurtain = UIView()
     /// Kept for the bands: `apply(background:)` can run before the view
     /// loads (the host's make), and loading must not paint over it.
-    private var background: ReaderBackground = .black
+    private var canvas: UIColor = .black
     private let overviewPinchRecognizer = UIPinchGestureRecognizer()
     private let edgeFeedback = UIImpactFeedbackGenerator(style: .medium)
     /// Settable because a test cannot change the system's setting.
@@ -150,7 +150,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         zoomScrollView.isAccessibilityElement = false
         rootView.addSubview(zoomScrollView)
         for curtain in [leftCurtain, rightCurtain] {
-            curtain.backgroundColor = background.uiColor
+            curtain.backgroundColor = canvas
             curtain.isUserInteractionEnabled = false
             curtain.isAccessibilityElement = false
             curtain.isHidden = true
@@ -221,11 +221,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     // MARK: - Host inputs
 
-    func apply(background: ReaderBackground) {
-        self.background = background
-        leftCurtain.backgroundColor = background.uiColor
-        rightCurtain.backgroundColor = background.uiColor
-        let color = Self.frameColor(for: background.uiColor)
+    func apply(background: ReaderBackground, tone: Tone = .white) {
+        canvas = background.uiColor(on: tone)
+        leftCurtain.backgroundColor = canvas
+        rightCurtain.backgroundColor = canvas
+        let color = Self.frameColor(for: canvas)
         guard color != frameColor else { return }
         frameColor = color
         for view in spreadViews.values { view.setFrameColor(color) }
@@ -244,12 +244,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// Page frame shown before a bitmap lands: a shade off the background
     /// (lighter on dark, darker on white) so the page's place is visible.
     static func frameColor(for background: UIColor) -> UIColor {
-        var white: CGFloat = 0
-        var alpha: CGFloat = 0
-        guard background.getWhite(&white, alpha: &alpha) else {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        guard background.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else {
             return UIColor(white: 0.12, alpha: 1)
         }
-        return UIColor(white: white > 0.5 ? white - 0.07 : white + 0.08, alpha: 1)
+        let shift: CGFloat = (red + green + blue) / 3 > 0.5 ? -0.07 : 0.08
+        return UIColor(red: red + shift, green: green + shift, blue: blue + shift, alpha: 1)
     }
 
     // MARK: - ReaderEngine
@@ -803,13 +803,16 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "メニューの表示切替") { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.session.toggleChrome()
-                    return self != nil
+                    guard let self else { return false }
+                    if !self.session.spentOnWaking() { self.session.toggleChrome() }
+                    return true
                 }
             },
             UIAccessibilityCustomAction(name: "ページ一覧") { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.session.loadState == .ready else { return false }
+                    guard let self else { return false }
+                    if self.session.spentOnWaking() { return true }
+                    guard self.session.loadState == .ready else { return false }
                     self.session.overviewPresented = true
                     return true
                 }
@@ -817,6 +820,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             UIAccessibilityCustomAction(name: "再読み込み") { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return false }
+                    if self.session.spentOnWaking() { return true }
                     return self.spreadViews[self.reportedSpread]?.retryFailedPages() ?? false
                 }
             },
@@ -857,7 +861,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     #endif
 
     private func accessibilityTurn(_ intent: TapIntent) {
-        guard session.loadState == .ready else { return }
+        guard !session.spentOnWaking(), session.loadState == .ready else { return }
         session.turn(intent)
         updateAccessibility()
         UIAccessibility.post(notification: .pageScrolled,
@@ -919,27 +923,29 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     @objc private func keyPreviousPage() { keyTurn(.previous) }
 
     private func keyTurn(_ intent: TapIntent) {
-        guard readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.turn(intent)
     }
 
     @objc private func keyChapterStart() {
-        guard readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.goToChapterStart()
     }
 
     @objc private func keyChapterEnd() {
-        guard readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.goToChapterEnd()
     }
 
     @objc private func keyOverview() {
-        guard session.loadState == .ready, !session.settingsPresented else { return }
+        guard !session.spentOnWaking(), session.loadState == .ready,
+              !session.settingsPresented else { return }
         let open = !session.overviewPresented
         withAnimation(.easeInOut(duration: 0.2)) { session.overviewPresented = open }
     }
 
     @objc private func keyEscape() {
+        guard !session.spentOnWaking() else { return }
         if session.overviewPresented {
             withAnimation(.easeInOut(duration: 0.2)) { session.overviewPresented = false }
             return
@@ -949,7 +955,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     @objc private func keyToggleChrome() {
-        guard readingKeysActive else { return }
+        guard !session.spentOnWaking(), readingKeysActive else { return }
         session.toggleChrome()
     }
 }

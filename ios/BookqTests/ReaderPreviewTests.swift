@@ -230,6 +230,31 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertEqual(moved, [], "another part of the page is shown")
 
         PerfMonitor.shared = nil
+        // On night paper both are printed: white is the paper's own colour.
+        let night = bookServer()
+        let white = [255, 255, 255], paper = [130, 113, 89]
+        let blank = TestPicture.jpeg(white, size: CGSize(width: 240, height: 348))
+        night.answerPreviews { _, _ in
+            .init(status: 200, body: TestPicture.pack(Array(repeating: blank, count: 9)))
+        }
+        let reader = launch(night, on: device.appendingPathComponent("night"))
+        reader.prefs.paper = .night
+        let (book, pager) = try await reader.openReader("Book")
+        let first = try XCTUnwrap(reader.pageView(0, book, pager))
+        let isPreviewed = await eventually { first.showsPreview }
+        XCTAssertTrue(isPreviewed)
+        func assertPaper(_ what: String) throws {
+            let shown = try pixels(of: first)
+            XCTAssertTrue(shown.isAt(shown.width / 2, shown.height / 2, paper, within: 2),
+                          "\(what): \(shown[shown.width / 2, shown.height / 2])")
+        }
+        try assertPaper("the preview")
+        night.set("/view/Book/p00.jpg",
+                  .image(TestPicture.jpeg(white, size: PreviewServer.pageSize)))
+        let isThere = await eventually { first.showsOwnImage }
+        XCTAssertTrue(isThere)
+        try assertPaper("the page")
+
         try await checkThePiecesOfALongPageReplaceItsPreview()
     }
 
@@ -370,6 +395,45 @@ final class ReaderPreviewTests: XCTestCase {
         }
         XCTAssertGreaterThan(isEither.count, 1)
         XCTAssertFalse(isEither.contains(false))
+    }
+
+    /// What lies under the pieces is on the reader's paper, and goes along
+    /// when that changes before the page is there.
+    func testTheLongPagesPreviewIsOnThePaper() async throws {
+        let (server, app) = await launchWithStrip(at: 0)
+        let blank = TestPicture.jpeg([255, 255, 255], size: CGSize(width: 240, height: 3600))
+        let pack = TestPicture.pack([blank] + Array(repeating: nil, count: 8))
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        app.prefs.paper = .night
+        let (session, controller) = try await app.openReader("Book")
+        let strip = try XCTUnwrap(controller.currentStripView)
+        let previewed = await eventually { strip.showsPreview }
+        XCTAssertTrue(previewed)
+        let asked = await eventually { !server.pageRequests.isEmpty }
+        XCTAssertTrue(asked)
+
+        func expect(_ colour: [Int], _ what: String) throws {
+            let seen = try pixels(of: strip)
+            for y in [5, 400, 838] {
+                XCTAssertTrue(seen.isAt(300, y, colour, within: 2), "\(what): \(seen[300, y])")
+            }
+        }
+        try expect([130, 113, 89], "the preview")
+        for (paper, colour) in [(ReaderPaper.white, [255, 255, 255]), (.night, [130, 113, 89])] {
+            session.setPaper(paper)
+            XCTAssertFalse(strip.showsPicture)
+            try expect(colour, "the preview, \(paper)")
+            // One small picture for the whole page, and for the page list.
+            let small = try XCTUnwrap(session.previewImage(ofPage: 0))
+            for piece in strip.pieces.values { XCTAssertIdentical(piece.backdrop?.image, small) }
+        }
+        await settle()
+        XCTAssertEqual(server.pageRequests, ["/view/Book/p00.jpg"], "another paper is no other page")
+
+        server.set("/view/Book/p00.jpg", .image(TestPicture.jpeg([255, 255, 255], size: Self.stripSize)))
+        let shown = await eventually(within: 20) { strip.showsPicture }
+        XCTAssertTrue(shown)
+        try expect([130, 113, 89], "the page")
     }
 
     func testAFailedLongPageKeepsItsPreview() async throws {
@@ -912,6 +976,181 @@ final class ReaderPreviewTests: XCTestCase {
         return (Int(inner.minY)..<Int(inner.maxY)).allSatisfy { y in
             (Int(inner.minX)..<Int(inner.maxX)).allSatisfy { shown.isAt($0, y, color) }
         }
+    }
+
+    /// A preview comes on white. It is shown on the reader's paper, as the
+    /// page after it will be, and goes along when the paper changes — also
+    /// where the page never comes.
+    func testPreviewsAreShownOnThePaper() async throws {
+        func printed(_ page: Int, on tone: Tone) -> TestPicture.RGB {
+            let color = TestPicture.color(page), tables = tone.tables
+            return [Int(tables.red[color[0]]), Int(tables.green[color[1]]),
+                    Int(tables.blue[color[2]])]
+        }
+        let server = bookServer()
+        let app = launch(server, pipeline: .shared)
+        app.prefs.paper = .night
+        let (session, controller) = try await app.openReader("Book")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        let previewed = await eventually { page.showsPreview }
+        XCTAssertTrue(previewed)
+        func assertPage(isOn tone: Tone, line: UInt = #line) throws {
+            XCTAssertTrue(page.showsPreview, line: line)
+            let color = try XCTUnwrap(TestPicture.middle(of: page.displayedImage), line: line)
+            let wanted = printed(0, on: tone)
+            XCTAssertTrue(zip(color, wanted).allSatisfy { abs($0 - $1) <= 3 },
+                          "\(color) is not \(wanted)", line: line)
+        }
+        try assertPage(isOn: .night)
+        session.setPaper(.cream)
+        controller.view.layoutIfNeeded()
+        try assertPage(isOn: .cream)
+
+        server.set("/view/Book/p00.jpg", .status(500))
+        let failed = await eventually { page.isShowingFailure }
+        XCTAssertTrue(failed)
+        session.setPaper(.night)
+        controller.view.layoutIfNeeded()
+        try assertPage(isOn: .night)
+
+        let known = await eventually { session.knownAspectRatio(ofPage: 4) != nil }
+        XCTAssertTrue(known, "no page sizes")
+        session.overviewPresented = true
+        show(OverviewView(session: session))
+        for paper in [ReaderPaper.night, .cream] {
+            session.setPaper(paper)
+            let listed = try await frame(of: printed(4, on: Tone(paper, brightness: 1)))
+            XCTAssertNotNil(listed, "the page list, \(paper)")
+        }
+        show(ReaderScrubberBubble(session: session, value: 3))
+        let bubbled = try await frame(of: printed(3, on: .cream))
+        XCTAssertNotNil(bubbled, "the bubble")
+    }
+
+    /// A thumbnail that the page list has printed is of no use on another
+    /// paper: the preview takes its place, at once or as soon as it is there.
+    func testAPreviewReplacesAThumbnailOnTheOldPaper() async throws {
+        for isReady in [true, false] {
+            let server = bookServer()
+            let pack = PreviewServer.pack(of: server.volumes[0]), gate = AsyncGate()
+            server.answerPreviews { _, _ in
+                await gate.wait()
+                return .init(status: 200, body: pack)
+            }
+            server.set("/thumb", .image(Self.own))
+            let app = launch(server, on: device.appendingPathComponent("\(isReady)"))
+            app.prefs.paper = .night
+            _ = try await app.pipeline.image(ImageRequest(
+                url: app.api.thumbURL(folder: "Book", name: "p00.jpg", w: 400),
+                target: .fit(width: 384, height: 384), tone: .night))
+            let (session, controller) = try await app.openReader("Book")
+            let page = try XCTUnwrap(app.pageView(0, session, controller))
+            func isShowing(_ color: TestPicture.RGB, on tone: Tone) -> Bool {
+                let tables = tone.tables
+                let wanted = [tables.red[color[0]], tables.green[color[1]], tables.blue[color[2]]]
+                return TestPicture.middle(of: page.displayedImage).map {
+                    zip($0, wanted).allSatisfy { abs($0 - Int($1)) <= 3 }
+                } == true
+            }
+            if isReady {
+                gate.resume()
+                let ready = await eventually { session.previewImage(ofPage: 0) != nil }
+                XCTAssertTrue(ready)
+            }
+            XCTAssertTrue(page.showsPlaceholder)
+            XCTAssertFalse(page.showsPreview, "the thumbnail is the sharper one")
+            XCTAssertTrue(isShowing(Self.ownColor, on: .night))
+
+            session.setPaper(.cream)
+            controller.view.layoutIfNeeded()
+            XCTAssertNotNil(page.displayedImage, "an empty frame")
+            if !isReady { gate.resume() }
+            let followed = isReady ? isShowing(TestPicture.color(0), on: .cream)
+                : await eventually { isShowing(TestPicture.color(0), on: .cream) }
+            XCTAssertTrue(followed, "left on the old paper (\(isReady))")
+            XCTAssertTrue(page.showsPreview)
+            XCTAssertFalse(page.hasSpinner)
+            session.close()
+        }
+    }
+
+    /// A printed preview takes as much memory as the white one. It goes with
+    /// it, and before it when memory runs short.
+    func testAPrintedPreviewIsNotKeptForItself() async throws {
+        let app = launch(bookServer())
+        app.prefs.paper = .night
+        let (session, _) = try await app.openReader("Book")
+        let small = TestPicture.jpeg([255, 255, 255], size: CGSize(width: 240, height: 348))
+        weak var printed: UIImage?
+        try autoreleasepool {
+            let white = try XCTUnwrap(UIImage(data: small))
+            printed = session.onPaper(white)
+            XCTAssertNotNil(printed)
+            XCTAssertTrue(session.onPaper(white) === printed, "made again")
+        }
+        XCTAssertNil(printed, "outlives the picture it was made from")
+
+        let white = try XCTUnwrap(UIImage(data: small))
+        autoreleasepool {
+            printed = session.onPaper(white)
+            XCTAssertNotNil(printed)
+            NotificationCenter.default.post(
+                name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        }
+        XCTAssertNil(printed, "kept in spite of the memory warning")
+        let again = try XCTUnwrap(TestPicture.middle(of: session.onPaper(white)))
+        XCTAssertTrue(zip(again, [130, 113, 89]).allSatisfy { abs($0 - $1) <= 2 }, "\(again)")
+    }
+
+    /// Two windows show the same volume, and the one that printed the preview
+    /// is closed first: the other lets go of it all the same.
+    func testAPreviewPrintedInAnotherWindowIsLetGoOf() throws {
+        let small = TestPicture.jpeg([255, 255, 255], size: CGSize(width: 240, height: 348))
+        let white = try XCTUnwrap(UIImage(data: small))
+        let here = PaperPrints()
+        weak var printed: UIImage?
+        autoreleasepool {
+            var there: PaperPrints? = PaperPrints()
+            printed = there?.print(of: white, on: .night)
+            XCTAssertNotNil(printed)
+            XCTAssertTrue(here.print(of: white, on: .night) === printed, "made again")
+            there = nil
+            NotificationCenter.default.post(
+                name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        }
+        XCTAssertNil(printed, "kept in spite of the memory warning")
+    }
+
+    /// The same once a long page list has pushed the preview on screen out
+    /// of the store: it is made again, on the new paper.
+    func testAPreviewLetGoOfFollowsThePaper() async throws {
+        let (server, pack) = longBook()
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        let app = launch(server)
+        app.prefs.paper = .cream
+        let (session, controller) = try await app.openReader("Book")
+        let page = try XCTUnwrap(app.pageView(0, session, controller))
+        func isShown(on tone: Tone) -> Bool {
+            let tables = tone.tables
+            let wanted = [tables.red[90], tables.green[90], tables.blue[90]].map(Int.init)
+            return page.showsPreview && TestPicture.middle(of: page.displayedImage).map {
+                zip($0, wanted).allSatisfy { abs($0 - $1) <= 3 }
+            } == true
+        }
+        let previewed = await eventually { isShown(on: .cream) }
+        XCTAssertTrue(previewed)
+        // The latest first, so 31 comes last.
+        for listed in 30..<90 { session.thumbnailAppeared(ofPage: listed) }
+        let all = await eventually { session.previewImage(ofPage: 31) != nil }
+        XCTAssertTrue(all)
+        XCTAssertNil(session.previewImage(ofPage: 0), "still decoded")
+        for listed in 30..<90 { session.thumbnailDisappeared(ofPage: listed) }
+
+        session.setPaper(.night)
+        controller.view.layoutIfNeeded()
+        XCTAssertTrue(page.showsPreview, "an empty frame")
+        let followed = await eventually { isShown(on: .night) }
+        XCTAssertTrue(followed, "left on the old paper")
     }
 
     /// The value the scrubber's thumb is at.

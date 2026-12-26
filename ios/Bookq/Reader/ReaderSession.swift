@@ -68,6 +68,11 @@ final class ReaderSession {
         /// nil = no projection (tests).
         var external: ExternalDisplayStore?
         var pipeline: ImagePipeline = .shared
+        /// Of the device's screen, 0…1; read again whenever the screen
+        /// says that it changed.
+        var brightness: @MainActor () -> Double = { UIScreen.main.brightness }
+        /// nil = nobody watches whether the reader falls asleep (tests).
+        var vigil: Vigil?
         /// nil = no facts about the pages, and no previews (tests).
         var bookFacts: BookFactsStore?
         var previews: PreviewStore?
@@ -156,7 +161,11 @@ final class ReaderSession {
     /// A jump (overview, scrubber, chapter keys) reads on forward again.
     @ObservationIgnored private(set) var prefetchHeading: PrefetchPlan.Heading = .forward
     /// Shown on open (UI tests rely on it), hidden by the first page turn.
-    var chromeVisible = true
+    var chromeVisible = true {
+        didSet { if chromeVisible, !oldValue { openDrawer = nil } }
+    }
+    /// What is open inside the panel. A chrome shown again starts closed.
+    private(set) var openDrawer: ReaderDrawer?
     var overviewPresented = false
     var settingsPresented = false
     @ObservationIgnored weak var engine: (any ReaderEngine)?
@@ -168,6 +177,9 @@ final class ReaderSession {
     /// Web `lastAR`: the most recent measurement, assumed for pages that
     /// have none yet so an unmeasured spread looks like its neighbours.
     private(set) var lastAR: CGFloat = ReaderSession.defaultAspectRatio
+    /// Colour of the paper right now: the setting, and for the automatic
+    /// one the brightness of the screen.
+    private(set) var tone: Tone
 
     /// Bumped when previews became ready; read by whoever shows them.
     private(set) var previewRevision = 0
@@ -187,7 +199,8 @@ final class ReaderSession {
     @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private(set) var hasStartedLoading = false
     @ObservationIgnored private var closed = false
-    @ObservationIgnored private var idleTimerBefore: Bool?
+    @ObservationIgnored private var brightnessObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private let prints = PaperPrints()
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
     /// Prefetch submissions are chained so a newer window can never be
@@ -266,6 +279,8 @@ final class ReaderSession {
 
     /// Chapter the last size request was made from (retry trigger).
     @ObservationIgnored private var sizeChapter: Int?
+    /// An external display came or went.
+    @ObservationIgnored private var display: AnyCancellable?
     /// In-flight size requests, cancelled on close.
     @ObservationIgnored private var sizeTasks: [Task<Void, Never>] = []
     /// Whose positions this reader reads and saves (`saveNow`).
@@ -280,6 +295,7 @@ final class ReaderSession {
         self.deps = deps
         self.prefs = prefs
         self.startFromBeginning = startFromBeginning
+        tone = Tone(prefs.paper, brightness: deps.brightness())
         startPage = hop?.page
         progressScope = deps.progress.lastScope
         notesScope = deps.notes?.scope
@@ -296,6 +312,9 @@ final class ReaderSession {
             offers.setBack(back, name: deps.fullTitle(back.path))
         }
         news = deps.progress.adopted.sink { [weak self] in self?.heard($0) }
+        // A turn later: `$connected` speaks before the store holds the value.
+        display = deps.external?.$connected.dropFirst().removeDuplicates()
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.prefetchAround() }
         notices = deps.notices.sink { [weak self] in
             self?.showBanner($0.text, for: $0.duration)
         }
@@ -397,7 +416,7 @@ final class ReaderSession {
     /// screen misses the bitmap prefetch already decoded.
     func pageRequest(_ idx: Int) -> ImageRequest? {
         guard let url = pageURL(idx), let target = pageDecodeTarget else { return nil }
-        return ImageRequest(url: url, target: target)
+        return ImageRequest(url: url, target: target, tone: tone)
     }
 
     /// Viewport × display scale, each side rounded up to 128 px: small
@@ -423,10 +442,20 @@ final class ReaderSession {
         return api.thumbURL(folder: page.folder, name: page.name, w: snapped)
     }
 
-    /// The page's preview, when it is ready. The page list and the scrubber
-    /// tell which ones they show (`thumbnailAppeared`); those around the
-    /// page being read are prepared as it moves.
+    /// The page's preview on the paper, when it is ready. The page list and
+    /// the scrubber tell which ones they show (`thumbnailAppeared`); those
+    /// around the page being read are prepared as it moves.
     func previewImage(ofPage idx: Int) -> UIImage? {
+        plainPreview(ofPage: idx).map(onPaper)
+    }
+
+    /// A preview (`plainPreview`) in the colours of the paper.
+    func onPaper(_ preview: UIImage) -> UIImage {
+        prints.print(of: preview, on: tone)
+    }
+
+    /// The preview as the server made it: on white.
+    func plainPreview(ofPage idx: Int) -> UIImage? {
         _ = previewRevision
         guard let page = work?.images[safe: idx], !page.isSpacer else { return nil }
         return deps.previews?.image(ofLeaf: page.folder, name: page.name)
@@ -851,11 +880,32 @@ final class ReaderSession {
         prefs.background = background
     }
 
-    func setKeepScreenOn(_ on: Bool) {
-        prefs.keepScreenOn = on
-        if idleTimerBefore != nil, !closed {
-            UIApplication.shared.isIdleTimerDisabled = on
-        }
+    /// Scheme of the chrome and of the status bar over the pages.
+    var chromeColorScheme: ColorScheme { prefs.background.chromeColorScheme(on: tone) }
+
+    func toggleDrawer(_ drawer: ReaderDrawer) {
+        openDrawer = openDrawer == drawer ? nil : drawer
+    }
+
+    func setPaper(_ paper: ReaderPaper) {
+        prefs.paper = paper
+        followPaper()
+    }
+
+    func setShade(_ shade: Double) {
+        prefs.shade = Shade.clamped(shade)
+    }
+
+    /// The setting or the brightness changed: the pages on screen are asked
+    /// for again on the new paper, each keeping its old bitmap until then.
+    func followPaper() {
+        let now = Tone(prefs.paper, brightness: deps.brightness())
+        guard now != tone else { return }
+        dropStripPieces()
+        tone = now
+        guard loadState == .ready, !closed else { return }
+        engine?.pageGeometryChanged()
+        prefetchAround()
     }
 
     /// Re-groups spreads for the current mode/offset while keeping the page
@@ -931,6 +981,9 @@ final class ReaderSession {
     /// wherever an in-flight slide currently is), so rapid taps never lose
     /// a turn. At the ends it gives feedback instead of moving.
     func turn(_ intent: TapIntent) {
+        // VoiceOver's commands never touch the screen. A step down a long
+        // page ends here, too, without a turn.
+        deps.vigil?.touched()
         if intent == .next || intent == .previous, regroupBeforeTurn(), intent == .next {
             // Nobody has seen this page at a width to read it at until now:
             // that is as far as this turn goes.
@@ -1040,7 +1093,7 @@ final class ReaderSession {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
         rest(on: currentSpread)
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
-                      isJump: isJump)
+                      isJump: isJump, isTurn: isTurn)
         rest(on: s, isTurn: isTurn)
         // The resume point follows the counter from the turn's start, as the
         // web's snapTo does: waiting for the strip to settle let a process
@@ -1070,9 +1123,10 @@ final class ReaderSession {
     /// Moves the reading position and runs the immediate (turn-start)
     /// effects: prefetch heading, chrome, end card, chapter banner. A turn
     /// (tap, key, swipe) points the heading the way it went; a jump reads
-    /// on forward.
+    /// on forward. `isTurn` false: an offer led there, maybe by itself —
+    /// that is no sign of anyone being awake here.
     private func applyPosition(spread s: Int, page idx: Int, in work: ReaderWork,
-                               hidesChrome: Bool, isJump: Bool = false) {
+                               hidesChrome: Bool, isJump: Bool = false, isTurn: Bool = true) {
         let previousChapter = work.chapterInfo(at: currentIdx).chapterIdx
         strips.turn(to: idx, place: !isJump && s < currentSpread ? .end : .start)
         if isJump {
@@ -1082,6 +1136,7 @@ final class ReaderSession {
         }
         currentSpread = s
         currentIdx = idx
+        if isTurn { deps.vigil?.touched() }
         dismissEndCard()
         if hidesChrome { setChromeVisible(false) }
         let chapter = work.chapterInfo(at: idx).chapterIdx
@@ -1272,9 +1327,15 @@ final class ReaderSession {
     @ObservationIgnored private var landings = 0
 
     private func prefetchAround() {
-        guard !closed, work != nil else { return }
-        let pages = prefetchPages
-        submitPrefetch(pages.flatMap { prefetchRequests(ofPage: $0) })
+        guard !closed, let work else { return }
+        let projected = deps.external?.connected == true
+            ? Set(PrefetchPlan.pages(around: currentSpread, in: work, heading: prefetchHeading,
+                                     ahead: Self.projectedAhead, behind: Self.projectedBehind))
+            : []
+        submitPrefetch(prefetchPages.flatMap {
+            prefetchRequests(ofPage: $0)
+                + (projected.contains($0) ? projectedRequests(ofPage: $0) : [])
+        })
         followChapter()
         preparePreviews()
     }
@@ -1286,6 +1347,14 @@ final class ReaderSession {
         guard !closed else { return }
         deps.previews?.prepare(prefetchPages.compactMap { previewPage($0) })
     }
+
+    /// Spreads around the one being read that are also kept the way an
+    /// external display shows them (`projectedRequests`), or it would begin
+    /// every turn with an empty frame. Two ahead, because it may show pairs
+    /// where the device turns single pages; no more, because each of these
+    /// pages is in memory twice.
+    nonisolated static let projectedAhead = 2
+    nonisolated static let projectedBehind = 1
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
         let pipeline = deps.pipeline
@@ -1330,7 +1399,9 @@ final class ReaderSession {
             MainActor.assumeIsolated {
                 guard let self, self.strips.otherScreen != size else { return }
                 self.strips.otherScreen = size
-                if !self.strips.ratios.isEmpty { self.engine?.pageGeometryChanged() }
+                guard !self.strips.ratios.isEmpty else { return }
+                self.engine?.pageGeometryChanged()
+                self.prefetchAround()
             }
         }
     }
@@ -1489,7 +1560,7 @@ final class ReaderSession {
 
     /// The 札 was tapped.
     func followElsewhere() {
-        guard !closed, loadState == .ready, let work,
+        guard !spentOnWaking(), !closed, loadState == .ready, let work,
               let place = offers.elsewhere?.place else { return }
         guard let index = work.index(of: place) else {
             open(ReaderHop(path: place.path, back: work.place(at: currentIdx)))
@@ -1505,7 +1576,7 @@ final class ReaderSession {
 
     /// 「戻る」 was tapped.
     func goBack() {
-        guard !closed, let place = offers.back?.place else { return }
+        guard !spentOnWaking(), !closed, let place = offers.back?.place else { return }
         guard loadState == .ready, let work, let index = work.index(of: place) else {
             open(ReaderHop(path: place.path, page: place.page))
             return
@@ -1559,11 +1630,25 @@ final class ReaderSession {
 
     // MARK: - Lifecycle
 
-    /// The reader came on screen: keep the display awake if asked to.
+    /// The reader came on screen: keep the display awake while somebody
+    /// reads, and follow its brightness.
     func activate() {
-        guard !closed, idleTimerBefore == nil else { return }
-        idleTimerBefore = UIApplication.shared.isIdleTimerDisabled
-        UIApplication.shared.isIdleTimerDisabled = prefs.keepScreenOn
+        guard !closed else { return }
+        deps.vigil?.begin(self)
+        guard brightnessObserver == nil else { return }
+        brightnessObserver = NotificationCenter.default.addObserver(
+            forName: UIScreen.brightnessDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followPaper() }
+        }
+        followPaper()
+    }
+
+    /// Somebody asks for something without a finger on the screen: a key, a
+    /// VoiceOver command. True when that only woke the screen: it does
+    /// nothing else then.
+    func spentOnWaking() -> Bool {
+        deps.vigil?.touched() ?? false
     }
 
     /// Save now and push the pending position (scene going inactive).
@@ -1579,8 +1664,8 @@ final class ReaderSession {
         deps.progress.sync?.flush()
     }
 
-    /// Final save, end the external projection, restore the idle timer and
-    /// release the prefetch window. Idempotent.
+    /// Final save, end the external projection and the vigil, and release
+    /// the prefetch window. Idempotent.
     func close() {
         guard !closed else { return }
         PerfMonitor.shared?.readerClosed()
@@ -1589,16 +1674,16 @@ final class ReaderSession {
         loadGeneration += 1
         bannerTask?.cancel()
         news = nil
+        display = nil
         notices = nil
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
         externalSize = nil
         volumes.close()
         deps.external?.endPresentation()
-        if let before = idleTimerBefore {
-            UIApplication.shared.isIdleTimerDisabled = before
-            idleTimerBefore = nil
-        }
+        if let brightnessObserver { NotificationCenter.default.removeObserver(brightnessObserver) }
+        brightnessObserver = nil
+        deps.vigil?.end(self)
         engine?.stopLoadingOtherPages()
         submitPrefetch([])
         releasePageHold(after: prefetchTask)

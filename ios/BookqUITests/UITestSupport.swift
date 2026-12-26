@@ -1,3 +1,4 @@
+import Accelerate
 import XCTest
 
 /// Shared launch configuration for the Bookq UI tests.
@@ -51,6 +52,59 @@ enum UITestSupport {
             "-testToken", testToken,
         ] + (reset ? ["-uitestReset"] : []) + extraArguments
         app.launch()
+    }
+}
+
+/// What the display shows, whatever the app says about it.
+enum Display {
+    /// How bright the screen is on average, over all its pixels, 0…1.
+    @MainActor
+    static func luminance(file: StaticString = #filePath, line: UInt = #line) throws -> Double {
+        let picture = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage, file: file, line: line)
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: picture.width, height: picture.height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue), file: file, line: line)
+        context.draw(picture, in: CGRect(x: 0, y: 0, width: picture.width, height: picture.height))
+        var buffer = vImage_Buffer(data: context.data, height: vImagePixelCount(picture.height),
+                                   width: vImagePixelCount(picture.width),
+                                   rowBytes: context.bytesPerRow)
+        var counts = [vImagePixelCount](repeating: 0, count: 256)
+        XCTAssertEqual(vImageHistogramCalculation_Planar8(&buffer, &counts, vImage_Flags(kvImageNoFlags)),
+                       kvImageNoError, file: file, line: line)
+        let sum = counts.enumerated().reduce(0.0) { $0 + Double($1.offset) * Double($1.element) }
+        return sum / Double(picture.width * picture.height) / 255
+    }
+
+    /// Waits until the screen is at most half as bright as `before`.
+    @MainActor
+    static func waitForDark(comparedTo before: Double, within seconds: TimeInterval,
+                            _ message: String, file: StaticString = #filePath,
+                            line: UInt = #line) throws {
+        try wait(until: { $0 <= before / 2 }, before, within: seconds, message, file, line)
+    }
+
+    /// Waits until it is brighter than that again.
+    @MainActor
+    static func waitForLight(comparedTo before: Double, within seconds: TimeInterval,
+                             _ message: String, file: StaticString = #filePath,
+                             line: UInt = #line) throws {
+        try wait(until: { $0 > before / 2 }, before, within: seconds, message, file, line)
+    }
+
+    @MainActor
+    private static func wait(until isSo: (Double) -> Bool, _ before: Double,
+                             within seconds: TimeInterval, _ message: String,
+                             _ file: StaticString, _ line: UInt) throws {
+        let end = Date().addingTimeInterval(seconds)
+        var now = try luminance(file: file, line: line)
+        while !isSo(now) {
+            guard Date() < end else {
+                return XCTFail("\(message): \(now), \(before) before", file: file, line: line)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            now = try luminance(file: file, line: line)
+        }
     }
 }
 

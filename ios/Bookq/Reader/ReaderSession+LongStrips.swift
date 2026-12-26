@@ -59,7 +59,7 @@ extension ReaderSession {
         guard let page = work?.longStrip(inSpread: s), let layout = strips.layout(ofPage: page),
               let offset = strips.offset(ofPage: page), let url = pageURL(page) else { return nil }
         return .init(page: page, layout: layout, offset: offset, url: url,
-                     pieceWidth: Self.pieceWidth(of: layout, scale: displayScale))
+                     pieceWidth: Self.pieceWidth(of: layout, scale: displayScale), tone: tone)
     }
 
     /// As many pixels across as the screen shows.
@@ -97,7 +97,10 @@ extension ReaderSession {
     func stripMoved(to offset: CGFloat, hidesChrome: Bool = true) {
         let before = strips.depth
         strips.move(to: offset)
-        if strips.depth != before { offers.readOn() }
+        if strips.depth != before {
+            offers.readOn()
+            deps.vigil?.touched()
+        }
         if hidesChrome, chromeVisible { toggleChrome() }
         dismissEndCard()
         if let depth = strips.depth, let external = deps.external, external.connected {
@@ -162,8 +165,8 @@ extension ReaderSession {
         }
     }
 
-    /// The screen is about to change. The pieces cut for this one do not fit
-    /// the next.
+    /// The screen is about to change, or the paper. The pieces cut for this
+    /// one do not fit the next.
     func dropStripPieces() {
         for page in strips.pages {
             guard let layout = strips.layout(ofPage: page) else { continue }
@@ -174,7 +177,8 @@ extension ReaderSession {
     private func holdPieces(_ indices: Range<Int>, ofStrip page: Int, drawnAs layout: LongStrip) {
         guard let url = pageURL(page) else { return }
         deps.pipeline.keepPieces(indices, of: layout.pieceCount,
-                                 width: Self.pieceWidth(of: layout, scale: displayScale), for: url)
+                                 width: Self.pieceWidth(of: layout, scale: displayScale),
+                                 on: tone, for: url)
     }
 
     // MARK: Prefetch
@@ -189,6 +193,24 @@ extension ReaderSession {
         let pieces = abs(s - currentSpread) == 1 ? strip.layout.piecesKept(at: strip.offset)
             : strip.layout.piecesSeen(at: strip.offset)
         return pieces.map { strip.request(forPiece: $0) }
+    }
+
+    /// What an external display will ask for when `idx` comes up and nobody
+    /// else does: the page as it came, for it has no paper, and of a long
+    /// strip the pieces that its own screen cuts.
+    func projectedRequests(ofPage idx: Int) -> [ImageRequest] {
+        guard work?.longStrips.contains(idx) == true else {
+            guard tone != .white, var plain = pageRequest(idx) else { return [] }
+            plain.tone = .white
+            return [plain]
+        }
+        guard let layout = strips.layout(ofPage: idx), let offset = strips.offset(ofPage: idx),
+              let ratio = strips.ratios[idx], let url = pageURL(idx),
+              let external = deps.external, let screen = strips.otherScreen else { return [] }
+        let strip = LongStripView.Content(
+            projecting: idx, url: url, aspectRatio: ratio, depth: layout.depth(atOffset: offset),
+            on: screen, scale: external.contentScale)
+        return strip.layout.piecesSeen(at: strip.offset).map { strip.request(forPiece: $0) }
     }
 
     // MARK: Depth kept on this device
