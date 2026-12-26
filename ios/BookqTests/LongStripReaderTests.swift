@@ -1394,7 +1394,17 @@ final class LongStripReaderTests: XCTestCase {
             let now = try XCTUnwrap(external.presentation)
             XCTAssertGreaterThan(now.stripDepth, before)
             XCTAssertEqual(now.slidesToDepth, slides)
+            // The finger that tapped had slipped: its end comes after.
+            session.stripRested()
+            XCTAssertEqual(external.presentation?.slidesToDepth, slides)
+            XCTAssertEqual(external.presentation?.stripDepth, now.stripDepth)
         }
+        prefs.pageTurnAnimation = true
+        session.turn(.next)
+        session.stripMoved(to: 3000)
+        session.stripRested()
+        XCTAssertEqual(external.presentation?.stripDepth, session.strips.depth)
+        XCTAssertEqual(external.presentation?.slidesToDepth, false, "a finger is followed")
     }
 
     // MARK: - Learning late

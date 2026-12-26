@@ -108,7 +108,9 @@ extension ReaderSession {
     /// It lies still again.
     func stripRested() {
         keepStripDepth()
-        publishExternal()
+        // UIKit tells of the end of a touch after the step it asked for: the
+        // other screen already knows that place, and slides there.
+        if deps.external?.presentation?.stripDepth != strips.depth { publishExternal() }
         regroupAroundStrips()
     }
 
