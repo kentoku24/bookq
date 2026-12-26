@@ -286,7 +286,8 @@ final class ImagePipelineTests: XCTestCase {
             XCTAssertEqual(Self.pixelSize(image).width, 400, accuracy: 1)
         }
         XCTAssertEqual(calls.value, 1)
-        XCTAssertEqual(await pipeline.stripSourceDecodeCountForTesting, 1,
+        let sourceDecodes = await pipeline.stripSourceDecodeCountForTesting
+        XCTAssertEqual(sourceDecodes, 1,
                        "each slice decoded the whole strip again")
     }
 
