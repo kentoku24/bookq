@@ -657,7 +657,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   重ね、アプリ全体を覆う。濃さは `Shade`（BookqCore）が決める（普段は値 × 0.7）。
   `RootView` に付けた `WindowVigil` が、場面ごとに 1 つずつ付ける。全画面表示が棚を窓から外しても
   付いたままにする（iOS 27 の `fullScreenCover` は外さないが、UIKit の全画面表示は外す）。一番上の窓なので、ステータスバーとホームインジケータの出し入れは、
-  この窓が下の画面に代わって答える（ペア読書は `statusBarHiddenUnderShade` で伝える。
+  この窓が下の画面に代わって答える（ステータスバーはフェードさせない。`UIView.animate` で囲むと、
+  最初に消えるときに UIKit が別のアニメーションを足し、まれに XCTest がその終わりを待ち続ける。
+  ペア読書は `statusBarHiddenUnderShade` で伝える。
   接続が切れて真っ黒にする間は、ホームインジケータも隠す）。
 - **見張り**: 1 人で読む画面が開いている間、`Vigil` が画面を点けたままにする。300 秒のあいだ
   触り・キー・ページめくり・縦長のページの段や縦の移動のどれも無ければ、4 秒かけて濃さ 0.86 まで暗くし、端末の自動消灯を

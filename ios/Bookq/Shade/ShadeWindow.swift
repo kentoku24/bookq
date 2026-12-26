@@ -82,7 +82,10 @@ final class ShadeWindow: UIWindow {
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                UIView.animate(withDuration: 0.2) { self.root.setNeedsStatusBarAppearanceUpdate() }
+                // Not in an animation, though the bar would fade then: UIKit
+                // adds some of its own the first time it goes, and XCTest
+                // now and then misses the end of one of those.
+                self.root.setNeedsStatusBarAppearanceUpdate()
                 self.root.setNeedsUpdateOfHomeIndicatorAutoHidden()
                 self.followStatusBar()
             }
@@ -130,8 +133,6 @@ private final class ShadeRoot: UIViewController {
               reader.chromeColorScheme == .light else { return .lightContent }
         return .darkContent
     }
-
-    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
 }
 
 extension View {
