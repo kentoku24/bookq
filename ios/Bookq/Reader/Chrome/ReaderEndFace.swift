@@ -119,11 +119,8 @@ private struct ReaderEndElement: UIViewRepresentable {
         }
 
         @objc private func dragged(_ pan: UIPanGestureRecognizer) {
-            let moved = pan.translation(in: self)
-            if hypot(moved.x, moved.y) > ReaderPagerController.tapSlop {
-                tapRecognizer.fingerDragged(at: pan.location(in: self))
-            }
-            if pan.state == .ended { released(moved, velocity: pan.velocity(in: self)) }
+            guard pan.state == .ended else { return }
+            released(pan.translation(in: self), velocity: pan.velocity(in: self))
         }
 
         /// The pager's rule for a released swipe, with the face as the spread

@@ -1051,8 +1051,25 @@ final class ReaderUITests: XCTestCase {
         XCTAssertFalse(isWhite(at: gutter))
         backToTheTop()
 
+        // In the middle it is about the controls, which the last tap has
+        // hidden.
+        let middle = point(0.5)
+        for isShown in [true, false] {
+            XCTAssertEqual(counter.exists, !isShown)
+            try Fingers(touches: [.init(from: middle, to: CGPoint(x: middle.x, y: middle.y - 17),
+                                        down: 0, up: 0.3)]).perform()
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            XCTAssertEqual(counter.exists, isShown)
+        }
+        // The fingers have moved the page a little.
+        tap(atX: 0.15)
+        _ = waitForDepth("a step down") { $0 > 0 }
+        backToTheTop()
+
         // The tap that stops the page does no more; the one after it steps.
-        let flick = Fingers.Touch(from: point(0.5, 0.7), to: point(0.5, 0.45), down: 0, up: 0.1)
+        // The page would come to rest within a step of its top, so that one
+        // step leads back however late the taps arrive.
+        let flick = Fingers.Touch(from: point(0.5, 0.7), to: point(0.5, 0.57), down: 0, up: 0.15)
         let stop = Fingers.Touch(from: previous, to: nil, down: 0.3, up: 0.34)
         try Fingers(touches: [flick, stop]).perform()
         RunLoop.current.run(until: Date().addingTimeInterval(1))

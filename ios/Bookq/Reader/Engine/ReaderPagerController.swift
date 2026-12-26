@@ -275,7 +275,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             && !isReduceMotionEnabled() && !isStripHeld
         // Seen from the first frame of the turn. The other strips wait for
         // its end: they may be in sight, too.
-        placeStrip(inSpread: spread)
+        placeStrip(inSpread: spread, isCalled: true)
         guard animate else {
             jump(to: spread, reports: animated)
             return
@@ -983,6 +983,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         guard !isFlicking(at: lifted) else { return }
         // It caught the strip on its way somewhere: count from there.
         if let landing { report(landing) }
+        currentStripView?.tapped()
         // Landscape single page: a tap on a neighbour showing in a margin
         // goes to that neighbour, whatever the zones say there (main's
         // "tap the page you see"). Part of each margin lies in the centre

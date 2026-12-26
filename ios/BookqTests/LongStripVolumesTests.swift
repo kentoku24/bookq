@@ -443,6 +443,22 @@ final class LongStripVolumesTests: XCTestCase {
         }
     }
 
+    /// A long first page is one already as the turn to it sets out.
+    func testALongPageSlidesInAsOne() async throws {
+        shelf = [("a", [Self.plain])]
+        let (session, _) = try await open("a")
+        let volume = ("b", [Self.strip, Self.plain])
+        shelf.append(volume)
+        know(volume)
+        let sliding = SlidingEngine()
+        sliding.isMoving = true
+        session.engine = sliding
+        session.turn(.next)
+        XCTAssertTrue(session.engine === sliding)
+        XCTAssertEqual(session.chapterTitle, "b")
+        XCTAssertEqual(session.work?.longStrips, [session.currentIdx])
+    }
+
     /// Nothing but the server's answer says that its first page is one, and
     /// where that one's gutters are.
     func testTheFactsOfAVolumeThatCameMeanwhile() async throws {
@@ -530,12 +546,50 @@ final class LongStripVolumesTests: XCTestCase {
         lift(stopping, from: taps)
         XCTAssertTrue(session.endReached)
 
+        // The same after a fling, should a key have brought the face.
+        view.isGliding = { false }
+        _ = view.fingerLands()
+        var landing = CGPoint(x: 0, y: view.offset)
+        view.scrollViewWillEndDragging(view.scrollView, withVelocity: .zero, targetContentOffset: &landing)
+        XCTAssertTrue(view.isDrag)
         session.toggleChrome()
         view.delegate?.longStripMoved(view)
         view.delegate?.longStripRested(view)
         XCTAssertTrue(session.endReached)
         XCTAssertTrue(session.chromeVisible)
         XCTAssertEqual(place(session, controller), "1 / 1 at 5156")
+    }
+
+    /// The way back leads to the last step of a page that still glides under
+    /// the end face, and Home to its top.
+    func testAPageThatGlidesUnderTheEndFaceIsStopped() async throws {
+        let ways: [(String, @MainActor (ReaderSession) -> Void, String)] = [
+            ("back", { $0.turn(.previous) }, "2 / 2 at 5156"),
+            ("End", { $0.goToChapterEnd() }, "2 / 2 at 5156"),
+            ("Home", { $0.goToChapterStart() }, "1 / 2"),
+        ]
+        shelf = [("a", [Self.plain, Self.strip])]
+        for (name, key, end) in ways {
+            let (session, controller) = try await open("a")
+            session.goToChapterEnd()
+            _ = session.stepInStrip(.previous)
+            let view = try XCTUnwrap(controller.currentStripView)
+            try swipeOnward(controller)
+            let isUp = await eventually { session.endReached }
+            XCTAssertTrue(isUp, name)
+            XCTAssertEqual(place(session, controller), "2 / 2 at 4457", name)
+            var stops: [CGFloat] = []
+            let stop: @convention(block) (AnyObject, CGPoint, Bool) -> Void = { _, place, _ in
+                stops.append(place.y)
+            }
+            try pretend(view.scrollView, [(#selector(UIScrollView.setContentOffset(_:animated:)), stop)]) {
+                try pretend(view.scrollView, decelerating: true) { key(session) }
+            }
+            XCTAssertFalse(session.endReached, name)
+            XCTAssertEqual(place(session, controller), end, name)
+            if session.currentIdx == 1 { XCTAssertFalse(stops.isEmpty, "\(name): it was not stopped") }
+            session.close()
+        }
     }
 
     private func view(_ identifier: String, in root: UIView) -> UIView? {
@@ -605,9 +659,14 @@ final class LongStripVolumesTests: XCTestCase {
         land(middle, on: face)
         lift(middle, from: face)
         XCTAssertEqual(session.chromeVisible, !hadChrome)
+        // Nothing moves with a thumb that slips: it has tapped.
         let last = finger(0.15)
         land(last, on: face)
-        lift(last, from: face)
+        last.point.x += 17
+        try steer(pan, at: last.point, velocity: CGPoint(x: 60, y: 0), translation: CGPoint(x: 17, y: 0)) {
+            _ = element.perform(NSSelectorFromString("dragged:"), with: pan)
+            lift(last, from: face)
+        }
         XCTAssertTrue(session.wantsToClose)
     }
 
