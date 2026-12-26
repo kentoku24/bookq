@@ -170,14 +170,15 @@ native フローは TEST_MODE でも Google OAuth を通る（`?client=native` �
 
 テスト用のトークン注入（`-testToken` / `BOOKQ_TEST_TOKEN`、`-testRefreshToken`）、
 `-uitestReset`（`BOOKQ_UI_TEST_RESET`）、放置で暗くなるまでの時間を縮める
-`-idleSeconds <秒>`、`AuthManager.testSeed` は `#if DEBUG` の
-中にだけあり、Release ビルドには入らない。単体テストも UI テストも Debug で動くので、
+`-idleSeconds <秒>`、ステータスバーのフェードを切る `-uitestNoStatusBarFade`、
+`AuthManager.testSeed` は `#if DEBUG` の中にだけあり、Release ビルドには入らない。単体テストも UI テストも Debug で動くので、
 これらを `#if DEBUG` の外へ出してもテストは落ちない。そこで CI（`ios.yml` の
 「Check Release build has no test hooks」）が、Release のシミュレータ向けビルドの
 `Bookq.app` の Mach-O に、`testSeed` / `injectedTestToken` /
 `injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` /
-`injectedIdleSeconds` のシンボル（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
-`BOOKQ_UI_TEST_RESET` / `-testRefreshToken` とログの文字列が無いことを
+`injectedIdleSeconds` / `uitestStatusBarFadeIsOff` のシンボル（`nm -U` を demangle したもの）と、
+`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` / `BOOKQ_UI_TEST_RESET` /
+`-testRefreshToken` / `-uitestNoStatusBarFade` とログの文字列が無いことを
 `scripts/ios-release-hooks-check.sh` で確かめる。同じ検査を、テストが作った Debug の
 `Bookq.app` には全部有ることとして流し（`--expect-present`）、関数や文字列の名前が
 変わって検査が空振りしていないことも確かめる（どちらの向きでも、常に有るはずの
@@ -657,9 +658,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   重ね、アプリ全体を覆う。濃さは `Shade`（BookqCore）が決める（普段は値 × 0.7）。
   `RootView` に付けた `WindowVigil` が、場面ごとに 1 つずつ付ける。全画面表示が棚を窓から外しても
   付いたままにする（iOS 27 の `fullScreenCover` は外さないが、UIKit の全画面表示は外す）。一番上の窓なので、ステータスバーとホームインジケータの出し入れは、
-  この窓が下の画面に代わって答える（ステータスバーはフェードさせない。`UIView.animate` で囲むと、
-  最初に消えるときに UIKit が別のアニメーションを足し、まれに XCTest がその終わりを待ち続ける。
-  ペア読書は `statusBarHiddenUnderShade` で伝える。
+  この窓が下の画面に代わって答える（ステータスバーは 0.3 秒でフェードする。UI テストだけは
+  `-uitestNoStatusBarFade` で切る。フェードで最初に消えるときに UIKit が足すアニメーションの
+  終わりを、まれに XCTest が操作のたびに待ち続けるため。ペア読書は `statusBarHiddenUnderShade` で伝える。
   接続が切れて真っ黒にする間は、ホームインジケータも隠す）。
 - **見張り**: 1 人で読む画面が開いている間、`Vigil` が画面を点けたままにする。300 秒のあいだ
   触り・キー・ページめくり・縦長のページの段や縦の移動のどれも無ければ、4 秒かけて濃さ 0.86 まで暗くし、端末の自動消灯を

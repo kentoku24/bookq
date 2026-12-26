@@ -82,15 +82,29 @@ final class ShadeWindow: UIWindow {
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                // Not in an animation, though the bar would fade then: UIKit
-                // adds some of its own the first time it goes, and XCTest
-                // now and then misses the end of one of those.
-                self.root.setNeedsStatusBarAppearanceUpdate()
+                self.updateStatusBar()
                 self.root.setNeedsUpdateOfHomeIndicatorAutoHidden()
                 self.followStatusBar()
             }
         }
     }
+
+    private func updateStatusBar() {
+        #if DEBUG
+        if Self.uitestStatusBarFadeIsOff() { return root.setNeedsStatusBarAppearanceUpdate() }
+        #endif
+        // As long as the system takes where no window lies above the app's.
+        UIView.animate(withDuration: 0.3) { self.root.setNeedsStatusBarAppearanceUpdate() }
+    }
+
+    #if DEBUG
+    /// `-uitestNoStatusBarFade`: the first time the bar fades, UIKit adds
+    /// animations of its own, and XCTest now and then waits for the end of one
+    /// before every tap from then on.
+    static func uitestStatusBarFadeIsOff() -> Bool {
+        ProcessInfo.processInfo.arguments.contains("-uitestNoStatusBarFade")
+    }
+    #endif
 }
 
 /// The black itself, and the answers about the system's own bars.
@@ -133,6 +147,8 @@ private final class ShadeRoot: UIViewController {
               reader.chromeColorScheme == .light else { return .lightContent }
         return .darkContent
     }
+
+    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
 }
 
 extension View {
