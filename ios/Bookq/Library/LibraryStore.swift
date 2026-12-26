@@ -692,7 +692,15 @@ final class LibraryStore: ObservableObject {
     /// the visibility gate, still in the tree, and readable — online, or
     /// downloaded when offline (C21).
     func canOffer(_ path: String) -> Bool {
-        guard isListed(path), node(at: path) != nil else { return false }
+        guard isListed(path) else { return false }
+        // No tree node can represent root loose images: the work's path is
+        // the empty string. Its existence is the root self tile's existence
+        // (which also synthesizes a downloaded "" record offline); every
+        // other path keeps the node test.
+        let exists = path.isEmpty
+            ? selfTiles(path: "").contains { $0.path.isEmpty }
+            : node(at: path) != nil
+        guard exists else { return false }
         return online?.isOnline == true || workReadable(path)
     }
 
