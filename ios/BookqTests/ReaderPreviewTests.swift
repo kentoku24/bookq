@@ -228,6 +228,9 @@ final class ReaderPreviewTests: XCTestCase {
             }
         }
         XCTAssertEqual(moved, [], "another part of the page is shown")
+
+        PerfMonitor.shared = nil
+        try await checkThePiecesOfALongPageReplaceItsPreview()
     }
 
     // MARK: - Long strips
@@ -267,9 +270,9 @@ final class ReaderPreviewTests: XCTestCase {
         return points
     }
 
-    /// One preview stands in for all the pieces: it is where the page will
-    /// be, and each piece covers its part of it.
-    func testThePiecesOfALongPageReplaceItsPreviewInPlace() async throws {
+    /// For `testThePageReplacesThePreviewInPlace`: the preview is where the
+    /// page will be, and each piece takes the place of its part of it.
+    private func checkThePiecesOfALongPageReplaceItsPreview() async throws {
         let (server, app) = await launchWithStrip(at: 0)
         let small = TestPicture.fields(size: CGSize(width: 240, height: 3600))
         let pack = TestPicture.pack([small] + Array(repeating: nil, count: 8))
@@ -320,6 +323,53 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertEqual(strip.offset, offset)
         XCTAssertEqual(strip.scrollView.contentSize, CGSize(width: 390, height: 5850))
         XCTAssertEqual(try misplaced(on: strip), [], "the page")
+    }
+
+    /// A page may have clear places. The preview, blurred and on white, must
+    /// not be seen through them — nor go while a piece is still missing.
+    func testNoPreviewShowsThroughALongPage() async throws {
+        let (server, app) = await launchWithStrip(at: 0)
+        let light = TestPicture.jpeg([225, 225, 225], size: CGSize(width: 240, height: 3600))
+        let pack = TestPicture.pack([light] + Array(repeating: nil, count: 8))
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        let (session, controller) = try await app.openReader("Book")
+        let strip = try XCTUnwrap(controller.currentStripView)
+        let previewed = await eventually { strip.showsPreview }
+        XCTAssertTrue(previewed)
+        XCTAssertTrue(try pixels(of: strip).isAt(300, 400, [225, 225, 225], within: 6))
+
+        /// Each piece shows either itself or its part of the preview.
+        var isEither: [Bool] = []
+        for piece in strip.pieces.values {
+            let onAspectRatio = piece.onAspectRatio
+            piece.onAspectRatio = { ratio in
+                isEither.append(strip.pieces.values.allSatisfy {
+                    ($0.layer.contents == nil) == $0.showsOwnImage
+                })
+                onAspectRatio?(ratio)
+            }
+        }
+        // A red stripe down the left side, and nothing else.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let page = UIGraphicsImageRenderer(size: Self.stripSize, format: format).pngData { ctx in
+            UIColor(red: 1, green: 0, blue: 0, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 100, height: Self.stripSize.height))
+        }
+        server.set("/view/Book/p00.jpg", .image(page))
+        for step in 0...2 {
+            if step > 0 { session.turn(.next) }
+            let shown = await eventually(within: 20) { strip.showsPicture }
+            XCTAssertTrue(shown)
+            let seen = try pixels(of: strip)
+            for y in [5, 400, 838] {
+                XCTAssertTrue(seen.isAt(50, y, [255, 0, 0], within: 6), "\(step): \(seen[50, y])")
+                XCTAssertTrue(seen.isAt(300, y, [0, 0, 0], within: 6), "\(step): \(seen[300, y])")
+            }
+        }
+        XCTAssertGreaterThan(isEither.count, 1)
+        XCTAssertFalse(isEither.contains(false))
     }
 
     func testAFailedLongPageKeepsItsPreview() async throws {
@@ -395,6 +445,45 @@ final class ReaderPreviewTests: XCTestCase {
             XCTAssertEqual(server.pageRequests.filter { $0 == first }.count, asks)
             session.close()
         }
+    }
+
+    /// A page out of reach has failed for now. The pieces that a step adds
+    /// out of sight must hold back neither other pages nor themselves.
+    func testALongPageOutOfReachHoldsNothingBack() async throws {
+        let (server, app) = await launchWithStrip(at: 0)
+        server.set("/view/Book/p00.jpg", .status(500))
+        let (session, controller) = try await app.openReader("Book")
+        // On a screen the steps slide.
+        let window = UIWindow(frame: CGRect(origin: .zero, size: PreviewHarness.size))
+        window.rootViewController = controller
+        window.isHidden = false
+        self.window = window
+        window.layoutIfNeeded()
+        let strip = try XCTUnwrap(controller.currentStripView)
+        let failed = await eventually { strip.failureNote != nil }
+        XCTAssertTrue(failed)
+        for step in 1...4 {
+            session.turn(.next)
+            // Past its end, where more pieces come.
+            await settle(0.6)
+            let hasEnded = await eventually {
+                !strip.pieces.values.contains(where: \.isAwaitingPage)
+            }
+            XCTAssertTrue(hasEnded, "after \(step) steps some piece waits for ever")
+            XCTAssertFalse(strip.isAwaitingPage)
+        }
+        XCTAssertEqual(session.currentIdx, 0)
+
+        let url = try XCTUnwrap(session.pageURL(8))
+        XCTAssertFalse(server.pageRequests.contains(url.path))
+        let pipeline = app.pipeline
+        let other = Task {
+            try await pipeline.image(
+                ImageRequest(url: url, target: .fit(width: 384, height: 384)), priority: .normal)
+        }
+        let isAsked = await eventually { server.pageRequests.contains(url.path) }
+        XCTAssertTrue(isAsked, "other pages are still held back")
+        other.cancel()
     }
 
     func testClosingTheBookDropsThePiecesOfALongPage() async throws {

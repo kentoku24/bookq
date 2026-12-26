@@ -20,7 +20,7 @@ final class LongStripReading {
     private(set) var ratios: [Int: CGFloat] = [:]
     private var cuts: [Int: [Double]] = [:]
     /// What was asked for so far on these screens.
-    private(set) var layouts: [Int: LongStrip] = [:]
+    private var layouts: [Int: LongStrip] = [:]
 
     var screen: CGSize = .zero {
         willSet { if newValue != screen { fixPlace() } }

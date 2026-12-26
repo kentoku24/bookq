@@ -75,6 +75,7 @@ extension ReaderSession {
               let offset = strips.step(forward: intent == .next) else { return false }
         if chromeVisible { toggleChrome() }
         dismissEndCard()
+        offers.readOn()
         engine?.scrollStrip(to: offset, animated: prefs.pageTurnAnimation)
         keepStripDepth()
         publishExternal(slides: prefs.pageTurnAnimation)
@@ -83,7 +84,9 @@ extension ReaderSession {
 
     /// A finger moves the strip being read, or it glides on after one.
     func stripMoved(to offset: CGFloat) {
+        let before = strips.depth
         strips.move(to: offset)
+        if strips.depth != before { offers.readOn() }
         if chromeVisible { toggleChrome() }
         dismissEndCard()
         if let depth = strips.depth, let external = deps.external, external.connected {
@@ -149,7 +152,8 @@ extension ReaderSession {
     /// The screen is about to change. The pieces cut for this one do not fit
     /// the next.
     func dropStripPieces() {
-        for (page, layout) in strips.layouts {
+        for page in strips.pages {
+            guard let layout = strips.layout(ofPage: page) else { continue }
             holdPieces(0..<0, ofStrip: page, drawnAs: layout)
         }
     }

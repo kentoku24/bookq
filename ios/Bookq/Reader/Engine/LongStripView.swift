@@ -15,8 +15,8 @@ protocol LongStripViewDelegate: AnyObject {
 /// to the pager around it.
 ///
 /// The picture is made of pieces, and only those around the screen exist.
-/// Where one is not there yet, the page's preview shows (`PreviewStore`): one
-/// picture of the whole page, behind them all.
+/// Where one is not there yet, its part of the page's preview shows
+/// (`PreviewStore`).
 /// They fail as the one page they are (`PageImageView`): it is asked for once
 /// more for all of them, and one of them has the words and the button.
 @MainActor
@@ -45,7 +45,6 @@ final class LongStripView: UIView {
     weak var delegate: (any LongStripViewDelegate)?
     let scrollView = UIScrollView()
     private let picture = UIView()
-    private let previewView = UIImageView()
     private(set) var content: Content?
     /// The pieces that exist, by index.
     private(set) var pieces: [Int: PageImageView] = [:]
@@ -54,6 +53,7 @@ final class LongStripView: UIView {
     private var onAspectRatio: ((CGFloat) -> Void)?
     /// The page's preview, when one is ready.
     var preview: (() -> UIImage?)?
+    private var shownPreview: UIImage?
     /// `isAwaitingPage` changed.
     var onLoading: (() -> Void)?
     private var toldAwaiting = false
@@ -111,7 +111,6 @@ final class LongStripView: UIView {
         scrollView.panGestureRecognizer.maximumNumberOfTouches = 1
         addSubview(scrollView)
         scrollView.addSubview(picture)
-        picture.addSubview(previewView)
     }
 
     @available(*, unavailable)
@@ -187,7 +186,6 @@ final class LongStripView: UIView {
         let left = align((bounds.width - layout.width) / 2)
         picture.frame = CGRect(x: left, y: 0, width: align(left + layout.width) - left,
                                height: layout.height)
-        fitPreview()
         // The last step of a screen that shows more than the other one leaves
         // room below the page; a page that fits is centred.
         let short = max(layout.window - layout.height, 0)
@@ -196,7 +194,10 @@ final class LongStripView: UIView {
             bottom: max(bounds.height - layout.window, 0), right: 0)
         scrollView.isScrollEnabled = layout.maxOffset > 0
         isPlacing = false
-        for (index, piece) in pieces { piece.frame = frame(ofPiece: index) }
+        for (index, piece) in pieces {
+            piece.frame = frame(ofPiece: index)
+            piece.backdrop = backdrop(ofPiece: index)
+        }
         held = nil
         place(at: content.offset)
         updatePieces()
@@ -245,7 +246,6 @@ final class LongStripView: UIView {
         stepCount += 1
         let count = stepCount
         content?.offset = offset
-        updatePieces()
         isPlacing = true
         UIView.animate(springDuration: Self.stepDuration, bounce: 0,
                        options: [.allowUserInteraction, .beginFromCurrentState]) {
@@ -256,6 +256,9 @@ final class LongStripView: UIView {
             self.updatePieces()
         }
         isPlacing = false
+        // Only now does `offset` say where the step goes: what it brings on
+        // screen has to be there before it arrives.
+        updatePieces()
     }
 
     /// Puts the page where it belongs, unless a step is on its way there.
@@ -304,7 +307,7 @@ final class LongStripView: UIView {
     }
 
     /// Pieces around the screen come, the others go. During a step only what
-    /// slides past is held, so that both ends of it fit the limit.
+    /// slides past is loaded, so that both ends of it fit the limit.
     private func updatePieces() {
         guard let content, laidOutSize != .zero, !isUpdatingPieces else { return }
         isUpdatingPieces = true
@@ -317,8 +320,7 @@ final class LongStripView: UIView {
         let seen = layout.piecesSeen(at: y)
         let wanted: Range<Int>
         if let stepOrigin {
-            wanted = layout.pieces(from: min(stepOrigin, y),
-                                   to: max(stepOrigin, y) + layout.screenHeight)
+            wanted = layout.pieces(slidingFrom: stepOrigin, to: y) { pieces[$0] != nil }
         } else {
             wanted = isBeingRead ? layout.piecesKept(at: y) : seen
         }
@@ -347,7 +349,7 @@ final class LongStripView: UIView {
                     piece.pageNumber = pageNumber
                     piece.asksAgain = false
                     piece.tellsFailure = false
-                    piece.liesOverPreview = showsPreview
+                    piece.backdrop = backdrop(ofPiece: index)
                     piece.onRetry = { [weak self] in self?.retry() }
                     piece.onAspectRatio = { [weak self] in self?.onAspectRatio?($0) }
                     piece.onLoading = { [weak self] in self?.piecesChanged() }
@@ -362,8 +364,11 @@ final class LongStripView: UIView {
                     }
                     continue
                 }
+                // The one that asks again does so for the page on screen,
+                // which nothing else may be waiting for then.
+                let isWaitedFor = seen.contains(index) || index == asking
                 piece.setRequest(content.request(forPiece: index), pipeline: pipeline,
-                                 priority: isBeingRead && seen.contains(index) ? .high : .normal)
+                                 priority: isBeingRead && isWaitedFor ? .high : .normal)
             }
         }
         if changed, isBeingRead {
@@ -381,6 +386,7 @@ final class LongStripView: UIView {
 
     private func retire(_ piece: PageImageView) {
         piece.prepareForReuse()
+        piece.backdrop = nil
         piece.removeFromSuperview()
         if spare.count < 3 { spare.append(piece) }
     }
@@ -397,15 +403,15 @@ final class LongStripView: UIView {
         return !seen.isEmpty && seen.allSatisfy(\.showsOwnImage)
     }
 
-    /// Some of what is on screen is still being loaded. While one piece asks
-    /// for the page again, the others wait for it; and whether one will is
-    /// known only when all have ended.
+    /// Some of what is on screen is still being loaded, or waits for the
+    /// piece that asks for the page again. Not for any other piece that is
+    /// out of sight: that one may be held back itself until this ends
+    /// (`ImagePipeline.holdOtherPages`).
     var isAwaitingPage: Bool {
         guard content != nil else { return false }
         let seen = piecesOnScreen
-        return seen.isEmpty || asking != nil || seen.contains(where: \.isAwaitingPage)
-            || seen.contains(where: \.isShowingFailure)
-                && pieces.values.contains(where: \.isAwaitingPage)
+        return seen.isEmpty || seen.contains(where: \.isAwaitingPage)
+            || asking != nil && !showsPicture
     }
 
     /// Gives up on the page, also on asking for it again; what is shown
@@ -418,7 +424,8 @@ final class LongStripView: UIView {
 
     // MARK: - Preview
 
-    var showsPreview: Bool { previewView.image != nil }
+    /// Where a piece is not there yet, that is.
+    var showsPreview: Bool { shownPreview != nil }
 
     /// Previews became ready. One that is up stays.
     func previewArrived() {
@@ -426,15 +433,20 @@ final class LongStripView: UIView {
     }
 
     private func showPreview(_ image: UIImage?) {
-        previewView.image = image
-        fitPreview()
-        for piece in pieces.values { piece.liesOverPreview = showsPreview }
+        shownPreview = image
+        for (index, piece) in pieces { piece.backdrop = backdrop(ofPiece: index) }
     }
 
-    private func fitPreview() {
-        previewView.frame = picture.bounds
-        guard let size = previewView.image?.size else { return }
-        previewView.contentMode = PageImageView.contentMode(ofPreview: size, in: picture.bounds.size)
+    /// Each piece has its own part of the preview, and drops it when it is
+    /// there itself: seen through a page with clear places, the preview would
+    /// blur its lines.
+    private func backdrop(ofPiece index: Int) -> PageImageView.Backdrop? {
+        let page = picture.bounds.size
+        guard let shownPreview, PageImageView.isPreview(shownPreview.size, shapedLike: page)
+        else { return nil }
+        let frame = frame(ofPiece: index)
+        return .init(image: shownPreview, part: CGRect(
+            x: 0, y: frame.minY / page.height, width: 1, height: frame.height / page.height))
     }
 
     // MARK: - A page that does not load
@@ -478,7 +490,9 @@ final class LongStripView: UIView {
                 onLoading?()
             }
         }
-        if !pieces.values.contains(where: \.isAwaitingPage) {
+        if asking == nil, !piecesOnScreen.contains(where: \.isAwaitingPage), asksAgain() {
+            // The answer comes back here.
+        } else if !pieces.values.contains(where: \.isAwaitingPage) {
             piecesEnded()
         } else if toldFailure != nil {
             // The words follow the screen while other pieces are on their way.
@@ -490,14 +504,21 @@ final class LongStripView: UIView {
         onFailureChange?()
     }
 
+    /// The page cannot be opened, and has not been asked for again yet. Not
+    /// left until every piece has ended: other pages would go out before it.
+    private func asksAgain() -> Bool {
+        guard offersRetry, !askedAgain, let content,
+              let failed = failedPiece(in: 0..<content.layout.pieceCount),
+              pieces[failed]?.failure == .unreadable, pipeline.allowsSecondAsk(for: content.url)
+        else { return false }
+        askedAgain = true
+        ask(with: failed)
+        return true
+    }
+
     /// No piece is on its way any more.
     private func piecesEnded() {
-        guard let content else { return }
-        if offersRetry, !askedAgain, let failed = failedPiece(in: 0..<content.layout.pieceCount),
-           pieces[failed]?.failure == .unreadable, pipeline.allowsSecondAsk(for: content.url) {
-            askedAgain = true
-            ask(with: failed)
-        } else if asking != nil {
+        if asking != nil {
             // Answered. The others find the bytes on this device, or that
             // the server is not asked any more.
             asking = nil

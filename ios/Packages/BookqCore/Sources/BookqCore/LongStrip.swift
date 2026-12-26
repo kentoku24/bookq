@@ -120,6 +120,26 @@ public struct LongStrip: Equatable, Sendable {
         pieces(from: y - screenHeight / 2, to: y + screenHeight * 2)
     }
 
+    /// The pieces to have while the page slides from `y` to `target`: all
+    /// that comes by, and those already held that are to be kept there.
+    /// Never more than five screens of them; a longer slide gives up where
+    /// it comes from.
+    public func pieces(slidingFrom y: CGFloat, to target: CGFloat,
+                       holding isHeld: (Int) -> Bool) -> Range<Int> {
+        let passing = pieces(from: min(y, target), to: max(y, target) + screenHeight)
+        guard height > 0 else { return passing }
+        let most = Int(5 * screenHeight * CGFloat(pieceCount) / height)
+        guard passing.count <= most else {
+            return target > y ? passing.upperBound - most..<passing.upperBound
+                : passing.lowerBound..<passing.lowerBound + most
+        }
+        let kept = piecesKept(at: target)
+        var first = passing.lowerBound, end = passing.upperBound
+        while end - first < most, end < kept.upperBound, isHeld(end) { end += 1 }
+        while end - first < most, first > kept.lowerBound, isHeld(first - 1) { first -= 1 }
+        return first..<end
+    }
+
     // MARK: Steps
 
     /// Where the next step rests, counted from what is on screen — a finger

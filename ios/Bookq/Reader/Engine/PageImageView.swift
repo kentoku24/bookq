@@ -108,7 +108,7 @@ final class PageImageView: UIView {
     var hasSpinner: Bool { spinnerTask != nil || spinner.isAnimating }
     /// Something should tell that the page is still on its way.
     private var wantsSpinner: Bool {
-        !liesOverPreview && (shownURL == nil || (showsPlaceholder && !showsPreview))
+        backdrop == nil && (shownURL == nil || (showsPlaceholder && !showsPreview))
     }
     /// The overlay in words, for VoiceOver.
     var failureNote: String? {
@@ -137,12 +137,16 @@ final class PageImageView: UIView {
     }
     /// What 再読み込み does, if not to load this view again.
     var onRetry: (() -> Void)?
-    /// The page's preview shows through from behind: an empty frame stays
-    /// clear, and the piece replaces what is seen there in place.
-    var liesOverPreview = false {
+    /// What an empty frame shows: `part` (0 to 1) of the page's preview. The
+    /// piece replaces it in place.
+    struct Backdrop: Equatable {
+        var image: UIImage
+        var part: CGRect
+    }
+    var backdrop: Backdrop? {
         didSet {
-            guard liesOverPreview != oldValue else { return }
-            if liesOverPreview { stopSpinner() }
+            guard backdrop != oldValue else { return }
+            if backdrop != nil { stopSpinner() }
             applyFrameColor()
         }
     }
@@ -376,7 +380,7 @@ final class PageImageView: UIView {
                 do {
                     let image = try await pipeline.image(target, priority: priority)
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
-                    let fade = self.shownURL != target.url && !self.liesOverPreview
+                    let fade = self.shownURL != target.url && self.backdrop == nil
                     self.loadTask = nil
                     self.present(image, url: target.url, fade: fade)
                     self.onLoading?()
@@ -496,19 +500,19 @@ final class PageImageView: UIView {
     /// would leave a hairline of the frame along one edge that the page
     /// then covers. One that is clearly of another shape than the frame
     /// (the page's size is not known yet) is not stretched.
-    static func contentMode(ofPreview size: CGSize, in frame: CGSize) -> UIView.ContentMode {
-        guard size.height > 0, frame.height > 0 else { return .scaleAspectFit }
+    static func isPreview(_ size: CGSize, shapedLike frame: CGSize) -> Bool {
+        guard size.height > 0, frame.height > 0 else { return false }
         let ratio = frame.width / frame.height
-        let isSameShape = abs(size.width / size.height - ratio) <= ratio * previewShapeTolerance
-        return isSameShape ? .scaleToFill : .scaleAspectFit
+        return abs(size.width / size.height - ratio) <= ratio * previewShapeTolerance
     }
 
     private func fitImage() {
         if request?.target.piece != nil {
             // Pieces must meet: not even a hair of the frame may show between.
             imageView.contentMode = .scaleToFill
-        } else if showsPreview, let size = imageView.image?.size {
-            imageView.contentMode = Self.contentMode(ofPreview: size, in: bounds.size)
+        } else if showsPreview, let size = imageView.image?.size,
+                  Self.isPreview(size, shapedLike: bounds.size) {
+            imageView.contentMode = .scaleToFill
         } else {
             imageView.contentMode = .scaleAspectFit
         }
@@ -517,7 +521,9 @@ final class PageImageView: UIView {
     /// The frame (slightly lighter than the reader background) marks where
     /// the page will land until its bitmap covers it.
     private func applyFrameColor() {
-        backgroundColor = shownURL == nil && !liesOverPreview ? frameColor : .clear
+        backgroundColor = shownURL == nil && backdrop == nil ? frameColor : .clear
+        layer.contents = shownURL == nil ? backdrop?.image.cgImage : nil
+        layer.contentsRect = backdrop?.part ?? CGRect(x: 0, y: 0, width: 1, height: 1)
         var white: CGFloat = 0
         var alpha: CGFloat = 0
         let light = frameColor.getWhite(&white, alpha: &alpha) && white > 0.5
@@ -526,7 +532,7 @@ final class PageImageView: UIView {
         failureMessage.textColor = UIColor(white: light ? 0.3 : 0.75, alpha: 1)
         // Over a preview, whose colours can be any, the words bring the
         // ground they are made for.
-        let isOverPreview = showsPreview || liesOverPreview
+        let isOverPreview = showsPreview || backdrop != nil
         failureStack.backgroundColor = isOverPreview ? frameColor.withAlphaComponent(0.88) : nil
         failureStack.directionalLayoutMargins = isOverPreview
             ? NSDirectionalEdgeInsets(top: 14, leading: 14, bottom: 14, trailing: 14) : .zero

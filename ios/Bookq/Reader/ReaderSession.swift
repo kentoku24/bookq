@@ -157,7 +157,7 @@ final class ReaderSession {
     var overviewPresented = false
     var settingsPresented = false
     @ObservationIgnored weak var engine: (any ReaderEngine)?
-    private let offers = ReaderOffers()
+    let offers = ReaderOffers()
 
     /// Measured aspect ratios by global page index. Observable so the
     /// overview re-fits cells as pages arrive.
