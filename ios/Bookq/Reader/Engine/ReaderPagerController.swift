@@ -15,9 +15,9 @@ import UIKit
 ///
 /// Swipes are a real paging `UIScrollView`, so drag, momentum and the
 /// rubber band are UIKit's own physics at the display's refresh rate.
-/// Programmatic turns (taps, keys, VoiceOver) run a critically damped
-/// spring on a display link instead of `setContentOffset(animated:)`: a
-/// new tap re-targets the running spring without restarting it from rest,
+/// Programmatic turns (taps, keys, VoiceOver) run additive critically
+/// damped render-server springs instead of `setContentOffset(animated:)`:
+/// a new tap re-targets the running spring without restarting it from rest,
 /// so every tap of a burst lands one spread further and the strip never
 /// stalls between them. All reading state lives in `ReaderSession`; this
 /// controller only reports what the finger did and draws what it is told.
@@ -115,6 +115,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// strip was before the turn instead of the jumped model offset.
     private var springFallbackOffset: CGFloat = 0
     private var springPresentationSeen = false
+    /// Peek-only accessory sync: the strip itself is render-server driven,
+    /// while this link only retargets the two edge mask frames to the
+    /// spring's visible position. Normal/spread paging never starts it.
+    private var curtainSyncLink: CADisplayLink?
 
     private var zoomed = false
     private var resolutionFactor: CGFloat = 1
@@ -503,6 +507,38 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         return (peekWidth(s) + peekWidth(s + 1)) / 2
     }
 
+    /// Direction sign of increasing spreads on screen in the peek layout:
+    /// they lie to the left in a right-to-left book and to the right in a
+    /// left-to-right one (`placePeekSpreads`).
+    private var peekAheadSign: CGFloat {
+        strip.direction == .rightToLeft ? -1 : 1
+    }
+
+    private func peekCenterlineOffset(at position: CGFloat) -> CGFloat {
+        PeekStripCenterline.centerlineOffset(atSpreadPosition: position,
+                                             count: strip.count,
+                                             endPitch: strip.pitch) {
+            peekStep(after: $0)
+        }
+    }
+
+    private func peekSpreadPosition(atCenterlineOffset offset: CGFloat) -> CGFloat {
+        PeekStripCenterline.spreadPosition(atCenterlineOffset: offset,
+                                           count: strip.count,
+                                           endPitch: strip.pitch) {
+            peekStep(after: $0)
+        }
+    }
+
+    private func peekCenterlineDistance(from: CGFloat, to: CGFloat) -> CGFloat {
+        PeekStripCenterline.distance(fromSpreadPosition: from,
+                                     toSpreadPosition: to,
+                                     count: strip.count,
+                                     endPitch: strip.pitch) {
+            peekStep(after: $0)
+        }
+    }
+
     /// The pages near a resting strip may have a known shape by now. Only
     /// moves the views there are: this also runs from inside
     /// `updateVisibleSpreads`, when a page it configures is in memory.
@@ -528,9 +564,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// to the overview (the shrinking strip pulls the pages two away in,
     /// and fixed bands would cut them straight down). Between two spreads
     /// each band is on its way from one resting place to the other.
-    private func updateCurtains() {
+    private func updateCurtains(position overridePosition: CGFloat? = nil) {
         let atOneX = abs(zoomScrollView.zoomScale - 1) <= 0.01
-        let position = strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
+        let position = overridePosition
+            ?? strip.spreadPosition(atOffsetX: pagerScrollView.contentOffset.x)
         guard peekActive, atOneX, strip.count > 0, position.isFinite else {
             leftCurtain.isHidden = true
             rightCurtain.isHidden = true
@@ -611,12 +648,20 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// scroll view's own offset. Tests read it frame by frame.
     var visibleSpreadPosition: CGFloat {
         guard strip.pitch > 0 else { return 0 }
+        if peekActive, !springKeys.isEmpty { return peekVisibleSpreadPosition }
         return strip.spreadPosition(atOffsetX: visibleContentOffsetX)
     }
 
     private var visibleContentOffsetX: CGFloat {
         guard !springKeys.isEmpty else {
             return pagerScrollView.contentOffset.x
+        }
+        if peekActive {
+            // The render server moves a peek strip by physical page-centre
+            // distance, while the scroll view's paging physics still use
+            // uniform slots. Convert the continuous visual position back to
+            // the slot-coordinate control value a finger hand-off needs.
+            return offsetX(atPosition: peekVisibleSpreadPosition)
         }
         guard let presentation = pagerScrollView.layer.presentation() else {
             return springFallbackOffset
@@ -627,6 +672,26 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
         springPresentationSeen = true
         return presentation.bounds.origin.x - shift
+    }
+
+    /// Continuous spread position of a peek strip while additive springs
+    /// move it. `presentation.bounds.origin` is the jumped model offset;
+    /// the presentation position shift is the sum of the active springs in
+    /// screen points. Convert that physical remainder through the uneven
+    /// page-centre line instead of treating it as uniform scroll content.
+    private var peekVisibleSpreadPosition: CGFloat {
+        let fallback = strip.spreadPosition(atOffsetX: springFallbackOffset)
+        guard let presentation = pagerScrollView.layer.presentation() else {
+            return fallback
+        }
+        let shift = presentation.position.x - pagerScrollView.layer.position.x
+        if shift == 0, !springPresentationSeen {
+            return fallback
+        }
+        springPresentationSeen = true
+        let modelPosition = strip.spreadPosition(atOffsetX: presentation.bounds.origin.x)
+        let centreline = peekCenterlineOffset(at: modelPosition) - peekAheadSign * shift
+        return peekSpreadPosition(atCenterlineOffset: centreline)
     }
 
     /// The focused spread's pages load first; off-screen neighbours wait
@@ -696,7 +761,24 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             fromModelOffset = jumpOffset
         }
         let targetOffset = strip.offsetX(of: spread)
-        let delta = targetOffset - fromModelOffset
+        let delta: CGFloat
+        if peekActive {
+            // In the peek strip the model jump rearranges pages by their
+            // real centre-to-centre distance, not by the uniform slot
+            // pitch. The additive layer shift must cancel exactly that
+            // physical rearrangement; using the slot pitch here made a
+            // narrow→wide turn start with a visible jump. During a tap
+            // burst `fromModelOffset` is the previous target rather than
+            // the visible position; that is intentional, because the old
+            // additive spring's remaining shift still supplies the
+            // visible-position remainder and the new spring only has to
+            // cover target-to-target movement.
+            let fromPosition = strip.spreadPosition(atOffsetX: fromModelOffset)
+            delta = peekAheadSign * peekCenterlineDistance(from: fromPosition,
+                                                           to: CGFloat(spread))
+        } else {
+            delta = targetOffset - fromModelOffset
+        }
         chase = Chase(target: spread)
         setPagerOffset(targetOffset)
         updatePriorities()
@@ -706,6 +788,15 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                 springPresentationSeen = false
             }
             addSpring(from: delta)
+            if peekActive {
+                // `setPagerOffset` already placed the masks at the model
+                // target. Before the first presented frame, put them back
+                // onto the strip's continuous visible position; the sync
+                // link then follows the render-server spring without
+                // driving the pager itself on the main thread.
+                updateCurtains(position: visibleSpreadPosition)
+                startCurtainSync()
+            }
         } else {
             finishChase(at: spread)
         }
@@ -743,6 +834,36 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.layer.add(a, forKey: key)
     }
 
+    /// Retarget only the two peek-edge masks to the strip's visible
+    /// position. The page strip itself stays on the render server; this is
+    /// the small accessory bit of frame-driven layout the masks need
+    /// because they live outside the pager layer.
+    fileprivate func syncCurtainsDuringSpring() {
+        guard peekActive, !springKeys.isEmpty else {
+            stopCurtainSync()
+            return
+        }
+        updateCurtains(position: visibleSpreadPosition)
+    }
+
+    private func startCurtainSync() {
+        guard curtainSyncLink == nil else { return }
+        let link = CADisplayLink(target: PagerCurtainSyncProxy(owner: self),
+                                 selector: #selector(PagerCurtainSyncProxy.tick(_:)))
+        // Match the spring animation's rate request so the masks do not
+        // visibly trail the strip on ProMotion; on a lower-frequency
+        // display the system uses the rate the hardware can provide.
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120,
+                                                        preferred: 120)
+        link.add(to: .main, forMode: .common)
+        curtainSyncLink = link
+    }
+
+    private func stopCurtainSync() {
+        curtainSyncLink?.invalidate()
+        curtainSyncLink = nil
+    }
+
     private func springDidEnd(key: String, generation: Int) {
         guard generation == springGeneration else { return }
         springKeys.remove(key)
@@ -777,6 +898,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func stopChase() {
         chase = nil
+        stopCurtainSync()
         stopSpringAnimations()
     }
 
@@ -1348,6 +1470,25 @@ final class PagerScrollView: UIScrollView {
         }
         onAccessibilityTurn?(intent)
         return true
+    }
+}
+
+
+/// Breaks the curtain display link's target retain cycle.
+@MainActor
+private final class PagerCurtainSyncProxy: NSObject {
+    weak var owner: ReaderPagerController?
+
+    init(owner: ReaderPagerController) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.syncCurtainsDuringSpring()
     }
 }
 

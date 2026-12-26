@@ -449,6 +449,91 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(try frame(4).minX - frame(5).maxX, gutter, accuracy: 1)
     }
 
+    /// A programmatic narrow→wide peek turn must begin where the pages
+    /// already are. The scroll view's slots are one narrow-page pitch apart,
+    /// while the page centres are much farther apart; the additive spring
+    /// has to cancel the real centre distance, or the first frame jumps.
+    func testAnimatedPeekTurnBetweenUnevenWidthsStartsWithoutAJump() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = true
+        try usePages([3: CGSize(width: 80, height: 200),
+                      4: CGSize(width: 80, height: 200),
+                      5: CGSize(width: 180, height: 200),
+                      6: CGSize(width: 80, height: 200)])
+        let (session, controller) = try await openReader(page: 4, size: Self.landscape)
+        await waitUntil { [3, 4, 5, 6].allSatisfy { session.pageAR[$0] != nil } }
+        host(controller, size: Self.landscape)
+        pump(0.1)
+
+        func visualFrame(_ page: Int, line: UInt = #line) throws -> CGRect {
+            let spread = try XCTUnwrap(controller.pagerScrollView.subviews
+                .compactMap { $0 as? SpreadView }.first { $0.pages == [page] }, line: line)
+            spread.layoutIfNeeded()
+            let image = try XCTUnwrap(spread.subviews.compactMap { $0 as? PageImageView }.first,
+                                      line: line)
+            let frame = image.convert(image.bounds, to: controller.view)
+            let layer = controller.pagerScrollView.layer
+            let shift = (layer.presentation()?.position.x ?? layer.position.x) - layer.position.x
+            return frame.offsetBy(dx: shift, dy: 0)
+        }
+        func layerShift() -> CGFloat {
+            let layer = controller.pagerScrollView.layer
+            return (layer.presentation()?.position.x ?? layer.position.x) - layer.position.x
+        }
+
+        let beforeCurrent = try visualFrame(4)
+        let beforeNext = try visualFrame(5)
+        let beforeCurtainEdge = controller.leftCurtain.frame.maxX
+        XCTAssertEqual(beforeCurrent.midX, Self.landscape.width / 2, accuracy: 1)
+        XCTAssertLessThan(beforeNext.midX, beforeCurrent.midX,
+                          "RTL: the next wide page starts on the left")
+        XCTAssertEqual(beforeCurtainEdge, 0, accuracy: 1,
+                       "the wide neighbour still covers the left edge before the turn")
+
+        session.turn(.next)
+        XCTAssertEqual(session.currentSpread, 5)
+
+        // RunLoop pumping is unavailable directly in an async test; keep
+        // the frame sampler synchronous like `waitForVisible`/`pump`.
+        func sampleFirstPresentedFrame() throws -> (current: CGRect, next: CGRect)? {
+            var firstCurrent: CGRect?
+            var firstNext: CGRect?
+            let deadline = Date().addingTimeInterval(1)
+            while Date() < deadline {
+                pump(0.005)
+                guard abs(layerShift()) > 0.5 else { continue }
+                firstCurrent = try visualFrame(4)
+                firstNext = try visualFrame(5)
+                break
+            }
+            guard let firstCurrent, let firstNext else { return nil }
+            return (firstCurrent, firstNext)
+        }
+
+        // The exact first sampled frame depends on the host's refresh. At
+        // 60 Hz a spring starting from rest can legitimately have moved
+        // about 21 pt of this 254.5 pt centre distance by the first
+        // nonzero presentation the test can observe. The regression jumped
+        // by roughly the narrow-to-wide width difference (~97 pt here),
+        // far outside that frame-time allowance.
+        let frameAllowance: CGFloat = 30
+        let first = try XCTUnwrap(sampleFirstPresentedFrame(),
+                                  "the additive spring never appeared")
+        let current = first.current
+        let next = first.next
+        XCTAssertEqual(current.midX, beforeCurrent.midX, accuracy: frameAllowance,
+                       "current page jumped at turn start")
+        XCTAssertEqual(next.midX, beforeNext.midX, accuracy: frameAllowance,
+                       "next page jumped at turn start")
+        XCTAssertEqual(controller.leftCurtain.frame.maxX, beforeCurtainEdge,
+                       accuracy: frameAllowance,
+                       "the left edge mask jumped at turn start")
+
+        waitForVisible(controller, at: 5)
+        XCTAssertGreaterThan(controller.leftCurtain.frame.maxX, 40,
+                             "after landing on the wide page the narrow neighbour leaves a mask")
+    }
+
     /// The background set before the view loads (the host's make calls
     /// `apply(background:)` first) colours the bands; loading painted them
     /// black over it.
