@@ -13,6 +13,9 @@ final class FingerTapRecognizer: UIGestureRecognizer {
     var onTap: ((_ landed: CGPoint, _ lifted: CGPoint) -> Void)?
     /// The page is enlarged: a short slide pans it.
     var isZoomed: () -> Bool = { false }
+    /// Asked once for every finger that lands: it has stopped content that
+    /// was moving by itself. That is all this finger does; the others tap.
+    var stopsContent: () -> Bool = { false }
 
     /// The last finger has just lifted, and UIKit is still handing that round:
     /// a drag a scroll view reports now has no finger behind it.
@@ -47,7 +50,7 @@ final class FingerTapRecognizer: UIGestureRecognizer {
         // A secondary click of an iPad's pointer is no tap (nor was it one
         // to a tap recognizer).
         guard !event.buttonMask.contains(.secondary) else { return }
-        for touch in touches {
+        for touch in touches where !stopsContent() {
             tracker.began(touch, at: touch.location(in: view), time: touch.timestamp)
         }
     }

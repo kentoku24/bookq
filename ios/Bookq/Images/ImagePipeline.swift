@@ -13,6 +13,22 @@ struct ImageRequest: Hashable, Sendable {
         case fit(width: Int, height: Int)
         /// Full-resolution decode (zoom).
         case original
+        /// A part of a long strip, `width` pixels wide — or as wide as the
+        /// page is, if that is less. Whole, such a page either has too few
+        /// pixels across or takes more memory than a page may.
+        case piece(Piece, width: Int)
+
+        /// nil: the whole page.
+        var piece: Piece? {
+            if case .piece(let piece, _) = self { return piece }
+            return nil
+        }
+    }
+
+    /// One of `count` equal parts of a page, from the top down.
+    struct Piece: Hashable, Sendable {
+        var index: Int
+        var count: Int
     }
 
     var url: URL
@@ -53,7 +69,8 @@ struct DecodedImage: @unchecked Sendable {
 
     /// Whether this bitmap has at least the detail `target` would decode,
     /// so a request for `target` can be served by it without a re-decode.
-    /// 1 px slack absorbs ImageIO's rounding of the short side.
+    /// 1 px slack absorbs ImageIO's rounding of the short side. For a piece
+    /// this holds only for a bitmap of that very piece.
     func covers(_ target: ImageRequest.Target) -> Bool {
         let need: CGSize
         switch target {
@@ -62,6 +79,8 @@ struct DecodedImage: @unchecked Sendable {
         case .fit(let width, let height):
             need = DecodeMath.fitPixelSize(
                 source: sourcePixelSize, box: CGSize(width: width, height: height))
+        case .piece(_, let width):
+            return pixelSize.width >= min(CGFloat(width), sourcePixelSize.width)
         }
         let have = pixelSize
         return have.width + 1 >= need.width && have.height + 1 >= need.height
@@ -157,6 +176,9 @@ actor ImagePipeline {
     static let writesPerTrimCheck = 32
     static let networkConcurrency = 6
     static let decodeConcurrency = 3
+    /// Pieces of a long strip are decoded one at a time: some formats unpack
+    /// the whole page (hundreds of MB) to give up a part of it.
+    static let pieceDecodeConcurrency = 1
     /// Conditional requests in flight at once. They have their own slots,
     /// so a burst of stale covers never holds the network slots visible
     /// pages wait for.
@@ -342,7 +364,7 @@ actor ImagePipeline {
         case abandoned
     }
 
-    private enum SlotKind: Sendable { case network, decode, revalidation }
+    private enum SlotKind: Sendable { case network, decode, pieceDecode, revalidation }
 
     private struct SlotRequest {
         let ticket: UInt64
@@ -389,18 +411,20 @@ actor ImagePipeline {
     private var nextID: UInt64 = 0
     private var decodeJobs: [ImageRequest: DecodeJob] = [:]
     private var dataJobs: [DataKey: DataJob] = [:]
-    /// Fire-and-forget disk writes still running, so a test can wait for
-    /// them to land (`drainBackgroundWorkForTesting`) instead of sleeping.
-    private var pendingWrites: [UInt64: Task<Void, Never>] = [:]
+    /// Disk writes still running. Nobody waits for them but a load of the
+    /// same page — or it would find nothing on disk and fetch the bytes once
+    /// more — and the tests (`drainBackgroundWorkForTesting`).
+    private var pendingWrites: [UInt64: (url: URL, task: Task<Void, Never>)] = [:]
     private var prefetchSet: Set<ImageRequest> = []
     private var networkSlots = SlotLimiter(limit: ImagePipeline.networkConcurrency)
     private var decodeSlots = SlotLimiter(limit: ImagePipeline.decodeConcurrency)
+    private var pieceDecodeSlots = SlotLimiter(limit: ImagePipeline.pieceDecodeConcurrency)
     private var revalidationSlots = SlotLimiter(limit: ImagePipeline.revalidationConcurrency)
     private var revalidations: [URL: RevalidationJob] = [:]
     private var revalidationBackoff: RevalidationBackoff
     private let revalidationPolicy = ImageRevalidationPolicy()
     private var writesSinceTrimCheck = 0
-    private var trimming = false
+    private var trim: Task<Void, Never>?
     /// Leftovers of an interrupted clear are deleted once per process.
     private var trashPurged = false
 
@@ -522,6 +546,15 @@ actor ImagePipeline {
 
     nonisolated func clearMemory() {
         memory.removeAll()
+    }
+
+    /// A long strip scrolled on: of its pieces decoded at `width`, only
+    /// `indices` stay in memory.
+    nonisolated func keepPieces(_ indices: Range<Int>, of count: Int, width: Int, for url: URL) {
+        for index in 0..<count where !indices.contains(index) {
+            memory.remove(ImageRequest(url: url, target: .piece(
+                .init(index: index, count: count), width: width)))
+        }
     }
 
     /// The user asked for `url` again (再読み込み): if the server's bytes
@@ -725,7 +758,8 @@ actor ImagePipeline {
     /// whose stub fetch parks a revalidation must release it first.
     func drainBackgroundWorkForTesting() async {
         while true {
-            let tasks = Array(pendingWrites.values) + revalidations.values.compactMap(\.task)
+            let tasks = pendingWrites.values.map(\.task) + revalidations.values.compactMap(\.task)
+                + [trim].compactMap { $0 }
             if tasks.isEmpty { return }
             for task in tasks { await task.value }
         }
@@ -791,6 +825,7 @@ actor ImagePipeline {
         guard priority > job.priority else { return }
         job.priority = priority
         decodeSlots.raise(ticket: job.id, to: priority)
+        pieceDecodeSlots.raise(ticket: job.id, to: priority)
         if let key = job.dataKey, let data = dataJobs[key], data.epoch == job.epoch,
            priority > data.priority {
             data.priority = priority
@@ -847,8 +882,9 @@ actor ImagePipeline {
         // being recorded (it would write the cleared file back).
         let generation = aspectRatios.generation
         let (priority, seq) = order(ofDecodeJob: jobID, request)
-        try await acquireSlot(.decode, ticket: jobID, priority: priority, seq: seq)
-        defer { releaseSlot(.decode) }
+        let slot: SlotKind = request.target.piece == nil ? .decode : .pieceDecode
+        try await acquireSlot(slot, ticket: jobID, priority: priority, seq: seq)
+        defer { releaseSlot(slot) }
         return try await Self.decodeDetached(
             loaded.data, request: request, priority: priority, ratios: aspectRatios,
             generation: generation)
@@ -875,10 +911,13 @@ actor ImagePipeline {
         let source = loaded.source
         let (scope, fromServer) = sync.withLock { s -> (String?, Bool) in
             guard s.epoch == epoch else { return (nil, false) }
-            if source == .network { s.markUndecodable(key, mark) }
+            // Another part of the page from the same download says nothing
+            // new: the page may be on its way again already.
+            var isNews = true
             if loaded.asked, Self.countsFailures(of: url) {
-                s.pageFailures.record(.undecodable, for: key, ask: loaded.ask)
+                isNews = s.pageFailures.record(.undecodable, for: key, ask: loaded.ask)
             }
+            if source == .network, isNews { s.markUndecodable(key, mark) }
             return (s.configuration?.scope, s.undecodableFromServer[key] == mark)
         }
         guard let scope else { return nil }
@@ -920,6 +959,8 @@ actor ImagePipeline {
         }
         let waiters = job?.waiters ?? [:]
         job?.waiters = [:]
+        // A piece nobody wants any more was scrolled past (`keepPieces`).
+        if job == nil, request.target.piece != nil { return }
         switch result {
         case .success(let image):
             // Even an orphaned job (its waiters cancelled) keeps the
@@ -955,7 +996,8 @@ actor ImagePipeline {
         let key = Self.undecodableKey(request.url)
         return sync.withLock { s -> StoreOutcome in
             guard s.epoch == epoch else { return .staleEpoch }
-            s.pageFailures.recordSuccess(for: key)
+            // A part that decodes says nothing about the rest of the page.
+            if request.target.piece == nil { s.pageFailures.recordSuccess(for: key) }
             return memory.insert(image, for: request, version: version) ? .stored : .superseded
         }
     }
@@ -1071,8 +1113,12 @@ actor ImagePipeline {
             return (data, .offline, nil, asked: false)
         }
         try Task.checkCancellation()
-        // 2. Byte cache of this scope. The generation is taken before the
-        //    bytes are, so bytes fetched across a clear are never stored.
+        // 2. Byte cache of this scope, with what is on its way there. The
+        //    generation is taken before the bytes are, so bytes fetched
+        //    across a clear are never stored.
+        if key.from <= .disk {
+            for write in pendingWrites.values where write.url == url { await write.task.value }
+        }
         let root = diskRoot
         let scope = configuration.scope
         let generation = diskGeneration.current
@@ -1145,19 +1191,22 @@ actor ImagePipeline {
         let id = makeID()
         // Registered before this actor turn ends, so the task's own
         // removal (an actor hop) always finds it.
-        pendingWrites[id] = Task.detached(priority: .utility) {
-            if ImageDecoder.looksLikeImage(data), sync.withLock({ $0.epoch }) == epoch {
+        pendingWrites[id] = (url, Task.detached(priority: .utility) {
+            let isWanted = ImageDecoder.looksLikeImage(data) && sync.withLock { $0.epoch } == epoch
+            if isWanted {
                 ImageDiskCache(root: root, scope: scope).write(
                     data, etag: etag, validatedAt: Date(), for: url,
                     generation: generation, gate: gate)
-                if checkTrim { await self.trimDiskIfNeeded() }
             }
-            await self.finishPendingWrite(id)
-        }
+            await self.finishPendingWrite(id, checksTrim: isWanted && checkTrim)
+        })
     }
 
-    private func finishPendingWrite(_ id: UInt64) {
+    /// The trim goes through every file on the disk: whoever waits for the
+    /// write must not wait for that, too.
+    private func finishPendingWrite(_ id: UInt64, checksTrim: Bool) {
         pendingWrites[id] = nil
+        if checksTrim { startTrim() }
     }
 
     /// Counts one cache write; true on every `writesPerTrimCheck`-th, when
@@ -1393,6 +1442,7 @@ actor ImagePipeline {
         switch kind {
         case .network: return body(&networkSlots)
         case .decode: return body(&decodeSlots)
+        case .pieceDecode: return body(&pieceDecodeSlots)
         case .revalidation: return body(&revalidationSlots)
         }
     }
@@ -1472,15 +1522,24 @@ actor ImagePipeline {
     // MARK: - Disk trim
 
     private func trimDiskIfNeeded() async {
-        guard !trimming else { return }
-        trimming = true
+        await startTrim()?.value
+    }
+
+    /// nil: one is running already.
+    @discardableResult
+    private func startTrim() -> Task<Void, Never>? {
+        guard trim == nil else { return nil }
         let root = diskRoot
         let gate = diskGeneration
-        await Task.detached(priority: .utility) {
-            ImageDiskCache.trim(root: root, limit: ImagePipeline.diskLimitBytes,
-                                targetFraction: ImagePipeline.diskTrimFraction, gate: gate)
-        }.value
-        trimming = false
+        let task = Task {
+            await Task.detached(priority: .utility) {
+                ImageDiskCache.trim(root: root, limit: ImagePipeline.diskLimitBytes,
+                                    targetFraction: ImagePipeline.diskTrimFraction, gate: gate)
+            }.value
+            trim = nil
+        }
+        trim = task
+        return task
     }
 
     // MARK: - Errors
