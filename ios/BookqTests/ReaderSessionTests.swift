@@ -152,6 +152,14 @@ final class ReaderSessionTests: XCTestCase {
         XCTFail("condition not met within \(timeout)s", file: file, line: line)
     }
 
+    /// Reading-position PUTs the stub has received.
+    private func readingPositionPutCount() -> Int {
+        StubURLProtocol.requests.filter {
+            $0.request.url?.path == "/api/v1/reading-positions"
+                && $0.request.httpMethod == "PUT"
+        }.count
+    }
+
     // MARK: - Loading and resume
 
     func testSingleChapterResumesSavedPage() async {
@@ -1242,6 +1250,43 @@ final class ReaderSessionTests: XCTestCase {
         }
     }
 
+    /// C15: choosing the other page of the spread already shown is still
+    /// the reader moving. The face does not slide, so a spread comparison
+    /// misses it, but the overview's exact page is where reading continues.
+    func testChoosingTheOtherPageOfTheVisibleSpreadCountsAsATurn() async {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long", viewport: Self.landscape)
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], [2, 3])
+        XCTAssertEqual(s.currentIdx, 2)
+
+        s.goTo(page: 3, animated: false)   // the overview can pick this page
+        XCTAssertEqual(s.currentIdx, 3)
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], [2, 3],
+                       "the spread itself did not move")
+
+        store.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 3, "the explicit choice is not auto-followed away")
+        XCTAssertEqual(s.offer?.text, "別の端末の続き: Long 8ページへ")
+        s.close()
+    }
+
+    /// Re-choosing the page already being read is not movement: before the
+    /// first real turn a newer position is still followed automatically.
+    func testReselectingTheSamePageDoesNotCountAsATurn() async {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long", viewport: Self.landscape)
+        XCTAssertEqual(s.currentIdx, 2)
+
+        s.goTo(page: 2, animated: false)
+        XCTAssertEqual(s.currentIdx, 2)
+        store.mergeRemote(path: "Long", page: 7, total: 10, ts: 2000)
+        XCTAssertEqual(s.currentIdx, 7)
+        XCTAssertNil(s.offer)
+        s.close()
+    }
+
     /// C16: older, already-visible and impossible pages change nothing.
     func testOldOrVisibleOrImpossiblePagesChangeNothing() async {
         // Older than the newest record of the same work.
@@ -1323,6 +1368,71 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(store.entries["Long"]?.page, 3)
         XCTAssertGreaterThan(store.entries["Long"]?.ts ?? 0, 2000)
         s.close()
+    }
+
+    /// Review thread: the offer stays up while the reader passes it. Once
+    /// that newer place has been saved, merely opening the offer and
+    /// closing must not rewind the same leaf's one record to the offer.
+    func testOpeningAnOfferAfterReadingPastItDoesNotRewindSavedProgress() async throws {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 0, total: 10, ts: 1000)
+        let sync = ProgressSync(api: StubURLProtocol.api())
+        sync.sleep = { _ in try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+        store.attach(sync)
+        defer { sync.reset() }
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+
+        let s = await loaded("Long")
+        s.turn(.next)                       // page 2: offers, not follows
+        store.mergeRemote(path: "Long", page: 4, total: 10, ts: 2000)
+        XCTAssertEqual(s.offer?.text, "別の端末の続き: Long 5ページへ")
+        for _ in 0..<4 { s.turn(.next) }    // pages 3…6, past the offer
+        XCTAssertEqual(s.currentIdx, 5)
+        s.flush()                           // page 6 is now the saved position
+        let savedTs = try XCTUnwrap(store.entries["Long"]?.ts)
+        XCTAssertEqual(store.entries["Long"]?.page, 5)
+        await waitUntil(timeout: 3) { self.readingPositionPutCount() == 1 }
+
+        s.acceptOffer()
+        XCTAssertEqual(s.currentIdx, 4)
+        s.close()
+
+        XCTAssertEqual(store.entries["Long"]?.page, 5,
+                       "closing on the offered page must not rewind the saved page")
+        XCTAssertEqual(store.entries["Long"]?.ts, savedTs)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(readingPositionPutCount(), 1,
+                       "no newer record is pushed for merely opening the offer")
+    }
+
+    /// The same protection covers a turn still inside its save debounce:
+    /// the offered jump first settles the place the reader explicitly
+    /// reached, then the jump itself stays unrecorded until reading on.
+    func testAcceptingAnOfferFlushesAPendingTurnWithoutMakingTheOfferNewer() async throws {
+        let store = freshProgress()
+        store.mergeRemote(path: "Long", page: 0, total: 10, ts: 1000)
+        let sync = ProgressSync(api: StubURLProtocol.api())
+        sync.sleep = { _ in try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+        store.attach(sync)
+        defer { sync.reset() }
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:]) }
+
+        let s = await loaded("Long")
+        s.turn(.next)
+        store.mergeRemote(path: "Long", page: 4, total: 10, ts: 2000)
+        for _ in 0..<4 { s.turn(.next) }
+        XCTAssertEqual(s.currentIdx, 5)
+
+        s.acceptOffer()                     // before the debounce fires
+        XCTAssertEqual(s.currentIdx, 4)
+        XCTAssertEqual(store.entries["Long"]?.page, 5,
+                       "the page the reader reached before the jump is not lost")
+        let savedTs = try XCTUnwrap(store.entries["Long"]?.ts)
+        s.close()
+
+        XCTAssertEqual(store.entries["Long"]?.page, 5)
+        XCTAssertEqual(store.entries["Long"]?.ts, savedTs)
+        await waitUntil(timeout: 3) { self.readingPositionPutCount() == 1 }
     }
 
     /// C20: the offer goes away on the ninth turn after it appeared.

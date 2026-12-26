@@ -1132,6 +1132,29 @@ final class LibraryStoreTests: XCTestCase {
         s.offline?.testPut(leafRec("Other"))
         XCTAssertTrue(s.canOffer("Other"), "offline but downloaded")
     }
+
+    /// Root loose images are a work too, although no tree node can carry
+    /// the empty path. `canOffer("")` uses the same judgement as the root
+    /// self tile; visibility, connectivity and download gates still apply.
+    func testRootLooseImagesCanBeOfferedLikeTheirTile() async {
+        let nodes: [[String: Any]] = [
+            ["name": "loose.jpg", "type": "image"],
+            ["name": "Other", "type": "folder",
+             "children": [["name": "p1.png", "type": "image"]]],
+        ]
+        let s = await loadedOfflineStore(nodes)
+        s.online?.reportSuccess()
+        XCTAssertTrue(s.canOffer(""), "online root loose images can be opened")
+
+        s.online = OnlineStatusStore(apiProvider: { nil })   // offline
+        XCTAssertFalse(s.canOffer(""), "offline and not downloaded")
+        s.offline?.testPut(leafRec("", ["loose.jpg"]))
+        XCTAssertTrue(s.canOffer(""), "offline but downloaded")
+
+        let plain = await loadedOfflineStore(offlineTreeJSON)
+        plain.online?.reportSuccess()
+        XCTAssertFalse(plain.canOffer(""), "no root loose images, no root work")
+    }
 }
 
 /// ReadingProgressStore.syncWithServer is single-flight (spec 7.1):
