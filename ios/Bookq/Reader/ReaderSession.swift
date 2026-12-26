@@ -144,6 +144,10 @@ final class ReaderSession {
     /// The spread last come to rest on or turned to. A finger still on the
     /// strip can have `currentSpread` elsewhere.
     @ObservationIgnored private var restingSpread = 0
+    /// The page the reader turned from into the chapter on screen. nil once
+    /// it has turned a page there or was led there by a jump: until then it
+    /// has only looked in.
+    @ObservationIgnored private var enteredFrom: Int?
     /// Nobody has read the page on screen yet: it was jumped to, or it is the
     /// one the book opened at and news from another device leads off it.
     @ObservationIgnored private var isPassingBy = false
@@ -534,6 +538,7 @@ final class ReaderSession {
         currentIdx = start
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         restingSpread = currentSpread
+        enteredFrom = nil
         isPassingBy = false
         end.leave()
         // Before the first layout: page sizes kept from an earlier reading
@@ -1041,6 +1046,7 @@ final class ReaderSession {
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
         rest(on: s, isTurn: isTurn)
+        if isJump { enteredFrom = nil }
         // The resume point follows the counter from the turn's start, as the
         // web's snapTo does: waiting for the strip to settle let a process
         // ended mid-turn (a crash, a kill without a scene change) resume
@@ -1073,11 +1079,22 @@ final class ReaderSession {
                                hidesChrome: Bool, isJump: Bool = false) {
         let previousChapter = work.chapterInfo(at: currentIdx).chapterIdx
         let chapter = work.chapterInfo(at: idx).chapterIdx
-        // One jump after another is looking for a place, and a finger that
-        // turns back lets go of a chapter it has only peeked into.
-        if chapter != previousChapter, !(isJump && isPassingBy),
-           (min(restingSpread, s)...max(restingSpread, s)).contains(currentSpread) {
-            saveChapterLeft()
+        if chapter != previousChapter {
+            // An armed save would find the reader in the next chapter, and a
+            // swipe has none: the page this one is left at, often its last,
+            // would be lost. But one jump after another is looking for a
+            // place, and who goes back the way they came has only looked in.
+            let origin = enteredFrom.map(work.spreadOf) ?? restingSpread
+            if !closed, !(isJump && isPassingBy),
+               (min(origin, s)...max(origin, s)).contains(currentSpread) {
+                saveNow()
+            }
+            // Armed for the chapter left, it would come too soon for a look
+            // into this one.
+            if !isJump {
+                saveTask?.cancel()
+                saveTask = nil
+            }
         }
         isPassingBy = isJump
         if isJump {
@@ -1103,7 +1120,15 @@ final class ReaderSession {
     /// finger or a new layout overtakes it. `isTurn` false: an offer led
     /// there.
     private func rest(on s: Int, isTurn: Bool = true) {
-        if isTurn, s != restingSpread { offers.turned(forward: s > restingSpread) }
+        guard s != restingSpread else { return }
+        if isTurn { offers.turned(forward: s > restingSpread) }
+        if let work, let from = work.spreads[safe: restingSpread]?.first,
+           let to = work.spreads[safe: s]?.first {
+            let entersChapter = work.chapterInfo(at: from).chapterIdx
+                != work.chapterInfo(at: to).chapterIdx
+            enteredFrom = entersChapter ? from : nil
+            if entersChapter { noted?.hasLeft = true }
+        }
         restingSpread = s
     }
 
@@ -1335,22 +1360,13 @@ final class ReaderSession {
 
     private func saveNow() {
         guard let position = recordPosition() else { return }
-        // Back from another chapter or book, this one's record may still be
-        // the page left there, and older than the place come from.
-        if noted == nil { deps.progress.makeNewest(position.path) }
+        // Come to from another chapter or book, this one's record may still
+        // be the page left there, and older than that of the place come from.
+        let isArrival = noted.map {
+            $0.hasLeft || !ServerPath.same($0.position.path, position.path)
+        } ?? true
+        if isArrival { deps.progress.makeNewest(position.path) }
         notePosition(position)
-    }
-
-    /// The reader goes on into another chapter. An armed save would find it
-    /// there, and a swipe has none: without this the page the chapter was
-    /// left at, often its last, would be lost.
-    private func saveChapterLeft() {
-        guard !closed, let work, let path = position(in: work)?.path else { return }
-        let before = deps.progress.entries[path]?.ts
-        guard recordPosition() != nil, deps.progress.entries[path]?.ts != before else { return }
-        // Newer now than what may be stored of the chapter gone to, which is
-        // the one being read.
-        noted = nil
     }
 
     /// Same keys and meaning as the previous reader: a multi-chapter work
@@ -1395,10 +1411,10 @@ final class ReaderSession {
     /// The position the reader opened at, followed another device to or last
     /// saved, and the stored entry's time then. `regrouped`: a layout change
     /// alone has moved it to the first page of its spread since, so it is not
-    /// the saved page. nil: 「戻る」 was tapped or a chapter just left was
-    /// saved, and the page gone to is saved whatever is stored.
+    /// the saved page. `hasLeft`: another chapter has been gone to since. nil:
+    /// 「戻る」 was tapped, and the page it led to is saved whatever is stored.
     @ObservationIgnored
-    private var noted: (position: Position, storedAt: Int?, regrouped: Bool)?
+    private var noted: (position: Position, storedAt: Int?, regrouped: Bool, hasLeft: Bool)?
 
     private func position(in work: ReaderWork) -> Position? {
         guard work.isCrossChapter else {
@@ -1411,7 +1427,7 @@ final class ReaderSession {
     }
 
     private func notePosition(_ position: Position) {
-        noted = (position, deps.progress.entries[position.path]?.ts, false)
+        noted = (position, deps.progress.entries[position.path]?.ts, false, false)
     }
 
     /// The reader has not moved since `noted`, and saving would still write
@@ -1511,10 +1527,11 @@ final class ReaderSession {
             return
         }
         offers.dropBack()
-        // The page last saved here is read again now: a save has to put it
-        // over what the other device wrote since.
-        noted = nil
         jump(to: index, in: work)
+        // The page last saved here is read again now: a save has to put it
+        // over what the other device wrote since. Not before the jump, which
+        // may save the chapter it leaves.
+        noted = nil
     }
 
     /// Something `canOffer` or `knowsHidden` judges by has changed.

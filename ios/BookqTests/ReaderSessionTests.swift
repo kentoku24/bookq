@@ -795,6 +795,174 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(progress.entries["S/b"]?.ts, 1000)
     }
 
+    /// Who turns into a volume and straight back has only looked in, with a
+    /// finger or without, from either side: it keeps where it was read to.
+    func testAVolumeLookedIntoIsNotRead() async throws {
+        let volumes = [("S/a", 3), ("S/b", 9), ("S/c", 1)]
+        // The spread the look starts from, and the first one of b on that side.
+        for (from, here, there) in [("S/a", 2, 3), ("S/c", 12, 11)] {
+            let step = there - here
+            let into: TapIntent = step > 0 ? .next : .previous
+            let back: TapIntent = step > 0 ? .previous : .next
+            let looks: [(String, (ReaderSession) -> Void)] = [
+                ("taps", { $0.turn(into); $0.turn(back) }),
+                ("one finger", { [unowned self] in drag($0, over: [there, here]) }),
+                ("two swipes", { [unowned self] in swipe($0, over: there); swipe($0, over: here) }),
+                ("two swipes that do not land", { [unowned self] in
+                    drag($0, over: [there])
+                    drag($0, over: [here])
+                }),
+                ("a swipe and a tap", { [unowned self] in drag($0, over: [there]); $0.turn(back) }),
+                ("a tap and a long swipe", { [unowned self] in
+                    $0.turn(into)
+                    drag($0, over: [there + step, there, here])
+                }),
+                ("the device turned", {
+                    $0.turn(into)
+                    $0.viewportChanged(Self.landscape)
+                    $0.turn(back)
+                }),
+                ("a jump", { $0.turn(into); $0.goTo(page: $0.work!.spreads[here][0], animated: false) }),
+                ("twice", { for _ in 1...2 { $0.turn(into); $0.turn(back) } }),
+            ]
+            for (way, look) in looks {
+                let what = "\(way), from \(from)"
+                progress.mergeRemote(path: "S/b", page: 5, total: 9, ts: 1000)
+                let s = await readingVolumes(volumes, from: from)
+                s.goToChapterEnd()
+                XCTAssertEqual(s.currentSpread, here, what)
+                let page = s.currentIdx
+                look(s)
+                XCTAssertEqual(s.currentIdx, page, what)
+                s.close()
+                XCTAssertEqual(progress.entries["S/b"]?.page, 5, what)
+                XCTAssertEqual(progress.entries["S/b"]?.ts, 1000, what)
+                XCTAssertEqual(progress.entries["S/b"]?.isFinished, false, what)
+                XCTAssertEqual(progress.lastRead?.path, from, what)
+            }
+        }
+    }
+
+    /// Going on the same way is no look, nor is a turn in the volume, nor
+    /// choosing it.
+    func testAVolumeGoneThroughIsRead() async throws {
+        for (n, (from, intent, isSwipe)) in [("a", TapIntent.next, false), ("a", .next, true),
+                                             ("c", .previous, false), ("c", .previous, true)].enumerated() {
+            let what = "from \(from), swipe \(isSwipe)"
+            let s = await readingVolumes(["a", "b", "c"].map { ("S\(n)/\($0)", 1) }, from: "S\(n)/\(from)")
+            for _ in 1...2 {
+                if isSwipe {
+                    drag(s, over: [s.currentSpread + (intent == .next ? 1 : -1)])
+                } else {
+                    s.turn(intent)
+                }
+            }
+            XCTAssertEqual(progress.entries["S\(n)/b"]?.isFinished, true, what)
+            s.close()
+        }
+
+        progress.mergeRemote(path: "T/b", page: 5, total: 9, ts: 1000)
+        let s = await readingVolumes([("T/a", 1), ("T/b", 9)], from: "T/a")
+        for intent in [TapIntent.next, .next, .previous, .previous] { s.turn(intent) }
+        XCTAssertEqual(s.chapterTitle, "a")
+        XCTAssertEqual(progress.entries["T/b"]?.page, 0)
+        s.close()
+
+        progress.mergeRemote(path: "U/b", page: 5, total: 9, ts: 1000)
+        let chosen = await readingVolumes([("U/a", 1), ("U/b", 9)], from: "U/a")
+        chosen.goToNextChapter()
+        chosen.turn(.previous)
+        XCTAssertEqual(chosen.chapterTitle, "a")
+        XCTAssertEqual(progress.entries["U/b"]?.page, 0)
+        chosen.close()
+
+        // A key can still reach a closed reader.
+        let closed = await readingVolumes([("V/a", 1), ("V/b", 1), ("V/c", 1)], from: "V/a")
+        closed.close()
+        for _ in 1...2 { closed.turn(.next) }
+        XCTAssertEqual(closed.chapterTitle, "c")
+        XCTAssertNil(progress.entries["V/b"])
+    }
+
+    /// A save on its way when the reader turns into a volume was meant for
+    /// the one before.
+    func testAVolumeIsSavedOnlyAfterItsOwnDelay() async throws {
+        func arrivedWithASaveOnItsWay() async throws -> ReaderSession {
+            progress.mergeRemote(path: "S/b", page: 5, total: 9, ts: 1000)
+            let s = await readingVolumes([("S/a", 2), ("S/b", 9)], from: "S/a")
+            s.goTo(page: 0, animated: false)
+            s.flush()
+            s.turn(.next)
+            try await Task.sleep(for: .milliseconds(300))
+            return s
+        }
+        let held = try await arrivedWithASaveOnItsWay()
+        drag(held, over: [2])
+        XCTAssertEqual(held.chapterTitle, "b")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(progress.entries["S/b"]?.page, 5, "the finger still holds it")
+        held.engineDidChangeSpread(1, userInitiated: true)
+        held.engineDidSettle(on: 1)
+        held.close()
+        XCTAssertEqual(progress.entries["S/b"]?.ts, 1000)
+
+        let s = try await arrivedWithASaveOnItsWay()
+        let arrival = ContinuousClock.now
+        s.turn(.next)
+        await waitUntil(timeout: 10) { progress.entries["S/b"]?.page == 0 }
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - arrival, .milliseconds(500))
+        s.close()
+    }
+
+    /// The volume gone to is the one being read, also when the last page of
+    /// the one before is saved by then and its own page was stored earlier.
+    func testTheVolumeTurnedIntoIsTheNewest() async throws {
+        let ways: [(String, (ReaderSession) -> Void)] = [
+            ("a tap", { $0.turn(.next) }),
+            ("a swipe", { [unowned self] in swipe($0, over: 3) }),
+            ("a swipe that does not land", { [unowned self] in drag($0, over: [3]) }),
+            ("a button", { $0.goToNextChapter() }),
+            ("a look first", { for intent in [TapIntent.next, .previous, .next] { $0.turn(intent) } }),
+        ]
+        for (n, (way, goOn)) in ways.enumerated() {
+            let (a, b) = ("S\(n)/a", "S\(n)/b")
+            let base = 10_000 * (n + 1)
+            progress.mergeRemote(path: b, page: 0, total: 2, ts: base)
+            progress.nowMs = { base + 100 }
+            let s = await readingVolumes([(a, 3), (b, 2)], from: a)
+            s.turn(.next)
+            s.turn(.next)
+            s.flush()
+            XCTAssertEqual(progress.lastRead?.path, a, way)
+            goOn(s)
+            XCTAssertEqual(s.chapterTitle, "b", way)
+            XCTAssertEqual(progress.entries[a]?.ts, base + 100, "\(way): saved before")
+            s.close()
+            XCTAssertEqual(progress.lastRead?.path, b, way)
+            XCTAssertEqual(progress.entries[b]?.page, 0, way)
+        }
+
+        // Into b and back: a is read now. A finger that turned back has not
+        // turned a page.
+        let looks: [(String, isTurn: Bool, (ReaderSession) -> Void)] = [
+            ("taps", true, { $0.turn(.next); $0.turn(.previous) }),
+            ("one finger", false, { [unowned self] in swipe($0, over: 3, 2) }),
+        ]
+        for (n, (way, isTurn, look)) in looks.enumerated() {
+            let (a, b) = ("T\(n)/a", "T\(n)/b")
+            let base = 100_000 * (n + 1)
+            progress.mergeRemote(path: a, page: 2, total: 3, ts: base)
+            progress.mergeRemote(path: b, page: 1, total: 2, ts: base + 100)
+            progress.nowMs = { base + 200 }
+            let s = await readingVolumes([(a, 3), (b, 2)], from: a)
+            look(s)
+            XCTAssertEqual(s.counterText, "3 / 3", way)
+            s.close()
+            XCTAssertEqual(progress.lastRead?.path, isTurn ? a : b, way)
+            XCTAssertEqual(progress.entries[b]?.ts, base + 100, way)
+        }
+    }
+
     /// The reader goes by itself where another device went on: nobody has
     /// read the volume it had opened.
     func testAVolumeLeftForNewsIsNotRead() async throws {
@@ -1647,6 +1815,31 @@ final class ReaderSessionTests: XCTestCase {
         let last = StubURLProtocol.requests.last { $0.request.httpMethod == "PUT" }
         XCTAssertEqual(StubURLProtocol.decodedBody(last)?["ts"] as? Int,
                        progress.entries["Lib/Series/ch1"]?.ts)
+    }
+
+    /// Another device reads on in the chapter gone to: going back leaves its
+    /// record as it came.
+    func testGoingBackLeavesNewsOfTheChapterItLeaves() async throws {
+        let (ch1, ch2) = ("Lib/Series/ch1", "Lib/Series/ch2")
+        progress.nowMs = { 1500 }
+        let s = try await reading(ch1)
+        s.turn(.next)
+        s.flush()
+        progress.mergeRemote(path: ch2, page: 1, total: 2, ts: 2000)
+        s.followElsewhere()
+        progress.nowMs = { 2500 }
+        s.turn(.previous)
+        s.flush()
+        XCTAssertEqual(progress.entries[ch2]?.page, 0)
+        XCTAssertEqual(progress.entries[ch2]?.ts, 2500)
+
+        progress.mergeRemote(path: ch2, page: 1, total: 2, ts: 3000)
+        s.goBack()
+        XCTAssertEqual(s.chapterTitle, "ch1")
+        s.close()
+        XCTAssertEqual(progress.entries[ch2]?.page, 1)
+        XCTAssertEqual(progress.entries[ch2]?.ts, 3000)
+        XCTAssertEqual(progress.lastRead?.path, ch1)
     }
 
     /// The same between two books, saved without waiting for the close.
