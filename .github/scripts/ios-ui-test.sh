@@ -411,6 +411,10 @@ if ! inject BookqUITests BOOKQ_UI_TEST_SERVER_URL "$SERVER_URL"; then
   fi
   echo "WARN: env injection failed; UI tests use default $SERVER_URL"
 fi
+# The system copies what it logs about every connection to the console. A slow
+# runner fell 30 seconds behind with that, and until it had caught up the app
+# stood still wherever it had something to log: requests timed out.
+inject BookqTests OS_ACTIVITY_MODE disable || echo "WARN: the system's log stays on the console"
 # Without its address LibraryTests is skipped, which would look like a pass.
 if [ -n "$MESSY_SERVER_URL" ]; then
   for target in BookqTests BookqUITests; do

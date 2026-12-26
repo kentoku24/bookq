@@ -28,6 +28,7 @@ import UIKit
     @Test(arguments: [CGSize(width: 1920, height: 1080), CGSize(width: 1024, height: 768)])
     func allOfAStripPassesByOnBothScreens(_ screen: CGSize) {
         let s = session(book([20_000, 1200]), at: 0)
+        defer { s.close(); account.close() }
         let hand = FaceView(frame: CGRect(origin: .zero, size: phone))
         hand.other = screen
         hand.show(s.leaf, s, zoom: 1)
@@ -79,6 +80,7 @@ import UIKit
 
     @Test func comingBackToAStripComesBackToTheSameLines() {
         let s = session(book([1200, 20_000, 1200, 20_000, 1200]), at: 1)
+        defer { s.close(); account.close() }
         s.sank(to: 0.4, in: s.leaf)
         // Something is looked up further on, with a turn there.
         s.jump(to: Spot(book: Self.path, page: 4))
@@ -94,6 +96,7 @@ import UIKit
 
     @Test func aVolumeMayTurnOutShorterThanItSeemed() {
         let s = session(book([1200, 1200, 1200, 1200], complete: false), at: 3)
+        defer { s.close(); account.close() }
         s.turned(to: s.leaf(after: s.leaf)!, forward: true)
         #expect(s.leaf.isEnd)
         s.arrived(book([1200, 1200]))
@@ -122,7 +125,7 @@ import UIKit
         }
         let s = ReadingSession(account: account, work: Work(id: "短い話", title: "短い話", books: books),
                                spot: Spot(book: books[0].path, page: 0))
-        defer { s.close() }
+        defer { s.close(); account.close() }
         func look() async throws {
             _ = s.wants()
             let near = s.nearby()
@@ -181,6 +184,7 @@ import UIKit
 
     @Test func whoeverReadsAloudKnowsAtOnceHowFarDownItIs() async throws {
         let s = session(book([20_000, 1200]), at: 0), listener = Listener()
+        defer { s.close(); account.close() }
         s.sank(to: 0.3, in: s.leaf)
         let p = PagerView(session: s, pictures: Pictures(originals: account.originals), previews: account.previews, tone: .white)
         p.delegate = listener
