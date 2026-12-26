@@ -81,6 +81,7 @@ final class ReaderPreferences {
         case paper
         case shade
         case haptics
+        case trimsMargins
     }
 
     static func defaultsKey(_ key: Key) -> String {
@@ -129,6 +130,11 @@ final class ReaderPreferences {
     var haptics = true {
         didSet { persist(haptics, .haptics) }
     }
+    /// The blank margin of a page is cut off, as far as is usual for its
+    /// volume (`PageTrim`).
+    var trimsMargins = true {
+        didSet { persist(trimsMargins, .trimsMargins) }
+    }
 
     @ObservationIgnored private let defaults: UserDefaults
     /// True while `init` restores stored values. Under `@Observable` the
@@ -159,6 +165,7 @@ final class ReaderPreferences {
         if let v = storedBool(.pageTurnAnimation) { pageTurnAnimation = v }
         if let v = storedBool(.landscapePeek) { landscapePeek = v }
         if let v = storedBool(.haptics) { haptics = v }
+        if let v = storedBool(.trimsMargins) { trimsMargins = v }
         restoring = false
     }
 

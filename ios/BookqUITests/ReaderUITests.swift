@@ -742,6 +742,38 @@ final class ReaderUITests: XCTestCase {
         expectCounter("1 / 3")
     }
 
+    func testTrimMarginsSettingSurvivesRelaunch() throws {
+        try startOver()
+        openVol1Reader()
+        let toggle = app.switches["readerPrefTrimsMargins"]
+        func openSettings() {
+            let button = app.buttons["readerSettingsBtn"]
+            if !button.exists { tap(atX: 0.5) }
+            app.assertExists(button, within: 10)
+            button.tap()
+            let sheet = element("readerSettings")
+            app.assertExists(sheet, within: 10)
+            for _ in 0..<4 where !(toggle.exists && toggle.isHittable) { sheet.swipeUp() }
+            app.assertExists(toggle, within: 5, "no margin setting in the sheet")
+        }
+        openSettings()
+        XCTAssertEqual(toggle.label, "余白を詰める")
+        XCTAssertEqual(toggle.value as? String, "1")
+        // The element is the whole row; the switch itself lies inside it.
+        let knob = toggle.switches.firstMatch
+        (knob.exists ? knob : toggle).tap()
+        let off = app.switches.matching(NSPredicate(
+            format: "identifier == %@ AND value == '0'", "readerPrefTrimsMargins")).firstMatch
+        app.assertExists(off, within: 10, "the margin setting did not turn off")
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app comes up in the book that was being read.
+        if !counter.waitForExistence(timeout: 20) { openVol1Reader() }
+        openSettings()
+        XCTAssertEqual(toggle.value as? String, "0")
+    }
+
     /// Review DC_kwDOU81-HM4BOHJA reported that a pinch-out from 1× does
     /// not zoom. A real two-finger pinch must zoom the spread; the pager
     /// announces "拡大中" in its accessibility value while zoomed.

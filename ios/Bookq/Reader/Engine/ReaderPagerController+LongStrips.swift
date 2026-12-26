@@ -11,6 +11,10 @@ extension ReaderPagerController: LongStripViewDelegate {
         session.work?.longStrip(inSpread: s) != nil
     }
 
+    var isLongStripMoving: Bool {
+        currentStripView.map { $0.isMoving || $0.isStepping } ?? false
+    }
+
     func scrollStrip(to offset: CGFloat, animated: Bool) {
         if let view = currentStripView,
            view.scroll(to: offset, animated: animated && !isReduceMotionEnabled()) {

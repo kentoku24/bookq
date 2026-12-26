@@ -1,10 +1,9 @@
 import BookqCore
 import UIKit
 
-/// One slot of the paging strip: 1–2 pages fitted into the slot with
-/// `ReaderWork.spreadFit` (shared height, width = ar × h, 5 pt gap) and
-/// centred. In right-to-left books the spread's first page sits on the
-/// right, as on paper.
+/// One slot of the paging strip: 1–2 pages, lying to each other as the
+/// session says (`ReaderSession.placement`), centred. In right-to-left books
+/// the spread's first page sits on the right, as on paper.
 ///
 /// The slot is wider than the visible page area by `horizontalInset` on
 /// each side — the gutter between neighbouring spreads while swiping, or
@@ -16,6 +15,7 @@ final class SpreadView: UIView {
         var spread: Int
         var pages: [Int]
         var aspectRatios: [CGFloat]
+        var placement: SpreadPlacement?
         var requests: [ImageRequest?]
         /// Page numbers inside the chapter, for a page that does not load.
         var pageNumbers: [Int] = []
@@ -24,16 +24,17 @@ final class SpreadView: UIView {
     }
 
     struct Style: Equatable {
-        var direction: ReadingDirection
         var horizontalInset: CGFloat
         var frameColor: UIColor
+        var displayScale: CGFloat
     }
 
     private(set) var spreadIndex = -1
     private(set) var pages: [Int] = []
     private var aspectRatios: [CGFloat] = []
-    private var style = Style(direction: .rightToLeft, horizontalInset: 0,
-                              frameColor: UIColor(white: 0.12, alpha: 1))
+    private var placement: SpreadPlacement?
+    private var style = Style(horizontalInset: 0, frameColor: UIColor(white: 0.12, alpha: 1),
+                              displayScale: 1)
     private var pageViews: [PageImageView] = []
     private(set) var stripView: LongStripView?
 
@@ -66,6 +67,7 @@ final class SpreadView: UIView {
         spreadIndex = content.spread
         pages = content.pages
         aspectRatios = content.aspectRatios
+        placement = content.placement
         self.style = style
         let shown = content.strip == nil ? pages.count : 0
         while pageViews.count < shown {
@@ -130,12 +132,6 @@ final class SpreadView: UIView {
                        onAspectRatio: onAspectRatio)
     }
 
-    func updateAspectRatios(_ ratios: [CGFloat]) {
-        guard ratios.count == pages.count, ratios != aspectRatios else { return }
-        aspectRatios = ratios
-        setNeedsLayout()
-    }
-
     func setFrameColor(_ color: UIColor) {
         style.frameColor = color
         for view in pageViews { view.frameColor = color }
@@ -189,6 +185,11 @@ final class SpreadView: UIView {
         pageViews.compactMap(\.failureNote) + [stripView?.failureNote].compactMap { $0 }
     }
 
+    func tellsFailure(ofPage page: Int) -> Bool {
+        guard let i = pages.firstIndex(of: page) else { return false }
+        return pageViews[safe: i]?.isShowingFailure ?? (stripView?.failureNote != nil)
+    }
+
     /// Re-request every failed page (VoiceOver's 再読み込み action).
     func retryFailedPages() -> Bool {
         var any = stripView?.retry() ?? false
@@ -205,30 +206,27 @@ final class SpreadView: UIView {
         spreadIndex = -1
         pages = []
         aspectRatios = []
+        placement = nil
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let box = bounds.insetBy(dx: style.horizontalInset, dy: 0)
         stripView?.frame = box
-        guard box.width > 0, box.height > 0, !pageViews.isEmpty,
-              aspectRatios.count == pageViews.count else { return }
-        let scale = max(traitCollection.displayScale, 1)
-        let gap = ReaderSession.pageGap(scale: scale)
-        let fit = ReaderWork.spreadFit(ars: aspectRatios, gap: gap, in: box.size)
-        func align(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
-        var x = box.minX + (box.width - fit.width) / 2
-        let y = align(box.minY + (box.height - fit.height) / 2)
-        let height = align(fit.height)
-        // Left-to-right placement order: manga puts the first page right.
-        let order = style.direction == .rightToLeft
-            ? Array(pageViews.indices.reversed()) : Array(pageViews.indices)
-        for i in order {
-            let width = aspectRatios[i] * fit.height
-            let minX = align(x)
-            pageViews[i].frame = CGRect(x: minX, y: y, width: align(x + width) - minX,
-                                        height: height)
-            x += width + gap
+        guard let placement, placement.pages.count == pageViews.count else { return }
+        // The box, not this view, begins on a whole pixel of the screen.
+        let x = box.minX + Self.margin(beside: placement.size.width, in: box.width,
+                                       scale: style.displayScale)
+        let y = box.minY + Self.margin(beside: placement.size.height, in: box.height,
+                                       scale: style.displayScale)
+        for (view, page) in zip(pageViews, placement.pages) {
+            view.frame = page.frame.offsetBy(dx: x, dy: y)
         }
+    }
+
+    /// Where something `length` long begins to lie in the middle of `whole`:
+    /// on a whole pixel, or every pixel of a page would be drawn across two.
+    static func margin(beside length: CGFloat, in whole: CGFloat, scale: CGFloat) -> CGFloat {
+        ((whole - length) / 2 * scale).rounded() / scale
     }
 }
