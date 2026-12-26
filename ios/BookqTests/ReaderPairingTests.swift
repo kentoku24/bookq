@@ -248,14 +248,20 @@ final class ReaderPairingTests: XCTestCase {
         XCTAssertEqual(current(waiting), [4, 5])
 
         // The picture itself, later; the server took it for a plain page.
-        let decoded = await open("Plain", in: app)
+        let engine = Engine()
+        let decoded = await open("Plain", in: app, engine: engine)
         decoded.goTo(page: 4, animated: false)
         XCTAssertEqual(pairs(decoded), [[0], [1, 2], [3, 4], [5]])
+        engine.reloads = []
         decoded.pageDidLoad(3, aspectRatio: wide.width / wide.height)
         let isRegrouped = await eventually { self.pairs(decoded) == alone }
         XCTAssertTrue(isRegrouped, "\(pairs(decoded))")
         XCTAssertEqual(current(decoded), [4, 5])
         XCTAssertEqual(decoded.currentIdx, 4)
+        // The next one of its shape is no news.
+        decoded.pageDidLoad(3, aspectRatio: wide.width / wide.height)
+        await settle(0.1)
+        XCTAssertEqual(engine.reloads, [decoded.currentSpread])
 
         // What was decoded in an earlier reading.
         app.pipeline.recordPixelSize(

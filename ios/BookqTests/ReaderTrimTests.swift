@@ -723,6 +723,60 @@ final class ReaderTrimTests: XCTestCase {
         }
     }
 
+    /// The facts tell the margins and the pairs. Neither is on screen before
+    /// the other, and both wait for the end of a zoom.
+    func testPairsAndMarginsChangeInOneStep() async throws {
+        var volume = PreviewServer.Volume("Book", pages: 9)
+        volume.sizes = Dictionary(uniqueKeysWithValues: (0..<9).map { ($0, Self.pageSize) })
+        volume.trim = [0.08, 0.06, 0.08, 0.06]
+        // Right-hand pages have even indices.
+        for page in 1..<9 { volume.leans[page] = page.isMultiple(of: 2) ? 1.5 : -1.5 }
+        let (server, app) = launch([volume], facts: .unfinished)
+        server.set("/view/Book", .image(TestPicture.fields(size: Self.pageSize)))
+        app.progress.record(path: "Book", page: 3, total: 9)
+        let reading = try await open(server, app)
+        let session = reading.session, controller = reading.controller
+        reading.resize(to: Self.landscape)
+        func shown() -> [Int] { session.work?.spreads[safe: session.currentSpread] ?? [] }
+        let cut = PageCrop(x: 0, y: 0.048, width: 1, height: 0.904)
+        let isUp = await eventually(within: 20) { shown().allSatisfy(reading.isDrawn) }
+        XCTAssertTrue(isUp)
+        XCTAssertEqual(shown(), [3, 4])
+        assert(session.pageRequest(3)?.target.crop, is: .whole)
+
+        controller.zoomScrollView.setZoomScale(3, animated: false)
+        XCTAssertTrue(session.isZoomed)
+        server.answerFacts(.complete)
+        let isKnown = await eventually { session.isLayoutWaiting }
+        XCTAssertTrue(isKnown)
+        await settle(0.1)
+        XCTAssertEqual(shown(), [3, 4])
+        assert(session.pageRequest(3)?.target.crop, is: .whole, "magnified")
+        XCTAssertTrue(session.isZoomed)
+
+        // Whatever the screen shows on the way is either one or the other.
+        controller.resetZoom(animated: false)
+        var steps: [String] = []
+        let hasChanged = await eventually(within: 20) {
+            let isCut = session.pageRequest(3)?.target.crop != .whole
+            let step = "\(shown()) \(isCut)"
+            if steps.last != step { steps.append(step) }
+            return shown() == [2, 3] && shown().allSatisfy(reading.isDrawn)
+        }
+        XCTAssertTrue(hasChanged)
+        XCTAssertEqual(steps, ["[3, 4] false", "[2, 3] true"])
+        XCTAssertEqual(session.currentIdx, 3)
+        for page in shown() {
+            assert(session.pageRequest(page)?.target.crop, is: cut, "page \(page)")
+            try assertToThePixel(page, in: reading, CGSize(width: 863, height: 1170), "page \(page)")
+        }
+        // The one that stands alone now is as large as those in pairs.
+        XCTAssertEqual(session.work?.spreads[1], [1])
+        let alone = try XCTUnwrap(session.placement(ofSpread: 1, in: Self.landscape)?.pages.first)
+        XCTAssertEqual(alone.frame.height, 390, accuracy: 0.001)
+        XCTAssertEqual(alone.crop.y, cut.y, accuracy: 1e-6)
+    }
+
     /// Nor does a page change its size while it is being turned.
     func testAPageBeingTurnedKeepsItsMargins() async throws {
         let (server, app) = launch()

@@ -76,10 +76,10 @@ extension ReaderSession {
         regroup()
     }
 
-    /// The pages lie by what is known and set now. Only `regroup`
-    /// calls this once a page has been seen: then nothing is under way that
-    /// would be torn away, and frames, pictures, prefetch and the place on a
-    /// long strip change together. Whether anything did.
+    /// The pages lie by what is known and set now. Only `regroup` calls this
+    /// once a page has been seen: then nothing is under way that would be torn
+    /// away, and frames, pictures, prefetch and the place on a long strip
+    /// change together. Whether anything did.
     @discardableResult
     func adoptMargins() -> Bool {
         guard trims.isWaiting else { return false }
