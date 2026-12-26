@@ -50,6 +50,8 @@ enum UITestSupport {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
+            // Its fade can leave XCTest waiting before every tap.
+            "-uitestNoStatusBarFade",
         ] + (reset ? ["-uitestReset"] : []) + extraArguments
         app.launch()
     }
