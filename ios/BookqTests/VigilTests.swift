@@ -1,4 +1,5 @@
 import BookqCore
+import os
 import SwiftUI
 import UIKit
 import XCTest
@@ -68,21 +69,32 @@ final class VigilTests: XCTestCase {
                      darken: { device.shades.append(($0, $1)) })
     }
 
-    /// A 9-page book on page 1.
-    private func openBook(_ vigil: Vigil, fromStart: Bool = true) async -> ReaderSession {
-        let tree = [TreeNode(name: "Book", type: "folder", children: (0..<9).map {
-            TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
-        })]
+    /// A 9-page book on page 1; `Lib/Series` has three chapters (`ch0` to
+    /// `ch2`) of three pages each.
+    private func openBook(_ vigil: Vigil, fromStart: Bool = true, path: String = "Book",
+                          notes: ReaderNotesStore? = nil,
+                          fetch: (@Sendable (URL, String?) async throws -> ImageFetchResult)? = nil) async -> ReaderSession {
+        func folder(_ name: String, pages: Int) -> TreeNode {
+            TreeNode(name: name, type: "folder", children: (0..<pages).map {
+                TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
+            })
+        }
+        let tree = [folder("Book", pages: 9),
+                    TreeNode(name: "Lib", type: "folder", children: [
+                        TreeNode(name: "Series", type: "folder",
+                                 children: (0..<3).map { folder("ch\($0)", pages: 3) })])]
+        let pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("images"),
+                                     memoryLimitBytes: 8 * 1024 * 1024, aspectRatioFile: nil)
+        if let fetch {
+            pipeline.configure(ImagePipeline.Configuration(scope: Self.scope, fetch: fetch))
+        }
         let session = ReaderSession(
-            path: "Book",
+            path: path,
             deps: .init(api: StubURLProtocol.api(), tree: tree, progress: progress,
                         offline: OfflineStore(apiProvider: { nil },
                                               root: root.appendingPathComponent("offline")),
-                        originalImages: false, external: nil,
-                        pipeline: ImagePipeline(diskRoot: root.appendingPathComponent("images"),
-                                                memoryLimitBytes: 8 * 1024 * 1024,
-                                                aspectRatioFile: nil),
-                        brightness: { 1 }, vigil: vigil),
+                        originalImages: false, external: nil, pipeline: pipeline,
+                        brightness: { 1 }, vigil: vigil, notes: notes),
             prefs: prefs, startFromBeginning: fromStart)
         sessions.append(session)
         await session.load(viewport: CGSize(width: 390, height: 844))
@@ -204,6 +216,25 @@ final class VigilTests: XCTestCase {
         XCTAssertEqual(session.currentIdx, 0)
     }
 
+    /// What it only offers waits for a tap, and in the dark for two.
+    func testTheFirstTapOnAnOfferOnlyWakes() async throws {
+        let vigil = makeVigil()
+        let session = await openBook(vigil, fromStart: false)
+        progress.mergeRemote(path: "Book", page: 4, total: 9, ts: 1000)
+        XCTAssertEqual(session.currentIdx, 4)
+        await pass(300, until: vigil)
+        progress.mergeRemote(path: "Book", page: 6, total: 9, ts: 2000)
+        XCTAssertEqual(session.elsewhere?.place.page, 6)
+        XCTAssertTrue(vigil.isAsleep, "the offer woke the screen")
+
+        session.followElsewhere()
+        XCTAssertFalse(vigil.isAsleep)
+        XCTAssertEqual(session.currentIdx, 4, "what woke the screen followed the offer, too")
+        XCTAssertNotNil(session.elsewhere, "the offer is gone")
+        session.followElsewhere()
+        XCTAssertEqual(session.currentIdx, 6)
+    }
+
     private func press(_ input: String, on pager: ReaderPagerController) throws {
         let command = try XCTUnwrap(pager.keyCommands?.first {
             $0.input == input && $0.modifierFlags.isEmpty
@@ -279,6 +310,154 @@ final class VigilTests: XCTestCase {
         }
         element.accessibilityIncrement()
         XCTAssertEqual(session.currentIdx, 4)
+    }
+
+    /// The same for 「再読み込み」, on a page that failed.
+    func testTheFirstReloadOnlyWakes() async throws {
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        let vigil = makeVigil()
+        let session = await openBook(vigil) { url, _ in
+            if url.lastPathComponent == "p00.jpg" { asked.withLock { $0 += 1 } }
+            throw APIError.status(500)
+        }
+        let pager = ReaderPagerController(session: session, onClose: {})
+        defer { pager.teardown() }
+        pager.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        pager.view.layoutIfNeeded()
+        let reload = try XCTUnwrap(pager.pagerScrollView.accessibilityCustomActions?
+            .first { $0.name == "再読み込み" })
+        let hasFailed = await eventually {
+            pager.pagerScrollView.accessibilityValue?.contains("読み込めませんでした") == true
+        }
+        XCTAssertTrue(hasFailed, pager.pagerScrollView.accessibilityValue ?? "no value")
+        let before = asked.withLock { $0 }
+        XCTAssertGreaterThan(before, 0)
+
+        await pass(300, until: vigil)
+        _ = reload.actionHandler?(reload)
+        XCTAssertFalse(vigil.isAsleep)
+        await settle()
+        XCTAssertEqual(asked.withLock { $0 }, before, "what woke the screen asked for the page, too")
+        _ = reload.actionHandler?(reload)
+        let isAsked = await eventually { asked.withLock { $0 } > before }
+        XCTAssertTrue(isAsked)
+    }
+
+    /// All that VoiceOver can work beside the page: the panel, its drawer,
+    /// the page list, the cards and the settings. A control added to them is
+    /// tried here as well.
+    func testTheFirstCommandOnAnyControlOnlyWakes() async throws {
+        let spoken = try SpokenControls()
+        defer { spoken.end() }
+        let vigil = makeVigil()
+        let notes = ReaderNotesStore(scopeProvider: { Self.scope })
+        defer { UserDefaults.standard.removeObject(forKey: ReaderNotesStore.storageKey(scope: Self.scope)) }
+        let session = await openBook(vigil, path: "Lib/Series/ch1", notes: notes)
+        let external = ExternalDisplayStore()
+        external.markAccessoryPresented()
+        var taps: [String] = []
+        func tap(_ name: String) -> () -> Void { { taps.append(name) } }
+
+        /// As it is before each command on `screen`.
+        func reset(_ screen: String) {
+            taps = []
+            session.goTo(page: 4, animated: false)
+            session.overviewPresented = screen == "page list"
+            session.settingsPresented = screen == "settings"
+            if session.openDrawer == nil { session.toggleDrawer(.light) }
+            if session.isSpreadBookmarked { session.toggleBookmark() }
+            external.userEnabled = true
+            session.setPaper(.white)
+            session.setShade(0.5)
+            session.setDirection(.rightToLeft)
+            session.setBackground(.black)
+            session.setLandscapeSpread(false)
+            session.setLandscapePeek(true)
+            prefs.tapForwardLeft = true
+            prefs.pageTurnAnimation = true
+            prefs.haptics = true
+        }
+        /// Everything a control can change.
+        func state() -> [String] {
+            taps + ["\(session.currentIdx)", "\(session.overviewPresented)",
+                    "\(session.settingsPresented)", "\(session.openDrawer as Any)",
+                    "\(session.isSpreadBookmarked)", "\(external.userEnabled)",
+                    "\(prefs.paper)", "\(prefs.shade)", "\(prefs.direction)",
+                    "\(prefs.background)", "\(prefs.landscapeSpread)", "\(prefs.landscapePeek)",
+                    "\(prefs.tapForwardLeft)", "\(prefs.pageTurnAnimation)", "\(prefs.haptics)"]
+        }
+
+        let portrait = CGSize(width: 390, height: 844), landscape = CGSize(width: 844, height: 390)
+        let screens: [(name: String, size: CGSize, view: AnyView, controls: Set<String>)] = [
+            ("panel", portrait,
+             AnyView(ReaderChrome(session: session, onClose: tap("close"))),
+             ["閉じる", "ページ一覧", "しおり", "外部ディスプレイに表示", "明るさ", "読書設定",
+              "前の章", "次の章", "ページ位置", "自動", "白", "生成り", "夜", "さらに暗く"]),
+            ("panel, landscape", landscape,
+             AnyView(ReaderChrome(session: session, onClose: tap("close"))), ["見開き表示"]),
+            ("page list", portrait, AnyView(OverviewView(session: session)),
+             ["しおりだけ", "閉じる", "1 ページ", "3 ページ"]),
+            ("end card", portrait,
+             AnyView(ReaderEndCard(workTitle: "Series", onRestart: tap("restart"),
+                                   onClose: tap("close"), onDismiss: {})),
+             ["閉じる", "最初から読む"]),
+            ("failure", portrait,
+             AnyView(ReaderMessageCard(systemImage: "xmark", symbolColor: .red, title: "", message: nil,
+                                       closeIdentifier: "close", onClose: tap("close"),
+                                       retry: tap("retry"))),
+             ["閉じる", "再試行"]),
+            ("settings", portrait, AnyView(ReaderSettingsSheet(session: session)),
+             ["完了", "左から右", "左タップで次へ", "見開き表示", "単ページで前後のページを見せる",
+              "ページめくりのアニメーション", "触覚フィードバック", "グレー"]),
+        ]
+        for screen in screens {
+            session.viewportChanged(screen.size)
+            reset(screen.name)
+            let window = UIWindow(windowScene: try appScene())
+            window.frame = CGRect(origin: .zero, size: screen.size)
+            window.rootViewController = UIHostingController(
+                rootView: screen.view.environmentObject(external).environment(vigil))
+            window.isHidden = false
+            windows.append(window)
+            func controls() -> [SpokenElement] { spoken.controls(in: window) }
+            let isUp = await eventually {
+                screen.controls.isSubset(of: controls().compactMap(\.label))
+            }
+            XCTAssertTrue(isUp, "\(screen.name): \(controls().map(\.label))")
+            // A card takes no tap at first (`TapBurstGuard`).
+            await settle(0.6)
+
+            func names() -> [String] { controls().compactMap { $0.identifier ?? $0.label } }
+            /// With what the controls say of themselves.
+            func all() -> [String] {
+                state() + controls().map {
+                    "\($0.label ?? "") \($0.object.accessibilityValue ?? "") \($0.traits.rawValue)"
+                }
+            }
+            for name in names() {
+                let what = "\(screen.name): \(name)"
+                func control() throws -> SpokenElement {
+                    try XCTUnwrap(controls().first { ($0.identifier ?? $0.label) == name }, what)
+                }
+                reset(screen.name)
+                await settle(0.05)
+                let isSelected = try control().traits.contains(.selected)
+                let before = all()
+                await pass(300, until: vigil)
+                spoken.use(try control())
+                XCTAssertFalse(vigil.isAsleep, "\(what) does not wake")
+                await settle(0.05)
+                XCTAssertEqual(all(), before, "\(what) did more than wake")
+
+                // Awake, it does what it is there for.
+                spoken.use(try control())
+                if !isSelected {
+                    let acted = await eventually { all() != before }
+                    XCTAssertTrue(acted, "\(what) does nothing")
+                }
+            }
+            window.isHidden = true
+        }
     }
 
     func testTheShadeTakesTouchesOnlyWhileAsleep() async throws {
@@ -522,6 +701,98 @@ final class VigilTests: XCTestCase {
         XCTAssertTrue(dark, "a window did not follow the slider")
     }
 
+    /// Without the zoom from a tile (Reduce Motion, the book opened at
+    /// launch, no tile to grow from) the reader is a plain cover. It is
+    /// watched all the same, even where the shelf is taken out of the window
+    /// below it, as UIKit does under a full screen of its own.
+    func testAReaderThatTakesTheShelfAwayIsWatchedToo() async throws {
+        let scene = try appScene()
+        let before = shades(in: scene)
+        let shade = ReaderPreferences.shared.shade
+        defer { ReaderPreferences.shared.shade = shade }
+        ReaderPreferences.shared.shade = 0
+        let opener = Opener()
+        let window = UIWindow(windowScene: scene)
+        let shelf = UIHostingController(rootView: Shelf(opener: opener))
+        window.rootViewController = shelf
+        window.makeKeyAndVisible()
+        windows.append(window)
+        func shadesHere() -> [ShadeWindow] {
+            shades(in: scene).filter { one in !before.contains { $0 === one } }
+        }
+        func watchers() -> [UIGestureRecognizer] {
+            window.gestureRecognizers?.filter { $0 is TouchWatcher } ?? []
+        }
+        let came = await eventually { shadesHere().count == 1 && watchers().count == 1 }
+        XCTAssertTrue(came)
+        let first = try XCTUnwrap(shadesHere().first)
+
+        func check(_ what: String) async throws {
+            XCTAssertEqual(watchers().count, 1, "\(what): touches are not seen")
+            XCTAssertEqual(shadesHere().count, 1, "\(what): nothing to darken with")
+            XCTAssertTrue(shadesHere().first === first, what)
+            // The reader has the slider, and the shade has to follow it.
+            for (value, darkness) in [(1.0, 0.7), (0.0, 0.0)] {
+                ReaderPreferences.shared.shade = value
+                let followed = await eventually {
+                    abs((first.rootViewController?.view.alpha ?? -1) - darkness) < 0.01
+                }
+                XCTAssertTrue(followed, "\(what): the shade does not follow the slider")
+            }
+        }
+        try await check("shelf")
+
+        opener.isOpen = true
+        let covered = await eventually { opener.vigil != nil && shelf.presentedViewController != nil }
+        XCTAssertTrue(covered)
+        await settle(1)
+        XCTAssertTrue(opener.vigil === first.vigil, "the reader has another vigil than the shade")
+        try await check("a cover without the zoom")
+        opener.isOpen = false
+        let uncovered = await eventually { shelf.presentedViewController == nil }
+        XCTAssertTrue(uncovered)
+        try await check("back from it")
+
+        let reader = UIViewController()
+        reader.modalPresentationStyle = .fullScreen
+        shelf.present(reader, animated: false)
+        let taken = await eventually { shelf.view.window == nil }
+        XCTAssertTrue(taken, "the shelf is still in the window")
+        try await check("the shelf is out of the window")
+        shelf.dismiss(animated: false)
+        let back = await eventually { shelf.view.window === window }
+        XCTAssertTrue(back)
+        try await check("back in the window")
+
+        // With the window goes what was on it.
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+
+    @Observable
+    final class Opener {
+        var isOpen = false
+        /// What the reader finds in its environment.
+        var vigil: Vigil?
+    }
+
+    private struct Shelf: View {
+        @Bindable var opener: Opener
+
+        var body: some View {
+            Color.gray
+                .fullScreenCover(isPresented: $opener.isOpen) { Reader(opener: opener) }
+                .modifier(WindowVigil())
+        }
+
+        struct Reader: View {
+            let opener: Opener
+            @Environment(Vigil.self) private var vigil: Vigil?
+
+            var body: some View { Color.black.onAppear { opener.vigil = vigil } }
+        }
+    }
+
     func testTheOldKeepScreenOnValueIsIgnored() async throws {
         defaults.set(false, forKey: "bookq.reader.keepScreenOn")
         prefs = ReaderPreferences(defaults: defaults)
@@ -590,6 +861,37 @@ final class VigilTests: XCTestCase {
         let returned = await eventually { !statusBar.isStatusBarHidden }
         XCTAssertTrue(returned, "no bar on the shelf after the full screen")
         XCTAssertFalse(root.prefersHomeIndicatorAutoHidden)
+    }
+
+    /// The shared reader itself asks for both, and lets go of both.
+    func testACutPairHidesTheSystemsBars() async throws {
+        PairBench.stubHTTP()
+        let bench = await PairBench.open()
+        defer { bench.tearDown() }
+        try await bench.startReading(as: .follower)
+        let vigil = makeVigil()
+        bench.show(under: vigil)
+        await settle()
+        XCTAssertFalse(vigil.hidesStatusBar)
+        XCTAssertFalse(vigil.hidesHomeIndicator)
+
+        for _ in 0..<2 {
+            await bench.cut()
+            let black = await eventually { vigil.hidesStatusBar && vigil.hidesHomeIndicator }
+            XCTAssertTrue(black, "the system's bars stay on the black screen")
+            // The page that is gone has nothing to say any more.
+            await settle(0.5)
+            XCTAssertTrue(vigil.hidesStatusBar)
+            XCTAssertTrue(vigil.hidesHomeIndicator)
+
+            await bench.pass(1)
+            try await bench.acceptResume()
+            let back = await eventually { !vigil.hidesStatusBar && !vigil.hidesHomeIndicator }
+            XCTAssertTrue(back, "the bars did not come back with the page")
+            await settle(0.5)
+            XCTAssertFalse(vigil.hidesStatusBar)
+            XCTAssertFalse(vigil.hidesHomeIndicator)
+        }
     }
 
     @Observable

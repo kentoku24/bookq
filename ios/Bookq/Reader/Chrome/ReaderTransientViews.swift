@@ -40,7 +40,10 @@ struct ReaderTransientLayer: View {
                 ReaderEndCard(workTitle: session.workTitle,
                               onRestart: { session.restartFromBeginning() },
                               onClose: onClose,
-                              onDismiss: { session.dismissEndCard() })
+                              onDismiss: {
+                                  // VoiceOver's escape comes without a touch.
+                                  if !session.spentOnWaking() { session.dismissEndCard() }
+                              })
                     .transition(reduceMotion
                                 ? .opacity
                                 : .opacity.combined(with: .scale(scale: 0.96)))
@@ -180,7 +183,7 @@ struct ReaderEndCard: View {
                 }
             }
             VStack(spacing: 8) {
-                Button { tapped(onClose) } label: {
+                WakingButton { tapped(onClose) } label: {
                     Text("閉じる")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Color.black)
@@ -188,7 +191,7 @@ struct ReaderEndCard: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("readerEndCloseBtn")
-                Button { tapped(onRestart) } label: {
+                WakingButton { tapped(onRestart) } label: {
                     Label("最初から読む", systemImage: "arrow.counterclockwise")
                         .font(.body.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -243,7 +246,7 @@ struct ReaderMessageCard: View {
                 }
             }
             HStack(spacing: 10) {
-                Button(action: onClose) {
+                WakingButton(action: onClose) {
                     Text("閉じる")
                         .font(.body.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -252,7 +255,7 @@ struct ReaderMessageCard: View {
                 .tint(Color.primary)
                 .accessibilityIdentifier(closeIdentifier)
                 if let retry {
-                    Button(action: retry) {
+                    WakingButton(action: retry) {
                         Label("再試行", systemImage: "arrow.clockwise")
                             .font(.body.weight(.semibold))
                             .foregroundStyle(Color.black)

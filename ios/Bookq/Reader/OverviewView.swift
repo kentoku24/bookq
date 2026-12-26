@@ -90,7 +90,7 @@ struct OverviewView: View {
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
-            Button { marksOnly.toggle() } label: {
+            WakingButton { marksOnly.toggle() } label: {
                 Text(marksOnly ? "すべて" : "しおりだけ")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(marksOnly ? Theme.accent : .white)
@@ -219,7 +219,7 @@ struct OverviewView: View {
         let number = session.chapterLocalPageNumber(ofPage: page)
         let ar = Self.usableAspectRatio(session.aspectRatio(ofPage: page))
         let frame = RoundedRectangle(cornerRadius: 4, style: .continuous)
-        return Button {
+        return WakingButton {
             jump(to: page)
         } label: {
             VStack(spacing: 4) {

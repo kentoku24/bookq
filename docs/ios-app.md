@@ -247,7 +247,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore`、`PreviewStore`（巻の全ページの小さな絵） |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
-| `Shade/` | `Vigil`（読んでいる人がいるかの見張り）、`WindowVigil`（窓ごとに 1 つ持たせる）、`IdleTimer`（端末の自動消灯）、`ShadeWindow`（アプリ全体に重ねる黒い窓）、`TouchWatcher`（触り始めを見張りに知らせる）。下の「暗い部屋」 |
+| `Shade/` | `Vigil`（読んでいる人がいるかの見張り）、`WindowVigil`（窓ごとに 1 つ持たせる）、`IdleTimer`（端末の自動消灯）、`ShadeWindow`（アプリ全体に重ねる黒い窓）、`TouchWatcher`（触り始めを見張りに知らせる）、`WakingButton`（暗い間の最初の操作では起こすだけのボタン）。下の「暗い部屋」 |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 | `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
 
@@ -567,19 +567,25 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （`PaperTint.swift`）。段階は `ImageRequest.tone` で頼み、メモリのデコードも段階ごとに分かれる
   （別の段階の絵は代わりに出さない。棚の表紙のように元の色の小さな絵しか無いときは、
   紙の色を付けてから仮の画像にする。`ImagePipeline.cachedPlaceholder`。サーバーの小さな絵も
-  同じで、`PreviewStore` は白いまま持ち、出すときに付ける。`ReaderSession.onPaper`）。
+  同じで、`PreviewStore` は白いまま持ち、出すときに付ける。色を付けた絵は元の白い絵と一緒に消え、
+  メモリ警告でも手放す。`PaperPrints`）。仮の画像が出ている間に紙が変わると、新しい紙の色の
+  サムネイル、白いサムネイル、サーバーの小さな絵の順に探して付け直す（`PageImageView`）。
   バイト列は 1 つのままなので、段階が変わっても取り直さない。
   付くのはリーダーの中の絵（ページ・ページ一覧・スクラバーの吹き出し）だけで、棚の表紙・
   「続きを読む」・外部ディスプレイ・ペア読書は 0 のまま。
 - **さらに暗く**: `ShadeWindow` がステータスバーと警告（`VisibilityAlert` の窓）より上に黒い窓を
   重ね、アプリ全体を覆う。濃さは `Shade`（BookqCore）が決める（普段は値 × 0.7）。
-  `RootView` に付けた `WindowVigil` が、場面ごとに 1 つずつ付ける。一番上の窓なので、ステータスバーとホームインジケータの出し入れは、
+  `RootView` に付けた `WindowVigil` が、場面ごとに 1 つずつ付ける。全画面表示が棚を窓から外しても
+  付いたままにする（iOS 27 の `fullScreenCover` は外さないが、UIKit の全画面表示は外す）。一番上の窓なので、ステータスバーとホームインジケータの出し入れは、
   この窓が下の画面に代わって答える（ペア読書は `statusBarHiddenUnderShade` で伝える。
   接続が切れて真っ黒にする間は、ホームインジケータも隠す）。
 - **見張り**: 1 人で読む画面が開いている間、`Vigil` が画面を点けたままにする。300 秒のあいだ
   触り・キー・ページめくりのどれも無ければ、4 秒かけて濃さ 0.86 まで暗くし、端末の自動消灯を
   許す。起こした触りは、指が全部離れるまで暗幕の窓が受け取り、下の画面には届かない。
-  起こしたキーと VoiceOver の操作も何もしない（`ReaderSession.spentOnWaking`）。警告が出て
+  起こしたキーと VoiceOver の操作も何もしない。ページャーは `ReaderSession.spentOnWaking` で、
+  パネル・ページ一覧・カード・設定のボタンと値は `WakingButton`・`Binding.wakingFirst` で
+  確かめる（リーダーに操作を足すときはこれを使う。使わないと
+  `VigilTests/testTheFirstCommandOnAnyControlOnlyWakes` が落ちる）。警告が出て
   いても、暗い間のキーは下のリーダーが受け、起きてから警告に戻す。別の端末の続きへひとりでに
   移ったときは、起こさず、300 秒も数え直さない。リーダーを閉じると `isIdleTimerDisabled` は開く前の値に戻る。見張りは窓ごとに別で（iPad では 2 つの窓に本を
   並べられる）、起きて読んでいる窓が 1 つでもあれば端末は消灯しない。最後の本が閉じるか、

@@ -211,6 +211,25 @@ final class ReaderPaperTests: XCTestCase {
             urls.count >= count && urls.allSatisfy { !levels($0).isEmpty }
         }
 
+        // What the server made small to stand in for a page. The store keeps
+        // it white; the reader prints it.
+        let whitePage = Self.png([.white], width: 240, height: 348)
+        let server = PreviewServer([.init("Book", pages: 9)])
+        server.start()
+        server.answerPreviews { _, _ in
+            .init(status: 200, body: TestPicture.pack(Array(repeating: whitePage, count: 9)))
+        }
+        let app = PreviewHarness(server, device: root.appendingPathComponent("previews"))
+        app.prefs.paper = .night
+        let (reader, _) = try await app.openReader("Book")
+        let decoded = await eventually { reader.previewImage(ofPage: 1) != nil }
+        XCTAssertTrue(decoded)
+        assert(try pixel(reader.previewImage(ofPage: 1)), is: [130, 113, 89, 255], "preview")
+        assert(try pixel(app.previews.image(ofLeaf: "Book", name: "p01.jpg")),
+               is: [255, 255, 255, 255], "as the server sent it")
+        app.end()
+        StubURLProtocol.reset()
+
         // The reader: the page, the ones fetched ahead, the bubble, the list.
         serve()
         prefs.paper = .night
@@ -393,6 +412,36 @@ final class ReaderPaperTests: XCTestCase {
     }
 
     // MARK: - Changing over
+
+    /// The cover that stands in goes along when the paper changes before
+    /// the page is there: nothing else would, for as long as that takes.
+    func testACoverStandingInFollowsThePaper() async throws {
+        let png = Self.png([.white])
+        let fetched = OSAllocatedUnfairLock(initialState: 0)
+        let pipeline = pipeline { url, _ in
+            fetched.withLock { $0 += 1 }
+            while !url.path.hasPrefix("/thumb/") { try await Task.sleep(nanoseconds: 5_000_000) }
+            return .data(png, etag: nil)
+        }
+        let cover = StubURLProtocol.api().thumbURL(folder: "Book", name: "p00.jpg", w: 400)
+        _ = try await pipeline.image(ImageRequest(url: cover, target: .fit(width: 384, height: 384)))
+
+        brightness = 0.05
+        let (session, controller) = try await openReader(pages: 1, pipeline: pipeline)
+        let view = try pageView(showing: 0, session: session, in: controller)
+        assert(try pixel(view.displayedImage), is: [106, 91, 70])
+        let isAsked = await eventually { fetched.withLock { $0 } == 2 }
+        XCTAssertTrue(isAsked)
+
+        for (paper, colour) in [(ReaderPaper.night, [130, 113, 89]), (.white, [255, 255, 255]),
+                                (.night, [130, 113, 89])] {
+            session.setPaper(paper)
+            controller.view.layoutIfNeeded()
+            XCTAssertTrue(view.showsPlaceholder, "\(paper): an empty frame")
+            assert(try pixel(view.displayedImage), is: colour, "\(paper)")
+        }
+        XCTAssertEqual(fetched.withLock { $0 }, 2, "something was fetched for it")
+    }
 
     func testABrightnessChangeRedrawsTheShownPage() async throws {
         let png = Self.png([.white])

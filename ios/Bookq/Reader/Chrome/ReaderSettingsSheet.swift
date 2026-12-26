@@ -20,7 +20,7 @@ struct ReaderSettingsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完了") { session.settingsPresented = false }
+                    WakingButton("完了") { session.settingsPresented = false }
                         .accessibilityIdentifier("readerSettingsDone")
                 }
             }
@@ -51,6 +51,8 @@ struct ReaderPreferencesSections: View {
     init(session: ReaderSession? = nil) {
         self.session = session
     }
+
+    @Environment(Vigil.self) private var vigil: Vigil?
 
     private var prefs: ReaderPreferences {
         session?.prefs ?? ReaderPreferences.shared
@@ -120,7 +122,7 @@ struct ReaderPreferencesSections: View {
     private func binding(_ keyPath: ReferenceWritableKeyPath<ReaderPreferences, Bool>) -> Binding<Bool> {
         let prefs = prefs
         return Binding(get: { prefs[keyPath: keyPath] },
-                       set: { prefs[keyPath: keyPath] = $0 })
+                       set: { prefs[keyPath: keyPath] = $0 }).wakingFirst(vigil)
     }
 
     private var directionBinding: Binding<ReadingDirection> {
@@ -129,7 +131,7 @@ struct ReaderPreferencesSections: View {
         return Binding(get: { prefs.direction },
                        set: { d in
                            if let session { session.setDirection(d) } else { prefs.applyDirection(d) }
-                       })
+                       }).wakingFirst(vigil)
     }
 
     private var landscapeSpreadBinding: Binding<Bool> {
@@ -138,7 +140,7 @@ struct ReaderPreferencesSections: View {
         return Binding(get: { prefs.landscapeSpread },
                        set: { on in
                            if let session { session.setLandscapeSpread(on) } else { prefs.landscapeSpread = on }
-                       })
+                       }).wakingFirst(vigil)
     }
 
     private var landscapePeekBinding: Binding<Bool> {
@@ -147,7 +149,7 @@ struct ReaderPreferencesSections: View {
         return Binding(get: { prefs.landscapePeek },
                        set: { on in
                            if let session { session.setLandscapePeek(on) } else { prefs.landscapePeek = on }
-                       })
+                       }).wakingFirst(vigil)
     }
 
     private var backgroundBinding: Binding<ReaderBackground> {
@@ -156,6 +158,6 @@ struct ReaderPreferencesSections: View {
         return Binding(get: { prefs.background },
                        set: { bg in
                            if let session { session.setBackground(bg) } else { prefs.background = bg }
-                       })
+                       }).wakingFirst(vigil)
     }
 }

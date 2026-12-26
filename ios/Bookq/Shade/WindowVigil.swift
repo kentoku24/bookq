@@ -25,6 +25,7 @@ private struct ShadeInstaller: UIViewRepresentable {
 
     func makeUIView(context: Context) -> Probe { Probe(vigil: vigil) }
     func updateUIView(_ view: Probe, context: Context) {}
+    static func dismantleUIView(_ view: Probe, coordinator: ()) { view.end() }
 
     final class Probe: UIView {
         private let vigil: Vigil
@@ -43,15 +44,23 @@ private struct ShadeInstaller: UIViewRepresentable {
             fatalError("Probe is created in code only")
         }
 
+        /// A full screen above can take the view out of its window. UIKit's
+        /// own does; SwiftUI's cover does not on iOS 27, but nothing promises
+        /// that. Both stay on the window then: the reader needs them.
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            guard let window, window !== watcher.view, let scene = window.windowScene else { return }
             // Off the last window first, or a scene could end up with two.
+            end()
+            window.addGestureRecognizer(watcher)
+            shade = ShadeWindow(in: scene, vigil: vigil)
+        }
+
+        /// The app's root goes away.
+        func end() {
             watcher.view?.removeGestureRecognizer(watcher)
             shade?.isHidden = true
             shade = nil
-            guard let window, let scene = window.windowScene else { return }
-            window.addGestureRecognizer(watcher)
-            shade = ShadeWindow(in: scene, vigil: vigil)
         }
     }
 }

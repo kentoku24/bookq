@@ -8,6 +8,8 @@ struct ReaderLightDrawer: View {
     let session: ReaderSession
     let low: Bool
 
+    @Environment(Vigil.self) private var vigil: Vigil?
+
     private static let paperTitle = "紙"
     private static let shadeTitle = "さらに暗く"
 
@@ -44,10 +46,10 @@ struct ReaderLightDrawer: View {
     }
 
     private var paper: Binding<ReaderPaper> {
-        Binding(get: { session.prefs.paper }, set: { session.setPaper($0) })
+        Binding(get: { session.prefs.paper }, set: { session.setPaper($0) }).wakingFirst(vigil)
     }
 
     private var shade: Binding<Double> {
-        Binding(get: { session.prefs.shade }, set: { session.setShade($0) })
+        Binding(get: { session.prefs.shade }, set: { session.setShade($0) }).wakingFirst(vigil)
     }
 }

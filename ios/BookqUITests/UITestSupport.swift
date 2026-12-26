@@ -81,9 +81,24 @@ enum Display {
     static func waitForDark(comparedTo before: Double, within seconds: TimeInterval,
                             _ message: String, file: StaticString = #filePath,
                             line: UInt = #line) throws {
+        try wait(until: { $0 <= before / 2 }, before, within: seconds, message, file, line)
+    }
+
+    /// Waits until it is brighter than that again.
+    @MainActor
+    static func waitForLight(comparedTo before: Double, within seconds: TimeInterval,
+                             _ message: String, file: StaticString = #filePath,
+                             line: UInt = #line) throws {
+        try wait(until: { $0 > before / 2 }, before, within: seconds, message, file, line)
+    }
+
+    @MainActor
+    private static func wait(until isSo: (Double) -> Bool, _ before: Double,
+                             within seconds: TimeInterval, _ message: String,
+                             _ file: StaticString, _ line: UInt) throws {
         let end = Date().addingTimeInterval(seconds)
         var now = try luminance(file: file, line: line)
-        while now > before / 2 {
+        while !isSo(now) {
             guard Date() < end else {
                 return XCTFail("\(message): \(now), \(before) before", file: file, line: line)
             }

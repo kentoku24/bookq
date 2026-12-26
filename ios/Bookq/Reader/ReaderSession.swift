@@ -184,10 +184,7 @@ final class ReaderSession {
     @ObservationIgnored private(set) var hasStartedLoading = false
     @ObservationIgnored private var closed = false
     @ObservationIgnored private var brightnessObserver: (any NSObjectProtocol)?
-    /// By the picture they were made from, and gone with it.
-    @ObservationIgnored private let printedPreviews = NSMapTable<UIImage, UIImage>(
-        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
-    @ObservationIgnored private var printedTone = Tone.white
+    @ObservationIgnored private let prints = PaperPrints()
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
     /// Prefetch submissions are chained so a newer window can never be
@@ -436,19 +433,9 @@ final class ReaderSession {
         plainPreview(ofPage: idx).map(onPaper)
     }
 
-    /// A preview (`plainPreview`) in the colours of the paper. They are
-    /// small enough for the main thread, and each is made once.
+    /// A preview (`plainPreview`) in the colours of the paper.
     func onPaper(_ preview: UIImage) -> UIImage {
-        guard tone != .white else { return preview }
-        if printedTone != tone {
-            printedTone = tone
-            printedPreviews.removeAllObjects()
-        }
-        if let printed = printedPreviews.object(forKey: preview) { return printed }
-        let printed = DecodedImage(image: preview, sourcePixelSize: preview.size)
-            .printed(on: tone).image
-        printedPreviews.setObject(printed, forKey: preview)
-        return printed
+        prints.print(of: preview, on: tone)
     }
 
     /// The preview as the server made it: on white.

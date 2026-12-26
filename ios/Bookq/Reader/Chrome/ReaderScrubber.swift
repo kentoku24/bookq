@@ -21,6 +21,7 @@ struct ReaderScrubber: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(Vigil.self) private var vigil: Vigil?
     /// Value under the finger; nil when idle. GestureState so a cancelled
     /// drag (system interruption) cannot leave a stale bubble behind.
     @GestureState private var dragValue: Int? = nil
@@ -76,7 +77,7 @@ struct ReaderScrubber: View {
         }
         .accessibilityRepresentation {
             Slider(value: Binding(get: { Double(session.sliderValue) },
-                                  set: { commit(Int($0.rounded())) }),
+                                  set: { commit(Int($0.rounded())) }).wakingFirst(vigil),
                    in: 0...Double(maxValue), step: 1) {
                 Text(ReaderControl.scrubber.label)
             }

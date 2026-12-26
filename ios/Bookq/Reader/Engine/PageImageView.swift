@@ -78,8 +78,8 @@ final class PageImageView: UIView {
     private(set) var showsPlaceholder = false
     /// That rendition is the volume's preview.
     private(set) var showsPreview = false
-    /// The paper it was put up on.
-    private var previewTone = Tone.white
+    /// The paper the thumbnail or the preview was put up on.
+    private var placeholderTone = Tone.white
     private var loadTask: Task<Void, Never>?
     private var spinnerTask: Task<Void, Never>?
     /// How the last load ended, if not with the page.
@@ -110,6 +110,10 @@ final class PageImageView: UIView {
     var hasSpinner: Bool { spinnerTask != nil || spinner.isAnimating }
     /// Something should tell that the page is still on its way.
     private var wantsSpinner: Bool { shownURL == nil || (showsPlaceholder && !showsPreview) }
+    /// The placeholder on screen is on the paper before.
+    private var isPlaceholderStale: Bool {
+        showsPlaceholder && request.map { $0.tone != placeholderTone } == true
+    }
     /// The overlay in words, for VoiceOver.
     var failureNote: String? {
         shownFailure.map { failure in
@@ -263,11 +267,10 @@ final class PageImageView: UIView {
     }
 
     /// Previews became ready: fills a frame that has nothing to show, and
-    /// replaces a preview still on the paper before. Any other image that is
-    /// up stays.
+    /// replaces a placeholder still on the paper before. Any other image that
+    /// is up stays.
     func previewArrived() {
-        guard let request, shownURL == nil || (showsPreview && previewTone != request.tone),
-              let preview = preview?() else { return }
+        guard let request, shownURL == nil || isPlaceholderStale, let preview = preview?() else { return }
         spinnerTask?.cancel()
         spinnerTask = nil
         spinner.stopAnimating()
@@ -325,13 +328,12 @@ final class PageImageView: UIView {
         if shownURL != base.url || showsPlaceholder {
             if let standIn = pipeline.cachedAnySize(for: base.url, on: base.tone) {
                 present(standIn, url: base.url, fade: false)
-            } else if shownURL != base.url || showsPreview,
-                      let thumbnail = pipeline.cachedPlaceholder(forPage: base.url,
-                                                                 on: base.tone) {
-                presentPlaceholder(thumbnail.image, url: base.url)
-            } else if shownURL != base.url || showsPreview, let preview = preview?() {
-                // One that is up already may be on another paper.
-                presentPlaceholder(preview, url: base.url, isPreview: true)
+            } else if shownURL != base.url || showsPreview || isPlaceholderStale {
+                if let thumbnail = pipeline.cachedPlaceholder(forPage: base.url, on: base.tone) {
+                    presentPlaceholder(thumbnail.image, url: base.url)
+                } else if let preview = preview?() {
+                    presentPlaceholder(preview, url: base.url, isPreview: true)
+                }
             }
         }
         if wantsSpinner { scheduleSpinner() }
@@ -403,7 +405,7 @@ final class PageImageView: UIView {
         shownURL = url
         showsPlaceholder = true
         showsPreview = isPreview
-        previewTone = request?.tone ?? .white
+        placeholderTone = request?.tone ?? .white
         fitImage()
         applyFrameColor()
     }

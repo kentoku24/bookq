@@ -166,7 +166,7 @@ struct ReaderPanel: View {
 
     private func icon(_ control: ReaderControl, _ systemName: String, isOn: Bool = false,
                       action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        WakingButton(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 17, weight: .semibold))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -202,7 +202,7 @@ struct ReaderPanel: View {
     private func chapterButton(_ control: ReaderControl, enabled: Bool, low: Bool,
                                action: @escaping () -> Void) -> some View {
         let isLeft = (control == .nextChapter) == (session.prefs.direction == .rightToLeft)
-        return Button(action: action) {
+        return WakingButton(action: action) {
             HStack(spacing: ReaderPanelText.arrowSpacing) {
                 if isLeft { Image(systemName: "chevron.left") }
                 if !bareArrows(low) { Text(control.label) }
