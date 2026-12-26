@@ -343,7 +343,14 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertTrue(isReady, what)
             let had = view.pieces.compactMapValues(\.displayedImage)
             let start = try XCTUnwrap(view.content).offset
+            let seen = try XCTUnwrap(view.content).layout.piecesSeen(at: start)
             step()
+            XCTAssertNotNil(view.scrollView.layer.animationKeys(), "\(what): it did not slide")
+            for index in seen {
+                XCTAssertNotNil(had[index], what)
+                XCTAssertIdentical(view.pieces[index]?.displayedImage, had[index],
+                                   "\(what): piece \(index) was still on screen")
+            }
             let content = try XCTUnwrap(view.content)
             XCTAssertNotEqual(content.offset, start, what)
             let kept = content.layout.piecesKept(at: content.offset)

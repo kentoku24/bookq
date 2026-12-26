@@ -257,8 +257,10 @@ final class LongStripView: UIView {
             updatePieces()
             return
         }
+        // Steps made in one go: nothing of the first was drawn yet, and the
+        // page is still seen where that one set out.
         let shown = shownOffset
-        stepOrigin = shown
+        if stepOrigin == nil || abs(shown - self.offset) > 0.5 { stepOrigin = shown }
         stepCount += 1
         let count = stepCount
         content?.offset = offset
