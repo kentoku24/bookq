@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import SwiftUI
 
 /// Reader entry point. Builds the `ReaderSession` once from the
@@ -63,7 +64,8 @@ extension ReaderSession.Dependencies {
             },
             fullTitle: { [weak model] in WorkTitle.full($0, in: model?.library) },
             openBook: { [weak model] in model?.openBook($0) == true },
-            notes: model.notes)
+            notes: model.notes,
+            notices: model.notices.eraseToAnyPublisher())
     }
 }
 
