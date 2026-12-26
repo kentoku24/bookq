@@ -32,13 +32,15 @@ extension ReaderPagerController: LongStripViewDelegate {
         for s in spreadViews.keys { placeStrip(inSpread: s) }
     }
 
-    func placeStrip(inSpread s: Int) {
+    /// `isCalled`: the session has given the page its place just now. That
+    /// outweighs the finger that has it, or its glide.
+    func placeStrip(inSpread s: Int, isCalled: Bool = false) {
         guard let strip = spreadViews[s]?.stripView, let page = strip.content?.page,
               let offset = session.strips.offset(ofPage: page) else { return }
-        if page == session.currentIdx {
+        if page == session.currentIdx, !(isCalled && strip.isMoving) {
             strip.settle(at: offset)
         } else {
-            // Nobody has it in hand any more, even if it still glides.
+            // Nobody has it in hand, or is to have it any longer.
             strip.scroll(to: offset, animated: false)
         }
     }

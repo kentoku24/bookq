@@ -275,7 +275,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             && !isReduceMotionEnabled() && !isStripHeld
         // Seen from the first frame of the turn. The other strips wait for
         // its end: they may be in sight, too.
-        placeStrip(inSpread: spread)
+        placeStrip(inSpread: spread, isCalled: true)
         guard animate else {
             jump(to: spread, reports: animated)
             return

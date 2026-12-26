@@ -1092,6 +1092,28 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(isPanning, [false, true], "the finger still has it")
     }
 
+    /// Home and End reach a page that still glides, and stop it there.
+    func testHomeAndEndStopAGlide() async throws {
+        for (name, page, key, end) in Self.endKeys {
+            depths.keep(0.5, leaf: name, page: Self.name(page))
+            readElsewhere(page, of: 3, at: 1000, in: name)
+            let (session, controller) = try await open([Self.strip, Self.plain, Self.strip], as: name)
+            let view = try XCTUnwrap(controller.currentStripView)
+            XCTAssertEqual(position(controller), 3015, name)
+            var stops: [CGFloat] = []
+            let stop: @convention(block) (AnyObject, CGPoint, Bool) -> Void = { _, place, _ in
+                stops.append(place.y)
+            }
+            try pretend(view.scrollView, [(#selector(UIScrollView.setContentOffset(_:animated:)), stop)]) {
+                try pretend(view.scrollView, decelerating: true) { key(session) }
+            }
+            XCTAssertEqual(stops.first, 3015, "\(name): it was not stopped")
+            XCTAssertEqual(position(controller), end, name)
+            XCTAssertEqual(session.strips.offset(ofPage: page), end, name)
+            closeAll()
+        }
+    }
+
     /// UIKit takes a finger that slips a little as it taps for a drag, and
     /// one that stopped the page, and tells of both only as they lift. The
     /// step has set out by then, and goes on.
