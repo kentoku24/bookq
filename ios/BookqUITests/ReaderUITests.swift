@@ -629,6 +629,15 @@ final class ReaderUITests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         XCTAssertTrue(endFace.exists, "the burst closed the book")
 
+        // A pinch whose one finger stays where a tap would lead on.
+        try Fingers(touches: [
+            .init(from: edge, to: nil, down: 0, up: 0.3),
+            .init(from: CGPoint(x: app.frame.width * 0.75, y: edge.y),
+                  to: CGPoint(x: app.frame.width * 0.35, y: edge.y), down: 0.02, up: 0.28),
+        ]).perform()
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertTrue(endFace.exists, "a pinch closed the book")
+
         app.swipeLeft()
         app.assertGone(endFace, within: 10, "a swipe did not lead back to the page")
         expectCounter("1 / 1")
@@ -673,6 +682,18 @@ final class ReaderUITests: XCTestCase {
         app.assertExists(endFace, within: 10, "no end face after the last volume")
         XCTAssertTrue(endFace.label.contains("第3巻.zipまで読みました"), endFace.label)
         XCTAssertTrue(endFace.label.contains("第4巻.zipはファイルが壊れていて開けません"), endFace.label)
+
+        // Two thumbs back, one down before the other has lifted: the face goes
+        // with the first tap, the page with the second.
+        func thumb(_ y: CGFloat) -> CGPoint {
+            CGPoint(x: app.frame.width * 0.95, y: app.frame.height * y)
+        }
+        try Fingers(touches: [
+            .init(from: thumb(0.4), to: nil, down: 0, up: 0.08),
+            .init(from: thumb(0.6), to: nil, down: 0.04, up: 0.24),
+        ]).perform()
+        app.assertGone(endFace, within: 10, "the taps did not lead back")
+        expectCounter("1 / 2")
     }
 
     /// Web commit rule (`PagerStrip.releaseSpread`): a slow drag of about a

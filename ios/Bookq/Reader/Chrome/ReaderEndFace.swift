@@ -21,14 +21,11 @@ struct ReaderEndLayer: View {
             .animation(slides ? .smooth(duration: 0.3) : nil, value: session.endReached)
             .environment(\.colorScheme, session.chromeColorScheme)
             // It does not slide along: a finger would be measured against a
-            // face that is still on its way, and tap in another zone.
-            if let ending = session.ending {
-                ReaderEndElement(session: session, words: ending.lines.joined(separator: "。"))
-                    .ignoresSafeArea()
-                    .transition(.identity)
-                    .onAppear { AccessibilityNotification.ScreenChanged().post() }
-                    .onDisappear { AccessibilityNotification.ScreenChanged().post() }
-            }
+            // face that is still on its way, and tap in another zone. Nor does
+            // it go with the face: of two overlapping taps the second would be
+            // lost.
+            ReaderEndElement(session: session, words: session.ending?.lines.joined(separator: "。"))
+                .ignoresSafeArea()
         }
     }
 }
@@ -75,15 +72,17 @@ private struct ReaderEndFace: View {
     }
 }
 
-/// What the face has for fingers and for VoiceOver.
+/// What the face has for fingers and for VoiceOver. Without a face, `words` is
+/// nil and nothing reaches it.
 private struct ReaderEndElement: UIViewRepresentable {
     let session: ReaderSession
-    let words: String
+    let words: String?
 
     func makeUIView(context: Context) -> ElementView { ElementView(session: session) }
 
     func updateUIView(_ view: ElementView, context: Context) {
-        view.accessibilityLabel = words
+        view.session = session
+        view.words = words
     }
 
     /// One element, turned from the way the pager is (`PagerScrollView`), down
@@ -91,7 +90,17 @@ private struct ReaderEndElement: UIViewRepresentable {
     /// pager's: of two drumming thumbs none may be missed, or the drumming
     /// would seem to pause (`ReaderEnd`).
     final class ElementView: UIView, UIGestureRecognizerDelegate {
-        private let session: ReaderSession
+        var session: ReaderSession
+        var words: String? {
+            didSet {
+                guard words != oldValue else { return }
+                accessibilityLabel = words
+                accessibilityIdentifier = words.map { _ in "readerEndFace" }
+                isAccessibilityElement = words != nil
+                guard (words == nil) != (oldValue == nil) else { return }
+                UIAccessibility.post(notification: .screenChanged, argument: nil)
+            }
+        }
         private let tapRecognizer = FingerTapRecognizer()
         private let panRecognizer = UIPanGestureRecognizer()
         private let pinchRecognizer = UIPinchGestureRecognizer()
@@ -107,12 +116,11 @@ private struct ReaderEndElement: UIViewRepresentable {
                 recognizer.delegate = self
                 addGestureRecognizer(recognizer)
             }
-            isAccessibilityElement = true
-            accessibilityIdentifier = "readerEndFace"
             accessibilityTraits = [.staticText, .adjustable]
             accessibilityCustomActions = [
-                UIAccessibilityCustomAction(name: "メニューの表示切替") { _ in
+                UIAccessibilityCustomAction(name: "メニューの表示切替") { [weak self] _ in
                     MainActor.assumeIsolated {
+                        guard let session = self?.session else { return false }
                         if !session.spentOnWaking() { session.toggleChrome() }
                         return true
                     }
@@ -122,6 +130,12 @@ private struct ReaderEndElement: UIViewRepresentable {
 
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+        /// Only asked as a finger lands: one that was there before the face
+        /// went stays to its end.
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            session.endReached && super.point(inside: point, with: event)
+        }
 
         /// The zones of the page. The middle one shows the controls.
         private func tapped(landed: CGPoint, lifted: CGPoint) {
