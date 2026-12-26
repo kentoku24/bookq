@@ -1017,6 +1017,8 @@ final class ReaderSession {
               atOnce || engine?.isMoving != true else { return }
         let rebuilt = regrouped(old)
         show(rebuilt, at: page ?? currentIdx, isChosen: page != nil)
+        // A turn still under way ends with the old layout.
+        strips.settle()
         if rebuilt.spreads != old.spreads
             || rebuilt.evidence.direction != old.evidence.direction {
             engine?.reloadLayout(scrollTo: currentSpread)
@@ -1732,8 +1734,7 @@ final class ReaderSession {
         if noted.regrouped, work.showsChapterEnd(at: page) {
             return stored.isFinished || isNews && stored.ts != noted.chosenAt
         }
-        return isNews || noted.regrouped
-            || stored.page != position.page || stored.total != position.total
+        return isNews || stored.page != position.page || stored.total != position.total
     }
 
     // MARK: - Other devices

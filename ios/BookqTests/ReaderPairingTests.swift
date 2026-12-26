@@ -69,7 +69,8 @@ final class ReaderPairingTests: XCTestCase {
 
     /// `isThere`: which chapters the shelf has by now, to read on into.
     private func open(_ path: String, in app: PreviewHarness, engine: Engine? = nil,
-                      external: ExternalDisplayStore? = nil, isFromStart: Bool = false,
+                      external: ExternalDisplayStore? = nil, depths: StripDepthStore? = nil,
+                      isFromStart: Bool = false,
                       isThere: ((String) -> Bool)? = nil,
                       on screen: CGSize = landscape) async -> ReaderSession {
         let tree = app.tree()
@@ -78,7 +79,7 @@ final class ReaderPairingTests: XCTestCase {
             deps: .init(api: app.api, tree: tree, progress: app.progress,
                         offline: app.offline, originalImages: false, external: external,
                         pipeline: app.pipeline,
-                        bookFacts: app.facts, notes: notes,
+                        bookFacts: app.facts, stripDepths: depths, notes: notes,
                         readingOrder: { path in
                             isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
                         }),
@@ -345,6 +346,78 @@ final class ReaderPairingTests: XCTestCase {
         // Nothing new came up: the turn goes on.
         let further = await reading(2, then: "p01", turning: .next)
         XCTAssertEqual(further, [3, 4])
+    }
+
+    /// How deep a long page was read is kept while other pages pair up anew,
+    /// also one that was left in a turn that has not landed yet. Once the new
+    /// pairs are on screen, that turn is over.
+    func testOtherPairsKeepTheDepthOfALongPage() async throws {
+        let server = PreviewServer([.init("S/V", chapters: [("S/V/1", 3), ("S/V/2", 5)])])
+        server.start()
+        withoutFacts()
+        let app = launch(server)
+        let depths = StripDepthStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suiteName)),
+                                     scope: app.scope)
+        func note() -> Double? { depths.depth(leaf: "S/V/1", page: "p02.jpg") }
+        let engine = Engine()
+        let session = await open("S/V/1", in: app, engine: engine, depths: depths)
+        func turn(_ intent: TapIntent, pastStrip: Bool = false, lands: Bool = true) {
+            session.turn(intent, pastStrip: pastStrip)
+            if lands { session.engineDidSettle(on: session.currentSpread) }
+        }
+        session.pageDidLoad(2, aspectRatio: 0.07)
+        let isFound = await eventually { session.work?.longStrips == [2] }
+        XCTAssertTrue(isFound)
+        turn(.next)
+        turn(.next)
+        turn(.next)
+        XCTAssertEqual(session.currentIdx, 2)
+        session.flush()
+        let depth = try XCTUnwrap(note())
+        XCTAssertGreaterThan(depth, 0)
+
+        // Two fingers, one after the other; the corrections come in between.
+        XCTAssertEqual(pairs(session), [[0, 1], [2], [3, 4], [5, 6], [7]])
+        engine.isMoving = true
+        session.engineWillBeginDragging()
+        session.engineDidChangeSpread(2, userInitiated: true)
+        pin(["S/V/1/p00": .apart, "S/V/2/p01": .together])
+        session.engineWillBeginDragging()
+        XCTAssertEqual(note(), depth)
+        session.engineDidChangeSpread(3, userInitiated: true)
+        XCTAssertEqual(pairs(session), [[0, 1], [2], [3, 4], [5, 6], [7]])
+        session.engineDidSettle(on: 3)
+        XCTAssertEqual(pairs(session), [[0], [1], [2], [3], [4, 5], [6, 7]])
+        XCTAssertEqual(current(session), [4, 5])
+        XCTAssertEqual(note(), depth)
+        XCTAssertTrue(try entry("S/V/1", in: app).isFinished)
+
+        // The new pairs cut the slide short. From there the way back leads to
+        // the end of the long page, as from any page after it.
+        engine.isMoving = false
+        turn(.previous)
+        turn(.previous)
+        XCTAssertEqual(session.currentIdx, 2)
+        let end = try XCTUnwrap(session.strips.depth)
+        XCTAssertGreaterThan(end, depth)
+        let regroupings: [(String, () throws -> Void)] = [
+            ("a pair", { try self.choose("1ページと2ページを組む", in: session) }),
+            ("the direction", { session.setDirection(.leftToRight) }),
+        ]
+        for (what, regroup) in regroupings {
+            turn(.previous)
+            // Read by now, not only looked into.
+            session.flush()
+            let left = try XCTUnwrap(session.strips.depth)
+            XCTAssertLessThan(left, end, what)
+            turn(.next, pastStrip: true, lands: false)
+            XCTAssertEqual(note(), left, what)
+            try regroup()
+            XCTAssertEqual(note(), left, what)
+            turn(.previous)
+            XCTAssertEqual(session.currentIdx, 2, what)
+            XCTAssertEqual(session.strips.depth, end, what)
+        }
     }
 
     // MARK: - The reader's word
@@ -690,7 +763,9 @@ final class ReaderPairingTests: XCTestCase {
         await app.keepFacts("S/V")
         pin(["S/V/1/p00": .together, "S/V/2/p00": .together])
         var hasCome = false
-        let session = await open("S/V/1", in: app, isThere: { $0 != "S/V/2" || hasCome })
+        // It never tells of a landing: this is how the pages slide in.
+        let session = await open("S/V/1", in: app, engine: Engine(),
+                                 isThere: { $0 != "S/V/2" || hasCome })
         XCTAssertEqual(pairs(session), [[0, 1], [2]])
         session.turn(.next)
         hasCome = true

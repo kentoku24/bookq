@@ -255,27 +255,26 @@ final class ReaderPagerControllerTests: XCTestCase {
             window.isHidden = false
             defer { window.isHidden = true }
             window.layoutIfNeeded()
-            for (intent, touched, gone) in [(TapIntent.next, "readerEndFace", "none"),
-                                            (.previous, "floor", "readerEndFace")] {
+            session.turn(.next)
+            await waitUntil { self.view("readerEndFace", in: window) != nil }
+            let face = try XCTUnwrap(view("readerEndFace", in: window))
+            let floor = try XCTUnwrap(view("floor", in: window))
+            session.turn(.previous)
+            await waitUntil { self.view("readerEndFace", in: window) == nil }
+            for intent in [TapIntent.next, .previous] {
                 session.turn(intent)
                 XCTAssertEqual(session.endReached, intent == .next)
-                await waitUntil {
-                    self.view(touched, in: window) != nil && self.view(gone, in: window) == nil
-                }
-                let began = CACurrentMediaTime()
-                var samples = 0
-                while CACurrentMediaTime() - began < 0.4 {
-                    let view = try XCTUnwrap(view(touched, in: window))
+                // From that very moment on. By number, for a busy machine
+                // takes its time from one look to the next.
+                for look in 1...15 {
                     for x in [0.05, 0.5, 0.95] {
                         let point = CGPoint(x: window.bounds.width * x, y: 400)
-                        let what = "\(direction), \(intent), \(x) after \(CACurrentMediaTime() - began) s"
-                        XCTAssertTrue(window.hitTest(point, with: nil) === view, what)
-                        XCTAssertEqual(view.convert(point, from: window).x, point.x, accuracy: 0.5, what)
+                        let what = "\(direction), \(intent), \(x), look \(look)"
+                        XCTAssertTrue(window.hitTest(point, with: nil) === (intent == .next ? face : floor), what)
+                        XCTAssertEqual(face.convert(point, from: window).x, point.x, accuracy: 0.5, what)
                     }
-                    samples += 1
                     try await Task.sleep(for: .milliseconds(20))
                 }
-                XCTAssertGreaterThan(samples, 2)
             }
         }
     }

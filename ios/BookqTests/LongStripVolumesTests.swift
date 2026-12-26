@@ -411,6 +411,39 @@ final class LongStripVolumesTests: XCTestCase {
         far.close()
     }
 
+    /// One finger after the other, each before the strip has landed: the
+    /// volume in between was read, and is left at the end it was turned from.
+    func testTheDepthOfAVolumeFlickedThrough() async throws {
+        shelf = [("a", [Self.plain]), ("b", [Self.strip]), ("c", [Self.plain])]
+        let height = 6030.0
+        for (from, to, spreads, depth) in [("a", "c", [1, 2], nil), ("c", "a", [1, 0], 5156 / height)] {
+            depths.keep(0.5, leaf: "S/b", page: Self.name(0))
+            let (session, _) = try await open(from)
+            for spread in spreads {
+                session.engineWillBeginDragging()
+                session.engineDidChangeSpread(spread, userInitiated: true)
+            }
+            session.engineDidSettle(on: spreads[1])
+            XCTAssertEqual(session.chapterTitle, to)
+            XCTAssertEqual(progress.entries["S/b"]?.isFinished, true)
+            let kept = depths.depth(leaf: "S/b", page: Self.name(0))
+            XCTAssertEqual(kept ?? 0, depth ?? 0, accuracy: 1e-6, "\(from) to \(to)")
+            session.close()
+
+            // The second finger comes back: the page is as it was caught.
+            let (caught, _) = try await open(from)
+            for spread in spreads {
+                caught.engineWillBeginDragging()
+                caught.engineDidChangeSpread(spread, userInitiated: true)
+            }
+            caught.engineDidChangeSpread(1, userInitiated: true)
+            caught.engineDidSettle(on: 1)
+            XCTAssertEqual(caught.chapterTitle, "b")
+            XCTAssertEqual(caught.strips.depth ?? 0, depth ?? 0, accuracy: 1e-6, "\(from) and back")
+            caught.close()
+        }
+    }
+
     private final class SlidingEngine: ReaderEngine {
         var isMoving = false
         var isStripHeld = false
@@ -835,6 +868,40 @@ final class LongStripVolumesTests: XCTestCase {
             lift(last, from: face)
         }
         XCTAssertTrue(session.wantsToClose)
+    }
+
+    /// Two thumbs that tap back from the end face, one down before the other
+    /// has lifted: both count, though the face goes with the first.
+    func testOverlappingTapsLeadBackFromTheEndFace() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        shelf = [("a", [Self.plain, Self.plain, Self.plain])]
+        let (session, _) = try await open("a")
+        session.goToChapterEnd()
+        session.turn(.next)
+        XCTAssertTrue(session.endReached)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: ReaderEndLayer(session: session))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let isUp = await eventually { self.view("readerEndFace", in: window)?.bounds.width ?? 0 > 0 }
+        XCTAssertTrue(isUp)
+        let element = try XCTUnwrap(view("readerEndFace", in: window))
+        let face = try XCTUnwrap(element.gestureRecognizers?.lazy.compactMap { $0 as? FingerTapRecognizer }.first)
+        func thumb(y: CGFloat) -> HandTouch { HandTouch(CGPoint(x: element.bounds.width * 0.9, y: y)) }
+
+        let first = thumb(y: 380), second = thumb(y: 460)
+        land(first, on: face)
+        land(second, on: face, beside: first)
+        lift(first, from: face, beside: second)
+        XCTAssertFalse(session.endReached)
+        XCTAssertEqual(session.counterText, "3 / 3")
+        let isGone = await eventually { self.view("readerEndFace", in: window) == nil }
+        XCTAssertTrue(isGone, "VoiceOver still finds it")
+        XCTAssertTrue(element.window === window, "UIKit would drop the second thumb with it")
+        XCTAssertFalse(element.isAccessibilityElement)
+        lift(second, from: face)
+        XCTAssertEqual(session.counterText, "2 / 3")
     }
 
     /// A finger that was down before the end face came slips as it taps, and
