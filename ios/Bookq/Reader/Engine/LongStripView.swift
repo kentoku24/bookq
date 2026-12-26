@@ -83,8 +83,10 @@ final class LongStripView: UIView {
     private var glidedAt: CFTimeInterval = 0
     /// A finger has stopped the glide that the last release began.
     private var isStopped = false
-    /// The app has moved the page since the last finger landed.
-    private var hasStepped = false
+    /// A tap has counted since the last finger landed.
+    private var isTapped = false
+    /// The finger has moved the page further than a tap may, or flung it.
+    private(set) var isDrag = false
     private var isTaking = false
     private var dragStart: CGFloat = 0
 
@@ -100,11 +102,16 @@ final class LongStripView: UIView {
     /// one has lifted, and a thumb that lands beside or after it is there to
     /// tap.
     func fingerLands() -> Bool {
-        hasStepped = false
+        isTapped = false
+        isDrag = false
         guard !isStopped, isGliding() else { return false }
         isStopped = true
         return true
     }
+
+    /// A finger that lifts has tapped, though it may have slipped a little:
+    /// the page does not go on with what is left of its speed.
+    func tapped() { isTapped = true }
 
     /// Drawn at the high priority of the page being read: with the pieces it
     /// is about to need, not just those on screen.
@@ -243,19 +250,19 @@ final class LongStripView: UIView {
             && abs(offset - dragStart) > ReaderPagerController.tapSlop
     }
 
-    /// A step, or a place given from outside.
-    func scroll(to offset: CGFloat, animated: Bool) {
-        hasStepped = true
-        // Whoever waits for the page to lie still hears of it once it has
-        // been given its new place.
+    /// A step, or a place given from outside. Whether the page had to be taken
+    /// from a finger or a glide: the delegate is not told that it lies still.
+    @discardableResult
+    func scroll(to offset: CGFloat, animated: Bool) -> Bool {
         let isTaken = takeFromFinger()
-        defer { if isTaken { delegate?.longStripRested(self) } }
+        // Counted from here, should a finger still be there.
+        defer { (isDrag, dragStart) = (false, self.offset) }
         guard animated, window != nil else {
             stopMoving()
             content?.offset = offset
             show(offset)
             updatePieces()
-            return
+            return isTaken
         }
         // Steps made in one go: nothing of the first was drawn yet, and the
         // page is still seen where that one set out.
@@ -277,6 +284,7 @@ final class LongStripView: UIView {
         // Only now does `offset` say where the step goes: what it brings on
         // screen has to be there before it arrives.
         updatePieces()
+        return isTaken
     }
 
     /// Ends a drag or a glide; whether there was one. A finger that holds the
@@ -608,7 +616,10 @@ extension LongStripView: UIScrollViewDelegate {
         // A finger that slipped a little as it tapped, or that rested beside
         // the one that did, is told of only here, as it lifts: the step has
         // set out by now and goes on.
-        guard delegate?.isFingerLifting != true else { return }
+        guard delegate?.isFingerLifting != true else {
+            dragStart = offset
+            return
+        }
         // Taken over in the middle of a step: go on from what is seen.
         let shown = shownOffset
         if stepOrigin != nil {
@@ -618,21 +629,28 @@ extension LongStripView: UIScrollViewDelegate {
             isPlacing = false
         }
         dragStart = shown
+        isDrag = false
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !isPlacing, !isTaking else { return }
         if scrollView.isDecelerating { glidedAt = CACurrentMediaTime() }
+        // What UIKit still adds as a tap lifts is no drag.
+        if scrollView.isDragging, abs(offset - dragStart) > ReaderPagerController.tapSlop,
+           !(isTapped && delegate?.isFingerLifting == true) {
+            isDrag = true
+        }
         updatePieces()
         if isMoving { delegate?.longStripMoved(self) }
     }
 
     func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
-        // What is left of the finger's speed must not carry the page past the
-        // place a step has given it.
-        guard hasStepped, let content, abs(align(content.offset) - offset) < 1 else { return }
-        targetContentOffset.pointee.y = offset
+        if isTapped, !isDrag {
+            targetContentOffset.pointee.y = offset
+        } else {
+            isDrag = true
+        }
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {

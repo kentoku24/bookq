@@ -12,8 +12,10 @@ extension ReaderPagerController: LongStripViewDelegate {
     }
 
     func scrollStrip(to offset: CGFloat, animated: Bool) {
-        currentStripView?.scroll(
-            to: offset, animated: animated && !isReduceMotionEnabled())
+        if let view = currentStripView,
+           view.scroll(to: offset, animated: animated && !isReduceMotionEnabled()) {
+            session.stripRested()
+        }
         updateAccessibility()
     }
 
@@ -52,7 +54,7 @@ extension ReaderPagerController: LongStripViewDelegate {
                 at: view.scrollView.panGestureRecognizer.location(in: self.view))
         }
         let before = session.stripDepthText
-        session.stripMoved(to: view.offset)
+        session.stripMoved(to: view.offset, hidesChrome: view.isDrag)
         if session.stripDepthText != before { updateAccessibility() }
     }
 

@@ -981,6 +981,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         guard !isFlicking(at: lifted) else { return }
         // It caught the strip on its way somewhere: count from there.
         if let landing { report(landing) }
+        currentStripView?.tapped()
         // Landscape single page: a tap on a neighbour showing in a margin
         // goes to that neighbour, whatever the zones say there (main's
         // "tap the page you see"). Part of each margin lies in the centre
