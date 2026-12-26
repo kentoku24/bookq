@@ -81,6 +81,8 @@ final class ReaderSession {
         /// Told the volume being read, time and again.
         var reads: @MainActor (String) -> Void = { _ in }
         var now: @MainActor () -> ContinuousClock.Instant = { .now }
+        /// What the app has to say while the reader covers its toast.
+        var notices: AnyPublisher<AppModel.Notice, Never> = Empty().eraseToAnyPublisher()
     }
 
     // MARK: Tuning
@@ -149,7 +151,8 @@ final class ReaderSession {
     private(set) var spreadOffset = 0
     private(set) var viewport: CGSize = .zero
     private(set) var isZoomed = false
-    /// Chapter name shown for a moment after a turn crosses into it.
+    /// Chapter name shown for a moment after a turn crosses into it, or a
+    /// notice of the app.
     private(set) var chapterBanner: String?
     /// Which way the last page turn went: the prefetch window leans that
     /// way, so paging back through a book keeps the pages before it warm.
@@ -290,6 +293,9 @@ final class ReaderSession {
             offers.setBack(back, name: deps.fullTitle(back.path))
         }
         news = deps.progress.adopted.sink { [weak self] in self?.heard($0) }
+        notices = deps.notices.sink { [weak self] in
+            self?.showBanner($0.text, for: $0.duration)
+        }
     }
 
     // MARK: - Derived state
@@ -1133,13 +1139,16 @@ final class ReaderSession {
     }
 
     private func announceChapter(_ name: String, past skipped: [String]) {
-        bannerTask?.cancel()
-        withAnimation(.easeOut(duration: 0.2)) {
-            chapterBanner = ReadingOrder.arrival(at: name, past: skipped)
-        }
+        showBanner(ReadingOrder.arrival(at: name, past: skipped),
+                   for: Self.bannerDuration(skipping: skipped.count))
         if prefs.haptics { selectionFeedback.selectionChanged() }
+    }
+
+    private func showBanner(_ text: String, for duration: Duration) {
+        bannerTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) { chapterBanner = text }
         bannerTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.bannerDuration(skipping: skipped.count))
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self else { return }
             withAnimation(.easeIn(duration: 0.3)) { self.chapterBanner = nil }
         }
@@ -1429,6 +1438,7 @@ final class ReaderSession {
     var wayBack: ReaderOffers.Offer? { offers.back }
 
     @ObservationIgnored private var news: AnyCancellable?
+    @ObservationIgnored private var notices: AnyCancellable?
     /// Came while the pages were still loading.
     @ObservationIgnored private var heardWhileLoading: [ProgressSync.Record] = []
 
@@ -1576,6 +1586,7 @@ final class ReaderSession {
         loadGeneration += 1
         bannerTask?.cancel()
         news = nil
+        notices = nil
         for task in sizeTasks { task.cancel() }
         sizeTasks = []
         volumes.close()

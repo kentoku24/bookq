@@ -158,4 +158,19 @@ final class PairModelTests: XCTestCase {
         }
         XCTAssertFalse(PairReaderGate.closeSignalsSelecting(nil))
     }
+
+    // MARK: - PairBookMark
+
+    /// A shift by one page starts a new epoch and flips the offset; only a
+    /// new epoch without the flip, or a skipped one, is another book.
+    func testOnlyAnotherBookBringsTheReaderBack() {
+        let closed = PairBookMark(workEpoch: 4, offset: 0)
+        XCTAssertTrue(closed.isSameBook(as: PairBookMark(workEpoch: 4, offset: 0)))
+        let shifted = PairBookMark(workEpoch: 5, offset: 1)
+        XCTAssertTrue(closed.isSameBook(as: shifted))
+        XCTAssertTrue(shifted.isSameBook(as: PairBookMark(workEpoch: 6, offset: 0)))
+
+        XCTAssertFalse(closed.isSameBook(as: PairBookMark(workEpoch: 5, offset: 0)))
+        XCTAssertFalse(closed.isSameBook(as: PairBookMark(workEpoch: 7, offset: 1)))
+    }
 }

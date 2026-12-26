@@ -1,4 +1,5 @@
 import BookqCore
+import Combine
 import SwiftUI
 
 /// Reader entry point. Builds the `ReaderSession` once from the
@@ -66,7 +67,8 @@ extension ReaderSession.Dependencies {
             readingOrder: { [weak model] in
                 model?.library?.readingOrder(for: $0) ?? ReadingOrder(for: $0, in: [])
             },
-            reads: { [weak model] in model?.readerReads($0) })
+            reads: { [weak model] in model?.readerReads($0) },
+            notices: model.notices.eraseToAnyPublisher())
     }
 }
 
