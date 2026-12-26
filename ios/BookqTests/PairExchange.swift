@@ -226,21 +226,23 @@ final class PairBench {
 
     /// Signed in and online, and past the first answer about hidden works
     /// (`stubHTTP`) unless `knowsHidden` is false.
-    static func open(knowsHidden: Bool = true) async -> PairBench {
-        let bench = PairBench()
+    static func open(knowsHidden: Bool = true,
+                     device: (any DeviceState)? = nil) async -> PairBench {
+        let bench = PairBench(device)
         if knowsHidden { await bench.model.visibility.refresh() }
         return bench
     }
 
-    private init() {
-        model = Self.app(exchange, clock, sleep)
+    private init(_ device: (any DeviceState)?) {
+        model = Self.app(exchange, clock, sleep, device: device)
         model.config.serverURLString = server
         signIn("a@x.jp")
         model.online.reportSuccess()
     }
 
     private static func app(_ exchange: PairExchange, _ clock: ManualClock,
-                            _ sleep: DeviceSleep) -> AppModel {
+                            _ sleep: DeviceSleep, device: (any DeviceState)? = nil,
+                            isOnScreen: Bool = true) -> AppModel {
         // An address kept from before would boot the app at once.
         UserDefaults.standard.removeObject(forKey: "serverURL")
         let cfg = URLSessionConfiguration.ephemeral
@@ -250,13 +252,15 @@ final class PairBench {
             auth: AuthManager(session: StubURLProtocol.session()),
             pairTransport: { exchange.open() },
             clock: PairClock(now: { clock.now + sleep.seconds },
-                             sleep: { try await clock.sleep($0) }))
+                             sleep: { try await clock.sleep($0) }),
+            device: device,
+            isOnScreen: isOnScreen)
     }
 
     /// The app is ended — from the app switcher, or by a crash while it is on
     /// screen — and started again, up to the end of its first `boot()`. Only
     /// what it had saved by then is left.
-    func relaunch(afterACrash: Bool = false) async {
+    func relaunch(afterACrash: Bool = false, isOnScreen: Bool = true) async {
         if !afterACrash { model.scenePhaseChanged(.background) }
         await settle(0.05)
         let key = pair.savedMemberKey, seat = UserDefaults.standard.data(forKey: key)
@@ -264,7 +268,7 @@ final class PairBench {
         pair.setAside()
         UserDefaults.standard.set(seat, forKey: key)
 
-        model = Self.app(exchange, clock, sleep)
+        model = Self.app(exchange, clock, sleep, isOnScreen: isOnScreen)
         model.config.serverURLString = server
         seedSignIn("a@x.jp")
         model.configureAPI()

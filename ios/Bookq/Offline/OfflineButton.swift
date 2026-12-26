@@ -70,7 +70,9 @@ struct OfflineButton: View {
         ) {
             Button("続きをダウンロード") { store.download(path: path, leaves: leaves) }
             Button("削除 (\(partial?.cached ?? 0) ページ)",
-                   role: .destructive) { store.delete(path: path, leaves: leaves) }
+                   role: .destructive) {
+                store.delete(path: path, leaves: leaves, onlyDownloads: true)
+            }
             Button("キャンセル", role: .cancel) {}
         }
         .takenBackWhenHidden(showPartialSheet ? path : nil) { showPartialSheet = false }
@@ -126,7 +128,9 @@ struct OfflineButton: View {
             }
         case .complete, .confirmDelete:
             // armConfirm: first tap arms (3s), second tap consumes → delete
-            store.armConfirm(path) { store.delete(path: path, leaves: leaves) }
+            store.armConfirm(path) {
+                store.delete(path: path, leaves: leaves, onlyDownloads: true)
+            }
         case .stopping, .deleting:
             break
         }
@@ -182,7 +186,9 @@ private struct OfflinePartialDialog: ViewModifier {
         ) { item in
             Button("続きをダウンロード") { store.download(path: item.path, leaves: item.leaves) }
             Button("削除 (\(store.partialProgress(leaves: item.leaves).cached) ページ)",
-                   role: .destructive) { store.delete(path: item.path, leaves: item.leaves) }
+                   role: .destructive) {
+                store.delete(path: item.path, leaves: item.leaves, onlyDownloads: true)
+            }
             Button("キャンセル", role: .cancel) {}
         }
         .takenBackWhenHidden(prompt?.path) { prompt = nil }
