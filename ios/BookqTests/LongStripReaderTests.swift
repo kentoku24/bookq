@@ -1031,6 +1031,89 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(position(controller), 743)
     }
 
+    /// The page follows a finger that slips as it taps, 10 pt behind it. That
+    /// is no drag yet: the tap decides about the controls, either way.
+    func testATapThatSlipsStillTogglesTheControls() async throws {
+        let (session, controller) = try await open([Self.strip, Self.plain])
+        let view = try XCTUnwrap(controller.currentStripView)
+        let scroll = view.scrollView
+        /// A finger in the middle that goes `slip` pt down the page. Whether
+        /// the controls show as it lifts, and once the page lies still.
+        func touch(slip: CGFloat) throws -> [Bool] {
+            let finger = finger(controller, x: 0.5)
+            var shown: [Bool] = []
+            land(finger, on: controller)
+            try steer(scroll.panGestureRecognizer, at: CGPoint(x: finger.point.x, y: finger.point.y - slip)) {
+                try pretend(scroll, dragging: true) {
+                    view.scrollViewWillBeginDragging(scroll)
+                    finger.point.y -= slip
+                    scroll.contentOffset.y += slip - 10
+                    shown.append(session.chromeVisible)
+                    lift(finger, from: controller)
+                    var target = CGPoint(x: 0, y: view.offset + 30)
+                    view.scrollViewWillEndDragging(scroll, withVelocity: CGPoint(x: 0, y: 0.06),
+                                                   targetContentOffset: &target)
+                    view.scrollViewDidEndDragging(scroll, willDecelerate: target.y != view.offset)
+                    shown.append(session.chromeVisible)
+                    // The last of it comes in after the finger has gone.
+                    controller.tapRecognizer.reset()
+                    scroll.contentOffset.y = target.y + 0.5
+                }
+            }
+            return shown + [session.chromeVisible]
+        }
+
+        XCTAssertTrue(session.chromeVisible)
+        XCTAssertEqual(try touch(slip: 17), [true, false, false])
+        XCTAssertEqual(try touch(slip: 17), [false, true, true])
+        // Past what a tap may move the page: a drag hides them, and its end
+        // does not bring them back.
+        XCTAssertEqual(try touch(slip: 19), [false, false, false])
+    }
+
+    /// A finger has the page, and another taps: the page goes where the tap
+    /// sends it, not back to where the finger has it.
+    func testAStepTakesThePageFromAFinger() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        let view = try XCTUnwrap(controller.currentStripView)
+        let holding = finger(controller, x: 0.5, y: 200)
+        let tapping = finger(controller, x: 0.15)
+        var isPanning: [Bool] = []
+        let enable: @convention(block) (AnyObject, Bool) -> Void = { _, isOn in isPanning.append(isOn) }
+        let setter = #selector(setter: UIGestureRecognizer.isEnabled)
+        land(holding, on: controller)
+        land(tapping, on: controller, beside: holding)
+        try pretend(view.scrollView, dragging: true) {
+            try pretend(view.scrollView.panGestureRecognizer, [(setter, enable)]) {
+                lift(tapping, from: controller, beside: holding)
+            }
+        }
+        XCTAssertEqual(position(controller), 743)
+        XCTAssertEqual(isPanning, [false, true], "the finger still has it")
+    }
+
+    /// Home and End reach a page that still glides, and stop it there.
+    func testHomeAndEndStopAGlide() async throws {
+        for (name, page, key, end) in Self.endKeys {
+            depths.keep(0.5, leaf: name, page: Self.name(page))
+            readElsewhere(page, of: 3, at: 1000, in: name)
+            let (session, controller) = try await open([Self.strip, Self.plain, Self.strip], as: name)
+            let view = try XCTUnwrap(controller.currentStripView)
+            XCTAssertEqual(position(controller), 3015, name)
+            var stops: [CGFloat] = []
+            let stop: @convention(block) (AnyObject, CGPoint, Bool) -> Void = { _, place, _ in
+                stops.append(place.y)
+            }
+            try pretend(view.scrollView, [(#selector(UIScrollView.setContentOffset(_:animated:)), stop)]) {
+                try pretend(view.scrollView, decelerating: true) { key(session) }
+            }
+            XCTAssertEqual(stops.first, 3015, "\(name): it was not stopped")
+            XCTAssertEqual(position(controller), end, name)
+            XCTAssertEqual(session.strips.offset(ofPage: page), end, name)
+            closeAll()
+        }
+    }
+
     /// UIKit takes a finger that slips a little as it taps for a drag, and
     /// one that stopped the page, and tells of both only as they lift. The
     /// step has set out by then, and goes on.
@@ -1333,7 +1416,17 @@ final class LongStripReaderTests: XCTestCase {
             let now = try XCTUnwrap(external.presentation)
             XCTAssertGreaterThan(now.stripDepth, before)
             XCTAssertEqual(now.slidesToDepth, slides)
+            // The finger that tapped had slipped: its end comes after.
+            session.stripRested()
+            XCTAssertEqual(external.presentation?.slidesToDepth, slides)
+            XCTAssertEqual(external.presentation?.stripDepth, now.stripDepth)
         }
+        prefs.pageTurnAnimation = true
+        session.turn(.next)
+        session.stripMoved(to: 3000)
+        session.stripRested()
+        XCTAssertEqual(external.presentation?.stripDepth, session.strips.depth)
+        XCTAssertEqual(external.presentation?.slidesToDepth, false, "a finger is followed")
     }
 
     // MARK: - Learning late
