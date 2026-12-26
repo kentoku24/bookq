@@ -646,7 +646,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   同じで、`PreviewStore` は白いまま持ち、出すときに付ける。色を付けた絵は元の白い絵と一緒に消え、
   メモリ警告でも手放す。`PaperPrints`）。仮の画像が出ている間に紙が変わると、新しい紙の色の
   サムネイル、白いサムネイル、サーバーの小さな絵の順に探して付け直す（`PageImageView`）。
-  バイト列は 1 つのままなので、段階が変わっても取り直さない。
+  バイト列は 1 つのままなので、段階が変わっても取り直さない。紙はアプリで 1 つの設定なので、
+  iPad で並べたもう一方の窓のリーダーも追う（`ReaderSessionView`）。
   付くのはリーダーの中の絵（ページ・縦長のページの片・ページ一覧・スクラバーの吹き出し）だけで、棚の表紙・
   「続きを読む」・外部ディスプレイ・ペア読書は 0 のまま。
 - **さらに暗く**: `ShadeWindow` がステータスバーと警告（`VisibilityAlert` の窓）より上に黒い窓を
@@ -661,7 +662,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   起こしたキーと VoiceOver の操作も何もしない。ページャーは `ReaderSession.spentOnWaking` で、
   パネル・ページ一覧・カード・設定のボタンと値は `WakingButton`・`Binding.wakingFirst` で
   確かめる（リーダーに操作を足すときはこれを使う。使わないと
-  `VigilTests/testTheFirstCommandOnAnyControlOnlyWakes` が落ちる）。警告が出て
+  `VigilTests/testTheFirstCommandOnAnyControlOnlyWakes` が落ちる。押して初めて出る操作も
+  たどって試す）。VoiceOver のエスケープ（2 本指のスクラブ）は、カード・ページ一覧・設定の
+  シートがそれぞれ受けて確かめる。シートはシステムに任せると、確かめる前に閉じ始める。警告が出て
   いても、暗い間のキーは下のリーダーが受け、起きてから警告に戻す。別の端末の続きへひとりでに
   移ったときは、起こさず、300 秒も数え直さない。リーダーを閉じると `isIdleTimerDisabled` は開く前の値に戻る。見張りは窓ごとに別で（iPad では 2 つの窓に本を
   並べられる）、起きて読んでいる窓が 1 つでもあれば端末は消灯しない。最後の本が閉じるか、

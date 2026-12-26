@@ -88,7 +88,7 @@ private final class SessionHolder {
 /// The composed reader. Takes only the session, so `ReaderScreen`
 /// re-rendering (environment object updates) never re-evaluates this body
 /// unless the session's own observed state changed.
-private struct ReaderSessionView: View {
+struct ReaderSessionView: View {
     @Bindable var session: ReaderSession
 
     @Environment(\.dismiss) private var dismiss
@@ -147,6 +147,8 @@ private struct ReaderSessionView: View {
             // The room may have changed while the app was away.
             if phase == .active { session.followPaper() }
         }
+        // One setting for the app: the readers in other windows follow it.
+        .onChange(of: session.prefs.paper) { session.followPaper() }
         .onDisappear {
             session.close()
         }

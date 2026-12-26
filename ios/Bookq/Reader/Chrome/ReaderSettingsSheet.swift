@@ -32,6 +32,11 @@ struct ReaderSettingsSheet: View {
         .preferredColorScheme(.dark)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("readerSettings")
+        // VoiceOver's escape. Left to the system, the sheet is on its way out
+        // before the session hears of it.
+        .accessibilityAction(.escape) {
+            if !session.spentOnWaking() { session.settingsPresented = false }
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

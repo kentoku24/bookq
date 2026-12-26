@@ -343,9 +343,9 @@ final class VigilTests: XCTestCase {
         XCTAssertTrue(isAsked)
     }
 
-    /// All that VoiceOver can work beside the page: the panel, its drawer,
-    /// the page list, the cards and the settings. A control added to them is
-    /// tried here as well.
+    /// All that VoiceOver can work beside the page: the panel, the page list,
+    /// the cards, the settings, and what a control of theirs opens. One added
+    /// to them is tried here as well.
     func testTheFirstCommandOnAnyControlOnlyWakes() async throws {
         let spoken = try SpokenControls()
         defer { spoken.end() }
@@ -364,14 +364,15 @@ final class VigilTests: XCTestCase {
             session.goTo(page: 4, animated: false)
             session.overviewPresented = screen == "page list"
             session.settingsPresented = screen == "settings"
-            if session.openDrawer == nil { session.toggleDrawer(.light) }
+            if let drawer = session.openDrawer { session.toggleDrawer(drawer) }
             if session.isSpreadBookmarked { session.toggleBookmark() }
             external.userEnabled = true
             session.setPaper(.white)
             session.setShade(0.5)
             session.setDirection(.rightToLeft)
             session.setBackground(.black)
-            session.setLandscapeSpread(false)
+            session.setLandscapeSpread(screen == "panel, two pages")
+            if session.spreadOffset != 0 { session.toggleSpreadOffset() }
             session.setLandscapePeek(true)
             prefs.tapForwardLeft = true
             prefs.pageTurnAnimation = true
@@ -383,40 +384,52 @@ final class VigilTests: XCTestCase {
                     "\(session.settingsPresented)", "\(session.openDrawer as Any)",
                     "\(session.isSpreadBookmarked)", "\(external.userEnabled)",
                     "\(prefs.paper)", "\(prefs.shade)", "\(prefs.direction)",
-                    "\(prefs.background)", "\(prefs.landscapeSpread)", "\(prefs.landscapePeek)",
+                    "\(prefs.background)", "\(prefs.landscapeSpread)", "\(session.spreadOffset)",
+                    "\(prefs.landscapePeek)",
                     "\(prefs.tapForwardLeft)", "\(prefs.pageTurnAnimation)", "\(prefs.haptics)"]
         }
 
         let portrait = CGSize(width: 390, height: 844), landscape = CGSize(width: 844, height: 390)
-        let screens: [(name: String, size: CGSize, view: AnyView, controls: Set<String>)] = [
+        /// `opened`: those that another one has to bring up.
+        let screens: [(name: String, size: CGSize, view: AnyView, controls: Set<String>,
+                       opened: Set<String>)] = [
             ("panel", portrait,
              AnyView(ReaderChrome(session: session, onClose: tap("close"))),
              ["閉じる", "ページ一覧", "しおり", "外部ディスプレイに表示", "明るさ", "読書設定",
-              "前の章", "次の章", "ページ位置", "自動", "白", "生成り", "夜", "さらに暗く"]),
+              "前の章", "次の章", "ページ位置"],
+             ["自動", "白", "生成り", "夜", "さらに暗く"]),
             ("panel, landscape", landscape,
-             AnyView(ReaderChrome(session: session, onClose: tap("close"))), ["見開き表示"]),
+             AnyView(ReaderChrome(session: session, onClose: tap("close"))), ["見開き表示"], ["夜"]),
+            ("panel, two pages", landscape,
+             AnyView(ReaderChrome(session: session, onClose: tap("close"))),
+             ["見開き表示", "表紙を単独で表示"], ["夜"]),
             ("page list", portrait, AnyView(OverviewView(session: session)),
-             ["しおりだけ", "閉じる", "1 ページ", "3 ページ"]),
+             ["しおりだけ", "閉じる", "1 ページ", "3 ページ"], []),
             ("end card", portrait,
              AnyView(ReaderEndCard(workTitle: "Series", onRestart: tap("restart"),
                                    onClose: tap("close"), onDismiss: {})),
-             ["閉じる", "最初から読む"]),
+             ["閉じる", "最初から読む"], []),
             ("failure", portrait,
              AnyView(ReaderMessageCard(systemImage: "xmark", symbolColor: .red, title: "", message: nil,
                                        closeIdentifier: "close", onClose: tap("close"),
                                        retry: tap("retry"))),
-             ["閉じる", "再試行"]),
+             ["閉じる", "再試行"], []),
             ("settings", portrait, AnyView(ReaderSettingsSheet(session: session)),
              ["完了", "左から右", "左タップで次へ", "見開き表示", "単ページで前後のページを見せる",
-              "ページめくりのアニメーション", "触覚フィードバック", "グレー"]),
+              "ページめくりのアニメーション", "触覚フィードバック", "グレー"], []),
         ]
         for screen in screens {
             session.viewportChanged(screen.size)
             reset(screen.name)
             let window = UIWindow(windowScene: try appScene())
             window.frame = CGRect(origin: .zero, size: screen.size)
+            // Without what fades: it can be found until it is gone.
             window.rootViewController = UIHostingController(
-                rootView: screen.view.environmentObject(external).environment(vigil))
+                rootView: screen.view.environmentObject(external).environment(vigil)
+                    .transaction {
+                        $0.animation = nil
+                        $0.disablesAnimations = true
+                    })
             window.isHidden = false
             windows.append(window)
             func controls() -> [SpokenElement] { spoken.controls(in: window) }
@@ -434,29 +447,92 @@ final class VigilTests: XCTestCase {
                     "\($0.label ?? "") \($0.object.accessibilityValue ?? "") \($0.traits.rawValue)"
                 }
             }
-            for name in names() {
-                let what = "\(screen.name): \(name)"
-                func control() throws -> SpokenElement {
+            // Each by the way to it: the controls that bring it up, and itself.
+            var ways = names().map { [$0] }
+            var known = Set(names()), tried = Set<String>()
+            while !ways.isEmpty {
+                let way = ways.removeFirst()
+                let what = "\(screen.name): \(way.joined(separator: ", "))"
+                func control(_ name: String) throws -> SpokenElement {
                     try XCTUnwrap(controls().first { ($0.identifier ?? $0.label) == name }, what)
                 }
                 reset(screen.name)
                 await settle(0.05)
-                let isSelected = try control().traits.contains(.selected)
+                for opener in way.dropLast() {
+                    spoken.use(try control(opener))
+                    await settle(0.05)
+                }
+                let name = try XCTUnwrap(way.last)
+                let isSelected = try control(name).traits.contains(.selected)
+                tried.insert(try control(name).label ?? "")
                 let before = all()
                 await pass(300, until: vigil)
-                spoken.use(try control())
+                spoken.use(try control(name))
                 XCTAssertFalse(vigil.isAsleep, "\(what) does not wake")
                 await settle(0.05)
                 XCTAssertEqual(all(), before, "\(what) did more than wake")
 
                 // Awake, it does what it is there for.
-                spoken.use(try control())
+                spoken.use(try control(name))
                 if !isSelected {
                     let acted = await eventually { all() != before }
                     XCTAssertTrue(acted, "\(what) does nothing")
                 }
+                await settle(0.05)
+                ways += names().filter { known.insert($0).inserted }.map { way + [$0] }
             }
+            XCTAssertEqual(screen.controls.union(screen.opened).subtracting(tried), [], screen.name)
             window.isHidden = true
+        }
+        try await checkTheFirstEscapeOnlyWakes(session, vigil, external, spoken)
+    }
+
+    /// VoiceOver's escape, in the reader itself, on all that lies over the
+    /// page and goes away with it.
+    private func checkTheFirstEscapeOnlyWakes(_ session: ReaderSession, _ vigil: Vigil,
+                                              _ external: ExternalDisplayStore,
+                                              _ spoken: SpokenControls) async throws {
+        let window = UIWindow(windowScene: try appScene())
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let host = UIHostingController(rootView: ReaderSessionView(session: session)
+            .environmentObject(external).environment(vigil))
+        window.rootViewController = host
+        window.isHidden = false
+        windows.append(window)
+        session.overviewPresented = false
+        session.settingsPresented = false
+        let last = try XCTUnwrap(session.work?.images.indices.last)
+
+        let layers: [(name: String, control: String, open: () -> Void, isOpen: () -> Bool)] = [
+            ("end card", "最初から読む", {
+                session.goTo(page: last, animated: false)
+                session.turn(.next)
+            }, { session.endReached }),
+            ("page list", "しおりだけ", { session.overviewPresented = true },
+             { session.overviewPresented }),
+            ("settings", "完了", { session.settingsPresented = true },
+             { session.settingsPresented && host.presentedViewController?.isBeingDismissed == false }),
+        ]
+        for layer in layers {
+            func control() -> SpokenElement? {
+                spoken.controls(in: window).first { $0.label == layer.control }
+            }
+            layer.open()
+            let isUp = await eventually { layer.isOpen() && control() != nil }
+            XCTAssertTrue(isUp, "\(layer.name): \(spoken.controls(in: window).map(\.label))")
+            // A sheet that still comes up cannot be sent away.
+            await settle(0.6)
+            await pass(300, until: vigil)
+            spoken.escape(from: try XCTUnwrap(control(), layer.name))
+            XCTAssertFalse(vigil.isAsleep, "\(layer.name): escape does not wake")
+            await settle()
+            guard layer.isOpen(), let again = control() else {
+                XCTFail("\(layer.name): what woke the screen closed it, too")
+                continue
+            }
+            spoken.escape(from: again)
+            let isGone = await eventually { !layer.isOpen() && control() == nil }
+            XCTAssertTrue(isGone, "\(layer.name): escape does not close it")
         }
     }
 

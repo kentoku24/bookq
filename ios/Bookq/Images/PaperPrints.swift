@@ -32,6 +32,9 @@ final class PaperPrints: NSObject {
     func print(of picture: UIImage, on tone: Tone) -> UIImage {
         guard tone != .white else { return picture }
         if let made = objc_getAssociatedObject(picture, &Self.key) as? Print, made.tone == tone {
+            // The reader in another window may have made it, and be gone by
+            // the time memory runs short.
+            printed.add(picture)
             return made.image
         }
         let image = DecodedImage(image: picture, sourcePixelSize: picture.size).printed(on: tone).image

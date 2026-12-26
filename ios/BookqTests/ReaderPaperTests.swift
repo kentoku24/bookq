@@ -101,20 +101,26 @@ final class ReaderPaperTests: XCTestCase {
         return pipeline
     }
 
-    /// A single-chapter book laid out in portrait, on page 1.
-    private func openReader(pages: Int, pipeline: ImagePipeline,
-                            external: ExternalDisplayStore? = nil) async throws
-        -> (ReaderSession, ReaderPagerController) {
-        let size = CGSize(width: 390, height: 844)
-        let tree = [TreeNode(name: "Book", type: "folder", children: (0..<pages).map {
+    /// A single-chapter book.
+    private func makeSession(_ path: String = "Book", pages: Int, pipeline: ImagePipeline,
+                             external: ExternalDisplayStore? = nil) -> ReaderSession {
+        let tree = [TreeNode(name: path, type: "folder", children: (0..<pages).map {
             TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
         })]
-        let session = ReaderSession(
-            path: "Book",
+        return ReaderSession(
+            path: path,
             deps: .init(api: StubURLProtocol.api(), tree: tree, progress: progress,
                         offline: offline, originalImages: false, external: external,
                         pipeline: pipeline, brightness: { [unowned self] in brightness }),
             prefs: prefs)
+    }
+
+    /// One laid out in portrait, on page 1.
+    private func openReader(pages: Int, pipeline: ImagePipeline,
+                            external: ExternalDisplayStore? = nil) async throws
+        -> (ReaderSession, ReaderPagerController) {
+        let size = CGSize(width: 390, height: 844)
+        let session = makeSession(pages: pages, pipeline: pipeline, external: external)
         let controller = ReaderPagerController(session: session, onClose: {})
         opened.append((session, controller))
         controller.loadViewIfNeeded()
@@ -159,6 +165,12 @@ final class ReaderPaperTests: XCTestCase {
 
     private func stripView(in view: UIView) -> LongStripView? {
         view as? LongStripView ?? view.subviews.lazy.compactMap { self.stripView(in: $0) }.first
+    }
+
+    /// All that shows a picture of `url`, or a piece of one.
+    private func pageViews(of url: URL, in view: UIView) -> [PageImageView] {
+        if let page = view as? PageImageView { return page.request?.url == url ? [page] : [] }
+        return view.subviews.flatMap { pageViews(of: url, in: $0) }
     }
 
     // MARK: - Pixels
@@ -483,8 +495,60 @@ final class ReaderPaperTests: XCTestCase {
             controller.view.layoutIfNeeded()
             XCTAssertTrue(view.showsPlaceholder, "\(paper): an empty frame")
             assert(try pixel(view.displayedImage), is: colour, "\(paper)")
+            // An abandoned fetch is over by then, and would start anew.
+            await settle(0.4)
         }
         XCTAssertEqual(fetched.withLock { $0 }, 2, "something was fetched for it")
+    }
+
+    /// An iPad shows two books side by side, and the paper is one setting for
+    /// both: the other one goes along, be it on a long page.
+    func testTheBookInTheOtherWindowFollows() async throws {
+        let page = Self.png([.white]), long = Self.png([.white], width: 400, height: 6000)
+        let fetched = OSAllocatedUnfairLock(initialState: [String]())
+        let pipeline = pipeline { url, _ in
+            fetched.withLock { $0.append(url.path) }
+            return .data(url.path.hasPrefix("/view/Long/") ? long : page, etag: nil)
+        }
+        prefs.paper = .white
+        let sessions = ["Book", "Long"].map { makeSession($0, pages: 2, pipeline: pipeline) }
+        defer { for session in sessions { session.close() } }
+        let readers = try sessions.map {
+            try show(ReaderSessionView(session: $0).environmentObject(ExternalDisplayStore()))
+        }
+        /// The page on screen in each window.
+        func shown() -> [[PageImageView]] {
+            zip(sessions, readers).map { session, window in
+                session.pageURL(0).map { pageViews(of: $0, in: window) } ?? []
+            }
+        }
+        func areOn(_ tone: Tone) -> Bool {
+            shown().allSatisfy { views in
+                !views.isEmpty && views.allSatisfy { $0.showsOwnImage && $0.shownTone == tone }
+            }
+        }
+        let areOpen = await eventually(within: 20) {
+            areOn(.white) && self.stripView(in: readers[1])?.pieces.isEmpty == false
+        }
+        XCTAssertTrue(areOpen, "\(shown())")
+
+        for (changed, paper, tone) in [(0, ReaderPaper.night, Tone.night), (1, .cream, .cream),
+                                       (0, .white, .white)] {
+            let before = shown()
+            sessions[changed].setPaper(paper)
+            for _ in 0..<5 {
+                XCTAssertTrue(before.joined().allSatisfy(\.showsOwnImage), "\(paper): an empty frame")
+                await settle(0.01)
+            }
+            let haveFollowed = await eventually { areOn(tone) }
+            XCTAssertTrue(haveFollowed, "\(paper): \(shown().map { $0.map { $0.shownTone?.level } })")
+            let white = [tone.tables.red, tone.tables.green, tone.tables.blue].map { Int($0[255]) }
+            for view in shown().joined() {
+                assert(try pixel(view.displayedImage), is: white, "\(paper)")
+            }
+        }
+        let paths = fetched.withLock { $0 }
+        XCTAssertEqual(paths.count, Set(paths).count, "fetched again: \(paths)")
     }
 
     func testABrightnessChangeRedrawsTheShownPage() async throws {

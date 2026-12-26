@@ -61,6 +61,18 @@ final class SpokenControls {
         }
     }
 
+    /// The scrub with two fingers while VoiceOver is on `element`: up to the
+    /// first around it that knows what to do.
+    func escape(from element: SpokenElement) {
+        let container = NSSelectorFromString("accessibilityContainer")
+        var object: NSObject? = element.object
+        while let now = object, !now.accessibilityPerformEscape() {
+            let holder = now.responds(to: container)
+                ? now.perform(container)?.takeUnretainedValue() as? NSObject : nil
+            object = holder ?? (now as? UIView)?.superview ?? (now as? UIResponder)?.next
+        }
+    }
+
     func use(_ control: SpokenElement) {
         if let slider = control.object as? UISlider {
             // Its own increment does nothing in a test.

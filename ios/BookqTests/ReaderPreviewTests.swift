@@ -1102,6 +1102,25 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertTrue(zip(again, [130, 113, 89]).allSatisfy { abs($0 - $1) <= 2 }, "\(again)")
     }
 
+    /// Two windows show the same volume, and the one that printed the preview
+    /// is closed first: the other lets go of it all the same.
+    func testAPreviewPrintedInAnotherWindowIsLetGoOf() throws {
+        let small = TestPicture.jpeg([255, 255, 255], size: CGSize(width: 240, height: 348))
+        let white = try XCTUnwrap(UIImage(data: small))
+        let here = PaperPrints()
+        weak var printed: UIImage?
+        autoreleasepool {
+            var there: PaperPrints? = PaperPrints()
+            printed = there?.print(of: white, on: .night)
+            XCTAssertNotNil(printed)
+            XCTAssertTrue(here.print(of: white, on: .night) === printed, "made again")
+            there = nil
+            NotificationCenter.default.post(
+                name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        }
+        XCTAssertNil(printed, "kept in spite of the memory warning")
+    }
+
     /// The same once a long page list has pushed the preview on screen out
     /// of the store: it is made again, on the new paper.
     func testAPreviewLetGoOfFollowsThePaper() async throws {

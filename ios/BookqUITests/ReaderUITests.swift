@@ -855,10 +855,11 @@ final class ReaderUITests: XCTestCase {
     /// For that, the four seconds of getting dark, and a slow look.
     private static let untilDark: TimeInterval = 120
 
-    /// Ends the dark, or puts it off: Home does nothing else on page 1, nor
-    /// in the page list.
+    /// Ends the dark, or puts it off: the key for the page before does
+    /// nothing else on page 1, nor in the page list. (XCUITest's Home never
+    /// reaches the app.)
     private func stayAwake() {
-        app.typeKey(.home, modifierFlags: [])
+        app.typeKey(.rightArrow, modifierFlags: [])
     }
 
     /// How bright the screen is while nobody sleeps.
