@@ -184,6 +184,7 @@ final class PairMembershipTests: XCTestCase {
 
         pair.leave()
         XCTAssertEqual(pair.status, .ended(reason: "left"), "at once")
+        XCTAssertNil(model.notice, "nobody is told what they just did")
         XCTAssertNil(bench.savedSeat)
         let isTried = await eventually { self.exchange.lines.count == lost + 1 }
         XCTAssertTrue(isTried)

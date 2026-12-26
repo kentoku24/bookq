@@ -78,11 +78,9 @@ final class PairReconnectTests: XCTestCase {
         try await bench.startReading(as: .follower)
         let window = bench.show()
         // The page and its controls are there first.
-        func has(_ kind: UIView.Type) -> Bool {
-            func find(_ view: UIView) -> Bool { view.isKind(of: kind) || view.subviews.contains(where: find) }
-            return find(window)
+        let hasPage = await eventually {
+            self.bench.has(UIScrollView.self) && self.bench.has(UISlider.self)
         }
-        let hasPage = await eventually { has(UIScrollView.self) && has(UISlider.self) }
         XCTAssertTrue(hasPage)
 
         await bench.cut()
@@ -95,8 +93,9 @@ final class PairReconnectTests: XCTestCase {
             }
         }
         XCTAssertTrue(isCovered)
-        XCTAssertFalse(has(UIScrollView.self), "the page is still there")
-        XCTAssertFalse(has(UISlider.self), "the controls are still there")
+        XCTAssertFalse(bench.has(UIScrollView.self), "the page is still there")
+        XCTAssertFalse(bench.has(UISlider.self), "the controls are still there")
+        XCTAssertFalse(bench.chromeIsVisible, "the buttons are still there")
         let elements = spoken(in: window)
         XCTAssertEqual(elements.map(\.identifier), ["pairBlackout"])
         XCTAssertEqual(elements.first?.label, "ペアの接続が切れています")
@@ -168,6 +167,38 @@ final class PairReconnectTests: XCTestCase {
         XCTAssertEqual(model.openReader, .solo(path: "Other", fromStart: false))
     }
 
+    /// The shelf's pair row must not lead into the black.
+    func testThePairRowDoesNotLeadIntoTheBlack() async throws {
+        for ownLine in [true, false] {
+            await startOver()
+            try await bench.startReading(as: .follower)
+            model.suppressPairedReader()
+            XCTAssertTrue(model.canReenterPairedReader, "own line \(ownLine)")
+            if ownLine {
+                await bench.cut()
+            } else {
+                await exchange.state(.paused, side: .left, leader: "suspended")
+                let isAway = await eventually { !self.pair.leaderIsHere }
+                XCTAssertTrue(isAway)
+            }
+            XCTAssertFalse(model.canReenterPairedReader, "own line \(ownLine)")
+            model.reenterPairedReader()
+            XCTAssertFalse(model.showsPairedReader, "own line \(ownLine)")
+
+            if ownLine {
+                await bench.pass(1)
+                try await bench.acceptResume()
+            } else {
+                await exchange.state(.reading, side: .left)
+            }
+            let isUsable = await eventually { self.model.canReenterPairedReader }
+            XCTAssertTrue(isUsable, "own line \(ownLine)")
+            model.reenterPairedReader()
+            XCTAssertTrue(model.showsPairedReader, "own line \(ownLine)")
+            XCTAssertFalse(pair.isBlackedOut, "own line \(ownLine)")
+        }
+    }
+
     // MARK: Five minutes
 
     func testTheLeaderKeepsThePageForFiveMinutes() async throws {
@@ -219,6 +250,127 @@ final class PairReconnectTests: XCTestCase {
         XCTAssertEqual(model.notice, "再接続の期限が切れました")
     }
 
+    func testTheFiveMinutesGoOnWhileTheDeviceSleeps() async throws {
+        for role in [PairRole.leader, .follower] {
+            await startOver()
+            try await bench.startReading(as: role)
+            exchange.isDown = true
+            await bench.cut()
+            await bench.pass(10)
+            model.scenePhaseChanged(.background)
+            bench.sleep.seconds = 190
+            model.scenePhaseChanged(.active)
+            await bench.pass(99.5)
+            XCTAssertTrue(pair.isReconnecting, "\(role)")
+            await bench.pass(0.5)
+            XCTAssertEqual(pair.status, .ended(reason: "resume_expired"), "\(role)")
+            XCTAssertNil(bench.savedSeat, "\(role)")
+            XCTAssertFalse(model.showsPairedReader, "\(role)")
+            XCTAssertEqual(model.notice, "再接続の期限が切れました", "\(role)")
+        }
+    }
+
+    // MARK: A leader who stays away on a line that stands
+
+    private func leaderGoes(_ status: String, spread: String = "s0") async {
+        await exchange.state(status == "active" ? .reading : .paused, spread: spread,
+                             side: .left, leader: status)
+        let isSeen = await eventually { self.pair.leaderIsHere == (status == "active") }
+        XCTAssertTrue(isSeen)
+    }
+
+    private func assertGivenUp(_ what: String, file: StaticString = #filePath,
+                               line: UInt = #line) async {
+        XCTAssertEqual(pair.status, .ended(reason: "resume_expired"), what, file: file, line: line)
+        XCTAssertFalse(pair.isBlackedOut, what, file: file, line: line)
+        XCTAssertFalse(model.showsPairedReader, what, file: file, line: line)
+        XCTAssertNil(bench.savedSeat, what, file: file, line: line)
+        XCTAssertEqual(model.notice, "再接続の期限が切れました", what, file: file, line: line)
+        let isSaid = await eventually { self.exchange.heard.last?.type == "CLOSED" }
+        XCTAssertTrue(isSaid, what, file: file, line: line)
+        XCTAssertEqual(exchange.heard("LEAVE").count, 1, what, file: file, line: line)
+    }
+
+    private enum Place: CaseIterable { case sharedReader, shelf, ownBook }
+
+    func testAFollowerGivesUpALeaderWhoStaysAway() async throws {
+        for place in Place.allCases {
+            await startOver()
+            try await bench.startReading(as: .follower)
+            switch place {
+            case .sharedReader: break
+            case .shelf: model.suppressPairedReader()
+            case .ownBook: model.openWork("Other")
+            }
+            await leaderGoes("suspended")
+            XCTAssertEqual(pair.isBlackedOut, place == .sharedReader)
+            await bench.passOnLine(299.5)
+            XCTAssertTrue(pair.isLive, "\(place)")
+            XCTAssertEqual(pair.isBlackedOut, place == .sharedReader)
+            XCTAssertEqual(exchange.heard("LEAVE").count, 0, "\(place)")
+            await bench.pass(0.5)
+            await assertGivenUp("\(place)")
+            XCTAssertEqual(model.openReader,
+                           place == .ownBook ? .solo(path: "Other", fromStart: false) : nil)
+        }
+    }
+
+    func testTheCountBeginsAnewWhenTheLeaderReturns() async throws {
+        try await bench.startReading(as: .follower)
+        await leaderGoes("suspended")
+        await bench.passOnLine(200)
+        await leaderGoes("active", spread: "s1")
+        XCTAssertFalse(pair.isBlackedOut)
+        await bench.passOnLine(200)
+        XCTAssertTrue(pair.isLive)
+        await leaderGoes("suspended")
+        await bench.passOnLine(299.5)
+        XCTAssertTrue(pair.isBlackedOut)
+        XCTAssertTrue(pair.isLive)
+        await bench.pass(0.5)
+        await assertGivenUp("away again")
+    }
+
+    func testTheLeadersAbsenceIsCountedWhileTheDeviceSleeps() async throws {
+        // Too short for the line to have broken.
+        try await bench.startReading(as: .follower)
+        await leaderGoes("suspended")
+        await bench.passOnLine(290)
+        await bench.ping()
+        model.scenePhaseChanged(.background)
+        bench.sleep.seconds = 10
+        model.scenePhaseChanged(.active)
+        await assertGivenUp("10 s")
+
+        // The line broke, and the leader is still away on the next one.
+        await startOver()
+        try await bench.startReading(as: .follower)
+        await leaderGoes("suspended")
+        await bench.passOnLine(10)
+        model.scenePhaseChanged(.background)
+        bench.sleep.seconds = 190
+        model.scenePhaseChanged(.active)
+        await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.follower))
+        await leaderGoes("suspended")
+        let isLive = await eventually { self.pair.isLive }
+        XCTAssertTrue(isLive)
+        await bench.passOnLine(99.5)
+        XCTAssertTrue(pair.isLive)
+        await bench.pass(0.5)
+        await assertGivenUp("190 s")
+    }
+
+    /// The leader keeps the pair, and waits with a new code.
+    func testALeaderNeverGivesUpAFollower() async throws {
+        try await bench.startReading(as: .leader)
+        await exchange.state(.paused, follower: "suspended")
+        let isPaused = await eventually { self.pair.phase == .paused }
+        XCTAssertTrue(isPaused)
+        await bench.passOnLine(400)
+        XCTAssertTrue(pair.isLive)
+        XCTAssertEqual(exchange.heard("LEAVE").count, 0)
+    }
+
     // MARK: Leaving the app
 
     func testALeaderWhoClosesTheAppIsDisconnected() async throws {
@@ -253,13 +405,21 @@ final class PairReconnectTests: XCTestCase {
             XCTAssertEqual(exchange.lines.count, lines, "shelf \(isOnShelf): not while away")
 
             model.scenePhaseChanged(.active)
-            await bench.pass(1)
-            XCTAssertEqual(exchange.heard("RESUME").count, 1, "shelf \(isOnShelf)")
+            await assertResumesOnce("shelf \(isOnShelf)")
             try await bench.acceptResume()
             let isBack = await eventually { self.pair.isLive }
             XCTAssertTrue(isBack)
             XCTAssertEqual(pair.role, .leader)
             XCTAssertEqual(exchange.heard("RESUME")[0].frame["sessionId"] as? String, "s1")
+            // The server forgot that the leader was choosing.
+            await settle()
+            XCTAssertEqual(Array(exchange.activities.dropFirst(said)),
+                           isOnShelf ? ["selecting"] : [], "shelf \(isOnShelf)")
+            if isOnShelf {
+                XCTAssertEqual(exchange.heard("SET_ACTIVITY").last?.line,
+                               exchange.heard("RESUME")[0].line)
+            }
+            XCTAssertEqual(exchange.heard("RESUME").count, 1, "shelf \(isOnShelf)")
         }
 
         // The device slept, and nobody was told that the line is gone.
@@ -268,8 +428,7 @@ final class PairReconnectTests: XCTestCase {
         model.scenePhaseChanged(.background)
         bench.sleep.seconds = 100
         model.scenePhaseChanged(.active)
-        await bench.pass(1)
-        XCTAssertEqual(exchange.heard("RESUME").count, 1)
+        await assertResumesOnce("after a sleep")
         XCTAssertEqual(pair.role, .leader)
 
         // Too late.
@@ -279,9 +438,170 @@ final class PairReconnectTests: XCTestCase {
         await bench.cut()
         bench.sleep.seconds = 300
         model.scenePhaseChanged(.active)
-        await bench.pass(1)
-        XCTAssertEqual(exchange.heard("RESUME").count, 0)
         XCTAssertEqual(pair.status, .ended(reason: "resume_expired"))
+        await bench.pass(1)
+        await settle()
+        XCTAssertEqual(exchange.heard("RESUME").count, 0)
+    }
+
+    /// One RESUME goes out, and no other follows while it is not answered.
+    private func assertResumesOnce(_ what: String, file: StaticString = #filePath,
+                                   line: UInt = #line) async {
+        let isAsked = await eventually { !self.exchange.heard("RESUME").isEmpty }
+        XCTAssertTrue(isAsked, what, file: file, line: line)
+        await bench.pass(1)
+        await settle()
+        XCTAssertEqual(exchange.heard("RESUME").count, 1, what, file: file, line: line)
+    }
+
+    // MARK: Starting the app without the server
+
+    private func launchWithoutTheServer() async {
+        StubURLProtocol.failWith = .notConnectedToInternet
+        exchange.isDown = true
+        let lines = exchange.lines.count
+        await bench.relaunch()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertNotNil(model.bootError, "the server must not have answered")
+        await settle()
+        XCTAssertEqual(exchange.lines.count, lines)
+        XCTAssertEqual(exchange.heard("RESUME").count, 0)
+    }
+
+    /// As the shell does it whenever the server is found.
+    private func theServerIsBack() {
+        StubURLProtocol.failWith = nil
+        model.online.reportSuccess()
+        model.onlineRecovered()
+    }
+
+    func testALaunchWithoutTheServerGoesBackOnceItIsFound() async throws {
+        for role in [PairRole.leader, .follower] {
+            await startOver()
+            try await bench.startReading(as: role)
+            await launchWithoutTheServer()
+            await bench.pass(100)
+
+            exchange.isDown = false
+            theServerIsBack()
+            theServerIsBack()
+            await assertResumesOnce("\(role)")
+            let resume = try XCTUnwrap(exchange.heard("RESUME").first)
+            XCTAssertEqual(resume.frame["sessionId"] as? String, "s1", "\(role)")
+            XCTAssertEqual(resume.payload["memberId"] as? String,
+                           role == .leader ? "m1" : "m2", "\(role)")
+            try await bench.acceptResume()
+            let isBack = await eventually { self.pair.projection?.ref?.name == "p1.png" }
+            XCTAssertTrue(isBack, "\(role)")
+            XCTAssertEqual(pair.role, role)
+            XCTAssertTrue(model.showsPairedReader, "\(role)")
+
+            // Neither the next time nor the next probe takes it up again.
+            theServerIsBack()
+            await model.boot()
+            await settle()
+            XCTAssertEqual(exchange.heard("RESUME").count, 1, "\(role)")
+            XCTAssertTrue(pair.isLive, "\(role)")
+        }
+    }
+
+    /// The 300 s count from when the app was closed, or the line was lost.
+    func testASeatThatRanOutIsNotTakenUp() async throws {
+        for wasCutBefore in [false, true] {
+            await startOver()
+            try await bench.startReading(as: .leader)
+            if wasCutBefore {
+                exchange.isDown = true
+                await bench.cut()
+                await bench.pass(50)
+            }
+            await launchWithoutTheServer()
+            XCTAssertNotNil(bench.savedSeat)
+            bench.sleep.seconds = wasCutBefore ? 250 : 300
+            exchange.isDown = false
+            theServerIsBack()
+            await bench.pass(1)
+            await settle()
+            XCTAssertEqual(exchange.heard("RESUME").count, 0, "cut before \(wasCutBefore)")
+            XCTAssertNil(bench.savedSeat, "cut before \(wasCutBefore)")
+            XCTAssertEqual(pair.status, .idle, "cut before \(wasCutBefore)")
+            XCTAssertNil(model.notice, "cut before \(wasCutBefore)")
+        }
+
+        // It runs out while the line is being taken up.
+        await startOver()
+        try await bench.startReading(as: .leader)
+        await launchWithoutTheServer()
+        await bench.pass(100)
+        theServerIsBack()
+        await bench.pass(199.5)
+        XCTAssertTrue(pair.isReconnecting)
+        await bench.pass(0.5)
+        XCTAssertEqual(pair.status, .ended(reason: "resume_expired"))
+        XCTAssertNil(bench.savedSeat)
+        XCTAssertNil(model.notice)
+    }
+
+    /// Picked before the server said that the pair of the last launch is no
+    /// more: the reader opens it alone, and is told nothing.
+    func testAPickOpensAloneWhenThePairIsGone() async throws {
+        for isRefused in [true, false] {
+            await startOver()
+            try await bench.startReading(as: .leader)
+            await bench.relaunch()
+            model.online.reportSuccess()
+            let resume = try await exchange.next("RESUME")
+            XCTAssertTrue(pair.isReconnecting)
+            model.openWork("Other")
+            await settle()
+            XCTAssertNil(model.openReader)
+            if isRefused {
+                await exchange.refuse(resume, "bad_resume")
+            } else {
+                await exchange.accept(resume, PairExchange.seat(.leader))
+                await exchange.state(.waiting, nil, follower: nil)
+            }
+            let isOpen = await eventually {
+                self.model.openReader == .solo(path: "Other", fromStart: false)
+            }
+            XCTAssertTrue(isOpen, "refused \(isRefused)")
+            XCTAssertNil(model.notice, "refused \(isRefused)")
+            XCTAssertEqual(exchange.opened, [], "refused \(isRefused)")
+        }
+    }
+
+    // MARK: A sign-in that ran out
+
+    /// The server turns the line down until the sign-in is a fresh one.
+    func testARefusedSignInIsRenewed() async throws {
+        let old = PairBench.token("a@x.jp"), new = PairBench.token("a@x.jp", serial: 2)
+        try await bench.startReading(as: .leader)
+        let png = PairBench.pagePNG
+        StubURLProtocol.handler = { request in
+            guard request.url?.path == "/api/v1/auth/token" else {
+                return PairBench.answer(request, hidden: [], page: 200, png: png)
+            }
+            return StubURLProtocol.json(["access_token": new, "token_type": "Bearer",
+                                         "expires_in": 3600, "refresh_token": "r2"])
+        }
+        exchange.refusedToken = old
+        await bench.cut()
+        let lines = exchange.lines.count
+        await bench.pass(1)
+        XCTAssertEqual(exchange.lines.count, lines + 1)
+        let refused = await exchange.lines[lines].token
+        XCTAssertEqual(refused, old)
+        let isRenewed = await eventually { self.model.auth.token == new }
+        XCTAssertTrue(isRenewed)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/auth/token"), 1)
+
+        await bench.pass(2)
+        try await bench.acceptResume()
+        let isBack = await eventually { self.pair.isLive }
+        XCTAssertTrue(isBack)
+        let taken = await exchange.lines.last?.token
+        XCTAssertEqual(taken, new)
+        XCTAssertEqual(exchange.lines.count, lines + 2)
     }
 
     // MARK: Coming back
@@ -399,6 +719,27 @@ final class PairReconnectTests: XCTestCase {
         await settle()
         XCTAssertEqual(exchange.opened, [])
         XCTAssertNil(model.openReader)
+    }
+
+    func testLeavingDropsThePick() async throws {
+        let ways: [(String, @MainActor (AppModel) -> Void)] = [
+            ("the sheet", { $0.pair.leave() }),
+            ("signed out", { $0.logout() }),
+            ("signed out by the server", { $0.sessionDidExpire() }),
+        ]
+        for (what, leave) in ways {
+            await startOver()
+            try await bench.startReading(as: .leader)
+            exchange.isDown = true
+            await bench.cut()
+            model.openWork("A/1")
+            await bench.pass(1)
+            leave(model)
+            await bench.pass(10)
+            XCTAssertNil(model.notice, what)
+            XCTAssertNil(model.openReader, what)
+            XCTAssertEqual(exchange.opened, [], what)
+        }
     }
 
     func testWithoutTheServerTheLeaderReadsAlone() async throws {

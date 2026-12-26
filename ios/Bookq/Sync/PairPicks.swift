@@ -54,6 +54,12 @@ final class PairPicks {
             forget()
             return (pick.folder, pick.fromStart)
         }
+        // The wait stood still while the device slept.
+        guard clock.now() < pick.until else {
+            forget()
+            gaveUp()
+            return nil
+        }
         waiting?.cancel()
         waiting = nil
         share()

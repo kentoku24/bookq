@@ -117,9 +117,20 @@ final class PairHiddenWorkTests: XCTestCase {
         }
     }
 
+    /// The window shows a sentence with its button in the middle, and
+    /// neither the page count nor the slider of the book.
+    private func assertNoChrome(file: StaticString = #filePath, line: UInt = #line) async {
+        // Had it been there, it would have come up by now.
+        await settle()
+        XCTAssertFalse(bench.has(UISlider.self), "the slider", file: file, line: line)
+        XCTAssertFalse(bench.has(UIScrollView.self), "the page", file: file, line: line)
+        XCTAssertFalse(bench.chromeIsVisible, "the page count", file: file, line: line)
+    }
+
     func testAHiddenSharedBookShowsNothing() async throws {
         await start(hidden: ["Secret"])
         try await shareSecret()
+        await assertNoChrome()
         XCTAssertEqual(model.pairScreen.texts, [barred])
         XCTAssertEqual(model.pairScreen.controls, [.close])
         XCTAssertEqual(model.pairBannerText, barredRow)
@@ -138,6 +149,7 @@ final class PairHiddenWorkTests: XCTestCase {
         try await shareSecret()
         let isMissed = await eventually { self.model.pairScreen.texts == [self.barred] }
         XCTAssertTrue(isMissed)
+        await assertNoChrome()
         XCTAssertEqual(model.pairBannerText, barredRow)
         assertNoName()
         bench.tryEveryMove()
@@ -161,6 +173,8 @@ final class PairHiddenWorkTests: XCTestCase {
         try await shareSecret()
         let isMissed = await eventually { self.model.pairScreen.texts == [self.barred] }
         XCTAssertTrue(isMissed)
+        // The page may ask once more on its way off the screen.
+        await settle()
         let asked = PairBench.pageImageRequests
 
         await exchange.state(.paused, Self.secret, side: bench.side, leader: "offline")
@@ -187,6 +201,8 @@ final class PairHiddenWorkTests: XCTestCase {
         let isVisible = await eventually { self.bench.pageIsVisible }
         XCTAssertTrue(isVisible)
         await settle()
+        XCTAssertTrue(bench.has(UISlider.self))
+        XCTAssertTrue(bench.chromeIsVisible)
         XCTAssertEqual(PairBench.pageImageRequests, 1)
         XCTAssertEqual(model.pairScreen.texts, [])
         XCTAssertEqual(model.pairBannerText, "同期中: 1/2")
@@ -194,6 +210,7 @@ final class PairHiddenWorkTests: XCTestCase {
         model.visibility.showAll = false
         let isGone = await eventually { !self.bench.pageIsVisible }
         XCTAssertTrue(isGone)
+        await assertNoChrome()
         XCTAssertEqual(model.pairScreen.texts, [barred])
         XCTAssertEqual(model.pairBannerText, barredRow)
         XCTAssertEqual(PairBench.pageImageRequests, 1)
@@ -213,6 +230,7 @@ final class PairHiddenWorkTests: XCTestCase {
                 StubURLProtocol.hits(path: "api/v1/folder-visibility") > 0
             }
             XCTAssertTrue(isAsked)
+            await assertNoChrome()
             XCTAssertEqual(model.pairScreen.texts, ["読込中…"])
             XCTAssertEqual(model.pairScreen.controls, [.close])
             XCTAssertEqual(model.pairBannerText, "ペア中: 読み込み中…")
@@ -238,6 +256,44 @@ final class PairHiddenWorkTests: XCTestCase {
                 XCTAssertEqual(PairBench.pageImageRequests, 1)
                 XCTAssertEqual(model.pairScreen.texts, [])
             }
+        }
+    }
+
+    /// Without an answer the question is put again every 3 s.
+    func testAnUnansweredVerdictIsAskedForAgain() async throws {
+        for hidden in [["Secret"], []] {
+            await start(hidden: nil, isKnown: false)
+            try await shareSecret()
+            func asked() -> Int { StubURLProtocol.hits(path: "api/v1/folder-visibility") }
+            var before = 0
+            for round in 1...2 {
+                let isAsked = await eventually { asked() > before }
+                XCTAssertTrue(isAsked, "round \(round)")
+                await settle()
+                before = asked()
+                XCTAssertEqual(before, round)
+                XCTAssertEqual(model.pairScreen.texts, ["読込中…"], "round \(round)")
+                await bench.pass(2.5)
+                XCTAssertEqual(asked(), before, "round \(round)")
+                if round == 2 { PairBench.stubHTTP(hidden: hidden) }
+                await bench.pass(0.5)
+            }
+            if hidden.isEmpty {
+                let isVisible = await eventually { self.bench.pageIsVisible }
+                XCTAssertTrue(isVisible)
+                XCTAssertEqual(model.pairScreen.texts, [])
+            } else {
+                let isBarred = await eventually {
+                    self.model.pairScreen.texts == [self.barred]
+                }
+                XCTAssertTrue(isBarred)
+                XCTAssertEqual(PairBench.pageImageRequests, 0)
+            }
+            await settle()
+            before = asked()
+            await bench.pass(10)
+            await settle()
+            XCTAssertEqual(asked(), before, "it is known now")
         }
     }
 }

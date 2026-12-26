@@ -71,6 +71,9 @@ final class PairStore: ObservableObject {
         var role: String        // "leader" | "follower"
         var resumeToken: String
         var trust: String?      // member | guest — immutable after admission
+        /// In the saved copy only: when the line was lost, or the app left
+        /// the screen. nil: it was in use when last saved.
+        var lostAt: TimeInterval?
     }
 
     var paired: Bool {
@@ -159,6 +162,8 @@ final class PairStore: ObservableObject {
     /// The pair is over, and not because this device left it. `wasLive` is
     /// false for a pair of an earlier launch that could not be taken up.
     var onEnded: ((_ reason: String, _ wasLive: Bool) -> Void)?
+    /// This device left the pair, or put it aside.
+    var onLeft: (() -> Void)?
     /// The server refused the sign-in; the next try needs a fresh one.
     var renewToken: (() async -> Void)?
     /// Leader bootstrap: which work to share when paired with no manifest.
@@ -191,6 +196,9 @@ final class PairStore: ObservableObject {
     private var retryCount = 0
     private var retryTask: Task<Void, Never>?
     private var windowTask: Task<Void, Never>?
+    /// Follower only: since when the leader has been away.
+    private var leaderAwaySince: TimeInterval?
+    private var leaderTask: Task<Void, Never>?
     private var entryTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?
     private var lastRx = -TimeInterval.infinity
@@ -221,6 +229,8 @@ final class PairStore: ObservableObject {
             guard let data = UserDefaults.standard.data(forKey: savedMemberKey),
                   let m = try? JSONDecoder().decode(Member.self, from: data)
             else { return nil }
+            // The server has let that one go.
+            if let lostAt = m.lostAt, isOver(lostAt) { return nil }
             return m
         }
         set {
@@ -232,6 +242,13 @@ final class PairStore: ObservableObject {
                 UserDefaults.standard.removeObject(forKey: key)
             }
         }
+    }
+    /// Saves the seat, with the time its 300 s count from should the app
+    /// not come back to it.
+    private func saveSeat() {
+        guard var seat = member else { return }
+        seat.lostAt = offlineSince ?? (inBackground ? clock.now() : nil)
+        credStore = seat
     }
     /// The UserDefaults key the seat is kept under.
     var savedMemberKey: String { seatKey ?? persistKey() }
@@ -258,10 +275,24 @@ final class PairStore: ObservableObject {
 
     // MARK: - Entry ops
 
-    /// Silent boot resume (web boot()): adopt persisted creds if any.
+    /// Silent boot resume (web boot()): adopt persisted creds if any. Asked
+    /// for whenever the server may be in reach — launch, sign-in, back
+    /// online — and done once.
     func bootResume() {
-        guard status == .idle, credStore != nil else { return }
-        Task { _ = try? await resume() }
+        guard status == .idle, member == nil else { return }
+        guard var seat = credStore else {
+            credStore = nil
+            return
+        }
+        let now = clock.now()
+        offlineSince = min(seat.lostAt ?? now, now)
+        seat.lostAt = nil
+        seatKey = savedMemberKey
+        member = seat
+        saveSeat()
+        status = .connecting
+        armWindow()
+        takeLineUp()
     }
 
     func create() async throws {
@@ -284,9 +315,10 @@ final class PairStore: ObservableObject {
     }
 
     func resume() async throws {
-        guard let creds = member ?? credStore else {
+        guard var creds = member ?? credStore else {
             finishEnded(reason: "credentials_lost"); return
         }
+        creds.lostAt = nil
         if offlineSince == nil {
             offlineSince = clock.now()
             armWindow()
@@ -420,32 +452,64 @@ final class PairStore: ObservableObject {
         if offlineSince == nil {
             offlineSince = time
             armWindow()
+            saveSeat()
         }
         status = .connecting
     }
 
-    private var windowIsOver: Bool {
-        // A millisecond of grace: the sum of two times is not exact.
-        offlineSince.map { clock.now() - $0 >= resumeWindow - 0.001 } ?? false
+    /// What is left of the 300 s that began at `start`.
+    private func left(since start: TimeInterval) -> TimeInterval {
+        start + resumeWindow - clock.now()
+    }
+
+    /// A millisecond of grace: the sum of two times is not exact.
+    private func isOver(_ start: TimeInterval) -> Bool { left(since: start) <= 0.001 }
+
+    /// Does `end` when the 300 s that began at `start` are over. A sleep
+    /// stands still with the device: who comes back on screen asks again.
+    private func whenOver(_ start: TimeInterval,
+                          _ end: @escaping @MainActor (PairStore) -> Void) -> Task<Void, Never> {
+        Task { [weak self, clock] in
+            while let left = self?.left(since: start), left > 0.001 {
+                guard (try? await clock.sleep(left)) != nil else { return }
+            }
+            guard !Task.isCancelled, let self else { return }
+            end(self)
+        }
     }
 
     /// Ends the pair when the server lets the seat go, whatever the retries
     /// are doing then.
     private func armWindow() {
         windowTask?.cancel()
-        windowTask = Task { [weak self, clock] in
-            while let left = self?.windowLeft {
-                guard left > 0.001 else {
-                    self?.finishEnded(reason: "resume_expired")
-                    return
-                }
-                guard (try? await clock.sleep(left)) != nil else { return }
-            }
+        guard let offlineSince else { return }
+        windowTask = whenOver(offlineSince) { $0.finishEnded(reason: "resume_expired") }
+    }
+
+    /// A leader on the web or on Android who only leaves the screen keeps
+    /// the line, and so the seat: the server would never end that pair. The
+    /// follower gives it up after the same 300 s, whatever is on its screen
+    /// — as the server does when a leader's line is gone.
+    private func watchLeader() {
+        leaderTask?.cancel(); leaderTask = nil
+        // Without a line there is no telling; the next STATE says.
+        guard isLive else { return }
+        guard role == .follower, paired, !leaderIsHere else {
+            leaderAwaySince = nil
+            return
+        }
+        let since = leaderAwaySince ?? clock.now()
+        leaderAwaySince = since
+        if isOver(since) {
+            giveLeaderUp()
+        } else {
+            leaderTask = whenOver(since) { $0.giveLeaderUp() }
         }
     }
 
-    private var windowLeft: TimeInterval? {
-        offlineSince.map { $0 + resumeWindow - clock.now() }
+    private func giveLeaderUp() {
+        giveSeatBack()
+        finishEnded(reason: "resume_expired")
     }
 
     private func scheduleRetry() {
@@ -480,6 +544,7 @@ final class PairStore: ObservableObject {
         entryTask?.cancel(); entryTask = nil
         livenessTask?.cancel(); livenessTask = nil
         retryTask?.cancel(); retryTask = nil
+        leaderTask?.cancel(); leaderTask = nil
         let t = transport; transport = nil
         if let t { Task { await t.closeSocket() } }
         lastSend = nil
@@ -509,6 +574,7 @@ final class PairStore: ObservableObject {
         seen = (-1, -1); applied = (-1, -1); seenMv = 0
         manifestMV = nil; manifestEpoch = nil
         offlineSince = nil; retryCount = 0
+        leaderAwaySince = nil
         bootstrapTried = false
         suspended = inBackground
         sharedFolder = nil
@@ -693,7 +759,6 @@ final class PairStore: ObservableObject {
         if d["ambiguous"] as? Bool == true { return }
         member = Member(sessionId: sid, memberId: mid, role: role,
                         resumeToken: tok, trust: d["trust"] as? String)
-        credStore = member
         if let c = d["code"] as? String { code = c }
         if let gt = d["guestToken"] as? String { guestToken = gt }
         if let inv = d["invite"] as? [String: Any],
@@ -704,6 +769,7 @@ final class PairStore: ObservableObject {
         retryCount = 0; offlineSince = nil; attemptingResume = false
         windowTask?.cancel(); windowTask = nil
         entryTask?.cancel(); entryTask = nil
+        saveSeat()
         if phase == .waiting {
             // Back in a pair that nobody has joined yet.
             status = member?.role == "leader" ? .waiting : .pending
@@ -871,8 +937,10 @@ final class PairStore: ObservableObject {
         }
         switch snap.phase {
         case .selecting: isBrowsing = role == .leader && hasBook
-        // A STATE from before the server heard of the browsing changes nothing.
-        case .loading, .reading: if isOtherWork { isBrowsing = false }
+        // While the reader is closed, a STATE from before the server heard of
+        // the browsing changes nothing. Where the reader is wanted nobody
+        // browses, whatever a late STATE has said.
+        case .loading, .reading: if isOtherWork || closedMark == nil { isBrowsing = false }
         case .waiting: isBrowsing = false
         case .paused: break
         }
@@ -884,6 +952,7 @@ final class PairStore: ObservableObject {
         if isBack, hasBook, !holdsManifest(of: snap) { projection = nil }
         applyCommitted()
         if isBack { onLive?() }
+        watchLeader()
     }
 
     private func holdsManifest(of s: PairSnapshot) -> Bool {
@@ -1043,6 +1112,11 @@ final class PairStore: ObservableObject {
             leavesOnceBound = true
             return
         }
+        giveSeatBack()
+        finishEnded(reason: "left", byUser: true)
+    }
+
+    private func giveSeatBack() {
         if bound, let t = transport {
             let bye = envelope(type: "LEAVE", payload: [:])
             transport = nil
@@ -1060,7 +1134,6 @@ final class PairStore: ObservableObject {
                 until: (offlineSince ?? clock.now()) + resumeWindow)
             Task { await farewell.say() }
         }
-        finishEnded(reason: "left", byUser: true)
     }
 
     /// Entry frame sent but its ACK not yet arrived — the server has not
@@ -1089,6 +1162,8 @@ final class PairStore: ObservableObject {
             inBackground = true
             suspended = true
             retryTask?.cancel(); retryTask = nil
+            // The app may be ended without another word.
+            saveSeat()
             if bound { setActivity("suspended") }
         case .active:
             guard inBackground else { return }
@@ -1107,15 +1182,18 @@ final class PairStore: ObservableObject {
         guard member != nil else { return }
         if bound, isQuiet { lineLost(at: lastRx) }
         guard !bound else {
+            saveSeat()
             setActivity("active")
             // To the server, a leader who is active is not looking for a work.
             if isBrowsing { setActivity("selecting") }
+            watchLeader()
             return
         }
-        if windowIsOver {
+        if let offlineSince, isOver(offlineSince) {
             finishEnded(reason: "resume_expired")
             return
         }
+        armWindow()
         retryCount = 0
         takeLineUp()
     }
@@ -1233,21 +1311,25 @@ final class PairStore: ObservableObject {
         clearPair()
         status = .ended(reason: reason)
         endReason = reason
-        if !byUser { onEnded?(reason, wasLive) }
+        if byUser { onLeft?() } else { onEnded?(reason, wasLive) }
     }
 
     /// Stop the session locally without sending LEAVE (connection gone).
     func disconnect() {
-        credStore = nil
+        let key = savedMemberKey
         setAside()
+        UserDefaults.standard.removeObject(forKey: key)
     }
 
     /// The line only: the seat stays saved, for when the same reader signs
     /// in again within the resume window.
     func setAside() {
+        if offlineSince == nil { offlineSince = clock.now() }
+        saveSeat()
         hangUp()
         clearPair()
         status = .idle
+        onLeft?()
     }
 }
 

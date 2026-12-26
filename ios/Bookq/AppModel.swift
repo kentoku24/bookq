@@ -85,7 +85,7 @@ final class AppModel: ObservableObject {
     }
 
     let config = AppConfig()
-    let auth = AuthManager()
+    let auth: AuthManager
     /// Local reading positions — namespaced by host+account like
     /// `offline` so a server/account switch never exposes another
     /// identity's progress (#375). Lazy: the scope closure needs self.
@@ -197,9 +197,11 @@ final class AppModel: ObservableObject {
     private let network: URLSessionConfiguration
 
     init(network: URLSessionConfiguration = .default,
+         auth: AuthManager = AuthManager(),
          pairTransport: @escaping () -> PairTransporting = { PairSocket() },
          clock: PairClock = .live) {
         self.network = network
+        self.auth = auth
         self.pairTransport = pairTransport
         self.clock = clock
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
@@ -661,8 +663,10 @@ final class AppModel: ObservableObject {
     /// spec §7 online reconciliation — everything the web's
     /// `connectivity → online` handler re-runs after a recovery: tree
     /// reload + fill poll, visibility/facets re-fetch, a re-search when
-    /// a query is live, and the sync of reading positions and notes.
+    /// a query is live, and the sync of reading positions and notes. Also a
+    /// saved pair, which a launch without the server could not go back to.
     func onlineRecovered() {
+        pair.bootResume()
         Task {
             await library?.loadAfterRecovery()
             library?.startPolling()
@@ -706,6 +710,7 @@ final class AppModel: ObservableObject {
                 self.openWork(alone.folder, fromStart: alone.fromStart)
             }
         }
+        pair.onLeft = { [weak self] in self?.pairPicks.forget() }
         // The seat of earlier versions names no account, and is long gone.
         UserDefaults.standard.removeObject(
             forKey: "bookq.pairSync.v1.\(config.baseURL?.host ?? "default")")

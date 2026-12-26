@@ -126,6 +126,32 @@ final class PairRoleTests: XCTestCase {
         XCTAssertFalse(model.showsPairedReader)
     }
 
+    /// The answer to the closing arrives after the leader came back. It must
+    /// not leave them choosing the next time the app comes to the front.
+    func testALateAnswerDoesNotReopenTheChoice() async throws {
+        try await bench.startReading(as: .leader)
+        model.suppressPairedReader()
+        model.reenterPairedReader()
+        let isSaid = await eventually { self.exchange.activities == ["selecting", "active"] }
+        XCTAssertTrue(isSaid)
+        await exchange.state(.selecting)
+        let isLate = await eventually { self.pair.phase == .selecting }
+        XCTAssertTrue(isLate)
+        await exchange.state(.reading)
+        let isReading = await eventually { self.pair.phase == .reading }
+        XCTAssertTrue(isReading)
+        XCTAssertFalse(pair.isBrowsing)
+        XCTAssertTrue(model.showsPairedReader)
+
+        model.scenePhaseChanged(.background)
+        model.scenePhaseChanged(.active)
+        let isBack = await eventually { self.exchange.activities.count == 4 }
+        XCTAssertTrue(isBack)
+        await settle()
+        XCTAssertEqual(Array(exchange.activities.dropFirst(2)), ["suspended", "active"])
+        XCTAssertTrue(model.showsPairedReader)
+    }
+
     func testAClosedReaderIgnoresAShift() async throws {
         try await bench.startReading(as: .follower)
         model.suppressPairedReader()

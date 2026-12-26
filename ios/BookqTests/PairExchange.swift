@@ -14,11 +14,14 @@ final class PairExchange {
     private(set) var lines: [Line] = []
     /// Lines asked for from now on fail at once.
     var isDown = false
+    /// Lines opened with this sign-in are turned down, as with an expired one.
+    var refusedToken: String?
     private var revision = 0
     private var answered: [String: Int] = [:]
 
     func open() -> PairTransporting {
-        let line = Line(index: lines.count, log: log, isDown: isDown)
+        let line = Line(index: lines.count, log: log, isDown: isDown,
+                        refusedToken: refusedToken)
         lines.append(line)
         return line
     }
@@ -158,14 +161,16 @@ final class PairExchange {
         private let index: Int
         private let log: Log
         private let isDown: Bool
+        private let refusedToken: String?
         private var events: AsyncStream<PairSocket.Event>.Continuation?
         private var isClosed = false
         private(set) var token: String?
 
-        init(index: Int, log: Log, isDown: Bool) {
+        init(index: Int, log: Log, isDown: Bool, refusedToken: String?) {
             self.index = index
             self.log = log
             self.isDown = isDown
+            self.refusedToken = refusedToken
         }
 
         func connect(url: URL, token: String?) -> AsyncStream<PairSocket.Event> {
@@ -174,6 +179,8 @@ final class PairExchange {
             self.events = events
             if isDown {
                 events.yield(.failed("down"))
+            } else if token != nil, token == refusedToken {
+                events.yield(.closed(code: PairSocket.signInExpired, reason: "403"))
             } else {
                 events.yield(.open)
                 events.yield(.frame(#"{"v":1,"type":"HELLO"}"#))
@@ -205,7 +212,7 @@ final class PairBench {
     let exchange = PairExchange()
     let clock = ManualClock()
     let sleep = DeviceSleep()
-    let model: AppModel
+    private(set) var model: AppModel
     var pair: PairStore { model.pair }
     let server = "https://pair-\(UUID().uuidString.lowercased()).test"
     private(set) var role: PairRole = .leader
@@ -213,11 +220,6 @@ final class PairBench {
 
     /// Time that went by while the device slept: nobody was woken for it.
     final class DeviceSleep { var seconds: TimeInterval = 0 }
-
-    var pairClock: PairClock {
-        PairClock(now: { [clock, sleep] in clock.now + sleep.seconds },
-                  sleep: { [clock] in try await clock.sleep($0) })
-    }
 
     /// Signed in and online, and past the first answer about hidden works
     /// (`stubHTTP`) unless `knowsHidden` is false.
@@ -228,20 +230,56 @@ final class PairBench {
     }
 
     private init() {
-        UserDefaults.standard.removeObject(forKey: "serverURL")
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [StubURLProtocol.self]
-        model = AppModel(
-            network: cfg,
-            pairTransport: { [exchange] in exchange.open() },
-            clock: PairClock(now: { [clock, sleep] in clock.now + sleep.seconds },
-                             sleep: { [clock] in try await clock.sleep($0) }))
+        model = Self.app(exchange, clock, sleep)
         model.config.serverURLString = server
         signIn("a@x.jp")
         model.online.reportSuccess()
     }
 
+    private static func app(_ exchange: PairExchange, _ clock: ManualClock,
+                            _ sleep: DeviceSleep) -> AppModel {
+        // An address kept from before would boot the app at once.
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubURLProtocol.self]
+        return AppModel(
+            network: cfg,
+            auth: AuthManager(session: StubURLProtocol.session()),
+            pairTransport: { exchange.open() },
+            clock: PairClock(now: { clock.now + sleep.seconds },
+                             sleep: { try await clock.sleep($0) }))
+    }
+
+    /// The app is ended from the app switcher and started again, up to the
+    /// end of its first `boot()`. Only what it had saved by then is left.
+    func relaunch() async {
+        model.scenePhaseChanged(.background)
+        await settle(0.05)
+        let key = pair.savedMemberKey, seat = UserDefaults.standard.data(forKey: key)
+        model.library?.stopPolling()
+        pair.setAside()
+        UserDefaults.standard.set(seat, forKey: key)
+
+        model = Self.app(exchange, clock, sleep)
+        model.config.serverURLString = server
+        seedSignIn("a@x.jp")
+        model.configureAPI()
+        await model.boot()
+    }
+
     func signIn(_ email: String) {
+        seedSignIn(email)
+        model.didLogin()
+    }
+
+    private func seedSignIn(_ email: String) {
+        model.auth.testSeed(TokenPair(.init(
+            access_token: Self.token(email), token_type: "Bearer",
+            expires_in: 3600, refresh_token: "r")), origin: URL(string: server))
+    }
+
+    /// `serial` tells one sign-in of the same person from the next.
+    nonisolated static func token(_ email: String, serial: Int = 1) -> String {
         let b64 = { (s: String) in
             Data(s.utf8).base64EncodedString()
                 .replacingOccurrences(of: "+", with: "-")
@@ -249,17 +287,17 @@ final class PairBench {
                 .replacingOccurrences(of: "=", with: "")
         }
         let claims = #"{"sub":"\#(email)","name":"\#(email)","exp":9999999999}"#
-        model.auth.testSeed(TokenPair(.init(
-            access_token: "\(b64("{}")).\(b64(claims)).sig", token_type: "Bearer",
-            expires_in: 3600, refresh_token: "r")), origin: URL(string: server))
-        model.didLogin()
+        return "\(b64("{}")).\(b64(claims)).sig\(serial)"
     }
 
     /// Ends what the test left running and removes what it stored.
     func tearDown() {
         window?.isHidden = true
         window = nil
+        model.library?.stopPolling()
         pair.disconnect()
+        // A renewed sign-in is kept in the Keychain.
+        model.auth.logout()
         let host = URL(string: server)!.host!
         for key in UserDefaults.standard.dictionaryRepresentation().keys
         where key.contains(host) {
@@ -325,6 +363,22 @@ final class PairBench {
             try? await Task.sleep(nanoseconds: 1_000_000)
         }
         await settle(0.02)
+    }
+
+    /// The server shows that the line stands.
+    func ping() async {
+        await exchange.say(["type": "PING", "seq": 1])
+        await settle(0.01)
+    }
+
+    /// Time goes by on a line that stands.
+    func passOnLine(_ seconds: TimeInterval) async {
+        var left = seconds
+        while left > 0.000_1 {
+            await ping()
+            await pass(min(left, 10))
+            left -= 10
+        }
     }
 
     // MARK: Pairing
@@ -420,18 +474,47 @@ final class PairBench {
     /// Whether the (red) page image is drawn in the middle of the window.
     var pageIsVisible: Bool {
         guard let window else { return false }
-        var pixel: [UInt8] = [0, 0, 0, 0]
-        let drawn = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        let middle = CGRect(x: window.bounds.midX, y: window.bounds.midY, width: 1, height: 1)
+        return pixels(in: middle).contains { $0[0] > 150 && $0[1] < 100 && $0[2] < 100 }
+    }
+
+    /// Whether the window shows buttons or the page count: something white
+    /// where the reader has them, above and below the page and the sentences.
+    /// (In a unit test SwiftUI's texts are not in the accessibility tree.)
+    var chromeIsVisible: Bool {
+        guard let window else { return false }
+        let (top, rest) = window.bounds.divided(atDistance: 160, from: .minYEdge)
+        let (bottom, _) = rest.divided(atDistance: 160, from: .maxYEdge)
+        return [top, bottom].contains { part in
+            pixels(in: part).contains { $0.prefix(3).allSatisfy { $0 > 150 } }
         }
-        let middle = CGRect(x: drawn.size.width * drawn.scale / 2,
-                            y: drawn.size.height * drawn.scale / 2, width: 1, height: 1)
-        guard let cut = drawn.cgImage?.cropping(to: middle),
-              let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
-                                      bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+    }
+
+    /// Whether a view of this kind is in the window.
+    func has(_ kind: UIView.Type) -> Bool {
+        func find(_ view: UIView) -> Bool { view.isKind(of: kind) || view.subviews.contains(where: find) }
+        return window.map(find) ?? false
+    }
+
+    /// Red, green, blue and alpha of every point drawn in `part`.
+    private func pixels(in part: CGRect) -> [ArraySlice<UInt8>] {
+        guard let window else { return [] }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let drawn = UIGraphicsImageRenderer(size: part.size, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds.offsetBy(dx: -part.minX, dy: -part.minY),
+                                 afterScreenUpdates: true)
+        }
+        let width = Int(part.width), height = Int(part.height)
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        guard let image = drawn.cgImage,
+              let context = CGContext(data: &bytes, width: width, height: height,
+                                      bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return false }
-        context.draw(cut, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        return pixel[0] > 150 && pixel[1] < 100 && pixel[2] < 100
+        else { return [] }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return stride(from: 0, to: bytes.count, by: 4).map { bytes[$0..<$0 + 4] }
     }
 }
