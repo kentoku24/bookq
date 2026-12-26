@@ -192,6 +192,13 @@ final class PagerSpringTests: XCTestCase {
         XCTAssertFalse(PagerSpring.State(displacement: 0, velocity: -25).isAtRest)
     }
 
+    func testAFarTargetStartsOneSpreadShort() {
+        XCTAssertEqual(PagerSpring.start(from: 0, to: 2), 0)
+        XCTAssertEqual(PagerSpring.start(from: 0, to: 3), 2)
+        XCTAssertEqual(PagerSpring.start(from: 5, to: 2), 3)
+        XCTAssertEqual(PagerSpring.start(from: 0.9, to: 3), 2)
+    }
+
     // MARK: - PagerChase (a turn drawn on a pixel-rounded scroll view)
 
     /// What a scroll view does to an offset: round it to device pixels.
