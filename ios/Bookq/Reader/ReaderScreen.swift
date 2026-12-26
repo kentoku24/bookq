@@ -149,6 +149,7 @@ struct ReaderSessionView: View {
         }
         // One setting for the app: the readers in other windows follow it.
         .onChange(of: session.prefs.paper) { session.followPaper() }
+        .onChange(of: session.prefs.trimsMargins) { session.followTrimsMargins() }
         .onDisappear {
             session.close()
         }

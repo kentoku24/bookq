@@ -113,6 +113,44 @@ final class PageTrimTests: XCTestCase {
         check(strip.crop, x: 0.068, 0.864, y: 0.048, 0.904)
         XCTAssertEqual(strip.crop.heightShown(ofPage: 0.3), 0.2788, accuracy: 0.0001)
         XCTAssertEqual(strip.crop.heightOnPage(ofShown: 0.25), 0.274, accuracy: 1e-9)
+
+        // Read down in steps, by the gutters and beside a monitor that shows
+        // the margins: the monitor sees the 1080 / 14580 of the whole page.
+        let screen = CGSize(width: 402, height: 874)
+        let cut = volume.cut(usual)
+        let alone = LongStrip(aspectRatio: 400.0 / 6000, screen: screen, cuts: [0.01, 0.12, 0.99],
+                              cut: cut)
+        XCTAssertEqual(alone.crop, strip.crop)
+        XCTAssertEqual(alone.height, strip.frame.height)
+        XCTAssertEqual(alone.window, 874)
+        // The row down to 0.12 of the page, 502.5 pt of what is left of it.
+        XCTAssertEqual(alone.stops.first, 0)
+        XCTAssertEqual(try XCTUnwrap(alone.stop(after: 0)), 503, accuracy: 1)
+        let followed = LongStrip(aspectRatio: 400.0 / 6000, screen: screen,
+                                 otherScreen: CGSize(width: 1920, height: 1080), cut: cut)
+        XCTAssertEqual(followed.window, 517.0, accuracy: 0.05)
+        XCTAssertEqual(Array(followed.stops.prefix(3)), [0, 439, 879])
+    }
+
+    /// A picture that shows more of a page than its frame, or less, belongs
+    /// where the page has that part.
+    func testAPictureOfAnotherPartLiesWhereItBelongs() {
+        let sides = PageCrop(x: 0.068, y: 0, width: 0.864, height: 1)
+        let level = PageCrop(x: 0, y: 0.048, width: 1, height: 0.904)
+        let frame = CGRect(x: 0, y: 0, width: 432, height: 750)
+        let page = sides.place(of: .whole, in: frame)
+        XCTAssertEqual(page.minX, -34, accuracy: 1e-9)
+        XCTAssertEqual(page.minY, 0, accuracy: 1e-9)
+        check(page.size, 500, 750)
+        let part = sides.place(of: level, in: frame)
+        XCTAssertEqual(part.minX, -34, accuracy: 1e-9)
+        XCTAssertEqual(part.minY, 36, accuracy: 1e-9)
+        check(part.size, 500, 678)
+        XCTAssertEqual(sides.place(of: sides, in: frame), frame)
+        XCTAssertEqual(PageCrop.whole.place(of: .whole, in: frame), frame)
+
+        XCTAssertTrue(PageCrop.whole.contains(sides) && sides.contains(sides))
+        XCTAssertFalse(sides.contains(.whole) || sides.contains(level) || level.contains(sides))
     }
 
     func testPagesPastTheLimitShareOneScale() {

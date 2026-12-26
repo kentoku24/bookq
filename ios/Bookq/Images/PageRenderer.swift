@@ -47,12 +47,7 @@ enum PageRenderer {
     /// `crop` of `page` at `width`×`height` pixels, whatever that does to its
     /// shape. As many pixels as the crop has are copied as they are.
     static func draw(_ page: CGImage, crop: PageCrop, width: Int, height: Int) -> CGImage? {
-        func pixels(_ start: Double, _ length: Double, of all: Int) -> (start: Int, length: Int) {
-            let first = min(max(Int((start * Double(all)).rounded()), 0), all - 1)
-            return (first, min(max(Int((length * Double(all)).rounded()), 1), all - first))
-        }
-        let x = pixels(crop.x, crop.width, of: page.width)
-        let y = pixels(crop.y, crop.height, of: page.height)
+        let (x, y) = pixels(of: crop, in: page)
         // The page's own colours where a bitmap can hold them.
         let own = page.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil }
         guard let part = page.cropping(to: CGRect(x: x.start, y: y.start,
@@ -77,6 +72,16 @@ enum PageRenderer {
         let flags = vImage_Flags(kvImageHighQualityResampling | kvImageDoNotTile)
         guard vImageScale_ARGB8888(&from, &to, nil, flags) == kvImageNoError else { return nil }
         return scaled.makeImage()
+    }
+
+    /// The columns and the rows of `page` that `crop` leaves.
+    static func pixels(of crop: PageCrop, in page: CGImage)
+        -> (x: (start: Int, length: Int), y: (start: Int, length: Int)) {
+        func pixels(_ start: Double, _ length: Double, of all: Int) -> (start: Int, length: Int) {
+            let first = min(max(Int((start * Double(all)).rounded()), 0), all - 1)
+            return (first, min(max(Int((length * Double(all)).rounded()), 1), all - first))
+        }
+        return (pixels(crop.x, crop.width, of: page.width), pixels(crop.y, crop.height, of: page.height))
     }
 
     /// The pixels a frame of `width`×`height` pixels is drawn at while the

@@ -245,7 +245,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `API/` | REST クライアント・encodeURIComponent 相当のパスエンコード・モデル |
 | `Library/` | ツリー保持・ブラウズルール（flatten/self-tile/multiThumb）・階層の並べ替え・進捗・しおり・フォルダ名検索 |
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
-| `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore`、`PreviewStore`（巻の全ページの小さな絵） |
+| `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`PageRenderer`（枠の画素ちょうどに描く）、`RemoteImageView`、`AspectRatioStore`、`PreviewStore`（巻の全ページの小さな絵） |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
 | `Shade/` | `Vigil`（読んでいる人がいるかの見張り）、`WindowVigil`（窓ごとに 1 つ持たせる）、`IdleTimer`（端末の自動消灯）、`ShadeWindow`（アプリ全体に重ねる黒い窓）、`TouchWatcher`（触り始めを見張りに知らせる）、`WakingButton`（暗い間の最初の操作では起こすだけのボタン）。下の「暗い部屋」 |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
@@ -388,6 +388,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   払われた、本当のドラッグだけ（`LongStripView.isDrag`）。タップに数える滑りは、中央では
   表示の切り替えになり、残った速さでページを動かさない。
   拡大はできず、ピンチインの一覧は開く。
+- 余白は 4 辺から取り、紙は戻さない（下の「余白を詰める」）。幅・高さ・段・切れ目・片はどれも
+  残した範囲で数える（`LongStrip.crop`）。
 - 計算は `BookqCore/LongStrip.swift`（`swift test`）。見つけた縦長のページ・深さ・段の状態は
   `LongStripReading`、画面は `LongStripView`（`SpreadView` の中に 1 枚分を置く）。
 - 見開きでは 1 枚で出し、その次のページから組み直す。組は章の境目をまたがない
@@ -398,7 +400,7 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   縦長のページを飛ばさない）。読んでいるページ自身が縦長だったときの「次へ」は、上端を
   見せるだけにする。
 - 絵は同じ高さの片に分けて持つ（`ImageRequest.Target.piece`。片の高さは窓以下、横は
-  `min(原本の幅, 表示の幅 × 画面の倍率)` 画素）。持つのは見えている範囲・次の 1 画面・前の
+  `min(原本の残した幅, 表示の幅 × 画面の倍率)` 画素）。持つのは見えている範囲・次の 1 画面・前の
   半画面に掛かる片だけ（段が動いている間は、通り道と行き先に掛かる片。どちらも画面 5 枚分
   まで）で、離れた片はメモリのキャッシュからも外す（`keepPieces`）。ページを
   離れたら次に入る所の周りだけを残し、画面の大きさが変わったら前の大きさの片は残さない。形式に
@@ -413,7 +415,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   中に置く（中央の片がまだ読み込み中なら、終わるまで出さない）。1 つの片が読めても失敗の
   回数は 0 に戻さない。段送りとめくりはそのまま動く。
 - 深さ（絵の上端から画面の上端までの距離 ÷ 全高）は、向きや画面の大きさが変わっても同じ
-  値のまま。端末の `bookq_strip_depth_v1:<host>|<email>`（`StripDepthStore`、UserDefaults）に
+  値のまま。余白を詰めても詰めなくても同じ所を指すように、ページ全体に対する割合で持つ
+  （`LongStripReading.depthOnPage`。外部ディスプレイへ渡す値と端末の控えもこれ）。
+  端末の `bookq_strip_depth_v1:<host>|<email>`（`StripDepthStore`、UserDefaults）に
   章ごとに 1 件、新しい 30 件まで控え、同じページから再開するときだけ使う。キーは本を
   開いた時のアカウントのもの（ログアウトではアカウントが先に変わり、読む画面は後から閉じる）。
   サインインの情報が無い間は読み書きしない。起動時に自動で開く本も同じ深さから始まる。
@@ -439,7 +443,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - spread 全体をズームする（見開きの両ページをまたいでパンできる）。最大 4 倍。
   ピンチとパンで拡大し、ズーム中の中央タップで 1 倍に戻す。めくると必ず 1 倍に戻る。
 - ズーム中に内容の端を 60pt 越えて離すとその方向へめくる。
-- 1.5 倍以上で止まると表示中のページを箱 × min(倍率, 3) で再デコードする。
+- 1.5 倍以上で止まると表示中のページを枠の画素数 × min(倍率, 3) で描き直す（1,200 万画素まで。
+  `PageRenderer.zoomedSize`）。1 倍に戻すと枠ちょうどの絵に戻る。
   再デコードに失敗しても表示中の画像は消さない（⚠ と「再読み込み」は何も表示して
   いないページと、小さな絵だけが出ているページに出す。`PageImageViewTests`・
   `ReaderPreviewTests`）。
@@ -451,11 +456,34 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 - `Info.plist` の `CADisableMinimumFrameDurationOnPhone` で、iPhone でも
   `CADisplayLink` を 120Hz で回す。
 
+### 余白を詰める
+
+- ページの置き方は `ReaderSession.placement(ofSpread:in:)`（`ReaderSession+Trim.swift`）の 1 か所で
+  決める。画面の枠（`SpreadView`）、頼む絵（`pageRequest`）、先読み、横向き単ページの隣ページの幅が
+  同じ答えを使う。別々に計算して 1 画素でもずれると、絵が画面側でもう一度引き伸ばされてにじむ。
+  枠の端は必ず画面の画素の境目に置く。
+- 計算は `BookqCore/PageTrim.swift`（`swift test`）。1 辺ごとに、詰める量の上限を巻全体から
+  1 つ決め（余白が 1% を超えるページを小さい順に並べ、5 分の 1 番目の値 + 0.5%。12% まで。そういう
+  ページが 4 分の 1 に満たない辺は 0）、各ページは自分の余白と上限の小さい方から 1.2% を残して
+  詰める。画面に余りがある向きには紙を戻す。見開きの 2 ページは同じ高さで並べ、綴じ目側は
+  詰めない。見開きの中で 1 枚だけのページは、0.8 倍より小さくならなければ組のときの倍率で置く。
+- 余白は `/api/v1/book` の手がかり（`ReaderVolumes.facts(for:)`）の `trim` で、`complete` が真に
+  なるまでは詰めない（読んでいる間に大きさが何度も変わる）。手がかりが無い巻と、設定
+  「余白を詰める」がオフのときは、ページ全体を `ReaderWork.spreadFit` と同じ大きさで置く。
+  章ごとに一度答えた内容は、新しい手がかりを受け取るまで変えない（`PageTrims`）。
+- 詰めるのはリーダーの画面だけ。ページ一覧・スクラバー・外部ディスプレイ・ペアリーダーは
+  余白ごと見せる。サーバーから届いたバイトは変えないので、設定を切り替えても頼み直さない。
+
 ### 画像と先読み
 
-- ページは `ReaderSession.pageRequest(_:)` が唯一の組み立て場所。箱は
-  viewport × displayScale を 128px 単位に切り上げ（回転・微小なサイズ差で別デコードを
-  作らない）。
+- ページは `ReaderSession.pageRequest(_:)` が唯一の組み立て場所。枠の画素数ちょうどと、見せる
+  範囲を頼む（`ImageRequest.Target.exact`）。原本が小さければ Lanczos 法で拡大し、画素数が同じなら
+  そのまま写す（`PageRenderer`）。縦横比が分かる前に頼んだ絵は、歪めずに枠に収めて出し、
+  分かった縦横比の枠で頼み直す。
+- 本来の絵が描けるまでの代役（同じページの別の大きさの絵、`/thumb`、小さな絵）は、枠が見せる
+  範囲に合わせて置く（`PageImageView.fitImage`）。どの絵がページのどこを写しているかは
+  `DecodedImage.crop` が持つ。余白を詰めた絵は、ページ全体を求める所（ページ一覧・外部
+  ディスプレイなど）には使わない。
 - 先読みはアニメーションするめくりを始めた時点（1 フレーム後。`scheduleTurnStartEffects`）と着地で
   `PrefetchPlan.pages(around:heading:)` を `ImagePipeline.prefetch` へ。直前にめくった向き（`ReaderSession.prefetchHeading`）に 4 spread、逆向きに
   2 spread を、近い順・めくった向きを先に並べる（前へ読むとき s, s+1, s-1, s+2, s-2,
@@ -1393,9 +1421,10 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   隣ページは、読書設定「単ページで前後のページを見せる」（`Presentation.landscapePeek`）が
   オンの間だけ出す（`ExternalReaderView.showsNeighbors`）。
   画像は `ImagePipeline.shared` のキャッシュを共用する。ただし紙の色は投影に付けず、
-  縦長のページの片は外部の画面の大きさで切るので、リーダーが自分用に先読みした絵は使えない。
+  余白も詰めず、縦長のページの片は外部の画面の大きさで切るので、リーダーが自分用に先読みした絵は
+  使えないことが多い。
   接続されている間だけ、現在の spread と、めくった向きに 2 つ・逆向きに 1 つの spread を、
-  元の色で（縦長のページは外部の画面が最初に見せる片を）先読みする
+  元の色で余白ごと（縦長のページは外部の画面が最初に見せる片を）先読みする
   （`ReaderSession.projectedRequests`。バイト列の取得は 1 回のまま）。めくった直後に空の枠を
   挟まないため。
   縦長のページは、外部の画面の大きさで決めた幅と高さで、端末と同じ深さに出す

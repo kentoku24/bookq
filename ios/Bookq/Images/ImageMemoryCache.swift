@@ -195,17 +195,29 @@ final class ImageMemoryCache: @unchecked Sendable {
     /// The most detailed cached decode of `url`'s whole page on `tone`, at
     /// any target.
     func largest(for url: URL, on tone: Tone = .white) -> DecodedImage? {
+        decodes(of: url, on: tone).filter { $0.crop == .whole }
+            .max { Self.area($0) < Self.area($1) }
+    }
+
+    /// The most detailed cached decode of `request`'s page on its paper; one
+    /// that shows all of the part asked for goes before one that does not.
+    func standIn(for request: ImageRequest) -> DecodedImage? {
+        let wanted = request.target.crop
+        let all = decodes(of: request.url, on: request.tone)
+        let fitting = all.filter { $0.crop.contains(wanted) }
+        return (fitting.isEmpty ? all : fitting).max { Self.area($0) < Self.area($1) }
+    }
+
+    /// Every cached decode of `url`'s page on `tone`, but for pieces of it.
+    private func decodes(of url: URL, on tone: Tone) -> [DecodedImage] {
         let urlKey = url.absoluteString
         let cache = cache(for: url)
         let (variants, version) = lookupState(urlKey, on: tone)
-        var best: DecodedImage?
-        for variant in variants where variant.target.piece == nil {
+        return variants.filter { $0.target.piece == nil }.compactMap { variant in
             guard let entry = cache.object(forKey: Self.key(urlKey, variant)),
-                  entry.version == version, entry.image.crop == .whole else { continue }
-            if let current = best, Self.area(current) >= Self.area(entry.image) { continue }
-            best = entry.image
+                  entry.version == version else { return nil }
+            return entry.image
         }
-        return best
     }
 
     /// The most detailed decode in memory of another URL that shows the

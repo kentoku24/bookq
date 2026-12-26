@@ -108,7 +108,7 @@ struct ReaderPreferencesSections: View {
         }
 
         Section {
-            Toggle("余白を詰める", isOn: binding(\.trimsMargins))
+            Toggle("余白を詰める", isOn: trimsMarginsBinding)
                 .accessibilityIdentifier("readerPrefTrimsMargins")
             Picker("背景色", selection: backgroundBinding) {
                 ForEach(ReaderBackground.allCases, id: \.self) { bg in
@@ -156,6 +156,15 @@ struct ReaderPreferencesSections: View {
         return Binding(get: { prefs.landscapePeek },
                        set: { on in
                            if let session { session.setLandscapePeek(on) } else { prefs.landscapePeek = on }
+                       }).wakingFirst(vigil)
+    }
+
+    private var trimsMarginsBinding: Binding<Bool> {
+        let prefs = prefs
+        let session = session
+        return Binding(get: { prefs.trimsMargins },
+                       set: { on in
+                           if let session { session.setTrimsMargins(on) } else { prefs.trimsMargins = on }
                        }).wakingFirst(vigil)
     }
 

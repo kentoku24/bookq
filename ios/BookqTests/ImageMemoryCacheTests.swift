@@ -69,6 +69,78 @@ final class ImageMemoryCacheTests: XCTestCase {
             url: url, target: .exact(width: 200, height: 300, crop: crop))))
     }
 
+    /// The same page can be in memory whole, in pieces, without its margins
+    /// and on several papers at once. Each is found as itself, and only a
+    /// whole page answers for anything else: for a smaller whole one.
+    func testPiecesCutsAndPapersAreToldApart() throws {
+        let url = try Self.url("view/a/1.png")
+        let crops = [PageCrop.whole, PageCrop(x: 0.068, y: 0, width: 0.864, height: 1),
+                     PageCrop(x: 0.068, y: 0.048, width: 0.864, height: 0.904)]
+        var requests: [ImageRequest] = []
+        for tone in [Tone.white, Tone(level: 7)] {
+            var targets = [ImageRequest.Target.fit(width: 40, height: 60), .original]
+            for crop in crops {
+                targets.append(.exact(width: 40, height: 60, crop: crop))
+                for (index, count) in [(0, 2), (1, 2), (1, 3)] {
+                    targets.append(.piece(.init(index: index, count: count, crop: crop), width: 40))
+                }
+            }
+            requests += targets.map { ImageRequest(url: url, target: $0, tone: tone) }
+        }
+        func picture(for request: ImageRequest) -> DecodedImage {
+            var picture = Self.decoded(width: 40, height: 60)
+            picture.crop = request.target.crop
+            return picture
+        }
+
+        let all = ImageMemoryCache(costLimit: 64 * 1024 * 1024)
+        let pictures = requests.map(picture)
+        for (request, picture) in zip(requests, pictures) {
+            all.insert(picture, for: request, version: 0)
+        }
+        for (request, picture) in zip(requests, pictures) {
+            XCTAssertTrue(all.covering(request)?.image === picture.image, "\(request)")
+        }
+
+        func isWhole(_ request: ImageRequest) -> Bool {
+            request.target.piece == nil && request.target.crop == .whole
+        }
+        for held in requests {
+            let cache = ImageMemoryCache(costLimit: 64 * 1024 * 1024)
+            cache.insert(picture(for: held), for: held, version: 0)
+            for asked in requests where asked != held {
+                XCTAssertEqual(cache.covering(asked) != nil,
+                               asked.tone == held.tone && isWhole(asked) && isWhole(held),
+                               "\(held.target) for \(asked.target)")
+                // On the screen, any picture of the page but a piece will do
+                // until the right one is there.
+                XCTAssertEqual(cache.standIn(for: asked) != nil,
+                               asked.tone == held.tone && held.target.piece == nil,
+                               "\(held.target) while \(asked.target) is made")
+            }
+        }
+    }
+
+    /// What shows all of the frame stands in before what does not, however
+    /// sharp that is.
+    func testTheStandInThatShowsAllOfItGoesFirst() throws {
+        let cache = ImageMemoryCache(costLimit: 64 * 1024 * 1024)
+        let url = try Self.url("view/a/1.png")
+        let sides = PageCrop(x: 0.068, y: 0, width: 0.864, height: 1)
+        let cut = ImageRequest(url: url, target: .exact(width: 400, height: 600, crop: sides))
+        var sharp = Self.decoded(width: 400, height: 600)
+        sharp.crop = sides
+        cache.insert(sharp, for: cut, version: 0)
+        let whole = ImageRequest(url: url, target: .exact(width: 390, height: 585, crop: .whole))
+        XCTAssertEqual(cache.standIn(for: whole)?.crop, sides)
+
+        cache.insert(Self.decoded(width: 200, height: 300),
+                     for: ImageRequest(url: url, target: .fit(width: 200, height: 300)), version: 0)
+        XCTAssertEqual(cache.standIn(for: whole)?.crop, .whole)
+        XCTAssertEqual(cache.standIn(for: ImageRequest(
+            url: url, target: .exact(width: 300, height: 450, crop: sides)))?.crop, sides)
+    }
+
     /// A white page must not flash on a dark screen: a bitmap stands in only
     /// for the paper it was made for.
     func testABitmapOfAnotherLevelDoesNotStandIn() throws {

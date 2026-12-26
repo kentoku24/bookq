@@ -387,15 +387,15 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let gutter = Self.gutter(scale: view.traitCollection.displayScale)
         if session.prefs.landscapePeek, size.width >= size.height,
            work?.pageMode == .single, count > 1, work?.longStrip(inSpread: spread) == nil,
-           let page = work?.spreads[safe: spread]?.first {
-            let fit = ReaderWork.spreadFit(ars: [session.aspectRatio(ofPage: page)],
-                                           gap: gutter, in: size)
-            let pitch = min(fit.width + gutter, size.width + gutter)
+           let page = session.placement(ofSpread: spread, in: size) {
+            let pitch = min(page.size.width, size.width) + gutter
+            let left = SpreadView.margin(beside: pitch - gutter, in: size.width,
+                                         scale: session.displayScale)
             return Geometry(
                 strip: PagerStrip(count: count, pitch: pitch, direction: direction),
-                pagerFrame: CGRect(x: (size.width - pitch) / 2, y: 0,
+                pagerFrame: CGRect(x: left - gutter / 2, y: 0,
                                    width: pitch, height: size.height),
-                inset: max((pitch - fit.width) / 2, 0), peek: true)
+                inset: gutter / 2, peek: true)
         }
         let pitch = size.width + gutter
         return Geometry(
@@ -502,11 +502,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func peekWidth(_ s: Int) -> CGFloat {
         if let width = peekWidths[s] { return width }
-        guard s >= 0, let page = session.work?.spreads[safe: s]?.first else { return strip.pitch }
+        guard let page = session.placement(ofSpread: s, in: layoutSize) else { return strip.pitch }
         if isStrip(s) { return layoutSize.width + 2 * pageInset }
-        let fit = ReaderWork.spreadFit(ars: [session.aspectRatio(ofPage: page)],
-                                       gap: 2 * pageInset, in: layoutSize)
-        let width = fit.width + 2 * pageInset
+        let width = page.size.width + 2 * pageInset
         peekWidths[s] = width
         return width
     }
@@ -602,11 +600,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let content = SpreadView.Content(
             spread: s, pages: pages,
             aspectRatios: pages.map { session.aspectRatio(ofPage: $0) },
+            placement: session.placement(ofSpread: s, in: session.viewport),
             requests: pages.map { session.pageRequest($0) },
             pageNumbers: pages.map { session.chapterLocalPageNumber(ofPage: $0) },
             strip: session.stripContent(ofSpread: s))
-        let style = SpreadView.Style(direction: strip.direction,
-                                     horizontalInset: pageInset, frameColor: frameColor)
+        let style = SpreadView.Style(horizontalInset: pageInset, frameColor: frameColor,
+                                     displayScale: session.displayScale)
         view.configure(content, style: style, pipeline: session.pipeline,
                        priority: priority(for: s),
                        preview: { [weak self] in self?.session.previewImage(ofPage: $0) },

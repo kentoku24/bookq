@@ -21,10 +21,19 @@ struct ImageRequest: Hashable, Sendable {
         /// few pixels across or takes more memory than a page may.
         case piece(Piece, width: Int)
 
-        /// nil: the whole page.
+        /// nil: the page in one picture.
         var piece: Piece? {
             if case .piece(let piece, _) = self { return piece }
             return nil
+        }
+
+        /// The part of the page that is shown, in pieces or not.
+        var crop: PageCrop {
+            switch self {
+            case .fit, .original: return .whole
+            case .exact(_, _, let crop): return crop
+            case .piece(let piece, _): return piece.crop
+            }
         }
     }
 
@@ -66,7 +75,8 @@ struct DecodedImage: @unchecked Sendable {
     let image: UIImage
     /// The source's pixel size after EXIF orientation.
     let sourcePixelSize: CGSize
-    /// The part of the page the bitmap shows.
+    /// The part of the page the bitmap shows; of a piece, the part it is a
+    /// piece of.
     var crop = PageCrop.whole
 
     var aspectRatio: CGFloat { sourcePixelSize.width / max(sourcePixelSize.height, 1) }
@@ -92,8 +102,9 @@ struct DecodedImage: @unchecked Sendable {
         case .fit(let width, let height):
             need = DecodeMath.fitPixelSize(
                 source: sourcePixelSize, box: CGSize(width: width, height: height))
-        case .piece(_, let width):
-            return pixelSize.width >= min(CGFloat(width), sourcePixelSize.width)
+        case .piece(let piece, let width):
+            let across = (sourcePixelSize.width * piece.crop.width).rounded()
+            return pixelSize.width >= min(CGFloat(width), across)
         }
         let have = pixelSize
         return crop == .whole
@@ -530,6 +541,14 @@ actor ImagePipeline {
         memory.largest(for: url, on: tone)
     }
 
+    /// The most detailed cached decode of `request`'s page on its paper, to
+    /// stand in while the request itself is decoded. One that lacks margins
+    /// does, too, where nothing shows all that is wanted: `crop` says which
+    /// part of the page it is.
+    nonisolated func cachedStandIn(for request: ImageRequest) -> DecodedImage? {
+        memory.standIn(for: request)
+    }
+
     /// A decode in memory of another rendition of the page `url` shows —
     /// the `/thumb` the page list or the scrubber drew a moment ago — to
     /// stand in while `url` itself loads. Memory only: never fetches, so
@@ -568,14 +587,15 @@ actor ImagePipeline {
         memory.removeAll()
     }
 
-    /// A long strip scrolled on: of its pieces decoded at `width` on `tone`,
-    /// only `indices` stay in memory. Those on another paper are not touched:
-    /// an external display may be showing them.
+    /// A long strip scrolled on: of the pieces of its `crop` decoded at
+    /// `width` on `tone`, only `indices` stay in memory. Those on another
+    /// paper are not touched: an external display may be showing them.
     nonisolated func keepPieces(_ indices: Range<Int>, of count: Int, width: Int,
+                                crop: PageCrop = .whole,
                                 on tone: Tone = .white, for url: URL) {
         for index in 0..<count where !indices.contains(index) {
             memory.remove(ImageRequest(url: url, target: .piece(
-                .init(index: index, count: count), width: width), tone: tone))
+                .init(index: index, count: count, crop: crop), width: width), tone: tone))
         }
     }
 

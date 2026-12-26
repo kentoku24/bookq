@@ -6,7 +6,8 @@ import CoreGraphics
 /// how, and gets back layouts and offsets.
 ///
 /// The place is a depth, not an offset, so it means the same after the
-/// device is turned and on an external display.
+/// device is turned and on an external display. It is counted on the whole
+/// page, so it means the same whether its margins are cut off or not.
 @MainActor
 final class LongStripReading {
     enum Place: Equatable {
@@ -19,6 +20,9 @@ final class LongStripReading {
     /// Aspect ratio of every page known to be a long strip, by global index.
     private(set) var ratios: [Int: CGFloat] = [:]
     private var cuts: [Int: [Double]] = [:]
+    /// What a page loses of its margins. `marginsWillChange` comes before
+    /// another answer.
+    var cut: (Int) -> PageMargins? = { _ in nil }
     /// What was asked for so far on these screens.
     private var layouts: [Int: LongStrip] = [:]
 
@@ -70,24 +74,38 @@ final class LongStripReading {
         layouts[page] = nil
     }
 
+    func marginsWillChange() {
+        fixPlace()
+        layouts = [:]
+    }
+
     /// nil for an ordinary page, and before the first layout.
     func layout(ofPage page: Int) -> LongStrip? {
         if let known = layouts[page] { return known }
         guard let ratio = ratios[page], screen.width > 0, screen.height > 0 else { return nil }
         let made = LongStrip(aspectRatio: ratio, screen: screen, cuts: cuts[page] ?? [],
-                             otherScreen: otherScreen)
+                             otherScreen: otherScreen, cut: cut(page))
         layouts[page] = made
         return made
     }
 
     // MARK: Place
 
-    /// How deep the reader is in the page being read; nil unless it is a
-    /// strip.
+    /// How deep the reader is in what is shown of the page being read; nil
+    /// unless it is a strip.
     var depth: Double? {
+        guard let onPage = depthOnPage else { return nil }
+        return layout(ofPage: page)?.crop.heightShown(ofPage: onPage)
+    }
+
+    /// The same on the whole page, for whoever shows or keeps that.
+    var depthOnPage: Double? {
         guard let strip = layout(ofPage: page) else { return nil }
-        if case .depth(let depth) = place { return depth }
-        return strip.depth(atOffset: offset(of: place, on: strip))
+        guard case .depth(let depth) = place else {
+            return strip.depthOnPage(atOffset: offset(of: place, on: strip))
+        }
+        // Not in a margin that is not there.
+        return min(max(depth, strip.crop.heightOnPage(ofShown: 0)), strip.crop.heightOnPage(ofShown: 1))
     }
 
     /// The offset a strip is shown at: where the reader is on the page being
@@ -106,14 +124,15 @@ final class LongStripReading {
         switch place {
         case .start: return strip.stops.first ?? 0
         case .end: return strip.stops.last ?? 0
-        case .depth(let depth): return strip.offset(atDepth: depth)
+        case .depth(let depth): return strip.offset(atDepth: strip.crop.heightShown(ofPage: depth))
         }
     }
 
     /// The same content must stay in place when the screens change, wherever
     /// the first and last steps are then.
     private func fixPlace() {
-        if let depth { place = .depth(depth) }
+        if case .depth = place { return }
+        if let depthOnPage { place = .depth(depthOnPage) }
     }
 
     // MARK: Moving
@@ -159,7 +178,7 @@ final class LongStripReading {
         guard let strip = layout(ofPage: page), let depth else { return nil }
         let y = strip.offset(atDepth: depth)
         guard let stop = forward ? strip.stop(after: y) : strip.stop(before: y) else { return nil }
-        place = .depth(strip.depth(atOffset: stop))
+        place = .depth(strip.depthOnPage(atOffset: stop))
         departed = nil
         return stop
     }
@@ -167,6 +186,6 @@ final class LongStripReading {
     /// The page being read was moved by hand.
     func move(to offset: CGFloat) {
         guard let strip = layout(ofPage: page) else { return }
-        place = .depth(strip.depth(atOffset: offset))
+        place = .depth(strip.depthOnPage(atOffset: offset))
     }
 }

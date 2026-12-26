@@ -241,6 +241,32 @@ final class PageRendererTests: XCTestCase {
         }
     }
 
+    // MARK: - Pieces
+
+    /// The pieces of a long page are cut from what is left of it: together
+    /// they are the page without its margins, as wide as that is at most.
+    func testPiecesAreCutFromWhatIsLeft() throws {
+        // A red margin; inside it the upper half is blue, the lower white.
+        let white = Pixel(red: 255, green: 255, blue: 255)
+        let page = try file(image(width: 100, height: 400) { x, y in
+            (10..<90).contains(x) && (20..<380).contains(y) ? (y < 200 ? .blue : white) : .red
+        })
+        let crop = PageCrop(x: 0.1, y: 0.05, width: 0.8, height: 0.9)
+        for (index, colour) in [(0, Pixel.blue), (1, white)] {
+            for (width, size) in [(1000, CGSize(width: 80, height: 180)),
+                                  (40, CGSize(width: 40, height: 90))] {
+                let target = ImageRequest.Target.piece(
+                    .init(index: index, count: 2, crop: crop), width: width)
+                let piece = try ImageDecoder.decode(page, target: target, onSourceSize: { _ in })
+                XCTAssertEqual(piece.pixelSize, size)
+                XCTAssertEqual(piece.sourcePixelSize, CGSize(width: 100, height: 400))
+                XCTAssertTrue(piece.covers(target))
+                let other = try pixels(piece).joined().first { !$0.isNear(colour, within: 2) }
+                XCTAssertNil(other, "piece \(index) at \(width)")
+            }
+        }
+    }
+
     // MARK: - Turned pictures
 
     func testTheCropFollowsTheUprightPicture() throws {

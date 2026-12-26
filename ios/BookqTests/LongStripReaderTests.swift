@@ -167,6 +167,36 @@ final class LongStripReaderTests: XCTestCase {
         return (session, controller)
     }
 
+    /// Facts on this device of a book with pages of `sizes`, all of them with
+    /// margins of 8% and 6%.
+    private func keptFacts(of path: String, _ sizes: [CGSize]) async throws -> BookFactsStore {
+        let book: [String: any Sendable] = [
+            "path": path, "complete": true,
+            "parts": [["path": path, "title": path, "pages": sizes.count] as [String: any Sendable]],
+            "pages": sizes.enumerated().map { page, size in
+                ["n": Self.name(page), "v": "1", "w": Int(size.width), "h": Int(size.height),
+                 "trim": [0.08, 0.06, 0.08, 0.06]] as [String: any Sendable]
+            }]
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/api/v1/works":
+                return StubURLProtocol.json(["works": [["id": path, "title": path, "books": [
+                    ["path": path, "label": path, "kind": "volume", "pages": sizes.count]
+                        as [String: Any]]] as [String: Any]]])
+            case "/api/v1/book": return StubURLProtocol.json(book)
+            default: return StubURLProtocol.json([:], status: 404)
+            }
+        }
+        let api = StubURLProtocol.api()
+        let store = BookFactsStore(apiProvider: { api }, scopeProvider: { "unit.test|a@b" },
+                                   root: root.appendingPathComponent("facts-\(path)"))
+        store.open(path, onScreen: true)
+        let isKept = await eventually { store.facts(for: path) != nil }
+        XCTAssertTrue(isKept, "no facts for \(path)")
+        store.close(path)
+        return store
+    }
+
     /// Where the strip on screen is; nil when the page is not shown as one.
     private func position(_ controller: ReaderPagerController) -> CGFloat? {
         controller.currentStripView?.offset
@@ -461,6 +491,116 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(seen, Set(0..<6), "the whole page came by")
         XCTAssertLessThanOrEqual(most, 1206 * 2622 * 5)
         XCTAssertGreaterThan(most, 1206 * 2622, "what is on screen is held")
+        closeAll()
+
+        // Without its margins the page is larger, and cut from what is left.
+        let facts = try await keptFacts(of: "Cut", [Self.strip])
+        let (_, trimmed) = try await open([Self.strip], as: "Cut", facts: facts)
+        let view = try XCTUnwrap(trimmed.currentStripView)
+        let isLoaded = await eventually(within: 20) {
+            view.pieces.count > 1 && view.pieces.values.allSatisfy(\.showsOwnImage)
+        }
+        XCTAssertTrue(isLoaded)
+        let layout = try XCTUnwrap(view.content).layout
+        XCTAssertEqual(layout.width, 402)
+        XCTAssertEqual(layout.height, 6309.2, accuracy: 0.05)
+        XCTAssertEqual(view.scrollView.contentSize.height, 6309.2, accuracy: 0.05)
+        XCTAssertEqual(layout.pieceCount, 8)
+        for (index, piece) in view.pieces {
+            let asked = try XCTUnwrap(piece.request?.target.piece)
+            XCTAssertEqual(asked.index, index)
+            XCTAssertEqual(asked.crop.x, 0.068, accuracy: 1e-9)
+            XCTAssertEqual(asked.crop.width, 0.864, accuracy: 1e-9)
+            XCTAssertEqual(asked.crop.y, 0.048, accuracy: 1e-9)
+            XCTAssertEqual(asked.crop.height, 0.904, accuracy: 1e-9)
+            for share in [0.05, 0.5, 0.95] as [CGFloat] {
+                let height = 0.048 + 0.904 * (CGFloat(index) + share) / 8
+                let shown = try XCTUnwrap(gray(of: piece.displayedImage, atRow: share))
+                XCTAssertEqual(shown, Self.grey(at: height), accuracy: 0.03,
+                               "piece \(index) at \(share)")
+            }
+        }
+        XCTAssertEqual(Set(pixelsAcross(view)), [346])
+    }
+
+    /// Pieces cut without the margins are let go of like all others, and
+    /// when the margins come back none is of use any more.
+    func testPiecesWithoutMarginsAreLetGoOf() async throws {
+        let tall = CGSize(width: 1600, height: 20000)
+        pages[Self.name(0)] = Self.drawing(tall)
+        let facts = try await keptFacts(of: "Cut", [tall])
+        let (session, controller) = try await open([tall], as: "Cut", facts: facts)
+        var most: CGFloat = 0
+        var cut = try await waitForPieces(controller, "at the top")
+        repeat {
+            cut = try await waitForPieces(controller, "at \(session.strips.depth ?? 0)")
+            most = max(most, pixelsHeld([cut], by: controller.currentStripView))
+        } while session.stepInStrip(.next)
+        XCTAssertEqual(cut.layout.pieceCount, 7)
+        XCTAssertGreaterThan(cut.layout.height, 6 * 874)
+        XCTAssertLessThanOrEqual(most, 1206 * 2622 * 5)
+        XCTAssertGreaterThan(most, 1206 * 2622)
+
+        session.setTrimsMargins(false)
+        controller.view.layoutIfNeeded()
+        let whole = try await waitForPieces(controller, "with its margins")
+        XCTAssertEqual(whole.layout.crop, .whole)
+        XCTAssertEqual((0..<7).filter { pipeline.cached(cut.request(forPiece: $0)) != nil }, [])
+    }
+
+    /// The margins can come and go while a long page is read: the same line of
+    /// it stays at the top of the screen. That is also what is kept.
+    func testThePlaceStaysWhenTheMarginsGo() async throws {
+        let facts = try await keptFacts(of: "Cut", [Self.strip])
+        let (session, controller) = try await open([Self.strip], as: "Cut", facts: facts)
+        let height = try XCTUnwrap(session.strips.layout(ofPage: 0)).height
+        XCTAssertEqual(height, 6309.2, accuracy: 0.05)
+        for _ in 0..<3 { session.turn(.next) }
+        let place = try XCTUnwrap(position(controller))
+        XCTAssertGreaterThan(place, 2000)
+        /// As a share of the whole page.
+        let onPage = 0.048 + 0.904 * place / height
+        func kept() throws -> CGFloat { CGFloat(try XCTUnwrap(depths.depth(leaf: "Cut", page: Self.name(0)))) }
+        XCTAssertEqual(try kept(), onPage, accuracy: 1e-4)
+
+        session.setTrimsMargins(false)
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(session.strips.layout(ofPage: 0)?.crop, .whole)
+        XCTAssertEqual(try XCTUnwrap(position(controller)), onPage * 6030, accuracy: 0.5)
+        session.flush()
+        XCTAssertEqual(try kept(), onPage, accuracy: 1e-4)
+        session.setTrimsMargins(true)
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(position(controller)), place, accuracy: 0.5)
+
+        // Closed without the margins, opened with them, and the other way.
+        for isOn in [false, true] {
+            closeAll()
+            prefs.trimsMargins = isOn
+            let (_, again) = try await open([Self.strip], as: "Cut", facts: facts)
+            XCTAssertEqual(try XCTUnwrap(position(again)), isOn ? place : onPage * 6030, accuracy: 0.5)
+        }
+
+        // At the very top nothing is kept, whatever was cut off above it.
+        let (last, end) = try XCTUnwrap(opened.last)
+        last.goToChapterStart()
+        XCTAssertEqual(position(end), 0)
+        last.flush()
+        XCTAssertNil(depths.depth(leaf: "Cut", page: Self.name(0)))
+
+        // In a margin that goes: the first line is up, here and elsewhere.
+        // The place is not forgotten for that.
+        last.setTrimsMargins(false)
+        end.view.layoutIfNeeded()
+        last.stripMoved(to: 100)
+        end.scrollStrip(to: 100, animated: false)
+        last.setTrimsMargins(true)
+        end.view.layoutIfNeeded()
+        XCTAssertEqual(position(end), 0)
+        XCTAssertEqual(try XCTUnwrap(last.strips.depthOnPage), 0.048, accuracy: 1e-9)
+        last.setTrimsMargins(false)
+        end.view.layoutIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(position(end)), 100, accuracy: 0.5)
     }
 
     /// A piece is one part of the page: it answers for no other part, nor

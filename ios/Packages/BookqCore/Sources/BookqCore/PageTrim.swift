@@ -25,6 +25,22 @@ public struct PageCrop: Hashable, Sendable {
 
     /// The way back, for a screen that shows the whole page.
     public func heightOnPage(ofShown y: Double) -> Double { self.y + y * height }
+
+    /// All of `other` is shown, too.
+    public func contains(_ other: PageCrop) -> Bool {
+        let slack = 1e-9
+        return other.x >= x - slack && other.x + other.width <= x + width + slack
+            && other.y >= y - slack && other.y + other.height <= y + height + slack
+    }
+
+    /// Where `other` lies while this part of the page fills `frame`: a
+    /// picture of another part is put there, and what the two have in common
+    /// stays in place.
+    public func place(of other: PageCrop, in frame: CGRect) -> CGRect {
+        let across = frame.width / width, down = frame.height / height
+        return CGRect(x: frame.minX + (other.x - x) * across, y: frame.minY + (other.y - y) * down,
+                      width: other.width * across, height: other.height * down)
+    }
 }
 
 /// How much blank margin is cut off the pages of one volume.

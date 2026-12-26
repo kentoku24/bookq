@@ -12,8 +12,13 @@ import UIKit
 /// cancels the previous load so a late result can never paint the wrong
 /// page.
 ///
-/// A page that is not in memory first shows what memory has of it: a
-/// smaller decode of its own bytes, else the page list's or the
+/// The frame may show only a part of the page, without its margins
+/// (`ImageRequest.Target.crop`). Whatever stands in for the page's own
+/// bitmap lies where that part of the page belongs, so nothing moves when
+/// the page itself arrives.
+///
+/// A page that is not in memory first shows what memory has of it: another
+/// decode of its own bytes, else the page list's or the
 /// scrubber's thumbnail of it (`ImagePipeline.cachedPlaceholder`) — so a
 /// jump lands on the page, coarse, instead of an empty frame. A thumbnail
 /// is only a placeholder: it reports no aspect ratio, does not count as
@@ -37,7 +42,7 @@ final class PageImageView: UIView {
     nonisolated static let fadeDuration: TimeInterval = 0.15
     /// Zoomed re-decodes are capped at this multiple of the normal box.
     nonisolated static let maxResolutionFactor = DecodeMath.maxZoomResolutionFactor
-    /// How far a preview's shape may be off the frame's (relative) and
+    /// How far a small picture's shape may be off the frame's (relative) and
     /// still be a matter of rounding.
     nonisolated static let previewShapeTolerance: CGFloat = 0.02
 
@@ -83,6 +88,9 @@ final class PageImageView: UIView {
     /// What the page's own bitmap on screen was asked for as; nil for a
     /// stand-in of it.
     private var shownRequest: ImageRequest?
+    /// The part of the page that the bitmap on screen shows. nil: it is to be
+    /// fitted into the frame, whatever that is made for.
+    private var shownCrop: PageCrop?
     private var loadTask: Task<Void, Never>?
     private var spinnerTask: Task<Void, Never>?
     /// How the last load ended, if not with the page.
@@ -246,7 +254,6 @@ final class PageImageView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        imageView.frame = bounds
         fitImage()
         spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
         // Half a landscape spread can be narrower than the words.
@@ -280,6 +287,7 @@ final class PageImageView: UIView {
         self.request = request
         resolutionFactor = 1
         if request?.url != shownURL || !samePart { clearImage() }
+        fitImage()
         load()
     }
 
@@ -336,11 +344,18 @@ final class PageImageView: UIView {
 
     // MARK: - Loading
 
-    /// The request a page zoomed by `factor` re-decodes at: the 1× box
-    /// grown by `factor` (≤ `maxResolutionFactor` in practice), in
+    /// The request a page zoomed by `factor` re-decodes at: the frame's
+    /// pixels times `factor` (`PageRenderer.zoomedSize`). A 1× box is grown by
+    /// `factor` (≤ `maxResolutionFactor` in practice), in
     /// `ReaderSession.decodeQuantum` steps, capped at 128 steps a side.
     nonisolated static func zoomedRequest(_ base: ImageRequest,
                                           factor: CGFloat) -> ImageRequest {
+        if case .exact(let width, let height, let crop) = base.target {
+            let size = PageRenderer.zoomedSize(width: width, height: height, zoom: factor)
+            var zoomed = base
+            zoomed.target = .exact(width: size.width, height: size.height, crop: crop)
+            return zoomed
+        }
         guard factor > 1, case .fit(let width, let height) = base.target else {
             return base
         }
@@ -380,7 +395,7 @@ final class PageImageView: UIView {
         // and without one the page's preview. Not for a piece of a long
         // strip: those bitmaps are of the whole page.
         if base.target.piece == nil, shownURL != base.url || showsPlaceholder {
-            if let standIn = pipeline.cachedAnySize(for: base.url, on: base.tone) {
+            if let standIn = pipeline.cachedStandIn(for: base) {
                 present(standIn, as: nil, url: base.url, fade: false)
             } else if shownURL != base.url || showsPreview || isPlaceholderStale {
                 if let thumbnail = pipeline.cachedPlaceholder(forPage: base.url, on: base.tone) {
@@ -462,6 +477,7 @@ final class PageImageView: UIView {
         imageView.image = image
         shownURL = url
         shownRequest = nil
+        shownCrop = .whole
         showsPlaceholder = true
         showsPreview = isPreview
         placeholderTone = request?.tone ?? .white
@@ -475,6 +491,8 @@ final class PageImageView: UIView {
         imageView.image = image.image
         shownURL = url
         shownRequest = request
+        // A format that can only be read whole is shown whole.
+        shownCrop = request == nil || request?.target.crop == image.crop ? image.crop : nil
         showsPlaceholder = false
         showsPreview = false
         fitImage()
@@ -515,6 +533,7 @@ final class PageImageView: UIView {
         imageView.alpha = 1
         shownURL = nil
         shownRequest = nil
+        shownCrop = nil
         showsPlaceholder = false
         showsPreview = false
         failure = nil
@@ -527,21 +546,38 @@ final class PageImageView: UIView {
     /// then covers. One that is clearly of another shape than the frame
     /// (the page's size is not known yet) is not stretched.
     static func isPreview(_ size: CGSize, shapedLike frame: CGSize) -> Bool {
-        guard size.height > 0, frame.height > 0 else { return false }
-        let ratio = frame.width / frame.height
-        return abs(size.width / size.height - ratio) <= ratio * previewShapeTolerance
+        isShaped(size, like: frame, within: previewShapeTolerance)
     }
 
+    private static func isShaped(_ size: CGSize, like frame: CGSize,
+                                 within tolerance: CGFloat) -> Bool {
+        guard size.height > 0, frame.height > 0 else { return false }
+        let ratio = frame.width / frame.height
+        return abs(size.width / size.height - ratio) <= ratio * tolerance
+    }
+
+    /// Puts the bitmap where the part of the page it shows belongs.
     private func fitImage() {
-        if request?.target.piece != nil {
+        guard let target = request?.target, let size = imageView.image?.size else { return }
+        guard target.piece == nil else {
             // Pieces must meet: not even a hair of the frame may show between.
+            imageView.frame = bounds
             imageView.contentMode = .scaleToFill
-        } else if showsPreview, let size = imageView.image?.size,
-                  Self.isPreview(size, shapedLike: bounds.size) {
-            imageView.contentMode = .scaleToFill
-        } else {
-            imageView.contentMode = .scaleAspectFit
+            return
         }
+        let place = shownCrop.map { target.crop.place(of: $0, in: bounds) } ?? bounds
+        imageView.frame = place
+        // Not stretched: a page whose shape was not known before is fitted
+        // into the frame made for it, until the frame is made anew.
+        let fills: Bool
+        if case .exact = target, !showsPlaceholder {
+            fills = Self.isShaped(size, like: place.size, within: PageRenderer.shapeTolerance)
+        } else if case .exact = target {
+            fills = Self.isPreview(size, shapedLike: place.size)
+        } else {
+            fills = showsPreview && Self.isPreview(size, shapedLike: place.size)
+        }
+        imageView.contentMode = fills ? .scaleToFill : .scaleAspectFit
     }
 
     /// The frame (slightly lighter than the reader background) marks where

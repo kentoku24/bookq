@@ -39,7 +39,8 @@ final class LongStripView: UIView {
 
         func request(forPiece index: Int) -> ImageRequest {
             ImageRequest(url: url, target: .piece(
-                .init(index: index, count: layout.pieceCount), width: pieceWidth), tone: tone)
+                .init(index: index, count: layout.pieceCount, crop: layout.crop),
+                width: pieceWidth), tone: tone)
         }
     }
 
@@ -439,7 +440,7 @@ final class LongStripView: UIView {
         }
         if changed, isBeingRead {
             pipeline.keepPieces(wanted, of: layout.pieceCount, width: content.pieceWidth,
-                                on: content.tone, for: content.url)
+                                crop: layout.crop, on: content.tone, for: content.url)
         }
     }
 
@@ -519,12 +520,15 @@ final class LongStripView: UIView {
     /// there itself: seen through a page with clear places, the preview would
     /// blur its lines.
     private func backdrop(ofPiece index: Int) -> PageImageView.Backdrop? {
-        let page = picture.bounds.size
-        guard let shownPreview, PageImageView.isPreview(shownPreview.size, shapedLike: page)
+        // The preview shows all of the page, the pieces what is left of it.
+        let crop = content?.layout.crop ?? .whole
+        let page = crop.place(of: .whole, in: picture.bounds)
+        guard let shownPreview, PageImageView.isPreview(shownPreview.size, shapedLike: page.size)
         else { return nil }
         let frame = frame(ofPiece: index)
         return .init(image: shownPreview, part: CGRect(
-            x: 0, y: frame.minY / page.height, width: 1, height: frame.height / page.height))
+            x: crop.x, y: (frame.minY - page.minY) / page.height,
+            width: crop.width, height: frame.height / page.height))
     }
 
     // MARK: - A page that does not load
@@ -707,6 +711,6 @@ private extension LongStrip {
     /// Only the steps differ.
     func isDrawn(like other: LongStrip) -> Bool {
         width == other.width && height == other.height
-            && screenHeight == other.screenHeight && window == other.window
+            && screenHeight == other.screenHeight && window == other.window && crop == other.crop
     }
 }
