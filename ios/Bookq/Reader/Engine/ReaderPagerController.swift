@@ -836,6 +836,14 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func didSettleLocally() {
         updatePriorities()
         updateAccessibility()
+        // The midpoint report normally prepares the landing page while a
+        // swipe is still moving. A release can settle without that report
+        // (the custom commit rule accepts much less than half a slot), so
+        // reconcile the visible presentation with the settled page here:
+        // a long strip must replace the horizontal pager, and vice versa.
+        if session.isLongStripCurrentPage != stripMode {
+            scroll(to: reportedSpread, animated: false)
+        }
         if peekActive,
            abs(geometry(for: layoutSize, focus: reportedSpread).strip.pitch - strip.pitch) > 0.5 {
             layoutStrip(size: layoutSize, target: reportedSpread)

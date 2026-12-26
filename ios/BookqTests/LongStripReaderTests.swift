@@ -243,6 +243,43 @@ final class LongStripReaderTests: XCTestCase {
                                  "held bitmaps must stay within 5 screens")
     }
 
+    /// A user swipe can settle without the midpoint report that normally
+    /// prepares the landing page (the custom release rule may commit well
+    /// before half a slot). The settle itself must reconcile the pager's
+    /// visible presentation with the page kind: a known long-strip page
+    /// gets its vertical strip even when that transient report was missed.
+    func testAHorizontalSwipeSettleInitializesTheStrip() async {
+        let tree = [leaf("book", pages: 3)]
+        let session = makeSession(path: "book", tree: tree)
+        let controller = openedController(session, size: portrait)
+        await session.load(viewport: portrait)
+        layOut(controller, portrait)
+        learn(session, page: 1, w: 400, h: 6000)
+        session.goTo(page: 0, animated: false)
+        layOut(controller, portrait)
+        XCTAssertFalse(controller.stripMode)
+
+        let count = session.work?.spreads.count ?? 0
+        let target = session.work?.spreadOf(1) ?? 1
+        let slot = prefs.direction == .rightToLeft ? count - 1 - target : target
+        let pitch = controller.pagerScrollView.bounds.width
+        XCTAssertGreaterThan(pitch, 0)
+        let pager = controller.pagerScrollView
+        // Move the pager without the scroll callbacks a real missed report
+        // would have produced, then deliver only the settle callback.
+        pager.delegate = nil
+        pager.contentOffset = CGPoint(x: CGFloat(slot) * pitch, y: 0)
+        pager.delegate = controller
+        controller.scrollViewDidEndDecelerating(pager)
+
+        XCTAssertEqual(session.currentIdx, 1)
+        XCTAssertTrue(controller.stripMode, "the settled long page is still the empty pager")
+        XCTAssertFalse(controller.stripScrollView.isHidden)
+        XCTAssertTrue(controller.pagerScrollView.isHidden)
+        XCTAssertGreaterThan(controller.stripScrollView.contentSize.height,
+                             portrait.height)
+    }
+
     // MARK: - C5, C6, C7
 
     func testStepsThenTurns() async {
