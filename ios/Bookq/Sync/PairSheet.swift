@@ -15,23 +15,22 @@ struct PairSheet: View {
     @State private var showScanner = false
 
     var body: some View {
+        let items = model.pairSheetItems
         NavigationStack {
             Form {
                 statusSection
-                switch pair.status {
-                case .idle:
-                    idleSection
-                case .connecting:
-                    Section { ProgressView("接続中…") }
-                case .waiting:
-                    waitingSection
-                case .pending:
-                    pendingSection
-                case .paired:
-                    pairedSection
-                case .ended(let reason):
-                    endedSection(reason)
+                if items.contains(.create) { idleSection }
+                if items.contains(.connecting) {
+                    Section { ProgressView(PairSheetItem.connecting.rawValue) }
                 }
+                if items.contains(.reconnecting) {
+                    Section { ProgressView(PairSheetItem.reconnecting.rawValue) }
+                }
+                if items.contains(.code) { waitingSection }
+                if items.contains(.approval) { pendingSection }
+                if items.contains(.session) { sessionSection }
+                if items.contains(.leave) { actionsSection(items) }
+                if items.contains(.ended) { endedSection }
             }
             .navigationTitle("ペアリング")
             .navigationBarTitleDisplayMode(.inline)
@@ -81,13 +80,13 @@ struct PairSheet: View {
                 Button {
                     run { try await pair.create() }
                 } label: {
-                    Label("コードを発行する", systemImage: "qrcode")
+                    Label(PairSheetItem.create.rawValue, systemImage: "qrcode")
                 }
                 .disabled(busy)
                 Button {
                     run { _ = try await pair.match() }
                 } label: {
-                    Label("自動で接続", systemImage: "bolt.horizontal")
+                    Label(PairSheetItem.match.rawValue, systemImage: "bolt.horizontal")
                 }
                 .disabled(busy)
             }
@@ -100,7 +99,7 @@ struct PairSheet: View {
                 Button {
                     run { try await pair.join(code: joinCode) }
                 } label: {
-                    Label("参加する", systemImage: "person.2")
+                    Label(PairSheetItem.join.rawValue, systemImage: "person.2")
                 }
                 .disabled(joinCode.count != 6 || busy)
                 // web pairUI.js スキャン相当 — リーダーの QR をカメラで
@@ -108,7 +107,7 @@ struct PairSheet: View {
                 Button {
                     showScanner = true
                 } label: {
-                    Label("QRコードで参加", systemImage: "qrcode.viewfinder")
+                    Label(PairSheetItem.scan.rawValue, systemImage: "qrcode.viewfinder")
                 }
                 .disabled(busy)
             }
@@ -116,11 +115,12 @@ struct PairSheet: View {
     }
 
     private var waitingSection: some View {
-        Section("このコードを相手に入力") {
+        Section(PairSheetItem.code.rawValue) {
             Text(pair.code ?? "------")
                 .font(.system(size: 44, weight: .bold, design: .monospaced))
                 .frame(maxWidth: .infinity)
                 .listRowBackground(Color.clear)
+                .accessibilityIdentifier("pairCode")
             if let code = pair.code,
                let host = model.config.baseURL?.absoluteString,
                let img = QRImage.image(PairInviteLink.payload(
@@ -139,63 +139,65 @@ struct PairSheet: View {
                     .foregroundStyle(.secondary)
             }
             Button(role: .destructive) { pair.leave(); dismiss() } label: {
-                Label("キャンセル", systemImage: "xmark.circle")
+                Label(PairSheetItem.cancel.rawValue, systemImage: "xmark.circle")
             }
         }
     }
 
     private var pendingSection: some View {
         Section {
-            Label("開始者の承認待ち…", systemImage: "hourglass")
+            Label(PairSheetItem.approval.rawValue, systemImage: "hourglass")
             Button(role: .destructive) { pair.leave(); dismiss() } label: {
-                Label("キャンセル", systemImage: "xmark.circle")
+                Label(PairSheetItem.cancel.rawValue, systemImage: "xmark.circle")
             }
         }
     }
 
-    private var pairedSection: some View {
-        Group {
-            Section("セッション") {
-                LabeledContent("あなた", value: pair.role == .leader ? "開始者" : "参加者")
-                if let peer = pair.peer {
-                    LabeledContent("相手", value: "\(peer.name.isEmpty ? peer.role.rawValue : peer.name)")
-                    if let trust = trustLabel(peer.trust) {
-                        LabeledContent("権限", value: trust)
-                    }
-                    LabeledContent("状態", value: peerStatusText(peer))
+    private var sessionSection: some View {
+        Section(PairSheetItem.session.rawValue) {
+            LabeledContent("あなた", value: pair.role == .leader ? "開始者" : "参加者")
+            if let peer = pair.peer {
+                LabeledContent("相手", value: "\(peer.name.isEmpty ? peer.role.rawValue : peer.name)")
+                if let trust = trustLabel(peer.trust) {
+                    LabeledContent("権限", value: trust)
                 }
-                if let ph = pair.phase {
-                    LabeledContent("フェーズ", value: phaseText(ph))
-                }
+                LabeledContent("状態", value: peerStatusText(peer))
             }
-            Section {
-                if pair.role == .leader, let peer = pair.peer,
-                   let kickTarget = pair.peerId,
-                   peer.role == .follower, peer.status != "pending" {
-                    Button(role: .destructive) {
-                        Task { try? await pair.kick(memberId: kickTarget) }
-                    } label: {
-                        Label(trustLabel(peer.trust).map { "\($0)を切断" }
-                              ?? "相手を切断",
-                              systemImage: "person.crop.circle.badge.xmark")
-                    }
-                    .accessibilityIdentifier("pairKick")
-                }
-                Button { pair.swapSides() } label: {
-                    Label("左右を入れ替える", systemImage: "arrow.left.arrow.right")
-                }
-                .disabled(pair.phase != .reading)
-                Button(role: .destructive) { pair.leave(); dismiss() } label: {
-                    Label("ペアを解除", systemImage: "link.badge.plus")
-                }
+            if let ph = pair.phase {
+                LabeledContent("フェーズ", value: phaseText(ph))
             }
         }
     }
 
-    private func endedSection(_ reason: String) -> some View {
+    private func actionsSection(_ items: [PairSheetItem]) -> some View {
         Section {
-            Label(endReasonText(reason), systemImage: "info.circle")
-            Button("もう一度") {
+            if items.contains(.kick), let kickTarget = pair.peerId {
+                Button(role: .destructive) {
+                    Task { try? await pair.kick(memberId: kickTarget) }
+                } label: {
+                    Label(trustLabel(pair.peer?.trust).map { "\($0)を切断" }
+                          ?? PairSheetItem.kick.rawValue,
+                          systemImage: "person.crop.circle.badge.xmark")
+                }
+                .accessibilityIdentifier("pairKick")
+            }
+            if items.contains(.swapSides) {
+                Button { pair.swapSides() } label: {
+                    Label(PairSheetItem.swapSides.rawValue,
+                          systemImage: "arrow.left.arrow.right")
+                }
+                .disabled(!pair.canMove)
+            }
+            Button(role: .destructive) { pair.leave(); dismiss() } label: {
+                Label(PairSheetItem.leave.rawValue, systemImage: "link.badge.plus")
+            }
+        }
+    }
+
+    private var endedSection: some View {
+        Section {
+            Label(PairWords.ended(pair.endReason ?? ""), systemImage: "info.circle")
+            Button(PairSheetItem.again.rawValue) {
                 localError = nil
                 pair.disconnect()
             }
@@ -228,20 +230,6 @@ struct PairSheet: View {
         case .loading: return "読み込み中"
         case .reading: return "同期読書中"
         case .paused: return "一時停止"
-        }
-    }
-
-    private func endReasonText(_ r: String) -> String {
-        switch r {
-        case "left": return "ペアを解除しました"
-        case "rejected": return "参加が拒否されました"
-        case "code_expired": return "コードの有効期限が切れました"
-        case "resume_expired": return "再接続の期限が切れました"
-        case "session_lost": return "セッションが失われました"
-        case "resume_in_use": return "別の端末が参加中です"
-        case "kicked": return "ペアから削除されました"
-        case "incompatible": return "プロトコルバージョンが非対応です"
-        default: return "終了: \(r)"
         }
     }
 

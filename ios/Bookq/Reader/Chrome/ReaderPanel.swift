@@ -54,6 +54,13 @@ struct ReaderPanel: View {
 
     private func panel(_ layout: ReaderPanelLayout, low: Bool) -> some View {
         ZStack {
+            // Takes the touches beside the controls: nobody else there, a
+            // button up to about 20 pt away would, and the first one closes
+            // the book.
+            Color.clear
+                .contentShape(Self.shape)
+                .onTapGesture {}
+                .accessibilityHidden(true)
             ForEach(controls.filter { layout.frames[$0] != nil }, id: \.self) { control in
                 let frame = layout.frames[control] ?? .zero
                 view(for: control, low: low)
@@ -135,6 +142,8 @@ struct ReaderPanel: View {
             toggle(control, external.connected && on ? "tv.fill" : "tv", isOn: on) {
                 external.userEnabled.toggle()
             }
+        case .light:
+            opener(control, "sun.max", of: .light)
         case .settings:
             icon(control, "textformat.size") { session.settingsPresented = true }
         case .previousChapter:
@@ -158,12 +167,13 @@ struct ReaderPanel: View {
     private func view(for drawer: ReaderDrawer, low: Bool) -> some View {
         switch drawer {
         case .pairs: ReaderPairsDrawer(session: session, low: low)
+        case .light: ReaderLightDrawer(session: session, low: low)
         }
     }
 
     private func icon(_ control: ReaderControl, _ systemName: String, isOn: Bool = false,
                       action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        WakingButton(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 17, weight: .semibold))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -199,7 +209,7 @@ struct ReaderPanel: View {
     private func chapterButton(_ control: ReaderControl, enabled: Bool, low: Bool,
                                action: @escaping () -> Void) -> some View {
         let isLeft = (control == .nextChapter) == (session.prefs.direction == .rightToLeft)
-        return Button(action: action) {
+        return WakingButton(action: action) {
             HStack(spacing: ReaderPanelText.arrowSpacing) {
                 if isLeft { Image(systemName: "chevron.left") }
                 if !bareArrows(low) { Text(control.label) }

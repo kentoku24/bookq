@@ -10,14 +10,16 @@ import SwiftUI
 /// that is opening or closing at that moment.
 struct VisibilityAlert: UIViewRepresentable {
     let prompt: VisibilityPrompt
+    @Environment(Vigil.self) private var vigil: Vigil?
 
-    func makeUIView(context: Context) -> Anchor { Anchor(prompt) }
+    func makeUIView(context: Context) -> Anchor { Anchor(prompt, vigil: vigil) }
     func updateUIView(_ anchor: Anchor, context: Context) {}
     static func dismantleUIView(_ anchor: Anchor, coordinator: ()) { anchor.end() }
 
     /// Knows the scene to show the alerts in.
     final class Anchor: UIView {
         private let prompt: VisibilityPrompt
+        private let vigil: Vigil?
         private var changes: AnyCancellable?
         private weak var scene: UIWindowScene?
         private var dialog: VisibilityPrompt.Dialog?
@@ -32,11 +34,13 @@ struct VisibilityAlert: UIViewRepresentable {
         }
         private var behind: Behind?
 
-        init(_ prompt: VisibilityPrompt) {
+        init(_ prompt: VisibilityPrompt, vigil: Vigil? = nil) {
             self.prompt = prompt
+            self.vigil = vigil
             super.init(frame: .zero)
             isUserInteractionEnabled = false
             changes = prompt.$shown.sink { [weak self] in self?.show($0) }
+            followVigil()
         }
 
         @available(*, unavailable)
@@ -79,10 +83,12 @@ struct VisibilityAlert: UIViewRepresentable {
             window.windowLevel = .alert
             window.overrideUserInterfaceStyle = .dark   // as the whole app
             window.rootViewController = UIViewController()
+            if let vigil { window.addGestureRecognizer(TouchWatcher(vigil: vigil)) }
             takeKeys(in: scene)
-            window.makeKeyAndVisible()
-            window.rootViewController?.present(alert, animated: true)
+            window.isHidden = false
             alertWindow = window
+            placeKeys()
+            window.rootViewController?.present(alert, animated: true)
         }
 
         private func takeDown() {
@@ -104,6 +110,24 @@ struct VisibilityAlert: UIViewRepresentable {
             // whichever window is key.
             if responder is UIKeyInput { responder?.resignFirstResponder() }
             behind = Behind(window: window, responder: responder, standIn: window.firstResponderInside)
+        }
+
+        /// To the alert, but not while the screen is dark: the key that ends
+        /// the dark must not answer it. The reader behind knows such a key.
+        private func placeKeys() {
+            guard let alertWindow else { return }
+            let isDark = vigil?.isAsleep == true
+            (isDark ? behind?.window ?? alertWindow : alertWindow).makeKey()
+        }
+
+        private func followVigil() {
+            guard let vigil else { return }
+            withObservationTracking { _ = vigil.isAsleep } onChange: { [weak self] in
+                Task { @MainActor in
+                    self?.placeKeys()
+                    self?.followVigil()
+                }
+            }
         }
 
         /// At once, not when the alert has faded out: in the background

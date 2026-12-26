@@ -297,7 +297,8 @@ final class PreviewHarness {
     let previews: PreviewStore
     let offline: OfflineStore
     let progress: ReadingProgressStore
-    private let prefs: ReaderPreferences
+    /// White paper: pictures are compared as the server sent them.
+    let prefs: ReaderPreferences
     private let suiteName: String
     private(set) var opened: [(ReaderSession, ReaderPagerController)] = []
 
@@ -314,6 +315,7 @@ final class PreviewHarness {
         account.scope = "previews.test|\(device.lastPathComponent)"
         suiteName = "previews-\(UUID().uuidString)"
         prefs = ReaderPreferences(defaults: UserDefaults(suiteName: suiteName)!)
+        prefs.paper = .white
         progress = ReadingProgressStore(scopeProvider: { account.scope })
         pipeline = shared ?? ImagePipeline(
             diskRoot: device.appendingPathComponent("images"),

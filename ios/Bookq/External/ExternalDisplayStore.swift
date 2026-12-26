@@ -62,6 +62,8 @@ final class ExternalDisplayStore: ObservableObject {
 
     /// How large the reader is drawn there; nil while it is not.
     @Published private(set) var contentSize: CGSize?
+    /// Pixels to a point there.
+    private(set) var contentScale: CGFloat = 1
 
     // MARK: - Presentation (ReaderSession)
 
@@ -110,9 +112,11 @@ final class ExternalDisplayStore: ObservableObject {
         connected = true
     }
 
-    func contentResized(to size: CGSize) {
-        guard size.width > 0, size.height > 0, contentSize != size else { return }
-        contentSize = size
+    func contentResized(to size: CGSize, scale: CGFloat) {
+        guard size.width > 0, size.height > 0 else { return }
+        // First: whoever hears of the size reads it.
+        contentScale = scale
+        if contentSize != size { contentSize = size }
     }
 
     /// Accessory content torn down (display detached, disabled, or the

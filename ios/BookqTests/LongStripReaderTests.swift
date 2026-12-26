@@ -66,6 +66,8 @@ final class LongStripReaderTests: XCTestCase {
         suiteName = "LongStripReaderTests-\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         prefs = ReaderPreferences(defaults: defaults)
+        // The automatic one depends on the device's screen.
+        prefs.paper = .white
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         progress = ReadingProgressStore(scopeProvider: { Self.scope })
         account = "a@b"
@@ -136,7 +138,7 @@ final class LongStripReaderTests: XCTestCase {
     private func open(_ sizes: [CGSize], as path: String = "Book", on screen: CGSize = phone,
                       known: Bool = true, fromStart: Bool = false,
                       facts: BookFactsStore? = nil, tree: [TreeNode]? = nil,
-                      external: ExternalDisplayStore? = nil) async throws
+                      external: ExternalDisplayStore? = nil, vigil: Vigil? = nil) async throws
         -> (ReaderSession, ReaderPagerController) {
         let api = StubURLProtocol.api()
         if known {
@@ -151,7 +153,7 @@ final class LongStripReaderTests: XCTestCase {
             deps: .init(api: api, tree: tree ?? [Self.book(path, pages: sizes.count)],
                         progress: progress,
                         offline: offline, originalImages: false, external: external,
-                        pipeline: pipeline, bookFacts: facts, stripDepths: depths),
+                        pipeline: pipeline, vigil: vigil, bookFacts: facts, stripDepths: depths),
             prefs: prefs, startFromBeginning: fromStart)
         session.setDisplayScale(3)
         let controller = ReaderPagerController(session: session, onClose: {})
@@ -293,20 +295,110 @@ final class LongStripReaderTests: XCTestCase {
         prefs.landscapeSpread = false
         let tall = CGSize(width: 1600, height: 20000)
         pages[Self.name(0)] = Self.drawing(tall)
+        // The engine or the session may hear of it first; and the gutters
+        // may have come just before.
+        for isEngineFirst in [true, false] {
+            let what = "engine first: \(isEngineFirst)"
+            let (session, controller) = try await open([tall, Self.plain], as: what)
+            session.stripMoved(to: 2000)
+            controller.scrollStrip(to: 2000, animated: false)
+            let before = try await waitForPieces(controller, "upright, \(what)")
+            let size = Self.phoneOnItsSide
+            controller.view.frame = CGRect(origin: .zero, size: size)
+            if isEngineFirst {
+                controller.view.layoutIfNeeded()
+            } else {
+                session.strips.learn(cuts: [0.5], ofPage: 0)
+            }
+            session.viewportChanged(size)
+            controller.view.layoutIfNeeded()
+            let after = try await waitForPieces(controller, "on its side, \(what)")
+            XCTAssertNotEqual(before.layout.pieceCount, after.layout.pieceCount, what)
+            let held = pixelsHeld([before, after], by: controller.currentStripView)
+            XCTAssertLessThanOrEqual(held, 1206 * 2622 * 5, what)
+            XCTAssertGreaterThan(held, 1440 * 1206, what)
+            closeAll()
+        }
+    }
+
+    /// A step slides: what it brings on screen is there before it arrives,
+    /// and nothing that stays is drawn anew. The external display takes its
+    /// steps in the same view.
+    func testAStepFindsItsPiecesThere() async throws {
+        let tall = CGSize(width: 1600, height: 20000)
+        pages[Self.name(0)] = Self.drawing(tall)
         let (session, controller) = try await open([tall, Self.plain])
-        session.stripMoved(to: 2000)
-        controller.scrollStrip(to: 2000, animated: false)
-        let before = try await waitForPieces(controller, "upright")
-        let size = Self.phoneOnItsSide
-        controller.view.frame = CGRect(origin: .zero, size: size)
-        controller.view.layoutIfNeeded()
-        session.viewportChanged(size)
-        controller.view.layoutIfNeeded()
-        let after = try await waitForPieces(controller, "on its side")
-        XCTAssertNotEqual(before.layout.pieceCount, after.layout.pieceCount)
-        let held = pixelsHeld([before, after], by: controller.currentStripView)
-        XCTAssertLessThanOrEqual(held, 1206 * 2622 * 5)
-        XCTAssertGreaterThan(held, 1440 * 1206)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        func check(_ view: LongStripView, _ what: String, isAlone: Bool = true,
+                   _ step: () -> Void) async throws {
+            func hasArrived() -> Bool {
+                guard let content = view.content else { return false }
+                return Set(view.pieces.keys) == Set(content.layout.piecesKept(at: content.offset))
+                    && view.pieces.values.allSatisfy(\.showsOwnImage)
+            }
+            let isReady = await eventually(within: 30, hasArrived)
+            XCTAssertTrue(isReady, what)
+            let had = view.pieces.compactMapValues(\.displayedImage)
+            let start = try XCTUnwrap(view.content).offset
+            let seen = try XCTUnwrap(view.content).layout.piecesSeen(at: start)
+            step()
+            XCTAssertNotNil(view.scrollView.layer.animationKeys(), "\(what): it did not slide")
+            for index in seen {
+                XCTAssertNotNil(had[index], what)
+                XCTAssertIdentical(view.pieces[index]?.displayedImage, had[index],
+                                   "\(what): piece \(index) was still on screen")
+            }
+            let content = try XCTUnwrap(view.content)
+            XCTAssertNotEqual(content.offset, start, what)
+            let kept = content.layout.piecesKept(at: content.offset)
+            func drawnAnew() -> [Int] {
+                had.filter { kept.contains($0.key) && view.pieces[$0.key]?.displayedImage !== $0.value }
+                    .keys.sorted()
+            }
+            let missing = content.layout.piecesSeen(at: content.offset)
+                .filter { view.pieces[$0] == nil }
+            XCTAssertEqual(missing, [], "\(what): nothing where the step goes")
+            XCTAssertEqual(drawnAnew(), [], "\(what): let go of on the way")
+            if isAlone {
+                XCTAssertLessThanOrEqual(pixelsHeld([content], by: view), 1206 * 2622 * 5, what)
+            }
+            let isThere = await eventually(within: 30, hasArrived)
+            XCTAssertTrue(isThere, what)
+            XCTAssertEqual(drawnAnew(), [], what)
+            if isAlone {
+                XCTAssertLessThanOrEqual(pixelsHeld([content], by: view), 1206 * 2622 * 5, what)
+            }
+        }
+
+        let view = try XCTUnwrap(controller.currentStripView)
+        for step in 1...4 { try await check(view, "\(step) down") { session.turn(.next) } }
+        for step in 1...2 { try await check(view, "\(step) up") { session.turn(.previous) } }
+        try await check(view, "two at once") {
+            session.turn(.next)
+            session.turn(.next)
+        }
+
+        let screen = CGSize(width: 960, height: 540)
+        let layout = LongStrip(aspectRatio: tall.width / tall.height, screen: screen)
+        let external = LongStripView(frame: CGRect(origin: .zero, size: screen))
+        window.addSubview(external)
+        let url = try XCTUnwrap(view.content).url
+        func show(_ stop: Int) {
+            let content = LongStripView.Content(page: 0, layout: layout, offset: layout.stops[stop],
+                                                url: url, pieceWidth: 972)
+            // As `ExternalStripView` does.
+            if external.content != nil { external.scroll(to: content.offset, animated: true) }
+            external.configure(content, pipeline: pipeline, priority: .high) { _ in }
+        }
+        show(0)
+        for stop in 1...4 {
+            try await check(external, "external, \(stop) down", isAlone: false) { show(stop) }
+        }
     }
 
     func testPicturesKeepTheirWidthAndOnlyNearbyOnesAreHeld() async throws {
@@ -389,8 +481,225 @@ final class LongStripReaderTests: XCTestCase {
         _ = try await pipeline.image(ImageRequest(url: url, target: .original))
         XCTAssertNil(pipeline.cached(piece(1, width: 300)))
 
+        // Nor does one on another paper.
+        var night = piece(0, width: 300)
+        night.tone = .night
+        XCTAssertNil(pipeline.cached(night))
+        _ = try await pipeline.image(night)
+
         pipeline.keepPieces(1..<3, of: 7, width: 300, for: url)
         XCTAssertNil(pipeline.cached(piece(0, width: 300)))
+        XCTAssertNotNil(pipeline.cached(night), "the other display's pieces went, too")
+        pipeline.keepPieces(1..<3, of: 7, width: 300, on: .night, for: url)
+        XCTAssertNil(pipeline.cached(night))
+    }
+
+    // MARK: - Paper
+
+    /// Keeps the main thread from anything else, as a slow layout would.
+    private func block(for seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    /// `content` on every paper used here.
+    private func onEveryPaper(_ content: LongStripView.Content) -> [LongStripView.Content] {
+        [Tone.white, .cream, .night].map {
+            var one = content
+            one.tone = $0
+            return one
+        }
+    }
+
+    /// Another paper: every piece on screen stays until it is there on the
+    /// new one, and the two of them together never take more memory than the
+    /// page may have.
+    func testAnotherPaperIsPutOnPieceByPiece() async throws {
+        let tall = CGSize(width: 1600, height: 20000), limit: CGFloat = 1206 * 2622 * 5
+        pages[Self.name(0)] = Self.drawing(tall)
+        let (session, controller) = try await open([tall, Self.plain])
+        // In a scene, or a step would be over at once.
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first))
+        window.frame = CGRect(origin: .zero, size: Self.phone)
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        // Where four pieces are kept, as many as there ever are.
+        session.stripMoved(to: 2000)
+        controller.scrollStrip(to: 2000, animated: false)
+        let content = try await waitForPieces(controller, "white")
+        let view = try XCTUnwrap(controller.currentStripView)
+        XCTAssertEqual(view.pieces.count, 4)
+
+        /// The page is on `tone`, and nowhere on any other paper.
+        func expect(_ tone: Tone, _ what: String) async throws {
+            let offset = try XCTUnwrap(view.content).offset
+            let kept = content.layout.piecesKept(at: offset)
+            let isPrinted = await eventually(within: 30) {
+                Set(view.pieces.keys) == Set(kept)
+                    && view.pieces.values.allSatisfy { $0.shownTone == tone && !$0.isLoading }
+            }
+            XCTAssertTrue(isPrinted, "\(what): \(view.pieces.mapValues { $0.shownTone?.level ?? -1 })")
+            for paper in onEveryPaper(content) {
+                let held = (0..<content.layout.pieceCount).filter {
+                    pipeline.cached(paper.request(forPiece: $0)) != nil
+                }
+                XCTAssertTrue(held.allSatisfy { paper.tone == tone && kept.contains($0) },
+                              "\(what): \(held) on level \(paper.tone.level)")
+            }
+            for (index, piece) in view.pieces {
+                let height = (CGFloat(index) + 0.5) / CGFloat(content.layout.pieceCount)
+                let ink = Int((Self.grey(at: height) * 255).rounded())
+                XCTAssertEqual(try XCTUnwrap(gray(of: piece.displayedImage, atRow: 0.5)),
+                               CGFloat(tone.tables.red[ink]) / 255, accuracy: 0.03, "\(what), piece \(index)")
+            }
+        }
+        /// What is on screen now must be so all the time.
+        func watch(_ change: () async throws -> Void) async throws -> [Bool] {
+            var given: [Bool] = []
+            let watches = try view.pieces.values.map { piece in
+                try XCTUnwrap(piece.subviews.compactMap { $0 as? UIImageView }.first)
+                    .observe(\.image, options: [.new]) { canvas, _ in
+                        MainActor.assumeIsolated { given.append(canvas.image != nil) }
+                    }
+            }
+            defer { for watch in watches { watch.invalidate() } }
+            try await change()
+            return given
+        }
+        func assertRoom(_ what: String) async {
+            // The asks go out, and then nothing that comes back can be shown.
+            for _ in 0..<8 {
+                await settle(0.02)
+                block(for: 0.25)
+                let held = pixelsHeld(onEveryPaper(content), by: view)
+                XCTAssertLessThanOrEqual(held, limit, what)
+                XCTAssertGreaterThan(held, 1206 * 2622, what)
+            }
+        }
+
+        let before = view.pieces.compactMapValues(\.displayedImage)
+        let given = try await watch {
+            session.setPaper(.night)
+            XCTAssertTrue(view.showsPicture)
+            for (index, piece) in view.pieces {
+                XCTAssertIdentical(piece.displayedImage, before[index], "piece \(index) went at once")
+            }
+            await assertRoom("at rest")
+            try await expect(.night, "at rest")
+        }
+        XCTAssertEqual(given, [true, true, true, true], "a piece was blank, or drawn more than once")
+
+        // Called back while the first piece is being printed.
+        let atNight = view.pieces.compactMapValues(\.displayedImage)
+        session.setPaper(.cream)
+        session.setPaper(.night)
+        try await expect(.night, "back again")
+        for (index, piece) in view.pieces {
+            XCTAssertIdentical(piece.displayedImage, atNight[index], "piece \(index) was printed again")
+        }
+
+        // Three steps at once take all the room there is as they slide: the
+        // paper changes in the middle of them, or is still being put on.
+        for (isPaperFirst, paper, tone, last) in [(false, ReaderPaper.cream, Tone.cream, Tone.night),
+                                                  (true, .white, .white, .cream)] {
+            let what = isPaperFirst ? "before a step" : "during a step"
+            session.stripMoved(to: 2972)
+            controller.scrollStrip(to: 2972, animated: false)
+            try await expect(last, "\(what), at the start")
+            if isPaperFirst {
+                session.setPaper(paper)
+                await settle(0.01)
+            }
+            for _ in 0..<3 { session.turn(.previous) }
+            XCTAssertNotNil(view.scrollView.layer.animationKeys(), "\(what): it does not slide")
+            XCTAssertEqual(view.offset, 743, what)
+            if !isPaperFirst { session.setPaper(paper) }
+            XCTAssertEqual(view.pieces.keys.sorted(), [0, 1, 2, 3, 4], what)
+
+            // The step is not over before the main thread hears of it, so all
+            // that was asked for comes in while it slides.
+            await settle(0.02)
+            var printed = content
+            printed.tone = tone
+            let end = Date().addingTimeInterval(20)
+            while (0..<3).contains(where: { pipeline.cached(printed.request(forPiece: $0)) == nil }),
+                  Date() < end { block(for: 0.05) }
+            block(for: 1)
+            let held = pixelsHeld(onEveryPaper(content), by: view)
+            XCTAssertLessThanOrEqual(held, limit, what)
+            XCTAssertGreaterThan(held, limit * 0.9, "\(what): there was room for one more")
+            await assertRoom(what)
+            try await expect(tone, what)
+        }
+        XCTAssertEqual(pages.asks(for: Self.name(0)), 1, "the page was fetched again")
+        XCTAssertEqual(session.counterText, "1 / 2")
+    }
+
+    /// A finger takes a step over, before its end could go on with the paper
+    /// that changed on the way: the pieces it has get it all the same.
+    func testThePaperIsPutOnUnderAFingerThatStopsAStep() async throws {
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        for isPaperFirst in [false, true] {
+            let what = isPaperFirst ? "before the step" : "during the step"
+            prefs.paper = .white
+            let (session, controller) = try await open([Self.strip, Self.plain], as: what)
+            let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+            window.rootViewController = controller
+            window.isHidden = false
+            defer { window.isHidden = true }
+            window.layoutIfNeeded()
+            let content = try await waitForPieces(controller, what)
+            let view = try XCTUnwrap(controller.currentStripView)
+            let scroll = view.scrollView
+
+            if isPaperFirst { session.setPaper(.night) }
+            session.turn(.next)
+            XCTAssertNotNil(scroll.layer.animationKeys(), "\(what): it does not slide")
+            if !isPaperFirst { session.setPaper(.night) }
+            try pretend(scroll, dragging: true) {
+                view.scrollViewWillBeginDragging(scroll)
+                scroll.contentOffset.y = 300
+                view.scrollViewDidEndDragging(scroll, willDecelerate: false)
+            }
+            XCTAssertNil(scroll.layer.animationKeys(), "\(what): it still slides")
+            XCTAssertEqual(position(controller), 300, what)
+            // The same as on the way: nothing else makes it look again.
+            XCTAssertEqual(content.layout.piecesKept(at: 300), 0..<3)
+
+            let isPrinted = await eventually(within: 20) {
+                view.pieces.keys.sorted() == [0, 1, 2]
+                    && view.pieces.values.allSatisfy { $0.shownTone == .night && !$0.isLoading }
+            }
+            XCTAssertTrue(isPrinted, "\(what): \(view.pieces.mapValues { $0.shownTone?.level ?? -1 })")
+            closeAll()
+        }
+    }
+
+    /// The pieces ahead wait on the reader's paper, and those of the paper
+    /// before are let go of, also of a page nobody is on.
+    func testLongPagesNearbyWaitOnThePaper() async throws {
+        for page in [0, 2] { pages[Self.name(page)] = Self.drawing(Self.plain) }
+        for page in [1, 3] { pages[Self.name(page)] = Self.drawing(Self.strip) }
+        prefs.paper = .night
+        let (session, _) = try await open([Self.plain, Self.strip, Self.plain, Self.strip])
+        func held(_ page: Int, on tone: Tone) throws -> [Int] {
+            let s = try XCTUnwrap(session.work).spreadOf(page)
+            var strip = try XCTUnwrap(session.stripContent(ofSpread: s))
+            strip.tone = tone
+            return (0..<strip.layout.pieceCount).filter {
+                pipeline.cached(strip.request(forPiece: $0)) != nil
+            }
+        }
+        for (paper, tone, last) in [(ReaderPaper.night, Tone.night, Tone.white), (.cream, .cream, .night)] {
+            session.setPaper(paper)
+            // The one beside this page a screen further than the other.
+            let isReady = await eventually(within: 20) {
+                (try? held(1, on: tone)) == [0, 1, 2] && (try? held(3, on: tone)) == [0, 1]
+            }
+            let next = try held(1, on: tone), later = try held(3, on: tone)
+            XCTAssertTrue(isReady, "\(paper): \(next), \(later)")
+            for page in [1, 3] { XCTAssertEqual(try held(page, on: last), [], "\(paper): page \(page)") }
+        }
     }
 
     // MARK: - Pages that do not load
@@ -647,17 +956,122 @@ final class LongStripReaderTests: XCTestCase {
 
     // MARK: - Other devices
 
-    /// Another device read `Book` on to `page`.
-    private func readElsewhere(_ page: Int, of total: Int, at ts: Int) {
-        progress.mergeRemote(path: "Book", page: page, total: total, ts: ts)
+    /// Another device read `path` on to `page`.
+    private func readElsewhere(_ page: Int, of total: Int, at ts: Int, in path: String = "Book") {
+        progress.mergeRemote(path: path, page: page, total: total, ts: ts)
     }
 
-    /// Steps are no turns: the reader still goes where the reading went on,
-    /// from any of them.
-    func testAnotherDevicesPlaceIsFollowedFromTheMiddleOfAStrip() async throws {
-        let sizes = [Self.plain, Self.strip, Self.plain, Self.strip, Self.plain]
+    private static let twoStrips = [plain, strip, plain, strip, plain]
+
+    /// Whoever has gone further down a long page, or back up, is reading: the
+    /// page does not go away under them, they are only told.
+    func testStepsKeepTheReaderWhereItIs() async throws {
+        let moves: [(String, @MainActor (ReaderSession) -> Void)] = [
+            ("a step down", { $0.turn(.next) }),
+            ("a step up", { $0.turn(.previous) }),
+            ("a finger", { $0.stripMoved(to: 3100) }),
+        ]
+        for (name, move) in moves {
+            readElsewhere(1, of: 5, at: 1000, in: name)
+            depths.keep(0.5, leaf: name, page: Self.name(1))
+            let (session, controller) = try await open(Self.twoStrips, as: name)
+            XCTAssertEqual(position(controller), 3015, name)
+            move(session)
+            let depth = session.strips.depth
+            readElsewhere(3, of: 5, at: 2000, in: name)
+            XCTAssertEqual(session.counterText, "2 / 5", name)
+            XCTAssertEqual(session.strips.depth, depth, name)
+            XCTAssertEqual(session.elsewhere?.text, "別の端末の続き: \(name) 4ページへ", name)
+            XCTAssertNil(session.wayBack, name)
+            closeAll()
+        }
+
+        // Home and End, at the end of the chapter they lead to.
+        for (name, page, key, end) in Self.endKeys {
+            readElsewhere(page, of: 3, at: 1000, in: name)
+            depths.keep(0.5, leaf: name, page: Self.name(page))
+            let (session, controller) = try await open([Self.strip, Self.plain, Self.strip], as: name)
+            XCTAssertEqual(position(controller), 3015, name)
+            key(session)
+            XCTAssertEqual(position(controller), end, name)
+            readElsewhere(1, of: 3, at: 2000, in: name)
+            XCTAssertEqual(session.counterText, "\(page + 1) / 3", name)
+            XCTAssertEqual(position(controller), end, name)
+            XCTAssertEqual(session.elsewhere?.text, "別の端末の続き: \(name) 2ページへ", name)
+            closeAll()
+        }
+    }
+
+    /// The page each key leads to in a chapter of three, and where on it.
+    private static let endKeys: [(String, Int, @MainActor (ReaderSession) -> Void, CGFloat)] = [
+        ("Home", 0, { $0.goToChapterStart() }, 0),
+        ("End", 2, { $0.goToChapterEnd() }, 5156),
+    ]
+
+    /// Nobody has read on by opening a book halfway down a page, turning the
+    /// device, having the page found to be a strip or starting it over. Nor
+    /// by pulling at its top edge.
+    func testAnotherDevicesPlaceIsFollowedUntilSomebodyReadsOn() async throws {
+        let cases: [(String, @MainActor (ReaderSession, ReaderPagerController) async -> Void)] = [
+            ("opened halfway", { _, _ in }),
+            ("turned on its side", { session, controller in
+                controller.view.frame = CGRect(origin: .zero, size: Self.phoneOnItsSide)
+                session.viewportChanged(Self.phoneOnItsSide)
+                controller.view.layoutIfNeeded()
+            }),
+            ("found late", { session, _ in
+                session.pageDidLoad(1, aspectRatio: 400.0 / 6000)
+                let isFound = await eventually { session.work?.longStrips == [1] }
+                XCTAssertTrue(isFound)
+            }),
+            ("pulled at the top", { session, _ in
+                session.strips.open(at: 1, place: .start)
+                session.stripMoved(to: -40)
+            }),
+        ]
+        for (name, change) in cases {
+            readElsewhere(1, of: 5, at: 1000, in: name)
+            depths.keep(0.5, leaf: name, page: Self.name(1))
+            let (session, controller) = try await open(Self.twoStrips, as: name,
+                                                       known: name != "found late")
+            await change(session, controller)
+            XCTAssertEqual(session.counterText, "2 / 5", name)
+            readElsewhere(3, of: 5, at: 2000, in: name)
+            XCTAssertEqual(session.counterText, "4 / 5", name)
+            XCTAssertEqual(session.wayBack?.text, "\(name) 2ページへ戻る", name)
+            XCTAssertNil(session.elsewhere, name)
+            closeAll()
+        }
+
+        // Home and End, already there.
+        for (name, page, key, end) in Self.endKeys {
+            let name = name + " again"
+            readElsewhere(page, of: 3, at: 1000, in: name)
+            depths.keep(Double(end) / 6030, leaf: name, page: Self.name(page))
+            let (session, controller) = try await open([Self.strip, Self.plain, Self.strip], as: name)
+            XCTAssertEqual(try XCTUnwrap(position(controller)), end, accuracy: 0.5, name)
+            key(session)
+            readElsewhere(1, of: 3, at: 2000, in: name)
+            XCTAssertEqual(session.counterText, "2 / 3", name)
+            closeAll()
+        }
+
+        let name = "started over"
+        readElsewhere(0, of: 2, at: 1000, in: name)
+        depths.keep(0.5, leaf: name, page: Self.name(0))
+        let (session, controller) = try await open([Self.strip, Self.plain], as: name)
+        XCTAssertEqual(position(controller), 3015)
+        session.restartFromBeginning()
+        XCTAssertEqual(position(controller), 0)
+        readElsewhere(1, of: 2, at: 2000, in: name)
+        XCTAssertEqual(session.counterText, "2 / 2")
+    }
+
+    /// Steps are no turns, though: they end neither the way back nor an
+    /// offer.
+    func testStepsTakeNoOfferAway() async throws {
         readElsewhere(1, of: 5, at: 1000)
-        let (session, controller) = try await open(sizes)
+        let (session, controller) = try await open(Self.twoStrips)
         session.turn(.next)
         session.turn(.next)
         XCTAssertEqual(position(controller), 1486)
@@ -665,14 +1079,15 @@ final class LongStripReaderTests: XCTestCase {
         readElsewhere(1, of: 5, at: 2000)
         XCTAssertEqual(session.counterText, "2 / 5")
         XCTAssertEqual(position(controller), 1486)
+        XCTAssertNil(session.elsewhere)
         XCTAssertNil(session.wayBack)
 
         readElsewhere(3, of: 5, at: 3000)
+        session.followElsewhere()
         XCTAssertEqual(session.counterText, "4 / 5")
         XCTAssertEqual(position(controller), 0)
         XCTAssertNil(session.elsewhere)
         XCTAssertEqual(session.wayBack?.text, "Book 2ページへ戻る")
-        // Neither do they take away the way back, or the next offer.
         readElsewhere(4, of: 5, at: 4000)
         for _ in 0..<6 { session.turn(.next) }
         for _ in 0..<4 { session.turn(.previous) }
@@ -735,15 +1150,6 @@ final class LongStripReaderTests: XCTestCase {
 
     // MARK: - Touches
 
-    private final class Tap: UITapGestureRecognizer {
-        var point = CGPoint.zero
-        override var state: UIGestureRecognizer.State {
-            get { .ended }
-            set {}
-        }
-        override func location(in view: UIView?) -> CGPoint { point }
-    }
-
     private final class Pinch: UIPinchGestureRecognizer {
         var phase = UIGestureRecognizer.State.began
         override var state: UIGestureRecognizer.State {
@@ -752,37 +1158,242 @@ final class LongStripReaderTests: XCTestCase {
         }
     }
 
-    /// A finger down and up again, `x` being a share of the width.
-    private func tap(_ controller: ReaderPagerController, x: CGFloat) throws {
-        let own = try XCTUnwrap(controller.view.gestureRecognizers?
-            .first { $0 is UITapGestureRecognizer })
-        XCTAssertTrue(controller.gestureRecognizer(own, shouldReceive: UITouch()))
-        let tap = Tap()
-        tap.point = CGPoint(x: controller.view.bounds.width * x, y: 400)
-        controller.handleTap(tap)
+    /// A finger on the reader, `x` being a share of the width.
+    private func finger(_ controller: ReaderPagerController, x: CGFloat, y: CGFloat = 400) -> HandTouch {
+        HandTouch(CGPoint(x: controller.view.bounds.width * x, y: y))
+    }
+
+    private func land(_ finger: HandTouch, on controller: ReaderPagerController,
+                      beside others: HandTouch...) {
+        controller.tapRecognizer.touchesBegan([finger], with: HandEvent(Set(others + [finger])))
+    }
+
+    private func lift(_ finger: HandTouch, from controller: ReaderPagerController,
+                      beside others: HandTouch...) {
+        (finger.time, finger.now) = (0.05, .ended)
+        controller.tapRecognizer.touchesEnded([finger], with: HandEvent(Set(others + [finger])))
+    }
+
+    /// A finger down and up again.
+    private func tap(_ controller: ReaderPagerController, x: CGFloat) {
+        let finger = finger(controller, x: x)
+        land(finger, on: controller)
+        lift(finger, from: controller)
+    }
+
+    /// A finger has let go of `view`, which glides on.
+    private func fling(_ view: LongStripView) {
+        view.isGliding = { true }
+        view.scrollViewDidEndDragging(view.scrollView, willDecelerate: true)
     }
 
     func testATapOnAMovingStripOnlyStopsIt() async throws {
         let (session, controller) = try await open([Self.strip, Self.plain])
         let view = try XCTUnwrap(controller.currentStripView)
-        view.isGliding = { true }
-        try tap(controller, x: 0.15)
+        fling(view)
+        tap(controller, x: 0.15)
         XCTAssertEqual(position(controller), 0)
         XCTAssertEqual(session.counterText, "1 / 2")
 
         view.isGliding = { false }
-        try tap(controller, x: 0.15)
+        tap(controller, x: 0.15)
         XCTAssertEqual(position(controller), 743)
 
         // On the last step the page must not turn either.
         while session.stepInStrip(.next) {}
         XCTAssertEqual(position(controller), 5156)
-        view.isGliding = { true }
-        try tap(controller, x: 0.15)
+        fling(view)
+        tap(controller, x: 0.15)
         XCTAssertEqual(session.counterText, "1 / 2")
         view.isGliding = { false }
-        try tap(controller, x: 0.15)
+        tap(controller, x: 0.15)
         XCTAssertEqual(session.counterText, "2 / 2")
+    }
+
+    /// Two thumbs in turn, each landing before the other lifts: a step at
+    /// every lift, but for the thumb that stopped the page. UIKit calls the
+    /// page decelerating until that one lifts.
+    func testDrummingThumbsStepOnceTheStripIsStopped() async throws {
+        let (session, controller) = try await open([Self.strip, Self.plain])
+        let view = try XCTUnwrap(controller.currentStripView)
+        for _ in 0..<2 {
+            fling(view)
+            let thumbs: [HandTouch] = [380, 460, 380, 460].map { finger(controller, x: 0.15, y: $0) }
+            land(thumbs[0], on: controller)
+            land(thumbs[1], on: controller, beside: thumbs[0])
+            lift(thumbs[0], from: controller, beside: thumbs[1])
+            XCTAssertEqual(position(controller), 0, "that one stopped it")
+            for next in 2...3 {
+                land(thumbs[next], on: controller, beside: thumbs[next - 1])
+                lift(thumbs[next - 1], from: controller, beside: thumbs[next])
+                XCTAssertEqual(position(controller), Self.steps[next - 2])
+            }
+            lift(thumbs[3], from: controller)
+            XCTAssertEqual(position(controller), Self.steps[2])
+            while session.stepInStrip(.previous) {}
+        }
+        XCTAssertEqual(session.counterText, "1 / 2")
+    }
+
+    /// The thumb that stopped the page lifts last: the one beside it still
+    /// taps.
+    func testAThumbBesideTheOneThatStoppedTheStripTaps() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        fling(try XCTUnwrap(controller.currentStripView))
+        let holding = finger(controller, x: 0.15, y: 380)
+        let tapping = finger(controller, x: 0.15, y: 460)
+        land(holding, on: controller)
+        land(tapping, on: controller, beside: holding)
+        lift(tapping, from: controller, beside: holding)
+        XCTAssertEqual(position(controller), 743)
+        lift(holding, from: controller)
+        XCTAssertEqual(position(controller), 743)
+    }
+
+    /// The page follows a finger that slips as it taps, 10 pt behind it. That
+    /// is no drag yet: the tap decides about the controls, either way.
+    func testATapThatSlipsStillTogglesTheControls() async throws {
+        let (session, controller) = try await open([Self.strip, Self.plain])
+        let view = try XCTUnwrap(controller.currentStripView)
+        let scroll = view.scrollView
+        /// A finger in the middle that goes `slip` pt down the page. Whether
+        /// the controls show as it lifts, and once the page lies still.
+        func touch(slip: CGFloat) throws -> [Bool] {
+            let finger = finger(controller, x: 0.5)
+            var shown: [Bool] = []
+            land(finger, on: controller)
+            try steer(scroll.panGestureRecognizer, at: CGPoint(x: finger.point.x, y: finger.point.y - slip)) {
+                try pretend(scroll, dragging: true) {
+                    view.scrollViewWillBeginDragging(scroll)
+                    finger.point.y -= slip
+                    scroll.contentOffset.y += slip - 10
+                    shown.append(session.chromeVisible)
+                    lift(finger, from: controller)
+                    var target = CGPoint(x: 0, y: view.offset + 30)
+                    view.scrollViewWillEndDragging(scroll, withVelocity: CGPoint(x: 0, y: 0.06),
+                                                   targetContentOffset: &target)
+                    view.scrollViewDidEndDragging(scroll, willDecelerate: target.y != view.offset)
+                    shown.append(session.chromeVisible)
+                    // The last of it comes in after the finger has gone.
+                    controller.tapRecognizer.reset()
+                    scroll.contentOffset.y = target.y + 0.5
+                }
+            }
+            return shown + [session.chromeVisible]
+        }
+
+        XCTAssertTrue(session.chromeVisible)
+        XCTAssertEqual(try touch(slip: 17), [true, false, false])
+        XCTAssertEqual(try touch(slip: 17), [false, true, true])
+        // Past what a tap may move the page: a drag hides them, and its end
+        // does not bring them back.
+        XCTAssertEqual(try touch(slip: 19), [false, false, false])
+    }
+
+    /// A finger has the page, and another taps: the page goes where the tap
+    /// sends it, not back to where the finger has it.
+    func testAStepTakesThePageFromAFinger() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        let view = try XCTUnwrap(controller.currentStripView)
+        let holding = finger(controller, x: 0.5, y: 200)
+        let tapping = finger(controller, x: 0.15)
+        var isPanning: [Bool] = []
+        let enable: @convention(block) (AnyObject, Bool) -> Void = { _, isOn in isPanning.append(isOn) }
+        let setter = #selector(setter: UIGestureRecognizer.isEnabled)
+        land(holding, on: controller)
+        land(tapping, on: controller, beside: holding)
+        try pretend(view.scrollView, dragging: true) {
+            try pretend(view.scrollView.panGestureRecognizer, [(setter, enable)]) {
+                lift(tapping, from: controller, beside: holding)
+            }
+        }
+        XCTAssertEqual(position(controller), 743)
+        XCTAssertEqual(isPanning, [false, true], "the finger still has it")
+    }
+
+    /// Home and End reach a page that still glides, and stop it there.
+    func testHomeAndEndStopAGlide() async throws {
+        for (name, page, key, end) in Self.endKeys {
+            depths.keep(0.5, leaf: name, page: Self.name(page))
+            readElsewhere(page, of: 3, at: 1000, in: name)
+            let (session, controller) = try await open([Self.strip, Self.plain, Self.strip], as: name)
+            let view = try XCTUnwrap(controller.currentStripView)
+            XCTAssertEqual(position(controller), 3015, name)
+            var stops: [CGFloat] = []
+            let stop: @convention(block) (AnyObject, CGPoint, Bool) -> Void = { _, place, _ in
+                stops.append(place.y)
+            }
+            try pretend(view.scrollView, [(#selector(UIScrollView.setContentOffset(_:animated:)), stop)]) {
+                try pretend(view.scrollView, decelerating: true) { key(session) }
+            }
+            XCTAssertEqual(stops.first, 3015, "\(name): it was not stopped")
+            XCTAssertEqual(position(controller), end, name)
+            XCTAssertEqual(session.strips.offset(ofPage: page), end, name)
+            closeAll()
+        }
+    }
+
+    /// UIKit takes a finger that slips a little as it taps for a drag, and
+    /// one that stopped the page, and tells of both only as they lift. The
+    /// step has set out by then, and goes on.
+    func testAStepOutlastsTheFingersThatLift() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let view = try XCTUnwrap(controller.currentStripView)
+        /// A drag that begins and ends here. Where the page goes on to when
+        /// the finger's speed is good for `further` points.
+        func drag(further: CGFloat) -> CGFloat {
+            view.scrollViewWillBeginDragging(view.scrollView)
+            var target = CGPoint(x: 0, y: view.offset + further)
+            view.scrollViewWillEndDragging(view.scrollView, withVelocity: CGPoint(x: 0, y: further / 500),
+                                           targetContentOffset: &target)
+            view.scrollViewDidEndDragging(view.scrollView, willDecelerate: true)
+            return target.y
+        }
+
+        tap(controller, x: 0.15)
+        XCTAssertEqual(drag(further: 70), 743)
+        XCTAssertEqual(view.offset, 743)
+        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "the step was cut short")
+
+        fling(view)
+        let holding = finger(controller, x: 0.15, y: 380)
+        let tapping = finger(controller, x: 0.15, y: 460)
+        land(holding, on: controller)
+        land(tapping, on: controller, beside: holding)
+        lift(tapping, from: controller, beside: holding)
+        lift(holding, from: controller)
+        XCTAssertEqual(drag(further: 70), 1486)
+        XCTAssertEqual(view.offset, 1486)
+        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "the step was cut short")
+
+        // A finger that is there takes the page over, and flings it.
+        controller.tapRecognizer.reset()
+        land(finger(controller, x: 0.5), on: controller)
+        XCTAssertEqual(drag(further: 900), view.offset + 900)
+        XCTAssertNil(view.scrollView.layer.animationKeys(), "the step went on under the finger")
+    }
+
+    /// A flick up or down can be over before the page has moved: only its
+    /// speed tells it from a tap. A tap beside it counts.
+    func testAShortFlickOnAStripIsNoTap() async throws {
+        let (_, controller) = try await open([Self.strip, Self.plain])
+        let pan = try XCTUnwrap(controller.currentStripView).scrollView.panGestureRecognizer
+        let own = finger(controller, x: 0.15)
+        try steer(pan, at: own.point, velocity: CGPoint(x: 0, y: -600)) {
+            land(own, on: controller)
+            lift(own, from: controller)
+            XCTAssertEqual(position(controller), 0)
+
+            let other = finger(controller, x: 0.15, y: 600)
+            land(other, on: controller)
+            lift(other, from: controller)
+            XCTAssertEqual(position(controller), 743)
+        }
     }
 
     func testALongStripIsNotMagnified() async throws {
@@ -792,7 +1403,7 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(position(controller), 743)
 
         let chrome = session.chromeVisible
-        try tap(controller, x: 0.5)
+        tap(controller, x: 0.5)
         XCTAssertEqual(session.chromeVisible, !chrome)
         XCTAssertEqual(position(controller), 743)
 
@@ -811,6 +1422,149 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 4)
         session.goTo(page: 0, animated: false)
         XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 1)
+    }
+
+    // MARK: - In the dark
+
+    /// A vigil whose 300 seconds pass when the test says so.
+    private func makeVigil(_ clock: ManualClock) -> Vigil {
+        Vigil(prefs: prefs, patience: 300, sleep: { try await clock.sleep($0) },
+              idleTimer: IdleTimer(isDisabled: { false }, disable: { _ in }))
+    }
+
+    private func pass(_ seconds: TimeInterval, on clock: ManualClock) async {
+        let isWaiting = await eventually { clock.sleeping == 1 }
+        XCTAssertTrue(isWaiting, "\(clock.sleeping) waits")
+        clock.advance(by: seconds)
+        await settle(0.05)
+    }
+
+    /// What ends the dark neither steps down a long page nor stops one that
+    /// glides, and its finger is spent until it has left the screen.
+    func testWhatEndsTheDarkLeavesALongPageAlone() async throws {
+        let clock = ManualClock(), vigil = makeVigil(clock)
+        let (session, controller) = try await open([Self.plain, Self.strip, Self.plain], vigil: vigil)
+        session.activate()
+        session.goTo(page: 1, animated: false)
+        let view = try XCTUnwrap(controller.currentStripView)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let shade = ShadeWindow(in: scene, vigil: vigil)
+        defer { shade.isHidden = true }
+
+        /// A finger on whatever lies on top where "next" is. Lifts it.
+        func press(y: CGFloat = 400) -> () -> Void {
+            let finger = finger(controller, x: 0.15, y: y)
+            if shade.hitTest(finger.point, with: nil) === shade {
+                shade.touchesBegan([finger], with: nil)
+                return { shade.touchesEnded([finger], with: nil) }
+            }
+            land(finger, on: controller)
+            return { self.lift(finger, from: controller) }
+        }
+        func fallAsleep(_ what: String) async {
+            await pass(300, on: clock)
+            XCTAssertTrue(vigil.isAsleep, what)
+        }
+        func expect(_ offset: CGFloat, _ what: String) {
+            XCTAssertFalse(vigil.isAsleep, what)
+            XCTAssertEqual(position(controller), offset, what)
+            XCTAssertEqual(session.counterText, "2 / 3", what)
+        }
+
+        await fallAsleep("a tap")
+        press()()
+        expect(0, "a tap")
+        press()()
+        expect(743, "the next tap")
+
+        // Another one beside the finger that woke the screen.
+        await fallAsleep("two fingers")
+        let first = press(), second = press(y: 500)
+        expect(743, "two fingers down")
+        second()
+        expect(743, "one has left")
+        press()()
+        expect(743, "a tap beside the one that is still down")
+        first()
+        expect(743, "both have left")
+        press()()
+        expect(1486, "a tap after them")
+
+        // It glides: the tap after the waking one stops it, the third steps.
+        fling(view)
+        await fallAsleep("gliding")
+        press()()
+        expect(1486, "gliding")
+        press()()
+        expect(1486, "that one stopped it")
+        view.isGliding = { false }
+        press()()
+        expect(2229, "a tap once it lies still")
+
+        func key(_ input: String) throws -> () -> Void {
+            let command = try XCTUnwrap(controller.keyCommands?.first {
+                $0.input == input && $0.modifierFlags.isEmpty
+            })
+            return { controller.perform(command.action) }
+        }
+        let pager = controller.pagerScrollView
+        let commands: [(String, () -> Void, CGFloat)] = [
+            ("increment", { pager.accessibilityIncrement() }, 2972),
+            ("decrement", { pager.accessibilityDecrement() }, 2229),
+            ("three fingers", { _ = pager.accessibilityScroll(.right) }, 1486),
+            ("left arrow", try key(UIKeyCommand.inputLeftArrow), 2229),
+            ("space", try key(" "), 2972),
+        ]
+        for (name, command, next) in commands {
+            await fallAsleep(name)
+            let offset = try XCTUnwrap(position(controller)), depth = value(controller)
+            command()
+            expect(offset, name)
+            XCTAssertEqual(value(controller), depth, name)
+            command()
+            expect(next, "\(name), again")
+        }
+    }
+
+    /// Whoever moves down a long page is awake, and the wait starts over. The
+    /// page that another device turned to comes by itself: nobody is here.
+    func testMovingAlongALongPageStartsTheWaitOver() async throws {
+        let clock = ManualClock(), vigil = makeVigil(clock)
+        readElsewhere(1, of: 5, at: 1000)
+        let (session, controller) = try await open(Self.twoStrips, vigil: vigil)
+        session.activate()
+        XCTAssertEqual(session.counterText, "2 / 5")
+        await pass(200, on: clock)
+        readElsewhere(3, of: 5, at: 2000)
+        XCTAssertEqual(session.counterText, "4 / 5")
+        XCTAssertEqual(position(controller), 0)
+        await pass(100, on: clock)
+        XCTAssertTrue(vigil.isAsleep, "following another device started the wait over")
+        vigil.touched()
+
+        let view = try XCTUnwrap(controller.currentStripView)
+        let moves: [(String, () -> Void)] = [
+            ("a step", { session.turn(.next) }),
+            ("a step back", { session.turn(.previous) }),
+            ("VoiceOver", { controller.pagerScrollView.accessibilityIncrement() }),
+            ("a finger", {
+                view.scrollView.contentOffset.y = 3100
+                controller.longStripMoved(view)
+            }),
+        ]
+        for (name, move) in moves {
+            await pass(200, on: clock)
+            let depth = session.strips.depth
+            move()
+            XCTAssertNotEqual(session.strips.depth, depth, name)
+            XCTAssertEqual(session.counterText, "4 / 5", name)
+            await pass(299.9, on: clock)
+            XCTAssertFalse(vigil.isAsleep, "\(name) did not start the wait over")
+            await pass(0.1, on: clock)
+            XCTAssertTrue(vigil.isAsleep, name)
+            vigil.touched()
+        }
     }
 
     // MARK: - Depth
@@ -1024,7 +1778,17 @@ final class LongStripReaderTests: XCTestCase {
             let now = try XCTUnwrap(external.presentation)
             XCTAssertGreaterThan(now.stripDepth, before)
             XCTAssertEqual(now.slidesToDepth, slides)
+            // The finger that tapped had slipped: its end comes after.
+            session.stripRested()
+            XCTAssertEqual(external.presentation?.slidesToDepth, slides)
+            XCTAssertEqual(external.presentation?.stripDepth, now.stripDepth)
         }
+        prefs.pageTurnAnimation = true
+        session.turn(.next)
+        session.stripMoved(to: 3000)
+        session.stripRested()
+        XCTAssertEqual(external.presentation?.stripDepth, session.strips.depth)
+        XCTAssertEqual(external.presentation?.slidesToDepth, false, "a finger is followed")
     }
 
     // MARK: - Learning late

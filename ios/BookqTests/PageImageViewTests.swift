@@ -292,6 +292,10 @@ final class PageImageViewTests: XCTestCase {
                             pipeline: pipeline, priority: .high)
             await waitUntil { view.failed }
             await expectNoMore("rotated")
+            view.setRequest(ImageRequest(url: pageURL, target: oneX, tone: .night),
+                            pipeline: pipeline, priority: .high)
+            await waitUntil { view.failed }
+            await expectNoMore("another paper")
             view.setPriority(.normal)
             view.setPriority(.high)
             await settle()
@@ -302,6 +306,59 @@ final class PageImageViewTests: XCTestCase {
             await settle(1)
             await expectNoMore("a second later")
             XCTAssertTrue(view.isShowingFailure, name)
+        }
+    }
+
+    /// The automatic paper changes with the screen's brightness, also while
+    /// a page is on its way.
+    func testAnotherPaperMidLoadIsNotAnotherAsk() async {
+        let server = Server()
+        let gate = AsyncGate()
+        let pipeline = pipeline(server) { n in
+            if n == 1 { await gate.wait() }
+            throw APIError.status(404)
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        await waitUntil { server.pages.withLock { $0 } == 1 }
+        for tone in [Tone.cream, .night] {
+            view.setRequest(ImageRequest(url: pageURL, target: oneX, tone: tone),
+                            pipeline: pipeline, priority: .high)
+            await settle(0.05)
+            XCTAssertEqual(server.pages.withLock { $0 }, 1, "level \(tone.level)")
+        }
+        gate.resume()
+        await waitUntil { view.failed }
+        XCTAssertEqual(view.failure, .unreadable)
+        XCTAssertEqual(server.pages.withLock { $0 }, 2)
+    }
+
+    /// The words stand on the reader's background, which white paper gives
+    /// its own colour.
+    func testTheFailureCanBeReadOnEveryPaper() throws {
+        func luminance(_ colour: UIColor) -> CGFloat {
+            var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+            XCTAssertTrue(colour.getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+            XCTAssertEqual(alpha, 1)
+            func linear(_ c: CGFloat) -> CGFloat {
+                c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        for background in ReaderBackground.allCases {
+            for level in Tone.levels {
+                let canvas = background.uiColor(on: Tone(level: level))
+                view.frameColor = ReaderPagerController.frameColor(for: canvas)
+                let ground = luminance(view.frameColor)
+                for word in [view.failureNumber.textColor, view.failureMessage.textColor,
+                             view.retryButton.configuration?.baseForegroundColor] {
+                    let ink = luminance(try XCTUnwrap(word))
+                    let contrast = (max(ink, ground) + 0.05) / (min(ink, ground) + 0.05)
+                    XCTAssertGreaterThanOrEqual(contrast, 4.5, "\(background), level \(level)")
+                }
+            }
         }
     }
 

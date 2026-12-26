@@ -12,8 +12,10 @@ extension ReaderPagerController: LongStripViewDelegate {
     }
 
     func scrollStrip(to offset: CGFloat, animated: Bool) {
-        currentStripView?.scroll(
-            to: offset, animated: animated && !UIAccessibility.isReduceMotionEnabled)
+        if let view = currentStripView,
+           view.scroll(to: offset, animated: animated && !isReduceMotionEnabled()) {
+            session.stripRested()
+        }
         updateAccessibility()
     }
 
@@ -30,24 +32,31 @@ extension ReaderPagerController: LongStripViewDelegate {
         for s in spreadViews.keys { placeStrip(inSpread: s) }
     }
 
-    func placeStrip(inSpread s: Int) {
+    /// `isCalled`: the session has given the page its place just now. That
+    /// outweighs the finger that has it, or its glide.
+    func placeStrip(inSpread s: Int, isCalled: Bool = false) {
         guard let strip = spreadViews[s]?.stripView, let page = strip.content?.page,
               let offset = session.strips.offset(ofPage: page) else { return }
-        if page == session.currentIdx {
+        if page == session.currentIdx, !(isCalled && strip.isMoving) {
             strip.settle(at: offset)
         } else {
-            // Nobody has it in hand any more, even if it still glides.
+            // Nobody has it in hand, or is to have it any longer.
             strip.scroll(to: offset, animated: false)
         }
     }
 
     // MARK: LongStripViewDelegate
 
+    var isFingerLifting: Bool { tapRecognizer.isReleasing }
+
     func longStripMoved(_ view: LongStripView) {
         guard view === currentStripView, view.content?.page == session.currentIdx else { return }
-        if view.isDraggedPastTap { touchPannedContent = true }
+        if view.isDraggedPastTap {
+            tapRecognizer.fingerDragged(
+                at: view.scrollView.panGestureRecognizer.location(in: self.view))
+        }
         let before = session.stripDepthText
-        session.stripMoved(to: view.offset)
+        session.stripMoved(to: view.offset, hidesChrome: view.isDrag)
         if session.stripDepthText != before { updateAccessibility() }
     }
 

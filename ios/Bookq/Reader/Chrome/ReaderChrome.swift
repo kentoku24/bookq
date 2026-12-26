@@ -30,7 +30,7 @@ struct ReaderChrome: View {
         }
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.26),
                    value: visible)
-        .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
+        .environment(\.colorScheme, session.chromeColorScheme)
         .tint(Theme.accent)
     }
 

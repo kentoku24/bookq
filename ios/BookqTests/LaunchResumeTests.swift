@@ -245,6 +245,17 @@ final class LaunchResumeTests: XCTestCase {
         XCTAssertNil(model.openReader)
     }
 
+    /// The seat of an earlier version names no account: it is removed, and
+    /// decides nothing before that.
+    func testASeatOfAnEarlierVersionDoesNotKeepTheShelf() async throws {
+        let old = "bookq.pairSync.v1.127.0.0.1"
+        keys.append(old)
+        UserDefaults.standard.set(try JSONEncoder().encode(PairStore.Member(
+            sessionId: "s", memberId: "m", role: "leader", resumeToken: "t", trust: nil)), forKey: old)
+        _ = try await appReading()
+        XCTAssertNil(UserDefaults.standard.data(forKey: old))
+    }
+
     // MARK: - Another account, another server
 
     /// The session ends the way `AuthManager` ends it: the user is cleared

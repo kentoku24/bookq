@@ -99,7 +99,7 @@ final class ExternalDisplayTests: XCTestCase {
                                  generation: pipeline.aspectRatioGeneration)
         let store = ExternalDisplayStore()
         store.markAccessoryPresented()
-        store.contentResized(to: monitor)
+        store.contentResized(to: monitor, scale: 1)
         let tree = [TreeNode(name: "Book", type: "folder",
                              children: [TreeNode(name: "1.jpg", type: "image")])]
         let progress = ReadingProgressStore(scopeProvider: { suite })

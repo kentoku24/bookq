@@ -181,6 +181,51 @@ final class ReaderPanelLayoutTests: XCTestCase {
         }
     }
 
+    /// 明るさ: two rows upright, one beside the other on a phone on its side.
+    func testTheLightDrawerKeepsTheButtonsInPlace() throws {
+        func buttons(_ layout: ReaderPanelLayout) -> [ReaderControl: CGRect] {
+            layout.frames.filter { $0.key.isButton && !$0.key.isChapterJump }
+        }
+        func open(_ screen: Screen) -> ReaderPanelLayout {
+            let low = ReaderPanelLayout.isLow(screenHeight: screen.height)
+            return layout(screen, drawerHeight: ReaderDrawer.light.height(low: low))
+        }
+        let high = layout(screens[3]), highOpen = open(screens[3])
+        XCTAssertEqual(high.panel.minY, 652)
+        XCTAssertEqual(highOpen.panel.minY, 564)
+        XCTAssertNil(high.drawer)
+        XCTAssertEqual(buttons(highOpen), buttons(high))
+        XCTAssertEqual(buttons(high).count, 6)
+        XCTAssertEqual(Set(highOpen.frames.keys), Set(high.frames.keys))
+        let drawer = try XCTUnwrap(highOpen.drawer)
+        XCTAssertEqual(drawer.height, 88)
+        XCTAssertEqual(drawer.maxY, try XCTUnwrap(high.frames[.light]).minY)
+        XCTAssertEqual(try XCTUnwrap(highOpen.frames[.scrubber]).maxY, drawer.minY)
+        XCTAssertTrue(highOpen.panel.contains(drawer))
+
+        let low = layout(screens[4]), lowOpen = open(screens[4])
+        XCTAssertEqual(low.panel.minY, 282)
+        XCTAssertEqual(lowOpen.panel, low.panel)
+        XCTAssertEqual(buttons(lowOpen), buttons(low))
+        XCTAssertEqual(buttons(low).count, 8)
+        XCTAssertEqual(Set(lowOpen.frames.keys), Set(buttons(low).keys), "the upper row is still there")
+        XCTAssertEqual(try XCTUnwrap(lowOpen.drawer).minY, try XCTUnwrap(low.frames[.scrubber]).minY)
+        XCTAssertEqual(try XCTUnwrap(lowOpen.drawer).height, 44)
+
+        // A book that failed to load, or has no pages: only buttons are left.
+        for phase in [ReaderControl.State.Phase.failed, .empty] {
+            let left = ReaderControl.shown(in: .init(phase: phase, isLandscape: true, isSpread: false,
+                                                     chapterCount: 0, sliderMax: 0,
+                                                     hasExternalDisplay: false, hasTitle: true))
+            let closed = layout(screens[4], left)
+            let opened = layout(screens[4], left, drawerHeight: ReaderDrawer.light.height(low: true))
+            XCTAssertEqual(opened.panel, closed.panel, "\(phase)")
+            XCTAssertEqual(buttons(opened), buttons(closed), "\(phase)")
+            XCTAssertEqual(try XCTUnwrap(opened.drawer).maxY, try XCTUnwrap(opened.frames[.light]).minY)
+            XCTAssertTrue(opened.panel.contains(try XCTUnwrap(opened.drawer)))
+        }
+    }
+
     func testButtonsWrapWhenTheyDoNotFit() {
         XCTAssertEqual(ReaderPanelLayout.rows(of: 6, in: 331), [6])
         XCTAssertEqual(ReaderPanelLayout.rows(of: 9, in: 331), [7, 2])

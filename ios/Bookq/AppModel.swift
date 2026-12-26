@@ -23,6 +23,7 @@ final class AppModel: ObservableObject {
         didSet {
             if oldValue == nil { readerOwner = currentOwner }
             if openReader == nil { readerHop = nil }
+            pair.soloReaderIsUp = openReader != nil
         }
     }
     /// Who `openReader` was opened under. Kept while it is only replaced:
@@ -34,9 +35,11 @@ final class AppModel: ObservableObject {
     /// How the reader being opened starts when another reader opened it
     /// (`openBook`), until its session takes it (`takeReaderHop`).
     private var readerHop: ReaderHop?
-    /// workEpoch whose paired reader the user closed by hand: it is not
-    /// auto-presented again until the next shared work commit (#216).
-    @Published private(set) var pairSuppressedEpoch: Int?
+    /// workEpoch of the shared work whose reader the user closed by hand: it
+    /// is not auto-presented again until another work (#216). -1 = none.
+    var pairSuppressedEpoch: Int? { pair.closedMark?.workEpoch ?? -1 }
+    /// Page of the shared work the server does not have (404).
+    @Published private(set) var missingPairPage: String?
     /// Transient one-line feedback (offline-unreadable, showAll toggle).
     @Published private(set) var notice: String?
     /// The notice is a refusal (shown as an error, for longer).
@@ -82,7 +85,7 @@ final class AppModel: ObservableObject {
     }
 
     let config = AppConfig()
-    let auth = AuthManager()
+    let auth: AuthManager
     /// Local reading positions — namespaced by host+account like
     /// `offline` so a server/account switch never exposes another
     /// identity's progress (#375). Lazy: the scope closure needs self.
@@ -166,8 +169,26 @@ final class AppModel: ObservableObject {
     private(set) lazy var pair = PairStore(
         url: { [weak self] in self?.api?.readerSyncURL },
         token: { [weak self] in self?.auth.tokenBox.token },
+        transportFactory: pairTransport,
+        // By the client in use: a server switch changes `config` first, and
+        // the seat to give up then is the old server's.
         persistKey: { [weak self] in
-            "bookq.pairSync.v1.\(self?.config.baseURL?.host ?? "default")" })
+            PairStore.storageKey(scope: Self.imageScope(
+                baseURL: self?.api?.baseURL, email: self?.auth.user?.email))
+        },
+        clock: clock)
+    /// Works the leader picked for both, until they are sent.
+    private lazy var pairPicks = PairPicks(
+        pair: pair, clock: clock,
+        mayShare: { [weak self] in await self?.maySharePairWork($0) ?? false },
+        gaveUp: { [weak self] in
+            self?.showNotice("ペアをつなぎ直しています。つながってから選んでください", isError: true)
+        })
+    /// Re-reads the judgment of the shared work while it is unknown.
+    private var pairJudging: Task<Void, Never>?
+    private var pairWatch: AnyCancellable?
+    private let pairTransport: () -> PairTransporting
+    private let clock: PairClock
     private(set) var api: BookqAPI?
     /// Published so views holding the old store re-render onto the new
     /// one after a server switch or login (configureAPI replaces it).
@@ -190,6 +211,13 @@ final class AppModel: ObservableObject {
     /// plan again once the reader is gone — the update the cover's
     /// dismissal causes can run before this report.
     let readerPresentedChanges = PassthroughSubject<Bool, Never>()
+    /// Every notice as it is given: the toast is on the shelf, under an open
+    /// reader.
+    let notices = PassthroughSubject<Notice, Never>()
+    struct Notice: Equatable {
+        var text: String
+        var duration: Duration
+    }
     private var noticeTask: Task<Void, Never>?
 
     /// `boot()` has run in this process.
@@ -200,10 +228,17 @@ final class AppModel: ObservableObject {
     /// Where the hidden list is kept; nil = the app's own place.
     private let visibilityCache: URL?
 
-    /// Both injectable for tests.
-    init(network: URLSessionConfiguration = .default, visibilityCache: URL? = nil) {
+    /// All injectable for tests.
+    init(network: URLSessionConfiguration = .default,
+         visibilityCache: URL? = nil,
+         auth: AuthManager = AuthManager(),
+         pairTransport: @escaping () -> PairTransporting = { PairSocket() },
+         clock: PairClock = .live) {
         self.network = network
         self.visibilityCache = visibilityCache
+        self.auth = auth
+        self.pairTransport = pairTransport
+        self.clock = clock
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
         // `-serverURL <url>` argv pair) injects a URL that only shadows the
         // stored value for that one session — the next cold start falls
@@ -513,10 +548,14 @@ final class AppModel: ObservableObject {
         if refusesBroken(path) { return }
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
-        // follower's tap stays local — the pair survives its own browse.
-        if pair.role == .leader && pair.paired {
-            Task { _ = await pair.pickWork(folder: path, fromStart: fromStart) }
-            return
+        // follower's tap stays local — the pair survives its own browse. So
+        // does the leader's while the server cannot be reached.
+        if pair.leadsBook {
+            if online.isOnline {
+                pairPicks.choose(path, fromStart: fromStart)
+                return
+            }
+            pairPicks.forget()
         }
         // spec §6: an unreadable work never opens while offline/connecting
         // — the web openWork-intent guard (greyed tiles' promise kept).
@@ -602,15 +641,35 @@ final class AppModel: ObservableObject {
         openReader = nil
     }
 
-    /// The paired cover was dismissed by hand — remember its epoch.
+    /// The paired cover was dismissed by hand. A black one stays: it goes
+    /// when the line is back or the pair is over.
     func suppressPairedReader() {
-        pairSuppressedEpoch = pair.lastState?.workEpoch
+        guard pair.readerIsOpen, !pair.isBlackedOut else { return }
+        pair.closeReader()
     }
 
-    /// The 同期中 banner: -1 never equals a real workEpoch, so the host's
-    /// gate sees a mismatch and presents the paired reader again.
+    /// The shelf's pair row was tapped.
     func reenterPairedReader() {
-        pairSuppressedEpoch = -1
+        guard canReenterPairedReader else { return }
+        pair.reopenReader()
+    }
+
+    /// The paired reader is on screen, or has light again. A page that was
+    /// not there is asked for anew: its file may have been mended.
+    func pairedReaderCameUp() {
+        if missingPairPage != nil { missingPairPage = nil }
+    }
+
+    /// The paired reader could not load its page.
+    func pairPageFailed(_ ref: PairPageRef, _ error: any Error) {
+        guard case ImagePipelineError.unavailable(status: 404) = error else { return }
+        missingPairPage = ref.key
+    }
+
+    /// The scene moved. Reported from the root, so the other device hears of
+    /// a reader who leaves from any screen.
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        pair.scenePhase(phase)
     }
 
     /// The presentation host reports cover on/off — the tree poll pauses
@@ -629,9 +688,10 @@ final class AppModel: ObservableObject {
         noticeIsError = isError
         noticeAt = Date()
         noticeTask?.cancel()
-        let seconds: UInt64 = isError ? 5 : 2
+        let duration = Duration.seconds(isError ? 5 : 2)
+        notices.send(Notice(text: text, duration: duration))
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.notice = nil
             self?.noticeIsError = false
@@ -641,8 +701,10 @@ final class AppModel: ObservableObject {
     /// spec §7 online reconciliation — everything the web's
     /// `connectivity → online` handler re-runs after a recovery: tree
     /// reload + fill poll, visibility/facets re-fetch, a re-search when
-    /// a query is live, and the sync of reading positions and notes.
+    /// a query is live, and the sync of reading positions and notes. Also a
+    /// saved pair, which a launch without the server could not go back to.
     func onlineRecovered() {
+        pair.bootResume()
         Task {
             await library?.loadAfterRecovery()
             library?.startPolling()
@@ -662,14 +724,75 @@ final class AppModel: ObservableObject {
             await self?.resolveInitialPageRef(folder, fromStart: fromStart)
         }
         pair.visibilityBlocks = { [weak self] path in
-            self?.visibility.guardPath(path) == .hidden
+            self?.visibility.guardPath(path) != .allow
         }
         pair.bootstrapWork = { [weak self] in
             guard let self, let last = self.progress.lastRead,
+                  await self.maySharePairWork(last.path),
                   let ref = await self.resolveInitialPageRef(last.path)
             else { return nil }
             return (last.path, ref)
         }
+        pair.mayMove = { [weak self] in self?.pairWork == .shown }
+        pair.renewToken = { [weak self] in _ = await self?.auth.refreshAccessToken() }
+        pair.onLive = { [weak self] in
+            guard let self, let alone = self.pairPicks.lineIsBack() else { return }
+            self.openWork(alone.folder, fromStart: alone.fromStart)
+        }
+        pair.onEnded = { [weak self] reason, wasLive in
+            guard let self else { return }
+            if wasLive {
+                self.pairPicks.forget()
+            } else if let alone = self.pairPicks.lineIsBack() {
+                self.openWork(alone.folder, fromStart: alone.fromStart)
+            }
+            // The shelf has said for up to 300 s that the pair of the last
+            // launch is being taken up again.
+            if wasLive || reason == "resume_expired" {
+                self.showNotice(PairWords.ended(reason), isError: reason != "left")
+            }
+        }
+        pair.onLeft = { [weak self] in self?.pairPicks.forget() }
+        // The seat of earlier versions names no account, and is long gone.
+        UserDefaults.standard.removeObject(
+            forKey: "bookq.pairSync.v1.\(config.baseURL?.host ?? "default")")
+        if pairWatch == nil {
+            pairWatch = Publishers.Merge3(pair.objectWillChange, visibility.objectWillChange,
+                                          online.objectWillChange)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.followPair() }
+        }
+    }
+
+    /// Whether the other device may hear of `path`. An unknown judgment is
+    /// asked for once; without an answer the work stays unsaid.
+    private func maySharePairWork(_ path: String) async -> Bool {
+        if visibility.guardPath(path) == .pending { await visibility.refresh() }
+        return visibility.guardPath(path) == .allow
+    }
+
+    private func followPair() {
+        visibilityPrompt.isSilenced = pair.isBlackedOut
+        // Another page, or the same one once it comes back, is asked for.
+        if missingPairPage != nil, pair.projection?.ref?.key != missingPairPage {
+            missingPairPage = nil
+        }
+        // Asked again every 3 s for as long as nobody knows whether the
+        // shared work may show here.
+        guard pairJudging == nil, pairWork == .unknown else { return }
+        pairJudging = Task { [weak self, clock] in
+            while let self, self.pairWork == .unknown {
+                await self.visibility.refresh()
+                guard (try? await clock.sleep(3)) != nil else { break }
+            }
+            self?.pairJudging = nil
+        }
+    }
+
+    /// Leaves the pair before its account or server goes away.
+    private func leavePair() {
+        if pair.hasSeat { pair.leave() }
+        pair.setAside()
     }
 
     /// `_resolveInitialPageRef` — leaf folders take all children, mixed
@@ -813,6 +936,7 @@ final class AppModel: ObservableObject {
     /// slow first response cannot serve another server's downloads or
     /// hidden-root set.
     func serverURLChanged() {
+        leavePair()
         auth.logout()
         closeReaderOfAnotherOwner()
         browseScroll.clear()
@@ -837,6 +961,8 @@ final class AppModel: ObservableObject {
         if case .solo(let path, true) = openReader {
             openReader = .solo(path: path, fromStart: false)
         }
+        // The seat stays saved: the same reader takes it back.
+        pair.setAside()
         phase = .login
     }
 
@@ -884,6 +1010,8 @@ final class AppModel: ObservableObject {
         notes.scopeChanged()
         progress.scopeChanged()
         closeReaderOfAnotherOwner()
+        pair.setAside()
+        pair.bootResume()
         phase = .ready
     }
 
@@ -901,6 +1029,7 @@ final class AppModel: ObservableObject {
     }
 
     func logout() {
+        leavePair()
         auth.logout()
         browseScroll.clear()
         // Drop decoded images and abort in-flight fetches — nothing

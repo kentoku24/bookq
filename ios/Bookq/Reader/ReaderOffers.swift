@@ -40,12 +40,12 @@ final class ReaderOffers {
     /// News of another book that came while none may be named.
     @ObservationIgnored private(set) var withheld: [ProgressSync.Record] = []
     @ObservationIgnored private var turnsSinceOffered = 0
-    @ObservationIgnored private var hasTurned = false
+    @ObservationIgnored private var hasReadOn = false
     @ObservationIgnored private var hasFollowed = false
 
-    /// The reader may move by itself: nobody has turned a page yet, and it
+    /// The reader may move by itself: nobody has read on here yet, and it
     /// keeps to one way back.
-    var mayFollow: Bool { !hasTurned && !hasFollowed && back == nil }
+    var mayFollow: Bool { !hasReadOn && !hasFollowed && back == nil }
 
     func offer(_ place: ReadingPlace, name: String, isOtherWork: Bool = false) {
         offered = Offer(place: place, text: "別の端末の続き: \(name) \(place.page + 1)ページへ",
@@ -86,9 +86,13 @@ final class ReaderOffers {
         withheld = []
     }
 
+    /// The user goes on reading here: turned a page, or went further down (or
+    /// up) a long one, which is no turn and ends no offer.
+    func readOn() { hasReadOn = true }
+
     /// The user turned to another spread.
     func turned(forward: Bool) {
-        hasTurned = true
+        readOn()
         // The open book is read later now than the one nobody has heard of.
         withheld = []
         // Reading on from here settles the new place.

@@ -8,6 +8,9 @@ protocol LongStripViewDelegate: AnyObject {
     func longStripMoved(_ view: LongStripView)
     /// It lies still again.
     func longStripRested(_ view: LongStripView)
+    /// The last finger is just lifting: a drag that UIKit reports now has
+    /// none behind it.
+    var isFingerLifting: Bool { get }
 }
 
 /// A long strip (`LongStrip`): the page at a readable width, centred, in a
@@ -15,10 +18,12 @@ protocol LongStripViewDelegate: AnyObject {
 /// to the pager around it.
 ///
 /// The picture is made of pieces, and only those around the screen exist.
-/// Where one is not there yet, the page's preview shows (`PreviewStore`): one
-/// picture of the whole page, behind them all.
+/// Where one is not there yet, its part of the page's preview shows
+/// (`PreviewStore`).
 /// They fail as the one page they are (`PageImageView`): it is asked for once
 /// more for all of them, and one of them has the words and the button.
+/// Another paper is put on one of them after the other, and each shows the
+/// old one until then: all at once would be the page in memory twice.
 @MainActor
 final class LongStripView: UIView {
     struct Content {
@@ -29,10 +34,12 @@ final class LongStripView: UIView {
         var url: URL
         /// Pixels across, for the decoder.
         var pieceWidth: Int
+        /// The paper it is on.
+        var tone = Tone.white
 
         func request(forPiece index: Int) -> ImageRequest {
             ImageRequest(url: url, target: .piece(
-                .init(index: index, count: layout.pieceCount), width: pieceWidth))
+                .init(index: index, count: layout.pieceCount), width: pieceWidth), tone: tone)
         }
     }
 
@@ -45,7 +52,6 @@ final class LongStripView: UIView {
     weak var delegate: (any LongStripViewDelegate)?
     let scrollView = UIScrollView()
     private let picture = UIView()
-    private let previewView = UIImageView()
     private(set) var content: Content?
     /// The pieces that exist, by index.
     private(set) var pieces: [Int: PageImageView] = [:]
@@ -54,6 +60,9 @@ final class LongStripView: UIView {
     private var onAspectRatio: ((CGFloat) -> Void)?
     /// The page's preview, when one is ready.
     var preview: (() -> UIImage?)?
+    private var shownPreview: UIImage?
+    /// The paper it is on.
+    private var previewTone = Tone.white
     /// `isAwaitingPage` changed.
     var onLoading: (() -> Void)?
     private var toldAwaiting = false
@@ -71,6 +80,8 @@ final class LongStripView: UIView {
     /// it, or each would send a request of its own.
     private var asking: Int?
     private var askedAgain = false
+    /// The piece that another paper is being put on.
+    private var reprinting: PageImageView?
     private var toldFailure: String?
     /// The app moves the page itself: not a finger's doing.
     private var isPlacing = false
@@ -78,6 +89,13 @@ final class LongStripView: UIView {
     private var stepOrigin: CGFloat?
     private var stepCount = 0
     private var glidedAt: CFTimeInterval = 0
+    /// A finger has stopped the glide that the last release began.
+    private var isStopped = false
+    /// A tap has counted since the last finger landed.
+    private var isTapped = false
+    /// The finger has moved the page further than a tap may, or flung it.
+    private(set) var isDrag = false
+    private var isTaking = false
     private var dragStart: CGFloat = 0
 
     /// Whether the page is gliding on after a finger let go. Replaceable for
@@ -86,6 +104,22 @@ final class LongStripView: UIView {
         guard let self else { return false }
         return scrollView.isDecelerating || CACurrentMediaTime() - glidedAt < Self.glideGrace
     }
+
+    /// A finger lands. Whether it stops the page on its way: only the first
+    /// one can. UIKit goes on calling the page decelerating until after that
+    /// one has lifted, and a thumb that lands beside or after it is there to
+    /// tap.
+    func fingerLands() -> Bool {
+        isTapped = false
+        isDrag = false
+        guard !isStopped, isGliding() else { return false }
+        isStopped = true
+        return true
+    }
+
+    /// A finger that lifts has tapped, though it may have slipped a little:
+    /// the page does not go on with what is left of its speed.
+    func tapped() { isTapped = true }
 
     /// Drawn at the high priority of the page being read: with the pieces it
     /// is about to need, not just those on screen.
@@ -111,7 +145,6 @@ final class LongStripView: UIView {
         scrollView.panGestureRecognizer.maximumNumberOfTouches = 1
         addSubview(scrollView)
         scrollView.addSubview(picture)
-        picture.addSubview(previewView)
     }
 
     @available(*, unavailable)
@@ -187,7 +220,6 @@ final class LongStripView: UIView {
         let left = align((bounds.width - layout.width) / 2)
         picture.frame = CGRect(x: left, y: 0, width: align(left + layout.width) - left,
                                height: layout.height)
-        fitPreview()
         // The last step of a screen that shows more than the other one leaves
         // room below the page; a page that fits is centred.
         let short = max(layout.window - layout.height, 0)
@@ -196,7 +228,10 @@ final class LongStripView: UIView {
             bottom: max(bounds.height - layout.window, 0), right: 0)
         scrollView.isScrollEnabled = layout.maxOffset > 0
         isPlacing = false
-        for (index, piece) in pieces { piece.frame = frame(ofPiece: index) }
+        for (index, piece) in pieces {
+            piece.frame = frame(ofPiece: index)
+            piece.backdrop = backdrop(ofPiece: index)
+        }
         held = nil
         place(at: content.offset)
         updatePieces()
@@ -217,35 +252,33 @@ final class LongStripView: UIView {
     /// and the step it asks for would be lost.
     var isMoving: Bool { scrollView.isDragging || scrollView.isDecelerating }
 
-    /// A flick can be over before the page has moved far enough to be told
-    /// from a tap.
-    var isFlicked: Bool {
-        let pan = scrollView.panGestureRecognizer
-        return [.began, .changed, .ended].contains(pan.state)
-            && abs(pan.velocity(in: self).y) > ReaderPagerController.flickVelocity
-    }
-
     /// The finger on it has moved the page further than a tap may.
     var isDraggedPastTap: Bool {
-        scrollView.isDragging && abs(offset - dragStart) > ReaderPagerController.tapSlop
+        scrollView.isDragging && !scrollView.isDecelerating
+            && abs(offset - dragStart) > ReaderPagerController.tapSlop
     }
 
-    /// A step, or a place given from outside.
-    func scroll(to offset: CGFloat, animated: Bool) {
+    /// A step, or a place given from outside. Whether the page had to be taken
+    /// from a finger or a glide: the delegate is not told that it lies still.
+    @discardableResult
+    func scroll(to offset: CGFloat, animated: Bool) -> Bool {
+        let isTaken = takeFromFinger()
+        // Counted from here, should a finger still be there.
+        defer { (isDrag, dragStart) = (false, self.offset) }
         guard animated, window != nil else {
             stopMoving()
             content?.offset = offset
             show(offset)
             updatePieces()
-            return
+            return isTaken
         }
-        if scrollView.isDecelerating { scrollView.setContentOffset(scrollView.contentOffset, animated: false) }
+        // Steps made in one go: nothing of the first was drawn yet, and the
+        // page is still seen where that one set out.
         let shown = shownOffset
-        stepOrigin = shown
+        if stepOrigin == nil || abs(shown - self.offset) > 0.5 { stepOrigin = shown }
         stepCount += 1
         let count = stepCount
         content?.offset = offset
-        updatePieces()
         isPlacing = true
         UIView.animate(springDuration: Self.stepDuration, bounce: 0,
                        options: [.allowUserInteraction, .beginFromCurrentState]) {
@@ -253,9 +286,33 @@ final class LongStripView: UIView {
         } completion: { _ in
             guard count == self.stepCount else { return }
             self.stepOrigin = nil
+            self.held = nil
             self.updatePieces()
         }
         isPlacing = false
+        // Only now does `offset` say where the step goes: what it brings on
+        // screen has to be there before it arrives.
+        updatePieces()
+        return isTaken
+    }
+
+    /// Ends a drag or a glide; whether there was one. A finger that holds the
+    /// page while another one taps loses it: UIKit would put the page back
+    /// where that finger has it. One that is just lifting lets go by itself.
+    private func takeFromFinger() -> Bool {
+        let isHeld = scrollView.isDragging && scrollView.isTracking
+            && delegate?.isFingerLifting != true
+        guard isHeld || scrollView.isDecelerating else { return false }
+        isTaking = true
+        defer { isTaking = false }
+        if isHeld {
+            scrollView.panGestureRecognizer.isEnabled = false
+            scrollView.panGestureRecognizer.isEnabled = true
+        }
+        if scrollView.isDecelerating {
+            scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        }
+        return true
     }
 
     /// Puts the page where it belongs, unless a step is on its way there.
@@ -286,6 +343,8 @@ final class LongStripView: UIView {
     private func stopMoving() {
         stepCount += 1
         stepOrigin = nil
+        // The end of the step would have gone on with the paper.
+        held = nil
         scrollView.layer.removeAllAnimations()
         guard scrollView.isDecelerating else { return }
         isPlacing = true
@@ -304,7 +363,7 @@ final class LongStripView: UIView {
     }
 
     /// Pieces around the screen come, the others go. During a step only what
-    /// slides past is held, so that both ends of it fit the limit.
+    /// slides past is loaded, so that both ends of it fit the limit.
     private func updatePieces() {
         guard let content, laidOutSize != .zero, !isUpdatingPieces else { return }
         isUpdatingPieces = true
@@ -317,14 +376,18 @@ final class LongStripView: UIView {
         let seen = layout.piecesSeen(at: y)
         let wanted: Range<Int>
         if let stepOrigin {
-            wanted = layout.pieces(from: min(stepOrigin, y),
-                                   to: max(stepOrigin, y) + layout.screenHeight)
+            wanted = layout.pieces(slidingFrom: stepOrigin, to: y) { pieces[$0] != nil }
         } else {
             wanted = isBeingRead ? layout.piecesKept(at: y) : seen
         }
         if let held, held == (wanted, seen) { return }
         held = (wanted, seen)
         var changed = false
+        // What slides past may take all the room there is.
+        if stepOrigin != nil, let piece = reprinting {
+            piece.stopLoading()
+            reprinting = nil
+        }
         for (index, piece) in pieces where !wanted.contains(index) {
             retire(piece)
             pieces[index] = nil
@@ -347,7 +410,7 @@ final class LongStripView: UIView {
                     piece.pageNumber = pageNumber
                     piece.asksAgain = false
                     piece.tellsFailure = false
-                    piece.liesOverPreview = showsPreview
+                    piece.backdrop = backdrop(ofPiece: index)
                     piece.onRetry = { [weak self] in self?.retry() }
                     piece.onAspectRatio = { [weak self] in self?.onAspectRatio?($0) }
                     piece.onLoading = { [weak self] in self?.piecesChanged() }
@@ -362,25 +425,44 @@ final class LongStripView: UIView {
                     }
                     continue
                 }
-                piece.setRequest(content.request(forPiece: index), pipeline: pipeline,
-                                 priority: isBeingRead && seen.contains(index) ? .high : .normal)
+                let request = content.request(forPiece: index)
+                if piece !== reprinting, isOutdated(piece) {
+                    guard reprinting == nil, stepOrigin == nil else { continue }
+                    reprinting = piece
+                    // Called off by a step, it has the request already.
+                    if piece.request == request { piece.load() }
+                }
+                // The one that asks again does so for the page on screen,
+                // which nothing else may be waiting for then.
+                let isWaitedFor = seen.contains(index) || index == asking
+                piece.setRequest(request, pipeline: pipeline,
+                                 priority: isBeingRead && isWaitedFor ? .high : .normal)
             }
         }
         if changed, isBeingRead {
             pipeline.keepPieces(wanted, of: layout.pieceCount, width: content.pieceWidth,
-                                for: content.url)
+                                on: content.tone, for: content.url)
         }
+    }
+
+    /// It still shows the paper before, and may be printed on the new one.
+    private func isOutdated(_ piece: PageImageView) -> Bool {
+        guard let tone = content?.tone, let shown = piece.shownTone, shown != tone else { return false }
+        return !piece.failed || piece.request?.tone != tone
     }
 
     private func dropPieces() {
         held = nil
+        reprinting = nil
         callOffAsking()
         for piece in pieces.values { retire(piece) }
         pieces = [:]
     }
 
     private func retire(_ piece: PageImageView) {
+        if piece === reprinting { reprinting = nil }
         piece.prepareForReuse()
+        piece.backdrop = nil
         piece.removeFromSuperview()
         if spare.count < 3 { spare.append(piece) }
     }
@@ -397,44 +479,54 @@ final class LongStripView: UIView {
         return !seen.isEmpty && seen.allSatisfy(\.showsOwnImage)
     }
 
-    /// Some of what is on screen is still being loaded. While one piece asks
-    /// for the page again, the others wait for it; and whether one will is
-    /// known only when all have ended.
+    /// Some of what is on screen is still being loaded, or waits for the
+    /// piece that asks for the page again. Not for any other piece that is
+    /// out of sight: that one may be held back itself until this ends
+    /// (`ImagePipeline.holdOtherPages`).
     var isAwaitingPage: Bool {
         guard content != nil else { return false }
         let seen = piecesOnScreen
-        return seen.isEmpty || asking != nil || seen.contains(where: \.isAwaitingPage)
-            || seen.contains(where: \.isShowingFailure)
-                && pieces.values.contains(where: \.isAwaitingPage)
+        return seen.isEmpty || seen.contains(where: \.isAwaitingPage)
+            || asking != nil && !showsPicture
     }
 
     /// Gives up on the page, also on asking for it again; what is shown
     /// stays.
     func stopLoading() {
         for piece in pieces.values { piece.stopLoading() }
+        reprinting = nil
         asking = nil
         askedAgain = true
     }
 
     // MARK: - Preview
 
-    var showsPreview: Bool { previewView.image != nil }
+    /// Where a piece is not there yet, that is.
+    var showsPreview: Bool { shownPreview != nil }
 
-    /// Previews became ready. One that is up stays.
+    /// Previews became ready. One that is up stays, unless it is on the paper
+    /// before.
     func previewArrived() {
-        if !showsPreview, let image = preview?() { showPreview(image) }
+        guard !showsPreview || previewTone != content?.tone, let image = preview?() else { return }
+        showPreview(image)
     }
 
     private func showPreview(_ image: UIImage?) {
-        previewView.image = image
-        fitPreview()
-        for piece in pieces.values { piece.liesOverPreview = showsPreview }
+        shownPreview = image
+        previewTone = content?.tone ?? .white
+        for (index, piece) in pieces { piece.backdrop = backdrop(ofPiece: index) }
     }
 
-    private func fitPreview() {
-        previewView.frame = picture.bounds
-        guard let size = previewView.image?.size else { return }
-        previewView.contentMode = PageImageView.contentMode(ofPreview: size, in: picture.bounds.size)
+    /// Each piece has its own part of the preview, and drops it when it is
+    /// there itself: seen through a page with clear places, the preview would
+    /// blur its lines.
+    private func backdrop(ofPiece index: Int) -> PageImageView.Backdrop? {
+        let page = picture.bounds.size
+        guard let shownPreview, PageImageView.isPreview(shownPreview.size, shapedLike: page)
+        else { return nil }
+        let frame = frame(ofPiece: index)
+        return .init(image: shownPreview, part: CGRect(
+            x: 0, y: frame.minY / page.height, width: 1, height: frame.height / page.height))
     }
 
     // MARK: - A page that does not load
@@ -472,13 +564,22 @@ final class LongStripView: UIView {
     /// Some piece loaded, failed, came or went, or the page was moved.
     private func piecesChanged() {
         guard !isUpdatingPieces else { return }
+        if let piece = reprinting, !piece.isLoading {
+            // The next one, or all that is wanted once this was the last.
+            reprinting = nil
+            held = nil
+            updatePieces()
+            return
+        }
         defer {
             if toldAwaiting != isAwaitingPage {
                 toldAwaiting.toggle()
                 onLoading?()
             }
         }
-        if !pieces.values.contains(where: \.isAwaitingPage) {
+        if asking == nil, !piecesOnScreen.contains(where: \.isAwaitingPage), asksAgain() {
+            // The answer comes back here.
+        } else if !pieces.values.contains(where: \.isAwaitingPage) {
             piecesEnded()
         } else if toldFailure != nil {
             // The words follow the screen while other pieces are on their way.
@@ -490,14 +591,21 @@ final class LongStripView: UIView {
         onFailureChange?()
     }
 
+    /// The page cannot be opened, and has not been asked for again yet. Not
+    /// left until every piece has ended: other pages would go out before it.
+    private func asksAgain() -> Bool {
+        guard offersRetry, !askedAgain, let content,
+              let failed = failedPiece(in: 0..<content.layout.pieceCount),
+              pieces[failed]?.failure == .unreadable, pipeline.allowsSecondAsk(for: content.url)
+        else { return false }
+        askedAgain = true
+        ask(with: failed)
+        return true
+    }
+
     /// No piece is on its way any more.
     private func piecesEnded() {
-        guard let content else { return }
-        if offersRetry, !askedAgain, let failed = failedPiece(in: 0..<content.layout.pieceCount),
-           pieces[failed]?.failure == .unreadable, pipeline.allowsSecondAsk(for: content.url) {
-            askedAgain = true
-            ask(with: failed)
-        } else if asking != nil {
+        if asking != nil {
             // Answered. The others find the bytes on this device, or that
             // the server is not asked any more.
             asking = nil
@@ -547,6 +655,13 @@ final class LongStripView: UIView {
 
 extension LongStripView: UIScrollViewDelegate {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // A finger that slipped a little as it tapped, or that rested beside
+        // the one that did, is told of only here, as it lifts: the step has
+        // set out by now and goes on.
+        guard delegate?.isFingerLifting != true else {
+            dragStart = offset
+            return
+        }
         // Taken over in the middle of a step: go on from what is seen.
         let shown = shownOffset
         if stepOrigin != nil {
@@ -556,21 +671,37 @@ extension LongStripView: UIScrollViewDelegate {
             isPlacing = false
         }
         dragStart = shown
+        isDrag = false
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isPlacing else { return }
+        guard !isPlacing, !isTaking else { return }
         if scrollView.isDecelerating { glidedAt = CACurrentMediaTime() }
+        // What UIKit still adds as a tap lifts is no drag.
+        if scrollView.isDragging, abs(offset - dragStart) > ReaderPagerController.tapSlop,
+           !(isTapped && delegate?.isFingerLifting == true) {
+            isDrag = true
+        }
         updatePieces()
         if isMoving { delegate?.longStripMoved(self) }
     }
 
+    func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
+                                   targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        if isTapped, !isDrag {
+            targetContentOffset.pointee.y = offset
+        } else {
+            isDrag = true
+        }
+    }
+
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate { delegate?.longStripRested(self) }
+        guard !isTaking else { return }
+        if decelerate { isStopped = false } else { delegate?.longStripRested(self) }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        delegate?.longStripRested(self)
+        if !isTaking { delegate?.longStripRested(self) }
     }
 }
 

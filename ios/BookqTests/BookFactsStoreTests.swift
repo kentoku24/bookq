@@ -351,6 +351,51 @@ final class BookFactsStoreTests: XCTestCase {
         XCTAssertTrue(hasStopped)
     }
 
+    /// One reader goes on into another volume. The server is no longer asked
+    /// to hold its answer about the one it left, only every two seconds; both
+    /// stop when the book closes.
+    func testTheVolumeThatWasLeftIsAskedAboutNowAndThen() async {
+        _ = Server(works: [works("V", "W")], book: [book("V", complete: false, width: 0)])
+        let store = store()
+        let reader = ReaderVolumes(facts: store, previews: nil)
+        func queries(_ book: String) -> [String] { bookQueries.filter { $0.contains("path=\(book)") } }
+        func areAsked(_ v: Int, _ w: Int, asleep: Int) async -> Bool {
+            let areThey = await eventually {
+                queries("V").count == v && queries("W").count == w && self.clock.sleeping == asleep
+            }
+            await settle()
+            return areThey && queries("V").count == v && queries("W").count == w
+        }
+
+        // The answers come at once, so there is a second between them.
+        reader.read("V")
+        let isRead = await areAsked(2, 0, asleep: 1)
+        XCTAssertTrue(isRead, "\(bookQueries)")
+        XCTAssertTrue(queries("V")[1].contains("wait="))
+        reader.read("W")
+        let isLeft = await areAsked(2, 2, asleep: 2)
+        XCTAssertTrue(isLeft, "\(bookQueries)")
+
+        clock.advance(by: 1)
+        let first = await areAsked(3, 3, asleep: 2)
+        XCTAssertTrue(first, "\(bookQueries)")
+        clock.advance(by: 1)
+        let onlyW = await areAsked(3, 4, asleep: 2)
+        XCTAssertTrue(onlyW, "\(bookQueries)")
+        clock.advance(by: 1)
+        let both = await areAsked(4, 5, asleep: 2)
+        XCTAssertTrue(both, "\(bookQueries)")
+        XCTAssertFalse(queries("V")[2...].contains { $0.contains("wait=") }, "\(bookQueries)")
+        XCTAssertTrue(queries("W")[1...].allSatisfy { $0.contains("wait=") }, "\(bookQueries)")
+
+        reader.close()
+        let haveStopped = await eventually { self.clock.sleeping == 0 }
+        XCTAssertTrue(haveStopped)
+        clock.advance(by: 60)
+        let none = await areAsked(4, 5, asleep: 0)
+        XCTAssertTrue(none, "\(bookQueries)")
+    }
+
     // MARK: - Hidden volumes
 
     func testAHiddenVolumeIsFoundOnlyWhileAllAreShown() async {

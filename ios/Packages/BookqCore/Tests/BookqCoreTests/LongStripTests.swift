@@ -109,12 +109,43 @@ final class LongStripTests: XCTestCase {
                     XCTAssertTrue(kept.contains(seen.lowerBound))
                     XCTAssertTrue(kept.contains(seen.upperBound - 1))
                     XCTAssertLessThanOrEqual(kept.count, 5)
+                    XCTAssertLessThanOrEqual(CGFloat(kept.count + 1) * piece, screen.height * 5,
+                                             "no room to print one of them on another paper")
                 }
             }
         }
         XCTAssertEqual(strip().pieceCount, 7)
         XCTAssertEqual(strip().piecesKept(at: 0), 0..<3)
         XCTAssertEqual(strip().piecesSeen(at: 5156), 5..<7)
+    }
+
+    /// Everything that comes by is there, with what is held already and stays;
+    /// never five screens in all, however far it goes.
+    func testPiecesOfASlide() {
+        XCTAssertEqual(strip().pieces(slidingFrom: 743, to: 1486) { _ in false }, 0..<3)
+        XCTAssertEqual(strip().pieces(slidingFrom: 1486, to: 743) { _ in false }, 0..<3)
+        XCTAssertEqual(strip().pieces(slidingFrom: 0, to: 447) { _ in false }, 0..<2)
+        XCTAssertEqual(strip().pieces(slidingFrom: 0, to: 447) { $0 < 3 }, 0..<3)
+        XCTAssertEqual(strip().pieces(slidingFrom: 0, to: 447) { _ in true }, 0..<3,
+                       "held, but not to be kept there")
+        XCTAssertEqual(strip().pieces(slidingFrom: 0, to: 5156) { _ in true }, 2..<7)
+        XCTAssertEqual(strip().pieces(slidingFrom: 5156, to: 0) { _ in true }, 0..<5)
+
+        for ratio in [0.4, 400.0 / 6000, 1600.0 / 20000, 0.013] as [CGFloat] {
+            for screen in [phone, phoneOnItsSide] {
+                let strip = LongStrip(aspectRatio: ratio, screen: screen)
+                let piece = strip.height / CGFloat(strip.pieceCount)
+                for y in stride(from: 0, through: strip.maxOffset, by: 97) {
+                    for step in [-3, -0.85, -0.3, 0.3, 0.85, 3] as [CGFloat] {
+                        let target = min(max(y + step * screen.height, 0), strip.maxOffset)
+                        let there = strip.pieces(slidingFrom: y, to: target) { _ in true }
+                        XCTAssertLessThanOrEqual(CGFloat(there.count) * piece, screen.height * 5)
+                        XCTAssertEqual(strip.piecesSeen(at: target).clamped(to: there),
+                                       strip.piecesSeen(at: target), "\(y) → \(target)")
+                    }
+                }
+            }
+        }
     }
 
     /// Both screens have to have shown a panel before a tap leaves it.

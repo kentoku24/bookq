@@ -16,7 +16,7 @@ struct ReaderPairsDrawer: View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 ForEach(session.pairChoices) { choice in
-                    Button { session.choosePair(choice) } label: { picture(of: choice) }
+                    WakingButton { session.choosePair(choice) } label: { picture(of: choice) }
                         .buttonStyle(.plain)
                         .accessibilityLabel(choice.label)
                         .accessibilityAddTraits(choice.isCurrent ? .isSelected : [])
@@ -24,7 +24,7 @@ struct ReaderPairsDrawer: View {
             }
             .frame(height: ReaderDrawer.pairsHeight(low: low))
             if session.hasPairCorrections {
-                Button("この巻の直しをすべて取り消す") { session.undoPairCorrections() }
+                WakingButton("この巻の直しをすべて取り消す") { session.undoPairCorrections() }
                     .buttonStyle(.plain)
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1)
