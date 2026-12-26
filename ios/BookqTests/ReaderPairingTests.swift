@@ -43,14 +43,20 @@ final class ReaderPairingTests: XCTestCase {
 
     // MARK: - Fixtures
 
-    /// An engine that is under way for as long as the test says.
+    /// An engine that is under way for as long as the test says: zoomed in,
+    /// or, which no reset ends, sliding.
     private final class Engine: ReaderEngine {
-        var isMoving = false
+        var isMoving: Bool {
+            get { isZoomed || isSliding }
+            set { isZoomed = newValue }
+        }
+        private var isZoomed = false
+        var isSliding = false
         var reloads: [Int] = []
         var geometryChanges = 0
         func reloadLayout(scrollTo spread: Int) { reloads.append(spread) }
         func scroll(to spread: Int, animated: Bool) {}
-        func resetZoom(animated: Bool) { isMoving = false }
+        func resetZoom(animated: Bool) { isZoomed = false }
         func pageGeometryChanged() { geometryChanges += 1 }
     }
 
@@ -419,7 +425,11 @@ final class ReaderPairingTests: XCTestCase {
             XCTAssertLessThan(left, end, what)
             turn(.next, pastStrip: true, lands: false)
             XCTAssertEqual(note(), left, what)
+            engine.isSliding = true
+            let reloads = engine.reloads.count
             try regroup()
+            XCTAssertEqual(engine.reloads.count, reloads + 1, "\(what) has waited")
+            engine.isSliding = false
             XCTAssertEqual(note(), left, what)
             turn(.previous)
             XCTAssertEqual(session.currentIdx, 2, what)
