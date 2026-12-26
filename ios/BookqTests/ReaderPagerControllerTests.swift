@@ -1,4 +1,5 @@
 import BookqCore
+import SwiftUI
 import UIKit
 import XCTest
 @testable import Bookq
@@ -68,8 +69,10 @@ final class ReaderPagerControllerTests: XCTestCase {
 
     /// A 9-page single-chapter book in an engine laid out at `size`,
     /// opened on `page`.
-    private func openReader(page: Int, size: CGSize) async throws
-        -> (ReaderSession, ReaderPagerController) {
+    private func openReader(page: Int, size: CGSize,
+                            order: @escaping @MainActor (String) -> ReadingOrder? = { _ in nil },
+                            now: @escaping @MainActor () -> ContinuousClock.Instant = { .now })
+        async throws -> (ReaderSession, ReaderPagerController) {
         let tree = [TreeNode(name: "Book", type: "folder", children: (0..<9).map {
             TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
         })]
@@ -77,7 +80,7 @@ final class ReaderPagerControllerTests: XCTestCase {
             path: "Book",
             deps: .init(api: StubURLProtocol.api(), tree: tree, progress: progress,
                         offline: offline, originalImages: false, external: nil,
-                        pipeline: pipeline),
+                        pipeline: pipeline, readingOrder: order, now: now),
             prefs: prefs)
         let controller = ReaderPagerController(session: session, onClose: {})
         opened.append((session, controller))
@@ -161,8 +164,6 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertTrue(value().contains(words), value())
     }
 
-    /// One frame of a rotation: the engine's new bounds and ReaderScreen's
-    /// geometry report (which ignores a zero size), in either order.
     /// Nine pages, and the end face after the ninth.
     func testVoiceOverIncrementReachesTheEndFace() async throws {
         let (session, controller) = try await openReader(page: 8, size: Self.portrait)
@@ -175,6 +176,81 @@ final class ReaderPagerControllerTests: XCTestCase {
         XCTAssertEqual(session.counterText, "9 / 9")
     }
 
+    private func view(_ identifier: String, in root: UIView) -> UIView? {
+        if root.accessibilityIdentifier == identifier { return root }
+        return root.subviews.lazy.compactMap { self.view(identifier, in: $0) }.first
+    }
+
+    /// Three fingers turn on the end face the way they do on the pages.
+    func testVoiceOverScrollTurnsOnTheEndFace() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        for direction in [ReadingDirection.rightToLeft, .leftToRight] {
+            prefs.direction = direction
+            for scroll in [UIAccessibilityScrollDirection.left, .right] {
+                let what = "\(direction), \(scroll == .left ? "left" : "right")"
+                var time = ContinuousClock.now
+                let (session, controller) = try await openReader(page: 4, size: Self.portrait,
+                                                                 now: { time })
+                XCTAssertTrue(controller.pagerScrollView.accessibilityScroll(scroll), what)
+                let turnsOn = session.currentIdx == 5
+                XCTAssertTrue(turnsOn || session.currentIdx == 3, what)
+
+                session.goTo(page: 8, animated: false)
+                session.turn(.next)
+                XCTAssertTrue(session.endReached, what)
+                time += .seconds(1)
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = UIHostingController(rootView: ReaderEndLayer(session: session))
+                window.isHidden = false
+                defer { window.isHidden = true }
+                await waitUntil { self.view("readerEndFace", in: window) != nil }
+                let face = try XCTUnwrap(view("readerEndFace", in: window), what)
+                XCTAssertTrue(face.isAccessibilityElement, what)
+                XCTAssertEqual(face.accessibilityLabel, "Bookを読み終えました。もう一度めくると棚に戻ります", what)
+                XCTAssertEqual(face.frame.size, window.bounds.size, what)
+                XCTAssertTrue(face.accessibilityScroll(scroll), what)
+                XCTAssertEqual(session.wantsToClose, turnsOn, what)
+                XCTAssertEqual(session.endReached, turnsOn, what)
+            }
+        }
+    }
+
+    /// What the library holds while a book is open.
+    private var volumes: [String] = []
+
+    /// The strip grows under the last page, which stays where it is until
+    /// the turn. (In a right-to-left book every offset moves.)
+    func testTheStripGoesOnIntoAVolumeThatCameMeanwhile() async throws {
+        for direction in [ReadingDirection.rightToLeft, .leftToRight] {
+            prefs.direction = direction
+            volumes = ["Book"]
+            let (session, controller) = try await openReader(page: 8, size: Self.portrait) { [unowned self] _ in
+                ReadingOrder(for: "S/Book", in: [TreeNode(name: "S", type: "folder", children: volumes.map {
+                    TreeNode(name: $0, type: "folder", children: (0..<($0 == "Book" ? 9 : 2)).map {
+                        TreeNode(name: "p\($0).jpg", type: "image")
+                    })
+                })])
+            }
+            let pager = controller.pagerScrollView
+            let pitch = pager.bounds.width
+            XCTAssertEqual(pager.contentSize.width, 9 * pitch, accuracy: 0.5)
+            volumes.append("Next")
+            session.turn(.next)
+            XCTAssertEqual(session.chapterTitle, "Next")
+            XCTAssertEqual(session.counterText, "1 / 2")
+            XCTAssertEqual(pager.contentSize.width, 11 * pitch, accuracy: 0.5)
+            XCTAssertEqual(pager.contentOffset.x, (direction == .rightToLeft ? 1 : 9) * pitch,
+                           accuracy: 0.5)
+            session.turn(.previous)
+            XCTAssertEqual(session.counterText, "9 / 9")
+            XCTAssertEqual(pager.contentOffset.x, (direction == .rightToLeft ? 2 : 8) * pitch,
+                           accuracy: 0.5)
+        }
+    }
+
+    /// One frame of a rotation: the engine's new bounds and ReaderScreen's
+    /// geometry report (which ignores a zero size), in either order.
     private func resize(_ session: ReaderSession, _ controller: ReaderPagerController,
                         through sizes: [CGSize], viewportFirst: Bool) {
         for size in sizes {

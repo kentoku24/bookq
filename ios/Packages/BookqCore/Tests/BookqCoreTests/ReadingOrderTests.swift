@@ -112,6 +112,9 @@ final class ReadingOrderTests: XCTestCase {
         XCTAssertEqual(two.skipped(between: "S/b", and: "S/f"), ["c", "e"])
         XCTAssertEqual(two.skipped(between: "S/d", and: "S/d"), [])
         XCTAssertEqual(two.skipped(between: "S/b", and: "S/c"), [], "c is not in the order")
+        XCTAssertEqual(two.chapters(after: "S/b").map(\.name), ["d", "f"])
+        XCTAssertEqual(two.chapters(after: "S/f"), [])
+        XCTAssertEqual(two.chapters(after: "S/c"), [], "c is not in the order")
     }
 
     func testEndingIsWordedByWhatFollows() {

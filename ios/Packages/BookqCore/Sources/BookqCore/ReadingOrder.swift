@@ -53,6 +53,11 @@ public struct ReadingOrder {
         }
     }
 
+    /// The volumes read after `volume`. None when it is not in the order.
+    public func chapters(after volume: String) -> [ReaderChapter] {
+        index(of: volume).map { Array(chapters[($0 + 1)...]) } ?? []
+    }
+
     // MARK: - Words
 
     /// Names of the broken volumes between two of the order, whichever comes

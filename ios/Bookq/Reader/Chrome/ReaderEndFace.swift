@@ -29,30 +29,24 @@ private struct ReaderEndFace: View {
     let ending: ReadingOrder.Ending
 
     var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            words
-                .frame(width: max(min(size.width - 48, 480), 0))
-                // Above the middle: clear of the panel below, also on a low
-                // screen, and of the 札 at the top.
-                .position(x: size.width / 2, y: size.height * 0.4)
-                .background(session.prefs.background.color)
-                .contentShape(Rectangle())
-                .onTapGesture { tapped(at: $0.x / max(size.width, 1)) }
-                .gesture(DragGesture().onEnded { released($0, width: size.width) })
+        ZStack {
+            GeometryReader { proxy in
+                let size = proxy.size
+                words
+                    .frame(width: max(min(size.width - 48, 480), 0))
+                    // Above the middle: clear of the panel below, also on a
+                    // low screen, and of the 札 at the top.
+                    .position(x: size.width / 2, y: size.height * 0.4)
+                    .background(session.prefs.background.color)
+                    .contentShape(Rectangle())
+                    .onTapGesture { tapped(at: $0.x / max(size.width, 1)) }
+                    .gesture(DragGesture().onEnded { released($0, width: size.width) })
+            }
+            .accessibilityHidden(true)
+            ReaderEndElement(session: session, words: ending.lines.joined(separator: "。"))
+                .allowsHitTesting(false)
         }
         .ignoresSafeArea()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(ending.lines.joined(separator: "。"))
-        .accessibilityAdjustableAction { direction in
-            switch direction {
-            case .increment: session.turn(.next)
-            case .decrement: session.turn(.previous)
-            @unknown default: break
-            }
-        }
-        .accessibilityAction(named: "メニューの表示切替") { session.toggleChrome() }
-        .accessibilityIdentifier("readerEndFace")
         .onAppear { AccessibilityNotification.ScreenChanged().post() }
         .onDisappear { AccessibilityNotification.ScreenChanged().post() }
     }
@@ -93,6 +87,50 @@ private struct ReaderEndFace: View {
         } else if strip.releaseSpread(startOffsetX: start, offsetX: end,
                                       velocityX: -drag.velocity.width) == 0 {
             session.turn(.previous)
+        }
+    }
+}
+
+/// What VoiceOver has of the face: one element, turned from the way the pager
+/// is (`PagerScrollView`), down to three fingers going the same way.
+private struct ReaderEndElement: UIViewRepresentable {
+    let session: ReaderSession
+    let words: String
+
+    func makeUIView(context: Context) -> ElementView { ElementView(session: session) }
+
+    func updateUIView(_ view: ElementView, context: Context) {
+        view.accessibilityLabel = words
+    }
+
+    final class ElementView: UIView {
+        private let session: ReaderSession
+
+        init(session: ReaderSession) {
+            self.session = session
+            super.init(frame: .zero)
+            isAccessibilityElement = true
+            accessibilityIdentifier = "readerEndFace"
+            accessibilityTraits = [.staticText, .adjustable]
+            accessibilityCustomActions = [
+                UIAccessibilityCustomAction(name: "メニューの表示切替") { _ in
+                    MainActor.assumeIsolated { session.toggleChrome() }
+                    return true
+                },
+            ]
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+        override func accessibilityIncrement() { session.turn(.next) }
+
+        override func accessibilityDecrement() { session.turn(.previous) }
+
+        override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+            guard let intent = TapIntent(direction, in: session.prefs.direction) else { return false }
+            session.turn(intent)
+            return true
         }
     }
 }

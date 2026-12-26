@@ -695,7 +695,6 @@ final class ReaderSessionTests: XCTestCase {
         s.turn(.next)
         XCTAssertEqual(s.counterText, "3 / 3")
         XCTAssertNil(s.chapterBanner)
-        s.flush()
         s.turn(.next)
         XCTAssertEqual(s.counterText, "1 / 2")
         XCTAssertEqual(s.chapterBanner, "vol2")
@@ -710,6 +709,152 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(progress.entries["Series/vol2"]?.total, 2)
         XCTAssertEqual(progress.entries["Series/vol1"]?.total, 3)
         XCTAssertEqual(progress.entries["Series/vol1"]?.page, 2)
+    }
+
+    /// However quickly the reader goes on, by taps or by swipes that never
+    /// land, and also from a volume that opened at its last page.
+    func testAVolumeReadToItsEndIsFinishedAtOnce() async throws {
+        let ways: [(String, pages: Int, (ReaderSession) -> Void)] = [
+            ("taps", 3, { s in for _ in 0..<3 { s.turn(.next) } }),
+            ("one page", 1, { $0.turn(.next) }),
+            ("swipes", 3, { [unowned self] s in for page in 1...3 { drag(s, over: [page]) } }),
+            ("one page, a swipe", 1, { [unowned self] in drag($0, over: [1]) }),
+            ("one long swipe", 3, { [unowned self] in drag($0, over: [1, 2, 3]) }),
+            ("a button", 1, { $0.goToNextChapter() }),
+        ]
+        for (n, (way, pages, readOn)) in ways.enumerated() {
+            let s = await readingVolumes([("S\(n)/a", pages), ("S\(n)/b", 5)], from: "S\(n)/a")
+            XCTAssertNil(progress.entries["S\(n)/a"], way)
+            readOn(s)
+            XCTAssertEqual(s.chapterTitle, "b", way)
+            let left = try XCTUnwrap(progress.entries["S\(n)/a"], way)
+            XCTAssertEqual(left.page, pages - 1, way)
+            XCTAssertEqual(left.total, pages, way)
+            XCTAssertTrue(left.isFinished, way)
+            s.close()
+            XCTAssertEqual(progress.entries["S\(n)/b"]?.page, 0, way)
+        }
+    }
+
+    /// Off to another volume from the middle of one: it stays at that page.
+    func testAVolumeLeftInTheMiddleIsNotFinished() async throws {
+        let ways: [(String, (ReaderSession) -> Void)] = [
+            ("overview, bookmark", { $0.goTo(page: $0.work!.images.count - 2, animated: false) }),
+            ("button", { $0.goToNextChapter() }),
+            ("札", { $0.followElsewhere() }),
+        ]
+        for (n, (way, leave)) in ways.enumerated() {
+            let (a, b) = ("S\(n)/a", "S\(n)/b")
+            let base = 10_000 * (n + 1)
+            let s = await readingVolumes([(a, 3), (b, 2)], from: a)
+            s.turn(.next)
+            // The page all of them lead to, read there a moment ago.
+            progress.mergeRemote(path: b, page: 0, total: 2, ts: base)
+            progress.nowMs = { base + 100 }
+            leave(s)
+            XCTAssertEqual(s.chapterTitle, "b", way)
+            let left = try XCTUnwrap(progress.entries[a], way)
+            XCTAssertEqual(left.page, 1, way)
+            XCTAssertFalse(left.isFinished, way)
+            s.flush()
+            XCTAssertEqual(progress.lastRead?.path, b, "\(way): it is read now")
+            XCTAssertEqual(progress.entries[b]?.isFinished, false, way)
+
+            guard s.wayBack != nil else { s.close(); continue }
+            XCTAssertEqual(way, "札")
+            s.goBack()
+            XCTAssertEqual(s.counterText, "2 / 3")
+            s.close()
+            XCTAssertEqual(progress.lastRead?.path, a)
+            XCTAssertEqual(progress.entries[a]?.isFinished, false)
+            XCTAssertEqual(progress.entries[b]?.isFinished, false)
+        }
+    }
+
+    /// Volumes that are only gone past keep where they were read to.
+    func testAVolumePassedByIsNotRead() async throws {
+        let volumes = [("S/a", 3), ("S/b", 9), ("S/c", 1), ("S/d", 3)]
+        progress.mergeRemote(path: "S/b", page: 5, total: 9, ts: 1000)
+        let s = await readingVolumes(volumes, from: "S/a")
+        for _ in 0..<3 { s.goToNextChapter() }
+        XCTAssertEqual(s.chapterTitle, "d")
+        s.close()
+        XCTAssertEqual(progress.entries["S/a"]?.page, 0)
+        XCTAssertEqual(progress.entries["S/b"]?.page, 5)
+        XCTAssertNil(progress.entries["S/c"])
+
+        // A finger takes the strip into b and back again.
+        let peeking = await readingVolumes(volumes, from: "S/a")
+        drag(peeking, over: [1])
+        drag(peeking, over: [2])
+        drag(peeking, over: [3, 2])
+        XCTAssertEqual(peeking.counterText, "3 / 3")
+        XCTAssertEqual(progress.entries["S/a"]?.isFinished, true)
+        peeking.close()
+        XCTAssertEqual(progress.entries["S/b"]?.page, 5)
+        XCTAssertEqual(progress.entries["S/b"]?.ts, 1000)
+    }
+
+    /// The reader goes by itself where another device went on: nobody has
+    /// read the volume it had opened.
+    func testAVolumeLeftForNewsIsNotRead() async throws {
+        let s = await readingVolumes([("S/a", 1), ("S/b", 9)], from: "S/a")
+        progress.mergeRemote(path: "S/b", page: 5, total: 9, ts: 1000)
+        XCTAssertEqual(s.chapterTitle, "b")
+        s.close()
+        XCTAssertNil(progress.entries["S/a"])
+        XCTAssertEqual(progress.entries["S/b"]?.page, 5)
+        XCTAssertEqual(progress.entries["S/b"]?.ts, 1000)
+    }
+
+    /// What the library holds while a book is open.
+    private var shelf: [TreeNode] = []
+
+    /// The shelf gets more volumes while the book is open.
+    func testVolumesThatCameMeanwhileAreReadOnInto() async {
+        for viewport in [Self.portrait, Self.landscape] {
+            func library(_ volumes: [(name: String, pages: Int)]) -> [TreeNode] {
+                [TreeNode(name: "S", type: "folder",
+                          children: volumes.map { Self.leaf($0.name, pages: $0.pages) })]
+            }
+            shelf = library([("a", 3)])
+            let engine = RecordingEngine()
+            let s = ReaderSession(
+                path: "S/a",
+                deps: .init(api: StubURLProtocol.api(), tree: shelf, progress: progress,
+                            offline: offline, originalImages: false, external: nil,
+                            pipeline: pipeline,
+                            readingOrder: { [unowned self] in
+                                ReadingOrder(for: $0, in: shelf, isBroken: { $0 == "S/b" },
+                                             isVisible: { $0 != "S/d" })
+                            }),
+                prefs: prefs)
+            s.engine = engine
+            await s.load(viewport: viewport)
+            while s.work?.isLastSpread(s.currentSpread) == false { s.turn(.next) }
+            let (index, spread, pages) = (s.currentIdx, s.currentSpread, s.work?.spreads)
+            XCTAssertEqual(s.counterText, "3 / 3")
+
+            shelf = library([("0", 1), ("a", 3), ("b", 0), ("c", 2), ("d", 2)])
+            engine.reloads = []
+            s.turn(.next)
+            XCTAssertFalse(s.endReached)
+            XCTAssertEqual(s.chapterBanner, "c（bは開けません）")
+            XCTAssertEqual(s.counterText, "1 / 2")
+            XCTAssertEqual(engine.reloads, [spread], "drawn anew where it was")
+            XCTAssertEqual(engine.scrolls.last, .init(spread: spread + 1, animated: true))
+            XCTAssertEqual(s.work.map { Array($0.spreads.prefix(spread + 1)) }, pages)
+            s.turn(.previous)
+            XCTAssertEqual(s.currentIdx, index)
+            XCTAssertEqual(s.currentSpread, spread)
+            XCTAssertEqual(s.counterText, "3 / 3")
+
+            while s.work?.isLastSpread(s.currentSpread) == false { s.turn(.next) }
+            s.turn(.next)
+            XCTAssertEqual(s.ending?.title, "cまで読みました")
+            XCTAssertEqual(s.work?.chapters.map(\.name), ["a", "c"])
+            s.close()
+        }
     }
 
     func testABrokenVolumeIsPassedOverAndNamed() async {

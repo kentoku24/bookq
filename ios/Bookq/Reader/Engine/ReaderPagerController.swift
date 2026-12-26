@@ -1053,7 +1053,11 @@ extension ReaderPagerController: UIScrollViewDelegate {
         if scrollView === pagerScrollView {
             commitPagerRelease(velocity: velocity, targetContentOffset: targetContentOffset)
             notePerfSwipe(landingAt: targetContentOffset.pointee.x)
-            if isReleasedPastTheEnd { session.turn(.next) }
+            if isReleasedPastTheEnd {
+                // Once the drag is over: the strip may grow for the turn,
+                // and the landing above is one of the strip as it is.
+                Task { @MainActor [weak self] in self?.session.turn(.next) }
+            }
             return
         }
         guard scrollView === zoomScrollView, zoomed else { return }
@@ -1223,19 +1227,25 @@ final class PagerScrollView: UIScrollView {
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
-        let rtl = readingDirection == .rightToLeft
-        let intent: TapIntent
-        switch direction {
-        case .next: intent = .next
-        case .previous: intent = .previous
-        // Content scrolling left reveals what lies to the left: the next
-        // spread in a right-to-left book.
-        case .left: intent = rtl ? .next : .previous
-        case .right: intent = rtl ? .previous : .next
-        default: return false
-        }
+        guard let intent = TapIntent(direction, in: readingDirection) else { return false }
         onAccessibilityTurn?(intent)
         return true
+    }
+}
+
+extension TapIntent {
+    /// The turn a three-finger scroll of VoiceOver asks for.
+    init?(_ scroll: UIAccessibilityScrollDirection, in reading: ReadingDirection) {
+        let rtl = reading == .rightToLeft
+        switch scroll {
+        case .next: self = .next
+        case .previous: self = .previous
+        // Content scrolling left reveals what lies to the left: the next
+        // spread in a right-to-left book.
+        case .left: self = rtl ? .next : .previous
+        case .right: self = rtl ? .previous : .next
+        default: return nil
+        }
     }
 }
 

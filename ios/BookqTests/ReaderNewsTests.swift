@@ -90,6 +90,38 @@ final class ReaderNewsTests: XCTestCase {
         }
     }
 
+    /// The library with S (A, a broken B, C, a hidden D) and T (E, F).
+    private func serveVolumes() async throws {
+        func folder(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
+            ["name": name, "type": "folder", "children": children]
+        }
+        let broken: [String: Any] = ["name": "B.zip", "type": "folder", "archive": true,
+                                     "children": [Any]()]
+        serve(hidden: ["S/D"], otherReadAt: 1, nodes: [
+            folder("S", [book("A"), broken, book("C"), book("D")]), folder("T", [book("E"), book("F")]),
+        ])
+        let library = try XCTUnwrap(model.library)
+        await library.load(force: true)
+        await library.brokenCheck.running?.value
+        XCTAssertTrue(library.isBroken("S/B.zip"))
+        await model.visibility.refresh(afterChange: true)
+        XCTAssertTrue(model.visibility.isHidden("S/D"))
+    }
+
+    /// What `openReader` asks for, as `ReaderScreen` opens it.
+    private func presented() async throws -> ReaderSession {
+        guard case .solo(let path, let fromStart)? = model.openReader else {
+            throw URLError(.resourceUnavailable)
+        }
+        let session = ReaderSession(path: path, deps: .init(model: model),
+                                    prefs: ReaderPreferences(defaults: defaults),
+                                    startFromBeginning: fromStart,
+                                    hop: model.takeReaderHop(to: path))
+        await session.load(viewport: CGSize(width: 390, height: 844))
+        XCTAssertEqual(session.loadState, .ready)
+        return session
+    }
+
     /// `Long` in the reader, as `ReaderScreen` opens it.
     private func reading() async throws -> ReaderSession {
         let session = ReaderSession(path: "Long", deps: .init(model: model),
@@ -138,32 +170,11 @@ final class ReaderNewsTests: XCTestCase {
     /// on in the volumes around that place, past the broken B, and nothing
     /// tells that S has a hidden D.
     func testWhereTheOfferLeadsTheReadingGoesOn() async throws {
-        func folder(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
-            ["name": name, "type": "folder", "children": children]
-        }
-        let broken: [String: Any] = ["name": "B.zip", "type": "folder", "archive": true,
-                                     "children": [Any]()]
-        serve(hidden: ["S/D"], otherReadAt: 1, nodes: [
-            folder("S", [book("A"), broken, book("C"), book("D")]), folder("T", [book("E"), book("F")]),
-        ])
-        let library = try XCTUnwrap(model.library)
-        await library.load(force: true)
-        await library.brokenCheck.running?.value
-        XCTAssertTrue(library.isBroken("S/B.zip"))
-        await model.visibility.refresh(afterChange: true)
-        XCTAssertTrue(model.visibility.isHidden("S/D"))
-
-        func reading(_ path: String) async -> ReaderSession {
-            model.openReader = .solo(path: path, fromStart: false)
-            let session = ReaderSession(path: path, deps: .init(model: model),
-                                        prefs: ReaderPreferences(defaults: defaults),
-                                        hop: model.takeReaderHop(to: path))
-            await session.load(viewport: CGSize(width: 390, height: 844))
-            return session
-        }
+        try await serveVolumes()
+        model.openReader = .solo(path: "S/A", fromStart: false)
         func volumes(_ s: ReaderSession) -> [String]? { s.work?.chapters.map(\.name) }
 
-        let s = await reading("S/A")
+        let s = try await presented()
         XCTAssertEqual(volumes(s), ["A", "C"])
         s.turn(.next)
         model.progress.mergeRemote(path: "S/C", page: 1, total: 3, ts: 5000)
@@ -183,13 +194,46 @@ final class ReaderNewsTests: XCTestCase {
         XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: T F 1ページへ")
         s.followElsewhere()
         XCTAssertEqual(model.openReader, .solo(path: "T/F", fromStart: false))
-        let other = await reading("T/F")
+        let other = try await presented()
         XCTAssertEqual(volumes(other), ["E", "F"])
         XCTAssertEqual(other.chapterTitle, "F")
         XCTAssertEqual(other.wayBack?.text, "S C 3ページへ戻る")
         for _ in 0..<3 { other.turn(.next) }
         XCTAssertEqual(other.ending?.title, "Fまで読みました")
         other.close()
+    }
+
+    /// The session ends in a later volume than the one that was opened. The
+    /// same person signs in again and is where the reading was.
+    func testAnExpiredSessionComesBackToTheVolumeBeingRead() async throws {
+        try await serveVolumes()
+        model.openReader = .solo(path: "S/A", fromStart: true)
+        let s = try await presented()
+        for _ in 0..<4 { s.turn(.next) }
+        XCTAssertEqual(s.chapterTitle, "C")
+        XCTAssertEqual(s.counterText, "2 / 3")
+        XCTAssertEqual(model.openReader, .solo(path: "S/A", fromStart: true),
+                       "another one would be another reader")
+
+        model.sessionDidExpire()
+        XCTAssertEqual(model.phase, .login)
+        s.close()
+        model.didLogin()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertEqual(model.openReader, .solo(path: "S/C", fromStart: false))
+        let again = try await presented()
+        XCTAssertEqual(again.chapterTitle, "C")
+        XCTAssertEqual(again.counterText, "2 / 3")
+        again.turn(.next)
+        again.close()
+        XCTAssertEqual(model.progress.entries["S/C"]?.page, 2)
+        XCTAssertEqual(model.progress.entries["S/A"]?.page, 2)
+
+        // The next book is another matter.
+        model.closeSoloReader()
+        model.openReader = .solo(path: "T/E", fromStart: false)
+        model.sessionDidExpire()
+        XCTAssertEqual(model.openReader, .solo(path: "T/E", fromStart: false))
     }
 
     /// The hidden list could not be had when the news came: it is named, or

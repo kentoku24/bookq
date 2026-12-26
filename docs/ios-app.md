@@ -339,6 +339,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   混ざるフォルダはつながない。`LibraryStore.readingOrder(for:)` が、棚と同じ「壊れている」
   （`isBroken`）と「見える」（`isListed`）の判断を渡す。隠した巻は、並びにもバナーにも
   終わりの面にも出さない。開いた巻そのものは、どちらの判断にもかかわらず入れる。
+  並びは本を開いたときに決め、最後の面で「次へ」めくったときにもう一度見る。その間に
+  後ろの巻が棚に届いていれば、いまの面とページの通し番号を変えずに後ろへ足して
+  （`ReaderWork.appending`）、終わりの面を出さずに続ける。
   ペア読書は、web・Android・サーバーと共通の `ReaderWork.chapters`（深さが 2 以上の
   ときだけつなぐ）を使う。
 - 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
@@ -480,7 +483,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 
 - 保存は従来と同じ意味: 複数章なら leaf パス + 章ローカル page、単章なら開いた
   パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
-  非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
+  非 active になったときと閉じたときに flush。別の巻へ移るときは、500ms を待たずに
+  離れる巻の位置を保存する（`saveChapterLeft`。最後の面からすぐ次の巻へ進んでも読了に
+  なる）。ジャンプを続けて通り過ぎただけの巻と、指で少しのぞいて戻した巻、別の端末の
+  続きへ自動で移ったときの元の巻は保存しない。ワイヤ（`sync.js` と同じ
   {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。
 - サーバーが受け取るまで、記録は端末に `unsent: true` で残る。`ProgressSync` は未送信の
   記録を `ts` の小さい順に 1 件ずつ、記録した時刻のまま送る。圏外で読んだ本は、アプリを
@@ -581,7 +587,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
     どれかなら棚のまま。
   - 開くのはプロセスの最初の `boot()` だけ。`openReader` を `.ready` と同時に入れ、サーバーの
     応答は待たず、下からせり上がる動きも付けない。棚に戻して終えたことは覚えない。
-- `openReader` は、ログインが切れても残り、同じアカウントで戻れば同じ本に戻る。開いたときの
+- `openReader` は、ログインが切れても残り、同じアカウントで戻れば同じ本に戻る。続けて次の巻へ
+  進んでいれば、切れたときに読んでいた巻に戻る（`AppModel.readerReads`。読んでいる間は
+  `openReader` を書き換えない。別の名前は別のリーダーになる）。開いたときの
   サーバー（origin）とアカウントの組（`ReaderOwner`）を覚え、`didLogin()` と
   `serverURLChanged()` で別の組になっていれば閉じる。切り替えの後に閉じるリーダーは、
   次のアカウントの記録に位置を書かない（`ReaderSession.saveNow`）。

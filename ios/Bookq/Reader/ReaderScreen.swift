@@ -65,7 +65,8 @@ extension ReaderSession.Dependencies {
             notes: model.notes,
             readingOrder: { [weak model] in
                 model?.library?.readingOrder(for: $0) ?? ReadingOrder(for: $0, in: [])
-            })
+            },
+            reads: { [weak model] in model?.readerReads($0) })
     }
 }
 

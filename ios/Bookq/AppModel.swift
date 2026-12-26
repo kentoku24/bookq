@@ -23,11 +23,15 @@ final class AppModel: ObservableObject {
         didSet {
             if oldValue == nil { readerOwner = currentOwner }
             if openReader == nil { readerHop = nil }
+            readerVolume = nil
         }
     }
     /// Who `openReader` was opened under. Kept while it is only replaced:
     /// an expired session rewrites it after the user is gone.
     private var readerOwner: ReaderOwner?
+    /// The volume the open reader has gone on to. `openReader` keeps naming
+    /// the one it was opened with: another name is another reader.
+    private var readerVolume: String?
     /// `matchedTransitionSource` id of the view that opened the reader
     /// (tile, shelf card, series button) — the zoom transition's anchor.
     @Published private(set) var readerZoomSource: String?
@@ -591,6 +595,10 @@ final class AppModel: ObservableObject {
         return readerHop.flatMap { ServerPath.same($0.path, path) ? $0 : nil }
     }
 
+    func readerReads(_ volume: String) {
+        readerVolume = volume
+    }
+
     /// The solo cover was dismissed (close button or system gesture).
     func closeSoloReader() {
         openReader = nil
@@ -758,7 +766,7 @@ final class AppModel: ObservableObject {
         } catch APIError.unauthorized {
             // An old server's 401 must not send the new server to login.
             guard api === self.api else { return }
-            phase = .login
+            askToSignIn()
             print("[bookq] boot: unauthorized → login")
         } catch {
             guard api === self.api else { return }
@@ -825,11 +833,16 @@ final class AppModel: ObservableObject {
     /// still-set `openReader` re-presents the reader at its saved page.
     func sessionDidExpire() {
         guard phase == .ready else { return }
-        // "Read from the start" applied to the open that just happened;
-        // the re-presented reader resumes where the user actually got to
-        // instead of reopening at page 0 and overwriting that position.
-        if case .solo(let path, true) = openReader {
-            openReader = .solo(path: path, fromStart: false)
+        askToSignIn()
+    }
+
+    private func askToSignIn() {
+        // "Read from the start" applied to the open that just happened, and
+        // the volume to the page it opened at; the re-presented reader
+        // resumes where the user actually got to instead of reopening there
+        // and overwriting that position.
+        if case .solo(let path, _) = openReader {
+            openReader = .solo(path: readerVolume ?? path, fromStart: false)
         }
         phase = .login
     }
