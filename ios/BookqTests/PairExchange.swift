@@ -460,10 +460,11 @@ final class PairBench {
 
     // MARK: On screen
 
-    /// The shared reader in a window of the host app.
+    /// The shared reader in a window of the host app, that of `vigil`.
     @discardableResult
-    func show() -> UIWindow {
+    func show(under vigil: Vigil? = nil) -> UIWindow {
         let view = PairedReaderView()
+            .environment(vigil)
             .environmentObject(model)
             .environmentObject(model.pair)
             .environmentObject(model.visibility)

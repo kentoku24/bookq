@@ -96,7 +96,7 @@ final class PairReconnectTests: XCTestCase {
         XCTAssertFalse(bench.has(UIScrollView.self), "the page is still there")
         XCTAssertFalse(bench.has(UISlider.self), "the controls are still there")
         XCTAssertFalse(bench.chromeIsVisible, "the buttons are still there")
-        let elements = spoken(in: window)
+        let elements = SpokenElement.all(in: window)
         XCTAssertEqual(elements.map(\.identifier), ["pairBlackout"])
         XCTAssertEqual(elements.first?.label, "ペアの接続が切れています")
 
@@ -121,30 +121,6 @@ final class PairReconnectTests: XCTestCase {
         await settle()
         XCTAssertEqual(bench.moves, [])
         XCTAssertTrue(model.showsPairedReader)
-    }
-
-    /// What VoiceOver finds in the window.
-    private func spoken(in window: UIWindow) -> [(identifier: String?, label: String?)] {
-        var found: [(identifier: String?, label: String?)] = []
-        func walk(_ object: NSObject) {
-            if object.isAccessibilityElement {
-                // SwiftUI's nodes answer without declaring the protocol.
-                let identifier = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
-                found.append((
-                    object.responds(to: identifier)
-                        ? object.perform(identifier)?.takeUnretainedValue() as? String : nil,
-                    object.accessibilityLabel))
-                return
-            }
-            let elements = object.accessibilityElements as? [NSObject] ?? []
-            if !elements.isEmpty {
-                elements.forEach(walk)
-            } else if let view = object as? UIView {
-                view.subviews.filter { !$0.isHidden }.forEach(walk)
-            }
-        }
-        walk(window)
-        return found
     }
 
     func testTheFollowersShelfStaysLit() async throws {

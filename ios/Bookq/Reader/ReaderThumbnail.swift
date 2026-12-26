@@ -11,13 +11,15 @@ struct ReaderThumbnail: View {
 
     /// The preview, once `PreviewStore` let go of it: a page list can show
     /// more pages than the store keeps decoded, and must not lose the
-    /// picture of one that is still on screen.
+    /// picture of one that is still on screen. On white, for the paper can
+    /// change under it.
     @State private var kept: UIImage?
 
     var body: some View {
-        let preview = session.previewImage(ofPage: page)
+        let preview = session.plainPreview(ofPage: page)
         RemoteImageView(url: session.thumbnailURL(ofPage: page, width: width),
-                        contentMode: .fit, standIn: preview ?? kept)
+                        contentMode: .fit, tone: session.tone,
+                        standIn: (preview ?? kept).map(session.onPaper))
             .onChange(of: preview) { old, new in
                 if new == nil { kept = old }
             }

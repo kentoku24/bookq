@@ -25,13 +25,17 @@ enum TestPicture {
         jpeg(size: size) { ctx in
             for row in 0..<4 {
                 for column in 0..<3 {
-                    fill([60 + column * 70, 50 + row * 50, 200 - (row + column) * 25],
+                    fill(field(column: column, row: row),
                          CGRect(x: size.width * CGFloat(column) / 3,
                                 y: size.height * CGFloat(row) / 4,
                                 width: size.width / 3, height: size.height / 4), ctx)
                 }
             }
         }
+    }
+
+    static func field(column: Int, row: Int) -> RGB {
+        [60 + column * 70, 50 + row * 50, 200 - (row + column) * 25]
     }
 
     private static func fill(_ color: RGB, _ rect: CGRect, _ ctx: CGContext) {
@@ -117,6 +121,8 @@ final class PreviewServer: Sendable {
         var path: String
         /// Chapter folders and how many pages (`p00.jpg` …) each has.
         var chapters: [(leaf: String, pages: Int)]
+        /// Pages that are not `pageSize`, by number inside their chapter.
+        var sizes: [Int: CGSize] = [:]
 
         init(_ path: String, chapters: [(leaf: String, pages: Int)]) {
             self.path = path
@@ -198,9 +204,10 @@ final class PreviewServer: Sendable {
             return StubURLProtocol.json([
                 "path": volume.path, "complete": true, "parts": Self.parts(volume),
                 "pages": volume.chapters.flatMap { chapter in
-                    (0..<chapter.pages).map {
-                        ["n": Self.name($0), "v": "1", "w": Int(Self.pageSize.width),
-                         "h": Int(Self.pageSize.height)] as [String: Any]
+                    (0..<chapter.pages).map { page in
+                        let size = volume.sizes[page] ?? Self.pageSize
+                        return ["n": Self.name(page), "v": "1", "w": Int(size.width),
+                                "h": Int(size.height)] as [String: Any]
                     }
                 }])
         case "/api/v1/book-previews":
@@ -286,7 +293,8 @@ final class PreviewHarness {
     let previews: PreviewStore
     let offline: OfflineStore
     let progress: ReadingProgressStore
-    private let prefs: ReaderPreferences
+    /// White paper: pictures are compared as the server sent them.
+    let prefs: ReaderPreferences
     private let suiteName: String
     private(set) var opened: [(ReaderSession, ReaderPagerController)] = []
 
@@ -303,6 +311,7 @@ final class PreviewHarness {
         account.scope = "previews.test|\(device.lastPathComponent)"
         suiteName = "previews-\(UUID().uuidString)"
         prefs = ReaderPreferences(defaults: UserDefaults(suiteName: suiteName)!)
+        prefs.paper = .white
         progress = ReadingProgressStore(scopeProvider: { account.scope })
         pipeline = shared ?? ImagePipeline(
             diskRoot: device.appendingPathComponent("images"),

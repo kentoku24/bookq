@@ -330,6 +330,180 @@ final class KeepingAppTests: XCTestCase {
         }
     }
 
+    // MARK: - With a reader open
+
+    /// Out of reach, a volume that was kept opens like one the server sends:
+    /// a long page in pieces, and every page on the paper chosen now, all of
+    /// it made from the pages on the device.
+    func testLongPagesAndPaperComeFromTheDevice() async throws {
+        let app = try await start()
+        let long = Self.bands(CGSize(width: 400, height: 6000))
+        let plain = Self.bands(CGSize(width: 400, height: 600))
+        let answer = KeepingHarness.answers(Self.volumes)
+        StubURLProtocol.asyncHandler = { request in
+            switch request.url!.path {
+            case "/view/book/p0.jpg": return .init(status: 200, body: long)
+            case "/view/book/p1.jpg": return .init(status: 200, body: plain)
+            default: return answer(request)
+            }
+        }
+        app.model.online.reportSuccess()
+        await app.model.library?.load()
+        let isKept = await eventually { app.has("book") }
+        XCTAssertTrue(isKept)
+        XCTAssertEqual(app.model.offline.records["book"]?.isAutomatic, true)
+
+        KeepingHarness.serve(Self.volumes, isReachable: false)
+        await app.model.online.reportFail()?.value
+        XCTAssertFalse(app.model.online.isOnline)
+        StubURLProtocol.requests = []
+        let suite = "keeping-app-\(UUID().uuidString)"
+        let prefs = ReaderPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        prefs.paper = .night
+        let session = ReaderSession(path: "book", deps: .init(model: app.model), prefs: prefs)
+        let controller = ReaderPagerController(session: session, onClose: {})
+        addTeardownBlock { @MainActor in
+            controller.teardown()
+            session.close()
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        session.setDisplayScale(2)
+        controller.loadViewIfNeeded()
+        await session.load(viewport: CGSize(width: 390, height: 844))
+        XCTAssertEqual(session.loadState, .ready)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        controller.view.layoutIfNeeded()
+
+        /// The pictures of page `idx` on the screen, and where on the page
+        /// the middle of each is (0 to 1).
+        func pictures(_ idx: Int) -> [(view: PageImageView, height: CGFloat)] {
+            if idx == 0 {
+                guard let strip = controller.currentStripView, let content = strip.content
+                else { return [] }
+                return strip.pieces.map {
+                    ($1, (CGFloat($0) + 0.5) / CGFloat(content.layout.pieceCount))
+                }
+            }
+            let url = session.pageURL(idx)
+            return controller.pagerScrollView.subviews.compactMap { $0 as? SpreadView }
+                .flatMap(\.subviews).compactMap { $0 as? PageImageView }
+                .filter { $0.request?.url == url }.map { ($0, 0.5) }
+        }
+        for (paper, tone, idx) in [(ReaderPaper.night, Tone.night, 0), (.cream, .cream, 0),
+                                   (.cream, .cream, 1), (.white, .white, 1)] {
+            let what = "page \(idx) on \(paper)"
+            session.goTo(page: idx, animated: false)
+            session.setPaper(paper)
+            let isShown = await eventually(within: 30) {
+                let all = pictures(idx)
+                return !all.isEmpty && all.allSatisfy {
+                    $0.view.showsOwnImage && $0.view.shownTone == tone && !$0.view.isLoading
+                }
+            }
+            XCTAssertTrue(isShown, what)
+            for picture in pictures(idx) {
+                let ink = Int((Self.gray(at: picture.height) * 255).rounded())
+                let shown = try XCTUnwrap(Self.gray(of: picture.view.displayedImage), what)
+                XCTAssertEqual(shown, CGFloat(tone.tables.red[ink]) / 255, accuracy: 0.03, what)
+            }
+        }
+        XCTAssertEqual(session.work?.longStrips, [0])
+        XCTAssertEqual(KeepingHarness.hits("book"), 0, "the server was asked for a page")
+    }
+
+    /// A different grey for each tenth of the page.
+    private static func gray(at height: CGFloat) -> CGFloat {
+        (0.5 + min((height * 10).rounded(.down), 9)) / 10
+    }
+
+    private static func bands(_ size: CGSize) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format)
+            .jpegData(withCompressionQuality: 0.8) { context in
+                for band in 0..<10 {
+                    UIColor(white: gray(at: (CGFloat(band) + 0.5) / 10), alpha: 1).setFill()
+                    context.fill(CGRect(x: 0, y: size.height * CGFloat(band) / 10,
+                                        width: size.width, height: size.height / 10))
+                }
+            }
+    }
+
+    /// The red of the pixel in the middle.
+    private static func gray(of image: UIImage?) -> CGFloat? {
+        guard let picture = image?.cgImage,
+              let part = picture.cropping(to: CGRect(x: picture.width / 2, y: picture.height / 2,
+                                                     width: 1, height: 1)) else { return nil }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        guard let context = CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.draw(part, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return CGFloat(pixel[0]) / 255
+    }
+
+    /// The reader has fallen asleep over the book: the app goes dark and
+    /// keeps on fetching, the device turns its screen off, and then the
+    /// system fetches until somebody is back.
+    func testAReaderFallingAsleepStopsNothing() async throws {
+        let app = try await start()
+        let first = AsyncGate(), second = AsyncGate()
+        KeepingHarness.serve(Self.volumes, hold: { page in
+            if page == "mine/p0.jpg" { await first.wait() }
+            if page == "mine/p1.jpg" { await second.wait() }
+        })
+        app.model.progress.mergeRemote(path: "mine", page: 0, total: 3, ts: 2000)
+        app.model.online.reportSuccess()
+        await app.model.library?.load()
+        let isUnderway = await eventually { KeepingHarness.hits("mine", "p0") == 1 }
+        XCTAssertTrue(isUnderway)
+
+        let clock = ManualClock()
+        let vigil = Vigil(patience: 300, sleep: { try await clock.sleep($0) },
+                          idleTimer: IdleTimer(isDisabled: { false }, disable: { _ in }))
+        let session = ReaderSession(path: "mine", deps: .init(model: app.model, vigil: vigil),
+                                    prefs: .shared)
+        addTeardownBlock { @MainActor in session.close() }
+        app.model.setReaderPresented(true)
+        session.activate()
+        let isWatched = await eventually { clock.sleeping == 1 }
+        XCTAssertTrue(isWatched)
+        clock.advance(by: 300)
+        let isDark = await eventually { vigil.isAsleep }
+        XCTAssertTrue(isDark)
+        first.resume()
+        let goesOn = await eventually { KeepingHarness.hits("mine", "p1") == 1 }
+        XCTAssertTrue(goesOn, "nothing is fetched in the dark")
+        // Then the app has nothing left to fetch by itself.
+        app.device.isExpensive = true
+        second.resume()
+        let isIdle = await eventually { app.model.autoKeeper?.isFetching == false }
+        XCTAssertTrue(isIdle)
+        XCTAssertEqual(app.model.offline.records["mine"]?.cachedCount, 2)
+
+        vigil.sceneChanged(to: .background)
+        app.model.appPhaseChanged(.background)
+        let rest = ["mine/p2.jpg", "book/p0.jpg", "book/p1.jpg"]
+        let isHandedOver = await eventually { app.transfers.active.map(\.page) == rest }
+        XCTAssertTrue(isHandedOver, "\(app.transfers.pages)")
+        XCTAssertTrue(vigil.isAsleep)
+        try app.transfers.end(0, status: 200)
+        XCTAssertTrue(app.has("mine"))
+
+        app.device.isExpensive = false
+        vigil.sceneChanged(to: .active)
+        app.model.appPhaseChanged(.active)
+        XCTAssertFalse(vigil.isAsleep)
+        let isWhole = await eventually { app.has("book") }
+        XCTAssertTrue(isWhole)
+        XCTAssertEqual(app.transfers.active.count, 0)
+        XCTAssertEqual(KeepingHarness.hits("mine", "p2"), 0, "it was here already")
+    }
+
+    // MARK: - Another server
+
     /// What one server could not give, the next one is asked for.
     func testAnotherServerIsAskedAfresh() async throws {
         let app = try await start()

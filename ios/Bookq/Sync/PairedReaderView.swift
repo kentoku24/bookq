@@ -22,8 +22,6 @@ struct PairedReaderView: View {
         Group {
             if screen.content == .nothing {
                 PairBlackout()
-                    .statusBarHidden()
-                    .persistentSystemOverlays(.hidden)
             } else {
                 GeometryReader { geo in
                     ZStack {
@@ -31,11 +29,13 @@ struct PairedReaderView: View {
                         content(of: screen, in: geo.size)
                         if let note = screen.note { noteOverlay(note) }
                     }
-                    .statusBarHidden(isPage(screen) && !showChrome)
                 }
                 .onAppear { model.pairedReaderCameUp() }
             }
         }
+        // One for all of them: of two, the one that goes would speak last.
+        .statusBarHiddenUnderShade(screen.content == .nothing || (isPage(screen) && !showChrome),
+                                   homeIndicatorToo: screen.content == .nothing)
         // Full-screen geometry (ReaderView parity): pages use every point
         // of the display.
         .ignoresSafeArea()
