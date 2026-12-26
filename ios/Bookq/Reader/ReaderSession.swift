@@ -326,7 +326,8 @@ final class ReaderSession {
         notesScope = deps.notes?.scope
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
-        volumes = ReaderVolumes(facts: deps.bookFacts, previews: deps.previews)
+        volumes = ReaderVolumes(facts: deps.bookFacts, previews: deps.previews,
+                                offline: deps.offline)
         volumes.onFacts = { [weak self] in self?.adoptFacts($0) }
         volumes.onPreviews = { [weak self] in
             guard let self, !self.closed else { return }
@@ -575,8 +576,6 @@ final class ReaderSession {
             return
         }
         guard generation == loadGeneration, !closed else { return }
-        // Leaf reads update LRU timestamps (web lastReadAt).
-        deps.offline.touchRead(leaves: chapters.map(\.fullPath))
 
         strips.reset()
         strips.screen = viewport
@@ -1091,7 +1090,6 @@ final class ReaderSession {
                 api.pageURL(folder: $0.fullPath, name: "", original: deps.originalImages)
             })
         }
-        deps.offline.touchRead(leaves: more.map(\.fullPath))
         let grown = work.appending(more)
         findShapes(in: grown, near: currentIdx)
         evidence.pins = pins(in: grown)
