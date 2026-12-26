@@ -34,7 +34,7 @@ final class KeepingApp {
         try? FileManager.default.removeItem(at: folder)
         if !owed.isEmpty {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let order = Courier.Order(scope: scope, volumes: [],
+            let order = Courier.Order(scope: scope,
                                       downloads: owed.map { .init(path: $0, leaves: [$0]) })
             try JSONEncoder().encode(order)
                 .write(to: folder.appendingPathComponent(Courier.orderFile))
@@ -76,6 +76,11 @@ final class KeepingApp {
         (try? Data(contentsOf: folder.appendingPathComponent(Courier.orderFile)))
             .flatMap { try? JSONDecoder().decode(Courier.Order.self, from: $0) }?
             .downloads.map(\.path) ?? []
+    }
+
+    var hasNote: Bool {
+        FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent(Courier.orderFile).path)
     }
 
     func end() {
@@ -262,6 +267,69 @@ final class KeepingAppTests: XCTestCase {
         XCTAssertNotNil(app.model.offline.records["x"], "read last")
     }
 
+    /// The keeper waits after a failure; these end the pause.
+    func testNewsFromTheAppEndsThePause() async throws {
+        let news: [(String, (AppModel) -> Void)] = [
+            ("more room", { $0.chooseKeptGigabytes(8) }),
+            ("the reader is gone", {
+                $0.setReaderPresented(true)
+                $0.setReaderPresented(false)
+            }),
+            ("the app is looked at", { $0.appPhaseChanged(.active) }),
+        ]
+        for (what, happen) in news {
+            let app = try await start()
+            KeepingHarness.serve(Self.volumes, status: { _ in 503 })
+            await app.model.library?.load()
+            let keeper = try XCTUnwrap(app.model.autoKeeper)
+            let hasFailed = await eventually {
+                KeepingHarness.hits("book") == 2 && !keeper.isFetching
+            }
+            XCTAssertTrue(hasFailed, what)
+            KeepingHarness.serve(Self.volumes)
+            keeper.replan()
+            await settle()
+            XCTAssertEqual(KeepingHarness.hits("book"), 2, "\(what): it did not wait")
+            happen(app.model)
+            let came = await eventually { app.has("book") }
+            XCTAssertTrue(came, what)
+        }
+    }
+
+    /// Nor does what was under way when the account goes.
+    func testNoNoteOutlivesTheAccount() async throws {
+        for goes in ["sign-out", "server switch", "expiry"] {
+            let app = try await start()
+            app.device.isExpensive = true
+            let answer = AsyncGate()
+            KeepingHarness.serve(Self.volumes, hold: { _ in await answer.wait() })
+            app.model.online.reportSuccess()
+            app.model.offline.download(path: "mine", leaves: ["mine"])
+            let isUnderway = await eventually { KeepingHarness.hits("mine") == 1 }
+            XCTAssertTrue(isUnderway, goes)
+            app.model.appPhaseChanged(.background)
+            XCTAssertEqual(app.owed, ["mine"], goes)
+            switch goes {
+            case "sign-out": app.model.logout()
+            case "expiry":
+                app.model.auth.logout()
+                app.model.auth.onSessionExpired?()
+            default:
+                app.model.config.serverURLString = "http://127.0.0.1:19"
+                app.model.serverURLChanged()
+            }
+            XCTAssertFalse(app.hasNote, goes)
+            // Leaving once more, before the download has noticed.
+            app.model.appPhaseChanged(.active)
+            app.model.appPhaseChanged(.background)
+            XCTAssertFalse(app.hasNote, goes)
+            answer.resume()
+            await settle()
+            XCTAssertFalse(app.hasNote, goes)
+            XCTAssertEqual(app.transfers.active.count, 0, goes)
+        }
+    }
+
     /// What one server could not give, the next one is asked for.
     func testAnotherServerIsAskedAfresh() async throws {
         let app = try await start()
@@ -337,5 +405,46 @@ final class KeepingAppTests: XCTestCase {
         isGone = await eventually { offline.records.count == 1 }
         XCTAssertTrue(isGone)
         XCTAssertNotNil(offline.records["other"], "the reader is closed")
+    }
+
+    /// Closing it is a reason to try again, as with any reader.
+    func testClosingTheSharedReaderEndsThePause() async throws {
+        let nodes = KeepingHarness.nodes([(path: PairExchange.Book().folder, pages: 4),
+                                          (path: "other", pages: 2)])
+        let tree = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": nodes])
+        let png = PairBench.pagePNG
+        func serve(other status: Int) {
+            StubURLProtocol.handler = { request in
+                let path = request.url?.path ?? ""
+                if path == "/api/v1/tree" { return tree }
+                let page = path.hasPrefix("/view/other/") ? status : 200
+                return PairBench.answer(request, hidden: [], page: page, png: png)
+            }
+        }
+        serve(other: 503)
+        let device = StubDevice()
+        let bench = await PairBench.open(device: device)
+        let model = bench.model
+        let folder = model.offline.directory
+        addTeardownBlock { @MainActor in
+            bench.tearDown()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let keeper = try XCTUnwrap(model.autoKeeper)
+        model.progress.mergeRemote(path: "other", page: 0, total: 2, ts: 1000)
+        await model.library?.load()
+        let hasFailed = await eventually {
+            KeepingHarness.hits("other") == 2 && !keeper.isFetching
+        }
+        XCTAssertTrue(hasFailed)
+        try await bench.startReading(as: .follower)
+        XCTAssertTrue(model.showsPairedReader)
+        serve(other: 200)
+        keeper.replan()
+        await settle()
+        XCTAssertEqual(KeepingHarness.hits("other"), 2, "it waits")
+        model.suppressPairedReader()
+        let came = await eventually { model.offline.isFullyDownloaded(leaf: "other") }
+        XCTAssertTrue(came)
     }
 }

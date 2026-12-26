@@ -554,6 +554,14 @@ final class OfflineStore {
         let leaves: [String]
         /// Its volumes and their pages, once the server has listed them.
         var listed: [OfflineVolume] = []
+        /// The request it waits for.
+        var request: Request?
+    }
+
+    private struct Request {
+        let cancel: () -> Void
+        let end: () async -> Void
+        var isTakenBack = false
     }
 
     /// The running downloads, in the order they were started.
@@ -632,11 +640,40 @@ final class OfflineStore {
         }
     }
 
-    /// Waits until the job's next request may go out.
-    private func mayRequest(_ job: Job) async throws {
-        try checkAbort(job)
-        await carrier?.mayRequest(job.path)
-        try checkAbort(job)
+    /// One request of the job: sent once it may go out, and once more when it
+    /// was taken back.
+    private func ask<Answer: Sendable>(
+        _ job: Job, _ send: @escaping @Sendable (BookqAPI?) async throws -> Answer
+    ) async throws -> Answer {
+        while true {
+            try checkAbort(job)
+            await carrier?.mayRequest(job.path)
+            try checkAbort(job)
+            let api = self.api
+            let request = Task { try await send(api) }
+            tasks[job.path]?.request = Request(cancel: { request.cancel() },
+                                               end: { _ = await request.result })
+            defer { if isCurrent(job) { tasks[job.path]?.request = nil } }
+            do {
+                return try await withTaskCancellationHandler {
+                    try await request.value
+                } onCancel: { request.cancel() }
+            } catch {
+                guard isAbort(error), isCurrent(job),
+                      tasks[job.path]?.request?.isTakenBack == true else { throw error }
+            }
+        }
+    }
+
+    /// Takes back the requests that are out, and returns when they are: their
+    /// pages are to come another way. Each download asks again once it may.
+    func takeBackRequests() async {
+        for path in Array(tasks.keys) {
+            guard let request = tasks[path]?.request else { continue }
+            tasks[path]?.request?.isTakenBack = true
+            request.cancel()
+            await request.end()
+        }
     }
 
     /// Task.cancel() mid-`URLSession.data(for:)` surfaces as
@@ -669,18 +706,22 @@ final class OfflineStore {
         do {
             // Listing phase
             for leaf in leaves {
-                try await mayRequest(job)
-                guard let api else { throw CancellationError() }
-                let names = try await api.images(folder: leaf)
+                let names = try await ask(job) { api in
+                    guard let api else { throw CancellationError() }
+                    return try await api.images(folder: leaf)
+                }
+                if isCurrent(job) { carrier?.requestAnswered(path) }
                 leafFiles[leaf] = names
                 totalFiles += names.count
             }
             try checkAbort(job)
             listing.remove(path)
             if totalFiles == 0 { tell("DL失敗: 画像が見つかりません", about: path); return }
-            tasks[path]?.listed = leaves.compactMap { leaf in
+            let listed = leaves.compactMap { leaf in
                 leafFiles[leaf].map { OfflineVolume(leaf: leaf, names: $0, isAutomatic: false) }
             }
+            tasks[path]?.listed = listed
+            carrier?.downloadListed(path, listed)
 
             var done = 0
             for leaf in leaves {
@@ -697,16 +738,18 @@ final class OfflineStore {
                 var cached = 0
                 do {
                     for (i, name) in names.enumerated() {
-                        try await mayRequest(job)
                         // Resolved before the request: a page that answers
                         // after a scope switch still lands in its own scope.
                         let dest = Self.fileURL(folder: leaf, name: name,
                                                 hashed: hashed.contains(name), in: job.scopedRoot)
-                        let api = self.api
-                        bytes += try await Self.savePage(
-                            at: dest, api: api,
-                            url: api?.pageURL(folder: leaf, name: name,
-                                              original: originalImages()))
+                        let original = originalImages()
+                        let page = try await ask(job) { api in
+                            try await OfflineStore.savePage(
+                                at: dest, api: api,
+                                url: api?.pageURL(folder: leaf, name: name, original: original))
+                        }
+                        if page.isNew, isCurrent(job) { carrier?.requestAnswered(path) }
+                        bytes += page.bytes
                         cached += 1
                         done += 1
                         // The page is saved either way; the progress shows
@@ -745,7 +788,8 @@ final class OfflineStore {
             if isCurrent(job) { tell("容量不足のため中断", about: path) }
         } catch {
             hasFailed = true
-            if isCurrent(job) { tell("DL失敗", about: path) }
+            // One that is taken up again has not failed yet.
+            if isCurrent(job), carrier?.isOwed(path) != true { tell("DL失敗", about: path) }
         }
     }
 
@@ -753,16 +797,16 @@ final class OfflineStore {
     /// already saved, the request and the write (`createDirectory`, an
     /// atomic `write` — open, write, fsync, rename). On the main actor
     /// they cost ~1 ms a page on the simulator and held back the next
-    /// request while the main thread was busy. Returns the page's bytes.
-    /// A page that has to be fetched with no API client ends the download
-    /// as a cancel, as before. `isUnasked` (`BookqAPI.send`): moreover a page
-    /// that answers after its task was cancelled is not written.
+    /// request while the main thread was busy. A page that has to be fetched
+    /// with no API client ends the download as a cancel, as before.
+    /// `isUnasked` (`BookqAPI.send`): moreover a page that answers after its
+    /// task was cancelled is not written.
     nonisolated static func savePage(at dest: URL, api: BookqAPI?, url: URL?,
-                                     isUnasked: Bool = false) async throws -> Int64 {
+                                     isUnasked: Bool = false) async throws -> SavedPage {
         let fm = FileManager.default
         if fm.fileExists(atPath: dest.path) {
-            return (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize)
-                .map(Int64.init) ?? 0
+            let size = try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            return SavedPage(bytes: size.map(Int64.init) ?? 0, isNew: false)
         }
         guard let api, let url else { throw CancellationError() }
         let data = try await api.imageData(url: url, isUnasked: isUnasked)
@@ -772,7 +816,13 @@ final class OfflineStore {
         try fm.createDirectory(at: dest.deletingLastPathComponent(),
                                withIntermediateDirectories: true)
         try data.write(to: dest, options: .atomic)
-        return Int64(data.count)
+        return SavedPage(bytes: Int64(data.count), isNew: true)
+    }
+
+    struct SavedPage: Sendable {
+        let bytes: Int64
+        /// The server was asked for it. false: it was here already.
+        let isNew: Bool
     }
 
     /// Records what `job` saved for `leaf`, in the job's scope: the records
@@ -1048,6 +1098,12 @@ protocol OfflineStoreWatcher: AnyObject {
 protocol OfflineStoreCarrier: AnyObject {
     /// Returns when the next request of the download of `path` may go out.
     func mayRequest(_ path: String) async
+    /// The server gave what that request asked for.
+    func requestAnswered(_ path: String)
+    /// The server has listed the pages of its volumes.
+    func downloadListed(_ path: String, _ volumes: [OfflineVolume])
+    /// Should the download fail now, it is taken up again.
+    func isOwed(_ path: String) -> Bool
     /// The user stops the download.
     func downloadStopped(_ path: String)
     /// `hasFailed`: a request of it did, or a page could not be written.

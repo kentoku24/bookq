@@ -56,12 +56,19 @@ final class Courier {
         /// Renews the sign-in, which lasts an hour.
         var refresh: () async -> Void
         var originalImages: () -> Bool
+        var sleep: (TimeInterval) async -> Void = {
+            try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
+        }
     }
 
-    /// With this much time left the app begins no other page …
+    /// With this much time left the app begins no other page, …
     static let handOverAt: TimeInterval = 10
-    /// … and with this much it no longer waits for the one under way.
+    /// … with this much it no longer waits for the one under way, …
     private static let lastCall: TimeInterval = 5
+    /// … and with this much not for the sign-in either.
+    private static let last: TimeInterval = 3
+    /// How often it looks whether what it waits for is over.
+    private static let look: TimeInterval = 0.1
 
     /// Where a page belongs. It travels with the transfer.
     private struct Slip: Codable {
@@ -70,17 +77,26 @@ final class Courier {
         var name: String
     }
 
-    /// What was handed over.
+    /// What is under way when the app leaves, and what it handed over.
     struct Order: Codable {
         struct Download: Codable {
             var path: String
             var leaves: [String]
         }
         var scope: String
-        var volumes: [OfflineVolume]
+        /// The volumes with their pages, as far as they were listed.
+        var volumes: [OfflineVolume] = []
         /// The user's downloads that ran when the app left, until they are
         /// over the gap or have been taken up again.
-        var downloads: [Download]
+        var downloads: [Download] = []
+
+        /// The first of `more` with the same leaf counts, and before those
+        /// that are there.
+        mutating func add(_ more: [OfflineVolume]) {
+            var new: ServerPathSet = []
+            let more = more.filter { new.insert($0.leaf) }
+            volumes = more + volumes.filter { !new.contains($0.leaf) }
+        }
     }
 
     private let deps: Dependencies
@@ -91,18 +107,22 @@ final class Courier {
     /// transfers alone, and stops it again as soon as it has heard of them:
     /// what began then would be cut off.
     private var hasComeForward = false
-    /// The transfers are being called off; until then the app fetches
-    /// nothing they may have.
-    private var isTakingOver = false
+    /// From here on the transfers fetch, and the app no longer.
+    private var isHandingOver = false
+    /// How often the transfers are being called off; until they are, the app
+    /// fetches nothing they may have.
+    private var recalls = 0
     /// The server did not take the sign-in the transfers carry.
     private var isRefused = false
     /// Changes when the app comes, goes or is signed out: what began before
     /// must not go on.
     private var turn = 0
+    /// The turn in which the sign-in was last renewed.
+    private var renewed = 0
     private var recall: Task<Void, Never>?
     /// Downloads held back before their next page.
     private var parked: [CheckedContinuation<Void, Never>] = []
-    /// The turn in which a download that is owed last sent a request.
+    /// The turn in which each download last sent a request.
     private var asked: ServerPathMap<Int> = [:]
     private var reply: (() -> Void)?
     private var onlineWatch: AnyCancellable?
@@ -136,8 +156,10 @@ final class Courier {
     }
 
     private var hasTime: Bool {
-        !isTakingOver && (!isAway || deps.time.left > Self.handOverAt)
+        recalls == 0 && (!isAway || (!isHandingOver && deps.time.left > Self.handOverAt))
     }
+
+    private var isOnScreen: Bool { hasComeForward && !isAway }
 
     private func release() {
         let waiting = parked
@@ -149,20 +171,37 @@ final class Courier {
 
     /// The app is in the background.
     func leave() {
-        guard hasComeForward, !isAway else { return }
+        guard isOnScreen else { return }
         isAway = true
-        isTakingOver = false
+        isHandingOver = false
         turn += 1
         let turn = turn
+        note()
         deps.time.begin()
-        release()
         Task {
+            await recall?.value
             while self.turn == turn, isFetching, deps.time.left > Self.lastCall {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                await deps.sleep(Self.look)
             }
             if self.turn == turn { await handOver(turn) }
             if self.turn == turn { deps.time.end() }
         }
+    }
+
+    /// Notes what is under way, before anything that takes time: the line can
+    /// break and the system can stop the app at any moment from here on.
+    private func note() {
+        guard deps.isReady(), offline.isInScope else { return }
+        let running = offline.running
+        let volumes = running.flatMap(\.listed) + deps.keeper.unfinished().volumes
+        guard !running.isEmpty || !volumes.isEmpty else { return }
+        var now = order ?? Order(scope: offline.scope)
+        now.downloads = running.map { .init(path: $0.path, leaves: $0.leaves) }
+            + now.downloads.filter { owed in
+                !running.contains { ServerPath.same($0.path, owed.path) }
+            }
+        now.add(volumes)
+        order = now
     }
 
     /// Somebody still fetches in the app.
@@ -174,20 +213,46 @@ final class Courier {
         self.turn == turn && !isRefused && deps.isReady() && offline.isInScope
     }
 
+    /// What is noted and may go on, the user's first, and for how many pages
+    /// of the rest there is room.
+    private func load() -> (volumes: [OfflineVolume], pages: Int) {
+        var noted: ServerPathMap<OfflineVolume> = [:]
+        for volume in order?.volumes ?? [] { noted[volume.leaf] = volume }
+        // One that only waits goes on by itself, so it must not be hidden.
+        let mine = (order?.downloads ?? [])
+            .filter { offline.downloading.contains($0.path) || deps.isShown($0.path) }
+            .flatMap(\.leaves).compactMap { noted[$0]?.asDownload }
+        let kept = deps.keeper.unfinished(begun: order?.volumes ?? [])
+        var leaves: ServerPathSet = []
+        return ((mine + kept.volumes).filter { leaves.insert($0.leaf) }, kept.pages)
+    }
+
+    /// Renews the sign-in if the server answers in time. If not, the one at
+    /// hand goes along: the transfers wait for the line, and it may still
+    /// hold by then. When it does not, they end like any that are refused.
+    private func renewSignIn(_ turn: Int) async {
+        Task {
+            await deps.refresh()
+            renewed = max(renewed, turn)
+        }
+        while renewed != turn, self.turn == turn, deps.time.left > Self.last {
+            await deps.sleep(Self.look)
+        }
+    }
+
     private func handOver(_ turn: Int) async {
-        guard let transfers = deps.transfers else { return }
-        await recall?.value
-        guard mayHandOver(turn),
-              offline.running.contains(where: { !$0.listed.isEmpty })
-                || !deps.keeper.unfinished().volumes.isEmpty else { return }
-        await deps.refresh()
+        guard let transfers = deps.transfers, mayHandOver(turn) else { return }
+        isHandingOver = true
+        // No page is fetched twice, and none fails when the app is stopped
+        // with its request out.
+        deps.keeper.takeBackRequest()
+        await offline.takeBackRequests()
+        guard mayHandOver(turn), !load().volumes.isEmpty else { return }
+        await renewSignIn(turn)
         let free = await deps.device.freeSpace()
         guard mayHandOver(turn) else { return }
 
-        // The user's first.
-        let running = offline.running, kept = deps.keeper.unfinished()
-        var listed: ServerPathSet = []
-        let volumes = (running.flatMap(\.listed) + kept.volumes).filter { listed.insert($0.leaf) }
+        let (volumes, pagesToKeep) = load()
         let root = offline.directory
         let saved = await Task.detached(priority: .userInitiated) {
             volumes.map { $0.saved(in: root) }
@@ -197,14 +262,14 @@ final class Courier {
         for (volume, pages) in zip(volumes, saved) {
             offline.putPages(of: volume, count: pages.count, bytes: pages.values.reduce(0, +))
         }
-        let waiting = (order?.downloads ?? []).filter { owed in
-            !running.contains { ServerPath.same($0.path, owed.path) }
-        }
-        order = Order(scope: offline.scope, volumes: volumes,
-                      downloads: running.map { .init(path: $0.path, leaves: $0.leaves) } + waiting)
+        var now = order ?? Order(scope: offline.scope)
+        let owed = ServerPathSet(now.downloads.flatMap(\.leaves))
+        now.volumes.removeAll { !owed.contains($0.leaf) }
+        now.add(volumes)
+        order = now
         offline.flushPendingWrites()
 
-        var most = AutoKeepPolicy.transfers(free: free), mostKept = kept.pages
+        var most = AutoKeepPolicy.transfers(free: free), mostKept = pagesToKeep
         for (volume, pages) in zip(volumes, saved) {
             for name in volume.names where !pages.contains(path: name) {
                 if volume.isAutomatic {
@@ -245,7 +310,8 @@ final class Courier {
         }
         hasComeForward = true
         isAway = false
-        isTakingOver = true
+        isHandingOver = false
+        isRefused = false
         turn += 1
         let turn = turn
         let recall = callOff()
@@ -253,9 +319,6 @@ final class Courier {
             await recall.value
             guard self.turn == turn else { return }
             deps.time.end()
-            isRefused = false
-            isTakingOver = false
-            release()
             resumeDownloads()
             deps.keeper.replan(atOnce: true)
         }
@@ -265,8 +328,8 @@ final class Courier {
     /// once the server is found, and once it is known that their work is not
     /// hidden: one that goes on by itself must not tell of it.
     func resumeDownloads() {
-        guard hasComeForward, !isAway, !isTakingOver, deps.isReady(), deps.isOnline(),
-              offline.isInScope else { return }
+        guard isOnScreen, recalls == 0, deps.isReady(), deps.isOnline(), offline.isInScope
+        else { return }
         for owed in order?.downloads ?? []
         where !offline.downloading.contains(owed.path) && deps.isShown(owed.path) {
             // Once only: what fails from here on has failed.
@@ -275,10 +338,6 @@ final class Courier {
             guard leaves.contains(where: { !offline.isFullyDownloaded(leaf: $0) }) else { continue }
             offline.download(path: owed.path, leaves: leaves)
         }
-    }
-
-    private func isOwed(_ path: String) -> Bool {
-        order?.downloads.contains { ServerPath.same($0.path, path) } == true
     }
 
     /// The download no longer needs to be taken up.
@@ -295,14 +354,15 @@ final class Courier {
         order = nil
         _ = callOff()
         deps.time.end()
-        isTakingOver = false
-        release()
     }
 
     private func callOff() -> Task<Void, Never> {
+        recalls += 1
         let task = Task { [previous = recall, transfers = deps.transfers] in
             await previous?.value
             await transfers?.cancelAll()
+            recalls -= 1
+            if recalls == 0 { release() }
         }
         recall = task
         return task
@@ -339,15 +399,26 @@ final class Courier {
 // MARK: - The user's downloads
 
 extension Courier: OfflineStoreCarrier {
-    /// A request that was out when the app left can fail long after the app
-    /// is back, and so can the first one over a line the system has closed.
-    /// So a download is over the gap when it sends its second request since.
     func mayRequest(_ path: String) async {
-        while !hasTime {
+        while !hasTime, !Task.isCancelled {
             await withCheckedContinuation { parked.append($0) }
         }
-        guard !isAway, isOwed(path) else { return }
-        if asked[path] == turn { settle(path) } else { asked[path] = turn }
+        asked[path] = turn
+    }
+
+    /// A download is over the gap when the server gave it something it asked
+    /// for since the app is back. Until then it can fail for reasons of the
+    /// time before: by a request from then, or over a line that has died.
+    func requestAnswered(_ path: String) {
+        if !isAway, asked[path] == turn { settle(path) }
+    }
+
+    func downloadListed(_ path: String, _ volumes: [OfflineVolume]) {
+        if isOwed(path) { order?.add(volumes) }
+    }
+
+    func isOwed(_ path: String) -> Bool {
+        order?.downloads.contains { ServerPath.same($0.path, path) } == true
     }
 
     func downloadStopped(_ path: String) { settle(path) }
@@ -384,7 +455,8 @@ extension Courier: PageTransfersReceiver {
     func woken(_ reply: @escaping () -> Void) { self.reply = reply }
 
     func transfersEnded(_ ends: [PageTransferEnd]) {
-        if !isRefused, ends.contains(where: { $0.status == 401 }) {
+        // On the screen they were called off already.
+        if !isRefused, !isOnScreen, ends.contains(where: { $0.status == 401 }) {
             // The others carry the same sign-in.
             isRefused = true
             _ = callOff()

@@ -16,6 +16,11 @@ final class StubDevice: DeviceState {
         isExpensive = on
         changed()
     }
+
+    func setLowPower(_ on: Bool) {
+        isLowPower = on
+        changed()
+    }
 }
 
 /// The system's transfers: they do nothing until the test ends them.
@@ -25,17 +30,22 @@ final class StubTransfers: PageTransfers {
         let note: String
         var isCancelled = false
         var isOver = false
+        var page: String { request.url!.path.replacingOccurrences(of: "/view/", with: "") }
     }
 
     weak var receiver: (any PageTransfersReceiver)?
     private(set) var all: [Transfer] = []
     /// Called after a transfer was asked for, with how many there are now.
     var onStart: ((Int) -> Void)?
+    /// Awaited before the transfers are called off.
+    var calledOff: AsyncGate?
 
     var cancelled: Int { all.filter(\.isCancelled).count }
     /// The pages asked for, "leaf/name", in order.
-    var pages: [String] {
-        all.map { $0.request.url!.path.replacingOccurrences(of: "/view/", with: "") }
+    var pages: [String] { all.map(\.page) }
+    /// Those the system still sees to, by their number.
+    var active: [(number: Int, page: String)] {
+        all.indices.filter { !all[$0].isOver && !all[$0].isCancelled }.map { ($0, all[$0].page) }
     }
 
     func start(_ request: URLRequest, note: String) {
@@ -44,6 +54,9 @@ final class StubTransfers: PageTransfers {
     }
 
     func cancelAll() async {
+        // The system takes a while as well.
+        await Task.yield()
+        await calledOff?.wait()
         for i in all.indices where !all[i].isOver { all[i].isCancelled = true }
     }
 
@@ -83,6 +96,7 @@ final class KeepingHarness {
         var api: BookqAPI?
         var isReady = true
         var limit = KeepingHarness.limit
+        var refresh: () async -> Void = {}
     }
     private let state = State()
 
@@ -90,7 +104,7 @@ final class KeepingHarness {
     let host: String
     let api: BookqAPI
     let device = StubDevice()
-    let transfers = StubTransfers()
+    let transfers: StubTransfers
     let time = StubTime()
     let clock = ManualClock()
     let online: OnlineStatusStore
@@ -109,6 +123,11 @@ final class KeepingHarness {
         get { state.isReady }
         set { state.isReady = newValue }
     }
+    /// Renews the sign-in.
+    var refresh: () async -> Void {
+        get { state.refresh }
+        set { state.refresh = newValue }
+    }
     /// Set like in the settings: what is too much goes at once.
     var limit: Int64 {
         get { state.limit }
@@ -120,15 +139,18 @@ final class KeepingHarness {
 
     /// `volumes`: paths and page counts, in the order of the tree. `like`:
     /// the same device and account in another process. `isOnScreen`: false
-    /// until `courier.comeForward()`.
+    /// until `courier.comeForward()`. `transfers`: those the system already
+    /// has. `isServed`: false when the test answers the requests itself.
     init(_ volumes: [(path: String, pages: Int)], like other: KeepingHarness? = nil,
-         isOnScreen: Bool = true) {
+         isOnScreen: Bool = true, transfers: StubTransfers = StubTransfers(),
+         isServed: Bool = true) {
+        self.transfers = transfers
         folder = other?.folder ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("keeping-\(UUID().uuidString)", isDirectory: true)
         host = other?.host ?? "keeping-\(UUID().uuidString.prefix(8).lowercased()).test"
         state.scope = "\(host)|me"
         let state = state, folder = folder
-        let online = OnlineStatusStore(apiProvider: { state.api }, backoffs: [0.02, 0.02])
+        let online = OnlineStatusStore(apiProvider: { state.api }, backoffs: [0.002, 0.002])
         self.online = online
         let api = BookqAPI(
             baseURL: URL(string: "http://\(host)")!, session: StubURLProtocol.session(),
@@ -168,7 +190,8 @@ final class KeepingHarness {
             api: { api }, offline: offline, keeper: keeper, device: device,
             transfers: transfers, time: time, isReady: { state.isReady },
             isOnline: { online.isOnline }, isShown: { visibility.guardPath($0) == .allow },
-            refresh: {}, originalImages: { false }))
+            refresh: { await state.refresh() }, originalImages: { false },
+            sleep: { _ in try? await Task.sleep(nanoseconds: 1_000_000) }))
         courier.follow(online)
         previews.follow(offline)
         offline.watcher = keeper
@@ -176,15 +199,24 @@ final class KeepingHarness {
         library.onTreeChanged = { [weak keeper] in keeper?.treeChanged() }
         visibility.onJudged = { [weak keeper] in keeper?.judged() }
 
-        Self.serve(volumes)
+        if isServed { Self.serve(volumes) }
         if isOnScreen { courier.comeForward() }
     }
 
     func end() {
+        close()
+        StubURLProtocol.reset()
+    }
+
+    /// `end()` while others go on. Nothing of it may ask the next test's
+    /// server for anything.
+    func close() {
         for path in offline.downloading { offline.stop(path: path) }
         courier.signedOut()
+        keeper.stop()
+        state.isReady = false
+        state.api = nil
         pipeline.reset()
-        StubURLProtocol.reset()
         LibraryStore.removeSnapshot(host: host)
         try? FileManager.default.removeItem(at: folder)
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: scope))
@@ -193,10 +225,27 @@ final class KeepingHarness {
     // MARK: - The server
 
     /// `hold`: awaited before a page is answered, with its "leaf/name".
-    /// `isHealthy`: what a probe hears.
+    /// `isHealthy`: what a probe hears. `isReachable`: false when nothing
+    /// is.
     static func serve(_ volumes: [(path: String, pages: Int)], isHealthy: Bool = true,
+                      isReachable: Bool = true,
                       status: @escaping @Sendable (String) -> Int = { _ in 200 },
-                      hold: (@Sendable (String) async -> Void)? = nil) {
+                      hold: (@Sendable (String) async -> Void)? = nil,
+                      holdListing: (@Sendable () async -> Void)? = nil) {
+        let answer = answers(volumes, isHealthy: isHealthy, status: status)
+        StubURLProtocol.asyncHandler = { request in
+            guard isReachable else { return .init(status: 503, body: Data()) }
+            let path = request.url!.path
+            if let hold, path.hasPrefix("/view/") { await hold(String(path.dropFirst("/view/".count))) }
+            if let holdListing, path == "/api/v1/images" { await holdListing() }
+            return answer(request)
+        }
+    }
+
+    /// What a server with these volumes says.
+    static func answers(_ volumes: [(path: String, pages: Int)], isHealthy: Bool = true,
+                        status: @escaping @Sendable (String) -> Int = { _ in 200 })
+        -> @Sendable (URLRequest) -> StubURLProtocol.Response {
         let nodes = nodes(volumes)
         let tree = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": nodes])
         var listings: [String: StubURLProtocol.Response] = [:]
@@ -205,7 +254,7 @@ final class KeepingHarness {
                 ["folder": volume.path, "images": names(volume.pages)])
         }
         let answers = listings
-        let answer = { @Sendable (request: URLRequest) -> StubURLProtocol.Response in
+        return { @Sendable (request: URLRequest) -> StubURLProtocol.Response in
             let url = request.url!
             switch url.path {
             case "/api/v1/tree": return tree
@@ -219,11 +268,6 @@ final class KeepingHarness {
                              body: Data(count: 10))
             default: return .init(status: 404, body: Data())
             }
-        }
-        StubURLProtocol.asyncHandler = { request in
-            let path = request.url!.path
-            if let hold, path.hasPrefix("/view/") { await hold(String(path.dropFirst("/view/".count))) }
-            return answer(request)
         }
     }
 

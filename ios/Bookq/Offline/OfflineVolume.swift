@@ -20,6 +20,11 @@ struct OfflineVolume: Sendable {
         hashed = ServerPathSet(hashedNames)
     }
 
+    /// The same volume, asked for by the user.
+    var asDownload: OfflineVolume {
+        isAutomatic ? OfflineVolume(leaf: leaf, names: names, isAutomatic: false) : self
+    }
+
     /// Where page `name` is kept in a scope's directory.
     func file(_ name: String, in scopedRoot: URL) -> URL {
         OfflineStore.fileURL(folder: leaf, name: name, hashed: hashed.contains(name),

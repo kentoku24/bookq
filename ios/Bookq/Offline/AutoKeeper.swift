@@ -59,6 +59,9 @@ final class AutoKeeper {
     /// Pages the server cannot give are asked for twice, whatever happens.
     private var ledger = PageFailureLedger()
     private var asks: UInt64 = 0
+    /// How many pages had been asked for when there last was reason to try
+    /// again: that these fail says nothing about how things are now.
+    private var asksBeforeNews: UInt64 = 0
     /// Volumes that lack only such pages, until the library changes.
     private var exhausted: ServerPathSet = []
 
@@ -101,7 +104,10 @@ final class AutoKeeper {
     /// change of it ends here. `atOnce` is for what gives reason to try
     /// again: something the user did, or another line.
     func replan(atOnce: Bool = false) {
-        if atOnce { endPause() }
+        if atOnce {
+            endPause()
+            asksBeforeNews = asks
+        }
         guard !isPlanning else { return }
         isPlanning = true
         Task { [weak self] in
@@ -277,10 +283,10 @@ final class AutoKeeper {
             case .failed:
                 failures += 1
                 hasFailed = true
-                lookAgainLater()
+                lookAgainAfterFailure()
                 if failures == Self.mostFailures { return leave(goOn: false) }
             case .noAnswer:
-                lookAgainLater()
+                lookAgainAfterFailure()
                 return leave(goOn: false)
             }
         }
@@ -306,7 +312,7 @@ final class AutoKeeper {
             let bytes = try await OfflineStore.savePage(
                 at: file, api: api,
                 url: api?.pageURL(folder: volume.leaf, name: name, original: deps.originalImages()),
-                isUnasked: true)
+                isUnasked: true).bytes
             guard bytes > 0 else {
                 try? FileManager.default.removeItem(at: file)
                 ledger.record(.undecodable, for: page, ask: ask)
@@ -342,6 +348,12 @@ final class AutoKeeper {
         // Nobody tells when space is freed.
         if policy.isShortOfSpace { lookAgainLater() }
         return may
+    }
+
+    /// Later — but the news that came while the page was asked for has it
+    /// look again as soon as this is over (`replan`).
+    private func lookAgainAfterFailure() {
+        if asks > asksBeforeNews { lookAgainLater() }
     }
 
     private func lookAgainLater() {
@@ -518,13 +530,22 @@ final class AutoKeeper {
 
     /// The targets that lack pages, and for how many pages there is room,
     /// or will be: what may give way does when they arrive. Which line they
-    /// may take is for the system to follow, page by page.
-    func unfinished() -> (volumes: [OfflineVolume], pages: Int) {
-        guard deps.isReady(), offline.isInScope, deps.isOnline(), !deps.device.isLowPower,
+    /// may take is for the system to follow, page by page. Out of the
+    /// server's reach only those `begun` before.
+    func unfinished(begun: [OfflineVolume] = []) -> (volumes: [OfflineVolume], pages: Int) {
+        guard deps.isReady(), offline.isInScope, !deps.device.isLowPower,
               !policy.isShortOfSpace else { return ([], 0) }
-        return (unfinishedTargets(),
+        var volumes = unfinishedTargets()
+        if !deps.isOnline() {
+            let begun = ServerPathSet(begun.lazy.filter(\.isAutomatic).map(\.leaf))
+            volumes.removeAll { !begun.contains($0.leaf) }
+        }
+        return (volumes,
                 AutoKeepPolicy.pages(in: measure().spare(targets: targets, reading: openLeaves)))
     }
+
+    /// The page that is asked for is to come another way.
+    func takeBackRequest() { callOff() }
 
     /// Pages came in that it did not fetch: what is too much goes, by the
     /// same rules. Not only once somebody is signed in: the system can start

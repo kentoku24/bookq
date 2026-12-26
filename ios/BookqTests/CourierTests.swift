@@ -308,6 +308,212 @@ final class CourierTests: XCTestCase {
         XCTAssertEqual(next.hits("book"), 3)
     }
 
+    /// However the time ends that the app has left, the download is noted and
+    /// its pages go to the system, or it goes on when the app is back.
+    func testALineThatBreaksOnTheWayOutLosesNothing() async throws {
+        let volumes = [(path: "mine", pages: 3)]
+        let missing = ["mine/p1.jpg", "mine/p2.jpg"]
+        for ending in ["nothing answers", "the page fails", "stopped in the app's own time"] {
+            for isEnded in [false, true] {
+                let what = "\(ending), \(isEnded ? "ended" : "stopped")"
+                let harness = device(volumes)
+                harness.showEverything()
+                let out = AsyncGate(), renewal = AsyncGate()
+                KeepingHarness.serve(volumes, status: { $0 == "mine/p1.jpg" ? 503 : 200 },
+                                     hold: { if $0 == "mine/p1.jpg" { await out.wait() } })
+                await harness.library.load()
+                harness.offline.download(path: "mine", leaves: ["mine"])
+                let isUnderway = await eventually { harness.hits("mine", "p1") == 1 }
+                XCTAssertTrue(isUnderway, what)
+                harness.courier.leave()
+                XCTAssertEqual(noted(harness), ["mine"], "\(what): before anything can happen")
+                switch ending {
+                case "nothing answers":
+                    harness.refresh = { await renewal.wait() }
+                    harness.time.left = 4
+                    await settle(0.05)
+                    XCTAssertEqual(harness.transfers.all.count, 0, "\(what): it waits for the sign-in")
+                    harness.time.left = 2
+                case "the page fails":
+                    out.resume()
+                default:
+                    harness.isReady = false      // nothing more happens in this process
+                    harness.time.left = 0
+                }
+                let isOver = await eventually { !harness.time.isRunning }
+                XCTAssertTrue(isOver, what)
+                XCTAssertEqual(harness.transfers.pages, harness.isReady ? missing : [], what)
+                XCTAssertEqual(noted(harness), ["mine"], what)
+                XCTAssertNil(harness.offline.toast, "\(what): it is not over")
+
+                harness.offline.flushPendingWrites()
+                let next = isEnded ? device(volumes, like: harness, isOnScreen: false) : harness
+                KeepingHarness.serve(volumes)
+                next.showEverything()
+                next.isReady = true
+                next.courier.comeForward()
+                // Where the app was only stopped, its request ends now.
+                if !isEnded { out.resume() }
+                let isThere = await eventually {
+                    next.isWhole("mine") && next.offline.downloading.isEmpty
+                }
+                XCTAssertTrue(isThere, what)
+                XCTAssertEqual(next.offline.toast, "DL完了", what)
+                XCTAssertEqual(noted(next), [], what)
+                out.resume()
+                renewal.resume()
+            }
+        }
+    }
+
+    /// The names of the pages may not have come yet.
+    func testADownloadThatIsStillListedGoesOn() async throws {
+        let volumes = [(path: "mine", pages: 2)]
+        for isEnded in [false, true] {
+            let harness = device(volumes)
+            harness.showEverything()
+            await harness.library.load()
+            let listing = AsyncGate()
+            KeepingHarness.serve(volumes, holdListing: { await listing.wait() })
+            harness.offline.download(path: "mine", leaves: ["mine"])
+            let isUnderway = await eventually { StubURLProtocol.hits(path: "api/v1/images") == 1 }
+            XCTAssertTrue(isUnderway)
+            harness.time.left = 4
+            await leave(harness)
+            XCTAssertEqual(harness.transfers.all.count, 0, "nobody knows the pages")
+            XCTAssertEqual(noted(harness), ["mine"])
+
+            let next = isEnded ? device(volumes, like: harness, isOnScreen: false) : harness
+            KeepingHarness.serve(volumes)
+            next.showEverything()
+            next.courier.comeForward()
+            let isThere = await eventually { next.isWhole("mine") }
+            XCTAssertTrue(isThere, "ended: \(isEnded)")
+            listing.resume()
+        }
+    }
+
+    /// The list comes while the app still has time.
+    func testADownloadListedOnTheWayOutIsHandedOver() async throws {
+        let volumes = [(path: "mine", pages: 2)]
+        let harness = device(volumes)
+        harness.showEverything()
+        await harness.library.load()
+        let listing = AsyncGate(), out = AsyncGate()
+        KeepingHarness.serve(volumes, hold: { _ in await out.wait() },
+                             holdListing: { await listing.wait() })
+        harness.offline.download(path: "mine", leaves: ["mine"])
+        let isUnderway = await eventually { StubURLProtocol.hits(path: "api/v1/images") == 1 }
+        XCTAssertTrue(isUnderway)
+        harness.courier.leave()
+        listing.resume()
+        let isListed = await eventually { harness.hits("mine", "p0") == 1 }
+        XCTAssertTrue(isListed)
+        harness.time.left = 4
+        let isOver = await eventually { !harness.time.isRunning }
+        XCTAssertTrue(isOver)
+        XCTAssertEqual(harness.transfers.pages, ["mine/p0.jpg", "mine/p1.jpg"])
+        out.resume()
+    }
+
+    /// The app fetches nothing the transfers have: neither after it handed
+    /// over, whatever changes, nor until they are called off.
+    func testOnlyOneSideFetches() async throws {
+        for isAsked in [false, true] {
+            let harness = try await waiting(pages: 3)
+            await leave(harness)
+            XCTAssertEqual(harness.transfers.active.count, 3)
+            harness.device.setExpensive(false)
+            await settle(0.05)
+            XCTAssertEqual(harness.hits("book"), 0, "they were handed over")
+
+            let calledOff = AsyncGate()
+            harness.transfers.calledOff = calledOff
+            harness.courier.comeForward()
+            if isAsked {
+                harness.offline.download(path: "book", leaves: ["book"])
+            } else {
+                harness.keeper.replan(atOnce: true)
+            }
+            await settle(0.05)
+            XCTAssertEqual(harness.transfers.active.count, 3)
+            XCTAssertEqual(harness.hits("book"), 0, "they are not called off yet")
+            calledOff.resume()
+            let isThere = await eventually { harness.isWhole("book") }
+            XCTAssertTrue(isThere, "asked for: \(isAsked)")
+            XCTAssertEqual(harness.hits("book"), 3)
+        }
+    }
+
+    /// The downloads the next launch would find.
+    private func noted(_ harness: KeepingHarness) -> [String] {
+        order(harness)?.downloads.map(\.path) ?? []
+    }
+
+    private func order(_ harness: KeepingHarness) -> Courier.Order? {
+        (try? Data(contentsOf: harness.offline.directory.appendingPathComponent(Courier.orderFile)))
+            .flatMap { try? JSONDecoder().decode(Courier.Order.self, from: $0) }
+    }
+
+    /// Looked at out of reach, the app calls the transfers off and cannot go
+    /// on itself. So it hands over once more when it leaves.
+    func testALookOutOfReachHandsOverAgain() async throws {
+        let volumes = [(path: "book", pages: 5), (path: "mine", pages: 4)]
+        let mine = ["mine/p2.jpg", "mine/p3.jpg"], book = (2...4).map { "book/p\($0).jpg" }
+        for isEnded in [false, true] {
+            for change in ["", "hidden", "deleted", "read to its end"] {
+                let what = "\(isEnded ? "ended" : "stopped"), \(change)"
+                let gone = try await leavingWhileDownloading(pages: 4, free: 10_000_000_000,
+                                                             wanted: true)
+                XCTAssertEqual(gone.transfers.pages, mine + book, what)
+                gone.offline.flushPendingWrites()
+                let harness = isEnded ? device(volumes, like: gone, isOnScreen: false) : gone
+                let before = harness.transfers.all.count
+                KeepingHarness.serve(volumes, isReachable: false)
+                harness.showEverything()
+                harness.time.left = 28
+                await harness.online.reportFail()?.value
+                XCTAssertEqual(harness.online.state, .offline)
+                harness.courier.comeForward()
+                let isBack = await eventually {
+                    harness.keeper.targets == ["book"] && harness.offline.downloading.isEmpty
+                        && harness.transfers.active.isEmpty
+                }
+                XCTAssertTrue(isBack, what)
+                XCTAssertNil(harness.offline.toast, "\(what): it waits for the line")
+
+                switch change {
+                case "hidden":
+                    harness.visibility.testApply(owner: "o", revision: 9, roots: ["book", "mine"])
+                case "deleted":
+                    harness.offline.delete(path: "mine", leaves: ["mine"])
+                    harness.offline.delete(path: "book", leaves: ["book"])
+                case "read to its end":
+                    harness.read("book", page: 4, of: 5, at: 2000)
+                    harness.keeper.replan()
+                default: break
+                }
+                await settle(0.05)
+                await leave(harness)
+                let again = Array(harness.transfers.pages.dropFirst(before))
+                switch change {
+                case "": XCTAssertEqual(again, mine + book, what)
+                case "read to its end": XCTAssertEqual(again, mine, what)
+                default: XCTAssertEqual(again, [], what)
+                }
+                if change == "" {
+                    for (number, _) in harness.transfers.active {
+                        try harness.transfers.end(number, status: 200)
+                    }
+                    XCTAssertTrue(harness.isWhole("mine"), what)
+                    XCTAssertTrue(harness.isWhole("book"), what)
+                } else if change == "hidden" {
+                    XCTAssertEqual(noted(harness), ["mine"], what)
+                }
+            }
+        }
+    }
+
     /// Deleting a work also ends what was still to come of it, whether it
     /// was downloaded as a whole or by volumes.
     func testADeletedDownloadDoesNotGoOn() async throws {
@@ -396,13 +602,17 @@ final class CourierTests: XCTestCase {
         XCTAssertEqual(harness.offline.buttonState("mine", leaves: ["mine"]), .complete)
     }
 
-    /// A request that was out all the time can fail long after the app is
-    /// back, and so can the first one it sends then.
+    /// The request that is out when the app leaves can fail before the app is
+    /// back, or after; and so can the first one it sends then, whatever has
+    /// arrived in between.
     func testAFailureOverTheGapDoesNotEndTheDownload() async throws {
         let volumes = [(path: "mine", pages: 5)]
-        for (page, left) in [("p1", 4.0), ("p2", 8.0)] {
+        // "late": what was asked for before is answered once the app is back.
+        let cases = [("p1", 28.0, "away", 0), ("p1", 28, "late", 0), ("p2", 28, "late", 0),
+                     ("p2", 8, "back", 0), ("p4", 8, "back", 2)]
+        for (page, left, failsWhen, arriving) in cases {
             for isForGood in [false, true] {
-                let what = "\(page)\(isForGood ? " for good" : "")"
+                let what = "\(page) \(failsWhen)\(isForGood ? " for good" : "")"
                 let harness = device(volumes)
                 harness.showEverything()
                 let out = AsyncGate(), failures = OSAllocatedUnfairLock(initialState: 0)
@@ -416,14 +626,19 @@ final class CourierTests: XCTestCase {
                 XCTAssertTrue(isUnderway, what)
                 harness.time.left = left
                 harness.courier.leave()
-                if page != "p1" { out.resume() }
-                let isAway = await eventually { !harness.time.isRunning }
-                XCTAssertTrue(isAway, what)
-                let handedOver = harness.transfers.all.count
-                XCTAssertEqual(handedOver, page == "p1" ? 4 : 3, what)
+                if failsWhen != "late" {
+                    out.resume()
+                    let isAway = await eventually { !harness.time.isRunning }
+                    XCTAssertTrue(isAway, what)
+                    XCTAssertEqual(harness.transfers.all.count, page == "p1" ? 4 : 3, what)
+                    for i in 0..<arriving { try harness.transfers.end(i, status: 200) }
+                    let asked = harness.hits("mine")
+                    await settle(0.05)
+                    XCTAssertEqual(harness.offline.downloading.isEmpty, failsWhen == "away", what)
+                    XCTAssertEqual(harness.hits("mine"), asked, "\(what): not while it is away")
+                    XCTAssertNil(harness.offline.toast, what)
+                }
                 harness.courier.comeForward()
-                let isBack = await eventually { harness.transfers.cancelled == handedOver }
-                XCTAssertTrue(isBack, what)
                 await settle(0.05)
                 out.resume()
 
@@ -454,15 +669,18 @@ final class CourierTests: XCTestCase {
         harness.time.left = 4
         await leave(harness)
         harness.courier.comeForward()
-        await settle(0.05)
+        let isAskedAgain = await eventually { harness.hits("mine", "p1") == 2 }
+        XCTAssertTrue(isAskedAgain)
+        XCTAssertEqual(noted(harness), ["mine"])
         harness.offline.stop(path: "mine")
+        XCTAssertEqual(noted(harness), [], "the app can be ended right after")
         out.resume()
         let isOver = await eventually { harness.offline.downloading.isEmpty }
         XCTAssertTrue(isOver)
         harness.courier.resumeDownloads()
         await settle()
         XCTAssertTrue(harness.offline.downloading.isEmpty)
-        XCTAssertEqual(harness.hits("mine"), 2)
+        XCTAssertEqual(harness.hits("mine"), 3)
     }
 
     /// Once the sign-in is refused, no page more is handed over — until the

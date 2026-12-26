@@ -253,6 +253,65 @@ final class AutoKeeperTests: XCTestCase {
         XCTAssertTrue(came)
     }
 
+    /// What gives reason to try again does so at once, however long the
+    /// pause. (`KeepingAppTests` has those that `AppModel` tells of.)
+    func testNewsEndsThePause() async throws {
+        let news: [(String, (KeepingHarness) async -> Void)] = [
+            ("another line", { $0.device.setExpensive(false) }),
+            ("the battery", { $0.device.setLowPower(false) }),
+            ("a reader closed", { await $0.openAndClose("book") }),
+            ("the app is looked at", { $0.courier.comeForward() }),
+            ("the app is back", {
+                $0.courier.leave()
+                await settle(0.05)
+                $0.courier.comeForward()
+            }),
+        ]
+        for (what, happen) in news {
+            let harness = try await failing()
+            KeepingHarness.serve([(path: "book", pages: 2)])
+            harness.keeper.replan()
+            await settle()
+            XCTAssertEqual(harness.hits("book"), 2, "\(what): it did not wait")
+            await happen(harness)
+            let came = await eventually { harness.isWhole("book") }
+            XCTAssertTrue(came, what)
+            XCTAssertEqual(harness.clock.now, 0, what)
+        }
+    }
+
+    /// The news can come before the request of the time before has failed.
+    func testNewsDuringARequestIsNotForgotten() async throws {
+        let volumes = [(path: "book", pages: 3)]
+        for (failing, isTriedAtOnce) in [("p0", true), ("p1", false)] {
+            let harness = device(volumes)
+            let answer = AsyncGate(), asked = OSAllocatedUnfairLock(initialState: 0)
+            KeepingHarness.serve(volumes, status: { page in
+                guard page == "book/\(failing).jpg" else { return 200 }
+                return asked.withLock { $0 += 1; return $0 } == 1 ? 503 : 200
+            }, hold: { if $0 == "book/p0.jpg" { await answer.wait() } })
+            harness.read("book", of: 3, at: 1000)
+            harness.showEverything()
+            await harness.library.load()
+            let isAsked = await eventually { harness.hits("book", "p0") == 1 }
+            XCTAssertTrue(isAsked)
+            harness.device.setExpensive(false)
+            await settle(0.05)
+            answer.resume()
+            if isTriedAtOnce {
+                let came = await eventually { harness.isWhole("book") }
+                XCTAssertTrue(came, "the failure is from before the news")
+                XCTAssertEqual(harness.clock.asked, [])
+            } else {
+                let isAsleep = await eventually { harness.clock.sleeping == 1 }
+                XCTAssertTrue(isAsleep, "this one was asked for since")
+                await isIdle(harness)
+                await settle()
+                XCTAssertEqual(harness.hits("book", "p1"), 1)
+            }
+        }
+    }
+
     /// A page the keeper asks for must not take the shelf offline.
     func testAnUnaskedFailureLeavesTheAppOnline() async throws {
         let volumes = [(path: "book", pages: 2), (path: "mine", pages: 1)]

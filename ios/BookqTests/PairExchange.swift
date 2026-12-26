@@ -226,21 +226,23 @@ final class PairBench {
 
     /// Signed in and online, and past the first answer about hidden works
     /// (`stubHTTP`) unless `knowsHidden` is false.
-    static func open(knowsHidden: Bool = true) async -> PairBench {
-        let bench = PairBench()
+    static func open(knowsHidden: Bool = true,
+                     device: (any DeviceState)? = nil) async -> PairBench {
+        let bench = PairBench(device)
         if knowsHidden { await bench.model.visibility.refresh() }
         return bench
     }
 
-    private init() {
-        model = Self.app(exchange, clock, sleep)
+    private init(_ device: (any DeviceState)?) {
+        model = Self.app(exchange, clock, sleep, device: device)
         model.config.serverURLString = server
         signIn("a@x.jp")
         model.online.reportSuccess()
     }
 
     private static func app(_ exchange: PairExchange, _ clock: ManualClock,
-                            _ sleep: DeviceSleep, isOnScreen: Bool = true) -> AppModel {
+                            _ sleep: DeviceSleep, device: (any DeviceState)? = nil,
+                            isOnScreen: Bool = true) -> AppModel {
         // An address kept from before would boot the app at once.
         UserDefaults.standard.removeObject(forKey: "serverURL")
         let cfg = URLSessionConfiguration.ephemeral
@@ -251,6 +253,7 @@ final class PairBench {
             pairTransport: { exchange.open() },
             clock: PairClock(now: { clock.now + sleep.seconds },
                              sleep: { try await clock.sleep($0) }),
+            device: device,
             isOnScreen: isOnScreen)
     }
 
