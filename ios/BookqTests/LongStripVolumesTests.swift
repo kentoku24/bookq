@@ -459,6 +459,61 @@ final class LongStripVolumesTests: XCTestCase {
         XCTAssertEqual(session.work?.longStrips, [session.currentIdx])
     }
 
+    /// Another paper has the pages drawn anew. Nobody has read or moved for
+    /// that, wherever the reader is and whatever a finger is doing.
+    func testAnotherPaperMovesNothing() async throws {
+        shelf = [("a", [Self.plain, Self.strip]), ("b", [Self.plain, Self.plain])]
+        progress.mergeRemote(path: "S/b", page: 1, total: 2, ts: 1000)
+        prefs.paper = .white
+        let (session, controller) = try await open("a")
+        func changePaper(_ what: String, line: UInt = #line) {
+            func now() -> [String] {
+                ["\(session.currentIdx)", "\(session.currentSpread)", "\(session.endReached)",
+                 "\(session.chromeVisible)", "\(session.strips.depth as Any)"]
+                    + progress.entries.sorted { $0.key < $1.key }.map { "\($0)" }
+            }
+            let before = now(), tone = session.tone
+            session.setPaper(session.prefs.paper == .night ? .white : .night)
+            controller.view.layoutIfNeeded()
+            XCTAssertNotEqual(session.tone, tone, what, line: line)
+            XCTAssertEqual(now(), before, what, line: line)
+        }
+        changePaper("on a page")
+        session.goToChapterEnd()
+        _ = session.stepInStrip(.previous)
+        changePaper("down a long page")
+        XCTAssertEqual(place(session, controller), "a 2 / 2 at 4457")
+
+        let pager = controller.pagerScrollView
+        let start = pager.contentOffset
+        try pretend(pager, dragging: true) {
+            controller.scrollViewWillBeginDragging(pager)
+            pager.contentOffset.x -= 0.6 * pager.bounds.width
+            XCTAssertEqual(session.chapterTitle, "b")
+            changePaper("under a finger")
+            session.flush()
+            XCTAssertEqual(progress.entries["S/a"]?.page, 1)
+            XCTAssertEqual(progress.entries["S/b"]?.ts, 1000)
+            pager.contentOffset = start
+        }
+        controller.scrollViewDidEndDragging(pager, willDecelerate: false)
+        XCTAssertEqual(place(session, controller), "a 2 / 2 at 4457")
+
+        session.turn(.next, pastStrip: true)
+        XCTAssertEqual(session.chapterTitle, "b")
+        changePaper("on a look into the next volume")
+        session.turn(.previous)
+        XCTAssertEqual(session.chapterTitle, "a")
+        XCTAssertEqual(progress.entries["S/b"]?.page, 1)
+        XCTAssertEqual(progress.entries["S/b"]?.ts, 1000)
+
+        for _ in 1...3 { session.turn(.next, pastStrip: true) }
+        XCTAssertTrue(session.endReached)
+        changePaper("under the end face")
+        session.turn(.previous)
+        XCTAssertEqual(place(session, controller), "b 2 / 2")
+    }
+
     /// Nothing but the server's answer says that its first page is one, and
     /// where that one's gutters are.
     func testTheFactsOfAVolumeThatCameMeanwhile() async throws {

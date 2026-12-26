@@ -22,6 +22,8 @@ protocol LongStripViewDelegate: AnyObject {
 /// (`PreviewStore`).
 /// They fail as the one page they are (`PageImageView`): it is asked for once
 /// more for all of them, and one of them has the words and the button.
+/// Another paper is put on one of them after the other, and each shows the
+/// old one until then: all at once would be the page in memory twice.
 @MainActor
 final class LongStripView: UIView {
     struct Content {
@@ -32,10 +34,12 @@ final class LongStripView: UIView {
         var url: URL
         /// Pixels across, for the decoder.
         var pieceWidth: Int
+        /// The paper it is on.
+        var tone = Tone.white
 
         func request(forPiece index: Int) -> ImageRequest {
             ImageRequest(url: url, target: .piece(
-                .init(index: index, count: layout.pieceCount), width: pieceWidth))
+                .init(index: index, count: layout.pieceCount), width: pieceWidth), tone: tone)
         }
     }
 
@@ -57,6 +61,8 @@ final class LongStripView: UIView {
     /// The page's preview, when one is ready.
     var preview: (() -> UIImage?)?
     private var shownPreview: UIImage?
+    /// The paper it is on.
+    private var previewTone = Tone.white
     /// `isAwaitingPage` changed.
     var onLoading: (() -> Void)?
     private var toldAwaiting = false
@@ -74,6 +80,8 @@ final class LongStripView: UIView {
     /// it, or each would send a request of its own.
     private var asking: Int?
     private var askedAgain = false
+    /// The piece that another paper is being put on.
+    private var reprinting: PageImageView?
     private var toldFailure: String?
     /// The app moves the page itself: not a finger's doing.
     private var isPlacing = false
@@ -278,6 +286,7 @@ final class LongStripView: UIView {
         } completion: { _ in
             guard count == self.stepCount else { return }
             self.stepOrigin = nil
+            self.held = nil
             self.updatePieces()
         }
         isPlacing = false
@@ -372,6 +381,11 @@ final class LongStripView: UIView {
         if let held, held == (wanted, seen) { return }
         held = (wanted, seen)
         var changed = false
+        // What slides past may take all the room there is.
+        if stepOrigin != nil, let piece = reprinting {
+            piece.stopLoading()
+            reprinting = nil
+        }
         for (index, piece) in pieces where !wanted.contains(index) {
             retire(piece)
             pieces[index] = nil
@@ -409,27 +423,42 @@ final class LongStripView: UIView {
                     }
                     continue
                 }
+                let request = content.request(forPiece: index)
+                if piece !== reprinting, isOutdated(piece) {
+                    guard reprinting == nil, stepOrigin == nil else { continue }
+                    reprinting = piece
+                    // Called off by a step, it has the request already.
+                    if piece.request == request { piece.load() }
+                }
                 // The one that asks again does so for the page on screen,
                 // which nothing else may be waiting for then.
                 let isWaitedFor = seen.contains(index) || index == asking
-                piece.setRequest(content.request(forPiece: index), pipeline: pipeline,
+                piece.setRequest(request, pipeline: pipeline,
                                  priority: isBeingRead && isWaitedFor ? .high : .normal)
             }
         }
         if changed, isBeingRead {
             pipeline.keepPieces(wanted, of: layout.pieceCount, width: content.pieceWidth,
-                                for: content.url)
+                                on: content.tone, for: content.url)
         }
+    }
+
+    /// It still shows the paper before, and may be printed on the new one.
+    private func isOutdated(_ piece: PageImageView) -> Bool {
+        guard let tone = content?.tone, let shown = piece.shownTone, shown != tone else { return false }
+        return !piece.failed || piece.request?.tone != tone
     }
 
     private func dropPieces() {
         held = nil
+        reprinting = nil
         callOffAsking()
         for piece in pieces.values { retire(piece) }
         pieces = [:]
     }
 
     private func retire(_ piece: PageImageView) {
+        if piece === reprinting { reprinting = nil }
         piece.prepareForReuse()
         piece.backdrop = nil
         piece.removeFromSuperview()
@@ -463,6 +492,7 @@ final class LongStripView: UIView {
     /// stays.
     func stopLoading() {
         for piece in pieces.values { piece.stopLoading() }
+        reprinting = nil
         asking = nil
         askedAgain = true
     }
@@ -472,13 +502,16 @@ final class LongStripView: UIView {
     /// Where a piece is not there yet, that is.
     var showsPreview: Bool { shownPreview != nil }
 
-    /// Previews became ready. One that is up stays.
+    /// Previews became ready. One that is up stays, unless it is on the paper
+    /// before.
     func previewArrived() {
-        if !showsPreview, let image = preview?() { showPreview(image) }
+        guard !showsPreview || previewTone != content?.tone, let image = preview?() else { return }
+        showPreview(image)
     }
 
     private func showPreview(_ image: UIImage?) {
         shownPreview = image
+        previewTone = content?.tone ?? .white
         for (index, piece) in pieces { piece.backdrop = backdrop(ofPiece: index) }
     }
 
@@ -529,6 +562,13 @@ final class LongStripView: UIView {
     /// Some piece loaded, failed, came or went, or the page was moved.
     private func piecesChanged() {
         guard !isUpdatingPieces else { return }
+        if let piece = reprinting, !piece.isLoading {
+            // The next one, or all that is wanted once this was the last.
+            reprinting = nil
+            held = nil
+            updatePieces()
+            return
+        }
         defer {
             if toldAwaiting != isAwaitingPage {
                 toldAwaiting.toggle()

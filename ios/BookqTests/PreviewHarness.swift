@@ -293,7 +293,8 @@ final class PreviewHarness {
     let previews: PreviewStore
     let offline: OfflineStore
     let progress: ReadingProgressStore
-    private let prefs: ReaderPreferences
+    /// White paper: pictures are compared as the server sent them.
+    let prefs: ReaderPreferences
     private let suiteName: String
     private(set) var opened: [(ReaderSession, ReaderPagerController)] = []
 
@@ -310,6 +311,7 @@ final class PreviewHarness {
         account.scope = "previews.test|\(device.lastPathComponent)"
         suiteName = "previews-\(UUID().uuidString)"
         prefs = ReaderPreferences(defaults: UserDefaults(suiteName: suiteName)!)
+        prefs.paper = .white
         progress = ReadingProgressStore(scopeProvider: { account.scope })
         pipeline = shared ?? ImagePipeline(
             diskRoot: device.appendingPathComponent("images"),
@@ -344,13 +346,19 @@ final class PreviewHarness {
 
     /// Opens `path` of a library with the server's chapters, laid out in
     /// portrait. Turns jump, so each step of a test is deterministic.
-    func openReader(_ path: String,
-                    withPreviews: Bool = true) async throws -> (ReaderSession, ReaderPagerController) {
+    /// `isThere`: which of its volumes the shelf has by now, to read on into.
+    func openReader(_ path: String, withPreviews: Bool = true,
+                    isThere: ((String) -> Bool)? = nil) async throws
+        -> (ReaderSession, ReaderPagerController) {
+        let tree = tree()
         let session = ReaderSession(
             path: path,
-            deps: .init(api: api, tree: tree(), progress: progress, offline: offline,
+            deps: .init(api: api, tree: tree, progress: progress, offline: offline,
                         originalImages: false, external: nil, pipeline: pipeline,
-                        bookFacts: facts, previews: withPreviews ? previews : nil),
+                        bookFacts: facts, previews: withPreviews ? previews : nil,
+                        readingOrder: { path in
+                            isThere.map { ReadingOrder(for: path, in: tree, isVisible: $0) }
+                        }),
             prefs: prefs)
         let controller = ReaderPagerController(session: session, onClose: {})
         opened.append((session, controller))

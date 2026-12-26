@@ -1,3 +1,4 @@
+import BookqCore
 import SwiftUI
 import UIKit
 
@@ -26,6 +27,9 @@ struct RemoteImageView: View {
     /// request is the one the grid's cover prefetch built, key for key.
     /// nil = the measured size.
     var decodeSize: CGSize?
+    /// Paper the picture is shown on. Only the reader's own pictures have
+    /// one; covers and projections stay as they came.
+    var tone: Tone
     /// Shown until the image is there, in place of the empty frame and its
     /// book glyph: a coarse picture of the same page the caller already has
     /// (`ReaderSession.previewImage`).
@@ -35,6 +39,7 @@ struct RemoteImageView: View {
 
     init(url: URL?, contentMode: ContentMode = .fill, retryable: Bool = false,
          asksAnew: Bool = false, resolutionScale: CGFloat = 1, decodeSize: CGSize? = nil,
+         tone: Tone = .white,
          standIn: UIImage? = nil,
          onImageLoaded: ((UIImage) -> Void)? = nil,
          onLoadFailed: ((any Error) -> Void)? = nil) {
@@ -44,6 +49,7 @@ struct RemoteImageView: View {
         self.asksAnew = asksAnew
         self.resolutionScale = resolutionScale
         self.decodeSize = decodeSize
+        self.tone = tone
         self.standIn = standIn
         self.onImageLoaded = onImageLoaded
         self.onLoadFailed = onLoadFailed
@@ -68,6 +74,7 @@ struct RemoteImageView: View {
 
     private struct Loaded {
         let url: URL
+        let tone: Tone
         let image: DecodedImage
     }
 
@@ -156,11 +163,13 @@ struct RemoteImageView: View {
 
     /// Decode box in pixels for the given or measured size; nil until laid out.
     private func imageRequest(for url: URL) -> ImageRequest? {
-        Self.imageRequest(
+        var request = Self.imageRequest(
             for: url, layoutSize: decodeSize ?? size, displayScale: displayScale,
             contentMode: contentMode, resolutionScale: resolutionScale,
             aspectRatio: contentMode == .fill
                 ? ImagePipeline.shared.aspectRatio(for: url) : nil)
+        request?.tone = tone
+        return request
     }
 
     /// The request for a view laid out at `layoutSize` points: the box is
@@ -205,7 +214,8 @@ struct RemoteImageView: View {
 
     // MARK: - Display
 
-    /// What to draw right now: the delivered image for this URL, else any
+    /// What to draw right now: the delivered image for this URL (on the
+    /// paper before, until the one on the new paper is here), else any
     /// synchronous cache hit (exact size first, then any size of the same
     /// page), else nil → placeholder.
     private func visibleImage(for request: ImageRequest?) -> UIImage? {
@@ -213,7 +223,7 @@ struct RemoteImageView: View {
         if let loaded, loaded.url == url { return loaded.image.image }
         let pipeline = ImagePipeline.shared
         if let request, let hit = pipeline.cached(request) { return hit.image }
-        return pipeline.cachedAnySize(for: url)?.image
+        return pipeline.cachedAnySize(for: url, on: tone)?.image
     }
 
     /// Tap-to-retry for `retryable` pages — clears the failure badge and
@@ -232,9 +242,10 @@ struct RemoteImageView: View {
         guard let url, let request else { return }
         let pipeline = ImagePipeline.shared
         // Already showing at least this much detail (e.g. the view shrank).
-        if let loaded, loaded.url == url, loaded.image.covers(request.target) { return }
+        if let loaded, loaded.url == url, loaded.tone == request.tone,
+           loaded.image.covers(request.target) { return }
         if let hit = pipeline.cached(request) {
-            present(hit, for: url, fadeIn: false)
+            present(hit, for: request, fadeIn: false)
             return
         }
         // A refire (url change, resize, retry) must not inherit an old
@@ -242,7 +253,7 @@ struct RemoteImageView: View {
         if failedURL == url { failedURL = nil }
         // Something of this page is already on screen (smaller decode or
         // a cached stand-in) → swap in place; fade only from the placeholder.
-        let fadeIn = loaded?.url != url && pipeline.cachedAnySize(for: url) == nil
+        let fadeIn = loaded?.url != url && pipeline.cachedAnySize(for: url, on: request.tone) == nil
         if asksAnew { pipeline.reopenPages(under: [url]) }
         // `.cancelled` without our own task being cancelled means the
         // pipeline's scope changed mid-load (login / server switch) — the
@@ -253,7 +264,7 @@ struct RemoteImageView: View {
                 // `.task(id:)` cancels this task when url/size change; a late
                 // result must not overwrite the newer page.
                 guard !Task.isCancelled else { return }
-                present(image, for: url, fadeIn: fadeIn)
+                present(image, for: request, fadeIn: fadeIn)
                 return
             } catch ImagePipelineError.cancelled {
                 if Task.isCancelled { return }
@@ -266,13 +277,13 @@ struct RemoteImageView: View {
         }
     }
 
-    private func present(_ image: DecodedImage, for url: URL, fadeIn: Bool) {
-        loaded = Loaded(url: url, image: image)
+    private func present(_ image: DecodedImage, for request: ImageRequest, fadeIn: Bool) {
+        loaded = Loaded(url: request.url, tone: request.tone, image: image)
         failedURL = nil
         // A stand-in is replaced in place.
         if fadeIn && !hasStandIn && !reduceMotion { fadeTick &+= 1 }
         onImageLoaded?(image.image)
         // Opt-in measurement: a browse cell waiting for this cover is done.
-        PerfMonitor.shared?.coverShown(url)
+        PerfMonitor.shared?.coverShown(request.url)
     }
 }

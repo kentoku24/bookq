@@ -18,7 +18,7 @@ struct ReaderEndLayer: View {
             }
         }
         .animation(slides ? .smooth(duration: 0.3) : nil, value: session.endReached)
-        .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
+        .environment(\.colorScheme, session.chromeColorScheme)
     }
 }
 
@@ -37,7 +37,7 @@ private struct ReaderEndFace: View {
                     // Above the middle: clear of the panel below, also on a
                     // low screen, and of the 札 at the top.
                     .position(x: size.width / 2, y: size.height * 0.4)
-                    .background(session.prefs.background.color)
+                    .background(session.prefs.background.color(on: session.tone))
             }
             .accessibilityHidden(true)
             ReaderEndElement(session: session, words: ending.lines.joined(separator: "。"))
@@ -102,8 +102,10 @@ private struct ReaderEndElement: UIViewRepresentable {
             accessibilityTraits = [.staticText, .adjustable]
             accessibilityCustomActions = [
                 UIAccessibilityCustomAction(name: "メニューの表示切替") { _ in
-                    MainActor.assumeIsolated { session.toggleChrome() }
-                    return true
+                    MainActor.assumeIsolated {
+                        if !session.spentOnWaking() { session.toggleChrome() }
+                        return true
+                    }
                 },
             ]
         }
@@ -142,13 +144,23 @@ private struct ReaderEndElement: UIViewRepresentable {
             true
         }
 
-        override func accessibilityIncrement() { session.turn(.next) }
+        /// VoiceOver's commands come without a touch (`WakingButton`).
+        private func command(_ intent: TapIntent) {
+            if !session.spentOnWaking() { session.turn(intent) }
+        }
 
-        override func accessibilityDecrement() { session.turn(.previous) }
+        override func accessibilityIncrement() { command(.next) }
+
+        override func accessibilityDecrement() { command(.previous) }
 
         override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
             guard let intent = TapIntent(direction, in: session.prefs.direction) else { return false }
-            session.turn(intent)
+            command(intent)
+            return true
+        }
+
+        override func accessibilityPerformEscape() -> Bool {
+            command(.previous)
             return true
         }
     }

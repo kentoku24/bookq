@@ -52,7 +52,7 @@ struct ReaderTransientLayer: View {
             // The banner is visual only; VoiceOver users hear the change.
             if let title { AccessibilityNotification.Announcement(title).post() }
         }
-        .environment(\.colorScheme, session.prefs.background.chromeColorScheme)
+        .environment(\.colorScheme, session.chromeColorScheme)
         .tint(Theme.accent)
     }
 
@@ -152,7 +152,7 @@ struct ReaderMessageCard: View {
                 }
             }
             HStack(spacing: 10) {
-                Button(action: onClose) {
+                WakingButton(action: onClose) {
                     Text("閉じる")
                         .font(.body.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -161,7 +161,7 @@ struct ReaderMessageCard: View {
                 .tint(Color.primary)
                 .accessibilityIdentifier(closeIdentifier)
                 if let retry {
-                    Button(action: retry) {
+                    WakingButton(action: retry) {
                         Label("再試行", systemImage: "arrow.clockwise")
                             .font(.body.weight(.semibold))
                             .foregroundStyle(Color.black)

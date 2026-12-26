@@ -66,6 +66,8 @@ final class LongStripReaderTests: XCTestCase {
         suiteName = "LongStripReaderTests-\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         prefs = ReaderPreferences(defaults: defaults)
+        // The automatic one depends on the device's screen.
+        prefs.paper = .white
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         progress = ReadingProgressStore(scopeProvider: { Self.scope })
         account = "a@b"
@@ -136,7 +138,7 @@ final class LongStripReaderTests: XCTestCase {
     private func open(_ sizes: [CGSize], as path: String = "Book", on screen: CGSize = phone,
                       known: Bool = true, fromStart: Bool = false,
                       facts: BookFactsStore? = nil, tree: [TreeNode]? = nil,
-                      external: ExternalDisplayStore? = nil) async throws
+                      external: ExternalDisplayStore? = nil, vigil: Vigil? = nil) async throws
         -> (ReaderSession, ReaderPagerController) {
         let api = StubURLProtocol.api()
         if known {
@@ -151,7 +153,7 @@ final class LongStripReaderTests: XCTestCase {
             deps: .init(api: api, tree: tree ?? [Self.book(path, pages: sizes.count)],
                         progress: progress,
                         offline: offline, originalImages: false, external: external,
-                        pipeline: pipeline, bookFacts: facts, stripDepths: depths),
+                        pipeline: pipeline, vigil: vigil, bookFacts: facts, stripDepths: depths),
             prefs: prefs, startFromBeginning: fromStart)
         session.setDisplayScale(3)
         let controller = ReaderPagerController(session: session, onClose: {})
@@ -479,8 +481,163 @@ final class LongStripReaderTests: XCTestCase {
         _ = try await pipeline.image(ImageRequest(url: url, target: .original))
         XCTAssertNil(pipeline.cached(piece(1, width: 300)))
 
+        // Nor does one on another paper.
+        var night = piece(0, width: 300)
+        night.tone = .night
+        XCTAssertNil(pipeline.cached(night))
+        _ = try await pipeline.image(night)
+
         pipeline.keepPieces(1..<3, of: 7, width: 300, for: url)
         XCTAssertNil(pipeline.cached(piece(0, width: 300)))
+        XCTAssertNotNil(pipeline.cached(night), "the other display's pieces went, too")
+        pipeline.keepPieces(1..<3, of: 7, width: 300, on: .night, for: url)
+        XCTAssertNil(pipeline.cached(night))
+    }
+
+    // MARK: - Paper
+
+    /// Keeps the main thread from anything else, as a slow layout would.
+    private func block(for seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    /// `content` on every paper used here.
+    private func onEveryPaper(_ content: LongStripView.Content) -> [LongStripView.Content] {
+        [Tone.white, .cream, .night].map {
+            var one = content
+            one.tone = $0
+            return one
+        }
+    }
+
+    /// Another paper: every piece on screen stays until it is there on the
+    /// new one, and the two of them together never take more memory than the
+    /// page may have.
+    func testAnotherPaperIsPutOnPieceByPiece() async throws {
+        let tall = CGSize(width: 1600, height: 20000), limit: CGFloat = 1206 * 2622 * 5
+        pages[Self.name(0)] = Self.drawing(tall)
+        let (session, controller) = try await open([tall, Self.plain])
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        // Where four pieces are kept, as many as there ever are.
+        session.stripMoved(to: 2000)
+        controller.scrollStrip(to: 2000, animated: false)
+        let content = try await waitForPieces(controller, "white")
+        let view = try XCTUnwrap(controller.currentStripView)
+        XCTAssertEqual(view.pieces.count, 4)
+
+        /// The page is on `tone`, and nowhere on any other paper.
+        func expect(_ tone: Tone, _ what: String) async throws {
+            let offset = try XCTUnwrap(view.content).offset
+            let kept = content.layout.piecesKept(at: offset)
+            let isPrinted = await eventually(within: 30) {
+                Set(view.pieces.keys) == Set(kept)
+                    && view.pieces.values.allSatisfy { $0.shownTone == tone && !$0.isLoading }
+            }
+            XCTAssertTrue(isPrinted, "\(what): \(view.pieces.mapValues { $0.shownTone?.level ?? -1 })")
+            for paper in onEveryPaper(content) {
+                let held = (0..<content.layout.pieceCount).filter {
+                    pipeline.cached(paper.request(forPiece: $0)) != nil
+                }
+                XCTAssertTrue(held.allSatisfy { paper.tone == tone && kept.contains($0) },
+                              "\(what): \(held) on level \(paper.tone.level)")
+            }
+            for (index, piece) in view.pieces {
+                let height = (CGFloat(index) + 0.5) / CGFloat(content.layout.pieceCount)
+                let ink = Int((Self.grey(at: height) * 255).rounded())
+                XCTAssertEqual(try XCTUnwrap(gray(of: piece.displayedImage, atRow: 0.5)),
+                               CGFloat(tone.tables.red[ink]) / 255, accuracy: 0.03, "\(what), piece \(index)")
+            }
+        }
+        /// What is on screen now must be so all the time.
+        func watch(_ change: () async throws -> Void) async throws -> [Bool] {
+            var given: [Bool] = []
+            let watches = try view.pieces.values.map { piece in
+                try XCTUnwrap(piece.subviews.compactMap { $0 as? UIImageView }.first)
+                    .observe(\.image, options: [.new]) { canvas, _ in
+                        MainActor.assumeIsolated { given.append(canvas.image != nil) }
+                    }
+            }
+            defer { for watch in watches { watch.invalidate() } }
+            try await change()
+            return given
+        }
+        func assertRoom(_ what: String) async {
+            // The asks go out, and then nothing that comes back can be shown.
+            for _ in 0..<8 {
+                await settle(0.02)
+                block(for: 0.25)
+                let held = pixelsHeld(onEveryPaper(content), by: view)
+                XCTAssertLessThanOrEqual(held, limit, what)
+                XCTAssertGreaterThan(held, 1206 * 2622, what)
+            }
+        }
+
+        let before = view.pieces.compactMapValues(\.displayedImage)
+        let given = try await watch {
+            session.setPaper(.night)
+            XCTAssertTrue(view.showsPicture)
+            for (index, piece) in view.pieces {
+                XCTAssertIdentical(piece.displayedImage, before[index], "piece \(index) went at once")
+            }
+            await assertRoom("at rest")
+            try await expect(.night, "at rest")
+        }
+        XCTAssertEqual(given, [true, true, true, true], "a piece was blank, or drawn more than once")
+
+        // Called back while the first piece is being printed.
+        let atNight = view.pieces.compactMapValues(\.displayedImage)
+        session.setPaper(.cream)
+        session.setPaper(.night)
+        try await expect(.night, "back again")
+        for (index, piece) in view.pieces {
+            XCTAssertIdentical(piece.displayedImage, atNight[index], "piece \(index) was printed again")
+        }
+
+        // While a step slides, which may take all the room there is.
+        session.turn(.previous)
+        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "it does not slide")
+        session.setPaper(.cream)
+        await assertRoom("during a step")
+        try await expect(.cream, "during a step")
+
+        // A step sets out while the paper is still being put on.
+        session.setPaper(.white)
+        await settle(0.01)
+        session.turn(.next)
+        XCTAssertNotNil(view.scrollView.layer.animationKeys(), "it does not slide")
+        await assertRoom("before a step")
+        try await expect(.white, "before a step")
+        XCTAssertEqual(pages.asks(for: Self.name(0)), 1, "the page was fetched again")
+        XCTAssertEqual(session.counterText, "1 / 2")
+    }
+
+    /// The pieces ahead wait on the reader's paper, and those of the paper
+    /// before are let go of, also of a page nobody is on.
+    func testLongPagesNearbyWaitOnThePaper() async throws {
+        for page in [0, 2] { pages[Self.name(page)] = Self.drawing(Self.plain) }
+        for page in [1, 3] { pages[Self.name(page)] = Self.drawing(Self.strip) }
+        prefs.paper = .night
+        let (session, _) = try await open([Self.plain, Self.strip, Self.plain, Self.strip])
+        func held(_ page: Int, on tone: Tone) throws -> [Int] {
+            let s = try XCTUnwrap(session.work).spreadOf(page)
+            var strip = try XCTUnwrap(session.stripContent(ofSpread: s))
+            strip.tone = tone
+            return (0..<strip.layout.pieceCount).filter {
+                pipeline.cached(strip.request(forPiece: $0)) != nil
+            }
+        }
+        for (paper, tone, last) in [(ReaderPaper.night, Tone.night, Tone.white), (.cream, .cream, .night)] {
+            session.setPaper(paper)
+            // The one beside this page a screen further than the other.
+            let isReady = await eventually(within: 20) {
+                (try? held(1, on: tone)) == [0, 1, 2] && (try? held(3, on: tone)) == [0, 1]
+            }
+            let next = try held(1, on: tone), later = try held(3, on: tone)
+            XCTAssertTrue(isReady, "\(paper): \(next), \(later)")
+            for page in [1, 3] { XCTAssertEqual(try held(page, on: last), [], "\(paper): page \(page)") }
+        }
     }
 
     // MARK: - Pages that do not load
@@ -1193,6 +1350,149 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 4)
         session.goTo(page: 0, animated: false)
         XCTAssertEqual(controller.zoomScrollView.maximumZoomScale, 1)
+    }
+
+    // MARK: - In the dark
+
+    /// A vigil whose 300 seconds pass when the test says so.
+    private func makeVigil(_ clock: ManualClock) -> Vigil {
+        Vigil(prefs: prefs, patience: 300, sleep: { try await clock.sleep($0) },
+              idleTimer: IdleTimer(isDisabled: { false }, disable: { _ in }))
+    }
+
+    private func pass(_ seconds: TimeInterval, on clock: ManualClock) async {
+        let isWaiting = await eventually { clock.sleeping == 1 }
+        XCTAssertTrue(isWaiting, "\(clock.sleeping) waits")
+        clock.advance(by: seconds)
+        await settle(0.05)
+    }
+
+    /// What ends the dark neither steps down a long page nor stops one that
+    /// glides, and its finger is spent until it has left the screen.
+    func testWhatEndsTheDarkLeavesALongPageAlone() async throws {
+        let clock = ManualClock(), vigil = makeVigil(clock)
+        let (session, controller) = try await open([Self.plain, Self.strip, Self.plain], vigil: vigil)
+        session.activate()
+        session.goTo(page: 1, animated: false)
+        let view = try XCTUnwrap(controller.currentStripView)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let shade = ShadeWindow(in: scene, vigil: vigil)
+        defer { shade.isHidden = true }
+
+        /// A finger on whatever lies on top where "next" is. Lifts it.
+        func press(y: CGFloat = 400) -> () -> Void {
+            let finger = finger(controller, x: 0.15, y: y)
+            if shade.hitTest(finger.point, with: nil) === shade {
+                shade.touchesBegan([finger], with: nil)
+                return { shade.touchesEnded([finger], with: nil) }
+            }
+            land(finger, on: controller)
+            return { self.lift(finger, from: controller) }
+        }
+        func fallAsleep(_ what: String) async {
+            await pass(300, on: clock)
+            XCTAssertTrue(vigil.isAsleep, what)
+        }
+        func expect(_ offset: CGFloat, _ what: String) {
+            XCTAssertFalse(vigil.isAsleep, what)
+            XCTAssertEqual(position(controller), offset, what)
+            XCTAssertEqual(session.counterText, "2 / 3", what)
+        }
+
+        await fallAsleep("a tap")
+        press()()
+        expect(0, "a tap")
+        press()()
+        expect(743, "the next tap")
+
+        // Another one beside the finger that woke the screen.
+        await fallAsleep("two fingers")
+        let first = press(), second = press(y: 500)
+        expect(743, "two fingers down")
+        second()
+        expect(743, "one has left")
+        press()()
+        expect(743, "a tap beside the one that is still down")
+        first()
+        expect(743, "both have left")
+        press()()
+        expect(1486, "a tap after them")
+
+        // It glides: the tap after the waking one stops it, the third steps.
+        fling(view)
+        await fallAsleep("gliding")
+        press()()
+        expect(1486, "gliding")
+        press()()
+        expect(1486, "that one stopped it")
+        view.isGliding = { false }
+        press()()
+        expect(2229, "a tap once it lies still")
+
+        func key(_ input: String) throws -> () -> Void {
+            let command = try XCTUnwrap(controller.keyCommands?.first {
+                $0.input == input && $0.modifierFlags.isEmpty
+            })
+            return { controller.perform(command.action) }
+        }
+        let pager = controller.pagerScrollView
+        let commands: [(String, () -> Void, CGFloat)] = [
+            ("increment", { pager.accessibilityIncrement() }, 2972),
+            ("decrement", { pager.accessibilityDecrement() }, 2229),
+            ("three fingers", { _ = pager.accessibilityScroll(.right) }, 1486),
+            ("left arrow", try key(UIKeyCommand.inputLeftArrow), 2229),
+            ("space", try key(" "), 2972),
+        ]
+        for (name, command, next) in commands {
+            await fallAsleep(name)
+            let offset = try XCTUnwrap(position(controller)), depth = value(controller)
+            command()
+            expect(offset, name)
+            XCTAssertEqual(value(controller), depth, name)
+            command()
+            expect(next, "\(name), again")
+        }
+    }
+
+    /// Whoever moves down a long page is awake, and the wait starts over. The
+    /// page that another device turned to comes by itself: nobody is here.
+    func testMovingAlongALongPageStartsTheWaitOver() async throws {
+        let clock = ManualClock(), vigil = makeVigil(clock)
+        readElsewhere(1, of: 5, at: 1000)
+        let (session, controller) = try await open(Self.twoStrips, vigil: vigil)
+        session.activate()
+        XCTAssertEqual(session.counterText, "2 / 5")
+        await pass(200, on: clock)
+        readElsewhere(3, of: 5, at: 2000)
+        XCTAssertEqual(session.counterText, "4 / 5")
+        XCTAssertEqual(position(controller), 0)
+        await pass(100, on: clock)
+        XCTAssertTrue(vigil.isAsleep, "following another device started the wait over")
+        vigil.touched()
+
+        let view = try XCTUnwrap(controller.currentStripView)
+        let moves: [(String, () -> Void)] = [
+            ("a step", { session.turn(.next) }),
+            ("a step back", { session.turn(.previous) }),
+            ("VoiceOver", { controller.pagerScrollView.accessibilityIncrement() }),
+            ("a finger", {
+                view.scrollView.contentOffset.y = 3100
+                controller.longStripMoved(view)
+            }),
+        ]
+        for (name, move) in moves {
+            await pass(200, on: clock)
+            let depth = session.strips.depth
+            move()
+            XCTAssertNotEqual(session.strips.depth, depth, name)
+            XCTAssertEqual(session.counterText, "4 / 5", name)
+            await pass(299.9, on: clock)
+            XCTAssertFalse(vigil.isAsleep, "\(name) did not start the wait over")
+            await pass(0.1, on: clock)
+            XCTAssertTrue(vigil.isAsleep, name)
+            vigil.touched()
+        }
     }
 
     // MARK: - Depth

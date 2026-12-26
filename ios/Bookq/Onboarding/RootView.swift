@@ -16,6 +16,7 @@ struct RootView: View {
                 MainTabView()
             }
         }
+        .modifier(WindowVigil())
         // web 'online' window-event equivalent — re-probe on foreground.
         // `model.foregrounded()` is the session keepalive: it exercises
         // the refresh token so a server restart's wiped refresh store

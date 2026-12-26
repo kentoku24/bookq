@@ -1244,6 +1244,8 @@ final class ReaderSessionTests: XCTestCase {
         /// The pages are grouped anew around the one being read. `findStrip`:
         /// the very first page turns out to be a long strip.
         case turnDevice, coverAlone, findStrip
+        /// The pages are drawn anew, and nothing else.
+        case changePaper
         case wait
         /// Another device reads on in the volume on screen, or in the one that
         /// was there before (the one beside it, when there was none).
@@ -1301,14 +1303,16 @@ final class ReaderSessionTests: XCTestCase {
             Round(pages: short, starts: "abc", steps: plain, length: 3),
             Round(pages: long, starts: "abc", steps: plain, length: 3),
             Round(pages: short, starts: "a", steps: fewer, length: 4),
-            Round(pages: long, starts: "ac", steps: fewer, length: 4),
+            Round(pages: long, starts: "a", steps: fewer, length: 4),
             Round(pages: short, starts: "ac", steps: [.next, .previous, .nextVolume, .previousVolume, .pullOn,
                                                       .pullBack, .swipeBack, .coverAlone, .turnDevice,
-                                                      .wait, .newsHere], length: 3, isOnItsSide: true),
+                                                      .changePaper, .wait, .newsHere],
+                  length: 3, isOnItsSide: true),
             // The strip is known from now on.
             Round(pages: short, starts: "a", steps: [.next, .previous, .pullOn, .pullBack, .findStrip, .turnDevice,
                                                      .wait], length: 4, hasStrip: true),
-            Round(pages: long, starts: "abc", steps: fewer + [.findStrip], length: 3, hasStrip: true),
+            Round(pages: long, starts: "abc", steps: fewer + [.findStrip, .changePaper], length: 3,
+                  hasStrip: true),
         ]
         var walks = 0
         for round in rounds {
@@ -1536,6 +1540,10 @@ final class ReaderSessionTests: XCTestCase {
                     s.pageDidLoad(0, aspectRatio: 0.3)
                     for _ in 1...3 { await Task.yield() }
                 }) else { return n }
+            case .changePaper:
+                s.setPaper(s.tone == .night ? .white : .night)
+                check(old)
+                if here() != walk.place { fail("another paper led to another page") }
             case .wait:
                 guard n > 0, steps[n - 1] != .wait else { return n }
             case .newsHere, .newsThere:
@@ -1821,6 +1829,23 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertTrue(s.hasPreviousChapter)
         XCTAssertFalse(s.hasNextChapter)
         await waitUntil(timeout: 4) { s.chapterBanner == nil }
+    }
+
+    /// The button that opens a drawer closes it, and a chrome that comes
+    /// back does so without one.
+    func testADrawerClosesWithItsButtonAndWithTheChrome() async {
+        let s = await loaded("Other")
+        XCTAssertNil(s.openDrawer)
+        s.toggleDrawer(.light)
+        XCTAssertEqual(s.openDrawer, .light)
+        s.toggleDrawer(.light)
+        XCTAssertNil(s.openDrawer)
+
+        s.toggleDrawer(.light)
+        s.toggleChrome()
+        s.toggleChrome()
+        XCTAssertTrue(s.chromeVisible)
+        XCTAssertNil(s.openDrawer)
     }
 
     func testScrubAndChapterJumpsKeepChrome() async {
@@ -3002,6 +3027,7 @@ final class ReaderSessionTests: XCTestCase {
     // MARK: - Image requests
 
     func testPageRequestRoundsDecodeBoxUpTo128() async throws {
+        prefs.paper = .white
         let s = await loaded("Other")
         s.setDisplayScale(3)
         let url = try XCTUnwrap(s.pageURL(0))

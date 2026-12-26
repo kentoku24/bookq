@@ -17,6 +17,7 @@ struct ReaderPanel: View {
 
     @EnvironmentObject private var external: ExternalDisplayStore
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
@@ -34,7 +35,8 @@ struct ReaderPanel: View {
                 counterWidth: text.counterWidth(session.counterText),
                 chapterButtonWidth: bareArrows(low)
                     ? ReaderPanelLayout.target
-                    : text.chapterButtonWidth(ReaderControl.nextChapter.label))
+                    : text.chapterButtonWidth(ReaderControl.nextChapter.label),
+                drawerHeight: session.openDrawer?.height(low: low) ?? 0)
             panel(layout, low: low)
         }
     }
@@ -47,6 +49,13 @@ struct ReaderPanel: View {
 
     private func panel(_ layout: ReaderPanelLayout, low: Bool) -> some View {
         ZStack {
+            // Takes the touches beside the controls: nobody else there, a
+            // button up to about 20 pt away would, and the first one closes
+            // the book.
+            Color.clear
+                .contentShape(Self.shape)
+                .onTapGesture {}
+                .accessibilityHidden(true)
             ForEach(controls.filter { layout.frames[$0] != nil }, id: \.self) { control in
                 let frame = layout.frames[control] ?? .zero
                 view(for: control, low: low)
@@ -54,6 +63,12 @@ struct ReaderPanel: View {
                     .position(x: frame.midX - layout.panel.minX, y: frame.midY - layout.panel.minY)
                     // The scrubber's bubble covers the rows above it.
                     .zIndex(control == .scrubber ? 1 : 0)
+            }
+            if let drawer = session.openDrawer, let frame = layout.drawer {
+                view(for: drawer, low: low)
+                    .frame(width: frame.width, height: frame.height)
+                    .position(x: frame.midX - layout.panel.minX, y: frame.midY - layout.panel.minY)
+                    .transition(.opacity)
             }
         }
         .frame(width: layout.panel.width, height: layout.panel.height)
@@ -123,6 +138,8 @@ struct ReaderPanel: View {
             toggle(control, external.connected && on ? "tv.fill" : "tv", isOn: on) {
                 external.userEnabled.toggle()
             }
+        case .light:
+            opener(control, "sun.max", of: .light)
         case .settings:
             icon(control, "textformat.size") { session.settingsPresented = true }
         case .previousChapter:
@@ -142,9 +159,16 @@ struct ReaderPanel: View {
         }
     }
 
+    @ViewBuilder
+    private func view(for drawer: ReaderDrawer, low: Bool) -> some View {
+        switch drawer {
+        case .light: ReaderLightDrawer(session: session, low: low)
+        }
+    }
+
     private func icon(_ control: ReaderControl, _ systemName: String, isOn: Bool = false,
                       action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        WakingButton(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 17, weight: .semibold))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -163,12 +187,24 @@ struct ReaderPanel: View {
             .accessibilityValue(isOn ? "オン" : "オフ")
     }
 
+    /// Opens its drawer above the buttons, and closes it again.
+    private func opener(_ control: ReaderControl, _ systemName: String,
+                        of drawer: ReaderDrawer) -> some View {
+        let isOpen = session.openDrawer == drawer
+        return icon(control, systemName, isOn: isOpen) {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.26)) {
+                session.toggleDrawer(drawer)
+            }
+        }
+        .accessibilityAddTraits(isOpen ? .isSelected : [])
+    }
+
     /// The arrow points where the chapter lies: the next one is on the left
     /// in manga, like the chapter's end on the scrubber.
     private func chapterButton(_ control: ReaderControl, enabled: Bool, low: Bool,
                                action: @escaping () -> Void) -> some View {
         let isLeft = (control == .nextChapter) == (session.prefs.direction == .rightToLeft)
-        return Button(action: action) {
+        return WakingButton(action: action) {
             HStack(spacing: ReaderPanelText.arrowSpacing) {
                 if isLeft { Image(systemName: "chevron.left") }
                 if !bareArrows(low) { Text(control.label) }

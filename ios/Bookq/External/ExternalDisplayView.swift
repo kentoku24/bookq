@@ -37,12 +37,13 @@ struct ExternalAccessoryModifier: ViewModifier {
 /// presented (transient — the system mirrors when disabled/detached).
 struct ExternalDisplayRootView: View {
     @ObservedObject private var store = ExternalDisplayStore.shared
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         ZStack {
             Color.black
                 .onGeometryChange(for: CGSize.self) { $0.size } action: {
-                    store.contentResized(to: $0)
+                    store.contentResized(to: $0, scale: displayScale)
                 }
             if let p = store.presentation {
                 ExternalReaderView(p: p)
@@ -129,10 +130,8 @@ struct ExternalReaderView: View {
                               in size: CGSize) -> LongStripView.Content? {
         guard let idx = ext.longStrip(inSpread: s), let ratio = p.pageAR[idx],
               let url = p.urlFor(ext.images[idx]) else { return nil }
-        let layout = LongStrip(aspectRatio: ratio, screen: size)
-        return .init(page: idx, layout: layout, offset: layout.offset(atDepth: p.stripDepth),
-                     url: url,
-                     pieceWidth: ReaderSession.pieceWidth(of: layout, scale: displayScale))
+        return .init(projecting: idx, url: url, aspectRatio: ratio, depth: p.stripDepth,
+                     on: size, scale: displayScale)
     }
 
     /// Prev/next page previews in the side margins — same
@@ -212,6 +211,17 @@ struct ExternalReaderView: View {
         // manga, left for left-to-right books (device SpreadView parity).
         .environment(\.layoutDirection,
                      p.direction == .rightToLeft ? .rightToLeft : .leftToRight)
+    }
+}
+
+extension LongStripView.Content {
+    /// A long strip on an external display: as wide as that `screen` reads it,
+    /// and on no paper.
+    init(projecting page: Int, url: URL, aspectRatio: CGFloat, depth: Double,
+         on screen: CGSize, scale: CGFloat) {
+        let layout = LongStrip(aspectRatio: aspectRatio, screen: screen)
+        self.init(page: page, layout: layout, offset: layout.offset(atDepth: depth), url: url,
+                  pieceWidth: ReaderSession.pieceWidth(of: layout, scale: scale))
     }
 }
 

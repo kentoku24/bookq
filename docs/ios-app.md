@@ -169,20 +169,21 @@ native フローは TEST_MODE でも Google OAuth を通る（`?client=native` �
 `AuthManager.testSeed(_:origin:)` フックか実 OAuth が必要。
 
 テスト用のトークン注入（`-testToken` / `BOOKQ_TEST_TOKEN`、`-testRefreshToken`）、
-`-uitestReset`（`BOOKQ_UI_TEST_RESET`）、`AuthManager.testSeed` は `#if DEBUG` の
+`-uitestReset`（`BOOKQ_UI_TEST_RESET`）、放置で暗くなるまでの時間を縮める
+`-idleSeconds <秒>`、`AuthManager.testSeed` は `#if DEBUG` の
 中にだけあり、Release ビルドには入らない。単体テストも UI テストも Debug で動くので、
 これらを `#if DEBUG` の外へ出してもテストは落ちない。そこで CI（`ios.yml` の
 「Check Release build has no test hooks」）が、Release のシミュレータ向けビルドの
 `Bookq.app` の Mach-O に、`testSeed` / `injectedTestToken` /
-`injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` のシンボル
-（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
+`injectedTestRefreshToken` / `uitestResetRequested` / `wipeUITest*` /
+`injectedIdleSeconds` のシンボル（`nm -U` を demangle したもの）と、`BOOKQ_TEST_TOKEN` / `BOOKQ_TEST_REFRESH_TOKEN` /
 `BOOKQ_UI_TEST_RESET` / `-testRefreshToken` とログの文字列が無いことを
 `scripts/ios-release-hooks-check.sh` で確かめる。同じ検査を、テストが作った Debug の
 `Bookq.app` には全部有ることとして流し（`--expect-present`）、関数や文字列の名前が
 変わって検査が空振りしていないことも確かめる（どちらの向きでも、常に有るはずの
 `AppModel` のシンボルと `BOOKQ_SERVER_URL` が見つからなければ失敗にする）。
 `#if DEBUG` を外した Release では検査が落ちることも確かめた。15 バイト以下の文字列
-（`-testToken`・`-uitestReset`）は -O で命令の即値になり、Release では有っても
+（`-testToken`・`-uitestReset`・`-idleSeconds`）は -O で命令の即値になり、Release では有っても
 見つからない（Release でも使う `-serverURL` も見つからない）ので、それを読む関数の
 シンボルで見る。Release でも効くのは
 `-serverURL` / `BOOKQ_SERVER_URL` だけで、下の origin の束縛により、注入した
@@ -246,6 +247,7 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 | `Browse/` | ライブラリ（続きを読む棚・タイル・シリーズヘッダ）・検索結果・ダウンロード画面。グリッドは `BrowseGrid`（UICollectionView + diffable、セルは SwiftUI を `UIHostingConfiguration` で載せる）、表紙のリクエストは `BrowseCover` の 1 か所で組み立てる |
 | `Images/` | `ImagePipeline`（actor。取得→ディスクキャッシュ→ImageIO 縮小デコード→メモリ LRU）、`RemoteImageView`、`AspectRatioStore`、`PreviewStore`（巻の全ページの小さな絵） |
 | `Reader/` | `ReaderScreen`（入口）、`ReaderSession`（状態の唯一の持ち主）、`Engine/`（UIKit ページャ）、`Chrome/`（SwiftUI クローム・スクラバー・設定シート・一時表示）、`ReaderPreferences`、`OverviewView`、`ProgressSync`、`ZoomableScrollView`（ペアリーダー専用） |
+| `Shade/` | `Vigil`（読んでいる人がいるかの見張り）、`WindowVigil`（窓ごとに 1 つ持たせる）、`IdleTimer`（端末の自動消灯）、`ShadeWindow`（アプリ全体に重ねる黒い窓）、`TouchWatcher`（触り始めを見張りに知らせる）、`WakingButton`（暗い間の最初の操作では起こすだけのボタン）。下の「暗い部屋」 |
 | `External/` | 外部ディスプレイ投影（USB-C→モニタ）|`ExternalDisplayStore`=投影状態+モード選択、`ExternalDisplayView`=accessory 宣言+フルスクリーン描画 |
 | `Perf/` | 起動引数で有効にする性能の計測（`PerfMonitor`・`PerfHUD`）。下の「性能の計測」 |
 
@@ -274,7 +276,15 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 にある。パネルに出す操作の一覧と条件は `BookqCore/ReaderControl.swift`、置き場所の計算は
 `BookqCore/ReaderPanelLayout.swift` にある。操作を足すときは `ReaderControl` に項目と出る条件を
 足し、`ReaderPanel` にその描き方を足す（手が届く高さ・重なり・はみ出しは、足した項目も
-`ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。
+`ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。操作のすぐ横を触っても何も
+起きない。SwiftUI のボタンは 20pt ほど外の触りも拾うので、パネルの地が先に受け取る
+（操作が増えて「閉じる」が端に寄ると、端を触っただけで本が閉じた）。
+
+パネルの中に開く中身（いまは「明るさ」）は `BookqCore/ReaderDrawer.swift` に項目と高さを足し、
+`ReaderPanel` にその描き方を足す。ボタンの段のすぐ上に入るので、開いてもボタンは動かない
+（画面高 500pt 未満では上の段と入れ替わる。読み込みの失敗や空の本のように上の段に何も
+無いときも 1 段分を空けておくので、パネルの高さは変わらない）。開いているものは
+`ReaderSession.openDrawer` が 1 つだけ持ち、クロームを出し直すと閉じている。
 
 ### ページ送り
 
@@ -330,7 +340,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   （`TapBurstGuard`）。面のタップもページと同じ `FingerTapRecognizer` が指ごとに数える
   （2 本の親指の重なったタップを数え落とすと、叩き続けているのに 0.5 秒空いたことになる）。
   タップ・スワイプ・キー・VoiceOver の増減はどれも
-  `ReaderSession.turn` を通る。最後の spread で離したスワイプが先へ進むかは、
+  `ReaderSession.turn` を通り、VoiceOver のエスケープは最後の spread に戻る。地の色と文字の色は
+  ページのまわりと同じ（`ReaderBackground`。白い背景なら紙の色）で、紙を変えると一緒に変わる。
+  最後の spread で離したスワイプが先へ進むかは、
   ほかのめくりと同じしきい値で `PagerStrip.releaseLeavesBook` が決める。帯は端で指の半分
   ほどしか動かないので、帯の位置ではなく指の移動量で判定する。
   最初の巻の最初の spread での「前へ」はハプティクスのみ。
@@ -417,6 +429,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   まで）で、離れた片はメモリのキャッシュからも外す（`keepPieces`）。ページを
   離れたら次に入る所の周りだけを残し、画面の大きさが変わったら前の大きさの片は残さない。形式に
   よっては 1 片のために全体を展開するので、片の復号は 1 つずつ行う。
+- 紙の色が変わると、見えている片から 1 つずつ新しい色で描き直す。描き直すまでは前の色の
+  片を出しておき、空白にしない。一時 2 枚になるのは描き直している 1 片だけなので、画面 5 枚分に
+  収まる。通り道の片まで持つ段の動きの間は描き直さない。前の色の片はキャッシュに残さない
+  （`LongStripView.isOutdated`、`ReaderSession.dropStripPieces`）。
 - 開けないときは、片ごとではなくページ 1 つの失敗として扱う（下の「読めないページ」）。
   サーバーへもう 1 回頼むのは 1 つの片だけで、ほかの片は答えを待つ。番号・理由・
   「再読み込み」は、画面の中央に一番近い失敗した片に 1 組だけ出し、スクロールしても画面の
@@ -439,7 +455,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   端末の控えから見る（`facts(for:)`）。
 - 小さな絵（`PreviewStore`）はページ全体で 1 枚で、それぞれの片の枠が自分の所だけを出す
   （`PageImageView.backdrop`）。片が届いたらその場で（フェードなしで）置き換え、枠からも
-  外す（透明な所のあるページで、粗い絵が透けない）。見えている片が届くか失敗するまで、
+  外す（透明な所のあるページで、粗い絵が透けない）。これにも紙の色が付き、紙が変われば
+  付け直す。見えている片が届くか失敗するまで、
   ほかのページは頼み始めない。画面の外の片を待つことはしない（その片自身が止められて、
   互いに待ち合う）。
 - ペアリーダーでは、縦長のページも全体を収めて表示する。
@@ -495,7 +512,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   ページも同じ理由で対象外で、表示のたびに取りに行く（`RemoteImageView.asksAnew`）。
   作品を選び直す・入り直す・「同期中」の帯から戻るなど、本を開いたと言える瞬間が
   1 つに決まらない。本は開いたままで、めくりも位置の保存も続く。VoiceOver には
-  `readerPager` の値で「2 ページ目 このページは開けません」と伝える。
+  `readerPager` の値で「2 ページ目 このページは開けません」と伝える。文字と
+  「再読み込み」は、枠の色に対して見やすい方の黒か白にする（`PageImageView.wordColor`。
+  白い背景は紙の色になり、夜の紙では灰色の文字が沈むため）。
 - メモリに無いページは、まずメモリにあるものを出す。同じ URL の別サイズのデコードが
   あればそれ、無ければ同じページの別のレンディション（ページ一覧の `/thumb?w=400`、
   スクラバーの `w=200`、ブラウズの表紙など、`ImagePipeline.cachedPlaceholder`）を
@@ -519,7 +538,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   失敗しても消さずにページ番号・理由・「再読み込み」を重ねること（通信の無い所で開いた本も
   粗い絵で読める）。絵の色は何にでもなるので、重ねる文は枠の色の地を敷く。先読みを待って
   いる間と、待っているうちに要らなくなった要求は、「開けないページ」の回数に数えない。
-  枠が空のうちに後から届けばその場で埋め、ページの絵が出ていれば何も変えない。
+  枠が空のうちに後から届けばその場で埋め、ページの絵が出ていれば何も変えない。紙の色が
+  変われば、出ている小さな絵も付け直す（ページが届かないままの枠でも）。
   ページ一覧（`OverviewView`）とスクラバーの吹き出し（`ReaderScrubberBubble`）も、
   `/thumb` が届くまで同じ絵を出す（`ReaderThumbnail`、`RemoteImageView` の `standIn`）。
   展開した絵は 48 枚までで、長い一覧を送ると読んでいるページの分も手放す。向きの変更や
@@ -650,13 +670,54 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 | landscapeSpread | true | 横向きで見開き |
 | tapForwardLeft | true | 左タップで次へ |
 | pageTurnAnimation | true | タップ・キーのめくりをアニメーションする |
-| keepScreenOn | true | 読書中は消灯しない |
 | landscapePeek | true | 横向き単ページで前後ページを余白に見せる |
-| background | black | black / gray / white |
+| background | black | black / gray / white（white はページの紙の色になる） |
+| paper | auto | 紙の色。auto / white / cream / night。リーダーの「明るさ」で変える |
+| shade | 0 | 「さらに暗く」。0〜1。リーダーの「明るさ」で変える |
 | haptics | true | 章移動・本の端のハプティクス |
 
 リーダー内の設定シート（`readerSettingsBtn`）とアプリの設定画面が同じ
 `ReaderPreferencesSections` を使う。
+
+### 暗い部屋（`Tone`・`Shade`・`Vigil`）
+
+- **紙の色**: `Tone`（BookqCore）の段階 0〜8 が、白と黒の間を温かい色の紙と柔らかい墨の間へ
+  置き換える。0 は原本のまま。「自動」は画面の明るさから段階を選び、
+  `UIScreen.brightnessDidChangeNotification` で追う。色は復号の直後に付ける
+  （`PaperTint.swift`）。段階は `ImageRequest.tone` で頼み、メモリのデコードも段階ごとに分かれる
+  （別の段階の絵は代わりに出さない。棚の表紙のように元の色の小さな絵しか無いときは、
+  紙の色を付けてから仮の画像にする。`ImagePipeline.cachedPlaceholder`。サーバーの小さな絵も
+  同じで、`PreviewStore` は白いまま持ち、出すときに付ける。色を付けた絵は元の白い絵と一緒に消え、
+  メモリ警告でも手放す。`PaperPrints`）。仮の画像が出ている間に紙が変わると、新しい紙の色の
+  サムネイル、白いサムネイル、サーバーの小さな絵の順に探して付け直す（`PageImageView`）。
+  バイト列は 1 つのままなので、段階が変わっても取り直さない。紙はアプリで 1 つの設定なので、
+  iPad で並べたもう一方の窓のリーダーも追う（`ReaderSessionView`）。
+  紙を変えても、位置とその保存は動かない。
+  付くのはリーダーの中の絵（ページ・縦長のページの片・ページ一覧・スクラバーの吹き出し。読み進んだ次の巻も同じ）だけで、棚の表紙・
+  「続きを読む」・外部ディスプレイ・ペア読書は 0 のまま。
+- **さらに暗く**: `ShadeWindow` がステータスバーと警告（`VisibilityAlert` の窓）より上に黒い窓を
+  重ね、アプリ全体を覆う。濃さは `Shade`（BookqCore）が決める（普段は値 × 0.7）。
+  `RootView` に付けた `WindowVigil` が、場面ごとに 1 つずつ付ける。全画面表示が棚を窓から外しても
+  付いたままにする（iOS 27 の `fullScreenCover` は外さないが、UIKit の全画面表示は外す）。一番上の窓なので、ステータスバーとホームインジケータの出し入れは、
+  この窓が下の画面に代わって答える（ステータスバーはフェードさせない。`UIView.animate` で囲むと、
+  最初に消えるときに UIKit が別のアニメーションを足し、まれに XCTest がその終わりを待ち続ける。
+  ペア読書は `statusBarHiddenUnderShade` で伝える。
+  接続が切れて真っ黒にする間は、ホームインジケータも隠す）。
+- **見張り**: 1 人で読む画面が開いている間、`Vigil` が画面を点けたままにする。300 秒のあいだ
+  触り・キー・ページめくり・縦長のページの段や縦の移動のどれも無ければ
+  （終わりの面へ進む・そこから戻る、次の巻へ続くのもページめくりに数える）、4 秒かけて濃さ 0.86 まで暗くし、端末の自動消灯を
+  許す。起こした触りは、指が全部離れるまで暗幕の窓が受け取り、下の画面には届かない。
+  起こしたキーと VoiceOver の操作も何もしない。ページャーは `ReaderSession.spentOnWaking` で、
+  パネル・ページ一覧・カード・設定のボタンと値は `WakingButton`・`Binding.wakingFirst` で
+  確かめる（リーダーに操作を足すときはこれを使う。使わないと
+  `VigilTests/testTheFirstCommandOnAnyControlOnlyWakes` が落ちる。押して初めて出る操作も
+  たどって試す）。終わりの面はボタンを持たず、VoiceOver の操作を自分で受けて確かめる
+  （キーはページャーが受ける）。VoiceOver のエスケープ（2 本指のスクラブ）は、終わりの面・ページ一覧・設定の
+  シートがそれぞれ受けて確かめる。シートはシステムに任せると、確かめる前に閉じ始める。警告が出て
+  いても、暗い間のキーは下のリーダーが受け、起きてから警告に戻す。別の端末の続きへひとりでに
+  移ったときは、起こさず、300 秒も数え直さない。リーダーを閉じると `isIdleTimerDisabled` は開く前の値に戻る。見張りは窓ごとに別で（iPad では 2 つの窓に本を
+  並べられる）、起きて読んでいる窓が 1 つでもあれば端末は消灯しない。最後の本が閉じるか、
+  その窓が画面から消えると元の値に戻す（`IdleTimer`）。ペア読書では「さらに暗く」だけが効く。
 
 ## ライブラリ・シェル
 
@@ -1376,7 +1437,12 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   リーダーの `ReaderSession.pageGap(scale:)` と同じ規則）。横向き単ページの
   隣ページは、読書設定「単ページで前後のページを見せる」（`Presentation.landscapePeek`）が
   オンの間だけ出す（`ExternalReaderView.showsNeighbors`）。
-  画像は `ImagePipeline.shared` のキャッシュをそのまま共用。
+  画像は `ImagePipeline.shared` のキャッシュを共用する。ただし紙の色は投影に付けず、
+  縦長のページの片は外部の画面の大きさで切るので、リーダーが自分用に先読みした絵は使えない。
+  接続されている間だけ、現在の spread と、めくった向きに 2 つ・逆向きに 1 つの spread を、
+  元の色で（縦長のページは外部の画面が最初に見せる片を）先読みする
+  （`ReaderSession.projectedRequests`。バイト列の取得は 1 回のまま）。めくった直後に空の枠を
+  挟まないため。
   縦長のページは、外部の画面の大きさで決めた幅と高さで、端末と同じ深さに出す
   （`Presentation.stripDepth`。段送りは動き始めに、指の動きはそのまま追う）。端末の段の窓は、
   2 つの画面のうち絵の見える範囲が狭い方に合わせる（外部の大きさは
@@ -1439,6 +1505,7 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   `tile:<path>` / `selfTile:<path>` / `resume:<path>` / `seriesPrimaryBtn` /
   `readerClose` / `readerCounter` / `readerSlider` / `readerSettingsBtn` /
   `readerOverviewBtn` / `readerBookmarkBtn` / `readerPanel` / `readerTitle` /
+  `readerLightBtn` / `readerPaper` / `readerShade` /
   `overviewCell:<idx>` / `overviewMarksOnly` / `layoutMenuBtn` /
   `offlineBtn:<path>` 等の accessibilityIdentifier（Android の testTag 相当）。
   リーダーのクロームは最初のページ送りで隠れるため、テストはカウンタを読む前に

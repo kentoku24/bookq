@@ -109,6 +109,8 @@ final class LongStripTests: XCTestCase {
                     XCTAssertTrue(kept.contains(seen.lowerBound))
                     XCTAssertTrue(kept.contains(seen.upperBound - 1))
                     XCTAssertLessThanOrEqual(kept.count, 5)
+                    XCTAssertLessThanOrEqual(CGFloat(kept.count + 1) * piece, screen.height * 5,
+                                             "no room to print one of them on another paper")
                 }
             }
         }
