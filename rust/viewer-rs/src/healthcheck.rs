@@ -170,3 +170,5 @@ mod tests {
         assert!(err.contains("127.0.0.1:1"), "unexpected error: {err}");
     }
 }
+
+// ci-guard test
