@@ -832,6 +832,7 @@ final class ReaderSession {
             currentIdx = pairStart
         }
         let unchanged = rebuilt.spreads == old.spreads && rebuilt.pageMode == old.pageMode
+        rest(on: currentSpread)
         work = rebuilt
         // Turning the device is not reading on: the first page of the pair
         // is where this reader has been all along.
@@ -964,6 +965,7 @@ final class ReaderSession {
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
                       isJump: Bool = false, isTurn: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
+        rest(on: currentSpread)
         applyPosition(spread: s, page: page ?? first, in: work, hidesChrome: hidesChrome,
                       isJump: isJump)
         rest(on: s, isTurn: isTurn)
@@ -1018,7 +1020,9 @@ final class ReaderSession {
 
     /// Tells the offers of a turn. A tap, a key or a jump is one at once; a
     /// finger can take the strip past the midpoint and back, so a swipe
-    /// counts where it lands. `isTurn` false: an offer led there.
+    /// counts where it lands — or where it is when the next move, the next
+    /// finger or a new layout overtakes it. `isTurn` false: an offer led
+    /// there.
     private func rest(on s: Int, isTurn: Bool = true) {
         if isTurn, s != restingSpread { offers.turned(forward: s > restingSpread) }
         restingSpread = s
@@ -1071,6 +1075,13 @@ final class ReaderSession {
     }
 
     // MARK: - Engine callbacks
+
+    /// A finger takes hold of the strip. A swipe that is still sliding is
+    /// over: this is another one.
+    func engineWillBeginDragging() {
+        guard loadState == .ready else { return }
+        rest(on: currentSpread)
+    }
 
     /// The finger dragged the strip past the midpoint to spread `s`.
     func engineDidChangeSpread(_ s: Int, userInitiated: Bool) {
@@ -1358,10 +1369,15 @@ final class ReaderSession {
                 offers.offer(place, name: name(of: place, in: work))
             }
         case .otherWork(let place):
+            judgeOffers()
             // Nobody here has asked for that book: it is not named while it
             // may have been hidden since.
-            guard deps.canOffer(place.path), deps.knowsHidden() else { return }
-            offers.offer(place, name: deps.fullTitle(place.path))
+            guard deps.knowsHidden() else {
+                offers.withhold(positions)
+                return
+            }
+            guard deps.canOffer(place.path) else { return }
+            offers.offer(place, name: deps.fullTitle(place.path), isOtherWork: true)
         }
     }
 
@@ -1397,10 +1413,18 @@ final class ReaderSession {
 
     /// Something `canOffer` or `knowsHidden` judges by has changed.
     func recheckOffers() {
-        offers.recheck(canOffer: deps.canOffer)
-        if let place = offers.elsewhere?.place, work?.index(of: place) == nil, !deps.knowsHidden() {
-            offers.dropElsewhere()
+        judgeOffers()
+        if deps.knowsHidden(), !offers.withheld.isEmpty { heard(offers.withheld) }
+    }
+
+    private func judgeOffers() {
+        // The next account's list says nothing about this one's books.
+        guard deps.progress.lastScope == progressScope else {
+            offers.dropAll()
+            return
         }
+        offers.nameOthers(deps.knowsHidden())
+        offers.recheck(canOffer: deps.canOffer)
     }
 
     private func go(toOffered index: Int, in work: ReaderWork) {
