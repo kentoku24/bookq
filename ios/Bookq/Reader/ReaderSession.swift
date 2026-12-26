@@ -81,6 +81,10 @@ final class ReaderSession {
     /// Ignore the saved position and open the clicked chapter at page 0
     /// (「最初から読む」).
     let startFromBeginning: Bool
+    /// This presentation was created by launch resume, not by a tap. Until
+    /// the reader's page actually moves, restore/layout side effects must
+    /// not rewrite the saved position (notably `lastVisible`).
+    let openedAutomatically: Bool
     @ObservationIgnored private let deps: Dependencies
 
     // MARK: Reading state
@@ -209,11 +213,12 @@ final class ReaderSession {
     @ObservationIgnored private let edgeFeedback: UIImpactFeedbackGenerator
 
     init(path: String, deps: Dependencies, prefs: ReaderPreferences,
-         startFromBeginning: Bool = false) {
+         startFromBeginning: Bool = false, openedAutomatically: Bool = false) {
         self.path = path
         self.deps = deps
         self.prefs = prefs
         self.startFromBeginning = startFromBeginning
+        self.openedAutomatically = openedAutomatically
         selectionFeedback = UISelectionFeedbackGenerator()
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
     }
@@ -865,6 +870,7 @@ final class ReaderSession {
         } else if let heading = PrefetchPlan.Heading(from: currentSpread, to: s) {
             prefetchHeading = heading
         }
+        if currentIdx != idx { hasUserMoved = true }
         currentSpread = s
         currentIdx = idx
         if endReached {
@@ -1064,6 +1070,11 @@ final class ReaderSession {
         // `currentIdx`, the page to resume on (a spread's first page after
         // a turn).
         let lastOnScreen = work.spreads[safe: work.spreadOf(currentIdx)]?.max() ?? currentIdx
+        // A launch-resumed reader can open with a wide spread already on
+        // screen. Neither restoring it nor laying it out is reading
+        // movement, so closing untouched must leave the existing record —
+        // especially `lastVisible` — exactly as it was.
+        guard !openedAutomatically || hasUserMoved else { return }
         guard let position = position(in: work), !isUnmoved(at: position) else { return }
         if work.isCrossChapter {
             let info = work.chapterInfo(at: currentIdx)
@@ -1086,6 +1097,11 @@ final class ReaderSession {
         var path: String
         var page: Int
     }
+
+    /// A page index change caused by a turn, jump or drag. Layout and
+    /// restore never set it; once set it stays set even if the reader
+    /// later returns to the page it opened on.
+    @ObservationIgnored private var hasUserMoved = false
 
     /// The position the reader opened at or last saved, and the stored
     /// entry's time then. `regrouped`: a layout change alone has moved it

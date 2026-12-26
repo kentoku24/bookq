@@ -701,7 +701,7 @@ final class AppModel: ObservableObject {
         readerZoomSource = nil
         readerIdentity = currentReaderIdentity()
         readerOpenedAtLaunch = true
-        openReader = .solo(path: path, fromStart: false)
+        openReader = .solo(path: path, fromStart: false, openedAutomatically: true)
     }
 
     /// Timeout marker for the boot probe.
@@ -763,8 +763,9 @@ final class AppModel: ObservableObject {
         // "Read from the start" applied to the open that just happened;
         // the re-presented reader resumes where the user actually got to
         // instead of reopening at page 0 and overwriting that position.
-        if case .solo(let path, true) = openReader {
-            openReader = .solo(path: path, fromStart: false)
+        if case .solo(let path, true, let openedAutomatically) = openReader {
+            openReader = .solo(path: path, fromStart: false,
+                               openedAutomatically: openedAutomatically)
         }
         phase = .login
     }

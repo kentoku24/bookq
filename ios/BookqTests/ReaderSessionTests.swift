@@ -74,12 +74,14 @@ final class ReaderSessionTests: XCTestCase {
     private func makeSession(_ path: String, api: BookqAPI? = StubURLProtocol.api(),
                              fromStart: Bool = false,
                              external: ExternalDisplayStore? = nil,
-                             engine: RecordingEngine? = nil) -> ReaderSession {
+                             engine: RecordingEngine? = nil,
+                             openedAutomatically: Bool = false) -> ReaderSession {
         let session = ReaderSession(
             path: path,
             deps: .init(api: api, tree: Self.tree, progress: progress, offline: offline,
                         originalImages: false, external: external, pipeline: pipeline),
-            prefs: prefs, startFromBeginning: fromStart)
+            prefs: prefs, startFromBeginning: fromStart,
+            openedAutomatically: openedAutomatically)
         session.engine = engine
         return session
     }
@@ -87,9 +89,11 @@ final class ReaderSessionTests: XCTestCase {
     private func loaded(_ path: String, viewport: CGSize = ReaderSessionTests.portrait,
                         api: BookqAPI? = StubURLProtocol.api(), fromStart: Bool = false,
                         external: ExternalDisplayStore? = nil,
-                        engine: RecordingEngine? = nil) async -> ReaderSession {
+                        engine: RecordingEngine? = nil,
+                        openedAutomatically: Bool = false) async -> ReaderSession {
         let session = makeSession(path, api: api, fromStart: fromStart,
-                                  external: external, engine: engine)
+                                  external: external, engine: engine,
+                                  openedAutomatically: openedAutomatically)
         await session.load(viewport: viewport)
         return session
     }
@@ -991,7 +995,7 @@ final class ReaderSessionTests: XCTestCase {
         let sync = ProgressSync(api: StubURLProtocol.api())
         sync.sleep = { _ in }
         progress.attach(sync)
-        let s = await loaded("Long")
+        let s = await loaded("Long", openedAutomatically: true)
         XCTAssertEqual(s.currentIdx, 2, "opened at the saved page")
         s.close()
         let entry = try XCTUnwrap(progress.entries["Long"])
@@ -1002,6 +1006,35 @@ final class ReaderSessionTests: XCTestCase {
                 && $0.request.url?.path == "/api/v1/reading-positions"
         }
         XCTAssertEqual(puts.count, 0, "an untouched reader must not PUT")
+    }
+
+    /// Launch resume can put the last spread on screen without a page
+    /// turn. Merely closing that automatic presentation must not widen
+    /// `lastVisible` to the end and mark the book finished.
+    func testLaunchRestoredFinalSpreadClosingDoesNotFinishBook() async throws {
+        progress.mergeRemote(path: "Long", page: 8, total: 10, ts: 1000)
+        let s = await loaded("Long", viewport: Self.landscape,
+                             openedAutomatically: true)
+        XCTAssertEqual(s.currentIdx, 8)
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], [8, 9])
+        s.close()
+        let entry = try XCTUnwrap(progress.entries["Long"])
+        XCTAssertEqual(entry.page, 8)
+        XCTAssertEqual(entry.ts, 1000)
+        XCTAssertNil(entry.lastVisible)
+        XCTAssertFalse(entry.isFinished)
+    }
+
+    /// The automatic restore is only restrained until the reader really
+    /// moves: a turn is the user's own position and is saved as always.
+    func testLaunchRestoredReaderSavesAfterUserMoves() async throws {
+        progress.mergeRemote(path: "Long", page: 2, total: 10, ts: 1000)
+        let s = await loaded("Long", openedAutomatically: true)
+        s.turn(.next)
+        s.close()
+        let entry = try XCTUnwrap(progress.entries["Long"])
+        XCTAssertEqual(entry.page, 3)
+        XCTAssertGreaterThan(entry.ts, 1000)
     }
 
     /// The external display moves with the counter — at the start of an

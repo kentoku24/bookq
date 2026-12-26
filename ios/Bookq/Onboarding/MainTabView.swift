@@ -4,14 +4,15 @@ import SwiftUI
 /// What the single reader cover shows (spec 7.1 / 9.5). `.solo` comes
 /// from `AppModel.openReader`; `.paired` from the PairReaderGate rules.
 enum ReaderPresentation: Identifiable, Hashable {
-    case solo(path: String, fromStart: Bool)
+    case solo(path: String, fromStart: Bool, openedAutomatically: Bool = false)
     case paired
 
     /// The path goes in by bytes (`ServerPath.key`): opening the NFD
     /// sibling of an NFC work is another presentation, not the same one.
     var id: String {
         switch self {
-        case .solo(let path, let fromStart): "solo|\(fromStart)|\(ServerPath.key(path))"
+        case .solo(let path, let fromStart, let openedAutomatically):
+            "solo|\(fromStart)|\(openedAutomatically)|\(ServerPath.key(path))"
         case .paired: "paired"
         }
     }
@@ -158,8 +159,9 @@ struct MainTabView: View {
     private func cover(_ p: ReaderPresentation) -> some View {
         Group {
             switch p {
-            case .solo(let path, let fromStart):
-                ReaderScreen(path: path, startFromBeginning: fromStart)
+            case .solo(let path, let fromStart, let openedAutomatically):
+                ReaderScreen(path: path, startFromBeginning: fromStart,
+                             openedAutomatically: openedAutomatically)
                     .modifier(ReaderZoomTransition(
                         sourceID: model.readerZoomSource,
                         namespace: reduceMotion ? nil : zoomNamespace))

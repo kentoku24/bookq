@@ -71,13 +71,17 @@ final class LaunchResumeTests: XCTestCase {
                   origin: CredentialOrigin(URL(string: serverURL)!)?.serialized)
     }
 
-    private func writeTreeSnapshot() {
+    private static func launchOpen(_ path: String) -> ReaderPresentation {
+        .solo(path: path, fromStart: false, openedAutomatically: true)
+    }
+
+    private func writeTreeSnapshot(_ tree: [[String: Any]] = LaunchResumeTests.treeJSON) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory,
                                                in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: support,
                                                  withIntermediateDirectories: true)
         let env: [String: Any] = [
-            "snapshot": ["tree": Self.treeJSON, "generation": 1],
+            "snapshot": ["tree": tree, "generation": 1],
         ]
         let data = try! JSONSerialization.data(withJSONObject: env)
         try! data.write(to: support.appendingPathComponent(
@@ -129,9 +133,9 @@ final class LaunchResumeTests: XCTestCase {
         }
         defer { subscription.cancel() }
         await model.boot()
-        XCTAssertEqual(atReady?.open, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(atReady?.open, Self.launchOpen("Series/vol1"))
         XCTAssertEqual(atReady?.online, .offline)
-        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
         XCTAssertEqual(model.online.state, .offline)
     }
 
@@ -141,7 +145,7 @@ final class LaunchResumeTests: XCTestCase {
     func testOpensOnlyOnTheFirstBoot() async throws {
         let model = makeModel()
         await model.boot()
-        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
         model.closeSoloReader()
         XCTAssertNil(model.openReader)
         await model.boot()
@@ -208,18 +212,18 @@ final class LaunchResumeTests: XCTestCase {
     func testSameAccountReturnsToTheBook() async throws {
         let model = makeModel(sub: Self.sameSub)
         await model.boot()
-        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
 
         model.auth.logout()
         model.auth.onSessionExpired?()
         XCTAssertEqual(model.phase, .login)
-        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
 
         model.auth.testSeed(Self.pair(sub: Self.sameSub),
                             origin: URL(string: Self.serverURL))
         model.didLogin()
         XCTAssertEqual(model.phase, .ready)
-        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
     }
 
     /// C15: another account must not see the previous account's book.

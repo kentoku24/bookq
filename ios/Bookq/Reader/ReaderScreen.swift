@@ -7,10 +7,15 @@ import SwiftUI
 struct ReaderScreen: View {
     let path: String
     let startFromBeginning: Bool
+    /// Launch-resume provenance: the session must not mistake merely
+    /// restoring (and laying out) a saved page for user movement.
+    let openedAutomatically: Bool
 
-    init(path: String, startFromBeginning: Bool = false) {
+    init(path: String, startFromBeginning: Bool = false,
+         openedAutomatically: Bool = false) {
         self.path = path
         self.startFromBeginning = startFromBeginning
+        self.openedAutomatically = openedAutomatically
     }
 
     @EnvironmentObject private var model: AppModel
@@ -42,7 +47,8 @@ struct ReaderScreen: View {
                         originalImages: model.config.originalImages,
                         external: model.external),
             prefs: .shared,
-            startFromBeginning: startFromBeginning)
+            startFromBeginning: startFromBeginning,
+            openedAutomatically: openedAutomatically)
     }
 }
 
