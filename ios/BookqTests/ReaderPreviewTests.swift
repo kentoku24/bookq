@@ -24,6 +24,10 @@ final class ReaderPreviewTests: XCTestCase {
         window?.isHidden = true
         window = nil
         harnesses.forEach { $0.end() }
+        for harness in harnesses where harness.pipeline === ImagePipeline.shared {
+            try? FileManager.default.removeItem(
+                at: ImageDiskCache(root: ImagePipeline.defaultDiskRoot, scope: harness.scope).directory)
+        }
         harnesses = []
         try? FileManager.default.removeItem(at: device)
         StubURLProtocol.reset()
@@ -443,12 +447,17 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertFalse(page.hasSpinner)
     }
 
-    /// A long page list scrolled while the server still makes the pictures.
-    func testAScrolledListDoesNotCrowdOutThePageOnScreen() async throws {
+    /// More pages than are kept decoded at once.
+    private func longBook() -> (server: PreviewServer, pack: Data) {
         let server = PreviewServer([.init("Book", pages: 90)])
         server.start()
         let small = TestPicture.jpeg([90, 90, 90], size: CGSize(width: 24, height: 35))
-        let pack = TestPicture.pack(Array(repeating: small, count: 90))
+        return (server, TestPicture.pack(Array(repeating: small, count: 90)))
+    }
+
+    /// A long page list scrolled while the server still makes the pictures.
+    func testAScrolledListDoesNotCrowdOutThePageOnScreen() async throws {
+        let (server, pack) = longBook()
         server.answerPreviews { _, asked in
             asked == 1 ? .init(status: 202, body: Data(), headers: ["Retry-After": "2"])
                 : .init(status: 200, body: pack)
@@ -461,10 +470,83 @@ final class ReaderPreviewTests: XCTestCase {
         for page in 0..<90 { session.thumbnailDisappeared(ofPage: page) }
         let page = try XCTUnwrap(app.pageView(0, session, controller))
         XCTAssertNil(page.displayedImage)
+        // Looked at after each batch: what is made too much is let go of
+        // again.
+        let near = session.prefetchPages
+        var made: Set<Int> = []
+        let watch = app.previews.changes.sink {
+            made.formUnion((0..<90).filter { session.previewImage(ofPage: $0) != nil })
+        }
+        defer { watch.cancel() }
         app.clock.advance(by: 2)
-        let filled = await eventually { page.showsPreview }
+        let filled = await eventually { page.showsPreview && made.isSuperset(of: near) }
         XCTAssertTrue(filled)
-        XCTAssertNil(session.previewImage(ofPage: 60), "made for a page that is gone")
+        await settle()
+        XCTAssertEqual(made.subtracting(near), [], "made for pages that are gone")
+    }
+
+    /// A page list longer than what is kept decoded pushes out the pictures
+    /// of the pages being read. Their views are made anew by each of these,
+    /// and must not stay empty.
+    func testPagesLaidOutAnewAfterALongListHaveTheirPreviews() async throws {
+        let (server, pack) = longBook()
+        server.answerPreviews { _, _ in .init(status: 200, body: pack) }
+        let landscape = CGSize(width: 844, height: 390)
+
+        func check(_ name: String, page: Int = 0, inPairs: Bool = false,
+                   _ layOutAnew: (ReaderSession, ReaderPagerController) -> Void) async throws {
+            let app = launch(server, on: device.appendingPathComponent(UUID().uuidString))
+            let (session, controller) = try await app.openReader("Book")
+            session.prefs.landscapeSpread = inPairs
+            session.prefs.landscapePeek = true
+            resize(session, controller, to: landscape)
+            func isShown() -> Bool {
+                controller.view.layoutIfNeeded()
+                return app.pageView(page, session, controller)?.showsPreview == true
+            }
+            let before = await eventually { isShown() }
+            XCTAssertTrue(before, name)
+
+            // The latest first, so 31 comes last.
+            let list = 30..<90
+            XCTAssertGreaterThan(list.count, PreviewStore.maxDecoded)
+            for listed in list { session.thumbnailAppeared(ofPage: listed) }
+            let all = await eventually { session.previewImage(ofPage: 31) != nil }
+            XCTAssertTrue(all, name)
+            XCTAssertNil(session.previewImage(ofPage: page), "\(name): still decoded")
+            for listed in list { session.thumbnailDisappeared(ofPage: listed) }
+            XCTAssertTrue(isShown(), "\(name): lost with the list")
+
+            let old = app.pageView(page, session, controller)?.displayedImage
+            layOutAnew(session, controller)
+            let after = await eventually {
+                isShown() && app.pageView(page, session, controller)?.displayedImage !== old
+            }
+            XCTAssertTrue(after, "\(name): an empty frame, or not laid out anew")
+            app.end()
+        }
+
+        try await check("direction") { session, _ in session.setDirection(.leftToRight) }
+        try await check("peek") { session, _ in session.setLandscapePeek(false) }
+        try await check("pairs") { session, _ in session.setLandscapeSpread(true) }
+        try await check("cover", inPairs: true) { session, _ in session.toggleSpreadOffset() }
+        try await check("rotation") { session, controller in
+            self.resize(session, controller, to: PreviewHarness.size)
+        }
+        // The page being read turns out to be a double page: the strip is
+        // fitted to it, and its neighbour is still on its way.
+        let double = TestPicture.jpeg(Self.ownColor, size: CGSize(width: 1130, height: 780))
+        try await check("the page's own shape", page: 1) { _, _ in
+            server.set("/view/Book/p00.jpg", .image(double))
+        }
+    }
+
+    private func resize(_ session: ReaderSession, _ controller: ReaderPagerController,
+                        to size: CGSize) {
+        session.viewportChanged(size)
+        controller.view.frame = CGRect(origin: .zero, size: size)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
     }
 
     func testClosingTheBookSendsNothing() async throws {
@@ -545,16 +627,57 @@ final class ReaderPreviewTests: XCTestCase {
         }
     }
 
+    /// The value the scrubber's thumb is at.
+    @Observable @MainActor
+    fileprivate final class Scrubbing {
+        var value: Int
+        init(_ value: Int) { self.value = value }
+    }
+
+    fileprivate struct ScrubbedBubble: View {
+        let session: ReaderSession
+        let scrubbing: Scrubbing
+
+        var body: some View { ReaderScrubberBubble(session: session, value: scrubbing.value) }
+    }
+
+    /// The scrubber passes a page while the server still makes the pictures.
+    func testNothingIsMadeForAThumbnailThatIsGone() async throws {
+        let server = bookServer()
+        let pack = PreviewServer.pack(of: server.volumes[0])
+        server.answerPreviews { _, asked in
+            asked == 1 ? .init(status: 202, body: Data(), headers: ["Retry-After": "2"])
+                : .init(status: 200, body: pack)
+        }
+        let app = launch(server, pipeline: .shared)
+        let (session, _) = try await app.openReader("Book")
+        let waits = await eventually { app.clock.sleeping == 1 }
+        XCTAssertTrue(waits)
+        let scrubbing = Scrubbing(8)
+        show(ScrubbedBubble(session: session, scrubbing: scrubbing))
+        await settle()
+        scrubbing.value = 6
+        await settle()
+        app.clock.advance(by: 2)
+        let ready = await eventually { session.previewImage(ofPage: 6) != nil }
+        XCTAssertTrue(ready, "the page the bubble shows")
+        await settle()
+        XCTAssertNil(session.previewImage(ofPage: 8), "made for a page that is gone")
+    }
+
     func testThePageListStartsWithPreviews() async throws {
         let server = bookServer()
         let ratio = PreviewServer.pageSize.width / PreviewServer.pageSize.height
         // Three columns 10 pt apart between margins of 16 pt.
         let cell = CGSize(width: (390 - 32 - 20) / 3, height: (390 - 32 - 20) / 3 / ratio)
         let bubble = CGSize(width: 116 * ratio, height: 116)
+        // Not one of those prepared for the page being read (0…4): only the
+        // thumbnail itself asks for its preview.
+        let page = 8
         /// Previews and the empty frame, in each of the two places.
         var frames: [(name: String, frame: CGRect)] = []
 
-        func check(_ name: String, page: Int, size: CGSize, _ app: PreviewHarness) async throws {
+        func check(_ name: String, size: CGSize) async throws {
             let preview = TestPicture.color(page)
             let found = try await frame(of: preview)
             let colored = try XCTUnwrap(found, "\(name): no preview")
@@ -579,19 +702,20 @@ final class ReaderPreviewTests: XCTestCase {
             let app = launch(server, on: device.appendingPathComponent(UUID().uuidString),
                              pipeline: .shared)
             let (session, _) = try await app.openReader("Book", withPreviews: withPreviews)
-            let known = await eventually { session.knownAspectRatio(ofPage: 4) != nil }
+            let known = await eventually { session.knownAspectRatio(ofPage: page) != nil }
             XCTAssertTrue(known, "no page sizes")
+            XCTAssertFalse(session.prefetchPages.contains(page))
             session.overviewPresented = true
             return (app, session)
         }
 
         var (app, session) = try await reader(withPreviews: true)
         show(OverviewView(session: session))
-        try await check("the page list", page: 4, size: cell, app)
+        try await check("the page list", size: cell)
         app.end()
         (app, session) = try await reader(withPreviews: true)
-        show(ReaderScrubberBubble(session: session, value: 3))
-        try await check("the bubble", page: 3, size: bubble, app)
+        show(ReaderScrubberBubble(session: session, value: page))
+        try await check("the bubble", size: bubble)
         app.end()
 
         (app, session) = try await reader(withPreviews: false)
@@ -599,7 +723,7 @@ final class ReaderPreviewTests: XCTestCase {
             if name == "the page list" {
                 show(OverviewView(session: session))
             } else {
-                show(ReaderScrubberBubble(session: session, value: 3))
+                show(ReaderScrubberBubble(session: session, value: page))
             }
             try await Task.sleep(nanoseconds: 700_000_000)
             let shown = try windowPixels()
@@ -608,9 +732,5 @@ final class ReaderPreviewTests: XCTestCase {
             XCTAssertTrue(shown.isAt(x, y, [41, 41, 41]), "\(name): \(shown[x, y])")
         }
         app.end()
-        for harness in harnesses where harness.pipeline === ImagePipeline.shared {
-            try? FileManager.default.removeItem(
-                at: ImageDiskCache(root: ImagePipeline.defaultDiskRoot, scope: harness.scope).directory)
-        }
     }
 }

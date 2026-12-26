@@ -795,6 +795,7 @@ final class ReaderSession {
         prefs.applyDirection(direction)
         guard loadState == .ready else { return }
         engine?.reloadLayout(scrollTo: currentSpread)
+        prefetchAround()
         publishExternal()
     }
 
@@ -802,6 +803,7 @@ final class ReaderSession {
         prefs.landscapePeek = on
         guard loadState == .ready else { return }
         engine?.reloadLayout(scrollTo: currentSpread)
+        prefetchAround()
         publishExternal()
     }
 
@@ -1183,7 +1185,15 @@ final class ReaderSession {
         let pages = prefetchPages
         submitPrefetch(pages.compactMap { pageRequest($0) })
         followChapter()
-        deps.previews?.prepare(pages.compactMap { previewPage($0) })
+        preparePreviews()
+    }
+
+    /// The previews of the pages around this one, also those let go of
+    /// since (a long page list pushes them out): page views made anew have
+    /// nothing else to show.
+    func preparePreviews() {
+        guard !closed else { return }
+        deps.previews?.prepare(prefetchPages.compactMap { previewPage($0) })
     }
 
     private func submitPrefetch(_ requests: [ImageRequest]) {
