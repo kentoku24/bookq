@@ -724,7 +724,10 @@ final class ReaderPreviewTests: XCTestCase {
         try await check("direction") { session, _ in session.setDirection(.leftToRight) }
         try await check("peek") { session, _ in session.setLandscapePeek(false) }
         try await check("pairs") { session, _ in session.setLandscapeSpread(true) }
-        try await check("cover", inPairs: true) { session, _ in session.toggleSpreadOffset() }
+        try await check("other pairs", inPairs: true) { session, _ in
+            session.evidence.pins = [0: .together]
+            session.regroup()
+        }
         try await check("rotation") { session, controller in
             self.resize(session, controller, to: PreviewHarness.size)
         }

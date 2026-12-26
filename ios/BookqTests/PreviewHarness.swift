@@ -363,7 +363,8 @@ final class PreviewHarness {
         return (session, controller)
     }
 
-    private func tree() -> [TreeNode] {
+    /// The library with the server's chapters.
+    func tree() -> [TreeNode] {
         var root = TreeNode(name: "", type: "folder", children: [])
         func insert(_ names: ArraySlice<Substring>, pages: Int, into node: inout TreeNode) {
             guard let name = names.first else {

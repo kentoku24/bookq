@@ -26,7 +26,7 @@ final class ReaderModelTests: XCTestCase {
     func testSingleModeOnePagePerSpread() {
         let w = ReaderWork.assemble(clickedPath: "a",
                                     chapters: [chapter("a", "a", 5)],
-                                    pageMode: .single, spreadOffset: 0)
+                                    pageMode: .single)
         XCTAssertEqual(w.spreads, [[0], [1], [2], [3], [4]])
         XCTAssertEqual(w.realCount, 5)
     }
@@ -34,21 +34,14 @@ final class ReaderModelTests: XCTestCase {
     func testSpreadModeOffset0Pairs() {
         let w = ReaderWork.assemble(clickedPath: "a",
                                     chapters: [chapter("a", "a", 5)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         XCTAssertEqual(w.spreads, [[0, 1], [2, 3], [4]])
-    }
-
-    func testSpreadModeOffset1CoverSolo() {
-        let w = ReaderWork.assemble(clickedPath: "a",
-                                    chapters: [chapter("a", "a", 5)],
-                                    pageMode: .spread, spreadOffset: 1)
-        XCTAssertEqual(w.spreads, [[0], [1, 2], [3, 4]])
     }
 
     func testSpreadOf() {
         let w = ReaderWork.assemble(clickedPath: "a",
                                     chapters: [chapter("a", "a", 5)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         XCTAssertEqual(w.spreadOf(3), 1)
     }
 
@@ -60,7 +53,7 @@ final class ReaderModelTests: XCTestCase {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 4),
                                                chapter("02", "w/02", 3)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         XCTAssertEqual(w.boundaries, [0, 4])
         XCTAssertEqual(w.images.count, 7)
         XCTAssertEqual(w.images.filter(\.isSpacer).count, 0)
@@ -72,30 +65,13 @@ final class ReaderModelTests: XCTestCase {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 4)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         XCTAssertEqual(w.images.count, 8)          // +1 spacer
         XCTAssertTrue(w.images[3].isSpacer)
         XCTAssertEqual(w.boundaries, [0, 4])
         XCTAssertEqual(w.spreads, [[0, 1], [2], [4, 5], [6, 7]])
         XCTAssertEqual(w.realCount, 7)
         XCTAssertEqual(w.realIndex(at: 4), 3)
-    }
-
-    func testCrossChapterOffset1Chapter0GetsLeadingSpacer() {
-        // Padding contract (#441, web parity): pad=(0-1+2)%2=1 → cover is
-        // NOT solo in cross-chapter mode; chapters start on pair
-        // boundaries instead.
-        let w = ReaderWork.assemble(clickedPath: "w/01",
-                                    chapters: [chapter("01", "w/01", 3),
-                                               chapter("02", "w/02", 2)],
-                                    pageMode: .spread, spreadOffset: 1)
-        // c0: startIdx=0 → pad 1; c1: startIdx=4 → pad (4-1+2)%2=1
-        // images: [S, r0, r1, r2, S, s0, s1]
-        XCTAssertTrue(w.images[0].isSpacer)
-        XCTAssertTrue(w.images[4].isSpacer)
-        XCTAssertEqual(w.boundaries, [1, 5])
-        // groups: [0]=spacer dropped, (1,2), (3,4)→4 spacer→[3], (5,6)
-        XCTAssertEqual(w.spreads, [[1, 2], [3], [5, 6]])
     }
 
     func testCrossChapterThreeChaptersCumulativePadsOffset0() {
@@ -106,7 +82,7 @@ final class ReaderModelTests: XCTestCase {
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 3),
                                                chapter("03", "w/03", 2)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         XCTAssertEqual(w.boundaries, [0, 4, 8])
         XCTAssertTrue(w.images[3].isSpacer)
         XCTAssertTrue(w.images[7].isSpacer)
@@ -114,27 +90,54 @@ final class ReaderModelTests: XCTestCase {
         XCTAssertEqual(w.spreads, [[0, 1], [2], [4, 5], [6], [8, 9]])
     }
 
-    func testCrossChapterThreeChaptersCumulativePadsOffset1() {
-        // #441: cumulative pads (3/3/2 pages, offset 1) — leading spacer
-        // plus spacers before c1 and c2 → boundaries [1,5,9].
-        let w = ReaderWork.assemble(clickedPath: "w/01",
-                                    chapters: [chapter("01", "w/01", 3),
-                                               chapter("02", "w/02", 3),
-                                               chapter("03", "w/03", 2)],
-                                    pageMode: .spread, spreadOffset: 1)
-        XCTAssertEqual(w.boundaries, [1, 5, 9])
-        XCTAssertTrue(w.images[0].isSpacer)
-        XCTAssertTrue(w.images[4].isSpacer)
-        XCTAssertTrue(w.images[8].isSpacer)
-        XCTAssertEqual(w.images.count, 11)
-        XCTAssertEqual(w.spreads, [[1, 2], [3], [5, 6], [7], [9, 10]])
+    /// Two chapters of one volume. The drawing on the last page of the first
+    /// seems to run on into the second, which has no cover of its own.
+    func testPairsNeverCrossAChapter() {
+        let chapters = [chapter("01", "w/01", 3), chapter("02", "w/02", 4)]
+        var facts = BookFacts(
+            path: "w",
+            parts: chapters.map { .init(path: $0.fullPath, title: $0.name, pages: $0.images.count) },
+            pages: chapters.flatMap(\.images).map { PageFacts(name: $0.name, width: 1000, height: 1422) })
+        facts.pages[2].join = 4
+        /// Without the spacers: `realIndex`.
+        func spreads(clicked: Int, isKnown: Bool) -> [[Int]] {
+            let work = ReaderWork.assemble(clickedPath: chapters[clicked].fullPath, chapters: chapters,
+                                           pageMode: .spread)
+            var evidence = PairEvidence()
+            if isKnown {
+                for c in chapters.indices { evidence.learn(from: facts, chapter: c, of: work) }
+            }
+            return work.regrouped(evidence: evidence).spreads.map { $0.map(work.realIndex(at:)) }
+        }
+        for clicked in 0...1 {
+            XCTAssertEqual(spreads(clicked: clicked, isKnown: true), [[0], [1, 2], [3, 4], [5, 6]])
+            XCTAssertEqual(spreads(clicked: clicked, isKnown: false), [[0, 1], [2], [3, 4], [5, 6]])
+        }
+    }
+
+    /// Half-measured pages lean only because their partners are still to
+    /// come, and a page the server does not know of is no partner either.
+    func testOnlyWhatIsCertainCounts() {
+        let work = ReaderWork.assemble(clickedPath: "a", chapters: [chapter("a", "a", 6)],
+                                       pageMode: .spread)
+        func spreads(complete: Bool, names: [Int]) -> [[Int]] {
+            let facts = BookFacts(path: "a", complete: complete, pages: names.map {
+                PageFacts(name: "p\($0).png", width: 1000, height: 1422, join: $0 == 3 ? 4 : 0)
+            })
+            var evidence = PairEvidence()
+            evidence.learn(from: facts, chapter: 0, of: work)
+            return work.regrouped(evidence: evidence).spreads
+        }
+        XCTAssertEqual(spreads(complete: true, names: Array(1...6)), [[0], [1], [2, 3], [4, 5]])
+        XCTAssertEqual(spreads(complete: false, names: Array(1...6)), [[0], [1, 2], [3, 4], [5]])
+        XCTAssertEqual(spreads(complete: true, names: [1, 2, 3, 5, 6]), [[0], [1, 2], [3, 4], [5]])
     }
 
     func testChapterInfoLocalIndex() {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 4)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         // boundaries [0,4] (1 spacer); global 5 → chapter1 local 1
         let info = w.chapterInfo(at: 5)
         XCTAssertEqual(info.chapterIdx, 1)
@@ -148,7 +151,7 @@ final class ReaderModelTests: XCTestCase {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 4)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         // saved.page=2 on chapter1 → boundaries[1]+2 = 6
         XCTAssertEqual(w.resumeGlobalIndex(chapterIdx: 1, localIdx: 2), 6)
         // out-of-range clamps to chapter start
@@ -217,7 +220,7 @@ final class ReaderModelTests: XCTestCase {
     func testChapterSpreadRangeSingleChapterIsFullBook() {
         let w = ReaderWork.assemble(clickedPath: "a",
                                     chapters: [chapter("a", "a", 5)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         // boundaries.count <= 1 → the whole book is the clamp range.
         XCTAssertEqual(w.chapterSpreadRange(0).lo, 0)
         XCTAssertEqual(w.chapterSpreadRange(0).hi, 2)
@@ -230,28 +233,13 @@ final class ReaderModelTests: XCTestCase {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 4)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         let r0 = w.chapterSpreadRange(0)
         XCTAssertEqual(r0.lo, 0)
         XCTAssertEqual(r0.hi, 1)
         let r1 = w.chapterSpreadRange(1)
         XCTAssertEqual(r1.lo, 2)
         XCTAssertEqual(r1.hi, 3)
-    }
-
-    func testChapterSpreadRangeLeadingSpacerOffset1() {
-        // offset1 cross-chapter quirk: leading spacer + boundary spacer.
-        // spreads [[1,2],[3],[5,6]] — ch0 = 0-1, ch1 = 2 only.
-        let w = ReaderWork.assemble(clickedPath: "w/01",
-                                    chapters: [chapter("01", "w/01", 3),
-                                               chapter("02", "w/02", 2)],
-                                    pageMode: .spread, spreadOffset: 1)
-        let r0 = w.chapterSpreadRange(0)
-        XCTAssertEqual(r0.lo, 0)
-        XCTAssertEqual(r0.hi, 1)
-        let r1 = w.chapterSpreadRange(1)
-        XCTAssertEqual(r1.lo, 2)
-        XCTAssertEqual(r1.hi, 2)
     }
 
     // MARK: - chapter-local slider (web syncChapterSlider parity)
@@ -261,7 +249,7 @@ final class ReaderModelTests: XCTestCase {
         // spreads [[0,1],[2,3],[4]] → span 2.
         let w = ReaderWork.assemble(clickedPath: "a",
                                     chapters: [chapter("a", "a", 5)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         XCTAssertEqual(w.chapterSliderMax(at: 0), 2)
         XCTAssertEqual(w.idxToChapterSlider(0), 0)
         XCTAssertEqual(w.idxToChapterSlider(4), 2)
@@ -277,7 +265,7 @@ final class ReaderModelTests: XCTestCase {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 4)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         // ch0 side: span covers only its 2 spreads.
         XCTAssertEqual(w.chapterSliderMax(at: 2), 1)
         XCTAssertEqual(w.idxToChapterSlider(0), 0)
@@ -299,7 +287,7 @@ final class ReaderModelTests: XCTestCase {
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 4)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         // at ch0 (idx 2): val 99 → ch0's last spread first page (2),
         // never ch1's first page (4).
         XCTAssertEqual(w.chapterSliderToIdx(99, at: 2), 2)

@@ -158,7 +158,7 @@ final class ReaderUITests: XCTestCase {
     }
 
     private static let portraitButtons = ["readerClose", "readerOverviewBtn", "readerSettingsBtn"]
-    private static let landscapeButtons = portraitButtons + ["readerSpreadToggle", "readerOffsetToggle"]
+    private static let landscapeButtons = portraitButtons + ["readerSpreadToggle", "readerPairsBtn"]
 
     /// Every control sits in the one panel at the bottom, whichever way the
     /// device is held and however often it was turned. A touch between the
@@ -178,21 +178,75 @@ final class ReaderUITests: XCTestCase {
         XCTAssertTrue(panel.exists, "a touch beside the buttons closed the panel")
         XCTAssertEqual(counter.label, "1 / 3")
 
+        // Which pages face each other is settled once the server has looked
+        // at the book: the cover alone, then page 2 with page 3.
+        rotate(to: .landscapeLeft)
+        expectCounter("1 / 3")
+        checkPanel(landscape: true, shows: Self.landscapeButtons)
+        let pairs = app.buttons["readerPairsBtn"]
+        pairs.tap()
+        expectPair("1ページだけ")
+        pairs.tap()
+        app.assertGone(app.buttons["1ページだけ"], within: 10, "the choices stayed open")
+        rotate(to: .portrait)
+        expectCounter("1 / 3")
+
         tap(atX: 0.15)
         expectCounter("2 / 3")
-        tap(atX: 0.15)
-        expectCounter("3 / 3")
         checkPanel(landscape: false, shows: Self.portraitButtons)
         rotate(to: .landscapeLeft)
-        expectCounter("3 / 3")
+        expectCounter("2 / 3")
         checkPanel(landscape: true, shows: Self.landscapeButtons)
         rotate(to: .portrait)
-        expectCounter("3 / 3")
+        expectCounter("2 / 3")
         checkPanel(landscape: false, shows: Self.portraitButtons)
     }
 
+    /// Waits until 見開きの組み says that these pages are on screen.
+    private func expectPair(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
+        let current = app.buttons.matching(NSPredicate(
+            format: "label == %@ AND selected == YES", label)).firstMatch
+        app.assertExists(current, within: 10, "\(label) is not the current pair",
+                         file: file, line: line)
+    }
+
+    /// One correction lasts, and one button takes it back.
+    func testPairCorrectionSurvivesRelaunchAndCanBeUndone() throws {
+        let pairs = app.buttons["readerPairsBtn"]
+        let alone = "1ページだけ", together = "1ページと2ページを組む"
+        let undo = app.buttons["この巻の直しをすべて取り消す"]
+        try startOver()
+        openVol1Reader()
+        rotate(to: .landscapeLeft)
+        pairs.tap()
+        expectPair(alone)
+        XCTAssertTrue(app.buttons[together].exists)
+        XCTAssertFalse(app.buttons[together].isSelected)
+        XCTAssertFalse(undo.exists)
+
+        app.buttons[together].tap()
+        expectPair(together)
+        app.assertExists(undo, within: 10)
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app may come up in the book that was being read.
+        if !counter.waitForExistence(timeout: 20) { openVol1Reader() }
+        rotate(to: .landscapeLeft)
+        app.assertGone(app.buttons[together], within: 5, "the choices were open")
+        pairs.tap()
+        expectPair(together)
+
+        undo.tap()
+        expectPair(alone)
+        app.assertGone(undo, within: 10, "there is nothing left to take back")
+        pairs.tap()
+        app.assertGone(app.buttons[alone], within: 10, "the choices stayed open")
+        XCTAssertFalse(app.buttons[together].exists)
+    }
+
     /// The chapter jumps work from the panel upright and on the side, where
-    /// a phone had none before; so does the cover on its own.
+    /// a phone had none before.
     func testChapterButtonsAndCoverToggleWorkFromThePanel() throws {
         try startOver()
         for path in ["Series", "Series/x-chapters", "Series/x-chapters/a"] {
@@ -218,13 +272,6 @@ final class ReaderUITests: XCTestCase {
         rotate(to: .landscapeLeft)
         expectCounter("1 / 4")
         jumpThereAndBack()
-
-        let cover = app.buttons["readerOffsetToggle"]
-        XCTAssertEqual(cover.value as? String, "オフ")
-        cover.tap()
-        app.assertExists(app.buttons.matching(NSPredicate(
-            format: "identifier == %@ AND value == %@", "readerOffsetToggle", "オン")).firstMatch,
-                         within: 10, "the cover did not go on its own")
     }
 
     /// The panel's text grows with the setting only up to a point, and the

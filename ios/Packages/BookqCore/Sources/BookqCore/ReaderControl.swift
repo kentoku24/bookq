@@ -10,7 +10,7 @@
     case overview = "readerOverviewBtn"
     case bookmark = "readerBookmarkBtn"
     case spread = "readerSpreadToggle"
-    case coverAlone = "readerOffsetToggle"
+    case pairs = "readerPairsBtn"
     case externalDisplay = "readerExternalBtn"
     case settings = "readerSettingsBtn"
     case previousChapter = "readerPrevChapterBtn"
@@ -29,7 +29,7 @@
         case .overview: return "ページ一覧"
         case .bookmark: return "しおり"
         case .spread: return "見開き表示"
-        case .coverAlone: return "表紙を単独で表示"
+        case .pairs: return "見開きの組み"
         case .externalDisplay: return "外部ディスプレイに表示"
         case .settings: return "読書設定"
         case .previousChapter: return "前の章"
@@ -97,7 +97,7 @@ extension ReaderControl {
         case .close, .settings: return true
         case .overview, .bookmark, .counter: return isReady
         case .spread: return state.isLandscape
-        case .coverAlone: return state.isLandscape && state.isSpread
+        case .pairs: return state.isLandscape && state.isSpread
         case .externalDisplay: return state.hasExternalDisplay
         // An empty folder can have chapters too, but none to jump to.
         case .previousChapter, .nextChapter: return isReady && state.chapterCount > 1

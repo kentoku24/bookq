@@ -40,11 +40,12 @@ final class ReaderPanelLayoutTests: XCTestCase {
     private func layout(_ screen: Screen, _ controls: [ReaderControl]? = nil,
                         direction: ReadingDirection = .rightToLeft, titleHeight: CGFloat = 44,
                         counterWidth: CGFloat = 60,
-                        chapterButtonWidth: CGFloat = 44) -> ReaderPanelLayout {
+                        chapterButtonWidth: CGFloat = 44,
+                        drawerHeight: CGFloat = 0) -> ReaderPanelLayout {
         ReaderPanelLayout(screenHeight: screen.height, safeArea: screen.safeArea,
                           controls: controls ?? everything(on: screen), direction: direction,
                           titleHeight: titleHeight, counterWidth: counterWidth,
-                          chapterButtonWidth: chapterButtonWidth)
+                          chapterButtonWidth: chapterButtonWidth, drawerHeight: drawerHeight)
     }
 
     private func checkApart(_ layout: ReaderPanelLayout, _ what: String) {
@@ -138,6 +139,48 @@ final class ReaderPanelLayoutTests: XCTestCase {
         XCTAssertEqual(layout(screens[3], [.close, .settings]).panel.height, 50)
     }
 
+    /// 見開きの組み: the pictures, and a row to take corrections back.
+    func testThePairsDrawerKeepsTheButtonsInPlace() throws {
+        func buttons(_ layout: ReaderPanelLayout) -> [ReaderControl: CGRect] {
+            layout.frames.filter { $0.key.isButton && !$0.key.isChapterJump }
+        }
+        func open(_ screen: Screen, canUndo: Bool) -> ReaderPanelLayout {
+            let low = ReaderPanelLayout.isLow(screenHeight: screen.height)
+            return layout(screen, drawerHeight: ReaderDrawer.pairs.height(low: low, canUndo: canUndo))
+        }
+        let tablet = screens[8], closed = layout(tablet)
+        XCTAssertEqual(closed.panel.minY, 612)
+        XCTAssertNil(closed.drawer)
+        XCTAssertNotNil(buttons(closed)[.pairs])
+        for (canUndo, top, height) in [(false, 508, 104), (true, 464, 148)] as [(Bool, CGFloat, CGFloat)] {
+            let opened = open(tablet, canUndo: canUndo)
+            XCTAssertEqual(opened.panel.minY, top)
+            XCTAssertEqual(opened.panel.maxY, closed.panel.maxY)
+            XCTAssertEqual(buttons(opened), buttons(closed))
+            XCTAssertEqual(Set(opened.frames.keys), Set(closed.frames.keys))
+            let drawer = try XCTUnwrap(opened.drawer)
+            XCTAssertEqual(drawer.height, height)
+            XCTAssertEqual(drawer.maxY, try XCTUnwrap(opened.frames[.pairs]).minY)
+            XCTAssertEqual(drawer.minY, try XCTUnwrap(opened.frames[.scrubber]).maxY)
+            XCTAssertTrue(opened.panel.contains(drawer))
+            checkApart(opened, "\(tablet), undo: \(canUndo)")
+        }
+
+        let phone = screens[4], low = layout(phone)
+        XCTAssertEqual(low.panel.minY, 282)
+        for (canUndo, top, height) in [(false, 242, 84), (true, 198, 128)] as [(Bool, CGFloat, CGFloat)] {
+            let opened = open(phone, canUndo: canUndo)
+            XCTAssertEqual(opened.panel.minY, top)
+            XCTAssertEqual(opened.panel.maxY, low.panel.maxY)
+            XCTAssertEqual(buttons(opened), buttons(low))
+            XCTAssertEqual(Set(opened.frames.keys), Set(buttons(low).keys), "the upper row is still there")
+            let drawer = try XCTUnwrap(opened.drawer)
+            XCTAssertEqual(drawer.height, height)
+            XCTAssertEqual(drawer.maxY, try XCTUnwrap(opened.frames[.pairs]).minY)
+            XCTAssertTrue(opened.panel.contains(drawer))
+        }
+    }
+
     func testButtonsWrapWhenTheyDoNotFit() {
         XCTAssertEqual(ReaderPanelLayout.rows(of: 6, in: 331), [6])
         XCTAssertEqual(ReaderPanelLayout.rows(of: 9, in: 331), [7, 2])
@@ -148,7 +191,7 @@ final class ReaderPanelLayoutTests: XCTestCase {
 
     /// No screen of the table is narrow enough for a second row yet.
     func testWrappedButtonsGetARowOfTheirOwn() {
-        let buttons: [ReaderControl] = [.close, .overview, .spread, .coverAlone, .externalDisplay, .settings]
+        let buttons: [ReaderControl] = [.close, .overview, .spread, .pairs, .externalDisplay, .settings]
         let layout = layout(Screen(width: 280, height: 800), buttons)
         XCTAssertEqual(Set(layout.frames.keys), Set(buttons))
         checkApart(layout, "six buttons in 280 pt")

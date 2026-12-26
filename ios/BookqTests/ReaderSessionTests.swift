@@ -1796,17 +1796,12 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(s.work?.pageMode, .spread)
         XCTAssertEqual(s.currentIdx, 2, "entering spread mode snaps to the pair start")
         XCTAssertEqual(s.currentSpread, 1)
-        s.toggleSpreadOffset()
-        XCTAssertEqual(s.spreadOffset, 1)
-        XCTAssertEqual(s.work?.spreads, [[0], [1, 2], [3]])
-        XCTAssertEqual(s.currentIdx, 2)
-        XCTAssertEqual(s.currentSpread, 1)
+        XCTAssertEqual(s.work?.spreads, [[0, 1], [2, 3]])
         s.viewportChanged(Self.portrait)
         XCTAssertEqual(s.pageMode, .single)
-        XCTAssertEqual(s.spreadOffset, 0, "leaving spread mode drops the cover offset")
-        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentIdx, 2, "the first page of the pair")
         XCTAssertEqual(s.currentSpread, 2)
-        XCTAssertEqual(engine.reloads, [0, 1, 1, 2])
+        XCTAssertEqual(engine.reloads, [0, 1, 2])
     }
 
     func testLandscapeSpreadSettingRegroups() async {

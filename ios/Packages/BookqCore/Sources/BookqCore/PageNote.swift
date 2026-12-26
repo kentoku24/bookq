@@ -5,6 +5,9 @@
 @frozen public enum PageNote: String, CaseIterable, Sendable {
     /// A bookmark; its value is `{}`.
     case bookmark = "mark"
+    /// A correction of the pairs, about the page and the one after it; its
+    /// value is the raw value of a `PagePin`.
+    case pin = "pin"
 
     public func key(for page: PageRef) -> String {
         rawValue + "/" + page.path

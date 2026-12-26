@@ -17,6 +17,7 @@ struct ReaderPanel: View {
 
     @EnvironmentObject private var external: ExternalDisplayStore
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
@@ -34,9 +35,15 @@ struct ReaderPanel: View {
                 counterWidth: text.counterWidth(session.counterText),
                 chapterButtonWidth: bareArrows(low)
                     ? ReaderPanelLayout.target
-                    : text.chapterButtonWidth(ReaderControl.nextChapter.label))
+                    : text.chapterButtonWidth(ReaderControl.nextChapter.label),
+                drawerHeight: drawerHeight(low: low))
             panel(layout, low: low)
         }
+    }
+
+    private func drawerHeight(low: Bool) -> CGFloat {
+        guard let drawer = session.openDrawer else { return 0 }
+        return drawer.height(low: low, canUndo: drawer == .pairs && session.hasPairCorrections)
     }
 
     /// "次の章" beside its arrow leaves no room for the counter in 320 pt at
@@ -55,6 +62,12 @@ struct ReaderPanel: View {
                     // The scrubber's bubble covers the rows above it.
                     .zIndex(control == .scrubber ? 1 : 0)
             }
+            if let drawer = session.openDrawer, let frame = layout.drawer {
+                view(for: drawer, low: low)
+                    .frame(width: frame.width, height: frame.height)
+                    .position(x: frame.midX - layout.panel.minX, y: frame.midY - layout.panel.minY)
+                    .transition(.opacity)
+            }
         }
         .frame(width: layout.panel.width, height: layout.panel.height)
         .readerChromeSurface(Self.shape)
@@ -70,18 +83,22 @@ struct ReaderPanel: View {
     // MARK: - State
 
     private var controls: [ReaderControl] {
+        Self.controls(for: session, hasExternalDisplay: external.accessoryAvailable
+            || external.connected || !external.userEnabled)
+    }
+
+    static func controls(for session: ReaderSession, hasExternalDisplay: Bool) -> [ReaderControl] {
         ReaderControl.shown(in: .init(
-            phase: phase,
+            phase: phase(of: session),
             isLandscape: session.isLandscape,
             isSpread: session.pageMode == .spread,
             chapterCount: session.work?.chapters.count ?? 0,
             sliderMax: session.sliderMax,
-            hasExternalDisplay: external.accessoryAvailable || external.connected
-                || !external.userEnabled,
+            hasExternalDisplay: hasExternalDisplay,
             hasTitle: !session.workTitle.isEmpty))
     }
 
-    private var phase: ReaderControl.State.Phase {
+    private static func phase(of session: ReaderSession) -> ReaderControl.State.Phase {
         switch session.loadState {
         case .loading: return .loading
         case .ready: return .ready
@@ -110,12 +127,9 @@ struct ReaderPanel: View {
         case .spread:
             let on = session.prefs.landscapeSpread
             toggle(control, "book.pages", isOn: on) { session.setLandscapeSpread(!on) }
-        case .coverAlone:
-            // Shifts the pairing by one page (web `o=1`), so a two-page
-            // illustration that straddles the default pairs lines up.
-            toggle(control, "book.closed", isOn: session.spreadOffset == 1) {
-                session.toggleSpreadOffset()
-            }
+        case .pairs:
+            opener(control, "rectangle.split.2x1", of: .pairs)
+                .disabled(session.loadState != .ready)
         case .externalDisplay:
             let on = external.userEnabled
             toggle(control, external.connected && on ? "tv.fill" : "tv", isOn: on) {
@@ -140,6 +154,13 @@ struct ReaderPanel: View {
         }
     }
 
+    @ViewBuilder
+    private func view(for drawer: ReaderDrawer, low: Bool) -> some View {
+        switch drawer {
+        case .pairs: ReaderPairsDrawer(session: session, low: low)
+        }
+    }
+
     private func icon(_ control: ReaderControl, _ systemName: String, isOn: Bool = false,
                       action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -159,6 +180,18 @@ struct ReaderPanel: View {
                         action: @escaping () -> Void) -> some View {
         icon(control, systemName, isOn: isOn, action: action)
             .accessibilityValue(isOn ? "オン" : "オフ")
+    }
+
+    /// Opens its drawer above the buttons, and closes it again.
+    private func opener(_ control: ReaderControl, _ systemName: String,
+                        of drawer: ReaderDrawer) -> some View {
+        let isOpen = session.openDrawer == drawer
+        return icon(control, systemName, isOn: isOpen) {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.26)) {
+                session.toggleDrawer(drawer)
+            }
+        }
+        .accessibilityAddTraits(isOpen ? .isSelected : [])
     }
 
     /// The arrow points where the chapter lies: the next one is on the left

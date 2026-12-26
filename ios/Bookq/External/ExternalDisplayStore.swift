@@ -21,7 +21,6 @@ final class ExternalDisplayStore: ObservableObject {
         var pageAR: [Int: CGFloat]
         /// Web `lastAR` parity — fallback AR for pages not yet measured.
         var lastAR: CGFloat = 0.7
-        var spreadOffset: Int
         var landscapeSpread: Bool
         var urlFor: (PageRef) -> URL?
         /// Page order inside a spread and which margin holds the previous
@@ -38,6 +37,12 @@ final class ExternalDisplayStore: ObservableObject {
         /// The depth was reached by a step: slide there. A finger's movement
         /// is followed as it comes.
         var slidesToDepth = false
+
+        /// `work` with its spreads grouped for a display of this size, by the
+        /// device reader's rule (landscape && landscapeSpread → spread).
+        func work(in size: CGSize) -> ReaderWork {
+            work.withMode(ReaderWork.pageMode(for: size, landscapeSpread: landscapeSpread))
+        }
     }
 
     /// A display is attached and the accessory can present — drives

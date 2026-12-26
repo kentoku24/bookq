@@ -8,20 +8,31 @@ extension ReaderSession {
 
     /// Every page of a work about to open whose shape is known, and what the
     /// server measured around `page`.
-    func findStrips(in work: ReaderWork, near page: Int) {
+    func findShapes(in work: ReaderWork, near page: Int) {
         for (idx, ref) in work.images.enumerated() where !ref.isSpacer {
-            if let ratio = recordedAspectRatio(of: ref) { strips.learn(aspectRatio: ratio, ofPage: idx) }
+            if let ratio = recordedAspectRatio(of: ref) { learn(aspectRatio: ratio, ofPage: idx) }
         }
-        findStripsInFacts(in: work, around: page)
+        learnFromFacts(in: work, around: page)
     }
 
-    func findStrips(ofLeaf leaf: String) {
-        guard let work, let pages = work.pages(ofLeaf: leaf) else { return }
-        for idx in pages {
+    func findShapes(ofLeaf leaf: String) {
+        guard let work, let chapter = work.chapterIndex(ofLeaf: leaf) else { return }
+        for idx in work.pages(ofChapter: chapter) {
             if let ratio = recordedAspectRatio(of: work.images[idx]) {
-                strips.learn(aspectRatio: ratio, ofPage: idx)
+                learn(aspectRatio: ratio, ofPage: idx)
             }
         }
+    }
+
+    /// A page's shape is known. Whether that changed which pages fill a
+    /// spread by themselves.
+    @discardableResult
+    func learn(aspectRatio: CGFloat, ofPage idx: Int) -> Bool {
+        let isStripNews = strips.learn(aspectRatio: aspectRatio, ofPage: idx)
+        let isDouble = Spreads.isDoublePage(aspectRatio: aspectRatio)
+        guard isDouble != evidence.doublePages.contains(idx) else { return isStripNews }
+        if isDouble { evidence.doublePages.insert(idx) } else { evidence.doublePages.remove(idx) }
+        return true
     }
 
     private func recordedAspectRatio(of page: PageRef) -> CGFloat? {
@@ -33,20 +44,21 @@ extension ReaderSession {
 
     /// What the server measured in the chapter of `page` and those beside it:
     /// a turn back leads into one that nobody may have opened yet.
-    func findStripsInFacts(in work: ReaderWork, around page: Int) {
+    func learnFromFacts(in work: ReaderWork, around page: Int) {
         let current = work.chapterInfo(at: page).chapterIdx
         for chapter in current - 1...current + 1 {
             guard let leaf = work.chapters[safe: chapter]?.fullPath,
-                  let pages = work.pages(ofLeaf: leaf),
                   let facts = volumes.facts(for: leaf) else { continue }
+            evidence.learn(from: facts.book, chapter: chapter, of: work)
             var known: ServerPathMap<PageFacts> = [:]
             for page in facts.book.pages[facts.range] { known[page.name] = page }
-            for idx in pages {
-                guard let page = known[work.images[idx].name], page.isLongStrip else { continue }
+            for idx in work.pages(ofChapter: chapter) {
+                guard let page = known[work.images[idx].name],
+                      page.isLongStrip || page.isDoublePage else { continue }
                 // What was decoded here is what is drawn.
-                strips.learn(aspectRatio: recordedAspectRatio(of: work.images[idx])
-                                ?? CGFloat(page.width) / CGFloat(page.height), ofPage: idx)
-                strips.learn(cuts: page.cuts, ofPage: idx)
+                learn(aspectRatio: recordedAspectRatio(of: work.images[idx])
+                        ?? CGFloat(page.width) / CGFloat(page.height), ofPage: idx)
+                if page.isLongStrip { strips.learn(cuts: page.cuts, ofPage: idx) }
             }
         }
     }
@@ -95,44 +107,13 @@ extension ReaderSession {
     func stripRested() {
         keepStripDepth()
         publishExternal()
-        regroupAroundStrips()
+        regroup()
     }
 
     /// For VoiceOver: "12パーセント".
     var stripDepthText: String? {
         strips.depth.map { "\(Int(($0 * 100).rounded()))パーセント" }
     }
-
-    // MARK: Regrouping after a zoom
-
-    /// A regrouping undoes a zoom, so it waited for the end of this one.
-    /// Not from in here: the engine may be in the middle of a turn or a
-    /// layout, and the page still has to shrink back on screen.
-    func regroupAfterZoom() {
-        guard hasStripsToRegroup else { return }
-        Task { [weak self] in
-            try? await Task.sleep(for: Self.zoomOutDuration)
-            self?.regroupAroundStrips()
-        }
-    }
-
-    /// A turn ends a zoom, and must not pass over a strip found during it:
-    /// where the turn goes is decided only after the regrouping. Whether the
-    /// page being read is one of those strips.
-    func regroupBeforeTurn() -> Bool {
-        guard hasStripsToRegroup else { return false }
-        let wasStrip = work?.longStrips.contains(currentIdx) == true
-        engine?.resetZoom(animated: false)
-        regroupAroundStrips()
-        return !wasStrip && work?.longStrips.contains(currentIdx) == true
-    }
-
-    var hasStripsToRegroup: Bool {
-        work.map { $0.longStrips != strips.pages } ?? false
-    }
-
-    /// A little longer than UIKit takes for it.
-    nonisolated static let zoomOutDuration: Duration = .milliseconds(350)
 
     // MARK: Pieces in memory
 
@@ -200,14 +181,5 @@ extension ReaderSession {
         } else {
             store.forget(leaf: page.folder)
         }
-    }
-}
-
-private extension ReaderWork {
-    /// Global indices of the chapter `leaf`'s pages.
-    func pages(ofLeaf leaf: String) -> Range<Int>? {
-        guard let c = chapters.firstIndex(where: { ServerPath.same($0.fullPath, leaf) })
-        else { return nil }
-        return boundaries[c]..<min(boundaries[c] + chapters[c].images.count, images.count)
     }
 }

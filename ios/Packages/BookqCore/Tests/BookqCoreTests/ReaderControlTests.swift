@@ -25,7 +25,7 @@ final class ReaderControlTests: XCTestCase {
                        [.close, .overview, .bookmark, .settings, .previousChapter, .nextChapter,
                         .scrubber, .counter, .title])
         XCTAssertEqual(shown { $0.isLandscape = true; $0.isSpread = true; $0.chapterCount = 2 },
-                       [.close, .overview, .bookmark, .spread, .coverAlone, .settings,
+                       [.close, .overview, .bookmark, .spread, .pairs, .settings,
                         .previousChapter, .nextChapter, .scrubber, .counter, .title])
         let low = ReaderPanelLayout(screenHeight: 402,
                                     safeArea: CGRect(x: 62, y: 0, width: 750, height: 382),
@@ -35,7 +35,7 @@ final class ReaderControlTests: XCTestCase {
         XCTAssertNotNil(low.frames[.previousChapter])
         XCTAssertNotNil(low.frames[.nextChapter])
 
-        // The spread belongs to landscape, its cover to an actual spread.
+        // The spread belongs to landscape, its pairs to an actual spread.
         XCTAssertEqual(shown { $0.isLandscape = true },
                        [.close, .overview, .bookmark, .spread, .settings, .scrubber, .counter, .title])
         XCTAssertEqual(shown { $0.isSpread = true }, portrait)
@@ -51,7 +51,7 @@ final class ReaderControlTests: XCTestCase {
         XCTAssertEqual(shown { $0.phase = .loading }, [.close, .settings, .title])
         XCTAssertEqual(shown { $0.phase = .loading; $0.hasTitle = false }, [.close, .settings])
         XCTAssertEqual(shown { $0.phase = .loading; $0.isLandscape = true; $0.isSpread = true },
-                       [.close, .spread, .coverAlone, .settings, .title])
+                       [.close, .spread, .pairs, .settings, .title])
         for phase in [ReaderControl.State.Phase.failed, .empty] {
             XCTAssertEqual(shown { $0.phase = phase }, [.close, .settings])
             XCTAssertEqual(shown { $0.phase = phase; $0.chapterCount = 2 }, [.close, .settings])
@@ -86,7 +86,7 @@ final class ReaderControlTests: XCTestCase {
         // What UI tests and scripts already know these controls by.
         let known: [ReaderControl: String] = [
             .close: "readerClose", .overview: "readerOverviewBtn",
-            .spread: "readerSpreadToggle", .coverAlone: "readerOffsetToggle",
+            .spread: "readerSpreadToggle", .pairs: "readerPairsBtn",
             .externalDisplay: "readerExternalBtn", .settings: "readerSettingsBtn",
             .previousChapter: "readerPrevChapterBtn", .nextChapter: "readerNextChapterBtn",
             .scrubber: "readerSlider", .counter: "readerCounter",

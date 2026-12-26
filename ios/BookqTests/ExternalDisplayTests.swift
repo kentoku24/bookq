@@ -13,9 +13,9 @@ final class ExternalDisplayTests: XCTestCase {
             clickedPath: "w",
             chapters: [ReaderChapter(name: "w", fullPath: "w",
                                      images: [PageRef(name: "1.jpg", folder: "w")])],
-            pageMode: .single, spreadOffset: 0)
+            pageMode: .single)
         return .init(work: work, currentIdx: 0, pageAR: [:], lastAR: 0.7,
-                     spreadOffset: 0, landscapeSpread: true, urlFor: { _ in nil })
+                     landscapeSpread: true, urlFor: { _ in nil })
     }
 
     // MARK: - Neighbour pages
@@ -57,7 +57,7 @@ final class ExternalDisplayTests: XCTestCase {
 
         // What the monitor draws at a depth.
         var presentation = makePresentation()
-        presentation.work = presentation.work.withLongStrips([0], offset: 0)
+        presentation.work = presentation.work.regrouped(longStrips: [0])
         presentation.pageAR = [0: ratio]
         presentation.urlFor = { _ in URL(string: "http://unit.test/view/w/1.jpg") }
         presentation.stripDepth = 0.5
@@ -137,6 +137,48 @@ final class ExternalDisplayTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(session.strips.layout(ofPage: 0)).window, 874)
         session.turn(.next)
         XCTAssertEqual(engine.steps.last?.offset, 1486)
+    }
+
+    // MARK: - Pairs
+
+    /// The device is held upright; the monitor pairs the pages as the device
+    /// would on its side: by the volume's facts and the reader's correction.
+    func testProjectionUsesTheSamePairs() async throws {
+        let server = PreviewServer([.init("Book", pages: 9)])
+        server.start()
+        let device = PreviewHarness.makeDevice()
+        let app = PreviewHarness(server, device: device)
+        let notes = ReaderNotesStore(scopeProvider: { app.scope })
+        let suite = "ExternalDisplayTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            UserDefaults.standard.removeObject(
+                forKey: ReaderNotesStore.storageKey(scope: app.scope))
+            app.end()
+            try? FileManager.default.removeItem(at: device)
+            StubURLProtocol.reset()
+        }
+        await app.keepFacts("Book")
+        let store = ExternalDisplayStore()
+        let session = ReaderSession(
+            path: "Book",
+            deps: .init(api: app.api, tree: app.tree(), progress: app.progress,
+                        offline: app.offline, originalImages: false, external: store,
+                        pipeline: app.pipeline, bookFacts: app.facts, notes: notes),
+            prefs: ReaderPreferences(defaults: defaults))
+        await session.load(viewport: CGSize(width: 402, height: 874))
+        defer { session.close() }
+        func projected() throws -> [[Int]] {
+            try XCTUnwrap(store.presentation).work(in: CGSize(width: 1920, height: 1080)).spreads
+        }
+        XCTAssertEqual(try projected(), [[0], [1, 2], [3, 4], [5, 6], [7, 8]])
+        notes.set([("pin/Book/p04.jpg", .string("together"))])
+        let onMonitor = try projected()
+        XCTAssertEqual(onMonitor, [[0], [1], [2, 3], [4, 5], [6, 7], [8]])
+        XCTAssertEqual(session.work?.spreads.count, 9)
+        session.viewportChanged(CGSize(width: 874, height: 402))
+        XCTAssertEqual(session.work?.spreads, onMonitor)
     }
 
     // MARK: - Page seams

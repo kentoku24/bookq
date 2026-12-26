@@ -49,6 +49,7 @@ variant と違えば install・launch をせずに止める — override の取�
 シミュレータ不要の純粋な規則（`BrowseModel` / `BrowseIndex`（木の索引）/
 `BrowseGrid`（グリッドの寸法・
 表紙の先読み範囲・スナップショットの差分・スクロール位置の記憶）/ `ReaderWork` /
+`Spreads`（見開きの組み）/
 `PairModels` / `CanonicalJSON` / `ImageURL` / `ServerPath` / `TreeNode` /
 `PairJoinCode` / `CredentialScope` / `CredentialOrigin` / `PerfMetrics`（性能の計測の区間・百分位）/
 `PreviewPack`（巻の小さな絵のまとまりの切り分け））はローカル
@@ -274,6 +275,11 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 足し、`ReaderPanel` にその描き方を足す（手が届く高さ・重なり・はみ出しは、足した項目も
 `ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。
 
+ボタンがパネルの中に開くものは `ReaderDrawer` の項目で、開いているのは 1 つだけ
+（`ReaderSession.openDrawer`、`toggleDrawer(_:)`）。場所はボタンの段のすぐ上で、開いても
+ボタンは動かない。画面高 500pt 未満では上の 1 段と入れ替わる。操作を隠して出し直すと
+閉じた状態から始まる。
+
 ### ページ送り
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
@@ -317,8 +323,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   ホームインジケータも連動して隠す。
 - キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
   Home/End=章頭・章末、G=一覧の開閉（Shift の有無を問わない）、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
-- 縦=1 ページ、横=見開き（`landscapeSpread`）。見開きずらし（表紙単独）は
-  `spreadOffset`。モード切替・回転でも現在ページを保つ。回転の途中に幅か高さが 0 の
+- 縦=1 ページ、横=見開き（`landscapeSpread`）。横向きにすると読んでいたページを含む面、
+  縦向きに戻すとその面の最初のページが出る。回転の途中に幅か高さが 0 の
   サイズや縦横どちらでもない途中のサイズを通っても、拡大用とページング用の
   scroll view は inset なし・等倍・現在 spread の位置で落ち着く（SwiftUI の viewport
   通知と UIKit の bounds 変更がどちらの順で来ても。`ReaderPagerControllerTests`）。
@@ -345,6 +351,30 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   1 倍のときだけ出し、拡大中も、一覧へ向かう 1 倍未満のピンチ中も外す）。帯が無いと 2 つ先のページの端が画面の両端に細く出て、±1 だけを作ると
   めくり始めにそのページが端に急に現れていた。
 
+### 見開きの組み（どのページが向かい合うか）
+
+- 計算は `BookqCore/Spreads.swift`（`swift test`）。章ごとに、あり得る組み方のすべてに点を付けて
+  いちばん高いものを選ぶ。点の元は `/api/v1/book` の `lean`（どちらの手のページに見えるか）と
+  `join`（次のページへ絵が続くか）。横長のページ（幅が高さの 1.05 倍を超える）と縦長のページは
+  1 枚で出し、相手の無いページは章の両端以外では減点する。何も手がかりが無ければ先頭から
+  2 ページずつになる。別の章のページとは組まない。
+- 表紙として 1 枚で出すのは、手がかりの `parts` で最初の章の 1 ページ目だけ（`PairEvidence.covers`）。
+  2 つ目以降の章と、手がかりの無い巻では 1・2 ページ目から組む。巻の計測が途中
+  （`complete` が false）の間は、`lean` と `join` を使わない。
+- 分かったことは `ReaderSession.evidence` と `strips` に集め、面を組むのは `ReaderWork.regrouped` だけ。
+  開いた後に手がかり・縦長や横長のページ・直しが届いたら `ReaderSession.regroup()` が組み直す。
+  めくり・ドラッグ・拡大の間は待つ。読んでいるページは画面に残り、めくりとは数えず、
+  読書位置も保存しない。拡大したまま「次へ」「前へ」を押したときは、組み直してから行き先を決め、
+  組み直しだけで見えていなかったページが出たら、そこで止まる（飛ばさない）。
+- パネルの「見開きの組み」（`readerPairsBtn`、見開きのときだけ）が、今の面と、ほかの組み方を
+  絵で最大 4 つ並べる（`ReaderPairsDrawer`）。選ぶとその組が今の面になり、章の残りは直しに
+  合わせて組み直される（`ReaderSession+Pairs.swift`）。
+- 直しは、その次のページと組む・組まないの印として、しおりと同じ `ReaderNotesStore` に
+  `pin/<章のパス>/<ファイル名>` = `"together"` / `"apart"` で持つ（`PageNote.pin`・`PagePin`）。
+  食い違う前後の印は同時に消す。「この巻の直しをすべて取り消す」は手がかりの `parts` にある
+  全部の章、手がかりが無ければ今の章の印を消す。
+- 章の前の空きページ（スペーサー）は通し番号のためだけにあり、向きでは変わらない。
+
 ### 縦長のページ（ウェブトゥーン）
 
 - 幅 ≤ 高さ × 0.4 のページだけを縦長として扱う（`LongStrip.isLongStrip`）。寸法は
@@ -364,13 +394,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   惰性で動いている間のタップは止めるだけ。拡大はできず、ピンチインの一覧は開く。
 - 計算は `BookqCore/LongStrip.swift`（`swift test`）。見つけた縦長のページ・深さ・段の状態は
   `LongStripReading`、画面は `LongStripView`（`SpreadView` の中に 1 枚分を置く）。
-- 見開きでは 1 枚で出し、その次のページから組み直す。組は章の境目をまたがない
-  （`ReaderWork.longStrips`。縦長のページが無い本の組み方は変わらない）。横向き単ページの
+- 見開きでは 1 枚で出す（`ReaderWork.longStrips`）。横向き単ページの
   隣ページ表示では、縦長のページの隣にも、縦長のページを隣としても、何も出さない。
-  読んでいる途中で縦長だと分かったら、めくり・ドラッグ・拡大が終わってから組み直す。
-  拡大したまま「次へ」「前へ」を押したときは、組み直してから行き先を決める（見つかった
-  縦長のページを飛ばさない）。読んでいるページ自身が縦長だったときの「次へ」は、上端を
-  見せるだけにする。
+  読んでいる途中で縦長だと分かったら組み直す（上の「見開きの組み」）。読んでいるページ自身が
+  縦長だったときの「次へ」は、上端を見せるだけにする。
 - 絵は同じ高さの片に分けて持つ（`ImageRequest.Target.piece`。片の高さは窓以下、横は
   `min(原本の幅, 表示の幅 × 画面の倍率)` 画素）。持つのは見えている範囲・次の 1 画面・前の
   半画面に掛かる片だけで、離れた片はメモリのキャッシュからも外す（`keepPieces`）。ページを
@@ -1236,8 +1263,8 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   使用 — `.insetBounds` はオーバースキャン報告ディスプレイで外周に黒枠が
   残るため（TV では端クリップの可能性あり）。
 - `ExternalDisplayRootView`/`ExternalReaderView` は端末リーダーと同じ
-  規則で描画（外部 geometry から pageMode 決定、`work.withMode` で
-  spread 再構成、`ReaderWork.spreadFit` 共有、読む方向は `Presentation.direction`、
+  規則で描画（外部 geometry から pageMode を決めて spread を組み直す
+  `Presentation.work(in:)`。組みは端末と同じ手がかりと直しによる。`ReaderWork.spreadFit` 共有、読む方向は `Presentation.direction`、
   chrome/gesture なし）。見開きの 2 ページの間と横向き単ページの左右の
   隣ページとの間は、外部ディスプレイの 1 デバイスピクセル
   （`ExternalReaderView.gap(scale:)`、SwiftUI の `displayScale` から。端末の
@@ -1251,7 +1278,7 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   `ExternalDisplayStore.contentSize`）。
   accessory シーンには environment object が届かないため状態は
   `ExternalDisplayStore.shared`（シングルトン）経由。
-- `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/spreadOffset/
+- `ReaderSession` が `Presentation`（work/currentIdx/pageAR/lastAR/
   landscapeSpread/landscapePeek/direction/stripDepth/slidesToDepth/urlFor）を `ExternalDisplayStore.shared` に公開。
   リーダー本体（`ReaderSessionView`）は `ExternalDisplayStore` を observe しない。observe するのは
   tv ボタンを出すパネル（`ReaderPanel`。操作の表示中だけある）と、accessory シーンを

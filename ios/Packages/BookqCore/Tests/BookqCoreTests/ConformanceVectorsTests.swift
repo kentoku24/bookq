@@ -23,16 +23,6 @@ final class ConformanceVectorsTests: XCTestCase {
         return try! JSONDecoder().decode([TreeNode].self, from: data)
     }
 
-    /// JSON numbers arrive as NSNumber — map explicitly instead of
-    /// relying on nested bridging casts.
-    static func ints(_ json: Any) -> [Int] {
-        (json as! [NSNumber]).map(\.intValue)
-    }
-
-    static func intMatrix(_ json: Any) -> [[Int]] {
-        (json as! [[NSNumber]]).map { $0.map(\.intValue) }
-    }
-
     // MARK: - work-chapters
 
     /// `ReaderWork.siblingLeaves/chapters` against work-chapters.json.
@@ -104,81 +94,6 @@ final class ConformanceVectorsTests: XCTestCase {
                 XCTAssertEqual(ImageURL.encodePath(inner), raw["expect"] as! String, name)
                 XCTAssertEqual("/image/" + ImageURL.encodePath(inner),
                                raw["expectImageUrl"] as! String, name)
-            }
-        }
-    }
-
-    // MARK: - solo-spreads
-
-    /// `ReaderWork.rebuildSpreads` against solo-spreads.json.
-    func testSoloSpreads() throws {
-        let vec = Self.loadVector("solo-spreads.json")
-        XCTAssertTrue((vec["languages"] as! [String]).contains("swift"))
-        for raw in vec["cases"] as! [[String: Any]] {
-            let name = raw["name"] as! String
-            let images: [PageRef] = (raw["images"] as! [[String: Any]]).map {
-                PageRef(name: $0["name"] as! String,
-                        folder: $0["folder"] as! String,
-                        isSpacer: ($0["isSpacer"] as? Bool) ?? false)
-            }
-            let boundaries = Self.ints(raw["chapterBoundaries"]!)
-            let mode: ReaderPageMode = (raw["pageMode"] as! String) == "spread" ? .spread : .single
-            let offset = (raw["spreadOffset"] as! NSNumber).intValue
-            let work = ReaderWork(clickedPath: "", images: images, chapters: [],
-                                  boundaries: boundaries, globalToReal: [],
-                                  realCount: 0, spreads: [], idxToSpread: [],
-                                  pageMode: mode)
-            let built = work.rebuildSpreads(offset: offset)
-            let expectSpreads = Self.intMatrix(raw["expectSpreads"]!)
-            XCTAssertEqual(built.spreads, expectSpreads, name)
-            XCTAssertEqual(built.idxToSpread, Self.ints(raw["expectIdxToSpread"]!), name)
-            let expectStarts = raw["expectChapterStart"] as! [Bool]
-            XCTAssertEqual(expectStarts.count, expectSpreads.count, name)
-            for s in expectSpreads.indices {
-                XCTAssertEqual(built.chapterStartSpread(s), expectStarts[s], "\(name) spread \(s)")
-            }
-        }
-    }
-
-    // MARK: - chapter-padding
-
-    /// `ReaderWork.assemble` (spacer padding + rebuildSpreads) against
-    /// chapter-padding.json — pins the post-shift pad rule shared with
-    /// app.js `padChapterSpacers` and Android `ReaderWork.assemble` (#441).
-    func testChapterPadding() throws {
-        let vec = Self.loadVector("chapter-padding.json")
-        XCTAssertTrue((vec["languages"] as! [String]).contains("swift"))
-        for raw in vec["cases"] as! [[String: Any]] {
-            let name = raw["name"] as! String
-            let chapters = (raw["chapters"] as! [[String: Any]]).map { ch -> ReaderChapter in
-                let folder = ch["folder"] as! String
-                return ReaderChapter(
-                    name: folder, fullPath: folder,
-                    images: (ch["pages"] as! [String]).map {
-                        PageRef(name: $0, folder: folder)
-                    })
-            }
-            let mode: ReaderPageMode = (raw["pageMode"] as! String) == "spread" ? .spread : .single
-            let offset = (raw["spreadOffset"] as! NSNumber).intValue
-            let work = ReaderWork.assemble(
-                clickedPath: chapters.first?.fullPath ?? "",
-                chapters: chapters, pageMode: mode, spreadOffset: offset)
-
-            let gotImages = work.images.map {
-                [$0.folder, $0.name, $0.isSpacer ? "1" : "0"]
-            }
-            let expectImages = (raw["expectImages"] as! [[String: Any]]).map {
-                [$0["folder"] as! String, $0["name"] as! String,
-                 ($0["isSpacer"] as? Bool) == true ? "1" : "0"]
-            }
-            XCTAssertEqual(gotImages, expectImages, name)
-            XCTAssertEqual(work.boundaries, Self.ints(raw["expectBoundaries"]!), name)
-            XCTAssertEqual(work.spreads, Self.intMatrix(raw["expectSpreads"]!), name)
-            XCTAssertEqual(work.idxToSpread, Self.ints(raw["expectIdxToSpread"]!), name)
-            let expectStarts = raw["expectChapterStart"] as! [Bool]
-            XCTAssertEqual(expectStarts.count, work.spreads.count, name)
-            for s in expectStarts.indices {
-                XCTAssertEqual(work.chapterStartSpread(s), expectStarts[s], "\(name) spread \(s)")
             }
         }
     }
