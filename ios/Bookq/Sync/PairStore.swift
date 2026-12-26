@@ -740,13 +740,12 @@ final class PairStore: ObservableObject {
         if isResume {
             // The server re-marks a resumed member 'active' — a locally
             // asserted suspension must be re-sent or the session un-pauses
-            // for a member nobody can see.
+            // for a member nobody can see. RESUME itself does not close the
+            // server's browse flag, so `selecting` is deliberately not
+            // re-asserted here (web pairClient parity): a stale one can
+            // reopen browse after the work commit that already closed it.
             if suspended {
                 sendActivityFrame("suspended")
-            } else if (self.role ?? PairRole(rawValue: role)) == .leader,
-                      isBrowsing || lastState?.phase == .selecting {
-                isBrowsing = true
-                sendActivityFrame("selecting")
             }
             flushPendingPick()
         }
@@ -857,8 +856,19 @@ final class PairStore: ObservableObject {
         }
         let newer = epoch > seen.epoch || (epoch == seen.epoch && rev > seen.rev)
         guard newer else { return }   // dup / out-of-order
+        // A work generation moves only when the server's asynchronous load
+        // commits. That commit is the authoritative end of shared browse;
+        // a failed load keeps the old generation and therefore keeps the
+        // leader's selecting state alive.
+        let previousEpoch = seen.epoch
+        let previousMv = seenMv
+        let stateMv = f["manifestVersion"] as? Int ?? 0
+        if epoch > previousEpoch ||
+            (epoch == previousEpoch && stateMv > previousMv) {
+            isBrowsing = false
+        }
         seen = (epoch, rev)
-        seenMv = f["manifestVersion"] as? Int ?? 0
+        seenMv = stateMv
         errorText = nil
 
         var pres: [String: PairPresenceEntry] = [:]
@@ -1001,6 +1011,14 @@ final class PairStore: ObservableObject {
         manifest = parsed
         manifestEpoch = b.epoch
         manifestMV = b.mv
+        // Manifest chunks are broadcast just before the commit STATE.
+        // Closing browse here shortens the window in which a foregrounding
+        // leader would otherwise re-send a stale `selecting`; re-delivery
+        // after RESUME is not newer than `seen` and does not clear it.
+        if b.epoch > seen.epoch ||
+            (b.epoch == seen.epoch && b.mv > seenMv) {
+            isBrowsing = false
+        }
         sendReady()
         if let d = deferredState {
             deferredState = nil
