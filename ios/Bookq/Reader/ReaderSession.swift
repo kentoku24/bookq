@@ -1003,7 +1003,7 @@ final class ReaderSession {
         let chapter = work.chapterInfo(at: currentIdx).chapterIdx
         let first = work.resumeGlobalIndex(chapterIdx: chapter, localIdx: 0)
         guard let page = work.images[safe: first], !page.isSpacer else { return }
-        strips.open(at: first, place: .start)
+        openStrip(at: first, place: .start)
         move(toSpread: clampedSpread(work.spreadOf(first), in: work), page: first,
              animated: false, hidesChrome: true, isJump: true)
     }
@@ -1014,7 +1014,7 @@ final class ReaderSession {
         guard let work, loadState == .ready else { return }
         let range = work.chapterSpreadRange(work.chapterInfo(at: currentIdx).chapterIdx)
         guard let last = work.spreads[safe: range.hi]?.first else { return }
-        strips.open(at: last, place: .end)
+        openStrip(at: last, place: .end)
         move(toSpread: range.hi, animated: prefs.pageTurnAnimation, hidesChrome: true,
              isJump: true)
     }

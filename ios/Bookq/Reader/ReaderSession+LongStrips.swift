@@ -82,6 +82,15 @@ extension ReaderSession {
         return true
     }
 
+    /// Home and End lead to one end of `page`. Where that is the page being
+    /// read already, they move the reader along it as a step does, and no
+    /// turn will tell of it.
+    func openStrip(at page: Int, place: LongStripReading.Place) {
+        let before = page == currentIdx ? strips.depth : nil
+        strips.open(at: page, place: place)
+        if let before, strips.depth != before { offers.readOn() }
+    }
+
     /// A finger moves the strip being read, or it glides on after one.
     func stripMoved(to offset: CGFloat) {
         let before = strips.depth

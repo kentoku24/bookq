@@ -759,7 +759,28 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertNil(session.wayBack, name)
             closeAll()
         }
+
+        // Home and End, at the end of the chapter they lead to.
+        for (name, page, key, end) in Self.endKeys {
+            readElsewhere(page, of: 3, at: 1000, in: name)
+            depths.keep(0.5, leaf: name, page: Self.name(page))
+            let (session, controller) = try await open([Self.strip, Self.plain, Self.strip], as: name)
+            XCTAssertEqual(position(controller), 3015, name)
+            key(session)
+            XCTAssertEqual(position(controller), end, name)
+            readElsewhere(1, of: 3, at: 2000, in: name)
+            XCTAssertEqual(session.counterText, "\(page + 1) / 3", name)
+            XCTAssertEqual(position(controller), end, name)
+            XCTAssertEqual(session.elsewhere?.text, "別の端末の続き: \(name) 2ページへ", name)
+            closeAll()
+        }
     }
+
+    /// The page each key leads to in a chapter of three, and where on it.
+    private static let endKeys: [(String, Int, @MainActor (ReaderSession) -> Void, CGFloat)] = [
+        ("Home", 0, { $0.goToChapterStart() }, 0),
+        ("End", 2, { $0.goToChapterEnd() }, 5156),
+    ]
 
     /// Nobody has read on by opening a book halfway down a page, turning the
     /// device, having the page found to be a strip or starting it over. Nor
@@ -793,6 +814,19 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertEqual(session.counterText, "4 / 5", name)
             XCTAssertEqual(session.wayBack?.text, "\(name) 2ページへ戻る", name)
             XCTAssertNil(session.elsewhere, name)
+            closeAll()
+        }
+
+        // Home and End, already there.
+        for (name, page, key, end) in Self.endKeys {
+            let name = name + " again"
+            readElsewhere(page, of: 3, at: 1000, in: name)
+            depths.keep(Double(end) / 6030, leaf: name, page: Self.name(page))
+            let (session, controller) = try await open([Self.strip, Self.plain, Self.strip], as: name)
+            XCTAssertEqual(try XCTUnwrap(position(controller)), end, accuracy: 0.5, name)
+            key(session)
+            readElsewhere(1, of: 3, at: 2000, in: name)
+            XCTAssertEqual(session.counterText, "2 / 3", name)
             closeAll()
         }
 
