@@ -578,6 +578,11 @@ final class ReaderSession {
                 stripPosition = 0
             }
         }
+        // Backwards navigation deliberately enters at the last stage. Keep
+        // that choice at once: closing without another stage step or finger
+        // scroll must reopen there. Restores (.saved) never rewrite what
+        // they merely read.
+        if case .last = entry { recordStripDepth() }
     }
 
     private func recordStripDepth() {
@@ -1304,7 +1309,14 @@ final class ReaderSession {
     func restartFromBeginning() {
         dismissEndCard()
         guard let first = work?.spreads.first?.first else { return }
-        goTo(page: first, animated: false)
+        // An explicit restart is not an ordinary landing on the same page:
+        // a one-page strip must scroll back to its top and overwrite the
+        // depth left at its end. Other same-page landings keep their place.
+        if first == currentIdx, currentStripGeometry != nil {
+            moveStrip(to: 0, hidesChrome: false)
+        } else {
+            goTo(page: first, animated: false)
+        }
     }
 
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,

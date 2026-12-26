@@ -376,7 +376,7 @@ final class LongStripReaderTests: XCTestCase {
 
     // MARK: - C11
 
-    func testTheDepthIsKeptPerAccount() async {
+    func testTheDepthIsKeptPerAccount() async throws {
         let store = StripDepthStore(scopeProvider: { "depth.test|\(self.scope)" },
                                     defaults: defaults)
         let tree = [leaf("book", pages: 3)]
@@ -488,7 +488,19 @@ final class LongStripReaderTests: XCTestCase {
         back.turn(.previous) // back to page 2 from the right: last stage
         XCTAssertEqual(back.counterText, "2 / 3")
         XCTAssertEqual(back.stripPosition, 5156, accuracy: 0.01)
+        let finalDepth = try XCTUnwrap(backStore.depth(path: "book", page: "p01.jpg"),
+                                       "entering the last stage did not keep its depth")
+        XCTAssertGreaterThan(finalDepth, 0.8)
         back.close()
+
+        // Closing there and opening the book again resumes at that stage,
+        // not at the strip's top.
+        let returned = makeSession(path: "book", tree: backTree, depthStore: backStore)
+        await returned.load(viewport: portrait)
+        learn(returned, page: 1, w: 400, h: 6000)
+        XCTAssertEqual(returned.currentIdx, 1)
+        XCTAssertEqual(returned.stripPosition, 5156, accuracy: 0.01)
+        returned.close()
 
         // 31 chapters: only the oldest is dropped, and -uitestReset wipes all.
         let capSuite = "LongStripReaderTests-cap-\(UUID().uuidString)"
@@ -519,6 +531,32 @@ final class LongStripReaderTests: XCTestCase {
         }
         let outer = TreeNode(name: comps[0], type: "folder", children: [inner])
         return [outer]
+    }
+
+    /// 「最初から読む」 is an explicit restart, not an ordinary landing on
+    /// the page already current: a one-page strip returns to its top and
+    /// the device-local depth is overwritten there.
+    func testRestartingAOnePageStripReturnsToTheTop() async {
+        let depthStore = StripDepthStore(scopeProvider: { "depth.test|restart" },
+                                         defaults: defaults)
+        let tree = [leaf("one", pages: 1)]
+        let session = makeSession(path: "one", tree: tree, depthStore: depthStore)
+        await session.load(viewport: portrait)
+        learn(session, page: 0, w: 400, h: 6000)
+        XCTAssertGreaterThan(session.stripStops.count, 1)
+        for _ in 1..<session.stripStops.count { session.turn(.next) }
+        XCTAssertEqual(session.stripPosition, session.stripStops.last ?? -1,
+                       accuracy: 0.01)
+        session.turn(.next)
+        XCTAssertTrue(session.endReached)
+
+        session.restartFromBeginning()
+        XCTAssertFalse(session.endReached)
+        XCTAssertEqual(session.currentIdx, 0)
+        XCTAssertEqual(session.stripPosition, 0, accuracy: 0.01)
+        XCTAssertEqual(depthStore.depth(path: "one", page: "p00.jpg") ?? -1, 0,
+                       accuracy: 1e-9)
+        session.close()
     }
 
     // MARK: - C13
