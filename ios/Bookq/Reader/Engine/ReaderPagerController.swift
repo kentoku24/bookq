@@ -326,6 +326,21 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
     }
 
+    /// Nothing to look at yet counts as loading: a strip that is still to be
+    /// built will ask for the pages on screen first.
+    var isLoadingPagesOnScreen: Bool {
+        guard !needsRebuild, let view = spreadViews[focusSpread] else { return true }
+        return view.isAwaitingPages
+    }
+
+    func previewsChanged() {
+        for view in spreadViews.values { view.previewsArrived() }
+    }
+
+    func stopLoadingOtherPages() {
+        for (s, view) in spreadViews where s != focusSpread { view.stopLoading() }
+    }
+
     // MARK: - Layout
 
     private struct Geometry {
@@ -399,6 +414,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateVisibleSpreads()
         updateCurtains()
         updateAccessibility()
+        session.pagesOnScreenChanged()
         if settlingChase { session.engineDidSettle(on: target) }
         if let monitor = PerfMonitor.shared {
             // The new spread views place their pages later in this layout
@@ -563,6 +579,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
                                      horizontalInset: pageInset, frameColor: frameColor)
         view.configure(content, style: style, pipeline: session.pipeline,
                        priority: priority(for: s),
+                       preview: { [weak self] in self?.session.previewImage(ofPage: $0) },
+                       onLoading: { [weak self] in
+                           guard let self, s == self.focusSpread else { return }
+                           self.session.pagesOnScreenChanged()
+                       },
                        onFailureChange: { [weak self] in self?.updateAccessibility() }
         ) { [weak self] page, ratio, laidOut in
             self?.session.pageDidLoad(page, aspectRatio: ratio, laidOutAs: laidOut)
@@ -588,6 +609,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func updatePriorities() {
         for (s, view) in spreadViews { view.setPriority(priority(for: s)) }
+        session.pagesOnScreenChanged()
     }
 
     private func setPagerOffset(_ x: CGFloat) {
@@ -921,6 +943,8 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         // A short flick can stay inside the tap's movement tolerance while
         // the pager already pages: the swipe is the gesture, not a tap.
         guard !isFlicking(at: lifted) else { return }
+        // It caught the strip on its way somewhere: count from there.
+        if let landing { report(landing) }
         // Landscape single page: a tap on a neighbour showing in a margin
         // goes to that neighbour, whatever the zones say there (main's
         // "tap the page you see"). Part of each margin lies in the centre
@@ -1031,16 +1055,19 @@ extension ReaderPagerController: UIScrollViewDelegate {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragStartOffset = scrollView.contentOffset
         guard scrollView === pagerScrollView else { return }
+        // Before the hand-over below, which is no turn back.
+        session.engineWillBeginDragging()
         PerfMonitor.shared?.stripMoved()
-        // The finger takes over a programmatic turn mid-flight. The session
-        // already points at the chase target and stays there while the
-        // finger may still turn out to tap; a drag then pulls it back if
-        // the strip is short of the target (`scrollViewDidScroll`). A finger
-        // that tapped a moving strip is told of here only as it lifts, after
-        // its turn has set out: that turn keeps the strip.
+        // The finger takes over a programmatic turn mid-flight: the session
+        // already points at the chase target, so measure the hand-over
+        // against it and pull the session back if the strip is short of it.
+        // The target stands (`landing`) until the finger drags: it may only
+        // be tapping. One that tapped a moving strip is told of here only as
+        // it lifts, after its turn has set out: that turn keeps the strip.
         if let target = chase?.target, !tapRecognizer.isReleasing {
             stopChase()
             reportedSpread = target
+            reportNearestSpread()
             landing = target
         }
     }

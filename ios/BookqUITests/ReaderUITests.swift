@@ -336,22 +336,30 @@ final class ReaderUITests: XCTestCase {
         XCTAssertTrue(arrived, "the page never reached the server")
     }
 
+    /// The 札 or the way back, once it takes a tap: not in its first half
+    /// second (`TapBurstGuard`).
+    private func offer(_ identifier: String, reads label: String, within timeout: TimeInterval,
+                       file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        app.assertLabel(identifier, in: app.buttons, equals: label, within: timeout,
+                        file: file, line: line)
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        return element(identifier)
+    }
+
     /// Another device read on in the same book: the page on screen stays,
     /// and a tap on the 札 goes there.
     func testAnotherDevicesPageIsOfferedNotTaken() throws {
         try readVol1ToPage2()
         try fromServer("put vol1") { try await Server.put("Series/vol1", page: 2, of: 3) }
         try leaveAndReturn()
-        app.assertLabel("readerElsewhere", in: app.buttons,
-                        equals: "別の端末の続き: vol1 3ページへ", within: 30)
+        let elsewhere = offer("readerElsewhere", reads: "別の端末の続き: vol1 3ページへ", within: 30)
         expectCounter("2 / 3")
         // The way back comes up where the second tap lands.
-        element("readerElsewhere").doubleTap()
+        elsewhere.doubleTap()
         expectCounter("3 / 3")
-        app.assertLabel("readerReturn", in: app.buttons, equals: "vol1 2ページへ戻る", within: 10)
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let back = offer("readerReturn", reads: "vol1 2ページへ戻る", within: 10)
         XCTAssertEqual(counter.label, "3 / 3", "the second tap led back")
-        element("readerReturn").tap()
+        back.tap()
         expectCounter("2 / 3")
         // The next test must not open vol1 where this one left it.
         app.terminate()
@@ -392,13 +400,9 @@ final class ReaderUITests: XCTestCase {
         try readVol1ToPage2()
         try fromServer("put Other") { try await Server.put("Other", page: 0, of: 1) }
         try leaveAndReturn()
-        app.assertLabel("readerElsewhere", in: app.buttons,
-                        equals: "別の端末の続き: Other 1ページへ", within: 30)
-        element("readerElsewhere").tap()
+        offer("readerElsewhere", reads: "別の端末の続き: Other 1ページへ", within: 30).tap()
         expectCounter("1 / 1", timeout: 30)
-        app.assertLabel("readerReturn", in: app.buttons,
-                        equals: "Series vol1 2ページへ戻る", within: 10)
-        element("readerReturn").tap()
+        offer("readerReturn", reads: "Series vol1 2ページへ戻る", within: 10).tap()
         expectCounter("2 / 3", timeout: 30)
         // The next test must not open vol1 where this one left it.
         app.terminate()
