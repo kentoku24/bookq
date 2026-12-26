@@ -112,6 +112,36 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(AppModel.imageScope(baseURL: nil, email: nil), "anon|anon")
     }
 
+    /// Reading positions use the credential origin — scheme, host and
+    /// effective port — because host alone cannot tell two libraries on
+    /// one machine apart. Default ports are spelled out so the explicit
+    /// and implicit forms of one server still share a scope.
+    func testProgressScopeIsServerOriginAndEmail() {
+        XCTAssertEqual(
+            AppModel.progressScope(baseURL: URL(string: "https://lib.example"),
+                                   email: "a@b.c"),
+            "https://lib.example:443|a@b.c")
+        XCTAssertEqual(
+            AppModel.progressScope(baseURL: URL(string: "https://lib.example:443"),
+                                   email: "a@b.c"),
+            "https://lib.example:443|a@b.c")
+        XCTAssertEqual(
+            AppModel.progressScope(baseURL: URL(string: "http://127.0.0.1:8080"),
+                                   email: "a@b.c"),
+            "http://127.0.0.1:8080|a@b.c")
+        XCTAssertNotEqual(
+            AppModel.progressScope(baseURL: URL(string: "http://127.0.0.1:8080"),
+                                   email: "a@b.c"),
+            AppModel.progressScope(baseURL: URL(string: "http://127.0.0.1:8081"),
+                                   email: "a@b.c"))
+        XCTAssertNotEqual(
+            AppModel.progressScope(baseURL: URL(string: "http://lib.example"),
+                                   email: "a@b.c"),
+            AppModel.progressScope(baseURL: URL(string: "https://lib.example"),
+                                   email: "a@b.c"))
+        XCTAssertEqual(AppModel.progressScope(baseURL: nil, email: nil), "anon|anon")
+    }
+
     /// No server → no API → nothing to configure (and no purge).
     func testSyncImageScopeWithoutAPIIsNoOp() {
         let model = AppModel()

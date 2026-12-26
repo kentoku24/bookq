@@ -108,8 +108,8 @@ enum ImagePipelineError: Error, Equatable {
 /// actor's executor is never blocked for long.
 actor ImagePipeline {
     struct Configuration: Sendable {
-        /// "host|email" — the same scope string the offline and progress
-        /// stores use.
+        /// "host|email" — the same cache scope string the offline store
+        /// uses. Reading positions deliberately use a stricter origin scope.
         var scope: String
         /// `BookqAPI.imageFetch` (Bearer + one 401 refresh). The second
         /// argument is the ETag to send as `If-None-Match` — nil for a

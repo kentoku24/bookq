@@ -262,10 +262,28 @@ final class LaunchResumeTests: XCTestCase {
     func testAnotherServerDoesNotSeeTheBook() async throws {
         let model = makeModel()
         await model.boot()
-        XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
+        XCTAssertEqual(model.openReader, Self.launchOpen("Series/vol1"))
 
         model.config.serverURLString = "http://localhost:9"
         model.serverURLChanged()
+        XCTAssertNil(model.openReader)
+    }
+
+    /// Host alone is not a server identity: two loopback ports can be
+    /// different libraries. A position written while pointed at one port
+    /// must not become the launch resume candidate of the other.
+    func testAnotherPortDoesNotSeeTheBook() async throws {
+        _ = makeModel()   // writes Series/vol1 while pointed at port 9
+
+        let url = "http://127.0.0.1:10"
+        let model = AppModel()
+        model.config.serverURLString = url
+        model.auth.testSeed(Self.pair(sub: Self.sameSub), origin: URL(string: url))
+        model.visibility.testApply(owner: "owner-\(Self.sameSub)", revision: 1, roots: [])
+        writeTreeSnapshot()
+        model.configureAPI()
+        await model.boot()
+        XCTAssertTrue(model.progress.entries.isEmpty)
         XCTAssertNil(model.openReader)
     }
 }

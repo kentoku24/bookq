@@ -71,7 +71,7 @@ final class AppModel: ObservableObject {
     /// scope (`browseScope`): another account or server reads nothing.
     private var browseScroll = BrowseScrollMemory()
 
-    /// Same "host|email" string the image, offline and progress stores use.
+    /// Same host-only "host|email" string the image and offline stores use.
     private var browseScope: String {
         Self.imageScope(baseURL: config.baseURL, email: auth.user?.email)
     }
@@ -86,14 +86,16 @@ final class AppModel: ObservableObject {
 
     let config = AppConfig()
     let auth = AuthManager()
-    /// Local reading positions — namespaced by host+account like
-    /// `offline` so a server/account switch never exposes another
-    /// identity's progress (#375). Lazy: the scope closure needs self.
+    /// Local reading positions — namespaced by server origin+account.
+    /// Unlike the image/offline caches, positions are user data rather
+    /// than re-downloadable content: two ports or schemes on one host can
+    /// be different libraries and must never resume each other. Lazy: the
+    /// scope closure needs self.
     private(set) lazy var progress = ReadingProgressStore(
         scopeProvider: { [weak self] in
-            let host = self?.config.baseURL?.host ?? "anon"
-            return "\(host)|\(self?.auth.user?.email ?? "anon")"
-        })
+            Self.progressScope(baseURL: self?.config.baseURL, email: self?.auth.user?.email)
+        },
+        adoptsUnscopedLegacy: false)
     /// Offline downloads — survives API rebuilds via provider closures.
     /// Records/files are namespaced by host+account so a server or user
     /// switch can never expose another scope's downloads.
@@ -387,11 +389,21 @@ final class AppModel: ObservableObject {
         return await auth.refreshAccessToken()
     }
 
-    /// The image cache scope — the same "host|email" string the offline
-    /// and progress stores use, so a server or account switch never
-    /// serves another scope's cached pages.
+    /// The image cache scope — the same host-only "host|email" string the
+    /// offline store uses, so a server or account switch never serves
+    /// another scope's cached pages while identical content on one host can
+    /// still share its re-downloadable cache.
     static func imageScope(baseURL: URL?, email: String?) -> String {
         "\(baseURL?.host ?? "anon")|\(email ?? "anon")"
+    }
+
+    /// The reading-position scope. Positions are user data, not cache:
+    /// `CredentialOrigin` keeps scheme, host and effective port apart, and
+    /// spells default ports out so the explicit and implicit forms of one
+    /// server still share a scope.
+    static func progressScope(baseURL: URL?, email: String?) -> String {
+        let server = baseURL.flatMap(CredentialOrigin.init)?.serialized ?? "anon"
+        return "\(server)|\(email ?? "anon")"
     }
 
     /// Points `ImagePipeline.shared` at the current scope, but only when

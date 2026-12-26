@@ -7,10 +7,13 @@ import Foundation
 /// path. `ProgressSync` carries them to and from the server.
 ///
 /// Storage is namespaced per server+account (#375, absorbs #265): the
-/// UserDefaults key is `bookq_progress_v2:<host>|<email>` via
-/// `scopeProvider`, the same scope OfflineStore uses, so a server or
-/// account switch can never push one identity's local progress under
-/// another.
+/// UserDefaults key is `bookq_progress_v2:<server>|<email>` via
+/// `scopeProvider`, so a server or account switch can never push one
+/// identity's local progress under another. AppModel supplies the
+/// credential origin (scheme, host and effective port) as `<server>` —
+/// OfflineStore's deliberate host-only cache scope would let two ports on
+/// one machine share positions. Keys written before scheme/port were part
+/// of the scope are not adopted: they do not say which server wrote them.
 ///
 /// Entries are keyed by the path's bytes (`ServerPathMap`): the server
 /// tells NFC and NFD spellings of a folder apart, so they keep separate
@@ -19,9 +22,9 @@ import Foundation
 /// path) folds the two spellings already when it is decoded. A scope with
 /// no v2 entry is read once from its v1 key and written as v2; v1 itself
 /// is never written, so an older build still reads what it had. Entries
-/// v1 had already folded together stay one entry. The pre-scope
-/// `bookq_progress_v1` key still moves into a concrete account's v1 key
-/// first (what older builds do too) and is then removed.
+/// v1 had already folded together stay one entry. Where the caller opts in,
+/// the pre-scope `bookq_progress_v1` key still moves into a concrete
+/// account's v1 key first (what older builds do too) and is then removed.
 @MainActor
 final class ReadingProgressStore: ObservableObject {
     struct Entry: Codable, Equatable {
@@ -60,6 +63,10 @@ final class ReadingProgressStore: ObservableObject {
 
     private let legacyKey = ReadingProgressStore.v1Prefix
     private let scopeProvider: () -> String
+    /// Whether the pre-account `bookq_progress_v1` key may be adopted.
+    /// Production server-origin scopes opt out: that key does not say
+    /// which scheme/host/port wrote it.
+    private let adoptsUnscopedLegacy: Bool
     private var lastScope: String?
     private var scopedKey: String { Self.storageKey(scope: scopeProvider()) }
     private var scopedV1Key: String { Self.v1StorageKey(scope: scopeProvider()) }
@@ -70,8 +77,10 @@ final class ReadingProgressStore: ObservableObject {
     /// The scope's pre-v2 key — read once when there is no v2 entry yet.
     nonisolated static func v1StorageKey(scope: String) -> String { "\(v1Prefix):\(scope)" }
 
-    init(scopeProvider: @escaping () -> String = { "anon|anon" }) {
+    init(scopeProvider: @escaping () -> String = { "anon|anon" },
+         adoptsUnscopedLegacy: Bool = true) {
         self.scopeProvider = scopeProvider
+        self.adoptsUnscopedLegacy = adoptsUnscopedLegacy
         lastScope = scopeProvider()
         migrateLegacyIfNeeded()
         load()
@@ -95,7 +104,8 @@ final class ReadingProgressStore: ObservableObject {
     /// strand a signed-in user's progress.
     private func migrateLegacyIfNeeded() {
         let s = scopeProvider()
-        guard let sep = s.lastIndex(of: "|"),
+        guard adoptsUnscopedLegacy,
+              let sep = s.lastIndex(of: "|"),
               s[s.index(after: sep)...] != "anon",
               UserDefaults.standard.data(forKey: scopedKey) == nil,
               UserDefaults.standard.data(forKey: scopedV1Key) == nil,

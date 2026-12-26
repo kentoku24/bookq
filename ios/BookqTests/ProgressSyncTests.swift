@@ -422,4 +422,39 @@ final class ProgressSyncTests: XCTestCase {
         _ = ReadingProgressStore(scopeProvider: { "h|anon" })
         XCTAssertNotNil(UserDefaults.standard.data(forKey: "bookq_progress_v1"))
     }
+
+    /// A server-origin scope cannot attribute the pre-scope key: it may
+    /// have been written for another port or scheme on the same host. The
+    /// app opts out of adopting it rather than letting an unprovable
+    /// position become launch-resume state.
+    func testOriginScopeDoesNotClaimUnscopedLegacy() throws {
+        let legacy: [String: ReadingProgressStore.Entry] = [
+            "W": .init(page: 4, total: 10, ts: 7, title: nil)]
+        let data = try JSONEncoder().encode(legacy)
+        UserDefaults.standard.set(data, forKey: "bookq_progress_v1")
+
+        let store = ReadingProgressStore(
+            scopeProvider: { "https://h.example:443|carol@example.com" },
+            adoptsUnscopedLegacy: false)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: "bookq_progress_v1"))
+    }
+
+    /// Host-only v2 keys are quarantined too. They remain on disk for a
+    /// future deliberate migration, but a position whose port/scheme is
+    /// unknown must not appear in the origin scope (and therefore never
+    /// become launch-resume input).
+    func testOriginScopeDoesNotReadHostOnlyLegacyKey() {
+        let legacy = ReadingProgressStore(scopeProvider: { "h.example|carol@example.com" })
+        legacy.record(path: "W", page: 4, total: 10)
+        let legacyKey = ReadingProgressStore.storageKey(scope: "h.example|carol@example.com")
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: legacyKey))
+
+        let store = ReadingProgressStore(
+            scopeProvider: { "https://h.example:443|carol@example.com" },
+            adoptsUnscopedLegacy: false)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: legacyKey),
+                        "not reading the ambiguous key must not delete it")
+    }
 }

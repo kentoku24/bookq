@@ -414,14 +414,17 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   パス + index。着地から 500ms 後に `ReadingProgressStore.record`、scenePhase が
   非 active になったときと閉じたときに flush。ワイヤ（`sync.js` と同じ
   {folder,page,total,ts}、2s デバウンス+バックオフ）は不変。401/403 は再送せず捨てる。
-- 端末内の記録は `bookq_progress_v2:<host>|<email>`（UserDefaults）。
+- 端末内の記録は `bookq_progress_v2:<scheme>://<host>:<port>|<email>`（UserDefaults）。
+  ポートは省略形にも既定値を入れるので、`https://host` と `https://host:443` は同じ
+  スコープ、同じホストの別ポートや別スキームは別のスコープである。
   `{"version":2,"entries":{<ServerPath.key(パス)>: {page,total,ts,title,lastVisible}}}`
   で、NFC と NFD の綴りのフォルダは別の記録になる。v2 が無いスコープは最初の読み込みで
   v1（`bookq_progress_v1:<scope>`、生のパスをキーにした JSON）を読んで v2 に書く。
   v1 は書き換えないので、古いビルドに戻しても v1 の時点の記録を読める。v1 の中で
-  すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。スコープ以前の
-  `bookq_progress_v1` は従来どおりアカウントの v1 キーへ移してから v2 にする。
-  UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
+  すでに 1 件に潰れていた記録は区別できないので 1 件のまま移す。ホストだけで作った
+  旧キーとスコープ以前の `bookq_progress_v1` は、どの scheme/port の記録か分からないので
+  現在のスコープへは引き継がない（キー自体は消さない）。サーバーに同期済みの記録は
+  次の sync で戻る。UI テストの初期化は `bookq_progress_v` で始まるキーをすべて消す。
 - 外部ディスプレイへは、アニメーションするめくりを始めた時点（カウンタとほぼ同時。入力を
   受け付けたフレームのコミットの後に回すため 1 フレーム後。`scheduleTurnStartEffects`。
   外部ディスプレイが接続されているときだけ）・着地・アスペクト比判明・再構成のたびに
