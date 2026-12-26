@@ -32,6 +32,12 @@ final class ExternalDisplayStore: ObservableObject {
         /// landscape projection shows its neighbours only while it is on,
         /// like the device.
         var landscapePeek: Bool = true
+        /// How deep the reader is in the page being read when it is a long
+        /// strip (`LongStrip.depth`).
+        var stripDepth: Double = 0
+        /// The depth was reached by a step: slide there. A finger's movement
+        /// is followed as it comes.
+        var slidesToDepth = false
     }
 
     /// A display is attached and the accessory can present — drives
@@ -49,6 +55,11 @@ final class ExternalDisplayStore: ObservableObject {
     /// `screenFound` (which also applies the mode).
     private(set) var externalScreen: UIScreen?
 
+    /// How large the reader is drawn there; nil while it is not.
+    @Published private(set) var contentSize: CGSize?
+    /// Pixels to a point there.
+    private(set) var contentScale: CGFloat = 1
+
     // MARK: - Presentation (ReaderSession)
 
     /// Publish/replace the rendered snapshot. Called on load, every turn,
@@ -61,6 +72,14 @@ final class ExternalDisplayStore: ObservableObject {
     /// and the display falls back to mirroring.
     func endPresentation() {
         presentation = nil
+    }
+
+    /// A long strip was moved by hand.
+    func follow(stripDepth: Double) {
+        guard var moved = presentation else { return }
+        moved.stripDepth = stripDepth
+        moved.slidesToDepth = false
+        presentation = moved
     }
 
     // MARK: - Accessory lifecycle
@@ -88,10 +107,18 @@ final class ExternalDisplayStore: ObservableObject {
         connected = true
     }
 
+    func contentResized(to size: CGSize, scale: CGFloat) {
+        guard size.width > 0, size.height > 0 else { return }
+        // First: whoever hears of the size reads it.
+        contentScale = scale
+        if contentSize != size { contentSize = size }
+    }
+
     /// Accessory content torn down (display detached, disabled, or the
     /// declaring reader view removed) → back to mirroring.
     func screenLost() {
         externalScreen = nil
+        contentSize = nil
         connected = false
     }
 

@@ -86,6 +86,8 @@ final class ImageMemoryCache: @unchecked Sendable {
         case .fit(let width, let height):
             return "\(urlKey) fit:\(width)x\(height) \(level)" as NSString
         case .original: return "\(urlKey) original \(level)" as NSString
+        case .piece(let piece, let width):
+            return "\(urlKey) piece:\(piece.index)/\(piece.count)x\(width) \(level)" as NSString
         }
     }
 
@@ -153,8 +155,15 @@ final class ImageMemoryCache: @unchecked Sendable {
         }
     }
 
-    /// Exact hit, else the smallest cached decode of the same URL on the
-    /// same paper that still covers the request.
+    func remove(_ request: ImageRequest) {
+        cache(for: request.url).removeObject(
+            forKey: Self.key(request.url.absoluteString,
+                             Variant(target: request.target, tone: request.tone)))
+    }
+
+    /// Exact hit, else the smallest cached decode of the same URL (and the
+    /// same part of the page) on the same paper that still covers the
+    /// request.
     func covering(_ request: ImageRequest) -> DecodedImage? {
         let urlKey = request.url.absoluteString
         let cache = cache(for: request.url)
@@ -165,7 +174,8 @@ final class ImageMemoryCache: @unchecked Sendable {
             return exact.image
         }
         var best: DecodedImage?
-        for variant in variants where variant != wanted {
+        for variant in variants
+        where variant != wanted && variant.target.piece == wanted.target.piece {
             guard let entry = cache.object(forKey: Self.key(urlKey, variant)),
                   entry.version == version,
                   entry.image.covers(request.target) else { continue }
@@ -175,13 +185,14 @@ final class ImageMemoryCache: @unchecked Sendable {
         return best
     }
 
-    /// The most detailed cached decode of `url` on `tone`, at any target.
+    /// The most detailed cached decode of `url`'s whole page on `tone`, at
+    /// any target.
     func largest(for url: URL, on tone: Tone = .white) -> DecodedImage? {
         let urlKey = url.absoluteString
         let cache = cache(for: url)
         let (variants, version) = lookupState(urlKey, on: tone)
         var best: DecodedImage?
-        for variant in variants {
+        for variant in variants where variant.target.piece == nil {
             guard let entry = cache.object(forKey: Self.key(urlKey, variant)),
                   entry.version == version else { continue }
             if let current = best, Self.area(current) >= Self.area(entry.image) { continue }

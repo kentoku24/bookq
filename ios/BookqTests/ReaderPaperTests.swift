@@ -157,6 +157,10 @@ final class ReaderPaperTests: XCTestCase {
         })
     }
 
+    private func stripView(in view: UIView) -> LongStripView? {
+        view as? LongStripView ?? view.subviews.lazy.compactMap { self.stripView(in: $0) }.first
+    }
+
     // MARK: - Pixels
 
     func testPagesAreDrawnInThePaperColour() async throws {
@@ -189,7 +193,7 @@ final class ReaderPaperTests: XCTestCase {
     // MARK: - Which pictures
 
     func testOnlyTheReadersOwnPicturesAreTinted() async throws {
-        let png = Self.png([.white])
+        let png = Self.png([.white]), long = Self.png([.white], width: 400, height: 6000)
         let fetched = OSAllocatedUnfairLock(initialState: [URL]())
         /// The scope is new every time: nothing comes from an earlier run.
         func serve() {
@@ -197,7 +201,7 @@ final class ReaderPaperTests: XCTestCase {
                 scope: "\(Self.scope)|\(UUID().uuidString)",
                 fetch: { url, _ in
                     fetched.withLock { $0.append(url) }
-                    return .data(png, etag: nil)
+                    return .data(url.path == "/view/Book/p02.jpg" ? long : png, etag: nil)
                 }))
         }
         /// Every picture fetched since `count`: pages, or thumbnails.
@@ -274,6 +278,24 @@ final class ReaderPaperTests: XCTestCase {
         XCTAssertTrue(projected)
         XCTAssertEqual(levels(page), [0, 7])
 
+        // A long page is held in pieces, here and there.
+        session.goTo(page: 2, animated: false)
+        let isCut = await eventually(within: 20) { controller.currentStripView?.showsPicture == true }
+        XCTAssertTrue(isCut)
+        let monitor = try show(ExternalReaderView(p: try XCTUnwrap(external.presentation)),
+                               in: CGSize(width: 844, height: 390))
+        let isProjected = await eventually(within: 20) { self.stripView(in: monitor)?.showsPicture == true }
+        XCTAssertTrue(isProjected)
+        for (strip, level, colour) in [(controller.currentStripView, 7, [130, 113, 89]),
+                                       (stripView(in: monitor), 0, [255, 255, 255])] {
+            let strip = try XCTUnwrap(strip)
+            XCTAssertEqual(strip.content?.tone.level, level)
+            for piece in strip.pieces.values where piece.showsOwnImage {
+                XCTAssertEqual(piece.request?.tone.level, level)
+                assert(try pixel(piece.displayedImage), is: colour, "piece on level \(level)")
+            }
+        }
+
         // The shelf, with the setting still at night.
         let model = AppModel()
         model.config.serverURLString = "http://127.0.0.1:9"
@@ -334,13 +356,23 @@ final class ReaderPaperTests: XCTestCase {
 
     /// The projection has no paper, so the reader's own pictures are of no
     /// use to it: the next pages have to be there as they came, too, or
-    /// every turn begins with an empty frame and a fade.
+    /// every turn begins with an empty frame and a fade. Of a long page those
+    /// are the pieces that its own screen cuts.
     func testTheExternalDisplayTurnsWithoutAnEmptyFrame() async throws {
-        let png = Self.png([.white])
-        for size in [CGSize(width: 390, height: 844), CGSize(width: 844, height: 390)] {
+        let png = Self.png([.white]), tall = Self.png([.white], width: 400, height: 6000)
+        let upright = CGSize(width: 390, height: 844), onItsSide = CGSize(width: 844, height: 390)
+        for (size, long) in [(upright, []), (onItsSide, []), (onItsSide, [2, 3])] as [(CGSize, [Int])] {
+            let names = long.map { String(format: "/view/Book/p%02d.jpg", $0) }
             ImagePipeline.shared.configure(ImagePipeline.Configuration(
                 scope: "\(Self.scope)|\(UUID().uuidString)",
-                fetch: { _, _ in .data(png, etag: nil) }))
+                fetch: { url, _ in .data(names.contains(url.path) ? tall : png, etag: nil) }))
+            for name in names {
+                ImagePipeline.shared.recordPixelSize(
+                    CGSize(width: 400, height: 6000),
+                    for: StubURLProtocol.api().pageURL(
+                        folder: "Book", name: String(name.suffix(7)), original: false),
+                    generation: ImagePipeline.shared.aspectRatioGeneration)
+            }
             let external = ExternalDisplayStore()
             let (session, _) = try await openReader(pages: 9, pipeline: .shared, external: external)
             XCTAssertEqual(session.tone.level, 1)
@@ -349,6 +381,7 @@ final class ReaderPaperTests: XCTestCase {
             // The display comes while the book is open.
             external.markAccessoryPresented()
             let window = try show(Projection(store: external), in: size)
+            external.contentResized(to: size, scale: window.traitCollection.displayScale)
             /// The left and the right half, as they are on the screen now.
             func shown() throws -> [[Int]] {
                 let format = UIGraphicsImageRendererFormat()
@@ -362,11 +395,22 @@ final class ReaderPaperTests: XCTestCase {
             let began = await eventually { (try? shown()) == white }
             XCTAssertTrue(began, "\(size): nothing on the display")
 
+            /// All that the display begins `page` with.
+            func isThere(_ page: Int) -> Bool {
+                guard let url = session.pageURL(page) else { return false }
+                guard long.contains(page) else { return levels(url).contains(0) }
+                let strip = LongStripView.Content(
+                    projecting: page, url: url, aspectRatio: 400.0 / 6000, depth: 0, on: size,
+                    scale: external.contentScale)
+                return strip.layout.piecesSeen(at: 0).allSatisfy {
+                    ImagePipeline.shared.cached(strip.request(forPiece: $0)) != nil
+                }
+            }
             for page in 1...4 {
-                let ahead = try (page...(page + 1)).map { try XCTUnwrap(session.pageURL($0)) }
-                let ready = await eventually(within: 2) { ahead.allSatisfy { levels($0).contains(0) } }
+                let ready = await eventually(within: 5) { isThere(page) && isThere(page + 1) }
                 XCTAssertTrue(ready, "\(size): page \(page) is not there as it came")
-                session.turn(.next)
+                // `turn` would first go down a long page.
+                session.goTo(page: page, animated: true)
                 let turned = await eventually { external.presentation?.currentIdx == page }
                 XCTAssertTrue(turned)
                 let end = Date().addingTimeInterval(0.3)

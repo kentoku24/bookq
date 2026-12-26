@@ -126,6 +126,11 @@ final class AppModel: ObservableObject {
         isWanted: { [weak self] in self?.config.sort == .added },
         isListed: { [weak self] in self?.library?.isListed($0) ?? false },
         showAll: visibility.$showAll)
+    /// How deep the reader was in long pages, for a book opened now. nil
+    /// while nobody is signed in: there is no telling whose notes to open.
+    var stripDepths: StripDepthStore? {
+        auth.user.map { _ in StripDepthStore(scope: browseScope) }
+    }
     /// The pictures on the 続きを読む cards.
     private(set) lazy var scenes = SceneStore(
         apiProvider: { [weak self] in self?.api },
@@ -339,6 +344,7 @@ final class AppModel: ObservableObject {
                 || key.hasPrefix(ReaderNotesStore.storagePrefix)
                 || key.hasPrefix("bookq.pairSync")
                 || key.hasPrefix(ReaderPreferences.keyPrefix)
+                || key.hasPrefix(StripDepthStore.storagePrefix)
                 || key == "originalImages" || key == "browseLayout" || key == "browseSort" {
                 defaults.removeObject(forKey: key)
             }

@@ -34,10 +34,15 @@ final class ReaderVolumes {
 
     func isOpen(_ leaf: String) -> Bool { opened.contains(leaf) }
 
-    /// `leaf` is the chapter on screen now.
-    func read(_ leaf: String) {
+    /// What the device knows about any chapter, open or not. Never asks the
+    /// server.
+    func facts(for leaf: String) -> LeafFacts? { facts?.facts(for: leaf) }
+
+    /// `leaf` is the chapter on screen now. False when it was already.
+    @discardableResult
+    func read(_ leaf: String) -> Bool {
         if let current {
-            if ServerPath.same(current, leaf) { return }
+            if ServerPath.same(current, leaf) { return false }
             facts?.setOnScreen(false, for: current)
         }
         current = leaf
@@ -46,6 +51,7 @@ final class ReaderVolumes {
         } else {
             open(leaf, onScreen: true)
         }
+        return true
     }
 
     /// `leaf` comes next: have what is known about it ready.

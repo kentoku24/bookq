@@ -100,6 +100,11 @@ final class PerfMonitor {
     private var intervals: [String: OSSignpostIntervalState] = [:]
     /// Destination spread of the open page-turn span.
     private var turnTarget: Int?
+    /// The reader's strip is on its way, by a finger or by a turn…
+    private var stripMoving = false
+    /// …or was at some point since the last frame. A turn that begins and
+    /// ends between two frames still belongs to the frame it cost.
+    private var stripMovedInFrame = false
     weak var readerProbe: (any PerfReaderProbe)?
 
     private var displayLink: CADisplayLink?
@@ -150,7 +155,22 @@ final class PerfMonitor {
         begin(.pageTurn, key: Key.turn, at: time, variant: warm ? .warm : .cold,
               message: input.rawValue)
         turnTarget = s
+        stripMovedInFrame = true
         checkReader()
+    }
+
+    /// A turn set out, or a finger took hold of the strip: the frames from
+    /// here to `stripRested` are a page turn's.
+    func stripMoved() {
+        stripMoving = true
+        stripMovedInFrame = true
+    }
+
+    func stripRested() {
+        guard stripMoving else { return }
+        stripMoving = false
+        // The turn's frames are in the summary, but no sample announced them.
+        hudRevision = -1
     }
 
     /// The engine was sent to spread `s` (a jump, or the next turn): a turn
@@ -198,6 +218,7 @@ final class PerfMonitor {
         finish(recorder.abandonAll(.pageTurn, reason: .closed))
         finish(recorder.abandonAll(.readerOpen, reason: .closed))
         turnTarget = nil
+        stripRested()
     }
 
     // MARK: - Browse covers
@@ -231,11 +252,12 @@ final class PerfMonitor {
     func tick(timestamp: CFTimeInterval, targetTimestamp: CFTimeInterval) {
         if let frame = detector.observe(timestamp: timestamp, targetTimestamp: targetTimestamp) {
             frameInterval = frame.expected
-            recorder.record(frame)
+            recorder.record(frame, turning: stripMovedInFrame)
             if frame.isHitch {
                 signposter.emitEvent("Hitch", "\(frame.duration * 1000, format: .fixed(precision: 1)) ms")
             }
         }
+        stripMovedInFrame = stripMoving
         finish(recorder.frame(start: timestamp,
                               presentedAt: Self.presentation(timestamp: timestamp,
                                                              targetTimestamp: targetTimestamp)))
