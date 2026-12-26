@@ -1369,7 +1369,7 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   `readRecords`（起動・スコープの切り替え・別スコープへの記録）はキューを待ってから
   読むので、古いファイルを読まない。起動時の移行の書き込みと `pruneOrphans` は今までどおり
   書き終わるまで待つ。アプリがバックグラウンドに入るとき（`RootView`）もキューを待つ。
-  `lastReadAt` は、画面に出た巻だけを、出るたびに書き換える（`touchRead(leaf:)`）。
+  `lastReadAt` は、画面に出た巻だけを、出るたびに書き換える（`touchRead(leaves:)`）。
 - オフライン起動: ツリーは最終成功取得を Application Support に snapshot
   (`tree-<host>.json`)。boot probe（`/api/v1/version`）失敗でも snapshot があれば `.ready` で
   ライブラリを開き、ダウンロード済み作品を読める（web の SW cache parity）。

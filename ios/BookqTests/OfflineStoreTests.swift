@@ -415,18 +415,18 @@ final class OfflineStoreTests: XCTestCase {
 
     // MARK: - Records written off the main actor
 
-    /// Reading a volume stamps that one, in one change of the records — one
-    /// notification, one file-index rebuild, one write of works-v2.json —
-    /// and one that is not on the device in none.
-    func testTouchReadStampsTheVolumeAtOnce() {
-        for leaf in ["w/1", "w/2"] { putRecord(leaf, cached: 1, total: 1) }
+    /// Opening a work stamps every chapter it holds: one change of the
+    /// records — one notification, one file-index rebuild, one write of
+    /// works-v2.json — not one per chapter.
+    func testTouchReadStampsEveryChapterAtOnce() {
+        let chapters = ["w/1", "w/2", "w/3"]
+        for ch in chapters { putRecord(ch, cached: 1, total: 1) }
         let before = store.recordsRevision
-        store.touchRead(leaf: "w/1")
+        store.touchRead(leaves: chapters + ["not-downloaded"])
         XCTAssertEqual(store.recordsRevision, before + 1)
-        XCTAssertGreaterThan(store.records["w/1"]?.lastReadAt ?? 0, 1)
-        XCTAssertEqual(store.records["w/2"]?.lastReadAt, 1)
-        store.touchRead(leaf: "not-downloaded")
-        XCTAssertEqual(store.recordsRevision, before + 1)
+        for ch in chapters {
+            XCTAssertGreaterThan(store.records[ch]?.lastReadAt ?? 0, 1, ch)
+        }
         XCTAssertNil(store.records["not-downloaded"])
     }
 
@@ -438,7 +438,7 @@ final class OfflineStoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: store.dirURL(for: leaf),
                                                 withIntermediateDirectories: true)
         putRecord(leaf, cached: 1, total: 1)
-        for _ in 0..<20 { store.touchRead(leaf: leaf) }
+        for _ in 0..<20 { store.touchRead(leaves: [leaf]) }
         let newest = try XCTUnwrap(store.records[leaf]?.lastReadAt)
         XCTAssertNotEqual(newest, 1)
 

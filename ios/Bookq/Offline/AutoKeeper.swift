@@ -607,7 +607,7 @@ extension AutoKeeper: OfflineStoreWatcher {
     func readerEntered(_ leaf: String) {
         reading[leaf, default: 0] += 1
         marks.deleted.remove(leaf)
-        offline.touchRead(leaf: leaf)
+        offline.touchRead(leaves: [leaf])
     }
 
     func readerLeft(_ leaves: [String]) {

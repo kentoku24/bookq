@@ -954,13 +954,24 @@ final class OfflineStore {
         return present.isEmpty ? nil : present
     }
 
-    /// This volume is on screen (`lastReadAt`).
-    func touchRead(leaf: String) {
-        guard var record = records[leaf] else { return }
-        record.lastReadAt = nowMs()
-        records[leaf] = record
+    /// These volumes are on screen (`lastReadAt`): one change of the records
+    /// (one rebuild of the file index, one notification) and one write.
+    func touchRead(leaves: [String]) {
+        let now = nowMs()
+        var next = records
+        var changed = false
+        for leaf in leaves {
+            guard var rec = next[leaf] else { continue }
+            rec.lastReadAt = now
+            next[leaf] = rec
+            changed = true
+        }
+        guard changed else { return }
+        records = next
         persist()
     }
+
+    func touchRead(leaf: String) { touchRead(leaves: [leaf]) }
 
     // MARK: - Volumes nobody asked for
 
