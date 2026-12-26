@@ -795,6 +795,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         guard session.loadState == .ready else { return }
         session.turn(intent)
         updateAccessibility()
+        // The end face speaks for itself.
+        guard !session.endReached else { return }
         UIAccessibility.post(notification: .pageScrolled,
                              argument: pagerScrollView.accessibilityLabel)
     }
@@ -1026,6 +1028,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
         if scrollView === pagerScrollView {
             commitPagerRelease(velocity: velocity, targetContentOffset: targetContentOffset)
             notePerfSwipe(landingAt: targetContentOffset.pointee.x)
+            if isReleasedPastTheEnd { session.turn(.next) }
             return
         }
         guard scrollView === zoomScrollView, zoomed else { return }
@@ -1065,6 +1068,16 @@ extension ReaderPagerController: UIScrollViewDelegate {
                                                offsetX: pagerScrollView.contentOffset.x,
                                                velocityX: velocity.x * 1000) else { return }
         targetContentOffset.pointee.x = strip.offsetX(of: spread)
+    }
+
+    /// The swipe was let go past the last spread, by the same rule. Judged
+    /// by the finger: beyond its end the strip moves only part of the way.
+    private var isReleasedPastTheEnd: Bool {
+        let pan = pagerScrollView.panGestureRecognizer
+        return !zoomed && strip.releaseLeavesBook(
+            startOffsetX: dragStartOffset.x,
+            offsetX: dragStartOffset.x - pan.translation(in: rootView).x,
+            velocityX: -pan.velocity(in: rootView).x)
     }
 
     /// Opt-in measurement: a released swipe that lands on another spread

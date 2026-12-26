@@ -163,6 +163,18 @@ final class ReaderPagerControllerTests: XCTestCase {
 
     /// One frame of a rotation: the engine's new bounds and ReaderScreen's
     /// geometry report (which ignores a zero size), in either order.
+    /// Nine pages, and the end face after the ninth.
+    func testVoiceOverIncrementReachesTheEndFace() async throws {
+        let (session, controller) = try await openReader(page: 8, size: Self.portrait)
+        XCTAssertEqual(session.counterText, "9 / 9")
+        controller.pagerScrollView.accessibilityIncrement()
+        XCTAssertTrue(session.endReached)
+        XCTAssertEqual(session.counterText, "9 / 9")
+        controller.pagerScrollView.accessibilityDecrement()
+        XCTAssertFalse(session.endReached)
+        XCTAssertEqual(session.counterText, "9 / 9")
+    }
+
     private func resize(_ session: ReaderSession, _ controller: ReaderPagerController,
                         through sizes: [CGSize], viewportFirst: Bool) {
         for size in sizes {

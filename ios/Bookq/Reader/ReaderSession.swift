@@ -56,6 +56,11 @@ final class ReaderSession {
         var openBook: @MainActor (ReaderHop) -> Bool = { _ in false }
         /// nil = nothing is noted (tests).
         var notes: ReaderNotesStore? = nil
+        /// The volumes to read on through from a path
+        /// (`LibraryStore.readingOrder`). nil = `tree` as it is, with nothing
+        /// broken or hidden (tests).
+        var readingOrder: @MainActor (String) -> ReadingOrder? = { _ in nil }
+        var now: @MainActor () -> ContinuousClock.Instant = { .now }
     }
 
     // MARK: Tuning
@@ -70,7 +75,11 @@ final class ReaderSession {
     /// Debounce between landing on a page and recording it — a burst of
     /// turns writes (and pushes) once.
     nonisolated static let saveDelay: Duration = .milliseconds(500)
-    nonisolated static let bannerDuration: Duration = .milliseconds(1500)
+    /// The chapter banner stays longer when it also says which volumes were
+    /// passed over.
+    nonisolated static func bannerDuration(skipping volumes: Int) -> Duration {
+        volumes == 0 ? .milliseconds(1500) : .seconds(4)
+    }
     /// A downloaded work never waits longer than this for a fresh listing
     /// before opening from the downloaded page names.
     nonisolated static let offlineListingCap: Duration = .seconds(4)
@@ -115,10 +124,8 @@ final class ReaderSession {
     private(set) var spreadOffset = 0
     private(set) var viewport: CGSize = .zero
     private(set) var isZoomed = false
-    /// Chapter name shown for 1.5 s after a turn crosses into it.
+    /// Chapter name shown for a moment after a turn crosses into it.
     private(set) var chapterBanner: String?
-    /// "Next" was pressed on the last spread.
-    private(set) var endReached = false
     /// Which way the last page turn went: the prefetch window leans that
     /// way, so paging back through a book keeps the pages before it warm.
     /// A jump (overview, scrubber, chapter keys) reads on forward again.
@@ -129,6 +136,7 @@ final class ReaderSession {
     var settingsPresented = false
     @ObservationIgnored weak var engine: (any ReaderEngine)?
     private let offers = ReaderOffers()
+    private let end = ReaderEnd()
 
     /// Measured aspect ratios by global page index. Observable so the
     /// overview re-fits cells as pages arrive.
@@ -299,6 +307,13 @@ final class ReaderSession {
     var sliderMax: Int { work?.chapterSliderMax(at: currentIdx) ?? 0 }
     var sliderValue: Int { work?.idxToChapterSlider(currentIdx) ?? 0 }
 
+    /// "Next" was pressed on the last spread: the end face is up.
+    var endReached: Bool { end.words != nil }
+    /// What the end face says.
+    var ending: ReadingOrder.Ending? { end.words }
+    /// Turned on from the end face: the reader is to close.
+    var wantsToClose: Bool { end.isPassed }
+
     var hasNextChapter: Bool {
         work?.nextChapterFirstPage(after: currentIdx) != nil
     }
@@ -383,10 +398,9 @@ final class ReaderSession {
 
     // MARK: - Loading
 
-    /// Builds the work the way the previous reader did: chapters from the
-    /// tree, empty chapters filled from `/api/v1/images` (falling back to
-    /// the downloaded page names), assembled for the current mode, opened
-    /// at the saved position.
+    /// Builds the work: chapters from the reading order, empty ones filled
+    /// from `/api/v1/images` (falling back to the downloaded page names),
+    /// assembled for the current mode, opened at the saved position.
     func load(viewport size: CGSize) async {
         hasStartedLoading = true
         loadGeneration += 1
@@ -397,7 +411,7 @@ final class ReaderSession {
             loadState = .failed("未接続")
             return
         }
-        var (chapters, _) = ReaderWork.chapters(for: path, in: deps.tree)
+        var chapters = order.chapters
         deps.pipeline.reopenPages(under: chapters.map {
             api.pageURL(folder: $0.fullPath, name: "", original: deps.originalImages)
         })
@@ -453,7 +467,7 @@ final class ReaderSession {
         currentIdx = start
         currentSpread = clampedSpread(assembled.spreadOf(start), in: assembled)
         restingSpread = currentSpread
-        endReached = false
+        end.leave()
         loadState = .ready
         // Unless 「戻る」 led to this very page, which is saved at once. One the
         // book has lost since is no choice of its first page.
@@ -470,6 +484,12 @@ final class ReaderSession {
         let missed = heardWhileLoading
         heardWhileLoading = []
         heard(missed)
+    }
+
+    /// As the library has it now: which volumes are broken may come out only
+    /// while the book is open.
+    private var order: ReadingOrder {
+        deps.readingOrder(path) ?? ReadingOrder(for: path, in: deps.tree)
     }
 
     /// Re-runs the load after a failure (error view's 再試行).
@@ -777,19 +797,18 @@ final class ReaderSession {
 
     /// One spread forward/back from the session's target spread (not from
     /// wherever an in-flight slide currently is), so rapid taps never lose
-    /// a turn. At the ends it gives feedback instead of moving.
+    /// a turn. Past the last one comes the end face; at the first it gives
+    /// feedback instead of moving.
     func turn(_ intent: TapIntent) {
         guard let work, loadState == .ready, !work.spreads.isEmpty else { return }
+        if endReached, turnAtEnd(intent, in: work) { return }
         // Opt-in measurement times the turn from here, the input.
         let perfStart = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
         let target: Int
         switch intent {
         case .next:
             guard !work.isLastSpread(currentSpread) else {
-                if !endReached {
-                    withAnimation(.easeOut(duration: 0.2)) { endReached = true }
-                }
-                edgeHaptic()
+                reachEnd(of: work)
                 return
             }
             target = currentSpread + 1
@@ -809,6 +828,41 @@ final class ReaderSession {
         if let perfStart {
             PerfMonitor.shared?.turnBegan(toSpread: target, at: perfStart, input: .command)
         }
+    }
+
+    /// The end face comes up. Turning to it is reading on, but it is no
+    /// page: the position stays.
+    private func reachEnd(of work: ReaderWork) {
+        guard let last = work.chapters.last else { return }
+        end.reach(saying: order.ending(after: last.fullPath), at: deps.now())
+        engine?.resetZoom(animated: false)
+        offers.turned(forward: true)
+        setChromeVisible(false)
+        bannerTask?.cancel()
+        chapterBanner = nil
+        edgeHaptic()
+    }
+
+    /// A turn with the end face up; false when `intent` is none.
+    private func turnAtEnd(_ intent: TapIntent, in work: ReaderWork) -> Bool {
+        switch intent {
+        case .next:
+            end.turnOn(at: deps.now())
+            edgeHaptic()
+        case .previous:
+            guard work.isLastSpread(currentSpread) else {
+                // The device was turned meanwhile, and the last two pages
+                // are apart now.
+                move(toSpread: work.spreads.count - 1, animated: false, hidesChrome: true)
+                break
+            }
+            end.leave()
+            offers.turned(forward: false)
+            setChromeVisible(false)
+        case .toggleChrome, .resetZoom, .none:
+            return false
+        }
+        return true
     }
 
     /// Jump to any page (overview, scrubber, chapter buttons). Keeps the
@@ -861,17 +915,6 @@ final class ReaderSession {
         setChromeVisible(!chromeVisible)
     }
 
-    func dismissEndCard() {
-        guard endReached else { return }
-        withAnimation(.easeOut(duration: 0.2)) { endReached = false }
-    }
-
-    func restartFromBeginning() {
-        dismissEndCard()
-        guard let first = work?.spreads.first?.first else { return }
-        goTo(page: first, animated: false)
-    }
-
     private func move(toSpread s: Int, page: Int? = nil, animated: Bool, hidesChrome: Bool,
                       isJump: Bool = false, isTurn: Bool = true) {
         guard let work, let pages = work.spreads[safe: s], let first = pages.first else { return }
@@ -903,7 +946,7 @@ final class ReaderSession {
     }
 
     /// Moves the reading position and runs the immediate (turn-start)
-    /// effects: prefetch heading, chrome, end card, chapter banner. A turn
+    /// effects: prefetch heading, chrome, end face, chapter banner. A turn
     /// (tap, key, swipe) points the heading the way it went; a jump reads
     /// on forward.
     private func applyPosition(spread s: Int, page idx: Int, in work: ReaderWork,
@@ -916,14 +959,14 @@ final class ReaderSession {
         }
         currentSpread = s
         currentIdx = idx
-        if endReached {
-            withAnimation(.easeOut(duration: 0.2)) { endReached = false }
-        }
+        end.leave()
         if hidesChrome { setChromeVisible(false) }
         let chapter = work.chapterInfo(at: idx).chapterIdx
         if work.isCrossChapter, chapter != previousChapter,
-           let name = work.chapters[safe: chapter]?.name {
-            announceChapter(name)
+           let from = work.chapters[safe: previousChapter], let to = work.chapters[safe: chapter] {
+            // Who picks a page from a list has seen what lies between.
+            announceChapter(to.name, past: isJump ? []
+                : order.skipped(between: from.fullPath, and: to.fullPath))
         }
     }
 
@@ -966,12 +1009,14 @@ final class ReaderSession {
         withAnimation(.easeInOut(duration: 0.2)) { chromeVisible = visible }
     }
 
-    private func announceChapter(_ name: String) {
+    private func announceChapter(_ name: String, past skipped: [String]) {
         bannerTask?.cancel()
-        withAnimation(.easeOut(duration: 0.2)) { chapterBanner = name }
+        withAnimation(.easeOut(duration: 0.2)) {
+            chapterBanner = ReadingOrder.arrival(at: name, past: skipped)
+        }
         if prefs.haptics { selectionFeedback.selectionChanged() }
         bannerTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.bannerDuration)
+            try? await Task.sleep(for: Self.bannerDuration(skipping: skipped.count))
             guard !Task.isCancelled, let self else { return }
             withAnimation(.easeIn(duration: 0.3)) { self.chapterBanner = nil }
         }
@@ -1250,6 +1295,7 @@ final class ReaderSession {
         }
         // Turned to it meanwhile: nothing to come back from.
         guard work.spreads[safe: currentSpread]?.contains(index) != true else {
+            end.leave()
             offers.dropElsewhere()
             return
         }

@@ -59,16 +59,21 @@ final class ReaderNewsTests: XCTestCase {
         }
     }
 
+    private func book(_ name: String) -> [String: Any] {
+        ["name": name, "type": "folder",
+         "children": (1...3).map { ["name": "p\($0).png", "type": "image"] }]
+    }
+
     /// The server from now on. `hidden` nil: it cannot say.
-    private func serve(hidden: [String]?, otherReadAt ts: Int) {
-        func book(_ name: String) -> [String: Any] {
-            ["name": name, "type": "folder",
-             "children": (1...3).map { ["name": "p\($0).png", "type": "image"] }]
-        }
+    private func serve(hidden: [String]?, otherReadAt ts: Int, nodes: [[String: Any]]? = nil) {
         let answers = [
             "/api/v1/version": StubURLProtocol.json(["version": "1"]),
             "/api/v1/tree": StubURLProtocol.json(
-                ["kind": "tree", "nodes": [book("Long"), book("Other")], "generation": 1]),
+                ["kind": "tree", "nodes": nodes ?? [book("Long"), book("Other")], "generation": 1]),
+            // Asked about archives that hold no page.
+            "/api/v1/works": StubURLProtocol.json(["works": [["id": "w", "title": "W", "books": [
+                ["path": "S/B.zip", "label": "B", "kind": "volume", "pages": 0],
+            ]]]]),
             Self.visibilityPath: hidden.map {
                 StubURLProtocol.json(["owner": Self.owner, "revision": ts, "hiddenRoots": $0])
             } ?? StubURLProtocol.json([:], status: 500),
@@ -127,6 +132,64 @@ final class ReaderNewsTests: XCTestCase {
 
     func testABookHiddenElsewhereIsNotNamedOnceOnlineAgain() async throws {
         try await check({ model.onlineRecovered() }, "online again")
+    }
+
+    /// The 札 leads to another volume, then to another book: the reader goes
+    /// on in the volumes around that place, past the broken B, and nothing
+    /// tells that S has a hidden D.
+    func testWhereTheOfferLeadsTheReadingGoesOn() async throws {
+        func folder(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
+            ["name": name, "type": "folder", "children": children]
+        }
+        let broken: [String: Any] = ["name": "B.zip", "type": "folder", "archive": true,
+                                     "children": [Any]()]
+        serve(hidden: ["S/D"], otherReadAt: 1, nodes: [
+            folder("S", [book("A"), broken, book("C"), book("D")]), folder("T", [book("E"), book("F")]),
+        ])
+        let library = try XCTUnwrap(model.library)
+        await library.load(force: true)
+        await library.brokenCheck.running?.value
+        XCTAssertTrue(library.isBroken("S/B.zip"))
+        await model.visibility.refresh(afterChange: true)
+        XCTAssertTrue(model.visibility.isHidden("S/D"))
+
+        func reading(_ path: String) async -> ReaderSession {
+            model.openReader = .solo(path: path, fromStart: false)
+            let session = ReaderSession(path: path, deps: .init(model: model),
+                                        prefs: ReaderPreferences(defaults: defaults),
+                                        hop: model.takeReaderHop(to: path))
+            await session.load(viewport: CGSize(width: 390, height: 844))
+            return session
+        }
+        func volumes(_ s: ReaderSession) -> [String]? { s.work?.chapters.map(\.name) }
+
+        let s = await reading("S/A")
+        XCTAssertEqual(volumes(s), ["A", "C"])
+        s.turn(.next)
+        model.progress.mergeRemote(path: "S/C", page: 1, total: 3, ts: 5000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: C 2ページへ")
+        s.followElsewhere()
+        XCTAssertEqual(s.chapterTitle, "C")
+        XCTAssertEqual(s.counterText, "2 / 3")
+        XCTAssertEqual(s.chapterBanner, "C", "gone to, not turned to")
+        s.turn(.previous)
+        s.turn(.previous)
+        XCTAssertEqual(s.chapterBanner, "A（B.zipは開けません）")
+        for _ in 0..<4 { s.turn(.next) }
+        XCTAssertEqual(s.ending?.lines, ["Cまで読みました", "続きが届いたら、棚のこの作品に並びます",
+                                         "もう一度めくると棚に戻ります"])
+
+        model.progress.mergeRemote(path: "T/F", page: 0, total: 3, ts: 9000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: T F 1ページへ")
+        s.followElsewhere()
+        XCTAssertEqual(model.openReader, .solo(path: "T/F", fromStart: false))
+        let other = await reading("T/F")
+        XCTAssertEqual(volumes(other), ["E", "F"])
+        XCTAssertEqual(other.chapterTitle, "F")
+        XCTAssertEqual(other.wayBack?.text, "S C 3ページへ戻る")
+        for _ in 0..<3 { other.turn(.next) }
+        XCTAssertEqual(other.ending?.title, "Fまで読みました")
+        other.close()
     }
 
     /// The app may start with a book open (`bookToResume`).

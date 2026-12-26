@@ -1,7 +1,7 @@
 import Foundation
 
 /// Tells the taps that were on their way when a panel appeared from the
-/// ones meant for it: the reader's end card comes up under the thumb that
+/// ones meant for it: the reader's end face comes up under the thumb that
 /// is turning pages. A tap counts once there has been a pause of `quiet`
 /// since the panel appeared or since the last tap that did not count.
 struct TapBurstGuard {

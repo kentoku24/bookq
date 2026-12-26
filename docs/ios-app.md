@@ -255,10 +255,11 @@ legacy native flow を iOS 向けに残している。legacy flow は custom sch
 ```
 ReaderScreen        SwiftUI 入口。ReaderSession を 1 回だけ作り、以下を重ねる
  ├ ReaderEngineView UIViewControllerRepresentable → ReaderPagerController (UIKit)
+ ├ ReaderEndLayer   最後の巻の後の「終わりの面」(ReaderEndFace)。不透明な全画面
  ├ ReaderChrome     SwiftUI クローム。画面下端の 1 枚のパネル (ReaderPanel) に全部の操作を置く
  │                  (上から 題名 / 前後の章とページ数 / スクラバー / ボタン。
  │                  画面高 500pt 未満はボタンの段とその上の 1 段にまとめる)
- ├ ReaderTransientLayer   章名バナー・読了カード・読み込み/エラー/空
+ ├ ReaderTransientLayer   章名バナー・読み込み/エラー/空
  └ OverviewView     全画面のページ一覧 (sheet ではなく重ねる)
 ReaderSession       @MainActor @Observable。読書状態の唯一の持ち主。
                     エンジンへは ReaderEngine プロトコルで命令する
@@ -268,7 +269,8 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 純粋ロジック（`PagerStrip` の RTL/LTR スロット計算と指を離したときの行き先、
 `PagerSpring` のめくりのばね、`tapIntent` の 30/40/30 ゾーン判定、`DecodeMath`、
 `PrefetchPlan`、章移動）は `BookqCore/ReaderLayout.swift` にあり、`swift test` で
-検証する。パネルに出す操作の一覧と条件は `BookqCore/ReaderControl.swift`、置き場所の計算は
+検証する。つなげて読む巻の並びと、巻の間と終わりに出す文は `BookqCore/ReadingOrder.swift`
+にある。パネルに出す操作の一覧と条件は `BookqCore/ReaderControl.swift`、置き場所の計算は
 `BookqCore/ReaderPanelLayout.swift` にある。操作を足すときは `ReaderControl` に項目と出る条件を
 足し、`ReaderPanel` にその描き方を足す（手が届く高さ・重なり・はみ出しは、足した項目も
 `ReaderPanelLayoutTests` が全部の画面の大きさで確かめる）。
@@ -309,9 +311,18 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   横速度が 200pt/s を超えるタッチはスワイプとみなし、タップとしては数えない
   （短いフリックでスワイプとタップが二重に、時に逆方向へめくれるのを防ぐ）。
   減速中の帯を止めるだけのタップは数える。
-- 最後の spread での「次へ」で読了カード（`readerEndCard`、閉じる / 最初から読む）、
-  最初の spread での「前へ」はハプティクスのみ。カードはめくっている親指の下に出るので、
-  0.5 秒の間が空くまでは続きのタップとみなして受け付けない（`TapBurstGuard`）。章をまたぐと章名バナーを 1.5 秒出す。
+- 巻の最後の spread での「次へ」は次の巻の先頭へ、最初の spread での「前へ」は前の巻の
+  最後へ移る。移ると章名バナーに巻名を 1.5 秒出す。めくって壊れた巻を越えたときは
+  「第3巻（第2巻は開けません）」を 4 秒出す（前後の章ボタンや一覧で越えたときは巻名だけ）。
+- 最後の巻の最後の spread での「次へ」で終わりの面（`readerEndFace`、`ReaderEnd`）が全画面に
+  出る。ページではないので、ページ番号と読書位置は最後の spread のまま変わらない。
+  「前へ」で最後の spread に戻り、「次へ」で棚に戻る。めくっている親指の下に出るので、
+  面が出てからと直前の「次へ」からの両方が 0.5 秒以上空いたときだけ棚に戻る
+  （`TapBurstGuard`）。タップ・スワイプ・キー・VoiceOver の増減はどれも
+  `ReaderSession.turn` を通る。最後の spread で離したスワイプが先へ進むかは、
+  ほかのめくりと同じしきい値で `PagerStrip.releaseLeavesBook` が決める。帯は端で指の半分
+  ほどしか動かないので、帯の位置ではなく指の移動量で判定する。
+  最初の巻の最初の spread での「前へ」はハプティクスのみ。
 - クロームは開いた直後だけ表示し、最初のページ送りで隠す。ステータスバーと
   ホームインジケータも連動して隠す。
 - キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
@@ -321,8 +332,14 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   サイズや縦横どちらでもない途中のサイズを通っても、拡大用とページング用の
   scroll view は inset なし・等倍・現在 spread の位置で落ち着く（SwiftUI の viewport
   通知と UIKit の bounds 変更がどちらの順で来ても。`ReaderPagerControllerTests`）。
-  章は兄弟 leaf を連結し、
-  章境にスペーサーを入れて右ページ始まりに揃える（app.js と同じ式）。
+  章境にはスペーサーを入れて右ページ始まりに揃える（app.js と同じ式）。
+- つなげて読む巻（`ReadingOrder`）: ツリーの同じノードの下に並ぶ、画像だけのフォルダ・
+  書庫・PDF を、階層の深さを問わず棚の順でつなぐ。最上位の作品どうしと、画像とフォルダが
+  混ざるフォルダはつながない。`LibraryStore.readingOrder(for:)` が、棚と同じ「壊れている」
+  （`isBroken`）と「見える」（`isListed`）の判断を渡す。隠した巻は、並びにもバナーにも
+  終わりの面にも出さない。開いた巻そのものは、どちらの判断にもかかわらず入れる。
+  ペア読書は、web・Android・サーバーと共通の `ReaderWork.chapters`（深さが 2 以上の
+  ときだけつなぐ）を使う。
 - 横向き単ページの隣ページ表示（#496、`landscapePeek`）: スロット幅を
   「現在ページの fit 幅 + 1px」にし、ページング用 scroll view を中央に置いて
   `clipsToBounds=false` にする。左右の余白に前後ページが見え、スワイプで帯ごと動く。
@@ -916,8 +933,8 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   スモークテストで、開くとめくりが数えられたこと（標本か捨てた数）だけを確かめ、
   時間は検査しない。漫画らしいライブラリに向けると計測になり、要約が
   `PERF_SUMMARY …` としてログに出て xcresult にも添付される（`TURNS` 回進み、その
-  半分戻り、`SWIPES` 回スワイプで進む。入力が巻の終わりを越えると読了カードに
-  吸われるので、ページ数に収まるように選ぶ）:
+  半分戻り、`SWIPES` 回スワイプで進む。入力が最後の巻の終わりを越えると
+  終わりの面に吸われるので、ページ数に収まるように選ぶ）:
   ```bash
   TEST_RUNNER_BOOKQ_UI_TEST_SERVER_URL=http://127.0.0.1:8112 \
   TEST_RUNNER_BOOKQ_PERF_DRILL='長編' TEST_RUNNER_BOOKQ_PERF_WORK='長編/第1巻' \
