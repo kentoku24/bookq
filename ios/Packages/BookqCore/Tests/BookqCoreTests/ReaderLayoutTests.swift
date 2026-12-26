@@ -178,6 +178,72 @@ final class ReaderLayoutTests: XCTestCase {
             .spread(atContentX: 10))
     }
 
+    // MARK: - PeekStripCenterline
+
+    /// Uneven page widths: the physical centre-to-centre distance is not
+    /// the pager's uniform slot pitch, and continuous positions interpolate
+    /// along that uneven centreline. Past both ends the bounce extrapolates
+    /// at the uniform pitch, as `placePeekSpreads` does.
+    func testPeekStripCenterlineUsesRealPageDistances() {
+        let widths: [CGFloat] = [200, 600, 200, 400]
+        let endPitch: CGFloat = 200
+        let step = { (i: Int) in (widths[i] + widths[i + 1]) / 2 }
+        func centreline(_ position: CGFloat) -> CGFloat {
+            PeekStripCenterline.centerlineOffset(atSpreadPosition: position,
+                                                 count: widths.count,
+                                                 endPitch: endPitch, step: step)
+        }
+        func position(_ offset: CGFloat) -> CGFloat {
+            PeekStripCenterline.spreadPosition(atCenterlineOffset: offset,
+                                               count: widths.count,
+                                               endPitch: endPitch, step: step)
+        }
+
+        XCTAssertEqual(centreline(0), 0, accuracy: 1e-9)
+        XCTAssertEqual(centreline(1), 400, accuracy: 1e-9)
+        XCTAssertEqual(centreline(1.5), 600, accuracy: 1e-9)
+        XCTAssertEqual(centreline(2), 800, accuracy: 1e-9)
+        XCTAssertEqual(centreline(3), 1100, accuracy: 1e-9)
+        XCTAssertEqual(centreline(-0.5), -100, accuracy: 1e-9)
+        XCTAssertEqual(centreline(3.5), 1200, accuracy: 1e-9)
+
+        XCTAssertEqual(position(400), 1, accuracy: 1e-9)
+        XCTAssertEqual(position(600), 1.5, accuracy: 1e-9)
+        XCTAssertEqual(position(1100), 3, accuracy: 1e-9)
+        XCTAssertEqual(position(-100), -0.5, accuracy: 1e-9)
+        XCTAssertEqual(position(1200), 3.5, accuracy: 1e-9)
+        for p: CGFloat in [-0.75, 0, 0.25, 1, 1.5, 2.75, 3, 3.8] {
+            XCTAssertEqual(position(centreline(p)), p, accuracy: 1e-9, "round trip \(p)")
+        }
+
+        XCTAssertEqual(PeekStripCenterline.distance(fromSpreadPosition: 0,
+                                                    toSpreadPosition: 1,
+                                                    count: widths.count,
+                                                    endPitch: endPitch, step: step),
+                       400, accuracy: 1e-9,
+                       "narrow → wide is two uniform pitches here")
+        XCTAssertEqual(PeekStripCenterline.distance(fromSpreadPosition: 1,
+                                                    toSpreadPosition: 0,
+                                                    count: widths.count,
+                                                    endPitch: endPitch, step: step),
+                       -400, accuracy: 1e-9)
+    }
+
+    /// With one width for every page the centreline is exactly the uniform
+    /// strip: the special peek math must not change normal equal-width books.
+    func testPeekStripCenterlineOfEqualWidthsIsUniform() {
+        let endPitch: CGFloat = 240
+        let step: (Int) -> CGFloat = { _ in 240 }
+        for p: CGFloat in [-0.5, 0, 0.4, 1, 2.5, 3, 4.2] {
+            XCTAssertEqual(PeekStripCenterline.centerlineOffset(
+                atSpreadPosition: p, count: 4, endPitch: endPitch, step: step),
+                p * 240, accuracy: 1e-9, "centreline \(p)")
+        }
+        XCTAssertEqual(PeekStripCenterline.spreadPosition(
+            atCenterlineOffset: 600, count: 4, endPitch: endPitch, step: step),
+            2.5, accuracy: 1e-9)
+    }
+
     // MARK: - tapIntent
 
     func testTapIntentForwardLeft() {

@@ -166,6 +166,92 @@ public struct PagerStrip: Equatable, Sendable {
     }
 }
 
+/// Piecewise-linear centreline geometry of the landscape single-page
+/// peek strip. The scroll view still pages in uniform slots (`PagerStrip`),
+/// but neighbouring page centres are their real widths apart. These
+/// conversions translate a continuous spread position into points along
+/// the book's page-centre line and back, so render-server animations can
+/// move the strip by the distance the eye actually travels.
+///
+/// `step(i)` is the centre-to-centre distance from spread `i` to
+/// spread `i + 1` and is consulted only for valid neighbours. Positions
+/// outside the book extrapolate at `endPitch`, the uniform distance the
+/// strip uses while bouncing past either end. Degenerate input has no
+/// geometry and maps to 0, matching `PagerStrip`.
+public enum PeekStripCenterline {
+    private static func validStep(_ step: CGFloat, endPitch: CGFloat) -> CGFloat {
+        step.isFinite && step > 0 ? step : endPitch
+    }
+
+    /// Points along the centreline at continuous spread position
+    /// `position`, with spread 0 at 0 and higher spreads in positive x.
+    public static func centerlineOffset(
+        atSpreadPosition position: CGFloat,
+        count: Int,
+        endPitch: CGFloat,
+        step: (Int) -> CGFloat
+    ) -> CGFloat {
+        guard position.isFinite, count > 0, endPitch.isFinite, endPitch > 0 else { return 0 }
+        if position <= 0 { return position * endPitch }
+        let last = count - 1
+        guard last > 0 else { return position * endPitch }
+
+        if position >= CGFloat(last) {
+            var offset: CGFloat = 0
+            for i in 0..<last {
+                offset += validStep(step(i), endPitch: endPitch)
+            }
+            return offset + (position - CGFloat(last)) * endPitch
+        }
+        // Positive and below `last`, so this floating-point position is
+        // already inside the valid Int range.
+        let whole = Int(position.rounded(.down))
+        var offset: CGFloat = 0
+        for i in 0..<whole {
+            offset += validStep(step(i), endPitch: endPitch)
+        }
+        return offset + (position - CGFloat(whole))
+            * validStep(step(whole), endPitch: endPitch)
+    }
+
+    /// Inverse of `centerlineOffset(atSpreadPosition:count:endPitch:step:)`.
+    public static func spreadPosition(
+        atCenterlineOffset offset: CGFloat,
+        count: Int,
+        endPitch: CGFloat,
+        step: (Int) -> CGFloat
+    ) -> CGFloat {
+        guard offset.isFinite, count > 0, endPitch.isFinite, endPitch > 0 else { return 0 }
+        if offset <= 0 { return offset / endPitch }
+        let last = count - 1
+        guard last > 0 else { return offset / endPitch }
+
+        var centreline: CGFloat = 0
+        for i in 0..<last {
+            let width = validStep(step(i), endPitch: endPitch)
+            let next = centreline + width
+            if offset < next {
+                return CGFloat(i) + (offset - centreline) / width
+            }
+            centreline = next
+        }
+        return CGFloat(last) + (offset - centreline) / endPitch
+    }
+
+    /// Signed centreline distance from spread position `from` to `to`
+    /// (positive towards higher spread indices).
+    public static func distance(
+        fromSpreadPosition from: CGFloat,
+        toSpreadPosition to: CGFloat,
+        count: Int,
+        endPitch: CGFloat,
+        step: (Int) -> CGFloat
+    ) -> CGFloat {
+        centerlineOffset(atSpreadPosition: to, count: count, endPitch: endPitch, step: step)
+            - centerlineOffset(atSpreadPosition: from, count: count, endPitch: endPitch, step: step)
+    }
+}
+
 /// The critically damped spring that carries programmatic page turns
 /// (taps, keys, VoiceOver) to their spread. The engine runs one `step`
 /// per display-link frame on the strip's offset relative to the target
