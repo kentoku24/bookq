@@ -459,6 +459,7 @@ final class LongStripView: UIView {
                     piece.tellsFailure = false
                     piece.backdrop = backdrop(ofPiece: index)
                     piece.onRetry = { [weak self] in self?.retry() }
+                    piece.isCovered = { [weak self] in self?.remains.isEmpty == false }
                     piece.onAspectRatio = { [weak self] in self?.onAspectRatio?($0) }
                     piece.onLoading = { [weak self] in self?.piecesChanged() }
                     piece.onFailureChange = { [weak self] in self?.piecesChanged() }

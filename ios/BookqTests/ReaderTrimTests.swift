@@ -969,46 +969,57 @@ final class ReaderTrimTests: XCTestCase {
     }
 
     /// The frame of a page that has failed goes with the shape of the others
-    /// and with the margins. That is no reason to ask for it again.
+    /// and with the margins. That is no reason to ask for it again, nor is
+    /// its being magnified.
     func testAFailedPageIsNotAskedForWhenItsFrameChanges() async throws {
-        let (server, app) = launch(facts: .none)
-        server.set("/view/Book/p00.jpg", .unreachable)
-        let reading = try await open(server, app, keepsFacts: false)
-        let hasFailed = await eventually { (try? reading.view(0))?.isShowingFailure == true }
-        XCTAssertTrue(hasFailed)
-        func asks() -> Int { server.pageRequests.filter { $0 == "/view/Book/p00.jpg" }.count }
-        XCTAssertEqual(asks(), 1)
+        for isMagnified in [false, true] {
+            let label = isMagnified ? "magnified" : "at its size"
+            let (server, app) = launch(facts: .none)
+            server.set("/view/Book/p00.jpg", .unreachable)
+            let reading = try await open(server, app, keepsFacts: false)
+            let hasFailed = await eventually { (try? reading.view(0))?.isShowingFailure == true }
+            XCTAssertTrue(hasFailed, label)
+            func asks() -> Int { server.pageRequests.filter { $0 == "/view/Book/p00.jpg" }.count }
+            XCTAssertEqual(asks(), 1, label)
+            if isMagnified {
+                let zoom = reading.controller.zoomScrollView
+                zoom.setZoomScale(3, animated: false)
+                reading.controller.scrollViewDidEndZooming(zoom, with: nil, atScale: 3)
+            }
 
-        // Each of the others is of another shape.
-        for page in 1...8 {
-            server.set("/view/Book/" + PreviewServer.name(page), .image(TestPicture.jpeg(
-                TestPicture.color(page), size: CGSize(width: 1000, height: 1400 + 40 * page))))
-        }
-        var isGone = false
-        let isAhead = await eventually(within: 20) {
-            if (try? reading.view(0))?.isShowingFailure != true { isGone = true }
-            return (1...2).allSatisfy(reading.isReady)
-                && (try? reading.pixels(0).asked) != CGSize(width: 1170, height: 1671)
-        }
-        XCTAssertTrue(isAhead, "\(reading.state(0))")
-        for isOn in [false, true] {
-            reading.session.setTrimsMargins(isOn)
-            reading.session.setPaper(isOn ? .white : .night)
-        }
-        await settle()
-        let view = try reading.view(0)
-        XCTAssertFalse(isGone, "it looked as if it was on its way")
-        XCTAssertTrue(view.isShowingFailure)
-        XCTAssertFalse(reading.controller.isLoadingPagesOnScreen, "the others have to wait for it")
-        XCTAssertEqual(asks(), 1, "asked for again")
-        XCTAssertEqual(view.request, reading.session.pageRequest(0))
+            // Each of the others is of another shape.
+            for page in 1...8 {
+                server.set("/view/Book/" + PreviewServer.name(page), .image(TestPicture.jpeg(
+                    TestPicture.color(page), size: CGSize(width: 1000, height: 1400 + 40 * page))))
+            }
+            var isGone = false
+            let isAhead = await eventually(within: 20) {
+                if (try? reading.view(0))?.isShowingFailure != true { isGone = true }
+                return (1...2).allSatisfy(reading.isReady)
+                    && (try? reading.pixels(0).asked) != CGSize(width: 1170, height: 1671)
+            }
+            XCTAssertTrue(isAhead, "\(label): \(reading.state(0))")
+            XCTAssertEqual(reading.session.isZoomed, isMagnified, label)
+            for isOn in [false, true] {
+                reading.session.setPaper(isOn ? .white : .night)
+                reading.session.setTrimsMargins(isOn)
+            }
+            await settle()
+            let view = try reading.view(0)
+            XCTAssertFalse(isGone, "\(label): it looked as if it was on its way")
+            XCTAssertTrue(view.isShowingFailure, label)
+            XCTAssertFalse(reading.controller.isLoadingPagesOnScreen, "\(label): the others have to wait")
+            XCTAssertEqual(asks(), 1, "\(label): asked for again")
+            XCTAssertEqual(view.request, reading.session.pageRequest(0), label)
 
-        // When it does come, it is for the frame it has by now.
-        server.set("/view/Book/p00.jpg", .image(TestPicture.jpeg([90, 120, 150], size: Self.pageSize)))
-        ImageRetry.shared.networkReturned()
-        let isUp = await eventually(within: 20) { reading.isDrawn(0) }
-        XCTAssertTrue(isUp, reading.state(0))
-        XCTAssertEqual(asks(), 2)
+            // When it does come, it is for the frame it has by now.
+            reading.controller.resetZoom(animated: false)
+            server.set("/view/Book/p00.jpg", .image(TestPicture.jpeg([90, 120, 150], size: Self.pageSize)))
+            ImageRetry.shared.networkReturned()
+            let isUp = await eventually(within: 20) { reading.isDrawn(0) }
+            XCTAssertTrue(isUp, "\(label): \(reading.state(0))")
+            XCTAssertEqual(asks(), 2, label)
+        }
     }
 
     // MARK: - Two windows

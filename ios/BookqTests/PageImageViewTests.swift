@@ -163,6 +163,26 @@ final class PageImageViewTests: XCTestCase {
         XCTAssertTrue(view.displayedImage === shown)
     }
 
+    /// A finger that magnifies a failed page, or lets go of it, does not ask
+    /// for it. When something does, it comes in the detail wanted by then.
+    func testAFailedPageIsNotAskedForWhenItIsMagnified() async throws {
+        let file = root.appendingPathComponent("p01.png")
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX),
+                        pipeline: offlinePipeline(file: file), priority: .high)
+        await waitUntil { view.failed }
+        try Self.makePNG(width: 600, height: 800).write(to: file)
+        for factor: CGFloat in [2.5, 1, 2.5] {
+            view.setResolutionFactor(factor)
+            XCTAssertFalse(view.isLoading, "\(factor)")
+            XCTAssertTrue(view.isShowingFailure, "\(factor)")
+        }
+        ImageRetry.shared.networkReturned()
+        await waitUntil(timeout: 5) { view.displayedImage != nil }
+        // 384 px box at 2.5×.
+        XCTAssertEqual(Self.pixelSize(view.displayedImage), CGSize(width: 288, height: 384))
+    }
+
     /// A page whose bytes from the server do not decode: it is asked for
     /// once more by itself; loading it again (the reader's prefetch on the
     /// next landing) then fails on the cached copy without downloading it

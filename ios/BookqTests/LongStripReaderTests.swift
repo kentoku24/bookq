@@ -783,6 +783,48 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertLessThanOrEqual(most, limit, "during the steps")
     }
 
+    /// What was on screen goes in the very moment in which the last new piece
+    /// is there. One that faded in then would show the ground behind the page.
+    func testNothingShinesThroughAsTheNewPiecesTakeOver() async throws {
+        pages[Self.name(0)] = Self.drawing(Self.strip)
+        let facts = try await keptFacts(of: "Cut", [Self.strip])
+        let (session, controller) = try await open([Self.strip], as: "Cut", facts: facts)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: Self.phone))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let view = try XCTUnwrap(controller.currentStripView)
+
+        /// The pieces on screen whose picture is still on its way in.
+        func fading() -> [Int] {
+            guard let layout = view.content?.layout else { return [] }
+            return layout.piecesSeen(at: view.offset).filter { index in
+                let pictures = view.pieces[index]?.subviews.compactMap { $0 as? UIImageView } ?? []
+                return pictures.isEmpty || pictures.contains { !($0.layer.animationKeys() ?? []).isEmpty }
+            }
+        }
+        for isOn in [false, true, false] {
+            let what = isOn ? "without margins" : "with margins"
+            _ = try await waitForPieces(controller, what)
+            session.setTrimsMargins(isOn)
+            controller.view.layoutIfNeeded()
+            XCTAssertFalse(view.remains.isEmpty, what)
+            XCTAssertFalse(view.showsPicture, what)
+            var atOnce: [Int]?
+            let told = view.onLoading
+            view.onLoading = {
+                told?()
+                if atOnce == nil, view.remains.isEmpty { atOnce = fading() }
+            }
+            let isThere = await eventually(within: 30) { atOnce != nil }
+            XCTAssertTrue(isThere, what)
+            XCTAssertEqual(atOnce, [], what)
+            XCTAssertTrue(view.showsPicture, what)
+            view.onLoading = told
+        }
+    }
+
     /// It is cut anew, and still cannot be had: that is no reason to ask for
     /// it. When something does, it comes as it is wanted then.
     func testAFailedLongPageIsNotAskedForWhenItsMarginsGo() async throws {
