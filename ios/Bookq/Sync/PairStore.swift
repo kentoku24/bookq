@@ -220,8 +220,10 @@ final class PairStore: ObservableObject {
     private var leaderAwaySince: TimeInterval?
     /// The server numbers every STATE, and makes one for each coming and
     /// going. A leader who came back and left again while this device had no
-    /// line made two, on top of at least one for this device's own return.
-    private static let statesOfAReturn = 3
+    /// line made two, on top of the two this device makes by losing its line
+    /// and taking it up again. Three mean something else went unheard, such
+    /// as this device's own last word before it slept.
+    private static let statesOfAReturn = 4
     private var leaderTask: Task<Void, Never>?
     private var entryTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?

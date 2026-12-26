@@ -469,7 +469,8 @@ final class PairReconnectTests: XCTestCase {
             model.scenePhaseChanged(.background)
             bench.sleep.seconds += 90
             model.scenePhaseChanged(.active)
-            exchange.goOnUnheard(states: 1)
+            // The answer to its own "suspended", and the loss of its line.
+            exchange.goOnUnheard(states: 2)
             await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.follower))
             await leaderGoes("suspended")
             let isLive = await eventually { self.pair.isLive }
