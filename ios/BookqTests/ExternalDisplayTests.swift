@@ -137,6 +137,60 @@ final class ExternalDisplayTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(session.strips.layout(ofPage: 0)).window, 874)
         session.turn(.next)
         XCTAssertEqual(engine.steps.last?.offset, 1486)
+
+        // The device cuts the margins off (8% and 6%), the monitor does not.
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/api/v1/works":
+                return StubURLProtocol.json(["works": [["id": "Book", "title": "Book", "books": [
+                    ["path": "Book", "label": "Book", "kind": "volume", "pages": 1]
+                        as [String: Any]]] as [String: Any]]])
+            case "/api/v1/book":
+                return StubURLProtocol.json([
+                    "path": "Book", "complete": true,
+                    "parts": [["path": "Book", "title": "Book", "pages": 1] as [String: Any]],
+                    "pages": [["n": "1.jpg", "v": "1", "w": 400, "h": 6000,
+                               "trim": [0.08, 0.06, 0.08, 0.06]] as [String: Any]]])
+            default: return StubURLProtocol.json([:], status: 404)
+            }
+        }
+        let facts = BookFactsStore(apiProvider: { api }, scopeProvider: { suite },
+                                   root: root.appendingPathComponent("facts"))
+        facts.open("Book", onScreen: true)
+        let isMeasured = await eventually { facts.facts(for: "Book") != nil }
+        XCTAssertTrue(isMeasured)
+        let second = ExternalDisplayStore()
+        second.markAccessoryPresented()
+        second.contentResized(to: monitor, scale: 1)
+        let cut = ReaderSession(
+            path: "Book",
+            deps: .init(api: api, tree: tree, progress: progress,
+                        offline: OfflineStore(apiProvider: { nil }, root: root),
+                        originalImages: false, external: second, pipeline: pipeline,
+                        bookFacts: facts),
+            prefs: ReaderPreferences(defaults: defaults))
+        await cut.load(viewport: CGSize(width: 402, height: 874))
+        defer { cut.close() }
+        let layout = try XCTUnwrap(cut.strips.layout(ofPage: 0))
+        XCTAssertEqual(layout.window, 517.0, accuracy: 0.05)
+        XCTAssertEqual(Array(layout.stops.prefix(3)), [0, 439, 879])
+        cut.stripMoved(to: layout.offset(atDepth: 0.25))
+        XCTAssertEqual(try XCTUnwrap(cut.strips.depth), 0.25, accuracy: 1e-9)
+        presentation.stripDepth = try XCTUnwrap(second.presentation?.stripDepth)
+        XCTAssertEqual(presentation.stripDepth, 0.274, accuracy: 1e-9)
+        let beside = try await draw(presentation)
+        // On a whole pixel of the monitor, which has one to a point.
+        XCTAssertEqual(beside.offset, 3994.9, accuracy: 0.5)
+        // Told anew, not only when it is moved.
+        cut.stripRested()
+        cut.publishExternal()
+        XCTAssertEqual(try XCTUnwrap(second.presentation?.stripDepth), 0.274, accuracy: 1e-9)
+
+        // What the monitor will draw is fetched ahead for it: at 0.05 of what
+        // is left it begins at 1359 of 14580, in the second of 14 pieces.
+        cut.stripMoved(to: layout.offset(atDepth: 0.05))
+        let ahead = cut.projectedRequests(ofPage: 0).compactMap(\.target.piece)
+        XCTAssertEqual(ahead, [1, 2].map { .init(index: $0, count: 14) })
     }
 
     // MARK: - Page seams

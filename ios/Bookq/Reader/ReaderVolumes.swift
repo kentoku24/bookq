@@ -10,8 +10,10 @@ import Foundation
 /// and entered again: each volume is asked about once per reading.
 @MainActor
 final class ReaderVolumes {
-    /// What is known about an open chapter: once when it is opened with a
-    /// kept copy, and again whenever its volume's facts were replaced.
+    /// What is known about a chapter: once when it is opened with a kept
+    /// copy, and again whenever its volume's facts were replaced after anybody
+    /// here had asked for them, be it open or not. An answer given before must
+    /// not stand beside the new ones for the rest of the volume.
     var onFacts: ((LeafFacts) -> Void)?
     /// More previews are ready.
     var onPreviews: (() -> Void)?
@@ -20,6 +22,8 @@ final class ReaderVolumes {
     private let previews: PreviewStore?
     private let offline: OfflineStore?
     private var opened: ServerPathSet = []
+    /// Chapters whose facts were asked for.
+    private var asked: ServerPathSet = []
     /// The chapter being read.
     private var current: String?
     /// The chapters that were on screen, except those left since (`leave`).
@@ -40,7 +44,10 @@ final class ReaderVolumes {
 
     /// What the device knows about any chapter, open or not. Never asks the
     /// server.
-    func facts(for leaf: String) -> LeafFacts? { facts?.facts(for: leaf) }
+    func facts(for leaf: String) -> LeafFacts? {
+        asked.insert(leaf)
+        return facts?.facts(for: leaf)
+    }
 
     /// `leaf` is the chapter on screen now. False when it was already.
     @discardableResult
@@ -82,6 +89,7 @@ final class ReaderVolumes {
             facts?.close(leaf)
         }
         opened = []
+        asked = []
         current = nil
         if !entered.isEmpty { offline?.watcher?.readerLeft(Array(entered)) }
         entered = []
@@ -91,11 +99,11 @@ final class ReaderVolumes {
         opened.insert(leaf)
         facts?.open(leaf, onScreen: onScreen)
         previews?.open(leaf)
-        if let known = facts?.facts(for: leaf) { onFacts?(known) }
+        if let known = facts(for: leaf) { onFacts?(known) }
     }
 
     private func factsChanged(_ book: String) {
-        for leaf in opened {
+        for leaf in asked {
             guard let path = facts?.bookPath(ofLeaf: leaf), ServerPath.same(path, book),
                   let known = facts?.facts(for: leaf) else { continue }
             onFacts?(known)

@@ -36,6 +36,6 @@ extension DecodedImage {
         guard let toned = context.makeImage() else { return self }
         return DecodedImage(image: UIImage(cgImage: toned, scale: image.scale,
                                            orientation: image.imageOrientation),
-                            sourcePixelSize: sourcePixelSize)
+                            sourcePixelSize: sourcePixelSize, crop: crop)
     }
 }

@@ -3189,17 +3189,6 @@ final class ReaderSessionTests: XCTestCase {
 
     // MARK: - Image requests
 
-    func testPageRequestRoundsDecodeBoxUpTo128() async throws {
-        prefs.paper = .white
-        let s = await loaded("Other")
-        s.setDisplayScale(3)
-        let url = try XCTUnwrap(s.pageURL(0))
-        // 390×3 = 1170 → 1280, 844×3 = 2532 → 2560.
-        XCTAssertEqual(s.pageRequest(0),
-                       ImageRequest(url: url, target: .fit(width: 1280, height: 2560)))
-        XCTAssertNil(s.pageRequest(99))
-    }
-
     func testThumbnailWidthSnapsToServerSizes() async throws {
         let s = await loaded("Other")
         let small = try XCTUnwrap(s.thumbnailURL(ofPage: 0, width: 150))

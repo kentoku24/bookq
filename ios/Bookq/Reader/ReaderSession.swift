@@ -30,12 +30,17 @@ protocol ReaderEngine: AnyObject {
     var isMoving: Bool { get }
     /// A finger has the strip of spreads, and may still take it back.
     var isStripHeld: Bool { get }
+    /// A finger has the long page being read, or it glides on or slides to
+    /// its next step. Its rest follows (`stripRested`).
+    var isLongStripMoving: Bool { get }
     /// More previews are ready (`ReaderSession.previewImage(ofPage:)`).
     func previewsChanged()
     /// The pages on screen are neither shown nor failed yet. The engine
     /// calls `ReaderSession.pagesOnScreenChanged()` whenever this may have
     /// changed.
     var isLoadingPagesOnScreen: Bool { get }
+    /// The place of page `idx` says that it could not be loaded.
+    func tellsFailure(ofPage idx: Int) -> Bool
     /// The reader closes: nobody gets to see the pages beside the ones on
     /// screen.
     func stopLoadingOtherPages()
@@ -45,8 +50,10 @@ extension ReaderEngine {
     func scrollStrip(to offset: CGFloat, animated: Bool) {}
     var isMoving: Bool { false }
     var isStripHeld: Bool { false }
+    var isLongStripMoving: Bool { false }
     func previewsChanged() {}
     var isLoadingPagesOnScreen: Bool { false }
+    func tellsFailure(ofPage idx: Int) -> Bool { false }
     func stopLoadingOtherPages() {}
 }
 
@@ -130,8 +137,8 @@ final class ReaderSession {
     /// Two aspect ratios this close (relative) are the same page shape:
     /// header sizes and a downsampled decode differ only by rounding.
     nonisolated static let ratioTolerance: CGFloat = 0.002
-    /// Decode boxes are rounded up to this many pixels so prefetch and the
-    /// page views agree on one cache key per page.
+    /// The boxes whole pages are decoded for are rounded up to this many
+    /// pixels, so that a slightly different layout reuses the bitmap.
     nonisolated static let decodeQuantum = 128
     /// `/thumb` widths the server caches.
     nonisolated static let thumbnailWidths = [200, 400, 800]
@@ -212,6 +219,8 @@ final class ReaderSession {
     /// Pages read downwards, and how far down the reader is
     /// (`ReaderSession+LongStrips`).
     @ObservationIgnored let strips = LongStripReading()
+    /// What the pages lose of their margins (`ReaderSession+Trim`).
+    @ObservationIgnored let trims: PageTrims
     @ObservationIgnored private var externalSize: AnyCancellable?
 
     // MARK: Internals
@@ -326,6 +335,8 @@ final class ReaderSession {
         edgeFeedback = UIImpactFeedbackGenerator(style: .light)
         volumes = ReaderVolumes(facts: deps.bookFacts, previews: deps.previews,
                                 offline: deps.offline)
+        trims = PageTrims(isOn: prefs.trimsMargins)
+        strips.cut = { [weak self] in self?.cut(ofPage: $0) }
         volumes.onFacts = { [weak self] in self?.adoptFacts($0) }
         volumes.onPreviews = { [weak self] in
             guard let self, !self.closed else { return }
@@ -446,21 +457,8 @@ final class ReaderSession {
     /// page views must produce byte-identical requests or the page on
     /// screen misses the bitmap prefetch already decoded.
     func pageRequest(_ idx: Int) -> ImageRequest? {
-        guard let url = pageURL(idx), let target = pageDecodeTarget else { return nil }
+        guard let url = pageURL(idx), let target = pageTarget(idx) else { return nil }
         return ImageRequest(url: url, target: target, tone: tone)
-    }
-
-    /// Viewport × display scale, each side rounded up to 128 px: small
-    /// layout jitter keeps the key, rotation changes it.
-    private var pageDecodeTarget: ImageRequest.Target? {
-        guard viewport.width > 0, viewport.height > 0,
-              viewport.width.isFinite, viewport.height.isFinite else { return nil }
-        let quantum = CGFloat(Self.decodeQuantum)
-        func pixels(_ points: CGFloat) -> Int {
-            let steps = min(max((points * displayScale / quantum).rounded(.up), 1), 64)
-            return Int(steps) * Self.decodeQuantum
-        }
-        return .fit(width: pixels(viewport.width), height: pixels(viewport.height))
     }
 
     /// `/thumb` URL for the overview and the scrubber bubble. `width` is
@@ -772,6 +770,8 @@ final class ReaderSession {
                 self.findStrips(ofLeaf: leaf)
                 self.regroupAroundStrips()
                 self.engine?.pageGeometryChanged()
+                // The pages near are asked for in their own shape now.
+                self.prefetchAround()
                 self.publishExternal()
             }
         })
@@ -830,16 +830,21 @@ final class ReaderSession {
                                      generation: generation)
             learned = true
         }
-        guard loadState == .ready, let work else { return }
+        trims.learn(facts)
+        guard loadState == .ready, let work else {
+            // Nobody has seen a page yet.
+            adoptMargins()
+            return
+        }
         findStripsInFacts(in: work, around: currentIdx)
-        guard learned || hasStripsToRegroup else { return }
+        guard learned || isLayoutWaiting else { return }
         // Not from here: this also runs while the engine lays out.
         let load = loadGeneration
         Task { [weak self] in
             guard let self, self.isLive(load) else { return }
-            self.regroupAroundStrips()
-            guard learned else { return }
+            guard !self.regroupAroundStrips(), learned else { return }
             self.engine?.pageGeometryChanged()
+            self.prefetchAround()
             self.publishExternal()
         }
     }
@@ -865,8 +870,8 @@ final class ReaderSession {
             applyLayoutMode()
         } else {
             // Laid out for this size, which the engine may have seen first.
-            if !strips.ratios.isEmpty { engine?.pageGeometryChanged() }
-            // Same grouping, new decode box: warm the new size.
+            engine?.pageGeometryChanged()
+            // Same grouping, other pictures: warm the new size.
             prefetchAround()
         }
     }
@@ -992,14 +997,18 @@ final class ReaderSession {
     }
 
     /// Pages turned out to be long strips, or not to be: groups the spreads
-    /// anew around the page being read. Under a finger or a running turn that
-    /// waits for the landing.
-    func regroupAroundStrips(landing: Bool = false) {
-        guard !closed, let old = work, loadState == .ready, old.longStrips != strips.pages,
-              landing || engine?.isMoving != true else { return }
-        let rebuilt = old.withLongStrips(strips.pages, offset: spreadOffset)
-        adopt(rebuilt)
-        if rebuilt.spreads == old.spreads {
+    /// anew around the page being read. Or pages lose other margins than
+    /// before (`PageTrims`). Under a finger, a running turn or step and while
+    /// zoomed that waits for the end of it. Whether it was done now.
+    @discardableResult
+    func regroupAroundStrips(landing: Bool = false) -> Bool {
+        guard !closed, let old = work, loadState == .ready, isLayoutWaiting,
+              (landing ? engine?.isLongStripMoving : engine?.isMoving) != true else { return false }
+        adoptMargins()
+        if old.longStrips != strips.pages {
+            adopt(old.withLongStrips(strips.pages, offset: spreadOffset))
+        }
+        if work?.spreads == old.spreads {
             engine?.pageGeometryChanged()
         } else {
             engine?.reloadLayout(scrollTo: currentSpread)
@@ -1008,6 +1017,7 @@ final class ReaderSession {
         keepStripDepth()
         prefetchAround()
         publishExternal()
+        return true
     }
 
     /// The same pages in other spreads, or more of them. A page keeps its
@@ -1407,8 +1417,18 @@ final class ReaderSession {
         // earlier decode, or the `lastAR` guess).
         let laidOut = laidOutAs ?? aspectRatio(ofPage: idx)
         // A long strip says nothing about the shape of the pages beside it.
-        let lastChanged = lastAR != ar && !LongStrip.isLongStrip(aspectRatio: ar)
-        if lastChanged { lastAR = ar }
+        let lastChanged = abs(lastAR - ar) > ar * Self.ratioTolerance
+            && !LongStrip.isLongStrip(aspectRatio: ar)
+        if lastChanged {
+            lastAR = ar
+            // The pages near were asked for in the shape taken for theirs
+            // before. Where all pages differ a little this comes with each of
+            // them, and still ends: only pages that nobody has seen the bytes
+            // of are asked for otherwise. One that has been drawn has its own
+            // shape from then on, and is drawn once more, in that. Not from in
+            // here: the engine may be laying out.
+            Task { [weak self] in self?.prefetchAround() }
+        }
         let firstMeasured = pageAR[idx] == nil
         if pageAR[idx] != ar { pageAR[idx] = ar }
         if strips.learn(aspectRatio: ar, ofPage: idx) {
@@ -1434,7 +1454,7 @@ final class ReaderSession {
 
     /// The engine shows other pages, or the ones on screen began or ended
     /// loading. Until they are there (or failed) no other page is asked for;
-    /// then the next chapter's volume is looked up too.
+    /// then the volumes beside this one are looked up too.
     func pagesOnScreenChanged() {
         guard !closed, loadState == .ready else { return }
         guard engine?.isLoadingPagesOnScreen != true else {
@@ -1442,13 +1462,33 @@ final class ReaderSession {
             return
         }
         pageHold = nil
-        guard let work, let next = work.nextChapterFirstPage(after: currentIdx),
-              let leaf = work.images[safe: next]?.folder, !volumes.isOpen(leaf) else { return }
+        guard let work else { return }
+        let leaves = leavesNearby(in: work).filter { !volumes.isOpen($0) }
+        guard !leaves.isEmpty else { return }
         // Not from here: this also runs while the engine lays out.
         Task { [weak self] in
             guard let self, !self.closed else { return }
-            self.volumes.warm(leaf)
+            for leaf in leaves { self.volumes.warm(leaf) }
         }
+    }
+
+    /// The chapters a turn may lead into soon. They can be volumes of their
+    /// own, and what the server knows about their pages has to be here before
+    /// these are seen, or they change their size on screen: the next chapter,
+    /// or the volume that has come to the shelf since (`goOn`), and the one
+    /// before while its pages are near.
+    private func leavesNearby(in work: ReaderWork) -> [String] {
+        let near = prefetchPages, chapter = work.chapterInfo(at: currentIdx).chapterIdx
+        var leaves: [String] = []
+        if let next = work.nextChapterFirstPage(after: currentIdx) {
+            leaves.append(work.images[next].folder)
+        } else if let last = work.chapters.last, let end = work.spreads.last?.first, near.contains(end) {
+            leaves += order.chapters(after: last.fullPath).prefix(1).map(\.fullPath)
+        }
+        if let before = near.first(where: { work.chapterInfo(at: $0).chapterIdx < chapter }) {
+            leaves.append(work.images[before].folder)
+        }
+        return leaves
     }
 
     /// The chapter being read is the one whose volume is on screen.
@@ -1487,13 +1527,15 @@ final class ReaderSession {
     /// Counts `landed()` (`move` tells whether `scroll` already settled).
     @ObservationIgnored private var landings = 0
 
-    private func prefetchAround() {
+    func prefetchAround() {
         guard !closed, let work else { return }
         let projected = deps.external?.connected == true
             ? Set(PrefetchPlan.pages(around: currentSpread, in: work, heading: prefetchHeading,
                                      ahead: Self.projectedAhead, behind: Self.projectedBehind))
             : []
-        submitPrefetch(prefetchPages.flatMap {
+        // One that has failed is not asked for again by this: it would be for
+        // every size its frame takes (`PageImageView.setRequest`).
+        submitPrefetch(prefetchPages.filter { engine?.tellsFailure(ofPage: $0) != true }.flatMap {
             prefetchRequests(ofPage: $0)
                 + (projected.contains($0) ? projectedRequests(ofPage: $0) : [])
         })
@@ -1562,7 +1604,7 @@ final class ReaderSession {
             },
             direction: prefs.direction,
             landscapePeek: prefs.landscapePeek,
-            stripDepth: strips.depth ?? 0,
+            stripDepth: strips.depthOnPage ?? 0,
             slidesToDepth: slides))
     }
 

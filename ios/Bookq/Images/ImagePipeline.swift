@@ -13,22 +13,36 @@ struct ImageRequest: Hashable, Sendable {
         case fit(width: Int, height: Int)
         /// Full-resolution decode (zoom).
         case original
+        /// A part of the page at exactly these pixels, enlarged if need be
+        /// (`PageRenderer`): what a page's frame on screen has.
+        case exact(width: Int, height: Int, crop: PageCrop)
         /// A part of a long strip, `width` pixels wide — or as wide as the
-        /// page is, if that is less. Whole, such a page either has too few
-        /// pixels across or takes more memory than a page may.
+        /// page is there, if that is less. Whole, such a page either has too
+        /// few pixels across or takes more memory than a page may.
         case piece(Piece, width: Int)
 
-        /// nil: the whole page.
+        /// nil: the page in one picture.
         var piece: Piece? {
             if case .piece(let piece, _) = self { return piece }
             return nil
         }
+
+        /// The part of the page that is shown, in pieces or not.
+        var crop: PageCrop {
+            switch self {
+            case .fit, .original: return .whole
+            case .exact(_, _, let crop): return crop
+            case .piece(let piece, _): return piece.crop
+            }
+        }
     }
 
-    /// One of `count` equal parts of a page, from the top down.
+    /// One of `count` equal parts of what is shown of a page, from the top
+    /// down.
     struct Piece: Hashable, Sendable {
         var index: Int
         var count: Int
+        var crop = PageCrop.whole
     }
 
     var url: URL
@@ -61,10 +75,13 @@ struct DecodedImage: @unchecked Sendable {
     let image: UIImage
     /// The source's pixel size after EXIF orientation.
     let sourcePixelSize: CGSize
+    /// The part of the page the bitmap shows; of a piece, the part it is a
+    /// piece of.
+    var crop = PageCrop.whole
 
     var aspectRatio: CGFloat { sourcePixelSize.width / max(sourcePixelSize.height, 1) }
 
-    /// The bitmap's own pixel size (≤ `sourcePixelSize`).
+    /// The bitmap's own pixel size (≤ `sourcePixelSize`, but for `.exact`).
     var pixelSize: CGSize {
         CGSize(width: image.size.width * image.scale,
                height: image.size.height * image.scale)
@@ -72,21 +89,26 @@ struct DecodedImage: @unchecked Sendable {
 
     /// Whether this bitmap has at least the detail `target` would decode,
     /// so a request for `target` can be served by it without a re-decode.
-    /// 1 px slack absorbs ImageIO's rounding of the short side. For a piece
-    /// this holds only for a bitmap of that very piece.
+    /// 1 px slack absorbs ImageIO's rounding of the short side. `.exact`
+    /// wants its very pixels, not more of them. For a piece this holds only
+    /// for a bitmap of that very piece.
     func covers(_ target: ImageRequest.Target) -> Bool {
         let need: CGSize
         switch target {
+        case .exact(let width, let height, let crop):
+            return crop == self.crop && pixelSize == CGSize(width: width, height: height)
         case .original:
             need = sourcePixelSize
         case .fit(let width, let height):
             need = DecodeMath.fitPixelSize(
                 source: sourcePixelSize, box: CGSize(width: width, height: height))
-        case .piece(_, let width):
-            return pixelSize.width >= min(CGFloat(width), sourcePixelSize.width)
+        case .piece(let piece, let width):
+            let across = (sourcePixelSize.width * piece.crop.width).rounded()
+            return pixelSize.width >= min(CGFloat(width), across)
         }
         let have = pixelSize
-        return have.width + 1 >= need.width && have.height + 1 >= need.height
+        return crop == .whole
+            && have.width + 1 >= need.width && have.height + 1 >= need.height
     }
 }
 
@@ -519,6 +541,14 @@ actor ImagePipeline {
         memory.largest(for: url, on: tone)
     }
 
+    /// The most detailed cached decode of `request`'s page on its paper, to
+    /// stand in while the request itself is decoded. One that lacks margins
+    /// does, too, where nothing shows all that is wanted: `crop` says which
+    /// part of the page it is.
+    nonisolated func cachedStandIn(for request: ImageRequest) -> DecodedImage? {
+        memory.standIn(for: request)
+    }
+
     /// A decode in memory of another rendition of the page `url` shows —
     /// the `/thumb` the page list or the scrubber drew a moment ago — to
     /// stand in while `url` itself loads. Memory only: never fetches, so
@@ -557,14 +587,15 @@ actor ImagePipeline {
         memory.removeAll()
     }
 
-    /// A long strip scrolled on: of its pieces decoded at `width` on `tone`,
-    /// only `indices` stay in memory. Those on another paper are not touched:
-    /// an external display may be showing them.
+    /// A long strip scrolled on: of the pieces of its `crop` decoded at
+    /// `width` on `tone`, only `indices` stay in memory. Those on another
+    /// paper are not touched: an external display may be showing them.
     nonisolated func keepPieces(_ indices: Range<Int>, of count: Int, width: Int,
+                                crop: PageCrop = .whole,
                                 on tone: Tone = .white, for url: URL) {
         for index in 0..<count where !indices.contains(index) {
             memory.remove(ImageRequest(url: url, target: .piece(
-                .init(index: index, count: count), width: width), tone: tone))
+                .init(index: index, count: count, crop: crop), width: width), tone: tone))
         }
     }
 

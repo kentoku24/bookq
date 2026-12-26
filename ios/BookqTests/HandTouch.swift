@@ -62,10 +62,31 @@ func pretend(_ scrollView: UIScrollView, dragging: Bool = false, decelerating: B
                              (#selector(getter: UIScrollView.isDecelerating), gliding)], body)
 }
 
+/// The same for as long as `body` takes.
+@MainActor
+func pretend(_ scrollView: UIScrollView, dragging: Bool = false, decelerating: Bool = false,
+             _ body: () async throws -> Void) async throws {
+    let held: @convention(block) (AnyObject) -> Bool = { _ in dragging }
+    let gliding: @convention(block) (AnyObject) -> Bool = { _ in decelerating }
+    let own: AnyClass = try disguise(scrollView, [(#selector(getter: UIScrollView.isDragging), held),
+                                        (#selector(getter: UIScrollView.isTracking), held),
+                                        (#selector(getter: UIScrollView.isDecelerating), gliding)])
+    defer { object_setClass(scrollView, own) }
+    try await body()
+}
+
 /// While `body` runs, `object` gives these answers (blocks whose first
 /// argument is the object). What UIKit says of real fingers cannot be set.
 @MainActor
 func pretend(_ object: NSObject, _ answers: [(Selector, Any)], _ body: () throws -> Void) throws {
+    let own: AnyClass = try disguise(object, answers)
+    defer { object_setClass(object, own) }
+    try body()
+}
+
+/// Returns the class `object` had, and is to get back.
+@MainActor
+private func disguise(_ object: NSObject, _ answers: [(Selector, Any)]) throws -> AnyClass {
     let own: AnyClass = try XCTUnwrap(object_getClass(object))
     let other: AnyClass = try XCTUnwrap(
         objc_allocateClassPair(own, "Pretending\(UUID().uuidString)", 0))
@@ -76,6 +97,5 @@ func pretend(_ object: NSObject, _ answers: [(Selector, Any)], _ body: () throws
     }
     objc_registerClassPair(other)
     object_setClass(object, other)
-    defer { object_setClass(object, own) }
-    try body()
+    return own
 }
