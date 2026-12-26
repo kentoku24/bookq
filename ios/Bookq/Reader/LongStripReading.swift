@@ -34,9 +34,9 @@ final class LongStripReading {
 
     private(set) var page = 0
     private(set) var place = Place.start
-    /// Where the reader was before a turn that has not come to rest yet: the
-    /// finger may still take them back there.
-    private var departed: (page: Int, place: Place)?
+    /// Where the reader left the pages of turns that have not come to rest
+    /// yet: a finger may still take them back there.
+    private var departed: [Int: Place] = [:]
     /// Strips the reader went away from or past, so that they are entered
     /// somewhere else than before.
     private var displaced: Set<Int> = []
@@ -47,7 +47,7 @@ final class LongStripReading {
         ratios = [:]
         cuts = [:]
         layouts = [:]
-        departed = nil
+        departed = [:]
         displaced = []
     }
 
@@ -84,8 +84,14 @@ final class LongStripReading {
 
     /// How deep the reader is in the page being read; nil unless it is a
     /// strip.
-    var depth: Double? {
-        guard let strip = layout(ofPage: page) else { return nil }
+    var depth: Double? { depth(ofPage: page) }
+
+    /// The same of a page the reader has left in a turn that has not come to
+    /// rest yet; nil for any other.
+    func depth(ofPage page: Int) -> Double? {
+        guard page == self.page || departed[page] != nil,
+              let strip = layout(ofPage: page) else { return nil }
+        let place = place(ofPage: page)
         if case .depth(let depth) = place { return depth }
         return strip.depth(atOffset: offset(of: place, on: strip))
     }
@@ -98,8 +104,7 @@ final class LongStripReading {
 
     private func place(ofPage page: Int) -> Place {
         if page == self.page { return place }
-        if let departed, departed.page == page { return departed.place }
-        return page < self.page ? .end : .start
+        return departed[page] ?? (page < self.page ? .end : .start)
     }
 
     private func offset(of place: Place, on strip: LongStrip) -> CGFloat {
@@ -123,22 +128,21 @@ final class LongStripReading {
         displaceStrips(goingTo: page)
         self.page = page
         self.place = place
-        departed = nil
+        departed = [:]
     }
 
     /// The reader turned to `page`.
     func turn(to page: Int, place: Place) {
         guard page != self.page else { return }
         displaceStrips(goingTo: page)
-        let old = (page: self.page, place: self.place)
-        self.place = departed?.page == page ? departed?.place ?? place : place
-        departed = departed ?? old
+        departed[self.page] = self.place
+        self.place = departed[page] ?? place
         self.page = page
     }
 
     /// The turn came to rest, or is one that nothing can take back.
     func settle() {
-        departed = nil
+        departed = [:]
     }
 
     private func displaceStrips(goingTo page: Int) {
@@ -160,7 +164,7 @@ final class LongStripReading {
         let y = strip.offset(atDepth: depth)
         guard let stop = forward ? strip.stop(after: y) : strip.stop(before: y) else { return nil }
         place = .depth(strip.depth(atOffset: stop))
-        departed = nil
+        departed = [:]
         return stop
     }
 

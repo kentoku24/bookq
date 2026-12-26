@@ -204,10 +204,13 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     /// The user came back to `path` from a place read later (「戻る」): its
-    /// record becomes the newest of all, on every device.
+    /// record becomes the newest of all, on every device. Another one of the
+    /// same millisecond counts as newer: which of the two came last would be
+    /// anybody's guess.
     func makeNewest(_ path: String) {
-        guard let cur = entries[path], let newest = entries.values.map(\.ts).max(),
-              cur.ts < newest else { return }
+        guard let cur = entries[path],
+              let newest = entries.lazy.filter({ !ServerPath.same($0.key, path) }).map(\.value.ts).max(),
+              cur.ts <= newest else { return }
         let ts = ReadingProgressMath.nextTimestamp(after: newest, now: nowMs())
         // The newest is too far ahead to go on from.
         guard ts > cur.ts else { return }
