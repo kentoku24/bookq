@@ -269,17 +269,31 @@ final class ReaderPaperTests: XCTestCase {
         XCTAssertTrue(listed)
         for url in thumbs() { XCTAssertEqual(levels(url), [7], "list \(url)") }
 
+        // The pairs that the page on screen could belong to.
+        let wide = makeSession("Wide", pages: 9, pipeline: .shared)
+        defer { wide.close() }
+        await wide.load(viewport: CGSize(width: 844, height: 390))
+        XCTAssertEqual(wide.pairChoices.map(\.pages), [[0, 1], [1, 2], [0], [1]])
+        let candidates = try (0...2).map { try XCTUnwrap(wide.thumbnailURL(ofPage: $0, width: 200)) }
+        try show(ReaderPairsDrawer(session: wide, low: true))
+        let offered = await eventually { arrived(candidates, atLeast: 3) }
+        XCTAssertTrue(offered)
+        for url in candidates { XCTAssertEqual(levels(url), [7], "candidate \(url)") }
+
         // Zoomed in, a page asks again for a sharper decode.
         let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
         view.setRequest(ImageRequest(url: try XCTUnwrap(session.pageURL(8)),
                                      target: .fit(width: 128, height: 128), tone: session.tone),
                         pipeline: .shared, priority: .high)
-        let shown = await eventually { view.displayedImage != nil }
+        // Not the page list's picture, which stands in until then: how large
+        // that is depends on the screen.
+        let shown = await eventually { view.showsOwnImage }
         XCTAssertTrue(shown)
         let width = try XCTUnwrap(view.displayedImage?.cgImage?.width)
         view.setResolutionFactor(2.5)
         let sharper = await eventually { (view.displayedImage?.cgImage?.width ?? 0) > width }
-        XCTAssertTrue(sharper)
+        XCTAssertTrue(sharper, "\(width) → \(view.displayedImage?.cgImage?.width ?? 0)")
+        XCTAssertTrue(view.showsOwnImage)
         assert(try pixel(view.displayedImage), is: [130, 113, 89])
 
         // The same page on the external display.
